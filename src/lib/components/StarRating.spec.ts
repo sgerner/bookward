@@ -74,5 +74,42 @@ describe('shared StarRating component', () => {
 		expect(body).toContain('aria-label="1 star" aria-checked="false" tabindex="-1"');
 		expect(body).toContain('data-rating-clear="recent-10"');
 		expect(body).toContain('Clear rating');
+		expect(body).toContain('aria-label="Decrease rating by 0.25 stars"');
+		expect(body).toContain('aria-label="Increase rating by 0.25 stars"');
+	});
+
+	it('renders fractional fill, a single checked radio, quarter-step buttons, and Clear rating for Piranesi (4.5) and sub-1-star ratings (0.5)', () => {
+		const { body: piranesiBody } = render(StarRating, {
+			props: {
+				value: 4.5,
+				label: 'Rating for Piranesi',
+				groupKey: 'history-1',
+			},
+		});
+
+		expect(piranesiBody.match(/role="radio"/g)).toHaveLength(6);
+		expect(piranesiBody.match(/data-active="true"/g)).toHaveLength(5);
+		expect(piranesiBody).toContain('data-fill="0.5"');
+		expect(piranesiBody).toContain('width: 50%');
+		expect(piranesiBody.match(/aria-checked="true"/g)).toHaveLength(1);
+		expect(piranesiBody.match(/tabindex="0"/g)).toHaveLength(1);
+		expect(piranesiBody).toContain('aria-label="4.5 stars" aria-checked="true" tabindex="0"');
+		expect(piranesiBody).toContain('data-rating-clear="history-1"');
+		expect(piranesiBody).toContain('Clear rating');
+
+		const { body: subOneBody } = render(StarRating, {
+			props: {
+				value: 0.25,
+				label: 'Rating for Disliked Book',
+				groupKey: 'history-2',
+			},
+		});
+
+		expect(subOneBody.match(/data-active="true"/g)).toHaveLength(1);
+		expect(subOneBody.match(/data-active="false"/g)).toHaveLength(4);
+		expect(subOneBody).toContain('data-fill="0.25"');
+		expect(subOneBody).toContain('aria-label="0.25 stars" aria-checked="true" tabindex="0"');
+		expect(subOneBody).toMatch(/disabled[^>]*data-rating-step-down="history-2"/);
+		expect(subOneBody).toContain('Clear rating');
 	});
 });

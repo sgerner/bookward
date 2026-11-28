@@ -146,6 +146,29 @@ def _incomplete(
     }
 
 
+def _validate_candidate_id_subset(
+    raw_ids: Iterable[int] | None,
+    allowed_ids: set[int],
+) -> set[int]:
+    if raw_ids is None:
+        return set()
+    raw_matched = _bounded_list(
+        raw_ids, MAX_SCORING_CANDIDATES, "candidate_limit_exceeded"
+    )
+    matched: set[int] = set()
+    for raw_cid in raw_matched:
+        if isinstance(raw_cid, bool):
+            raise _LimitError("invalid_shelf_match_manifest")
+        try:
+            cid = int(raw_cid)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise _LimitError("invalid_shelf_match_manifest") from exc
+        if cid not in allowed_ids:
+            raise _LimitError("invalid_shelf_match_manifest")
+        matched.add(cid)
+    return matched
+
+
 def build_scoring_batch_evidence(
     connection,
     *,
@@ -160,6 +183,8 @@ def build_scoring_batch_evidence(
     model: str,
     scoring_batch_size: int,
     to_read_candidate_ids: Iterable[int] | None = None,
+    goodreads_to_read_candidate_ids: Iterable[int] | None = None,
+    storygraph_to_read_candidate_ids: Iterable[int] | None = None,
 ) -> dict[str, Any]:
     """Build replay inputs for the exact inputs and outputs written by a scorer job.
 
@@ -204,20 +229,9 @@ def build_scoring_batch_evidence(
         candidate_snapshots = [_snapshot(item, CANDIDATE_FIELDS) for item in candidate_items]
 
         if to_read_candidate_ids is not None:
-            raw_matched = _bounded_list(
-                to_read_candidate_ids, MAX_SCORING_CANDIDATES, "candidate_limit_exceeded"
+            matched_to_read_set = _validate_candidate_id_subset(
+                to_read_candidate_ids, candidate_vector_ids
             )
-            matched_to_read_set: set[int] = set()
-            for raw_cid in raw_matched:
-                if isinstance(raw_cid, bool):
-                    raise _LimitError("invalid_shelf_match_manifest")
-                try:
-                    cid = int(raw_cid)
-                except (TypeError, ValueError, OverflowError) as exc:
-                    raise _LimitError("invalid_shelf_match_manifest") from exc
-                if cid not in candidate_vector_ids:
-                    raise _LimitError("invalid_shelf_match_manifest")
-                matched_to_read_set.add(cid)
         else:
             matched_to_read_set = set()
             for cid in candidate_ids:
@@ -230,7 +244,17 @@ def build_scoring_batch_evidence(
                         matched_to_read_set.add(cid)
                 except (TypeError, ValueError, OverflowError):
                     pass
+        matched_goodreads_set = _validate_candidate_id_subset(
+            goodreads_to_read_candidate_ids, matched_to_read_set
+        )
+        matched_storygraph_set = _validate_candidate_id_subset(
+            storygraph_to_read_candidate_ids, matched_to_read_set
+        )
+        if matched_storygraph_set and (matched_goodreads_set | matched_storygraph_set) != matched_to_read_set:
+            matched_goodreads_set |= matched_to_read_set - matched_storygraph_set
         matched_to_read_ids = sorted(matched_to_read_set)
+        matched_goodreads_ids = sorted(matched_goodreads_set)
+        matched_storygraph_ids = sorted(matched_storygraph_set)
 
         outputs = []
         candidate_descriptors = {}
@@ -385,6 +409,14 @@ def build_scoring_batch_evidence(
                 ),
                 "candidate_count": len(candidate_items),
                 "to_read_candidate_ids": matched_to_read_ids,
+                **(
+                    {
+                        "goodreads_to_read_candidate_ids": matched_goodreads_ids,
+                        "storygraph_to_read_candidate_ids": matched_storygraph_ids,
+                    }
+                    if matched_storygraph_ids
+                    else {}
+                ),
             },
             "read_history": read_snapshots,
             "read_identity_projection": read_identity,
@@ -783,6 +815,17 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
         to_read_id_set = set(payload["input_selection"]["to_read_candidate_ids"])
         if not to_read_id_set.issubset(expected):
             raise ValueError("Scoring batch Goodreads shelf match manifest is invalid")
+        for optional_key in ("goodreads_to_read_candidate_ids", "storygraph_to_read_candidate_ids"):
+            if optional_key in payload["input_selection"]:
+                opt_ids = payload["input_selection"][optional_key]
+                if (
+                    not isinstance(opt_ids, list)
+                    or len(opt_ids) > MAX_SCORING_CANDIDATES
+                    or any(isinstance(cid, bool) or not isinstance(cid, int) for cid in opt_ids)
+                    or len(set(opt_ids)) != len(opt_ids)
+                    or not set(opt_ids).issubset(to_read_id_set)
+                ):
+                    raise ValueError("Scoring batch Goodreads shelf match manifest is invalid")
         for item in outputs:
             try:
                 base_score = float(item["base_score"])
@@ -887,16 +930,46 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
             for cid in raw_to_read_ids
             if not isinstance(cid, bool)
         }
+        if "storygraph_to_read_candidate_ids" in input_selection:
+            storygraph_to_read_ids = {
+                int(cid)
+                for cid in (input_selection.get("storygraph_to_read_candidate_ids") or ())
+                if not isinstance(cid, bool)
+            }
+            goodreads_to_read_ids = {
+                int(cid)
+                for cid in (input_selection.get("goodreads_to_read_candidate_ids") or ())
+                if not isinstance(cid, bool)
+            }
+        else:
+            storygraph_to_read_ids = set()
+            goodreads_to_read_ids = set(to_read_ids)
     else:
-        to_read_ids = {
-            int(item["candidate_id"])
-            for item in archived_outputs
-            if isinstance(item, Mapping)
-            and item.get("candidate_id") is not None
-            and not isinstance(item.get("candidate_id"), bool)
-            and isinstance(item.get("explanation"), list)
-            and "On your Goodreads to-read shelf" in item["explanation"]
-        }
+        to_read_ids = set()
+        goodreads_to_read_ids = set()
+        storygraph_to_read_ids = set()
+        for item in archived_outputs:
+            if (
+                not isinstance(item, Mapping)
+                or item.get("candidate_id") is None
+                or isinstance(item.get("candidate_id"), bool)
+                or not isinstance(item.get("explanation"), list)
+            ):
+                continue
+            cid = int(item["candidate_id"])
+            exp = item["explanation"]
+            if "On your Goodreads and StoryGraph to-read shelves" in exp:
+                to_read_ids.add(cid)
+                goodreads_to_read_ids.add(cid)
+                storygraph_to_read_ids.add(cid)
+            elif "On your StoryGraph to-read shelf" in exp:
+                to_read_ids.add(cid)
+                storygraph_to_read_ids.add(cid)
+            elif "On your Goodreads to-read shelf" in exp:
+                to_read_ids.add(cid)
+                goodreads_to_read_ids.add(cid)
+
+    from .scoring import format_to_read_shelf_reason
 
     ranked = rank_candidates(
         rated_reads, read_vectors, candidate_inputs, candidate_vectors
@@ -910,8 +983,12 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
         on_to_read = cid in to_read_ids
         if on_to_read:
             score = round(min(100.0, base_score + 10.0), 1)
-            if "On your Goodreads to-read shelf" not in explanation:
-                explanation.insert(0, "On your Goodreads to-read shelf")
+            shelf_reason = format_to_read_shelf_reason(
+                on_goodreads=cid in goodreads_to_read_ids,
+                on_storygraph=cid in storygraph_to_read_ids,
+            ) or "On your Goodreads to-read shelf"
+            if shelf_reason not in explanation:
+                explanation.insert(0, shelf_reason)
         replayed_outputs.append(
             {
                 "candidate_id": cid,

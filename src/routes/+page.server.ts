@@ -7,6 +7,10 @@ import {
   engineStatus,
   isPayloadTooLarge,
 } from "#lib/server/engine.js";
+import {
+  parseCompletionDateInput,
+  parseWholeStarRating,
+} from "#lib/reading-history-ratings.js";
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
 
@@ -382,26 +386,9 @@ const optionalFormText = (data: FormData, key: string) => {
 const parseReadAtDateInput = (
   raw: string,
 ): { ok: true; value: string | undefined } | { ok: false; message: string } => {
-  const cleaned = raw.trim();
-  if (!cleaned) return { ok: true, value: undefined };
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleaned)) {
-    return { ok: false, message: "Enter a valid completion date (YYYY-MM-DD)." };
-  }
-  const [year, month, day] = cleaned.split("-").map(Number);
-  const parsed = new Date(Date.UTC(year, month - 1, day));
-  if (
-    Number.isNaN(parsed.valueOf()) ||
-    parsed.getUTCFullYear() !== year ||
-    parsed.getUTCMonth() + 1 !== month ||
-    parsed.getUTCDate() !== day
-  ) {
-    return { ok: false, message: "Enter a valid completion date (YYYY-MM-DD)." };
-  }
-  const todayUtc = new Date().toISOString().slice(0, 10);
-  if (cleaned > todayUtc) {
-    return { ok: false, message: "Completion date cannot be in the future." };
-  }
-  return { ok: true, value: cleaned };
+  const parsed = parseCompletionDateInput(raw, { allowEmpty: true });
+  if (!parsed.ok) return parsed;
+  return { ok: true, value: parsed.value ?? undefined };
 };
 const updateSourceLifecycle = async (
   rawId: FormDataEntryValue | null,
@@ -675,16 +662,16 @@ export const actions: Actions = {
     const data = await request.formData();
     const id = idSchema.safeParse(data.get("id"));
     const rawRating = formText(data, "rating");
-    const rating = rawRating ? Number(rawRating) : undefined;
+    const parsedRating = rawRating ? parseWholeStarRating(rawRating) : null;
+    const rating = parsedRating && parsedRating.ok ? (parsedRating.value ?? undefined) : undefined;
     const historical = ["1", "true", "on"].includes(
       formText(data, "historical").toLowerCase(),
     );
     const parsedReadAt = parseReadAtDateInput(formText(data, "read_at"));
-    if (
-      !id.success ||
-      (rating !== undefined && (!Number.isInteger(rating) || rating < 1 || rating > 5))
-    ) {
-      return fail(400, { message: "Choose a valid book and an optional rating from 1 to 5." });
+    if (!id.success || (parsedRating !== null && !parsedRating.ok)) {
+      return fail(400, {
+        message: "Choose a valid book and an optional 0.25-star rating from 0.25 to 5.",
+      });
     }
     if (!parsedReadAt.ok) {
       return fail(400, { message: parsedReadAt.message });

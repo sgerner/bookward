@@ -609,7 +609,7 @@ def _recomputed_arms(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     rated_reads = [
         dict(item) for item in connection.execute(
-            "SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id"
+            "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id"
         ).fetchall()
     ]
     active = _score_eligible_candidates(connection)
@@ -1005,7 +1005,7 @@ def _run_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             events = load_interaction_events(connection)
             rated_reads = [
                 dict(item) for item in connection.execute(
-                    "SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id"
+                    "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id"
                 ).fetchall()
             ]
             active = _score_eligible_candidates(connection)

@@ -555,7 +555,8 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
         "Title,Authors,Contributors,ISBN/UID,Format,Read Status,Date Added,Last Date Read,Dates Read,Star Rating\n"
         'Project Hail Mary,Andy Weir,,9780593135204,hardcover,to-read,2026/01/10,,,\n'
         'Piranesi,"Susanna Clarke, Coauthor",,b4f901a2-7c4d-4f1b-9a2e-1234567890ab,digital,currently-reading,2026/02/01,,,\n'
-        'Abandoned Tome,Some Writer,,9780306406157,paperback,did-not-finish,2026/02/10,2026/02/15,2026/02/10-2026/02/15,1.5\n'
+        'Paused Odyssey,"Homer, Emily Wilson (Translator)",,9780393089059,hardcover,paused,2026/02/05,,,\n'
+        'Abandoned Tome,Some Writer,"Second Writer, Cover Artist (Illustrator)",9780306406157,paperback,did-not-finish,2026/02/10,2026/02/15,2026/02/10-2026/02/15,1.5\n'
         'The Martian,Andy Weir,,0553418025,paperback,read,2025/04/01,2025/05/01,2025/04/20-2025/05/01,4.75\n'
     ).encode("utf-8")
 
@@ -568,7 +569,7 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
             "SELECT title, author, rating, read_at, isbn, source FROM reads"
         ).fetchall()
         shelves = con.execute(
-            "SELECT shelf, title, author, isbn FROM goodreads_shelf_items ORDER BY shelf"
+            "SELECT shelf, source, title, author, additional_authors, isbn FROM goodreads_shelf_items ORDER BY shelf, title"
         ).fetchall()
         shortlist_count = con.execute(
             "SELECT COUNT(*) FROM candidates WHERE status='saved'"
@@ -580,8 +581,10 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
         ("The Martian", "Andy Weir", 4.75, "2025/05/01", "9780553418026", "storygraph_csv")
     ]
     assert shelves == [
-        ("currently-reading", "Piranesi", "Susanna Clarke", None),
-        ("to-read", "Project Hail Mary", "Andy Weir", "9780593135204"),
+        ("currently-reading", "storygraph_csv", "Paused Odyssey", "Homer", "", "9780393089059"),
+        ("currently-reading", "storygraph_csv", "Piranesi", "Susanna Clarke", "Coauthor", None),
+        ("did-not-finish", "storygraph_csv", "Abandoned Tome", "Some Writer", "Second Writer", "9780306406157"),
+        ("to-read", "storygraph_csv", "Project Hail Mary", "Andy Weir", "", "9780593135204"),
     ]
     assert shortlist_count == 0
 
@@ -594,13 +597,16 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
     con = sqlite3.connect(db_path)
     try:
         remaining_shelves = con.execute(
-            "SELECT shelf, title, author FROM goodreads_shelf_items"
+            "SELECT shelf, title, author FROM goodreads_shelf_items ORDER BY shelf, title"
         ).fetchall()
     finally:
         con.close()
 
+    # Followup StoryGraph CSV with only completed reads keeps unfinished shelves and clears completed Project Hail Mary.
     assert remaining_shelves == [
+        ("currently-reading", "Paused Odyssey", "Homer"),
         ("currently-reading", "Piranesi", "Susanna Clarke"),
+        ("did-not-finish", "Abandoned Tome", "Some Writer"),
     ]
 
 
@@ -1462,4 +1468,200 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
         ("goodreads_csv", "CSV Kept Boosted"),
         ("goodreads_rss", "RSS Removed Boosted"),
     ]
+
+
+def test_migration_33_preserves_sources_custom_columns_and_supports_storygraph_dnf(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import MIGRATIONS, connect
+
+    db_path = tmp_path / "migration_33.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        for version, sql in MIGRATIONS:
+            if version >= 33:
+                break
+            if version == 32:
+                # Simulate v32 table before v33 (without storygraph_csv or did-not-finish)
+                con.executescript(
+                    """
+                    DROP TABLE IF EXISTS goodreads_shelf_items;
+                    CREATE TABLE goodreads_shelf_items (
+                        id INTEGER PRIMARY KEY,
+                        shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading')),
+                        source TEXT NOT NULL DEFAULT 'goodreads_csv'
+                            CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'legacy')),
+                        title TEXT NOT NULL,
+                        author TEXT NOT NULL,
+                        additional_authors TEXT NOT NULL DEFAULT '',
+                        isbn TEXT,
+                        openlibrary_work_id TEXT,
+                        added_at TEXT,
+                        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        custom_note TEXT NOT NULL DEFAULT 'keep-me',
+                        UNIQUE(source, title, author)
+                    );
+                    CREATE INDEX idx_custom_shelf_note ON goodreads_shelf_items(custom_note);
+                    """
+                )
+            else:
+                con.executescript(sql)
+            con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
+
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, custom_note) "
+            "VALUES('to-read', 'goodreads_csv', 'GR CSV Book', 'Author A', 'csv-note')"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, custom_note) "
+            "VALUES('currently-reading', 'goodreads_rss', 'GR RSS Book', 'Author B', 'rss-note')"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, custom_note) "
+            "VALUES('to-read', 'legacy', 'Legacy Book', 'Author C', 'legacy-note')"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        preserved = [
+            tuple(r)
+            for r in con.execute(
+                "SELECT source, shelf, title, custom_note FROM goodreads_shelf_items ORDER BY source"
+            ).fetchall()
+        ]
+        index_names = {
+            r[1] for r in con.execute("PRAGMA index_list(goodreads_shelf_items)").fetchall()
+        }
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('did-not-finish', 'storygraph_csv', 'DNF Book', 'Author D')"
+        )
+        con.commit()
+
+    assert preserved == [
+        ("goodreads_csv", "to-read", "GR CSV Book", "csv-note"),
+        ("goodreads_rss", "currently-reading", "GR RSS Book", "rss-note"),
+        ("legacy", "to-read", "Legacy Book", "legacy-note"),
+    ]
+    assert "idx_custom_shelf_note" in index_names
+
+
+def test_storygraph_and_goodreads_shelves_coexist_with_provider_reasons_dnf_suppression_and_coauthor_matching(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import json
+    from afterword_engine.database import connect, transaction
+    from afterword_engine.ingestion import import_csv
+    from afterword_engine.learning import attribute_read_outcomes
+    from afterword_engine.scoring_evidence import load_scoring_batch, verify_scoring_batch_replay
+
+    db_path = tmp_path / "dual_shelves.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    goodreads_csv = (
+        "Title,Author,Additional Authors,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "Anchor Read,Anchor Author,,5,2025/05/01,2025/04/01,read,\n"
+        "Goodreads Only Book,Author One,,0,,2026/01/10,to-read,\n"
+        "Shared Shelf Book,Author Two,,0,,2026/01/12,to-read,\n"
+    ).encode("utf-8")
+    assert import_csv(goodreads_csv) == {"imported": 1, "source": "goodreads_csv"}
+
+    storygraph_csv = (
+        "Title,Authors,Contributors,ISBN/UID,Read Status,Date Added,Last Date Read,Star Rating\n"
+        'StoryGraph Only Book,"Primary Coauthor, Secondary Coauthor",,,to-read,2026/02/01,,\n'
+        "Shared Shelf Book,Author Two,,,to-read,2026/02/02,,\n"
+        "Abandoned DNF Book,Author Three,,,did-not-finish,2026/02/03,2026/02/10,1.0\n"
+        "Paused Book,Author Four,,,paused,2026/02/04,,\n"
+        'Coauthored Completed,"First Writer",Second Writer,,read,2026/01/01,2026/02/15,4.25\n'
+    ).encode("utf-8")
+    assert import_csv(storygraph_csv) == {"imported": 1, "source": "storygraph_csv"}
+
+    with transaction() as con:
+        src_id = con.execute("SELECT id FROM sources LIMIT 1").fetchone()[0]
+        # Candidate 1: Goodreads-only to-read
+        # Candidate 2: StoryGraph-only to-read (matched via secondary coauthor!)
+        # Candidate 3: Shared Goodreads + StoryGraph to-read
+        # Candidate 4: StoryGraph did-not-finish (must be hidden)
+        # Candidate 5: StoryGraph paused (must be hidden)
+        # Candidate 6: Coauthored Completed read matched via Contributors secondary co-author (must be hidden)
+        candidates_seed = [
+            (201, "Goodreads Only Book", "Author One"),
+            (202, "StoryGraph Only Book", "Secondary Coauthor"),
+            (203, "Shared Shelf Book", "Author Two"),
+            (204, "Abandoned DNF Book", "Author Three"),
+            (205, "Paused Book", "Author Four"),
+            (206, "Coauthored Completed", "Second Writer"),
+        ]
+        for cid, title, author in candidates_seed:
+            con.execute(
+                "INSERT INTO candidates(id, title, author, description, genres, status, source_id, normalized_key) "
+                "VALUES(?,?,?,'Desc','[\"Fiction\"]','new',?,?)",
+                (cid, title, author, src_id, f"{title.lower()}::{author.lower()}"),
+            )
+
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.88 "
+            "WHERE candidate_id BETWEEN 201 AND 206"
+        )
+
+    # Ensure DNF/paused rows never create read outcome attributions.
+    assert attribute_read_outcomes()["reads_attributed"] == 0
+
+    scored_count = asyncio.run(score_all("local", "hashing-768"))
+    # Candidate 206 is excluded up-front by ReadIdentityIndex via additional_authors, leaving 5 candidates processed.
+    assert scored_count == 5
+
+    with connect() as con:
+        cand_rows = {
+            r["id"]: (r["status"], json.loads(r["explanation"]), r["score_batch_id"])
+            for r in con.execute(
+                "SELECT id, status, explanation, score_batch_id FROM candidates WHERE id BETWEEN 201 AND 206"
+            ).fetchall()
+        }
+        batch_id = cand_rows[201][2]
+        assert batch_id is not None
+        loaded_batch = load_scoring_batch(con, batch_id)
+        assert loaded_batch is not None
+        replay = verify_scoring_batch_replay(loaded_batch)
+
+    assert cand_rows[201][0] == "recommended"
+    assert "On your Goodreads to-read shelf" in cand_rows[201][1]
+    assert cand_rows[202][0] == "recommended"
+    assert "On your StoryGraph to-read shelf" in cand_rows[202][1]
+    assert cand_rows[203][0] == "recommended"
+    assert "On your Goodreads and StoryGraph to-read shelves" in cand_rows[203][1]
+    assert cand_rows[204][0] == "hidden"
+    assert cand_rows[205][0] == "hidden"
+    assert cand_rows[206][0] == "new"
+    assert replay["matches_archived"] is True
+
+    # Re-importing StoryGraph CSV preserves Goodreads shelves while updating StoryGraph shelves.
+    storygraph_csv_2 = (
+        "Title,Authors,Read Status,Date Added\n"
+        "StoryGraph Only Book,Secondary Coauthor,to-read,2026/02/01\n"
+    ).encode("utf-8")
+    assert import_csv(storygraph_csv_2) == {"imported": 0, "source": "storygraph_csv"}
+    with connect() as con:
+        shelves_after = [
+            (r["source"], r["shelf"], r["title"])
+            for r in con.execute(
+                "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source, title"
+            ).fetchall()
+        ]
+    assert shelves_after == [
+        ("goodreads_csv", "to-read", "Goodreads Only Book"),
+        ("goodreads_csv", "to-read", "Shared Shelf Book"),
+        ("storygraph_csv", "to-read", "StoryGraph Only Book"),
+    ]
+
 

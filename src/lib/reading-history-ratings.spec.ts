@@ -6,6 +6,7 @@ import {
   createReadingHistoryRatingController,
   effectiveBookRating,
   formatRatingConfirmation,
+  parseCompletionDateInput,
   parseReadingHistoryId,
   parseWholeStarRating,
   preserveRatingFocusAfterUpdate,
@@ -25,31 +26,35 @@ function deferred<T>() {
 }
 
 describe("reading history rating helpers", () => {
-  it("accepts whole numbers 1 through 5 and explicit null for unrated", () => {
-    for (const rating of [1, 2, 3, 4, 5]) {
+  it("accepts 0.25-star increments from 0.25 through 5 and explicit null for unrated", () => {
+    for (const rating of [0.25, 0.5, 0.75, 1, 1.25, 2.5, 3.75, 4, 4.5, 4.75, 5]) {
       expect(parseWholeStarRating(rating)).toEqual({ ok: true, value: rating });
       expect(parseWholeStarRating(String(rating))).toEqual({ ok: true, value: rating });
       expect(parseWholeStarRating(` ${rating} `)).toEqual({ ok: true, value: rating });
     }
+    expect(parseWholeStarRating("4.50")).toEqual({ ok: true, value: 4.5 });
     expect(parseWholeStarRating(null)).toEqual({ ok: true, value: null });
   });
 
-  it("rejects missing (undefined), empty strings, out-of-range, fractional, boolean, and malformed rating values", () => {
+  it("rejects missing (undefined), empty strings, out-of-range, non-quarter-step, boolean, and malformed rating values", () => {
     for (const invalid of [
       undefined,
       "",
       "   ",
       0,
+      0.1,
+      -0.25,
       -1,
+      5.25,
       6,
-      3.5,
+      3.3,
       Number.NaN,
       Number.POSITIVE_INFINITY,
       true,
       false,
       "0",
       "6",
-      "4.5",
+      "4.1",
       "five",
       {},
       [],
@@ -59,6 +64,21 @@ describe("reading history rating helpers", () => {
         message: RATING_VALIDATION_MESSAGE,
       });
     }
+  });
+
+  it("parses year, year-month, and full completion dates while rejecting future and malformed dates", () => {
+    const opts = { allowNull: true, nowUtcIsoDate: "2026-10-15" };
+    expect(parseCompletionDateInput(null, opts)).toEqual({ ok: true, value: null });
+    expect(parseCompletionDateInput("2024", opts)).toEqual({ ok: true, value: "2024" });
+    expect(parseCompletionDateInput("2026-10", opts)).toEqual({ ok: true, value: "2026-10" });
+    expect(parseCompletionDateInput("2025/04", opts)).toEqual({ ok: true, value: "2025-04" });
+    expect(parseCompletionDateInput("2026/10/15", opts)).toEqual({ ok: true, value: "2026-10-15" });
+
+    expect(parseCompletionDateInput("2027", opts).ok).toBe(false);
+    expect(parseCompletionDateInput("2026-11", opts).ok).toBe(false);
+    expect(parseCompletionDateInput("2026-10-16", opts).ok).toBe(false);
+    expect(parseCompletionDateInput("2025-13", opts).ok).toBe(false);
+    expect(parseCompletionDateInput("2025-02-30", opts).ok).toBe(false);
   });
 
   it("validates positive integer reading history IDs", () => {

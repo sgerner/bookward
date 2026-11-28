@@ -3,6 +3,7 @@ import ipaddress
 import json
 import asyncio
 import logging
+import math
 import base64
 import hmac
 import re
@@ -784,7 +785,7 @@ def _finish_read_work_identities_job(result: dict[str, Any]) -> None:
 def _rated_publication_years() -> dict[int, tuple[Any, Any]]:
     from .publication_year_metadata import attach_publication_years
 
-    rated = rows("SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id")
+    rated = rows("SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id")
     with connect() as con:
         attach_publication_years(con, rated, [])
     return {
@@ -2270,8 +2271,41 @@ class UndoFeedbackIn(BaseModel):
     decision_id: int = Field(gt=0)
 
 
+QUARTER_STAR_VALIDATION_MESSAGE = (
+    "Rating must be between 0.25 and 5 in 0.25-star steps, or null for unrated"
+)
+
+
+def _validate_quarter_star_rating(
+    value: Any,
+    *,
+    raise_http_on_empty_str: bool = False,
+) -> int | float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(QUARTER_STAR_VALIDATION_MESSAGE)
+    if isinstance(value, (int, float)):
+        numeric = float(value)
+        if math.isfinite(numeric) and 0.25 <= numeric <= 5.0 and (numeric * 4.0).is_integer():
+            return int(numeric) if numeric.is_integer() else numeric
+        raise ValueError(QUARTER_STAR_VALIDATION_MESSAGE)
+    if isinstance(value, str):
+        trimmed = value.strip()
+        if trimmed == "":
+            if raise_http_on_empty_str:
+                raise HTTPException(400, QUARTER_STAR_VALIDATION_MESSAGE)
+            raise ValueError(QUARTER_STAR_VALIDATION_MESSAGE)
+        if re.fullmatch(r"\d+(?:\.\d+)?", trimmed):
+            numeric = float(trimmed)
+            if math.isfinite(numeric) and 0.25 <= numeric <= 5.0 and (numeric * 4.0).is_integer():
+                return int(numeric) if numeric.is_integer() else numeric
+        raise ValueError(QUARTER_STAR_VALIDATION_MESSAGE)
+    raise ValueError(QUARTER_STAR_VALIDATION_MESSAGE)
+
+
 class MarkReadIn(BaseModel):
-    rating: int | None = Field(default=None, ge=1, le=5)
+    rating: int | float | None = Field(default=None, ge=0.25, le=5)
     historical: bool = False
     read_at: str | None = Field(default=None, max_length=64)
     session_id: str | None = Field(
@@ -2281,33 +2315,20 @@ class MarkReadIn(BaseModel):
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
     )
 
+    @field_validator("rating", mode="before")
+    @classmethod
+    def validate_quarter_star_rating(cls, value: Any) -> int | float | None:
+        return _validate_quarter_star_rating(value)
+
 
 class ReadingHistoryRatingIn(BaseModel):
-    rating: int | None = None
+    rating: int | float | None = None
     read_at: str | None = Field(default=None, max_length=64)
 
     @field_validator("rating", mode="before")
     @classmethod
-    def validate_whole_star_rating(cls, value: Any) -> int | None:
-        if value is None:
-            return None
-        if isinstance(value, bool):
-            raise ValueError("Rating must be a whole number between 1 and 5, or null for unrated")
-        if isinstance(value, int):
-            if 1 <= value <= 5:
-                return value
-            raise ValueError("Rating must be a whole number between 1 and 5, or null for unrated")
-        if isinstance(value, str):
-            trimmed = value.strip()
-            if trimmed == "":
-                raise HTTPException(
-                    400,
-                    "Rating must be a whole number between 1 and 5, or null for unrated",
-                )
-            if trimmed in {"1", "2", "3", "4", "5"}:
-                return int(trimmed)
-            raise ValueError("Rating must be a whole number between 1 and 5, or null for unrated")
-        raise ValueError("Rating must be a whole number between 1 and 5, or null for unrated")
+    def validate_whole_star_rating(cls, value: Any) -> int | float | None:
+        return _validate_quarter_star_rating(value, raise_http_on_empty_str=True)
 
     @field_validator("read_at", mode="before")
     @classmethod
@@ -2318,10 +2339,10 @@ class ReadingHistoryRatingIn(BaseModel):
             if value.strip() == "":
                 raise HTTPException(
                     400,
-                    "Use null to clear completion date, or provide YYYY-MM-DD",
+                    "Use null to clear completion date, or provide YYYY, YYYY-MM, or YYYY-MM-DD",
                 )
             return value
-        raise ValueError("Completion date must be a string (YYYY-MM-DD) or null")
+        raise ValueError("Completion date must be a string (YYYY, YYYY-MM, or YYYY-MM-DD) or null")
 
     @model_validator(mode="after")
     def require_at_least_one_field(self) -> "ReadingHistoryRatingIn":
@@ -3000,12 +3021,20 @@ def _complete_tracked_recommendations(
     return recommendations, run_id
 
 
+_NORMALIZED_READ_AT_SQL = (
+    "CASE "
+    "WHEN TRIM(read_at) GLOB '[0-9][0-9][0-9][0-9]' THEN TRIM(read_at) || '-01-01' "
+    "WHEN replace(TRIM(read_at), '/', '-') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]' "
+    "THEN replace(TRIM(read_at), '/', '-') || '-01' "
+    "ELSE replace(TRIM(read_at), '/', '-') END"
+)
+
 READS_RECENT_ORDER_SQL = (
     "CASE WHEN read_at IS NULL OR TRIM(read_at)='' THEN 1 ELSE 0 END ASC, "
     "CASE WHEN read_at IS NULL OR TRIM(read_at)='' "
     "THEN COALESCE(julianday(created_at), 0) "
-    "ELSE COALESCE(julianday(replace(read_at, '/', '-')), 0) END DESC, "
-    "COALESCE(NULLIF(TRIM(read_at), ''), created_at) DESC, "
+    f"ELSE COALESCE(julianday({_NORMALIZED_READ_AT_SQL}), 0) END DESC, "
+    f"COALESCE(NULLIF({_NORMALIZED_READ_AT_SQL}, ''), created_at) DESC, "
     "id DESC"
 )
 
@@ -3018,10 +3047,18 @@ def _normalize_read_at_input(raw_value: str | None) -> str | None:
         return None
     parsed_day = read_day(cleaned)
     if parsed_day is None:
-        raise HTTPException(400, "Enter a valid completion date (YYYY-MM-DD)")
+        raise HTTPException(
+            400,
+            "Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD)",
+        )
     now_utc = datetime.now(timezone.utc)
     if parsed_day > now_utc.date():
         raise HTTPException(400, "Completion date cannot be in the future")
+    if re.fullmatch(r"\d{4}", cleaned):
+        return cleaned
+    month_match = re.fullmatch(r"(\d{4})[-/](0[1-9]|1[0-2])", cleaned)
+    if month_match:
+        return f"{month_match.group(1)}-{month_match.group(2)}"
     parsed_dt, day_precision = _read_time(cleaned)
     if parsed_dt is not None and not day_precision:
         if parsed_dt > now_utc + timedelta(minutes=5):
@@ -3384,7 +3421,7 @@ def _load_reading_history_rater_inputs(
     rated_reads = [
         dict(item)
         for item in connection.execute(
-            "SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id"
+            "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id"
         ).fetchall()
     ]
     read_embedding_rows = [

@@ -743,5 +743,42 @@ describe("batched reading-history score buffering and sorting", () => {
     expect(
       sortReadingHistory(items, "score_high", true).map((item) => item.id),
     ).toEqual([12, 11, 10, 13]);
+
+    const partialDateItems = [
+      {
+        id: 21,
+        title: "Year Only",
+        rating: 4.5,
+        read_at: "2024",
+        created_at: "2026-01-01T00:00:00Z",
+        algorithm_score: null,
+      },
+      {
+        id: 22,
+        title: "Slash Month",
+        rating: 0.75,
+        read_at: "2024/05",
+        created_at: "2026-01-01T00:00:00Z",
+        algorithm_score: null,
+      },
+      {
+        id: 23,
+        title: "Full Date",
+        rating: 2.25,
+        read_at: "2024-05-15",
+        created_at: "2026-01-01T00:00:00Z",
+        algorithm_score: null,
+      },
+    ];
+    expect(sortReadingHistory(partialDateItems, "recent").map((item) => item.id)).toEqual([
+      23,
+      22,
+      21,
+    ]);
+    expect(sortReadingHistory(partialDateItems, "rating_high").map((item) => item.id)).toEqual([
+      21,
+      23,
+      22,
+    ]);
   });
 });

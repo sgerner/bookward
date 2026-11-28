@@ -557,6 +557,17 @@ def _read_time(value: Any):
     if not raw:
         return None, False
     try:
+        if len(raw) == 4 and raw.isdigit():
+            year = int(raw)
+            if 1000 <= year <= 9999:
+                return datetime(year, 1, 1, tzinfo=timezone.utc), True
+            return None, False
+        if len(raw) == 7 and raw[:4].isdigit() and raw[4] in {"-", "/"} and raw[5:].isdigit():
+            year = int(raw[:4])
+            month = int(raw[5:])
+            if 1000 <= year <= 9999 and 1 <= month <= 12:
+                return datetime(year, month, 1, tzinfo=timezone.utc), True
+            return None, False
         if len(raw) == 10:
             try:
                 parsed = datetime.fromisoformat(raw)

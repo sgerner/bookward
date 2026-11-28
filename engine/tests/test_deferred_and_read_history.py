@@ -497,7 +497,7 @@ def test_put_reading_history_updates_and_clears_fields_reconciles_outcomes_and_v
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": ""}).status_code == 400
     assert client.put(f"/api/reading-history/{read_id}", json={"read_at": ""}).status_code == 400
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": True}).status_code == 422
-    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 3.5}).status_code == 422
+    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 3.3}).status_code == 422
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": 0}).status_code == 422
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": 6}).status_code == 422
     assert client.put("/api/reading-history/0", json={"rating": 4}).status_code == 404
@@ -772,3 +772,112 @@ def test_reconciling_read_in_multi_book_slate_preserves_other_slate_events_outco
     assert [item["version"] for item in rows("SELECT version FROM schema_migrations ORDER BY version")] == [
         item[0] for item in MIGRATIONS
     ]
+
+
+def test_quarter_star_ratings_sub_one_star_dislikes_and_partial_completion_dates(database):
+    from afterword_engine.ingestion import import_csv
+    from afterword_engine.publication_era_signal import fit_publication_era_signal
+    from afterword_engine.read_dates import read_day
+
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+
+    # Partial completion date parsing in read_dates.py
+    assert str(read_day("2024")) == "2024-01-01"
+    assert str(read_day("2024-05")) == "2024-05-01"
+    assert str(read_day("2024/05")) == "2024-05-01"
+    assert str(read_day("2024-05-19")) == "2024-05-19"
+
+    # CSV import preserves partial dates and sub-1-star ratings
+    sg_csv = (
+        "Title,Authors,Read Status,Last Date Read,Dates Read,Star Rating\n"
+        "Harsh Dislike Novel,Disliked Author,read,,2023/01-2023/04,0.25\n"
+        "Year Only Read,Positive Author,read,2022,,4.75\n"
+    ).encode("utf-8")
+    assert import_csv(sg_csv) == {"imported": 2, "source": "storygraph_csv"}
+
+    with transaction() as con:
+        dislike_cand_id = _insert_accepted_candidate(
+            con,
+            title="Another Harsh Dislike Spin-off",
+            author="Disliked Author",
+            score=50.0,
+        )
+        neutral_cand_id = _insert_accepted_candidate(
+            con,
+            title="Positive Sequel",
+            author="Positive Author",
+            score=50.0,
+        )
+        mark_cand_id = _insert_accepted_candidate(
+            con,
+            title="Mark Read Quarter Star Candidate",
+            author="Reader Test",
+            score=60.0,
+        )
+
+    # Sub-1-star (0.25) acts as strong negative signal in score_all and ranking
+    asyncio.run(score_all("local", "hashing-768"))
+    dislike_scored = row("SELECT score, explanation FROM candidates WHERE id=?", (dislike_cand_id,))
+    positive_scored = row("SELECT score, explanation FROM candidates WHERE id=?", (neutral_cand_id,))
+    assert dislike_scored["score"] < positive_scored["score"]
+
+    # Sub-1-star also participates in publication era signal dated/rated history rows
+    era_reads = [
+        {"id": 1, "rating": 0.25, "read_at": "2024-01-01", "first_publication_year": 1975, "author": "Era A"},
+        {"id": 2, "rating": 0.5, "read_at": "2024-01-02", "first_publication_year": 1976, "author": "Era B"},
+        {"id": 3, "rating": 0.75, "read_at": "2024-01-03", "first_publication_year": 1977, "author": "Era C"},
+        {"id": 4, "rating": 0.0, "read_at": "2024-01-04", "first_publication_year": 1978, "author": "Era D"},
+    ]
+    era_fit = fit_publication_era_signal(
+        era_reads,
+        [[0.0], [0.0], [0.0], [0.0]],
+        lambda _h, _hv, q, _qv: [50.0 for _ in q],
+    )
+    assert era_fit.diagnostics["dated_rated_history_rows"] == 3
+
+    # Mark Read accepts quarter-star ratings and partial completion dates, rejecting invalid ones
+    bad_rating_resp = client.post(
+        f"/api/recommendations/{mark_cand_id}/read",
+        json={"rating": 3.3, "read_at": "2024-05"},
+    )
+    assert bad_rating_resp.status_code == 422
+
+    future_year = datetime.now(timezone.utc).year + 2
+    bad_date_resp = client.post(
+        f"/api/recommendations/{mark_cand_id}/read",
+        json={"rating": 0.75, "read_at": str(future_year)},
+    )
+    assert bad_date_resp.status_code == 400
+
+    ok_mark_resp = client.post(
+        f"/api/recommendations/{mark_cand_id}/read",
+        json={"rating": 0.75, "read_at": "2024/05"},
+    )
+    assert ok_mark_resp.status_code == 200
+    marked_read = row("SELECT id, rating, read_at FROM reads WHERE title='Mark Read Quarter Star Candidate'")
+    assert marked_read["rating"] == 0.75
+    assert marked_read["read_at"] == "2024-05"
+
+    # Reading history PUT accepts 0.25..5.0 steps, null Clear rating, and YYYY / YYYY-MM / YYYY-MM-DD
+    read_id = marked_read["id"]
+    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 0}).status_code == 422
+    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 4.1}).status_code == 422
+    assert client.put(f"/api/reading-history/{read_id}", json={"read_at": f"{future_year}-01"}).status_code == 400
+
+    resp_year = client.put(f"/api/reading-history/{read_id}", json={"rating": 4.25, "read_at": "2021"})
+    assert resp_year.status_code == 200
+    assert resp_year.json()["rating"] == 4.25
+    assert resp_year.json()["read_at"] == "2021"
+
+    resp_clear = client.put(f"/api/reading-history/{read_id}", json={"rating": None, "read_at": "2024-06"})
+    assert resp_clear.status_code == 200
+    assert resp_clear.json()["rating"] is None
+    assert resp_clear.json()["read_at"] == "2024-06"
+
+    # Verify READS_RECENT_ORDER_SQL orders 2024-06 ahead of 2023/04 ahead of 2022
+    history_items = client.get("/api/reading-history?limit=10").json()
+    titles_in_order = [item["title"] for item in history_items]
+    assert titles_in_order.index("Mark Read Quarter Star Candidate") < titles_in_order.index("Harsh Dislike Novel")
+    assert titles_in_order.index("Harsh Dislike Novel") < titles_in_order.index("Year Only Read")
+

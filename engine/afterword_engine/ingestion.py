@@ -260,6 +260,13 @@ def _read_date_value(value):
     raw = str(value or "").strip()
     if not raw:
         return None
+    if re.fullmatch(r"\d{4}", raw):
+        year = int(raw)
+        return raw if 1000 <= year <= 9999 else None
+    month_match = re.fullmatch(r"(\d{4})[-/](0[1-9]|1[0-2])", raw)
+    if month_match:
+        year = int(month_match.group(1))
+        return raw if 1000 <= year <= 9999 else None
     try:
         datetime.fromisoformat(raw.replace("Z", "+00:00"))
         return raw
@@ -808,14 +815,59 @@ def _detect_csv_source(fieldnames) -> str:
     raise ValueError("CSV must match Goodreads or The StoryGraph export format")
 
 
-def _storygraph_primary_author(value) -> str:
+def _split_storygraph_author_list(value) -> list[str]:
     parts = [part.strip() for part in str(value or "").split(",") if part.strip()]
     if not parts:
+        return []
+    merged: list[str] = []
+    for part in parts:
+        if merged and part.casefold() in _STORYGRAPH_AUTHOR_SUFFIXES:
+            merged[-1] = f"{merged[-1]}, {part}"
+        else:
+            merged.append(part)
+    return merged
+
+
+_STORYGRAPH_AUTHOR_ROLE_RE = re.compile(r"\(([^)]*)\)")
+_STORYGRAPH_COAUTHOR_ROLES = frozenset({"author", "co-author", "coauthor", "writer"})
+
+
+def _clean_storygraph_coauthor(candidate: str) -> str:
+    roles = [
+        match.strip().casefold()
+        for match in _STORYGRAPH_AUTHOR_ROLE_RE.findall(candidate)
+        if match.strip()
+    ]
+    if roles and not any(role in _STORYGRAPH_COAUTHOR_ROLES for role in roles):
         return ""
-    primary = parts[0]
-    if len(parts) > 1 and parts[1].casefold() in _STORYGRAPH_AUTHOR_SUFFIXES:
-        primary = f"{primary}, {parts[1]}"
-    return primary[:300]
+    cleaned = re.sub(r"\s*\([^)]*\)\s*", " ", candidate)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _storygraph_authors(authors_value, contributors_value=None) -> tuple[str, str]:
+    author_list = _split_storygraph_author_list(authors_value)
+    if not author_list:
+        return "", ""
+    primary_clean = re.sub(r"\s*\([^)]*\)\s*", " ", author_list[0])
+    primary = re.sub(r"\s+", " ", primary_clean).strip()[:300]
+    if not primary:
+        return "", ""
+    seen = {primary.casefold()}
+    secondary: list[str] = []
+    for candidate in (*author_list[1:], *_split_storygraph_author_list(contributors_value)):
+        cleaned = _clean_storygraph_coauthor(candidate)
+        if not cleaned:
+            continue
+        norm = cleaned.casefold()
+        if norm in seen:
+            continue
+        seen.add(norm)
+        secondary.append(cleaned)
+    return primary, ", ".join(secondary)[:500]
+
+
+def _storygraph_primary_author(value) -> str:
+    return _storygraph_authors(value)[0]
 
 
 def _storygraph_isbn(value) -> str | None:
@@ -834,9 +886,11 @@ def _storygraph_completion_date_from_entry(entry: str) -> str | None:
     )
     if explicit_range:
         return _read_date_value(explicit_range.group(2))
-    iso_range = re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}\s*-\s*(.*)", entry)
-    if iso_range:
-        return _read_date_value(iso_range.group(1))
+    date_prefix_range = re.fullmatch(
+        r"\d{4}(?:[-/]\d{1,2}(?:[-/]\d{1,2})?)?\s*-\s*(.*)", entry
+    )
+    if date_prefix_range:
+        return _read_date_value(date_prefix_range.group(1))
     if "-" in entry:
         return _read_date_value(entry.rsplit("-", 1)[1])
     return None
@@ -891,8 +945,10 @@ def import_csv(content: bytes) -> dict[str, int | str]:
             # DictReader uses None for fields omitted from a truncated row.
             title = str(source_row.get("Title") or "").strip()[:500]
             if source == "storygraph_csv":
-                author = _storygraph_primary_author(source_row.get("Authors"))
-                additional_authors = ""
+                author, additional_authors = _storygraph_authors(
+                    source_row.get("Authors"),
+                    source_row.get("Contributors"),
+                )
                 shelf = str(source_row.get("Read Status") or "").strip().lower()
                 isbn = _storygraph_isbn(source_row.get("ISBN/UID"))
                 rating_raw = str(source_row.get("Star Rating") or "").strip()
@@ -908,10 +964,11 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                 rating_raw = str(source_row.get("My Rating") or "").strip()
                 read_at = _read_date_value(source_row.get("Date Read"))
             if not title or not author: continue
-            if shelf in {"to-read", "currently-reading"}:
+            normalized_shelf = "currently-reading" if shelf == "paused" else shelf
+            if normalized_shelf in {"to-read", "currently-reading", "did-not-finish"}:
                 kind = "shelf"
                 values = (
-                    shelf,
+                    normalized_shelf,
                     title,
                     author,
                     additional_authors,
@@ -949,22 +1006,37 @@ def import_csv(content: bytes) -> dict[str, int | str]:
             purge_demo_reads(con)
         previous_shelf_rows: list[dict] = []
         if has_shelf_rows or (has_shelf_column and count == 0):
-            previous_shelf_rows = [
-                dict(row)
-                for row in con.execute(
-                    "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
-                    "FROM goodreads_shelf_items WHERE source IN ('goodreads_csv', 'legacy')"
-                ).fetchall()
-            ]
-            con.execute(
-                "DELETE FROM goodreads_shelf_items WHERE source IN ('goodreads_csv', 'legacy')"
-            )
+            if source == "storygraph_csv":
+                previous_shelf_rows = [
+                    dict(row)
+                    for row in con.execute(
+                        "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
+                        "FROM goodreads_shelf_items WHERE source = 'storygraph_csv'"
+                    ).fetchall()
+                ]
+                con.execute(
+                    "DELETE FROM goodreads_shelf_items WHERE source = 'storygraph_csv'"
+                )
+            else:
+                previous_shelf_rows = [
+                    dict(row)
+                    for row in con.execute(
+                        "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
+                        "FROM goodreads_shelf_items WHERE source IN ('goodreads_csv', 'legacy')"
+                    ).fetchall()
+                ]
+                con.execute(
+                    "DELETE FROM goodreads_shelf_items WHERE source IN ('goodreads_csv', 'legacy')"
+                )
+        shelf_source_value = (
+            "storygraph_csv" if source == "storygraph_csv" else "goodreads_csv"
+        )
         for kind, values in batches:
             if kind == "shelf":
                 con.executemany(
                     "INSERT INTO goodreads_shelf_items("
                     "shelf, source, title, author, additional_authors, isbn, added_at"
-                    ") VALUES(?, 'goodreads_csv', ?, ?, ?, ?, ?) "
+                    ") VALUES(?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(source, title, author) DO UPDATE SET "
                     "shelf=excluded.shelf, "
                     "additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), "
@@ -972,7 +1044,18 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                     "isbn=COALESCE(excluded.isbn, goodreads_shelf_items.isbn), "
                     "added_at=COALESCE(excluded.added_at, goodreads_shelf_items.added_at), "
                     "updated_at=CURRENT_TIMESTAMP",
-                    values,
+                    (
+                        (
+                            item[0],
+                            shelf_source_value,
+                            item[1],
+                            item[2],
+                            item[3],
+                            item[4],
+                            item[5],
+                        )
+                        for item in values
+                    ),
                 )
                 continue
             # Shelf-to-read promotion intentionally preserves prior scoring batches
@@ -2419,12 +2502,84 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
     """Purge recommendation evidence for removed shelf rows not remaining on any shelf or in reads."""
     if not previous_rows:
         return
+    remaining_rows = [
+        dict(row)
+        for row in con.execute(
+            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
+            "FROM goodreads_shelf_items"
+        ).fetchall()
+    ]
     remaining_keys: set[tuple[str, ...]] = set()
+    remaining_suppressed_keys: set[tuple[str, ...]] = set()
+    for row in remaining_rows:
+        keys = book_row_identity_match_keys(row)
+        remaining_keys.update(keys)
+        if row.get("shelf") in {"currently-reading", "did-not-finish"}:
+            remaining_suppressed_keys.update(keys)
+
+    read_keys: set[tuple[str, ...]] = set()
     for row in con.execute(
-        "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
-        "FROM goodreads_shelf_items"
+        "SELECT title, author, additional_authors, isbn, openlibrary_work_id FROM reads"
     ).fetchall():
-        remaining_keys.update(book_row_identity_match_keys(dict(row)))
+        read_keys.update(book_row_identity_match_keys(dict(row)))
+
+    cleared_suppressed_keys: set[tuple[str, ...]] = set()
+    for row in previous_rows:
+        if row.get("shelf") not in {"currently-reading", "did-not-finish"}:
+            continue
+        row_keys = set(book_row_identity_match_keys(row))
+        if not (row_keys & remaining_suppressed_keys) and not (row_keys & read_keys):
+            cleared_suppressed_keys.update(row_keys)
+
+    if cleared_suppressed_keys:
+        hidden_candidates = [
+            dict(crow)
+            for crow in con.execute(
+                "SELECT c.id, c.title, c.author, c.source_url, "
+                "q.work_id AS quality_work_id, q.provider AS quality_provider, "
+                "q.provider_id AS quality_provider_id, "
+                "q.isbn13 AS quality_isbn13, q.isbn10 AS quality_isbn10 "
+                "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+                "WHERE c.status='hidden'"
+            ).fetchall()
+        ]
+        unhide_ids = [
+            int(cdict["id"])
+            for cdict in hidden_candidates
+            if set(book_row_identity_match_keys(cdict)) & cleared_suppressed_keys
+        ]
+        if unhide_ids:
+            marks = ",".join("?" for _ in unhide_ids)
+            con.execute(
+                f"""
+                UPDATE candidates
+                SET status='new', score=0, explanation='[]', score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
+                WHERE id IN ({marks})
+                  AND status='hidden'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM feedback f
+                      WHERE f.candidate_id = candidates.id
+                        AND f.undone_at IS NULL
+                        AND f.action IN ('reject', 'maybe_later')
+                        AND f.id = (
+                            SELECT MAX(f2.id) FROM feedback f2
+                            WHERE f2.candidate_id = candidates.id
+                              AND f2.undone_at IS NULL
+                        )
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM recommendation_events e
+                      WHERE e.candidate_id = candidates.id
+                        AND e.event_type IN ('reject', 'maybe_later')
+                        AND e.id = (
+                            SELECT MAX(e2.id) FROM recommendation_events e2
+                            WHERE e2.candidate_id = candidates.id
+                        )
+                  )
+                """,
+                unhide_ids,
+            )
+
     removed_rows = [
         row
         for row in previous_rows
@@ -2432,11 +2587,6 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
     ]
     if not removed_rows:
         return
-    read_keys: set[tuple[str, ...]] = set()
-    for row in con.execute(
-        "SELECT title, author, additional_authors, isbn, openlibrary_work_id FROM reads"
-    ).fetchall():
-        read_keys.update(book_row_identity_match_keys(dict(row)))
     # Intentional: books promoted from shelves into `reads` remain part
     # of the user's library and retain prior batches/runs so read-outcome
     # attribution and score provenance stay intact (erased via `read_ids`

@@ -1613,6 +1613,64 @@ MIGRATIONS = [
           );
         """,
     ),
+    (
+        33,
+        """
+        -- DYNAMIC_GOODREADS_SHELF_ITEMS_REBUILD_V33
+        DROP TABLE IF EXISTS goodreads_shelf_items_v2;
+        CREATE TABLE goodreads_shelf_items_v2 (
+            id INTEGER PRIMARY KEY,
+            shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading', 'did-not-finish')),
+            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'storygraph_csv', 'legacy')),
+            title TEXT NOT NULL,
+            author TEXT NOT NULL,
+            isbn TEXT,
+            openlibrary_work_id TEXT,
+            added_at TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            additional_authors TEXT NOT NULL DEFAULT '',
+            UNIQUE(source, title, author)
+        );
+        INSERT INTO goodreads_shelf_items_v2(
+            shelf, source, title, author, isbn, openlibrary_work_id, added_at, updated_at, additional_authors
+        )
+        SELECT
+            shelf,
+            CASE WHEN source IN ('goodreads_csv', 'goodreads_rss', 'storygraph_csv', 'legacy') THEN source ELSE 'legacy' END,
+            title,
+            author,
+            isbn,
+            openlibrary_work_id,
+            added_at,
+            updated_at,
+            additional_authors
+        FROM (
+            SELECT shelf, source, title, author, isbn, openlibrary_work_id, added_at, updated_at, additional_authors
+            FROM goodreads_shelf_items
+            ORDER BY updated_at ASC, id ASC
+            LIMIT -1
+        )
+        WHERE 1=1
+        ON CONFLICT(source, title, author) DO UPDATE SET
+            shelf=excluded.shelf,
+            isbn=COALESCE(excluded.isbn, goodreads_shelf_items_v2.isbn),
+            openlibrary_work_id=COALESCE(NULLIF(excluded.openlibrary_work_id, ''), goodreads_shelf_items_v2.openlibrary_work_id),
+            added_at=COALESCE(excluded.added_at, goodreads_shelf_items_v2.added_at),
+            updated_at=excluded.updated_at,
+            additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), goodreads_shelf_items_v2.additional_authors, excluded.additional_authors);
+        DROP INDEX IF EXISTS idx_goodreads_shelf_items_shelf;
+        DROP INDEX IF EXISTS idx_goodreads_shelf_items_source_shelf;
+        DROP INDEX IF EXISTS idx_goodreads_shelf_items_title_author;
+        DROP TABLE goodreads_shelf_items;
+        ALTER TABLE goodreads_shelf_items_v2 RENAME TO goodreads_shelf_items;
+        CREATE INDEX idx_goodreads_shelf_items_shelf
+            ON goodreads_shelf_items(shelf, updated_at DESC);
+        CREATE INDEX idx_goodreads_shelf_items_source_shelf
+            ON goodreads_shelf_items(source, shelf);
+        CREATE INDEX idx_goodreads_shelf_items_title_author
+            ON goodreads_shelf_items(title, author);
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -2482,8 +2540,12 @@ def _quote_sqlite_ident(name: str) -> str:
     return f'"{name}"'
 
 
-def _rebuild_goodreads_shelf_items_migration(con: sqlite3.Connection) -> None:
-    """Rebuild goodreads_shelf_items with neutral 'legacy' provenance while preserving extra columns."""
+def _rebuild_goodreads_shelf_items_migration(
+    con: sqlite3.Connection,
+    *,
+    reset_hidden_candidates: bool = True,
+) -> None:
+    """Rebuild goodreads_shelf_items with expanded shelf/source constraints while preserving extra columns."""
 
     table_info = con.execute("PRAGMA table_info(goodreads_shelf_items)").fetchall()
     existing_names = {str(col[1]) for col in table_info}
@@ -2543,8 +2605,8 @@ def _rebuild_goodreads_shelf_items_migration(con: sqlite3.Connection) -> None:
         f"""
         CREATE TABLE goodreads_shelf_items_v2 (
             id INTEGER PRIMARY KEY,
-            shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading')),
-            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'legacy')),
+            shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading', 'did-not-finish')),
+            source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'storygraph_csv', 'legacy')),
             title TEXT NOT NULL,
             author TEXT NOT NULL,
             isbn TEXT,
@@ -2566,7 +2628,7 @@ def _rebuild_goodreads_shelf_items_migration(con: sqlite3.Connection) -> None:
     outer_select_cols = [
         "shelf",
         (
-            "CASE WHEN source IN ('goodreads_csv', 'goodreads_rss', 'legacy') THEN source ELSE 'legacy' END"
+            "CASE WHEN source IN ('goodreads_csv', 'goodreads_rss', 'storygraph_csv', 'legacy') THEN source ELSE 'legacy' END"
             if has_source
             else "'legacy'"
         ),
@@ -2631,33 +2693,34 @@ def _rebuild_goodreads_shelf_items_migration(con: sqlite3.Connection) -> None:
     )
     for index_sql in extra_index_sqls:
         con.execute(index_sql)
-    con.execute(
-        """
-        UPDATE candidates
-        SET status='new', score=0, explanation='[]', score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
-        WHERE status='hidden'
-          AND NOT EXISTS (
-              SELECT 1 FROM feedback f
-              WHERE f.candidate_id = candidates.id
-                AND f.undone_at IS NULL
-                AND f.action IN ('reject', 'maybe_later')
-                AND f.id = (
-                    SELECT MAX(f2.id) FROM feedback f2
-                    WHERE f2.candidate_id = candidates.id
-                      AND f2.undone_at IS NULL
-                )
-          )
-          AND NOT EXISTS (
-              SELECT 1 FROM recommendation_events e
-              WHERE e.candidate_id = candidates.id
-                AND e.event_type IN ('reject', 'maybe_later')
-                AND e.id = (
-                    SELECT MAX(e2.id) FROM recommendation_events e2
-                    WHERE e2.candidate_id = candidates.id
-                )
-          )
-        """
-    )
+    if reset_hidden_candidates:
+        con.execute(
+            """
+            UPDATE candidates
+            SET status='new', score=0, explanation='[]', score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
+            WHERE status='hidden'
+              AND NOT EXISTS (
+                  SELECT 1 FROM feedback f
+                  WHERE f.candidate_id = candidates.id
+                    AND f.undone_at IS NULL
+                    AND f.action IN ('reject', 'maybe_later')
+                    AND f.id = (
+                        SELECT MAX(f2.id) FROM feedback f2
+                        WHERE f2.candidate_id = candidates.id
+                          AND f2.undone_at IS NULL
+                    )
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM recommendation_events e
+                  WHERE e.candidate_id = candidates.id
+                    AND e.event_type IN ('reject', 'maybe_later')
+                    AND e.id = (
+                        SELECT MAX(e2.id) FROM recommendation_events e2
+                        WHERE e2.candidate_id = candidates.id
+                    )
+              )
+            """
+        )
 
 
 def purge_demo_reads(con: sqlite3.Connection) -> int:
@@ -2841,8 +2904,11 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
 def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
     """Execute complete SQL statements on the caller's active transaction."""
 
+    if "-- DYNAMIC_GOODREADS_SHELF_ITEMS_REBUILD_V33" in script:
+        _rebuild_goodreads_shelf_items_migration(con, reset_hidden_candidates=False)
+        return
     if "-- DYNAMIC_GOODREADS_SHELF_ITEMS_REBUILD" in script:
-        _rebuild_goodreads_shelf_items_migration(con)
+        _rebuild_goodreads_shelf_items_migration(con, reset_hidden_candidates=True)
         return
     start = 0
     for index, character in enumerate(script):

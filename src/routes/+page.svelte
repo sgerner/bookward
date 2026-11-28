@@ -84,6 +84,7 @@
     applyRatingOverrides,
     createReadingHistoryRatingController,
     formatRatingConfirmation,
+    parseCompletionDateInput,
   } from "#lib/reading-history-ratings.js";
   import { formatReadingSourceLabel } from "#lib/reading-sources.js";
   import { createTelemetryClient } from "#lib/telemetry.js";
@@ -464,8 +465,13 @@
   }
   function toDateInputValue(value: string | null): string {
     if (!value) return "";
-    const match = value.trim().replace(/\//g, "-").match(/^(\d{4}-\d{2}-\d{2})/);
-    return match ? match[1] : "";
+    const normalized = value.trim().replace(/\//g, "-");
+    const fullMatch = normalized.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (fullMatch) return fullMatch[1];
+    const monthMatch = normalized.match(/^(\d{4}-\d{2})$/);
+    if (monthMatch) return monthMatch[1];
+    if (/^\d{4}$/.test(normalized)) return normalized;
+    return "";
   }
   const digestSettings = $derived(data.profile.digest);
   const digestVisible = $derived(
@@ -1341,7 +1347,34 @@
   }
   function formatHistoryDate(value: string | null) {
     if (!value) return "Not provided";
-    const date = new Date(value);
+    const trimmed = value.trim();
+    if (/^\d{4}$/.test(trimmed)) return trimmed;
+    const monthMatch = trimmed.match(/^(\d{4})[-/](\d{2})$/);
+    if (monthMatch) {
+      const monthDate = new Date(Date.UTC(Number(monthMatch[1]), Number(monthMatch[2]) - 1, 1));
+      return Number.isNaN(monthDate.valueOf())
+        ? trimmed
+        : monthDate.toLocaleDateString(undefined, {
+            year: "numeric",
+            month: "short",
+            timeZone: "UTC",
+          });
+    }
+    const fullMatch = trimmed.match(/^(\d{4})[-/](\d{2})[-/](\d{2})$/);
+    if (fullMatch) {
+      const dayDate = new Date(
+        Date.UTC(Number(fullMatch[1]), Number(fullMatch[2]) - 1, Number(fullMatch[3])),
+      );
+      return Number.isNaN(dayDate.valueOf())
+        ? trimmed
+        : dayDate.toLocaleDateString(undefined, {
+            year: "numeric",
+            month: "short",
+            day: "numeric",
+            timeZone: "UTC",
+          });
+    }
+    const date = new Date(trimmed);
     return Number.isNaN(date.valueOf())
       ? value
       : date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
@@ -1827,17 +1860,16 @@
       explicitReadAt !== undefined
         ? explicitReadAt
         : (readDateDrafts[item.id] ?? toDateInputValue(item.read_at)).trim();
-    const nextReadAt = rawDraft === null || rawDraft === "" ? null : rawDraft;
-    if (nextReadAt !== null) {
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(nextReadAt)) {
-        announceActionError("Enter a valid completion date (YYYY-MM-DD).");
-        return;
-      }
-      if (nextReadAt > todayIsoDate) {
-        announceActionError("Completion date cannot be in the future.");
-        return;
-      }
+    const parsedDate = parseCompletionDateInput(rawDraft, {
+      allowNull: true,
+      allowEmpty: true,
+      nowUtcIsoDate: todayIsoDate,
+    });
+    if (!parsedDate.ok) {
+      announceActionError(parsedDate.message);
+      return;
     }
+    const nextReadAt = parsedDate.value;
     const snapshot = { ...item };
     const nextPending = new Set(pendingReadDateIds);
     nextPending.add(item.id);
@@ -3896,8 +3928,9 @@
                         <input
                           id={`read-date-${item.id}`}
                           class="input min-h-9 w-auto min-w-[9.5rem] flex-1 px-2.5 py-1 text-xs preset-tonal-surface"
-                          type="date"
-                          max={todayIsoDate}
+                          type="text"
+                          inputmode="numeric"
+                          placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
                           value={readDateDrafts[item.id] ?? toDateInputValue(item.read_at)}
                           disabled={pendingReadDateIds.has(item.id)}
                           oninput={(event) =>
@@ -6034,9 +6067,10 @@
               <div class="mt-2 flex flex-wrap items-center gap-2">
                 <input
                   id="mark-read-date"
-                  type="date"
+                  type="text"
+                  inputmode="numeric"
+                  placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
                   name="read_at"
-                  max={todayIsoDate}
                   bind:value={markReadDate}
                   class="input min-h-10 w-auto min-w-[11rem] preset-tonal-surface"
                 />

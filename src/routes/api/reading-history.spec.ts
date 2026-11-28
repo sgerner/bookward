@@ -144,13 +144,27 @@ describe("reading-history endpoints", () => {
       body: JSON.stringify({ rating: 4 }),
     });
 
+    const quarterResponse = await PUT({
+      params: { id: "12" },
+      request: new Request("http://bookward.test/api/reading-history/12", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ rating: "4.5", read_at: "2024/05" }),
+      }),
+    } as never);
+    expect(quarterResponse.status).toBe(200);
+    expect(engineMock).toHaveBeenLastCalledWith("/api/reading-history/12", {
+      method: "PUT",
+      body: JSON.stringify({ rating: 4.5, read_at: "2024-05" }),
+    });
+
     for (const badBody of [
       {},
       { rating: "" },
       { rating: "   " },
       { rating: 0 },
       { rating: 6 },
-      { rating: 3.5 },
+      { rating: 3.3 },
       { rating: true },
       { rating: "five" },
     ]) {
@@ -177,7 +191,7 @@ describe("reading-history endpoints", () => {
       expect(badIdResponse.status).toBe(400);
     }
 
-    expect(engineMock).toHaveBeenCalledTimes(1);
+    expect(engineMock).toHaveBeenCalledTimes(2);
   });
 
   it("forwards upstream engine errors and statuses for client rollback", async () => {
@@ -257,11 +271,34 @@ describe("reading-history endpoints", () => {
       job_id: "job-score-4",
     });
 
+    engineMock.mockResolvedValueOnce({
+      id: 15,
+      title: "Station Eleven",
+      author: "Emily St. John Mandel",
+      rating: 4,
+      read_at: "2024",
+      source: "manual",
+      created_at: "2025-11-04T00:00:00Z",
+      job_id: "job-score-year",
+    });
+    const yearDateResponse = await PUT({
+      params: { id: "15" },
+      request: new Request("http://bookward.test/api/reading-history/15", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ read_at: "2024" }),
+      }),
+    } as never);
+    expect(yearDateResponse.status).toBe(200);
+
     for (const badDateBody of [
       { read_at: "" },
       { read_at: "   " },
       { read_at: "not-a-date" },
+      { read_at: "2025-13" },
       { read_at: "2025-02-30" },
+      { read_at: "2099" },
+      { read_at: "2099-01" },
       { read_at: "2099-01-01" },
       { read_at: 12345 },
     ]) {
@@ -276,6 +313,6 @@ describe("reading-history endpoints", () => {
       expect(badDateResponse.status).toBe(400);
     }
 
-    expect(engineMock).toHaveBeenCalledTimes(2);
+    expect(engineMock).toHaveBeenCalledTimes(3);
   });
 });

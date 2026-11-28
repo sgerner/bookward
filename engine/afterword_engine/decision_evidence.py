@@ -2249,17 +2249,27 @@ def archive_recommendation_outcome(
 
 
 def _batch_payload_has_any_shelf_evidence(payload: Mapping[str, Any]) -> set[int]:
-    """Return candidate IDs carrying Goodreads shelf state inside a batch payload."""
+    """Return candidate IDs carrying Goodreads or StoryGraph shelf state inside a batch payload."""
 
     matched_ids: set[int] = set()
     input_selection = payload.get("input_selection")
     if isinstance(input_selection, Mapping):
-        for raw_cid in input_selection.get("to_read_candidate_ids") or ():
-            if not isinstance(raw_cid, bool):
-                try:
-                    matched_ids.add(int(raw_cid))
-                except (TypeError, ValueError, OverflowError):
-                    pass
+        for manifest_key in (
+            "to_read_candidate_ids",
+            "goodreads_to_read_candidate_ids",
+            "storygraph_to_read_candidate_ids",
+        ):
+            for raw_cid in input_selection.get(manifest_key) or ():
+                if not isinstance(raw_cid, bool):
+                    try:
+                        matched_ids.add(int(raw_cid))
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+    shelf_reasons = {
+        "On your Goodreads to-read shelf",
+        "On your StoryGraph to-read shelf",
+        "On your Goodreads and StoryGraph to-read shelves",
+    }
     for item in payload.get("candidate_outputs") or ():
         if not isinstance(item, Mapping):
             continue
@@ -2274,7 +2284,7 @@ def _batch_payload_has_any_shelf_evidence(payload: Mapping[str, Any]) -> set[int
             has_boost = (
                 isinstance(explanation, Sequence)
                 and not isinstance(explanation, (str, bytes))
-                and "On your Goodreads to-read shelf" in explanation
+                and bool(shelf_reasons.intersection(explanation))
             )
         if has_boost and item.get("candidate_id") is not None and not isinstance(item.get("candidate_id"), bool):
             try:
