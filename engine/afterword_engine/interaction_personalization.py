@@ -20,7 +20,7 @@ import numpy as np
 
 from .config import settings
 from .database import rows
-from .embeddings import content_hash
+from .embeddings import content_hash, resolve_embedding_target
 from .identity import book_identity
 from .scoring import document
 from .subjects import normalize_subjects, resolve_subject_label, subject_display_map
@@ -118,9 +118,14 @@ def load_interaction_events(
 
 
 def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarray]:
-    """Load current-model vectors only when their content hashes still match."""
+    """Load valid current-model vectors, retaining same-model fallbacks when text hashes lag."""
 
     item_by_id = {int(item["id"]): item for item in items if item.get("id") is not None}
+    item_by_id = {
+        item_id: item
+        for item_id, item in item_by_id.items()
+        if item.get("candidate_id") is None or int(item["candidate_id"]) == item_id
+    }
     if not item_by_id:
         return {}
     if connection is not None:
@@ -137,10 +142,15 @@ def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarra
                 "SELECT key,value FROM settings WHERE key IN ('embedding_backend','embedding_model')"
             )
         }
-    backend = configured.get("embedding_backend", settings.embedding_backend)
-    model = configured.get("embedding_model", settings.embedding_model)
+    backend, model = resolve_embedding_target(
+        configured.get("embedding_backend", settings.embedding_backend),
+        configured.get("embedding_model", settings.embedding_model),
+    )
+    if not backend or not model:
+        return {}
     hashes = {item_id: content_hash(document(item)) for item_id, item in item_by_id.items()}
-    result: dict[int, np.ndarray] = {}
+    fresh: dict[int, np.ndarray] = {}
+    fallback: dict[int, np.ndarray] = {}
     item_ids = list(item_by_id)
     for start in range(0, len(item_ids), 500):
         batch = item_ids[start : start + 500]
@@ -158,12 +168,35 @@ def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarra
         )
         for item in cached:
             item_id = int(item["entity_id"])
-            if item["content_hash"] != hashes.get(item_id):
+            stored_hash = str(item["content_hash"] or "").strip()
+            if not stored_hash:
                 continue
-            vector = np.frombuffer(item["vector"], dtype=np.float32)
+            raw = bytes(item["vector"] or b"")
+            if not raw or len(raw) % np.dtype(np.float32).itemsize:
+                continue
+            vector = np.frombuffer(raw, dtype=np.float32).copy()
             if vector.size and np.isfinite(vector).all() and np.linalg.norm(vector) > 0:
-                result[item_id] = vector
-    return result
+                if stored_hash == hashes.get(item_id):
+                    fresh[item_id] = vector
+                else:
+                    fallback[item_id] = vector
+    if not fallback:
+        return fresh
+    fresh_dims = {int(vec.size) for vec in fresh.values()}
+    if len(fresh_dims) == 1:
+        expected_dim = next(iter(fresh_dims))
+        compatible_fallback = {
+            item_id: vec
+            for item_id, vec in fallback.items()
+            if int(vec.size) == expected_dim
+        }
+        return {**compatible_fallback, **fresh}
+    if not fresh:
+        fallback_dims = {int(vec.size) for vec in fallback.values()}
+        if len(fallback_dims) == 1:
+            return fallback
+        return {}
+    return fresh
 
 
 def _parse_datetime(value: object) -> datetime | None:

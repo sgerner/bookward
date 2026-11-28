@@ -116,10 +116,16 @@ EMBEDDING_DEFAULT_MODELS = {
 
 
 def resolve_embedding_target(backend=None, model=None) -> tuple[str, str]:
-    resolved_backend = str(backend or settings.embedding_backend).strip() or "local"
-    raw_model = str(model or "").strip()
+    resolved_backend = (
+        str(settings.embedding_backend if backend is None else backend).strip()
+        or str(settings.embedding_backend).strip()
+        or "local"
+    )
+    raw_model = str(settings.embedding_model if model is None else model).strip()
     if resolved_backend == "local":
-        return "local", "hashing-768"
+        if not raw_model or raw_model in EMBEDDING_DEFAULT_MODELS.values():
+            return "local", "hashing-768"
+        return "local", raw_model
     resolved_model = (
         EMBEDDING_DEFAULT_MODELS.get(resolved_backend, "")
         if not raw_model or raw_model == "hashing-768"
@@ -136,6 +142,7 @@ def get_embedder(backend=None, model=None, url=None, api_key=None):
     if backend == "ollama": return OllamaEmbedder(url or settings.embedding_url, model or "qwen3-embedding:0.6b")
     if backend == "openai-compatible":
         if not url: raise ValueError("OpenAI-compatible providers require an endpoint URL")
+        if not model: raise ValueError("OpenAI-compatible providers require an explicit model name")
         return OpenAICompatibleEmbedder(url, model, api_key or settings.embedding_api_key)
     raise ValueError(f"Unsupported embedding backend: {backend}")
 

@@ -64,6 +64,11 @@
   import { tokenForView } from "#lib/api-token-ui.js";
   import { payloadErrorMessage } from "#lib/client-errors.js";
   import {
+    embeddingModelPlaceholder,
+    resolveEmbeddingModel,
+    transitionEmbeddingProviderModel,
+  } from "#lib/embedding-settings.js";
+  import {
     canRunDigestNow,
     canTestDigestChannel,
     hasUnsavedDigestChanges,
@@ -341,6 +346,7 @@
   let embeddingBackendOverride = $state<string | null>(null);
   let embeddingModelOverride = $state<string | null>(null);
   let embeddingUrlOverride = $state<string | null>(null);
+  let embeddingModelTouched = $state(false);
   type LlmCatalogProvider = {
     id: string;
     name: string;
@@ -732,7 +738,14 @@
     embeddingBackendOverride ?? data.profile.embedding_backend,
   );
   const embeddingModel = $derived(
-    embeddingModelOverride ?? data.profile.embedding_model,
+    embeddingModelOverride ??
+      (data.profile.embedding_backend !== "local" &&
+      data.profile.embedding_model === "hashing-768"
+        ? resolveEmbeddingModel(
+            data.profile.embedding_backend,
+            data.profile.embedding_model,
+          )
+        : data.profile.embedding_model),
   );
   const embeddingUrl = $derived(
     embeddingUrlOverride ?? data.profile.embedding_url,
@@ -1988,9 +2001,30 @@
     };
   }
 
+  function handleEmbeddingBackendChange(event: Event) {
+    const nextBackend = (event.currentTarget as HTMLSelectElement).value;
+    const nextModel = transitionEmbeddingProviderModel({
+      previousBackend: embeddingBackend,
+      nextBackend,
+      currentModel: embeddingModel,
+      modelTouched: embeddingModelTouched,
+    });
+    embeddingBackendOverride = nextBackend;
+    embeddingModelOverride = nextModel;
+  }
+
   function optimisticEmbeddings(formData: FormData) {
+    const previous = {
+      backend: embeddingBackendOverride,
+      model: embeddingModelOverride,
+      url: embeddingUrlOverride,
+      touched: embeddingModelTouched,
+    };
     const nextBackend = String(formData.get("backend") ?? "");
-    const nextModel = String(formData.get("model") ?? "");
+    const nextModel = resolveEmbeddingModel(
+      nextBackend,
+      String(formData.get("model") ?? ""),
+    );
     const nextUrl = String(formData.get("url") ?? "");
     embeddingBackendOverride = nextBackend;
     embeddingModelOverride = nextModel;
@@ -2000,11 +2034,13 @@
         embeddingBackendOverride = null;
         embeddingModelOverride = null;
         embeddingUrlOverride = null;
+        embeddingModelTouched = false;
       },
       rollback: () => {
-        embeddingBackendOverride = null;
-        embeddingModelOverride = null;
-        embeddingUrlOverride = null;
+        embeddingBackendOverride = previous.backend;
+        embeddingModelOverride = previous.model;
+        embeddingUrlOverride = previous.url;
+        embeddingModelTouched = previous.touched;
       },
     };
   }
@@ -5022,7 +5058,10 @@
                 >
                   <ProfileField profileId={data.user?.profile_id} />
                   <label class="block text-sm font-medium text-surface-800-200"
-                    >Provider<select class="select mt-2" name="backend"
+                    >Provider<select
+                      class="select mt-2"
+                      name="backend"
+                      onchange={handleEmbeddingBackendChange}
                       ><option
                         value="local"
                         selected={embeddingBackend === "local"}
@@ -5046,7 +5085,13 @@
                       class="input mt-2"
                       name="model"
                       value={embeddingModel}
-                      placeholder="qwen3-embedding:0.6b"
+                      placeholder={embeddingModelPlaceholder(embeddingBackend)}
+                      oninput={(event) => {
+                        embeddingModelOverride = (
+                          event.currentTarget as HTMLInputElement
+                        ).value;
+                        embeddingModelTouched = true;
+                      }}
                       required
                     /></label
                   ><label class="block text-sm font-medium text-surface-800-200"
@@ -5056,6 +5101,11 @@
                       type="url"
                       value={embeddingUrl}
                       placeholder="http://ollama:11434"
+                      oninput={(event) => {
+                        embeddingUrlOverride = (
+                          event.currentTarget as HTMLInputElement
+                        ).value;
+                      }}
                     /></label
                   ><label class="block text-sm font-medium text-surface-800-200"
                     >API key<input
@@ -5089,12 +5139,13 @@
                     />
                     <div class="min-w-0 flex-1">
                       <p class="text-base font-semibold text-surface-950-50">
-                        Changing providers usually requires a full rebuild
+                        Changing providers queues a full rebuild automatically
                       </p>
                       <p class="mt-1 text-sm leading-6 text-surface-800-200">
-                        Embeddings are not compatible between models. Rebuild
-                        the entire database after changing providers or models
-                        before scoring new books.
+                        Embeddings are not compatible between models. Saving a
+                        new provider, model, or endpoint queues a background
+                        rebuild automatically, or you can trigger one manually
+                        below.
                       </p>
                     </div>
                   </div>

@@ -8,6 +8,7 @@ import {
   isPayloadTooLarge,
 } from "#lib/server/engine.js";
 import { toPageBook } from "#lib/server/recommendations.js";
+import { resolveEmbeddingModel } from "#lib/embedding-settings.js";
 import { z } from "zod";
 
 type SourceFilters = {
@@ -1232,20 +1233,42 @@ export const actions: Actions = {
     const backend = z
       .enum(["local", "fastembed", "ollama", "openai-compatible"])
       .safeParse(data.get("backend"));
-    const model = z.string().trim().min(2).safeParse(data.get("model"));
-    if (!backend.success || !model.success)
+    if (!backend.success)
       return fail(400, { message: "Choose an embedding backend and model." });
+    const rawModel = String(data.get("model") ?? "").trim();
+    if (
+      backend.data === "openai-compatible" &&
+      (rawModel.length < 2 || rawModel === "hashing-768")
+    ) {
+      return fail(400, {
+        message: "Enter an explicit model name for an OpenAI-compatible provider.",
+      });
+    }
+    if (rawModel.length > 0 && rawModel.length < 2) {
+      return fail(400, { message: "Choose an embedding backend and model." });
+    }
+    const resolvedModel = resolveEmbeddingModel(backend.data, rawModel);
+    if (resolvedModel.length < 2) {
+      return fail(400, { message: "Choose an embedding backend and model." });
+    }
     try {
-      await engine("/api/settings", {
+      const result = await engine<{
+        saved?: boolean;
+        job_id?: string | number | null;
+      }>("/api/settings", {
         method: "PUT",
         body: JSON.stringify({
           embedding_backend: backend.data,
-          embedding_model: model.data,
+          embedding_model: resolvedModel,
           embedding_url: String(data.get("url") || ""),
           embedding_api_key: String(data.get("apiKey") || ""),
         }),
       });
-      return { message: "Embedding provider saved and checked." };
+      return {
+        message: result?.job_id
+          ? "Embedding provider saved and checked; embedding rebuild queued."
+          : "Embedding provider saved and checked.",
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }

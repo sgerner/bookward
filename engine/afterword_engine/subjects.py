@@ -53,10 +53,15 @@ def normalize_subjects(value: object, limit: int = 8) -> list[str]:
             raw = raw.get("name") or raw.get("subject") or raw.get("value") or raw.get("text") or ""
         subject = unicodedata.normalize("NFKC", str(raw or ""))
         subject = _WHITESPACE.sub(" ", _HTML_TAG.sub(" ", subject)).strip(" \t\r\n,;|")
-        subject = subject[:160].strip()
-        if not subject or subject.casefold().startswith("nyt:"):
-            continue
-        subject = _CLASSIFICATION_PREFIX.sub("", subject).strip()
+        subject = subject[:160].strip(" \t\r\n,;|")
+        while subject:
+            if subject.casefold().startswith("nyt:"):
+                subject = ""
+                break
+            cleaned = _CLASSIFICATION_PREFIX.sub("", subject).strip(" \t\r\n,;|")
+            if cleaned == subject:
+                break
+            subject = cleaned
         if not subject or len(subject) > 80:
             continue
         key = _subject_key(subject)

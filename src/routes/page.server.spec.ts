@@ -2877,6 +2877,53 @@ describe("page actions", () => {
     });
   });
 
+  it("rejects blank or hashing-768 models on openai-compatible with HTTP 400 and resolves defaults for built-in backends", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ saved: true, embedding: { ok: true, checked: true }, job_id: 42 }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    for (const invalidModel of ["", "   ", "hashing-768"]) {
+      const invalidBody = new FormData();
+      invalidBody.set("backend", "openai-compatible");
+      invalidBody.set("model", invalidModel);
+      invalidBody.set("url", "https://api.example.test/v1");
+      const rejected = (await actions.configureEmbeddings!({
+        request: new Request("http://afterword.test", { method: "POST", body: invalidBody }),
+      } as never)) as { status: number; data: { message: string; error: true } };
+      expect(rejected.status).toBe(400);
+      expect(rejected.data).toEqual({
+        message: "Enter an explicit model name for an OpenAI-compatible provider.",
+        error: true,
+      });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const ollamaBody = new FormData();
+    ollamaBody.set("backend", "ollama");
+    ollamaBody.set("model", "hashing-768");
+    ollamaBody.set("url", "http://ollama:11434");
+    const saved = await actions.configureEmbeddings!({
+      request: new Request("http://afterword.test", { method: "POST", body: ollamaBody }),
+    } as never);
+    expect(saved).toEqual({
+      message: "Embedding provider saved and checked; embedding rebuild queued.",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      embedding_backend: "ollama",
+      embedding_model: "qwen3-embedding:0.6b",
+      embedding_url: "http://ollama:11434",
+      embedding_api_key: "",
+    });
+  });
+
   it("toggles the default source in one engine request and forwards 404 when absent", async () => {
     const fetchMock = vi
       .fn()

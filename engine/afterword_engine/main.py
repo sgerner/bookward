@@ -62,7 +62,7 @@ from .backups import (
 )
 from .decision_evidence import EVIDENCE_SCHEMA_VERSION, set_evidence_rotation_enabled
 from .maintenance import set_storage_retention_enabled
-from .embeddings import get_embedder
+from .embeddings import get_embedder, resolve_embedding_target
 from .covers import canonical_book_source_url, fallback_cover_url, validate_google_books_api_key
 from . import ingestion
 from .ingestion import (
@@ -2404,6 +2404,10 @@ class EngineSettings(BaseModel):
             if parsed and parsed.scheme not in {"http","https"}: raise ValueError("embedding URL must use HTTP or HTTPS")
             if parsed and (parsed.username or parsed.password or parsed.query or parsed.fragment): raise ValueError("embedding URL cannot contain credentials, query parameters, or fragments")
             if self.embedding_backend in {"ollama","openai-compatible"} and not self.embedding_url: raise ValueError("Remote embedding providers require an endpoint URL")
+            if self.embedding_backend == "openai-compatible":
+                cleaned_model = self.embedding_model.strip()
+                if not cleaned_model or cleaned_model == "hashing-768":
+                    raise ValueError("OpenAI-compatible providers require an explicit model name")
         if validate_librarr:
             parsed = urlparse(self.librarr_url) if self.librarr_url else None
             if parsed and parsed.scheme not in {"http","https"}: raise ValueError("Librarr URL must use HTTP or HTTPS")
@@ -5764,9 +5768,13 @@ def safe_settings(*, include_api_tokens: bool = True, connection=None, private=N
     except ValueError:
         media_type = "audiobook"
     digest = safe_digest_settings(private, connection)
+    resolved_backend, resolved_model = resolve_embedding_target(
+        private.get("embedding_backend", settings.embedding_backend),
+        private.get("embedding_model", settings.embedding_model),
+    )
     result = {
-        "embedding_backend": private.get("embedding_backend", settings.embedding_backend),
-        "embedding_model": private.get("embedding_model", settings.embedding_model),
+        "embedding_backend": resolved_backend,
+        "embedding_model": resolved_model,
         "embedding_url": private.get("embedding_url", settings.embedding_url),
         "embedding_api_key_set": bool(private.get("embedding_api_key")),
         "librarr_url": private.get("librarr_url", ""),
@@ -5833,6 +5841,9 @@ async def update_settings(payload: EngineSettings):
     embedding_fields = (
         "embedding_backend", "embedding_model", "embedding_url", "embedding_api_key"
     )
+    rebuild_fields = (
+        "embedding_backend", "embedding_model", "embedding_url"
+    )
     librarr_fields = (
         "librarr_url", "librarr_api_key", "librarr_media_type"
     )
@@ -5842,9 +5853,13 @@ async def update_settings(payload: EngineSettings):
             updates[key] = updates[key].strip()
 
     def _merge_settings(stored: dict) -> tuple[dict, dict]:
+        stored_backend, stored_model = resolve_embedding_target(
+            stored.get("embedding_backend", settings.embedding_backend),
+            stored.get("embedding_model", settings.embedding_model),
+        )
         base = {
-            "embedding_backend": stored.get("embedding_backend", settings.embedding_backend),
-            "embedding_model": stored.get("embedding_model", settings.embedding_model),
+            "embedding_backend": stored_backend,
+            "embedding_model": stored_model,
             "embedding_url": stored.get("embedding_url", settings.embedding_url),
             "embedding_api_key": stored.get("embedding_api_key", settings.embedding_api_key),
             "librarr_url": stored.get("librarr_url", ""),
@@ -5852,6 +5867,15 @@ async def update_settings(payload: EngineSettings):
             "librarr_media_type": stored.get("librarr_media_type", "audiobook"),
         }
         merged = {**base, **updates}
+        if (
+            "embedding_backend" in payload.model_fields_set
+            and merged["embedding_backend"] != stored_backend
+            and "embedding_model" not in updates
+        ):
+            _, merged["embedding_model"] = resolve_embedding_target(
+                merged["embedding_backend"],
+                "",
+            )
         for key in ("embedding_api_key", "librarr_api_key"):
             if not merged[key]:
                 merged[key] = stored.get(key, "")
@@ -5875,8 +5899,19 @@ async def update_settings(payload: EngineSettings):
         and not values["librarr_api_key"].strip()
     ):
         raise HTTPException(400, "Enter a Librarr API key for the first connection.")
-    embedding_changed = any(
-        key in payload.model_fields_set and values[key] != current_values[key]
+    if has_embedding_fields:
+        resolved_backend, resolved_model = resolve_embedding_target(
+            values["embedding_backend"],
+            values["embedding_model"],
+        )
+        if resolved_backend == "local":
+            resolved_model = "hashing-768"
+        updates["embedding_backend"] = resolved_backend
+        updates["embedding_model"] = resolved_model
+        values["embedding_backend"] = resolved_backend
+        values["embedding_model"] = resolved_model
+    embedding_changed = has_embedding_fields and any(
+        values[key] != current_values[key]
         for key in embedding_fields
     )
     if embedding_changed:
@@ -5897,8 +5932,9 @@ async def update_settings(payload: EngineSettings):
         values["embedding_model"] = test.model
     else:
         health = {"ok": True, "checked": False, "model": values["embedding_model"]}
+    rebuild_needed = False
     with transaction() as con:
-        _, final_values = _merge_settings(private_settings(con))
+        prior_values, final_values = _merge_settings(private_settings(con))
         if (
             "librarr_url" in payload.model_fields_set
             and final_values["librarr_url"].strip()
@@ -5909,7 +5945,12 @@ async def update_settings(payload: EngineSettings):
             secret = key.endswith("api_key")
             stored = seal(value) if secret and value else value
             con.execute("INSERT INTO settings(key,value,secret) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret,updated_at=CURRENT_TIMESTAMP",(key,stored,1 if secret else 0))
-    return {"saved":True,"embedding":health}
+        rebuild_needed = has_embedding_fields and any(
+            final_values[key] != prior_values[key]
+            for key in rebuild_fields
+        )
+    rebuild_job_id = enqueue_job("rebuild_embeddings", dedupe=True) if rebuild_needed else None
+    return {"saved": True, "embedding": health, "job_id": rebuild_job_id}
 
 
 bearer_scheme = HTTPBearer(auto_error=False)

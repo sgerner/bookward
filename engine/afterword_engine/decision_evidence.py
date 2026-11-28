@@ -26,7 +26,7 @@ import numpy as np
 
 from .config import settings
 from .database import connect, transaction
-from .embeddings import content_hash
+from .embeddings import content_hash, resolve_embedding_target
 from .identity import book_identity
 from .scoring import document
 
@@ -946,10 +946,12 @@ def _embedding_configuration(connection) -> tuple[str, str]:
             "SELECT key,value FROM settings WHERE key IN ('embedding_backend','embedding_model')"
         ).fetchall()
     }
-    backend = _safe_identifier(
-        configured.get("embedding_backend", settings.embedding_backend)
+    resolved_backend, resolved_model = resolve_embedding_target(
+        configured.get("embedding_backend", settings.embedding_backend),
+        configured.get("embedding_model", settings.embedding_model),
     )
-    model = _safe_identifier(configured.get("embedding_model", settings.embedding_model))
+    backend = _safe_identifier(resolved_backend)
+    model = _safe_identifier(resolved_model)
     return backend, model
 
 
@@ -1547,6 +1549,11 @@ def persist_run_evidence(connection, *, run_id: str, evidence: Mapping[str, Any]
                 "artifact_hash": artifact_hash,
                 "vector_sha256": vector_sha256,
             }
+            if artifact.get("source_hash_status") == "cache_mismatch":
+                descriptor["source_hash_status"] = "cache_mismatch"
+                descriptor["stored_cache_content_hash"] = str(
+                    artifact.get("stored_cache_content_hash") or ""
+                )
             existing = connection.execute(
                 "SELECT length(vector) bytes FROM recommendation_evidence_vectors "
                 "WHERE artifact_hash=?",
@@ -1761,7 +1768,13 @@ def load_decision_evidence(connection, run_id: str) -> dict[str, Any] | None:
             or hashlib.sha256(vector_bytes).hexdigest() != descriptor.get("vector_sha256")
         ):
             raise ValueError("Recommendation evidence vector checksum does not match")
-        vectors.append({**descriptor, "vector_bytes": vector_bytes})
+        vectors.append(
+            {
+                "source_hash_status": "cache_match",
+                **descriptor,
+                "vector_bytes": vector_bytes,
+            }
+        )
     if len(vectors) != int(row["vector_count"]):
         raise ValueError("Recommendation evidence vector count does not match")
     payload["vectors"] = vectors

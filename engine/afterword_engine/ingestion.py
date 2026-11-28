@@ -3643,12 +3643,21 @@ def normalize_stored_candidate_subjects() -> int:
     candidates = rows("SELECT id,genres FROM candidates")
     updates = []
     for candidate in candidates:
+        raw_genres = candidate.get("genres")
+        cleaned = normalize_subjects(raw_genres, limit=METADATA_GENRE_LIMIT)
         normalized = json.dumps(
-            normalize_subjects(candidate.get("genres"), limit=METADATA_GENRE_LIMIT),
+            cleaned,
             ensure_ascii=False,
             separators=(",", ":"),
         )
-        if normalized != (candidate.get("genres") or "[]"):
+        raw_text = (
+            raw_genres if isinstance(raw_genres, str) and raw_genres.strip() else "[]"
+        )
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError:
+            parsed = None
+        if parsed != cleaned:
             updates.append((normalized, candidate["id"]))
     if updates:
         with transaction() as con:
@@ -3834,8 +3843,9 @@ def candidate_metadata_refresh_remaining(
 def _prepare_missing_candidate_metadata_inputs(
     reference_time: datetime,
 ) -> tuple[int, list[dict], list[dict]]:
-    normalize_stored_candidate_subjects()
+    normalized_subjects = normalize_stored_candidate_subjects()
     normalized_catalog_dates = normalize_stored_candidate_catalog_dates()
+    normalized_stored = normalized_subjects + normalized_catalog_dates
 
     candidates = rows(
         "SELECT c.id,c.title,c.author,c.description,c.cover_url,c.source_url,c.release_date,c.date_kind,c.genres,"
@@ -3877,7 +3887,7 @@ def _prepare_missing_candidate_metadata_inputs(
         ),
     )
     if not candidates:
-        return normalized_catalog_dates, [], []
+        return normalized_stored, [], []
     inputs = []
     for candidate in candidates:
         item = {**candidate, "genres": _stored_genre_values(candidate.get("genres"))}
@@ -3896,7 +3906,7 @@ def _prepare_missing_candidate_metadata_inputs(
             item["_expected_provider_id"] = candidate.get("_legacy_metadata_provider_id") or ""
             item["_prefer_catalog_synopsis"] = True
         inputs.append(item)
-    return normalized_catalog_dates, candidates, inputs
+    return normalized_stored, candidates, inputs
 
 
 def _persist_missing_candidate_metadata(
