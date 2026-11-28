@@ -62,6 +62,11 @@
     createMarkReadSubmit,
   } from "#lib/reader-form-actions.js";
   import { tokenForView } from "#lib/api-token-ui.js";
+  import {
+    createCatalogQualityPoller,
+    DEFAULT_CATALOG_QUALITY,
+    type CatalogQuality,
+  } from "#lib/catalog-quality.js";
   import { payloadErrorMessage } from "#lib/client-errors.js";
   import {
     canRunDigestNow,
@@ -265,6 +270,9 @@
     Boolean(data.decisions_has_more),
   );
   let previousDataHistory: (typeof data.history) | null = null;
+  let previousDataCatalogQuality: CatalogQuality | null | undefined = untrack(
+    () => data.catalogQuality,
+  );
   let previousProfileId: string | undefined = untrack(
     () => data.user?.profile_id,
   );
@@ -360,6 +368,8 @@
   let llmProviderOverride = $state<string | null>(null);
   let llmApiUrlOverride = $state<string | null>(null);
   let llmModelOverride = $state<string | null>(null);
+  let catalogQualityOverride = $state<CatalogQuality | null>(null);
+  let catalogQualityPollStopped = $state(false);
   let revokedApiTokenIds = $state(new Set<number>());
   let bookStatusOverrides = $state<Record<number, string>>({});
   let profileHeaders = $derived({ "x-bookward-profile": data.user?.profile_id ?? "" });
@@ -751,29 +761,10 @@
   const llmApiUrl = $derived(llmApiUrlOverride ?? llmRerank.api_url);
   const llmModel = $derived(llmModelOverride ?? llmRerank.model);
   const catalogQuality = $derived(
-    data.catalogQuality ?? {
-      statuses: [],
-      identifiers: { total: 0, with_isbn13: 0, with_catalog_match: 0 },
-      flags: {},
-      version: "",
-      audit: {
-        status: "idle" as const,
-        active: false,
-        mode: "incremental" as const,
-        last_mode: null,
-        batch_size: 50,
-        subbatch_size: 10,
-        remaining: 0,
-        progress: 0,
-        started_at: null,
-        completed_at: null,
-        job_id: null,
-        last_error: null,
-        can_retry: false,
-      },
-    },
+    catalogQualityOverride ?? data.catalogQuality ?? DEFAULT_CATALOG_QUALITY,
   );
   const catalogAudit = $derived(catalogQuality.audit);
+  const isCatalogAuditActive = $derived(catalogAudit.active);
   const catalogStatusCounts = $derived.by(() => {
     const counts: Record<string, number> = {};
     for (const item of catalogQuality.statuses) {
@@ -803,13 +794,30 @@
             ? "Catalog audit has books due."
             : "Catalog audit up to date.",
   );
+  const catalogQualityPoller = createCatalogQualityPoller({
+    getProfileHeaders: () => profileHeaders,
+    onUpdate: (next) => {
+      catalogQualityOverride = next;
+    },
+    onResetOverride: () => {
+      catalogQualityOverride = null;
+      catalogQualityPollStopped = false;
+    },
+    onStop: () => {
+      catalogQualityPollStopped = true;
+    },
+    onInvalidate: () => invalidateAll(),
+  });
   $effect(() => {
     if (typeof window === "undefined") return;
-    if (activeView !== "settings" || !catalogAudit.active) return;
-    const timer = window.setInterval(() => {
-      void invalidateAll();
-    }, 4000);
-    return () => window.clearInterval(timer);
+    if (
+      activeView !== "settings" ||
+      !isCatalogAuditActive ||
+      catalogQualityPollStopped
+    ) {
+      return;
+    }
+    return catalogQualityPoller.start();
   });
   const filteredLlmProviders = $derived.by(() => {
     const q = llmProviderSearch.trim().toLowerCase();
@@ -1466,6 +1474,9 @@
     return ({ formData, submitter }) => {
       if (submitter instanceof HTMLButtonElement && submitter.name && !formData.has(submitter.name)) {
         formData.set(submitter.name, submitter.value);
+      }
+      if (key.startsWith("catalog-audit-")) {
+        catalogQualityPoller.abortInFlight();
       }
       withPending(key, true);
       let change: OptimisticChange | void;
@@ -2663,8 +2674,16 @@
     const nextProfileId = data.user?.profile_id;
     if (previousProfileId === nextProfileId) return;
     previousProfileId = nextProfileId;
+    catalogQualityPoller.reset();
     resetClientPagination();
     resetReadingHistory();
+  });
+
+  $effect(() => {
+    const nextCatalogQuality = data.catalogQuality;
+    if (previousDataCatalogQuality === nextCatalogQuality) return;
+    previousDataCatalogQuality = nextCatalogQuality;
+    catalogQualityPoller.reset();
   });
 
   $effect(() => {
@@ -3138,6 +3157,7 @@
       if (decisionQueryDebounceTimer) clearTimeout(decisionQueryDebounceTimer);
       discoverFilterAbortController?.abort();
       decisionQueryAbortController?.abort();
+      catalogQualityPoller.stop();
       void telemetry.flush({ beacon: true });
       telemetry.destroy();
       window.removeEventListener("popstate", onPopState);

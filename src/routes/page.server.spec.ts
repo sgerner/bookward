@@ -2444,6 +2444,219 @@ describe("page actions", () => {
       last_error: "Catalog provider timed out",
       can_retry: true,
     });
+
+    const failingQualityFetch = vi.fn().mockImplementation((input: string) => {
+      if (input.includes("/api/candidates/quality")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ detail: "quality unavailable" }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(overview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", failingQualityFetch);
+
+    const fallbackResult = (await load({
+      url: new URL("http://afterword.test/?view=settings"),
+      locals: { user: null },
+    } as never)) as {
+      catalogQuality: {
+        statuses: unknown[];
+        identifiers: { total: number; with_isbn13: number; with_catalog_match: number };
+        audit: { status: string; active: boolean; remaining: number; can_retry: boolean };
+      };
+    };
+    expect(fallbackResult.catalogQuality).toMatchObject({
+      statuses: [],
+      identifiers: { total: 0, with_isbn13: 0, with_catalog_match: 0 },
+      audit: {
+        status: "idle",
+        active: false,
+        remaining: 0,
+        can_retry: false,
+      },
+    });
+  });
+
+  it("resets stale client polling overrides on catalog audit actions and revalidates load once on completion", async () => {
+    vi.useFakeTimers();
+    const { createCatalogQualityPoller } = await import("#lib/catalog-quality.js");
+    const overview = {
+      recommendations: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+    let overviewCalls = 0;
+    let currentQuality = {
+      statuses: [{ quality_status: "accepted", count: 50 }],
+      identifiers: { total: 100, with_isbn13: 50, with_catalog_match: 50 },
+      flags: {},
+      version: "candidate-quality-v4",
+      audit: {
+        status: "running",
+        active: true,
+        mode: "incremental",
+        last_mode: "incremental",
+        batch_size: 50,
+        subbatch_size: 10,
+        remaining: 50,
+        progress: 0.5,
+        started_at: "2026-11-28 21:00:00.000000",
+        completed_at: null,
+        job_id: "job-inc-1",
+        last_error: null,
+        can_retry: false,
+      },
+    };
+
+    const serverFetch = vi.fn().mockImplementation((input: string) => {
+      if (input.includes("/api/overview")) {
+        overviewCalls += 1;
+        return Promise.resolve(
+          new Response(JSON.stringify(overview), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
+      if (input.includes("/api/candidates/audit")) {
+        currentQuality = {
+          ...currentQuality,
+          audit: {
+            ...currentQuality.audit,
+            mode: "full",
+            last_mode: "full",
+            remaining: 100,
+            progress: 0,
+            job_id: "job-full-2",
+          },
+        };
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ job_id: "job-full-2", mode: "full", remaining: 100 }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      if (input.includes("/api/jobs/")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ status: "running", error: null, result: null }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      if (input.includes("/api/candidates/quality")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(currentQuality), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", serverFetch);
+
+    let serverData = (await load({
+      url: new URL("http://afterword.test/?view=settings"),
+      locals: { user: { profile_id: "profile-1" } },
+    } as never)) as { catalogQuality: typeof currentQuality };
+    expect(overviewCalls).toBe(1);
+
+    let catalogQualityOverride = null as typeof currentQuality | null;
+    let pollTick = 0;
+    const poller = createCatalogQualityPoller({
+      fetchImpl: async () => {
+        pollTick += 1;
+        const active = pollTick < 3;
+        currentQuality = {
+          ...currentQuality,
+          statuses: [{ quality_status: "accepted", count: 50 + pollTick * 25 }],
+          audit: {
+            ...currentQuality.audit,
+            status: active ? "running" : "complete",
+            active,
+            remaining: active ? 100 - pollTick * 50 : 0,
+            progress: active ? pollTick / 3 : 1,
+          },
+        };
+        return new Response(JSON.stringify(currentQuality), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      getProfileHeaders: () => ({ "x-bookward-profile": "profile-1" }),
+      onUpdate: (next) => {
+        catalogQualityOverride = next as typeof currentQuality;
+      },
+      onResetOverride: () => {
+        catalogQualityOverride = null;
+      },
+      onInvalidate: async () => {
+        serverData = (await load({
+          url: new URL("http://afterword.test/?view=settings"),
+          locals: { user: { profile_id: "profile-1" } },
+        } as never)) as { catalogQuality: typeof currentQuality };
+        poller.reset();
+      },
+    });
+
+    const cleanup = poller.start();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(catalogQualityOverride?.audit.remaining).toBe(50);
+    expect(overviewCalls).toBe(1);
+
+    // Submitting auditCatalog updates server data and resets the client override.
+    const form = new FormData();
+    form.set("mode", "full");
+    const actionPending = actions.auditCatalog!({
+      request: new Request("http://afterword.test", { method: "POST", body: form }),
+    } as never);
+    await vi.advanceTimersByTimeAsync(2 * 250);
+    await actionPending;
+    serverData = (await load({
+      url: new URL("http://afterword.test/?view=settings"),
+      locals: { user: { profile_id: "profile-1" } },
+    } as never)) as { catalogQuality: typeof currentQuality };
+    poller.reset();
+    expect(catalogQualityOverride).toBeNull();
+    expect(serverData.catalogQuality.audit.mode).toBe("full");
+    expect(overviewCalls).toBe(2);
+
+    // Active poll tick 2 does not call /api/overview; tick 3 completes and revalidates load once.
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(overviewCalls).toBe(2);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(overviewCalls).toBe(3);
+    expect(serverData.catalogQuality.audit.active).toBe(false);
+
+    // Subsequent intervals after completion make zero additional /api/overview calls.
+    await vi.advanceTimersByTimeAsync(12000);
+    expect(overviewCalls).toBe(3);
+    cleanup();
   });
 
   it("queues incremental, full, and retried catalog audits through the engine", async () => {
