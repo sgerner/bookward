@@ -307,6 +307,51 @@ describe("status message formatters", () => {
         discoverHasMore: false,
       }),
     ).toBe("No passed books.");
+
+    // When Discover page triage empties the visible slice while more pages exist,
+    // never announce a false empty state.
+    expect(
+      formatRecommendationStatus({
+        view: "discover",
+        visibleCount: 0,
+        matchedCount: 0,
+        shortlistTotalCount: 0,
+        totalDecisionCount: 0,
+        hasActiveFilter: false,
+        decisionFilter: "all",
+        digestVisible: false,
+        discoverHasMore: true,
+        loading: true,
+      }),
+    ).toBe("Loading more recommendations…");
+
+    expect(
+      formatRecommendationStatus({
+        view: "discover",
+        visibleCount: 0,
+        matchedCount: 0,
+        shortlistTotalCount: 0,
+        totalDecisionCount: 0,
+        hasActiveFilter: false,
+        decisionFilter: "all",
+        digestVisible: false,
+        discoverHasMore: true,
+      }),
+    ).toBe("More recommendations available.");
+
+    expect(
+      formatRecommendationStatus({
+        view: "discover",
+        visibleCount: 0,
+        matchedCount: 0,
+        shortlistTotalCount: 0,
+        totalDecisionCount: 0,
+        hasActiveFilter: true,
+        decisionFilter: "all",
+        digestVisible: false,
+        discoverHasMore: true,
+      }),
+    ).toBe("More matching recommendations available.");
   });
 
   it("formats Reading History loading, counts, and filtered zero-match states", () => {

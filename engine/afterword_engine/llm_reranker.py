@@ -42,6 +42,7 @@ _RERANK_CACHE_LOCK = threading.Lock()
 _RERANK_CACHE_BY_PROFILE: OrderedDict[
     str, OrderedDict[str, tuple[float, str, list[dict[str, Any]]]]
 ] = OrderedDict()
+_RERANK_CACHE_CONTEXT: dict[tuple[str, str], str] = {}
 
 
 def _parse_datetime(value: object) -> datetime | None:
@@ -731,6 +732,59 @@ def _build_cache_key(
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _build_context_key(
+    *,
+    profile_scope: str,
+    url: str,
+    model: str,
+    top_k: int,
+    max_delta: float,
+    reads: Sequence[Mapping[str, Any]],
+    interaction_events: Sequence[Mapping[str, Any]] | None,
+) -> str:
+    reads_fp = [
+        (
+            str(r.get("title") or ""),
+            str(r.get("author") or ""),
+            _safe_float(r.get("rating")),
+            str(r.get("read_at") or ""),
+        )
+        for r in reads
+        if isinstance(r, Mapping)
+    ]
+    active_fp = [
+        (
+            d["cid"],
+            d["event_type"],
+            d["value"],
+            d["title"],
+            d["author"],
+        )
+        for d in _resolve_active_discovery_decisions(interaction_events)
+    ]
+    material = {
+        "profile_scope": profile_scope,
+        "url": url,
+        "model": model,
+        "top_k": int(top_k),
+        "max_delta": round(float(max_delta), 4),
+        "reads": reads_fp,
+        "feedback": active_fp,
+    }
+    encoded = json.dumps(material, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _prune_profile_cache_locked(now: float, keep_scope: str | None = None) -> None:
+    for scope in list(_RERANK_CACHE_BY_PROFILE.keys()):
+        bucket = _RERANK_CACHE_BY_PROFILE[scope]
+        for key in [k for k, (exp, _kd, _it) in bucket.items() if exp <= now]:
+            del bucket[key]
+            _RERANK_CACHE_CONTEXT.pop((scope, key), None)
+        if not bucket and scope != keep_scope:
+            del _RERANK_CACHE_BY_PROFILE[scope]
+
+
 def _cache_get(
     profile_scope: str,
     cache_key: str,
@@ -740,9 +794,9 @@ def _cache_get(
         bucket = _RERANK_CACHE_BY_PROFILE.get(profile_scope)
         if bucket is None:
             return None
-        expired = [k for k, (exp, _kind, _items) in bucket.items() if exp <= now]
-        for k in expired:
+        for k in [key for key, (exp, _kind, _items) in bucket.items() if exp <= now]:
             del bucket[k]
+            _RERANK_CACHE_CONTEXT.pop((profile_scope, k), None)
         entry = bucket.get(cache_key)
         if entry is None:
             if not bucket:
@@ -754,12 +808,44 @@ def _cache_get(
         return kind, [dict(item) for item in items]
 
 
+def _cache_get_by_context(
+    profile_scope: str,
+    context_key: str,
+) -> tuple[str, list[dict[str, Any]]] | None:
+    now = time.monotonic()
+    with _RERANK_CACHE_LOCK:
+        bucket = _RERANK_CACHE_BY_PROFILE.get(profile_scope)
+        if bucket is None:
+            return None
+        for k in [key for key, (exp, _kind, _items) in bucket.items() if exp <= now]:
+            del bucket[k]
+            _RERANK_CACHE_CONTEXT.pop((profile_scope, k), None)
+        if not bucket:
+            del _RERANK_CACHE_BY_PROFILE[profile_scope]
+            return None
+        matched_key = next(
+            (
+                key
+                for key in reversed(list(bucket.keys()))
+                if _RERANK_CACHE_CONTEXT.get((profile_scope, key)) == context_key
+            ),
+            None,
+        )
+        if matched_key is None:
+            return None
+        _expires_at, kind, items = bucket[matched_key]
+        bucket.move_to_end(matched_key)
+        _RERANK_CACHE_BY_PROFILE.move_to_end(profile_scope)
+        return kind, [dict(item) for item in items]
+
+
 def _cache_put(
     profile_scope: str,
     cache_key: str,
     kind: str,
     items: Sequence[Mapping[str, Any]],
     *,
+    context_key: str = "",
     ttl_seconds: float = CACHE_TTL_SECONDS,
 ) -> None:
     if ttl_seconds <= 0:
@@ -767,27 +853,43 @@ def _cache_put(
     now = time.monotonic()
     stored_items = [dict(item) for item in items if isinstance(item, Mapping)]
     with _RERANK_CACHE_LOCK:
-        # Prune empty/expired buckets before enforcing profile cap.
-        for scope in list(_RERANK_CACHE_BY_PROFILE.keys()):
-            b = _RERANK_CACHE_BY_PROFILE[scope]
-            for k in [key for key, (exp, _kd, _it) in b.items() if exp <= now]:
-                del b[k]
-            if not b and scope != profile_scope:
-                del _RERANK_CACHE_BY_PROFILE[scope]
+        _prune_profile_cache_locked(now, keep_scope=profile_scope)
 
         bucket = _RERANK_CACHE_BY_PROFILE.get(profile_scope)
         if bucket is None:
             while len(_RERANK_CACHE_BY_PROFILE) >= MAX_CACHED_PROFILES:
-                _RERANK_CACHE_BY_PROFILE.popitem(last=False)
+                evicted_scope, evicted_bucket = _RERANK_CACHE_BY_PROFILE.popitem(last=False)
+                for evicted_key in evicted_bucket:
+                    _RERANK_CACHE_CONTEXT.pop((evicted_scope, evicted_key), None)
             bucket = OrderedDict()
             _RERANK_CACHE_BY_PROFILE[profile_scope] = bucket
         else:
             _RERANK_CACHE_BY_PROFILE.move_to_end(profile_scope)
 
         bucket[cache_key] = (now + ttl_seconds, kind, stored_items)
+        if context_key:
+            _RERANK_CACHE_CONTEXT[(profile_scope, cache_key)] = context_key
         bucket.move_to_end(cache_key)
         while len(bucket) > MAX_CACHE_ENTRIES_PER_PROFILE:
-            bucket.popitem(last=False)
+            evicted_key, _ = bucket.popitem(last=False)
+            _RERANK_CACHE_CONTEXT.pop((profile_scope, evicted_key), None)
+
+
+def has_cached_llm_rerank(profile_id: str | None = None) -> bool:
+    """Return True if the profile currently has at least one live cached LLM adjustment entry."""
+    scope = _profile_cache_scope(profile_id)
+    now = time.monotonic()
+    with _RERANK_CACHE_LOCK:
+        bucket = _RERANK_CACHE_BY_PROFILE.get(scope)
+        if bucket is None:
+            return False
+        for k in [key for key, (exp, _kd, _it) in bucket.items() if exp <= now]:
+            del bucket[k]
+            _RERANK_CACHE_CONTEXT.pop((scope, k), None)
+        if not bucket:
+            del _RERANK_CACHE_BY_PROFILE[scope]
+            return False
+        return True
 
 
 def clear_llm_rerank_cache(profile_id: str | None = None) -> None:
@@ -795,8 +897,13 @@ def clear_llm_rerank_cache(profile_id: str | None = None) -> None:
     with _RERANK_CACHE_LOCK:
         if profile_id is None:
             _RERANK_CACHE_BY_PROFILE.clear()
+            _RERANK_CACHE_CONTEXT.clear()
         else:
-            _RERANK_CACHE_BY_PROFILE.pop(_profile_cache_scope(profile_id), None)
+            scope = _profile_cache_scope(profile_id)
+            evicted = _RERANK_CACHE_BY_PROFILE.pop(scope, None)
+            if evicted is not None:
+                for key in evicted:
+                    _RERANK_CACHE_CONTEXT.pop((scope, key), None)
 
 
 def _url_origin(url: str) -> tuple[str, str, int]:
@@ -907,6 +1014,15 @@ def rerank_with_llm_sync(
             }
 
         scope = _profile_cache_scope(profile_id)
+        context_key = _build_context_key(
+            profile_scope=scope,
+            url=url,
+            model=chosen_model,
+            top_k=k,
+            max_delta=delta,
+            reads=reads,
+            interaction_events=interaction_events,
+        )
         cache_key = _build_cache_key(
             profile_scope=scope,
             url=url,
@@ -984,11 +1100,110 @@ def rerank_with_llm_sync(
                 cached=False,
             )
             if diag.get("applied"):
-                _cache_put(scope, cache_key, kind, payload_items)
+                _cache_put(
+                    scope,
+                    cache_key,
+                    kind,
+                    payload_items,
+                    context_key=context_key,
+                )
             return reranked, diag
     except Exception as exc:
         LOGGER.warning(
             "LLM reranker failed; falling back to base order: %s",
+            safe_error_message(exc),
+        )
+        return [dict(c) for c in safe_candidates], {"applied": False, "reason": "fallback"}
+
+
+def apply_cached_llm_rerank(
+    reads: Sequence[dict[str, Any]],
+    candidates: Sequence[dict[str, Any]],
+    *,
+    interaction_events: Sequence[dict[str, Any]] | None = None,
+    profile_id: str | None = None,
+    api_url: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+    top_k: int | None = None,
+    max_delta: float | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Apply cached profile LLM adjustments to ``candidates`` with zero outbound HTTP calls."""
+    safe_candidates = [dict(c) for c in candidates]
+    try:
+        if api_key is None:
+            resolved_url, key = resolve_llm_rerank_credentials(api_url, None)
+        else:
+            resolved_url = (
+                api_url.strip()
+                if api_url is not None and api_url.strip()
+                else (settings.llm_rerank_api_url or "").strip()
+            )
+            key = api_key.strip()
+        url = _normalize_chat_url(resolved_url)
+        chosen_model = (model if model is not None else settings.llm_rerank_model).strip()
+        k = top_k if top_k is not None else settings.llm_rerank_top_k
+        delta = max_delta if max_delta is not None else settings.llm_rerank_max_delta
+
+        if not key or not url or not chosen_model or len(safe_candidates) < 2:
+            return safe_candidates, {"applied": False, "reason": "not_configured"}
+
+        scope = _profile_cache_scope(profile_id)
+        if not has_cached_llm_rerank(profile_id):
+            return safe_candidates, {"applied": False, "reason": "cache_miss"}
+
+        messages, _payload, evidence_count = _build_rerank_prompt_data(
+            reads,
+            safe_candidates,
+            interaction_events=interaction_events,
+            top_k=k,
+            max_delta=delta,
+        )
+        if evidence_count == 0:
+            return safe_candidates, {
+                "applied": False,
+                "adjusted_count": 0,
+                "reason": "insufficient_evidence",
+            }
+
+        cache_key = _build_cache_key(
+            profile_scope=scope,
+            url=url,
+            model=chosen_model,
+            top_k=k,
+            max_delta=delta,
+            messages=messages,
+            candidates=safe_candidates,
+            reads=reads,
+            interaction_events=interaction_events,
+        )
+        cached_hit = _cache_get(scope, cache_key)
+        if cached_hit is None:
+            context_key = _build_context_key(
+                profile_scope=scope,
+                url=url,
+                model=chosen_model,
+                top_k=k,
+                max_delta=delta,
+                reads=reads,
+                interaction_events=interaction_events,
+            )
+            cached_hit = _cache_get_by_context(scope, context_key)
+        if cached_hit is None:
+            return safe_candidates, {"applied": False, "reason": "cache_miss"}
+
+        kind, payload_items = cached_hit
+        return _apply_parsed_payload(
+            safe_candidates,
+            kind,
+            payload_items,
+            top_k=k,
+            max_delta=delta,
+            cached=True,
+        )
+    except Exception as exc:
+        LOGGER.warning(
+            "Cached LLM rerank lookup failed; falling back to base order: %s",
             safe_error_message(exc),
         )
         return [dict(c) for c in safe_candidates], {"applied": False, "reason": "fallback"}

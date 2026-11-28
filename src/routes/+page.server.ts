@@ -260,7 +260,7 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   const books = overview.recommendations.map((book) =>
     toPageBook({
       ...book,
-      recommendation_run_id: runId,
+      recommendation_run_id: book.status === "recommended" ? runId : "",
     }),
   );
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));

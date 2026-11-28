@@ -203,4 +203,54 @@ describe("recommendation card presentation", () => {
     expect(body).toContain("Why Bookward suggested this");
     expect(body).not.toContain("Book summary");
   });
+
+  it("renders hidden run_id inputs only on Discover cards and omits them on Shortlist and History cards", () => {
+    mockedView = "discover";
+    const discoverRender = render(Page, {
+      props: { data: basePageData() as never, form: null },
+    });
+    expect(discoverRender.body).toContain('name="run_id" value="run-abc"');
+
+    mockedView = "saved";
+    const shortlistRender = render(Page, {
+      props: {
+        data: basePageData({
+          books: [
+            sampleBook({
+              id: 301,
+              title: "Shortlisted Book",
+              status: "saved",
+              recommendation_run_id: "",
+            }),
+          ],
+        }) as never,
+        form: null,
+      },
+    });
+    expect(shortlistRender.body).toContain("Shortlisted Book");
+    expect(shortlistRender.body).not.toContain('name="run_id"');
+
+    mockedView = "decisions";
+    const historyRender = render(Page, {
+      props: { data: basePageData() as never, form: null },
+    });
+    expect(historyRender.body).toContain("Passed Book");
+    expect(historyRender.body).not.toContain('name="run_id"');
+  });
+
+  it("renders remaining-pages copy instead of No recommendations yet when Discover slice is empty but has_more is true", () => {
+    mockedView = "discover";
+    const { body } = render(Page, {
+      props: {
+        data: basePageData({
+          books: [],
+          recommendations_has_more: true,
+        }) as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain("More recommendations available");
+    expect(body).not.toContain("No recommendations yet");
+  });
 });

@@ -2444,3 +2444,173 @@ def test_storygraph_csv_import_attributes_dated_fractional_rating_outcomes(datab
     assert event["occurred_at"] == "2099/01/10"
     assert outcome["label"] == 1.0
     assert outcome["label_kind"] == "rating_positive"
+
+
+def test_overview_scopes_impressions_to_discover_and_read_attribution_prefers_discover_impression(
+    database,
+):
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM reads")
+
+        seeded_specs = [
+            ("Discover Rank One", "Author One", 96.0, "recommended"),
+            ("Discover Rank Two", "Author Two", 94.0, "recommended"),
+            ("Discover Rank Three", "Author Three", 92.0, "recommended"),
+            ("Already Shortlisted", "Saved Writer", 95.0, "saved"),
+            ("Already Imported", "Imported Writer", 93.0, "imported"),
+        ]
+        ids_by_title: dict[str, int] = {}
+        for idx, (title, author, score, status) in enumerate(seeded_specs, start=1):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,?,?,?)",
+                (title, author, score, status, source_id, f"disc-scope-{idx}"),
+            ).lastrowid
+            ids_by_title[title] = int(cid)
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score) "
+                "VALUES(?, 'accepted', 0.95)",
+                (cid,),
+            )
+
+    headers = authenticated_headers()
+    with TestClient(app, headers=headers) as client:
+        # 1. Overview includes saved/imported for Shortlist hydration, sets recommendation_run_id ONLY on
+        #    active 'recommended' items, and logs impressions ONLY for those 3 Discover items (ranks 1..3).
+        ov_res = client.get("/api/overview", params={"recommendation_limit": 24})
+        assert ov_res.status_code == 200
+        ov = ov_res.json()
+        discover_run_id = ov["recommendation_run_id"]
+        assert discover_run_id
+
+        rec_by_title = {item["title"]: item for item in ov["recommendations"]}
+        assert rec_by_title["Discover Rank One"]["recommendation_run_id"] == discover_run_id
+        assert rec_by_title["Discover Rank Two"]["recommendation_run_id"] == discover_run_id
+        assert rec_by_title["Discover Rank Three"]["recommendation_run_id"] == discover_run_id
+        assert rec_by_title["Already Shortlisted"]["recommendation_run_id"] == ""
+        assert rec_by_title["Already Imported"]["recommendation_run_id"] == ""
+
+        logged_impressions = rows(
+            "SELECT candidate_id, rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
+            (discover_run_id,),
+        )
+        assert [(imp["candidate_id"], imp["rank"]) for imp in logged_impressions] == [
+            (ids_by_title["Discover Rank One"], 1),
+            (ids_by_title["Discover Rank Two"], 2),
+            (ids_by_title["Discover Rank Three"], 3),
+        ]
+
+        # 2. Save "Discover Rank Three" (rank 3) to Shortlist, then insert a newer legacy non-discovery
+        #    impression row (surface='recommendations', metadata.status='saved', rank=1, with visible_at set)
+        #    to ensure read outcome attribution still prefers the Discover impression at rank 3!
+        target_cid = ids_by_title["Discover Rank Three"]
+        _set_candidate_exposure_time(target_cid, discover_run_id, "2026-03-01T10:00:00+00:00")
+        discover_imp_id = row(
+            "SELECT id FROM recommendation_impressions WHERE run_id=? AND candidate_id=?",
+            (discover_run_id, target_cid),
+        )["id"]
+
+        save_res = client.post(
+            f"/api/recommendations/{target_cid}/feedback",
+            json={"action": "save", "run_id": discover_run_id},
+        )
+        assert save_res.status_code == 200
+
+        non_discover_run_id = "legacy-saved-view-run"
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,metadata,created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    non_discover_run_id,
+                    "legacy",
+                    "legacy-v1",
+                    1,
+                    json.dumps({"status": "saved", "limit": 8}),
+                    "2026-03-05T12:00:00+00:00",
+                ),
+            )
+            con.execute(
+                "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,propensity,score,presented_at,visible_at) "
+                "VALUES(?,?,1,1.0,92.0,?,?)",
+                (
+                    non_discover_run_id,
+                    target_cid,
+                    "2026-03-05T12:00:00+00:00",
+                    "2026-03-05T12:01:00+00:00",
+                ),
+            )
+
+        # 3. Mark Read with 5 stars from Shortlist -> attributes rating_positive to Discover impression (rank 3)!
+        mark_res = client.post(
+            f"/api/recommendations/{target_cid}/read",
+            json={"rating": 5},
+        )
+        assert mark_res.status_code == 200
+        read_id = mark_res.json()["read_id"]
+        read_event = row(
+            "SELECT id, run_id, value FROM recommendation_events WHERE candidate_id=? AND event_type='read'",
+            (target_cid,),
+        )
+        assert read_event["run_id"] == discover_run_id
+        assert read_event["value"] == 5.0
+
+        outcome = row(
+            "SELECT impression_id, label, label_kind FROM recommendation_outcomes WHERE event_id=?",
+            (read_event["id"],),
+        )
+        assert outcome == {
+            "impression_id": discover_imp_id,
+            "label": 1.0,
+            "label_kind": "rating_positive",
+        }
+        linked_imp = row(
+            "SELECT run_id, rank FROM recommendation_impressions WHERE id=?",
+            (outcome["impression_id"],),
+        )
+        assert linked_imp == {"run_id": discover_run_id, "rank": 3}
+
+    # 4. Also verify batch attribute_read_outcomes() on a CSV/manual read row prefers Discover over non-discovery!
+    second_cid = ids_by_title["Discover Rank Two"]
+    _set_candidate_exposure_time(second_cid, discover_run_id, "2026-03-01T10:00:00+00:00")
+    second_discover_imp_id = row(
+        "SELECT id FROM recommendation_impressions WHERE run_id=? AND candidate_id=?",
+        (discover_run_id, second_cid),
+    )["id"]
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,metadata,created_at) "
+            "VALUES('legacy-decisions-run','legacy','legacy-v1',1,?,'2026-03-06T12:00:00+00:00')",
+            (json.dumps({"status": "decisions"}),),
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,propensity,score,presented_at,visible_at) "
+            "VALUES('legacy-decisions-run',?,1,1.0,94.0,'2026-03-06T12:00:00+00:00','2026-03-06T12:01:00+00:00')",
+            (second_cid,),
+        )
+        batch_read_id = con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+            ("Discover Rank Two", "Author Two", 5, "2026-03-10", "goodreads_csv"),
+        ).lastrowid
+
+    summary = attribute_read_outcomes()
+    assert summary["reads_attributed"] >= 1
+    batch_event = row(
+        "SELECT id, run_id FROM recommendation_events WHERE event_key=?",
+        (f"read:{int(batch_read_id):08d}",),
+    )
+    assert batch_event["run_id"] == discover_run_id
+    batch_outcome = row(
+        "SELECT impression_id, label, label_kind FROM recommendation_outcomes WHERE event_id=?",
+        (batch_event["id"],),
+    )
+    assert batch_outcome == {
+        "impression_id": second_discover_imp_id,
+        "label": 1.0,
+        "label_kind": "rating_positive",
+    }

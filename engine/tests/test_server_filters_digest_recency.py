@@ -420,3 +420,285 @@ def test_decision_archive_orders_newest_active_decision_first_and_filters_by_sta
             params={"status": "decisions", "search": "gamma writer", "limit": 10},
         ).json()
         assert [item["id"] for item in searched_decisions] == [low_score_id]
+
+
+def test_genre_filter_runs_diversification_after_filtering_without_stale_global_swaps(
+    database,
+):
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        # Seed 3 high-scoring Space Opera books by one author so an unfiltered global pass
+        # would swap "High Fantasy Gem" (93.5) ahead of "Global Repeat 3" (94.0) with a variety note.
+        _seed_candidate(
+            con,
+            title="Higher Fantasy Leader",
+            author="Fantasy Leader Author",
+            score=96.0,
+            genres=["Fantasy"],
+        )
+        _seed_candidate(
+            con,
+            title="Global Repeat 1",
+            author="Global Repeat Author",
+            score=95.0,
+            genres=["Space Opera"],
+        )
+        _seed_candidate(
+            con,
+            title="Global Repeat 2",
+            author="Global Repeat Author",
+            score=94.5,
+            genres=["Space Opera"],
+        )
+        _seed_candidate(
+            con,
+            title="Global Repeat 3",
+            author="Global Repeat Author",
+            score=94.0,
+            genres=["Space Opera"],
+        )
+        _seed_candidate(
+            con,
+            title="High Fantasy Gem",
+            author="Distinct Fantasy Author",
+            score=93.5,
+            genres=["Fantasy"],
+        )
+        _seed_candidate(
+            con,
+            title="Lower Fantasy Tail",
+            author="Third Fantasy Author",
+            score=82.0,
+            genres=["Fantasy"],
+        )
+
+        # Seed a Cyberpunk subset where 3 books share one author and a distinct author sits within
+        # MAX_DISPLACEMENT=3 and MAX_SCORE_SACRIFICE=5.0 so filtered diversification swaps it in.
+        _seed_candidate(
+            con,
+            title="Cyber Repeat 1",
+            author="Cyber Prolific",
+            score=91.0,
+            genres=["Cyberpunk"],
+        )
+        _seed_candidate(
+            con,
+            title="Cyber Repeat 2",
+            author="Cyber Prolific",
+            score=90.5,
+            genres=["Cyberpunk"],
+        )
+        _seed_candidate(
+            con,
+            title="Cyber Repeat 3",
+            author="Cyber Prolific",
+            score=90.0,
+            genres=["Cyberpunk"],
+        )
+        _seed_candidate(
+            con,
+            title="Cyber Diverse Pick",
+            author="Distinct Cyber Author",
+            score=88.5,
+            genres=["Cyberpunk"],
+        )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # Unfiltered Discover swaps High Fantasy Gem ahead of Global Repeat 3 and attaches variety note.
+        unfiltered = client.get(
+            "/api/recommendations", params={"status": "recommended", "limit": 8}
+        )
+        assert unfiltered.status_code == 200
+        unfiltered_by_title = {item["title"]: item for item in unfiltered.json()}
+        assert any(
+            "Moved up for variety so one author does not crowd your top picks" in note
+            for note in unfiltered_by_title["High Fantasy Gem"]["explanation"]
+        )
+
+        # Filtering by Fantasy ranks strictly by score and omits variety notes when no filtered swap occurs.
+        fantasy_res = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "genre": "Fantasy", "limit": 8},
+        )
+        assert fantasy_res.status_code == 200
+        assert fantasy_res.headers.get("x-bookward-has-more") == "false"
+        fantasy_items = fantasy_res.json()
+        assert [item["title"] for item in fantasy_items] == [
+            "Higher Fantasy Leader",
+            "High Fantasy Gem",
+            "Lower Fantasy Tail",
+        ]
+        for item in fantasy_items:
+            assert all(
+                "Moved up for variety" not in note
+                for note in item["explanation"]
+            )
+
+        # Filtering by Cyberpunk runs bounded diversification on the filtered slate and attaches variety note.
+        cyber_res = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "genre": "Cyberpunk", "limit": 8},
+        )
+        assert cyber_res.status_code == 200
+        assert cyber_res.headers.get("x-bookward-has-more") == "false"
+        cyber_items = cyber_res.json()
+        assert [item["title"] for item in cyber_items] == [
+            "Cyber Repeat 1",
+            "Cyber Repeat 2",
+            "Cyber Diverse Pick",
+            "Cyber Repeat 3",
+        ]
+        assert sum(1 for item in cyber_items[:3] if item["author"] == "Cyber Prolific") == 2
+        assert any(
+            "Moved up for variety so one author does not crowd your top picks" in note
+            for note in cyber_items[2]["explanation"]
+        )
+
+
+def test_recommendations_header_pagination_and_offset_impression_ranks_across_private_and_v1_endpoints(
+    database,
+):
+    from afterword_engine.database import rows
+    from afterword_engine.evaluation import ips_ndcg_at_k, ips_precision_at_k, load_rows
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        for idx in range(1, 36):
+            _seed_candidate(
+                con,
+                title=f"Discover Slate {idx:02d}",
+                author=f"Distinct Author {idx:02d}",
+                score=float(100 - idx * 0.5),
+                genres=["Science Fiction"],
+                status="recommended",
+            )
+        _seed_candidate(
+            con,
+            title="Shortlisted Entry",
+            author="Saved Author",
+            score=91.0,
+            genres=["Fantasy"],
+            status="saved",
+        )
+        _seed_candidate(
+            con,
+            title="Imported Entry",
+            author="Imported Author",
+            score=90.0,
+            genres=["Fantasy"],
+            status="imported",
+        )
+
+    headers = authenticated_headers()
+    with TestClient(app, headers=headers) as client:
+        # Page 1 (offset=0, limit=8): exact 8 items, X-Bookward-Has-More: true, 8 impressions ranked 1..8.
+        page_one = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 8, "offset": 0},
+        )
+        assert page_one.status_code == 200
+        assert page_one.headers.get("x-bookward-has-more") == "true"
+        page_one_items = page_one.json()
+        assert isinstance(page_one_items, list)
+        assert len(page_one_items) == 8
+        run_page_one = page_one.headers.get("x-bookward-recommendation-run")
+        assert run_page_one
+        assert all(item["recommendation_run_id"] == run_page_one for item in page_one_items)
+
+        p1_impressions = rows(
+            "SELECT candidate_id, rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
+            (run_page_one,),
+        )
+        assert len(p1_impressions) == 8
+        assert [imp["rank"] for imp in p1_impressions] == list(range(1, 9))
+
+        # Page 4 (offset=24, limit=8): exact 8 items, X-Bookward-Has-More: true, 8 impressions ranked 25..32.
+        page_four = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 8, "offset": 24},
+        )
+        assert page_four.status_code == 200
+        assert page_four.headers.get("x-bookward-has-more") == "true"
+        page_four_items = page_four.json()
+        assert len(page_four_items) == 8
+        run_page_four = page_four.headers.get("x-bookward-recommendation-run")
+        assert run_page_four and run_page_four != run_page_one
+
+        p4_impressions = rows(
+            "SELECT candidate_id, rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
+            (run_page_four,),
+        )
+        assert len(p4_impressions) == 8
+        assert [imp["rank"] for imp in p4_impressions] == list(range(25, 33))
+        p4_archived = rows(
+            "SELECT candidate_id, rank FROM recommendation_evidence_exposures WHERE run_id=? ORDER BY rank",
+            (run_page_four,),
+        )
+        assert [exp["rank"] for exp in p4_archived] == list(range(25, 33))
+
+        # Verify evaluation.py computes positive IPS metrics at k=32 (and None/0 at k=8) for rank 26!
+        rank_26_candidate_id = int(page_four_items[1]["id"])
+        fb_res = client.post(
+            f"/api/recommendations/{rank_26_candidate_id}/feedback",
+            json={"action": "save", "run_id": run_page_four},
+        )
+        assert fb_res.status_code == 200
+        p4_eval_rows = [
+            item for item in load_rows(database) if item["run_id"] == run_page_four
+        ]
+        assert ips_precision_at_k(p4_eval_rows, 8) is None
+        assert (ips_precision_at_k(p4_eval_rows, 32) or 0.0) > 0.0
+        assert (ips_ndcg_at_k(p4_eval_rows, 32) or 0.0) > 0.0
+
+        # Terminal page (offset=32, limit=8): remaining 2 items (35 seeded - 1 saved above = 34), X-Bookward-Has-More: false.
+        last_page = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 8, "offset": 32},
+        )
+        assert last_page.status_code == 200
+        assert last_page.headers.get("x-bookward-has-more") == "false"
+        assert len(last_page.json()) == 2
+
+        # Non-discovery status ("saved") logs zero runs/impressions and omits run IDs.
+        runs_before_saved = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
+        saved_res = client.get(
+            "/api/recommendations",
+            params={"status": "saved", "limit": 8, "offset": 0},
+        )
+        assert saved_res.status_code == 200
+        assert saved_res.headers.get("x-bookward-has-more") == "false"
+        assert saved_res.headers.get("x-bookward-recommendation-run") is None
+        saved_items = saved_res.json()
+        assert len(saved_items) == 3
+        assert all(item["recommendation_run_id"] == "" for item in saved_items)
+        assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_before_saved
+
+        # Public /api/v1/recommendations preserves JSON array contract + X-Bookward-Has-More header.
+        tok_res = client.post("/api/settings/api-tokens", json={"name": "pagination-spec"})
+        assert tok_res.status_code == 200
+        api_token = tok_res.json()["token"]
+
+    with TestClient(app, headers={"Authorization": f"Bearer {api_token}"}) as v1_client:
+        v1_p1 = v1_client.get(
+            "/api/v1/recommendations",
+            params={"status": "recommended", "limit": 8, "offset": 0},
+        )
+        assert v1_p1.status_code == 200
+        assert v1_p1.headers.get("x-bookward-has-more") == "true"
+        assert v1_p1.headers.get("x-bookward-recommendation-run")
+        v1_items = v1_p1.json()
+        assert isinstance(v1_items, list)
+        assert len(v1_items) == 8
+
+        runs_before_v1_saved = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
+        v1_saved = v1_client.get(
+            "/api/v1/recommendations",
+            params={"status": "saved", "limit": 8, "offset": 0},
+        )
+        assert v1_saved.status_code == 200
+        assert v1_saved.headers.get("x-bookward-has-more") == "false"
+        assert v1_saved.headers.get("x-bookward-recommendation-run") is None
+        assert v1_saved.json()[0]["recommendation_run_id"] == ""
+        assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_before_v1_saved

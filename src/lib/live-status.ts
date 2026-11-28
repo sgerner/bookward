@@ -202,12 +202,20 @@ export function formatRecommendationStatus({
 }: RecommendationStatusInput): string {
   if (hasError) return "";
   if (loading) {
-    return view === "decisions"
-      ? "Loading past decisions…"
+    if (view === "decisions") {
+      return "Loading past decisions…";
+    }
+    return view === "discover" && discoverHasMore
+      ? "Loading more recommendations…"
       : "Searching recommendations…";
   }
 
-  if (matchedCount === 0) {
+  if (matchedCount === 0 || (view === "discover" && visibleCount === 0)) {
+    if (view === "discover" && discoverHasMore) {
+      return hasActiveFilter
+        ? "More matching recommendations available."
+        : "More recommendations available.";
+    }
     if (view === "saved" && shortlistTotalCount === 0) {
       return "Your shortlist is empty.";
     }

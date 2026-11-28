@@ -4,6 +4,7 @@ import {
 	EngineError,
 	engine,
 	engineStatus,
+	engineWithHeaders,
 	isEngineUnavailable,
 	sanitizeEngineMessage,
 	validateClientIpConfig
@@ -34,6 +35,27 @@ describe('private engine client', () => {
 		const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
 		const headers = new Headers(init.headers);
 		expect(headers.get('x-bookward-session')).toBe('server-session-token');
+	});
+
+	it('returns parsed JSON data alongside upstream response headers in engineWithHeaders', async () => {
+		const fetchMock = vi.fn().mockResolvedValue(
+			new Response(JSON.stringify([{ id: 7, title: 'Piranesi' }]), {
+				status: 200,
+				headers: {
+					'content-type': 'application/json',
+					'x-bookward-has-more': 'true',
+					'x-bookward-recommendation-run': 'run-42'
+				}
+			})
+		);
+		vi.stubGlobal('fetch', fetchMock);
+
+		const { data, headers } = await engineWithHeaders<Array<{ id: number; title: string }>>(
+			'/api/recommendations?status=recommended&limit=8'
+		);
+		expect(data).toEqual([{ id: 7, title: 'Piranesi' }]);
+		expect(headers.get('x-bookward-has-more')).toBe('true');
+		expect(headers.get('x-bookward-recommendation-run')).toBe('run-42');
 	});
 
 	it('classifies upstream connection failures as 503 EngineError without leaking low-level fetch details', async () => {

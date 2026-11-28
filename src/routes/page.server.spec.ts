@@ -2915,4 +2915,83 @@ describe("page actions", () => {
       "http://127.0.0.1:8000/api/sources/default/toggle",
     );
   });
+
+  it("attaches recommendation_run_id only to active Discover books and omits it on saved and imported shortlist items", async () => {
+    const overview = {
+      recommendation_run_id: "run-discover-only",
+      recommendations: [
+        {
+          id: 11,
+          title: "Active Discover Book",
+          author: "Writer A",
+          status: "recommended",
+          score: 91,
+          genres: ["Fantasy"],
+          explanation: ["Strong match"],
+        },
+        {
+          id: 12,
+          title: "Saved Shortlist Book",
+          author: "Writer B",
+          status: "saved",
+          score: 89,
+          genres: ["Fantasy"],
+          explanation: ["Saved earlier"],
+          recommendation_run_id: "stale-upstream-run",
+        },
+        {
+          id: 13,
+          title: "Librarr Imported Book",
+          author: "Writer C",
+          status: "imported",
+          score: 88,
+          genres: ["Science Fiction"],
+          explanation: ["Imported earlier"],
+          recommendation_run_id: "stale-upstream-run",
+        },
+      ],
+      decisions: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(
+        () =>
+          new Response(JSON.stringify(overview), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      ),
+    );
+
+    const result = (await load({
+      url: new URL("http://afterword.test/"),
+      locals: { user: null },
+    } as never)) as {
+      books: Array<{ id: number; status: string; recommendation_run_id: string }>;
+    };
+
+    expect(
+      result.books.map((b) => ({
+        id: b.id,
+        status: b.status,
+        recommendation_run_id: b.recommendation_run_id,
+      })),
+    ).toEqual([
+      { id: 11, status: "recommended", recommendation_run_id: "run-discover-only" },
+      { id: 12, status: "saved", recommendation_run_id: "" },
+      { id: 13, status: "imported", recommendation_run_id: "" },
+    ]);
+  });
 });

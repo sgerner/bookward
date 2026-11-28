@@ -1,5 +1,5 @@
 import type { RequestHandler } from "./$types";
-import { engineStatus, engine } from "#lib/server/engine.js";
+import { engineStatus, engineWithHeaders } from "#lib/server/engine.js";
 import { toPageBook, type Recommendation } from "#lib/server/recommendations.js";
 import { z } from "zod";
 
@@ -27,16 +27,18 @@ export const GET: RequestHandler = async ({ url }) => {
 
   const params = new URLSearchParams({
     status: parsed.data.status,
-    limit: String(parsed.data.limit + 1),
+    limit: String(parsed.data.limit),
     offset: String(parsed.data.offset),
   });
   if (parsed.data.search) params.set("search", parsed.data.search);
   if (parsed.data.genre) params.set("genre", parsed.data.genre);
   try {
-    const items = await engine<Recommendation[]>(`/api/recommendations?${params.toString()}`);
+    const { data: items, headers } = await engineWithHeaders<Recommendation[]>(
+      `/api/recommendations?${params.toString()}`,
+    );
     return Response.json({
-      items: items.slice(0, parsed.data.limit).map(toPageBook),
-      has_more: items.length > parsed.data.limit,
+      items: items.map(toPageBook),
+      has_more: headers.get("x-bookward-has-more")?.toLowerCase() === "true",
     });
   } catch (error) {
     return Response.json({ message: errorMessage(error) }, { status: engineStatus(error) });

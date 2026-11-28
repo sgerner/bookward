@@ -118,12 +118,58 @@ def _validate_value(value: float | None) -> float | None:
     return number
 
 
+NON_DISCOVERY_CANDIDATE_STATUSES = frozenset(
+    {"saved", "imported", "rejected", "maybe_later", "read"}
+)
+
+_DISCOVER_IMPRESSION_SQL = (
+    "CASE WHEN "
+    "COALESCE(("
+    "SELECT CASE WHEN json_valid(r.metadata) THEN json_extract(r.metadata, '$.status') END "
+    "FROM recommendation_runs r WHERE r.id = recommendation_impressions.run_id"
+    "), 'recommended') IN ('recommended', 'all') "
+    "AND COALESCE(("
+    "SELECT CASE WHEN json_valid(e.candidate_snapshot_json) "
+    "THEN json_extract(e.candidate_snapshot_json, '$.status') END "
+    "FROM recommendation_evidence_exposures e "
+    "WHERE e.run_id = recommendation_impressions.run_id "
+    "AND e.candidate_id = recommendation_impressions.candidate_id"
+    "), 'recommended') NOT IN ('saved', 'imported', 'rejected', 'maybe_later', 'read') "
+    "AND NOT ("
+    "COALESCE(("
+    "SELECT CASE WHEN json_valid(r.metadata) THEN json_extract(r.metadata, '$.status') END "
+    "FROM recommendation_runs r WHERE r.id = recommendation_impressions.run_id"
+    "), 'recommended') != 'recommended' "
+    "AND NOT EXISTS ("
+    "SELECT 1 FROM recommendation_evidence_exposures e "
+    "WHERE e.run_id = recommendation_impressions.run_id "
+    "AND e.candidate_id = recommendation_impressions.candidate_id"
+    ") "
+    "AND EXISTS ("
+    "SELECT 1 FROM recommendation_events pe "
+    "WHERE pe.candidate_id = recommendation_impressions.candidate_id "
+    "AND pe.event_type IN ('save', 'reject', 'maybe_later', 'librarr_import') "
+    "AND julianday(pe.occurred_at) < julianday(recommendation_impressions.presented_at) "
+    "AND NOT EXISTS ("
+    "SELECT 1 FROM recommendation_events re "
+    "WHERE re.candidate_id = recommendation_impressions.candidate_id "
+    "AND re.event_type = 'restore' "
+    "AND julianday(re.occurred_at) > julianday(pe.occurred_at) "
+    "AND julianday(re.occurred_at) <= julianday(recommendation_impressions.presented_at)"
+    ")"
+    ")"
+    ") "
+    "THEN 1 ELSE 0 END"
+)
+
+
 def create_recommendation_run(
     recommendations: Iterable[dict[str, Any]],
     *,
     session_id: str = "",
     status: str | None = None,
     limit: int | None = None,
+    offset: int = 0,
     ranking_metadata: dict[str, Any] | None = None,
     discovery_slate_metadata: dict[str, Any] | None = None,
     decision_evidence: dict[str, Any] | None = None,
@@ -136,11 +182,19 @@ def create_recommendation_run(
 
     if session_id:
         _validate_identifier(session_id, "session identifier")
-    items = list(recommendations)
+    items = [
+        item
+        for item in recommendations
+        if item.get("status") not in NON_DISCOVERY_CANDIDATE_STATUSES
+    ]
+    start_offset = max(0, int(offset))
+    start_rank = start_offset + 1
     run_id = str(uuid.uuid4())
-    metadata = {"status": status or "all"}
+    metadata: dict[str, Any] = {"status": status or "all"}
     if limit is not None:
         metadata["limit"] = int(limit)
+    if start_offset > 0:
+        metadata["offset"] = start_offset
     if ranking_metadata:
         metadata["interaction_learning"] = ranking_metadata
     if discovery_slate_metadata:
@@ -160,7 +214,7 @@ def create_recommendation_run(
                 now,
             ),
         )
-        for rank, item in enumerate(items, 1):
+        for rank, item in enumerate(items, start_rank):
             try:
                 propensity = float(item.get("propensity", 1.0))
             except (TypeError, ValueError) as exc:
@@ -179,6 +233,7 @@ def create_recommendation_run(
                 run_id=run_id,
                 recommendations=items,
                 presented_at=now,
+                offset=start_offset,
             )
             con.execute("RELEASE SAVEPOINT archive_served_exposures")
         except Exception:
@@ -259,9 +314,10 @@ def _find_latest_impression(con, candidate_id: int, run_id: str | None = None):
     if run_id:
         return _run_impression(con, run_id, candidate_id)
     return con.execute(
-        "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
+        f"SELECT id,run_id,rank,score,propensity,presented_at,visible_at,"
+        f"{_DISCOVER_IMPRESSION_SQL} AS is_discover "
         "FROM recommendation_impressions WHERE candidate_id=? "
-        "ORDER BY COALESCE(visible_at,presented_at) DESC, id DESC LIMIT 1",
+        "ORDER BY is_discover DESC, COALESCE(visible_at,presented_at) DESC, id DESC LIMIT 1",
         (candidate_id,),
     ).fetchone()
 
@@ -583,9 +639,10 @@ def _impression_precedes(impression, read_time: datetime, day_precision: bool) -
 
 def _latest_preceding_impression(con, candidate_id: int, read_time: datetime, day_precision: bool):
     impression_rows = con.execute(
-        "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
+        f"SELECT id,run_id,rank,score,propensity,presented_at,visible_at,"
+        f"{_DISCOVER_IMPRESSION_SQL} AS is_discover "
         "FROM recommendation_impressions WHERE candidate_id=? "
-        "ORDER BY COALESCE(visible_at,presented_at) DESC,id DESC",
+        "ORDER BY is_discover DESC, COALESCE(visible_at,presented_at) DESC, id DESC",
         (candidate_id,),
     )
     return next(
@@ -609,12 +666,17 @@ def _read_label(read: dict[str, Any]):
     return 0.5, "rating_neutral", 0.25
 
 
-def _impression_sort_key(impression) -> tuple[datetime, int]:
+def _impression_sort_key(impression) -> tuple[int, datetime, int]:
     raw_time = impression["visible_at"] or impression["presented_at"]
     parsed, _ = _read_time(raw_time)
     if parsed is None:
         parsed = datetime.min.replace(tzinfo=timezone.utc)
-    return (parsed, int(impression["id"]))
+    is_discover = (
+        int(impression["is_discover"])
+        if hasattr(impression, "keys") and "is_discover" in impression.keys()
+        else 1
+    )
+    return (is_discover, parsed, int(impression["id"]))
 
 
 def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
@@ -766,9 +828,10 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
         chunk = sorted_candidate_ids[start : start + IMPRESSION_QUERY_CHUNK_SIZE]
         placeholders = ",".join("?" for _ in chunk)
         for item in con.execute(
-            "SELECT id,run_id,candidate_id,rank,score,propensity,presented_at,visible_at "
+            f"SELECT id,run_id,candidate_id,rank,score,propensity,presented_at,visible_at,"
+            f"{_DISCOVER_IMPRESSION_SQL} AS is_discover "
             f"FROM recommendation_impressions WHERE candidate_id IN ({placeholders}) "
-            "ORDER BY candidate_id, COALESCE(visible_at,presented_at) DESC, id DESC",
+            "ORDER BY candidate_id, is_discover DESC, COALESCE(visible_at,presented_at) DESC, id DESC",
             chunk,
         ).fetchall():
             impression_rows_by_candidate.setdefault(int(item["candidate_id"]), []).append(item)
@@ -804,7 +867,7 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
             imp_sort = (
                 _impression_sort_key(imp)
                 if imp is not None
-                else (datetime.min.replace(tzinfo=timezone.utc), 0)
+                else (0, datetime.min.replace(tzinfo=timezone.utc), 0)
             )
             return (
                 1 if book_identity(item["title"], item["author"]) == exact_identity else 0,

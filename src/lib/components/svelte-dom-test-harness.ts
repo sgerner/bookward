@@ -62,8 +62,10 @@ export async function compileSvelteClientBundle(options: {
 	entryFile: string;
 	files: VirtualFiles;
 	includeTailwindAndLayoutCss?: boolean;
+	shims?: Record<string, string>;
 }): Promise<{ js: string; css: string }> {
 	const rootDir = process.cwd();
+	const activeShims = { ...SVELTEKIT_SHIMS, ...(options.shims ?? {}) };
 	const virtualMap = new Map<string, string>();
 	for (const [relPath, code] of Object.entries(options.files)) {
 		virtualMap.set(join(rootDir, relPath), code);
@@ -74,7 +76,7 @@ export async function compileSvelteClientBundle(options: {
 		name: 'bookward-virtual-svelte-dom-harness',
 		enforce: 'pre',
 		resolveId(source, importer) {
-			if (source in SVELTEKIT_SHIMS) {
+			if (source in activeShims) {
 				return `\0shim:${source}`;
 			}
 			if (source.endsWith('.svg')) {
@@ -97,7 +99,7 @@ export async function compileSvelteClientBundle(options: {
 		},
 		load(id) {
 			if (id.startsWith('\0shim:$app/')) {
-				return SVELTEKIT_SHIMS[id.slice('\0shim:'.length)];
+				return activeShims[id.slice('\0shim:'.length)];
 			}
 			if (id === '\0shim:svg') {
 				return 'export default "data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27/%3E";';

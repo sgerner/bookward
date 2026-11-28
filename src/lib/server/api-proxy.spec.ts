@@ -307,4 +307,41 @@ describe("public API proxy", () => {
       detail: "API token verification is busy. Try again shortly.",
     });
   });
+
+  it("forwards X-Bookward-Has-More and X-Bookward-Recommendation-Run headers and exposes them to CORS clients", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify([{ id: 1, title: "Piranesi" }]), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "x-bookward-has-more": "true",
+            "x-bookward-recommendation-run": "run-page-1",
+          },
+        }),
+      ),
+    );
+
+    const request = new Request(
+      "http://bookward.test/api/v1/recommendations?limit=8&offset=0",
+      {
+        headers: {
+          authorization: "Bearer bkw_test",
+          origin: "https://client.example",
+        },
+      },
+    );
+
+    const response = await proxyApi(eventFor(request));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-bookward-has-more")).toBe("true");
+    expect(response.headers.get("x-bookward-recommendation-run")).toBe(
+      "run-page-1",
+    );
+    const exposed = response.headers.get("access-control-expose-headers") ?? "";
+    expect(exposed).toContain("X-Bookward-Has-More");
+    expect(exposed).toContain("X-Bookward-Recommendation-Run");
+    await expect(response.json()).resolves.toEqual([{ id: 1, title: "Piranesi" }]);
+  });
 });

@@ -1355,21 +1355,32 @@ def _candidate_snapshot_json(item: Mapping[str, Any]) -> tuple[str, str]:
     return _canonical_json(minimal).decode("utf-8"), "minimal"
 
 
+_NON_DISCOVERY_EXPOSURE_STATUSES = frozenset(
+    {"saved", "imported", "rejected", "maybe_later", "read"}
+)
+
+
 def archive_served_exposures(
     connection,
     *,
     run_id: str,
     recommendations: Iterable[Mapping[str, Any]],
     presented_at: str,
+    offset: int = 0,
 ) -> int:
     """Copy actual returned slots into the cleanup-independent evidence tables."""
 
-    items = list(recommendations)
+    items = [
+        item
+        for item in recommendations
+        if item.get("status") not in _NON_DISCOVERY_EXPOSURE_STATUSES
+    ]
     if len(items) > MAX_EXPOSURES_PER_RUN:
         LOGGER.warning("Recommendation evidence exposure cap exceeded")
         return 0
+    start_rank = max(0, int(offset)) + 1
     archived = 0
-    for rank, item in enumerate(items, 1):
+    for rank, item in enumerate(items, start_rank):
         try:
             candidate_id = _candidate_id(item)
             if candidate_id is None:

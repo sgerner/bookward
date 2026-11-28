@@ -1693,3 +1693,205 @@ def test_serving_runs_llm_rerank_before_diversify_discovery_slate(
     assert run_meta["interaction_learning"]["llm_rerank"]["applied"] is True
     assert run_meta["discovery_slate"]["author_repeat_swaps"] == 2
 
+
+def test_cached_llm_rerank_applies_before_search_and_genre_filters_with_zero_extra_http_calls(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import socket
+    from fastapi.testclient import TestClient
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize, transaction
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+
+    reranker_module.clear_llm_rerank_cache()
+    monkeypatch.setattr(settings, "db", str(tmp_path / "cached-filter-llm.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+
+    profiles.initialize_auth()
+    admin = profiles.create_first_admin("owner", "owner-password-with-enough-length")
+    owner_session, _ = profiles.create_session(admin["id"])
+
+    initialize(seed_demo=False)
+    book_ids: dict[str, int] = {}
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) "
+            "VALUES('Jonathan Strange & Mr Norrell','Susanna Clarke',5.0,'2026-10-01','test')"
+        )
+        source_id = con.execute("SELECT id FROM sources LIMIT 1").fetchone()[0]
+        con.execute("UPDATE sources SET enabled=1 WHERE id=?", (source_id,))
+        seeded = [
+            ("Space Atlas", "Orbit Writer", 87.0, ["Science Fiction"]),
+            ("Piranesi", "Susanna Clarke", 86.0, ["Fantasy", "Speculative"]),
+            ("Glass Harbor", "Marina Bell", 84.5, ["Literary"]),
+            ("Quiet Meridian", "Theo Vance", 83.0, ["Fantasy"]),
+        ]
+        for idx, (title, author, score, genres) in enumerate(seeded, start=1):
+            cur = con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key,genres,explanation) "
+                "VALUES(?,?,?,'recommended',?,?,?,?)",
+                (
+                    title,
+                    author,
+                    score,
+                    source_id,
+                    f"flt-llm-{idx}",
+                    json.dumps(genres),
+                    json.dumps(["Base match"]),
+                ),
+            )
+            cid = int(cur.lastrowid)
+            book_ids[title] = cid
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score) "
+                "VALUES(?, 'accepted', 1.0)",
+                (cid,),
+            )
+
+    http_calls: list[dict] = []
+
+    class SinglePassLlmClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            assert stream is True
+            http_calls.append(request)
+
+            class Resp:
+                status_code = 200
+                headers = {"content-type": "application/json"}
+
+                def raise_for_status(self) -> None:
+                    return None
+
+                def iter_bytes(self):
+                    yield globals()["json"].dumps(
+                        {
+                            "choices": [
+                                {
+                                    "message": {
+                                        "content": globals()["json"].dumps(
+                                            {
+                                                "adjustments": [
+                                                    {
+                                                        "id": book_ids["Piranesi"],
+                                                        "delta": 1.15,
+                                                        "reason": "Atmospheric labyrinth match",
+                                                    },
+                                                    {
+                                                        "id": book_ids["Quiet Meridian"],
+                                                        "delta": -0.6,
+                                                        "reason": "Slower pacing for profile",
+                                                    },
+                                                ]
+                                            }
+                                        )
+                                    }
+                                }
+                            ]
+                        }
+                    ).encode("utf-8")
+
+                def close(self) -> None:
+                    return None
+
+            return Resp()
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", SinglePassLlmClient)
+
+    with TestClient(main_module.app, headers={"x-bookward-session": owner_session}) as client:
+        cfg = client.put(
+            "/api/settings/llm-rerank",
+            json={
+                "enabled": True,
+                "provider": "openai",
+                "api_url": "https://api.openai.com/v1/chat/completions",
+                "model": "gpt-4o-mini",
+                "api_key": "sk-owner-key",
+            },
+        )
+        assert cfg.status_code == 200
+
+        # 1. Unfiltered Discover load populates the profile LLM rerank cache (1 HTTP call).
+        initial = client.get("/api/recommendations", params={"status": "recommended", "limit": 8})
+        assert initial.status_code == 200
+        assert len(http_calls) == 1
+        initial_items = initial.json()
+        assert initial_items[0]["title"] == "Piranesi"
+        assert initial_items[0]["score"] == 87.15
+        run_id = initial_items[0]["recommendation_run_id"]
+        assert run_id
+
+        # Record a viewport visibility event so candidate visible_at updates in session.
+        vis = client.post(
+            "/api/telemetry/events",
+            json={
+                "events": [
+                    {
+                        "event_key": "vis-piranesi-1",
+                        "candidate_id": book_ids["Piranesi"],
+                        "run_id": run_id,
+                        "event_type": "visible",
+                    }
+                ]
+            },
+        )
+        assert vis.status_code == 200
+
+        # 2. Debounced search typing ("p", "pi", "pir", "piranesi") reuses cached profile LLM adjustments
+        #    with ZERO outbound HTTP calls, and single-book search match retains its delta & explanation.
+        for query in ("p", "pi", "pir", "piranesi"):
+            searched = client.get(
+                "/api/recommendations",
+                params={"status": "recommended", "search": query, "limit": 8},
+            )
+            assert searched.status_code == 200
+            assert len(http_calls) == 1
+
+        single_match = searched.json()
+        assert [item["title"] for item in single_match] == ["Piranesi"]
+        assert single_match[0]["score"] == 87.15
+        assert any(
+            "LLM delta (+1.15): Atmospheric labyrinth match" in exp
+            for exp in single_match[0]["explanation"]
+        )
+
+        # 3. Genre-filtered Discover request also reuses cached LLM scores before filtering (0 extra HTTP calls).
+        fantasy = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "genre": "Fantasy", "limit": 8},
+        )
+        assert fantasy.status_code == 200
+        assert len(http_calls) == 1
+        fantasy_items = fantasy.json()
+        assert [item["title"] for item in fantasy_items] == ["Piranesi", "Quiet Meridian"]
+        assert fantasy_items[0]["score"] == 87.15
+        assert fantasy_items[1]["score"] == 82.4
+
+        # 4. If no cached LLM entry exists when a filtered search arrives, skip live HTTP calls.
+        reranker_module.clear_llm_rerank_cache()
+        cold_search = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "search": "piranesi", "limit": 8},
+        )
+        assert cold_search.status_code == 200
+        assert len(http_calls) == 1
+        assert cold_search.json()[0]["score"] == 86.0
