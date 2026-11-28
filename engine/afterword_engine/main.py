@@ -66,6 +66,8 @@ from .embeddings import get_embedder
 from .covers import canonical_book_source_url, fallback_cover_url, validate_google_books_api_key
 from . import ingestion
 from .ingestion import (
+    apply_eligible_source_attribution,
+    has_candidate_sources_table,
     import_csv,
     import_goodreads_csv,
     import_goodreads_rss,
@@ -79,6 +81,7 @@ from .ingestion import (
     refresh_read_metadata,
     refresh_read_work_identities,
     refresh_missing_candidate_metadata,
+    resolve_eligible_candidate_sources,
     scan_source,
 )
 from .http_bounds import (
@@ -814,6 +817,7 @@ def _load_association_job_inputs() -> tuple[dict[str, Any], list[dict[str, Any]]
 def _enqueue_post_audit_jobs(*, check_followup: bool = True) -> None:
     if check_followup:
         _enqueue_candidate_quality_followup()
+    _enqueue_metadata_if_remaining()
     enqueue_job("read_work_identities", dedupe=True)
 
 
@@ -867,6 +871,7 @@ def _finish_candidate_quality_batch_job(
         else None
     )
     if quality.get("audited") or is_final_batch:
+        _enqueue_metadata_if_remaining()
         enqueue_job("read_work_identities", dedupe=True)
     return {
         **quality,
@@ -927,6 +932,7 @@ def _finish_candidate_quality_recovery_job(
                 QUALITY_RETRY_QUARANTINED_BEFORE_KEY: "",
             }
         )
+    _enqueue_metadata_if_remaining()
     enqueue_job("read_work_identities", dedupe=True)
     return followup_deferred
 
@@ -3577,10 +3583,22 @@ def _recommendation_rows(
     if is_decision_archive:
         clauses = []
     else:
+        cs_enabled_clause = (
+            "OR EXISTS ("
+            "    SELECT 1 FROM candidate_sources cs "
+            "    JOIN sources s2 ON s2.id=cs.source_id "
+            "    WHERE cs.candidate_id=c.id AND s2.enabled=1"
+            ")"
+            if has_candidate_sources_table(connection)
+            else ""
+        )
         clauses = [
             "c.status NOT IN ('rejected','maybe_later')",
             "(c.status IN ('saved','imported') OR q.quality_status='accepted')",
-            "(c.status IN ('saved','imported') OR s.enabled=1)",
+            "("
+            "c.status IN ('saved','imported') "
+            f"OR COALESCE(s.enabled, 0)=1 {cs_enabled_clause}"
+            ")",
         ]
     params: list[object] = []
     if statuses:
@@ -3635,6 +3653,18 @@ def _recommendation_rows(
         if connection is not None
         else rows(query, params)
     )
+    eligible_sources = (
+        {}
+        if is_decision_archive
+        else resolve_eligible_candidate_sources(
+            [
+                item
+                for item in result
+                if item["status"] not in {"saved", "imported"}
+            ],
+            con=connection,
+        )
+    )
     if identity_context is None:
         identity_context = _recommendation_identity_context(connection)
     read_identity_index, shortlisted_keys = identity_context
@@ -3653,6 +3683,11 @@ def _recommendation_rows(
                 continue
             visible.append(item)
             continue
+        if not is_decision_archive:
+            eligible_source = eligible_sources.get(int(item["id"]))
+            if eligible_source is None:
+                continue
+            item = apply_eligible_source_attribution(item, eligible_source)
         if read_identity_index.matches(item) or keys & shortlisted_keys:
             continue
         if item["status"] == "recommended" and keys & seen_recommendation_keys:
@@ -3960,20 +3995,47 @@ def _mark_candidate_read_in_connection(
     return read, already_present
 
 
-def _ensure_candidate_restorable(candidate) -> None:
-    if not int(candidate["source_enabled"]):
-        source_label = str(candidate["source_name"] or "its source").strip()
+def _ensure_candidate_restorable(candidate, *, con=None) -> None:
+    candidate_dict = dict(candidate)
+    has_enabled_source = bool(int(candidate_dict.get("source_enabled") or 0))
+    if (
+        not has_enabled_source
+        and candidate_dict.get("id") is not None
+        and has_candidate_sources_table(con)
+    ):
+        query_sql = (
+            "SELECT 1 FROM candidate_sources cs "
+            "JOIN sources s ON s.id=cs.source_id "
+            "WHERE cs.candidate_id=? AND s.enabled=1 LIMIT 1"
+        )
+        enabled_row = (
+            con.execute(query_sql, (int(candidate_dict["id"]),)).fetchone()
+            if con is not None
+            else row(query_sql, (int(candidate_dict["id"]),))
+        )
+        has_enabled_source = bool(enabled_row)
+    if not has_enabled_source:
+        source_label = str(candidate_dict.get("source_name") or "its source").strip()
         raise HTTPException(
             409,
             f"Cannot return this book to Discover while {source_label} is disabled. "
             "Re-enable the source in Sources, or Shortlist or Mark Read from History.",
         )
-    if str(candidate["quality_status"]) != "accepted":
+    if str(candidate_dict.get("quality_status")) != "accepted":
         raise HTTPException(
             409,
             "Cannot return this book to Discover because it has not passed catalog quality checks. "
             "You can still Shortlist or Mark Read from History.",
         )
+    if candidate_dict.get("id") is not None:
+        eligible = resolve_eligible_candidate_sources([candidate_dict], con=con)
+        if int(candidate_dict["id"]) not in eligible:
+            source_label = str(candidate_dict.get("source_name") or "its source").strip()
+            raise HTTPException(
+                409,
+                f"Cannot return this book to Discover while {source_label} filters exclude its genres. "
+                "Update the source filters in Sources, or Shortlist or Mark Read from History.",
+            )
 
 
 def _clear_explicit_feedback_outcomes(
@@ -4027,7 +4089,7 @@ def feedback(candidate_id: int, payload: FeedbackIn):
     }[payload.action]
     with transaction() as con:
         candidate = con.execute(
-            "SELECT c.status, COALESCE(s.enabled, 0) AS source_enabled, "
+            "SELECT c.id, c.genres, c.source_id, c.status, COALESCE(s.enabled, 0) AS source_enabled, "
             "s.name AS source_name, COALESCE(q.quality_status, 'pending') AS quality_status "
             "FROM candidates c "
             "LEFT JOIN sources s ON s.id=c.source_id "
@@ -4038,7 +4100,7 @@ def feedback(candidate_id: int, payload: FeedbackIn):
         if not candidate:
             raise HTTPException(404, "Recommendation not found")
         if payload.action == "restore":
-            _ensure_candidate_restorable(candidate)
+            _ensure_candidate_restorable(candidate, con=con)
         previous_status = str(candidate["status"])
         con.execute("UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (status,candidate_id))
         feedback_id = con.execute(
@@ -5247,6 +5309,10 @@ def update_source(source_id: int, payload: SourceUpdateIn):
     ):
         _bump_source_scan_generation(source_id)
         job_id = enqueue_followup_job(f"source:{source_id}")
+        if payload.filters is not None:
+            enqueue_job("score", dedupe=True)
+    elif payload.filters is not None:
+        job_id = enqueue_job("score", dedupe=True)
     return {
         "id": source_id,
         "name": cleaned_name if cleaned_name is not None else source["name"],
@@ -5390,24 +5456,45 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
         items: list[dict[str, Any]] = []
         if ids:
             placeholders = ",".join("?" for _ in ids)
-            candidate_rows = {
-                int(item["id"]): dict(item)
+            cs_delivery_clause = (
+                "    OR EXISTS ("
+                "        SELECT 1 FROM candidate_sources cs "
+                "        JOIN sources s2 ON s2.id=cs.source_id "
+                "        WHERE cs.candidate_id=c.id AND s2.enabled=1"
+                "    )"
+                if has_candidate_sources_table(connection)
+                else ""
+            )
+            raw_delivery_rows = [
+                dict(item)
                 for item in connection.execute(
-                    "SELECT c.*,s.name source_name,COALESCE(s.enabled,1) source_enabled,"
+                    "SELECT c.*,s.name source_name,COALESCE(s.enabled,0) source_enabled,"
                     "q.metadata_confidence,q.quality_status,"
                     "q.work_id quality_work_id,"
                     "q.provider quality_provider,q.provider_id AS quality_provider_id,"
                     "q.isbn13 quality_isbn13,"
                     "q.isbn10 quality_isbn10 "
                     "FROM candidates c "
-                    "JOIN sources s ON s.id=c.source_id "
+                    "LEFT JOIN sources s ON s.id=c.source_id "
                     "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                     f"WHERE c.id IN ({placeholders}) "
                     "AND c.status='recommended' "
                     "AND q.quality_status='accepted' "
-                    "AND s.enabled=1",
+                    "AND ("
+                    f"    COALESCE(s.enabled, 0)=1 {cs_delivery_clause}"
+                    ")",
                     ids,
                 ).fetchall()
+            ]
+            eligible_delivery_sources = resolve_eligible_candidate_sources(
+                raw_delivery_rows, con=connection
+            )
+            candidate_rows = {
+                int(item["id"]): apply_eligible_source_attribution(
+                    item, eligible_delivery_sources[int(item["id"])]
+                )
+                for item in raw_delivery_rows
+                if int(item["id"]) in eligible_delivery_sources
             }
             read_identity_index, shortlisted_keys = _recommendation_identity_context(
                 connection

@@ -1041,9 +1041,9 @@ def test_scan_source_applies_filters_and_removes_stale_unmatched_candidates(data
         )
 
     source = row("SELECT * FROM sources WHERE id=?", (cursor.lastrowid,))
-    assert asyncio.run(scan_source(source)) == 1
+    assert asyncio.run(scan_source(source)) == 2
     assert row("SELECT id FROM candidates WHERE title='Keep fantasy'")
-    assert row("SELECT id FROM candidates WHERE title='Keep untagged'") is None
+    assert row("SELECT id FROM candidates WHERE title='Keep untagged'")
     assert row("SELECT id FROM candidates WHERE title='Drop romance'") is None
     assert row("SELECT id FROM candidates WHERE title='Stale book'") is None
 

@@ -2967,12 +2967,17 @@ def _store_result(
         metadata_provider_id = existing_provider_id
 
     is_transient_outage = int(bool(plan["transient_outage"]))
+    initial_checked_at = None if is_transient_outage else audited_at
+    initial_metadata_version = (
+        "" if is_transient_outage else METADATA_NORMALIZATION_VERSION
+    )
     con.execute(
         """INSERT INTO candidate_quality(
             candidate_id,quality_status,quality_score,flags_json,provider,provider_id,
             work_id,isbn13,isbn10,title_match,author_match,audit_version,metadata_provider,
-            metadata_provider_id,metadata_retry_status,audited_at,updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+            metadata_provider_id,metadata_retry_status,metadata_checked_at,metadata_version,
+            audited_at,updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
         ON CONFLICT(candidate_id) DO UPDATE SET
             quality_status=excluded.quality_status,
             quality_score=excluded.quality_score,
@@ -2988,6 +2993,15 @@ def _store_result(
             metadata_provider=excluded.metadata_provider,
             metadata_provider_id=excluded.metadata_provider_id,
             metadata_retry_status=CASE WHEN excluded.quality_status='accepted' THEN metadata_retry_status ELSE excluded.metadata_retry_status END,
+            metadata_checked_at=CASE
+                WHEN ?=1 THEN candidate_quality.metadata_checked_at
+                ELSE COALESCE(candidate_quality.metadata_checked_at, excluded.metadata_checked_at)
+            END,
+            metadata_version=CASE
+                WHEN ?=1 THEN candidate_quality.metadata_version
+                WHEN candidate_quality.metadata_version!='' THEN candidate_quality.metadata_version
+                ELSE excluded.metadata_version
+            END,
             audited_at=excluded.audited_at,
             updated_at=CURRENT_TIMESTAMP""",
         (
@@ -3006,7 +3020,11 @@ def _store_result(
             metadata_provider,
             metadata_provider_id,
             "",
+            initial_checked_at,
+            initial_metadata_version,
             audited_at,
+            is_transient_outage,
+            is_transient_outage,
             is_transient_outage,
             is_transient_outage,
         ),

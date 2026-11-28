@@ -863,6 +863,184 @@ describe("page actions", () => {
     });
   });
 
+  it("allows untagged include_genres feeds across source, editSource, and configureSourceFilters while rejecting empty feeds", async () => {
+    const fetchMock = vi
+      .fn()
+      // 1-2: actions.source accepts untagged include_genres feed
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            raw_count: 25,
+            untagged_count: 25,
+            url: "https://feeds.example/untagged.xml",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 19 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // 3: actions.source rejects empty feed (raw_count: 0, untagged_count: 0)
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            raw_count: 0,
+            untagged_count: 0,
+            url: "https://feeds.example/empty.xml",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 4-6: actions.editSource accepts URL change for include_genres source when untagged_count > 0
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            {
+              id: 19,
+              label: "Sci-Fi List",
+              url: "https://feeds.example/old.xml",
+              kind: "web",
+              enabled: true,
+              is_default: false,
+              is_custom: true,
+              filters: { include_genres: ["Science fiction"], exclude_genres: [] },
+            },
+          ]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            raw_count: 18,
+            untagged_count: 18,
+            url: "https://feeds.example/new-untagged.xml",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 19, job_id: "job-19" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // 7: actions.configureSourceFilters preview reports both matched and untagged counts
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            raw_count: 15,
+            untagged_count: 15,
+            url: "https://feeds.example/new-untagged.xml",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 8-9: actions.configureSourceFilters save succeeds without zeroMatchConfirm when untagged_count > 0
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            raw_count: 15,
+            untagged_count: 15,
+            url: "https://feeds.example/new-untagged.xml",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 19, job_id: "job-20" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const addForm = new FormData();
+    addForm.set("label", "Sci-Fi List");
+    addForm.set("url", "https://feeds.example/untagged.xml");
+    addForm.set("lifecycle", "one_time");
+    addForm.set("includeGenres", "Science fiction");
+    const addResult = await actions.source!({
+      request: new Request("http://afterword.test", { method: "POST", body: addForm }),
+    } as never);
+    expect(addResult).toEqual({
+      message:
+        "One-time import added; its first scan is queued (25 untagged books queued for catalog verification).",
+    });
+
+    const emptyForm = new FormData();
+    emptyForm.set("label", "Empty Feed");
+    emptyForm.set("url", "https://feeds.example/empty.xml");
+    emptyForm.set("includeGenres", "Science fiction");
+    const emptyResult = (await actions.source!({
+      request: new Request("http://afterword.test", { method: "POST", body: emptyForm }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(emptyResult.status).toBe(400);
+    expect(emptyResult.data.message).toBe(
+      "No recognizable books were found at that URL.",
+    );
+
+    const editForm = new FormData();
+    editForm.set("id", "19");
+    editForm.set("label", "Sci-Fi List");
+    editForm.set("url", "https://feeds.example/new-untagged.xml");
+    const editResult = await actions.editSource!({
+      request: new Request("http://afterword.test", { method: "POST", body: editForm }),
+    } as never);
+    expect(editResult).toEqual({
+      message:
+        "Source updated; a fresh scan is queued (18 untagged books queued for catalog verification). Earlier books stay attributed to this source.",
+    });
+
+    const filterPreviewForm = new FormData();
+    filterPreviewForm.set("id", "19");
+    filterPreviewForm.set("url", "https://feeds.example/new-untagged.xml");
+    filterPreviewForm.set("currentUrl", "https://feeds.example/new-untagged.xml");
+    filterPreviewForm.set("includeGenres", "Science fiction");
+    filterPreviewForm.set("intent", "preview");
+    const filterPreviewResult = await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: filterPreviewForm,
+      }),
+    } as never);
+    expect(filterPreviewResult).toMatchObject({
+      message:
+        "Preview matched 0 of 15 books directly; 15 untagged books will be verified in catalog audits.",
+      sourcePreview: {
+        id: 19,
+        count: 0,
+        rawCount: 15,
+        untaggedCount: 15,
+      },
+    });
+
+    const filterSaveForm = new FormData();
+    filterSaveForm.set("id", "19");
+    filterSaveForm.set("url", "https://feeds.example/new-untagged.xml");
+    filterSaveForm.set("currentUrl", "https://feeds.example/new-untagged.xml");
+    filterSaveForm.set("includeGenres", "Science fiction");
+    filterSaveForm.set("intent", "save");
+    const filterSaveResult = await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: filterSaveForm,
+      }),
+    } as never);
+    expect(filterSaveResult).toEqual({
+      message:
+        "Source filters updated (15 untagged books queued for catalog verification); a fresh scan is queued.",
+    });
+  });
+
   it("validates Google Books key updates and reports queued metadata refreshes", async () => {
     const fetchMock = vi
       .fn()
