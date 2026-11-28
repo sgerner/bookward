@@ -361,6 +361,7 @@ async def worker_loop(handler, stop):
                 with profile_scope(profile_id), bind_restore_epoch(epoch):
                     heartbeat_stop = Event()
                     job_aborted = Event()
+                    lease_lost = Event()
                     job_token = _ACTIVE_JOB_CONTEXT.set((job["id"], lease_token, stop))
                     handler_task = asyncio.create_task(handler(job["kind"]))
 
@@ -374,6 +375,10 @@ async def worker_loop(handler, stop):
                         except RuntimeError:
                             pass
 
+                    def cancel_on_lost_lease() -> None:
+                        lease_lost.set()
+                        cancel_handler()
+
                     try:
                         with lock.track_worker_job(cancel_handler, loop_thread_id):
                             heartbeat = Thread(
@@ -383,7 +388,7 @@ async def worker_loop(handler, stop):
                                     job["id"],
                                     lease_token,
                                     heartbeat_stop,
-                                    cancel_handler,
+                                    cancel_on_lost_lease,
                                     epoch,
                                 ),
                                 kwargs={
@@ -416,27 +421,28 @@ async def worker_loop(handler, stop):
                                         handler_task, return_exceptions=True
                                     )
                                 reset_profile_ready(profile_id)
-                                try:
-                                    await asyncio.to_thread(
-                                        _requeue_aborted_job,
-                                        profile_id,
-                                        job["id"],
-                                        lease_token,
-                                        epoch,
-                                    )
-                                except ProfileDeletedError:
-                                    raise
-                                except RestoreEpochError:
-                                    pass
-                                except asyncio.CancelledError:
-                                    if not outer_cancelling:
+                                if not lease_lost.is_set():
+                                    try:
+                                        await asyncio.to_thread(
+                                            _requeue_aborted_job,
+                                            profile_id,
+                                            job["id"],
+                                            lease_token,
+                                            epoch,
+                                        )
+                                    except ProfileDeletedError:
                                         raise
-                                except Exception:
-                                    LOGGER.debug(
-                                        "Could not immediately requeue cancelled job %s",
-                                        job["id"],
-                                        exc_info=True,
-                                    )
+                                    except RestoreEpochError:
+                                        pass
+                                    except asyncio.CancelledError:
+                                        if not outer_cancelling:
+                                            raise
+                                    except Exception:
+                                        LOGGER.debug(
+                                            "Could not immediately requeue cancelled job %s",
+                                            job["id"],
+                                            exc_info=True,
+                                        )
                                 if not job_aborted.is_set() or outer_cancelling:
                                     raise
                             except ProfileDeletedError:
