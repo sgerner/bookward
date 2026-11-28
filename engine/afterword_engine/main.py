@@ -3397,8 +3397,43 @@ def _load_reading_history_rater_inputs(
     return config, rated_reads, read_embedding_rows
 
 
+_SQLITE_MAX_INTEGER = (1 << 63) - 1
+_POSITIVE_SCORE_ID_RE = re.compile(r"[1-9]\d*")
+
+
+def _parse_reading_history_score_ids(raw_values: Sequence[str | int]) -> list[int]:
+    tokens: list[str] = []
+    for raw in raw_values:
+        if isinstance(raw, bool):
+            raise HTTPException(400, "Invalid reading history score IDs.")
+        if isinstance(raw, int):
+            if raw < 1 or raw > _SQLITE_MAX_INTEGER:
+                raise HTTPException(400, "Invalid reading history score IDs.")
+            tokens.append(str(raw))
+            continue
+        if not isinstance(raw, str):
+            raise HTTPException(400, "Invalid reading history score IDs.")
+        parts = raw.split(",")
+        if not parts or any(not part.strip() for part in parts):
+            raise HTTPException(400, "Invalid reading history score IDs.")
+        tokens.extend(part.strip() for part in parts)
+    if not (1 <= len(tokens) <= READING_HISTORY_SCORE_MAX_LIMIT):
+        raise HTTPException(400, "Invalid reading history score IDs.")
+    parsed: list[int] = []
+    for token in tokens:
+        if not token.isascii() or not _POSITIVE_SCORE_ID_RE.fullmatch(token):
+            raise HTTPException(400, "Invalid reading history score IDs.")
+        value = int(token)
+        if value < 1 or value > _SQLITE_MAX_INTEGER:
+            raise HTTPException(400, "Invalid reading history score IDs.")
+        parsed.append(value)
+    return list(dict.fromkeys(parsed))
+
+
 def _load_reading_history_score_inputs(
-    offset: int, limit: int
+    offset: int,
+    limit: int,
+    requested_ids: Sequence[int] | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -3407,11 +3442,30 @@ def _load_reading_history_score_inputs(
     list[dict[str, Any]],
 ]:
     with connect() as connection:
-        items = [dict(item) for item in connection.execute(
-            "SELECT id,title,author,rating,read_at,source,created_at FROM reads "
-            f"ORDER BY {READS_RECENT_ORDER_SQL} LIMIT ? OFFSET ?",
-            (limit, offset),
-        ).fetchall()]
+        if requested_ids is not None:
+            unique_ids = list(dict.fromkeys(requested_ids))
+            if not unique_ids:
+                return [], [], {}, [], []
+            id_placeholders = ",".join("?" for _ in unique_ids)
+            rows_by_id = {
+                int(item["id"]): dict(item)
+                for item in connection.execute(
+                    "SELECT id,title,author,rating,read_at,source,created_at FROM reads "
+                    f"WHERE id IN ({id_placeholders})",
+                    unique_ids,
+                ).fetchall()
+            }
+            items = [
+                rows_by_id[read_id]
+                for read_id in unique_ids
+                if read_id in rows_by_id
+            ]
+        else:
+            items = [dict(item) for item in connection.execute(
+                "SELECT id,title,author,rating,read_at,source,created_at FROM reads "
+                f"ORDER BY {READS_RECENT_ORDER_SQL} LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()]
         if not items:
             return [], [], {}, [], []
         candidate_keys = list(dict.fromkeys(
@@ -3439,21 +3493,26 @@ def _load_reading_history_score_inputs(
 
 @app.get("/api/reading-history/scores")
 async def reading_history_scores(
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(
-        default=READING_HISTORY_SCORE_MAX_LIMIT,
-        ge=1,
-        le=READING_HISTORY_SCORE_MAX_LIMIT,
-    ),
+    ids: Annotated[list[str] | None, Query()] = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[
+        int,
+        Query(ge=1, le=READING_HISTORY_SCORE_MAX_LIMIT),
+    ] = READING_HISTORY_SCORE_MAX_LIMIT,
 ):
     """Rank a bounded slice of read books against the current reading profile."""
+    requested_ids = (
+        _parse_reading_history_score_ids(ids) if ids is not None else None
+    )
     (
         items,
         existing_candidates,
         config,
         rated_reads,
         read_embedding_rows,
-    ) = await asyncio.to_thread(_load_reading_history_score_inputs, offset, limit)
+    ) = await asyncio.to_thread(
+        _load_reading_history_score_inputs, offset, limit, requested_ids
+    )
     if not items:
         return []
     candidates_by_identity = {}
