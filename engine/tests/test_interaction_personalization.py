@@ -4,6 +4,7 @@ import statistics
 import time
 from datetime import datetime, timedelta, timezone
 
+import numpy as np
 import afterword_engine.interaction_personalization as ip
 from afterword_engine.interaction_personalization import (
     MAX_INTERACTION_EVENTS,
@@ -300,6 +301,356 @@ def test_mature_semantic_pooling_uses_asymmetric_positive_floor():
     assert by_id[301]["score"] == 50
     assert by_id[302]["score"] < 50
     assert diagnostics["semantic_evidence_books"] == 20
+
+
+def _scalar_reference_semantic_adjustments(
+    observations,
+    recommendations,
+    candidate_vectors,
+):
+    """Reference per-candidate loop matching the pre-batched implementation."""
+
+    if not candidate_vectors:
+        return {}, 0
+    vector_observations = [
+        item for item in observations if item.get("vector") is not None
+    ]
+    if not vector_observations:
+        return {}, 0
+    dimensions = int(np.asarray(vector_observations[0]["vector"]).size)
+    vector_observations = [
+        item
+        for item in vector_observations
+        if np.asarray(item["vector"]).size == dimensions
+    ]
+    if len(vector_observations) < 2:
+        return {}, len(vector_observations)
+    with np.errstate(over="ignore", invalid="ignore"):
+        reference = np.stack(
+            [np.asarray(item["vector"], dtype=np.float32) for item in vector_observations]
+        )
+        norms = np.linalg.norm(reference, axis=1, keepdims=True)
+        reference = np.divide(
+            reference, norms, out=np.zeros_like(reference), where=norms != 0
+        )
+        valid = np.linalg.norm(reference, axis=1) > 0
+    reference = reference[valid]
+    vector_observations = [
+        item for item, keep in zip(vector_observations, valid) if keep
+    ]
+    if len(vector_observations) < ip._SEMANTIC_MIN_OBSERVATIONS:
+        return {}, len(vector_observations)
+
+    labels = np.asarray(
+        [item["label"] for item in vector_observations], dtype=np.float64
+    )
+    base_weights = np.asarray(
+        [item["weight"] for item in vector_observations], dtype=np.float64
+    )
+    total_weight = float(base_weights.sum())
+    if total_weight < ip.MIN_WEIGHTED_EVIDENCE:
+        return {}, len(vector_observations)
+    global_rate = float((base_weights @ labels + 1.0) / (total_weight + 2.0))
+    mature_semantics = len(vector_observations) >= ip._MATURE_OBSERVATION_THRESHOLD
+    adjustments = {}
+    for item in recommendations:
+        if item.get("status") != "recommended":
+            continue
+        try:
+            candidate_id = int(item["id"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        raw_vector = candidate_vectors.get(candidate_id)
+        if raw_vector is None or isinstance(raw_vector, (str, bytes)):
+            continue
+        with np.errstate(over="ignore", invalid="ignore"):
+            try:
+                vector = np.asarray(raw_vector, dtype=np.float32)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if (
+                vector.ndim != 1
+                or vector.size != dimensions
+                or not np.isfinite(vector).all()
+            ):
+                continue
+            norm = float(np.linalg.norm(vector))
+            if not norm or not np.isfinite(norm):
+                continue
+            similarities = (reference @ (vector / norm)).astype(np.float64)
+        if mature_semantics:
+            pos_local = (labels == 1.0) & (similarities >= ip._SEMANTIC_POSITIVE_FLOOR)
+            neg_local = (labels == 0.0) & (similarities >= ip._SEMANTIC_SIMILARITY_FLOOR)
+            local = pos_local | neg_local
+            if not np.any(local):
+                continue
+            local_weights = np.zeros_like(similarities)
+            if np.any(pos_local):
+                pos_rel = (similarities[pos_local] - ip._SEMANTIC_POSITIVE_FLOOR) / (
+                    1.0 - ip._SEMANTIC_POSITIVE_FLOOR
+                )
+                local_weights[pos_local] = base_weights[pos_local] * (pos_rel ** 2)
+            if np.any(neg_local):
+                neg_rel = (similarities[neg_local] - ip._SEMANTIC_SIMILARITY_FLOOR) / (
+                    1.0 - ip._SEMANTIC_SIMILARITY_FLOOR
+                )
+                local_weights[neg_local] = base_weights[neg_local] * neg_rel
+            w_tot = float(local_weights[local].sum())
+            w_pos = float(local_weights[local] @ labels[local])
+            prior_weight = ip._SEMANTIC_MATURE_PRIOR_WEIGHT
+            max_adj = ip._MAX_MATURE_SEMANTIC_ADJUSTMENT
+        else:
+            local = similarities >= ip._SEMANTIC_SIMILARITY_FLOOR
+            if not np.any(local):
+                continue
+            rel_sim = (similarities[local] - ip._SEMANTIC_SIMILARITY_FLOOR) / (
+                1.0 - ip._SEMANTIC_SIMILARITY_FLOOR
+            )
+            local_weights = base_weights[local] * rel_sim
+            w_tot = float(local_weights.sum())
+            w_pos = float(local_weights @ labels[local])
+            prior_weight = ip._SEMANTIC_PRIOR_WEIGHT
+            max_adj = ip._MAX_SEMANTIC_ADJUSTMENT
+        if w_tot <= 0.0:
+            continue
+        posterior_rate = (w_pos + prior_weight * global_rate) / (w_tot + prior_weight)
+        delta = posterior_rate - global_rate
+        scaled = max(-max_adj, min(max_adj, max_adj * (delta / ip._FEATURE_RATE_SCALE)))
+        if abs(scaled) >= 0.05:
+            adjustments[candidate_id] = scaled
+    return adjustments, len(vector_observations)
+
+
+def test_batched_semantic_adjustments_parity_across_slices_early_and_mature(monkeypatch):
+    rng = np.random.default_rng(20260924)
+    dimensions = 768
+    anchors = rng.standard_normal((8, dimensions)).astype(np.float32)
+
+    for obs_count in (14, 28):
+        events = []
+        interaction_vectors = {}
+        event_choices = ("save", "reject", "librarr_import", "read")
+        for idx in range(obs_count):
+            cid = idx + 1
+            kind = event_choices[idx % len(event_choices)]
+            rating = 5 if (kind == "read" and idx % 2 == 0) else (1 if kind == "read" else None)
+            events.append(
+                interaction(
+                    cid,
+                    kind,
+                    f"Distinct seed topic {obs_count}-{idx}",
+                    value=rating,
+                    days_ago=(idx * 17) % 300,
+                )
+            )
+            vec = anchors[idx % 8] + 0.35 * rng.standard_normal(dimensions).astype(np.float32)
+            interaction_vectors[cid] = np.frombuffer(vec.tobytes(), dtype=np.float32)
+
+        # 1,100 candidates spans 3 batches of _SEMANTIC_BATCH_SIZE (512 + 512 + 76)
+        recommendations = []
+        candidate_vectors = {}
+        for c in range(1, 1_101):
+            cid = 10_000 + c
+            status = "saved" if c % 45 == 0 else "recommended"
+            conf = 0.0 if c % 90 == 0 else round(0.35 + (c % 7) * 0.1, 2)
+            base_score = 55.0 - (c % 25) * 0.2
+            recommendations.append(
+                candidate(
+                    cid,
+                    f"Unseen candidate topic {c}",
+                    base_score,
+                    status=status,
+                    confidence=conf,
+                )
+            )
+            raw = anchors[c % 8] + 0.4 * rng.standard_normal(dimensions).astype(np.float32)
+            if c % 11 == 0:
+                candidate_vectors[cid] = raw.astype(np.float64).tolist()
+            elif c % 7 == 0:
+                candidate_vectors[cid] = raw.astype(np.float64)
+            else:
+                candidate_vectors[cid] = np.frombuffer(raw.tobytes(), dtype=np.float32)
+
+        observations = _latest_observations(
+            events, now=NOW, interaction_vectors=interaction_vectors
+        )
+        expected_adj, expected_books = _scalar_reference_semantic_adjustments(
+            observations, recommendations, candidate_vectors
+        )
+        actual_adj, actual_books = ip._learn_semantic_adjustments(
+            observations, recommendations, candidate_vectors
+        )
+
+        assert actual_books == expected_books == obs_count
+        assert actual_adj.keys() == expected_adj.keys()
+        assert len(actual_adj) > 500
+        for cid, expected_val in expected_adj.items():
+            assert abs(actual_adj[cid] - expected_val) <= 5e-6
+
+        actual_ranked, actual_diag = personalize_recommendations(
+            recommendations,
+            events,
+            now=NOW,
+            interaction_vectors=interaction_vectors,
+            candidate_vectors=candidate_vectors,
+        )
+        monkeypatch.setattr(
+            ip, "_learn_semantic_adjustments", _scalar_reference_semantic_adjustments
+        )
+        expected_ranked, expected_diag = personalize_recommendations(
+            recommendations,
+            events,
+            now=NOW,
+            interaction_vectors=interaction_vectors,
+            candidate_vectors=candidate_vectors,
+        )
+        monkeypatch.undo()
+
+        assert [item["id"] for item in actual_ranked] == [
+            item["id"] for item in expected_ranked
+        ]
+        assert [item["score"] for item in actual_ranked] == [
+            item["score"] for item in expected_ranked
+        ]
+        assert [item["explanation"] for item in actual_ranked] == [
+            item["explanation"] for item in expected_ranked
+        ]
+        assert actual_diag == expected_diag
+
+
+def test_semantic_adjustments_skip_invalid_vectors_and_preserve_edge_cases():
+    events = []
+    interaction_vectors = {}
+    for idx in range(6):
+        events.append(interaction(idx + 1, "save", f"Saved edge {idx}"))
+        events.append(interaction(idx + 7, "reject", f"Rejected edge {idx}"))
+        interaction_vectors[idx + 1] = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        interaction_vectors[idx + 7] = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+
+    recommendations = [
+        # Non-recommended status sharing an ID with a later recommended candidate
+        candidate(501, "Saved shadow", 50, status="saved"),
+        candidate(501, "Valid float32 buffer", 50),
+        # Duplicate recommended candidate ID
+        candidate(502, "Duplicate first", 50),
+        candidate(502, "Duplicate second", 49),
+        # Python tuple and float64 vectors
+        candidate(503, "Python tuple vector", 50),
+        candidate(504, "Float64 array vector", 50),
+        # Non-recommended status standalone
+        candidate(505, "Rejected status", 50, status="rejected"),
+        # Invalid candidate IDs
+        {**candidate(0, "Missing ID", 50), "id": None},
+        {k: v for k, v in candidate(0, "Omitted ID", 50).items() if k != "id"},
+        {**candidate(0, "String ID", 50), "id": "not-an-int"},
+        {**candidate(0, "Inf ID", 50), "id": float("inf")},
+        # Missing vector, mismatched dimensions, non-1D, non-numeric
+        candidate(510, "Missing vector", 50),
+        candidate(511, "Too short list", 50),
+        candidate(512, "Too long float32", 50),
+        candidate(513, "2D float32", 50),
+        candidate(514, "Non-numeric list", 50),
+        candidate(515, "String sequence", 50),
+        # Zero norm, subnormal underflow, NaN, Inf, float64->float32 overflow, float32 norm overflow
+        candidate(520, "Zero vector", 50),
+        candidate(521, "Subnormal zero norm", 50),
+        candidate(522, "NaN entry", 50),
+        candidate(523, "Inf entry", 50),
+        candidate(524, "Float64 overflow", 50),
+        candidate(525, "Float32 norm overflow", 50),
+        # Zero neighbor weight: orthogonal and exact similarity floor (0.45)
+        candidate(530, "Orthogonal zero weight", 50),
+        candidate(531, "Exact floor boundary", 50),
+    ]
+    exact_floor_z = float(np.sqrt(1.0 - ip._SEMANTIC_SIMILARITY_FLOOR ** 2))
+    candidate_vectors = {
+        501: np.frombuffer(
+            np.array([1.0, 0.0, 0.0], dtype=np.float32).tobytes(), dtype=np.float32
+        ),
+        502: [0.0, 1.0, 0.0],
+        503: (1.0, 0.1, 0.0),
+        504: np.array([0.1, 1.0, 0.0], dtype=np.float64),
+        505: np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        511: [1.0, 0.0],
+        512: np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        513: np.array([[1.0, 0.0, 0.0]], dtype=np.float32),
+        514: ["bad", "vec", "tor"],
+        515: "abc",
+        520: np.zeros(3, dtype=np.float32),
+        521: np.array([1e-25, 0.0, 0.0], dtype=np.float32),
+        522: np.array([np.nan, 1.0, 0.0], dtype=np.float32),
+        523: np.array([np.inf, 1.0, 0.0], dtype=np.float32),
+        524: np.array([1e309, 1.0, 0.0], dtype=np.float64),
+        525: np.array([2e20, 2e20, 0.0], dtype=np.float32),
+        530: np.array([0.0, 0.0, 1.0], dtype=np.float32),
+        531: np.array([ip._SEMANTIC_SIMILARITY_FLOOR, 0.0, exact_floor_z], dtype=np.float32),
+    }
+
+    observations = _latest_observations(
+        events, now=NOW, interaction_vectors=interaction_vectors
+    )
+    actual_adj, actual_books = ip._learn_semantic_adjustments(
+        observations, recommendations, candidate_vectors
+    )
+    expected_adj, expected_books = _scalar_reference_semantic_adjustments(
+        observations, recommendations, candidate_vectors
+    )
+
+    assert actual_books == expected_books == 12
+    assert set(actual_adj) == {501, 502, 503, 504}
+    assert actual_adj.keys() == expected_adj.keys()
+    for cid in expected_adj:
+        assert abs(actual_adj[cid] - expected_adj[cid]) <= 5e-6
+
+    ranked, diagnostics = personalize_recommendations(
+        recommendations,
+        events,
+        now=NOW,
+        interaction_vectors=interaction_vectors,
+        candidate_vectors=candidate_vectors,
+    )
+    dup_scores = [
+        item["score"]
+        for item in ranked
+        if item.get("id") == 502 and item.get("status") == "recommended"
+    ]
+    assert len(dup_scores) == 2
+    assert dup_scores[0] < 50 and dup_scores[1] < 49
+    # 501, two copies of 502, 503, and 504 are adjusted; all invalid/skipped remain untouched.
+    assert diagnostics["semantic_adjusted_candidates"] == 5
+
+    # Single-class observation sets (all saves and all rejects, early and mature)
+    for count in (12, 22):
+        for event_type in ("save", "reject"):
+            single_events = [
+                interaction(i + 1, event_type, f"Single {event_type} {i}")
+                for i in range(count)
+            ]
+            single_vecs = {
+                i + 1: np.array([1.0, 0.05 * (i % 3)], dtype=np.float32)
+                for i in range(count)
+            }
+            single_obs = _latest_observations(
+                single_events, now=NOW, interaction_vectors=single_vecs
+            )
+            single_cands = [
+                candidate(601, "Aligned", 50),
+                candidate(602, "Opposite", 50),
+            ]
+            single_cand_vecs = {
+                601: [1.0, 0.0],
+                602: [-1.0, 0.0],
+            }
+            act_single, act_n = ip._learn_semantic_adjustments(
+                single_obs, single_cands, single_cand_vecs
+            )
+            exp_single, exp_n = _scalar_reference_semantic_adjustments(
+                single_obs, single_cands, single_cand_vecs
+            )
+            assert act_n == exp_n == count
+            assert act_single.keys() == exp_single.keys() == {601}
+            assert abs(act_single[601] - exp_single[601]) <= 5e-6
+            assert (act_single[601] > 0) is (event_type == "save")
 
 
 def test_mixed_punctuation_subject_casing_preserved_in_explanation():
