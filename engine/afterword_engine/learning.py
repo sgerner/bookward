@@ -31,10 +31,12 @@ from .decision_evidence import (
     build_decision_evidence,
 )
 from .identity import (
+    AsymmetricIdentityLookup,
     _isbn_match_keys,
     book_identity,
     book_row_exact_and_prefix_match_keys,
     book_row_identity_match_keys,
+    book_rows_match_asymmetrically,
 )
 
 
@@ -650,15 +652,7 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
             "ORDER BY c.id"
         ).fetchall()
     ]
-    by_any_match_key: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
-    by_exact_match_key: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
-    for item in candidates:
-        cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(item)
-        for key in cand_exact:
-            by_exact_match_key[key].append(item)
-            by_any_match_key[key].append(item)
-        for key in cand_prefix:
-            by_any_match_key[key].append(item)
+    candidate_lookup = AsymmetricIdentityLookup.from_rows(candidates)
 
     existing_read_events_by_read_id: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for event_row in con.execute(
@@ -692,14 +686,9 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
     for read in reads:
         scanned += 1
         read_id = int(read["id"])
-        read_exact, read_prefix = book_row_exact_and_prefix_match_keys(read)
-        matched_by_id: dict[int, dict[str, Any]] = {}
-        for key in read_exact:
-            for item in by_any_match_key.get(key, ()):
-                matched_by_id[int(item["id"])] = item
-        for key in read_prefix:
-            for item in by_exact_match_key.get(key, ()):
-                matched_by_id[int(item["id"])] = item
+        matched_by_id: dict[int, dict[str, Any]] = {
+            int(item["id"]): item for item in candidate_lookup.matching_rows(read)
+        }
 
         read_time, day_precision = _read_time(read.get("read_at"))
         source = str(read.get("source") or "").strip().casefold()
@@ -1182,7 +1171,6 @@ def reconcile_read_outcomes_in_connection(
             chosen = None
     if candidate_id is None:
         target_identity = book_identity(read_row.get("title", ""), read_row.get("author", ""))
-        read_exact, read_prefix = book_row_exact_and_prefix_match_keys(read_row)
         for item in con.execute(
             "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,"
             "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
@@ -1194,11 +1182,9 @@ def reconcile_read_outcomes_in_connection(
             "ORDER BY c.id ASC"
         ).fetchall():
             row_dict = dict(item)
-            cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(row_dict)
             if (
                 book_identity(row_dict["title"], row_dict["author"]) == target_identity
-                or bool(read_exact & (cand_exact | cand_prefix))
-                or bool(read_prefix & cand_exact)
+                or book_rows_match_asymmetrically(read_row, row_dict)
             ):
                 candidate_id = int(row_dict["id"])
                 event_key = f"read:{read_id:08d}"

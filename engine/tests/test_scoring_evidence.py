@@ -1340,3 +1340,230 @@ def test_clear_all_evidence_preserves_user_feedback_rows(database):
         ]
         assert saved_feedback == sorted([(eligible_id, "save"), (dismissed_id, "reject")])
 
+
+def test_shelf_and_read_evidence_purges_preserve_sequels_and_unboosted_batches_while_erasing_bare_and_coauthor_matches(
+    database,
+):
+    from afterword_engine.main import tracked_recommendations
+
+    _create_production_shape(database)
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+
+        unboosted_then_boosted_id = _candidate(
+            con, "The Dark Tower: The Gunslinger", "Stephen King"
+        )
+        sequel_id = _candidate(
+            con, "The Dark Tower: The Drawing of the Three", "Stephen King"
+        )
+        coauthor_id = _candidate(
+            con, "This Is How You Lose the Time War", "Max Gladstone"
+        )
+        for cid, vec in (
+            (unboosted_then_boosted_id, [0.80, 0.25, 0.15]),
+            (sequel_id, [0.76, 0.28, 0.18]),
+            (coauthor_id, [0.74, 0.30, 0.20]),
+        ):
+            _store_vector(con, "candidate", cid, _served_candidate(con, cid), vec)
+        # Keep sequel & coauthor out of batch 1 so batch 1 is a pure unboosted Gunslinger batch.
+        con.executemany(
+            "UPDATE candidates SET status='rejected' WHERE id=?",
+            [(sequel_id,), (coauthor_id,)],
+        )
+
+    # 1. Score & serve Gunslinger BEFORE it was ever on a Goodreads shelf (unboosted).
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    with connect() as con:
+        _, unboosted_run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        unboosted_batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=?",
+            (unboosted_then_boosted_id,),
+        ).fetchone()[0]
+    assert unboosted_run_id is not None
+    assert unboosted_batch_id is not None
+
+    # 2. Score & serve the sequel in its own shelf-boosted batch (using another shelf book).
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status='rejected' WHERE id=?",
+            (unboosted_then_boosted_id,),
+        )
+        con.execute("UPDATE candidates SET status='new', score=0.0 WHERE id=?", (sequel_id,))
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author) "
+            "VALUES('to-read','goodreads_rss','The Dark Tower: The Drawing of the Three','Stephen King')"
+        )
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    with connect() as con:
+        _, sequel_run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        sequel_batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=?", (sequel_id,)
+        ).fetchone()[0]
+    assert sequel_run_id is not None
+    assert sequel_batch_id is not None
+
+    # 3. Put Gunslinger on to-read, score & serve a boosted Gunslinger batch/run.
+    with transaction() as con:
+        con.execute("DELETE FROM goodreads_shelf_items")
+        con.execute("UPDATE candidates SET status='rejected' WHERE id=?", (sequel_id,))
+        con.execute(
+            "UPDATE candidates SET status='new', score=0.0 WHERE id=?",
+            (unboosted_then_boosted_id,),
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author) "
+            "VALUES('to-read','goodreads_rss','The Dark Tower: The Gunslinger','Stephen King')"
+        )
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    with connect() as con:
+        _, boosted_gunslinger_run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        boosted_gunslinger_batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=?",
+            (unboosted_then_boosted_id,),
+        ).fetchone()[0]
+
+    # Purging subtitled Gunslinger shelf item erases its boosted batch & run,
+    # while preserving BOTH the unboosted Gunslinger batch/run AND the sequel's batch/run!
+    with transaction() as con:
+        purged = purge_recommendation_evidence(
+            con,
+            shelf_items=[
+                {"title": "The Dark Tower: The Gunslinger", "author": "Stephen King"}
+            ],
+        )
+        assert purged["scoring_batches_removed"] == 1
+        assert purged["runs_removed"] == 1
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?",
+                (boosted_gunslinger_batch_id,),
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?",
+                (boosted_gunslinger_run_id,),
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?", (unboosted_batch_id,)
+            ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (unboosted_run_id,)
+            ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?", (sequel_batch_id,)
+            ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (sequel_run_id,)
+            ).fetchone()
+            is not None
+        )
+
+    # 4. Co-authored shelf item promoted to `reads` with `additional_authors` and later purged via `read_ids`
+    #    erases the pre-promotion shelf batch/run while keeping the unrelated sequel batch/run intact.
+    with transaction() as con:
+        con.execute("DELETE FROM goodreads_shelf_items")
+        con.execute(
+            "UPDATE candidates SET status='rejected' WHERE id=?",
+            (unboosted_then_boosted_id,),
+        )
+        con.execute("UPDATE candidates SET status='new', score=0.0 WHERE id=?", (coauthor_id,))
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author,additional_authors) "
+            "VALUES('to-read','goodreads_csv','This Is How You Lose the Time War','Amal El-Mohtar','Max Gladstone')"
+        )
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    with connect() as con:
+        _, coauthor_run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        coauthor_batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=?", (coauthor_id,)
+        ).fetchone()[0]
+    with transaction() as con:
+        con.execute("DELETE FROM goodreads_shelf_items")
+        coauthor_read_id = con.execute(
+            "INSERT INTO reads(title,author,additional_authors,rating,source) "
+            "VALUES('This Is How You Lose the Time War','Amal El-Mohtar','Max Gladstone',5,'goodreads_csv')"
+        ).lastrowid
+        read_purged = purge_recommendation_evidence(con, read_ids=[int(coauthor_read_id)])
+        con.execute("DELETE FROM reads WHERE id=?", (coauthor_read_id,))
+        assert read_purged["scoring_batches_removed"] == 1
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?", (coauthor_batch_id,)
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (coauthor_run_id,)
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?", (sequel_batch_id,)
+            ).fetchone()
+            is not None
+        )
+
+    # 5. Bare-title shelf item ("The Dark Tower") still erases subtitled edition's boosted batch/run.
+    with transaction() as con:
+        con.execute("DELETE FROM goodreads_shelf_items")
+        con.execute("UPDATE candidates SET status='rejected' WHERE id=?", (coauthor_id,))
+        con.execute(
+            "UPDATE candidates SET status='new', score=0.0, explanation='[]' WHERE id=?",
+            (unboosted_then_boosted_id,),
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author) "
+            "VALUES('to-read','goodreads_rss','The Dark Tower','Stephen King')"
+        )
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    with connect() as con:
+        _, bare_boosted_run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        bare_boosted_batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=?",
+            (unboosted_then_boosted_id,),
+        ).fetchone()[0]
+    with transaction() as con:
+        bare_purged = purge_recommendation_evidence(
+            con,
+            shelf_items=[{"title": "The Dark Tower", "author": "Stephen King"}],
+        )
+        assert bare_purged["scoring_batches_removed"] >= 1
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?", (bare_boosted_batch_id,)
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (bare_boosted_run_id,)
+            ).fetchone()
+            is None
+        )
+

@@ -2248,6 +2248,31 @@ def archive_recommendation_outcome(
         return False
 
 
+def _candidate_has_shelf_evidence(item: Mapping[str, Any]) -> bool:
+    """Return whether a candidate row or snapshot carries Goodreads shelf state."""
+
+    if bool(item.get("on_goodreads_to_read")):
+        return True
+    try:
+        if float(item.get("shelf_boost") or 0.0) > 0:
+            return True
+    except (TypeError, ValueError, OverflowError):
+        pass
+    explanation = item.get("explanation")
+    if isinstance(explanation, str):
+        if "On your Goodreads to-read shelf" not in explanation:
+            return False
+        try:
+            explanation = json.loads(explanation)
+        except (TypeError, ValueError):
+            return False
+    return (
+        isinstance(explanation, Sequence)
+        and not isinstance(explanation, (str, bytes))
+        and "On your Goodreads to-read shelf" in explanation
+    )
+
+
 def _batch_payload_has_any_shelf_evidence(payload: Mapping[str, Any]) -> set[int]:
     """Return candidate IDs carrying Goodreads shelf state inside a batch payload."""
 
@@ -2263,20 +2288,11 @@ def _batch_payload_has_any_shelf_evidence(payload: Mapping[str, Any]) -> set[int
     for item in payload.get("candidate_outputs") or ():
         if not isinstance(item, Mapping):
             continue
-        has_boost = bool(item.get("on_goodreads_to_read"))
-        if not has_boost:
-            try:
-                has_boost = float(item.get("shelf_boost") or 0.0) > 0
-            except (TypeError, ValueError, OverflowError):
-                has_boost = False
-        if not has_boost:
-            explanation = item.get("explanation")
-            has_boost = (
-                isinstance(explanation, Sequence)
-                and not isinstance(explanation, (str, bytes))
-                and "On your Goodreads to-read shelf" in explanation
-            )
-        if has_boost and item.get("candidate_id") is not None and not isinstance(item.get("candidate_id"), bool):
+        if (
+            _candidate_has_shelf_evidence(item)
+            and item.get("candidate_id") is not None
+            and not isinstance(item.get("candidate_id"), bool)
+        ):
             try:
                 matched_ids.add(int(item["candidate_id"]))
             except (TypeError, ValueError, OverflowError):
@@ -2399,29 +2415,23 @@ def purge_recommendation_evidence(
 
     scoring_batch_ids: set[str] = set()
     if shelf_rows and not clear_all_evidence:
-        from .identity import book_row_identity_match_keys
+        from .identity import AsymmetricIdentityLookup
 
-        matched_shelf_candidate_ids: set[int] = set()
-        shelf_identity_hashes: set[str] = set()
-        shelf_match_keys: set[tuple[str, ...]] = set()
-        for srow in shelf_rows:
-            shelf_match_keys.update(book_row_identity_match_keys(srow))
-            if srow.get("title") or srow.get("author"):
-                shelf_identity_hashes.add(
-                    _identity_hash(srow.get("title"), srow.get("author"))
-                )
-        if shelf_match_keys:
+        shelf_lookup = AsymmetricIdentityLookup.from_rows(shelf_rows)
+        if shelf_lookup:
+            live_matched_shelf_cids: set[int] = set()
             for crow in connection.execute(
                 "SELECT c.id, c.title, c.author, c.source_url, c.score_batch_id, "
+                "c.isbn13, c.isbn10, c.explanation, "
                 "q.work_id AS quality_work_id, q.provider AS quality_provider, "
                 "q.provider_id AS quality_provider_id, "
                 "q.isbn13 AS quality_isbn13, q.isbn10 AS quality_isbn10 "
                 "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id"
             ).fetchall():
                 cdict = dict(crow)
-                if set(book_row_identity_match_keys(cdict)) & shelf_match_keys:
-                    matched_shelf_candidate_ids.add(int(cdict["id"]))
-                    if cdict.get("score_batch_id"):
+                if shelf_lookup.matches(cdict):
+                    live_matched_shelf_cids.add(int(cdict["id"]))
+                    if cdict.get("score_batch_id") and _candidate_has_shelf_evidence(cdict):
                         scoring_batch_ids.add(str(cdict["score_batch_id"]))
             for brow in connection.execute(
                 "SELECT id, payload_encoding, payload FROM scoring_batches "
@@ -2436,63 +2446,78 @@ def purge_recommendation_evidence(
                     continue
                 if not isinstance(bpayload, Mapping):
                     continue
-                matched_in_batch = False
+                boosted_ids = _batch_payload_has_any_shelf_evidence(bpayload)
+                if not boosted_ids:
+                    continue
                 for cinput in bpayload.get("candidate_inputs") or ():
-                    if isinstance(cinput, Mapping) and (
-                        set(book_row_identity_match_keys(cinput)) & shelf_match_keys
+                    if (
+                        not isinstance(cinput, Mapping)
+                        or cinput.get("id") is None
+                        or isinstance(cinput.get("id"), bool)
                     ):
-                        matched_in_batch = True
-                        if cinput.get("id") is not None and not isinstance(cinput.get("id"), bool):
-                            matched_shelf_candidate_ids.add(int(cinput["id"]))
-                if matched_in_batch:
-                    scoring_batch_ids.add(bid)
-        ordered_shelf_hashes = sorted(shelf_identity_hashes)
-        for start in range(0, len(ordered_shelf_hashes), 400):
-            hbatch = ordered_shelf_hashes[start : start + 400]
-            hmarks = ",".join("?" for _ in hbatch)
-            for sbc in connection.execute(
-                "SELECT batch_id, candidate_id FROM scoring_batch_candidates "
-                f"WHERE identity_hash IN ({hmarks})",
-                hbatch,
+                        continue
+                    cid = int(cinput["id"])
+                    if cid in boosted_ids and (
+                        cid in live_matched_shelf_cids or shelf_lookup.matches(cinput)
+                    ):
+                        scoring_batch_ids.add(bid)
+                        live_matched_shelf_cids.add(cid)
+                        break
+            for erow in connection.execute(
+                "SELECT run_id, candidate_id, candidate_snapshot_json "
+                "FROM recommendation_evidence_exposures "
+                "WHERE candidate_snapshot_json LIKE '%Goodreads to-read shelf%' "
+                "OR candidate_snapshot_json LIKE '%shelf_boost%' "
+                "OR candidate_snapshot_json LIKE '%on_goodreads_to_read%'"
             ).fetchall():
-                scoring_batch_ids.add(str(sbc["batch_id"]))
-                matched_shelf_candidate_ids.add(int(sbc["candidate_id"]))
-            selected_runs.update(
-                str(r["run_id"])
-                for r in connection.execute(
-                    "SELECT run_id FROM recommendation_run_evidence_candidates "
-                    f"WHERE identity_hash IN ({hmarks}) UNION "
-                    "SELECT run_id FROM recommendation_evidence_exposures "
-                    f"WHERE identity_hash IN ({hmarks})",
-                    (*hbatch, *hbatch),
-                ).fetchall()
-                if r["run_id"]
-            )
-        ordered_shelf_cids = sorted(matched_shelf_candidate_ids)
-        for start in range(0, len(ordered_shelf_cids), 400):
-            cbatch = ordered_shelf_cids[start : start + 400]
-            cmarks = ",".join("?" for _ in cbatch)
-            scoring_batch_ids.update(
-                str(r["batch_id"])
-                for r in connection.execute(
-                    "SELECT batch_id FROM scoring_batch_candidates "
-                    f"WHERE candidate_id IN ({cmarks})",
-                    cbatch,
-                ).fetchall()
-            )
-            selected_runs.update(
-                str(r["run_id"])
-                for r in connection.execute(
-                    "SELECT run_id FROM recommendation_run_evidence_candidates "
-                    f"WHERE candidate_id IN ({cmarks}) UNION "
-                    "SELECT run_id FROM recommendation_evidence_exposures "
-                    f"WHERE candidate_id IN ({cmarks}) UNION "
-                    "SELECT run_id FROM recommendation_impressions "
-                    f"WHERE candidate_id IN ({cmarks})",
-                    (*cbatch, *cbatch, *cbatch),
-                ).fetchall()
-                if r["run_id"]
-            )
+                rid = str(erow["run_id"] or "")
+                if not rid or rid in selected_runs:
+                    continue
+                try:
+                    esnap = json.loads(erow["candidate_snapshot_json"] or "{}")
+                except Exception:
+                    continue
+                if not isinstance(esnap, Mapping) or not _candidate_has_shelf_evidence(esnap):
+                    continue
+                raw_cid = erow["candidate_id"]
+                cid = (
+                    int(raw_cid)
+                    if raw_cid is not None and not isinstance(raw_cid, bool)
+                    else None
+                )
+                if (cid is not None and cid in live_matched_shelf_cids) or shelf_lookup.matches(esnap):
+                    selected_runs.add(rid)
+            for rrow in connection.execute(
+                "SELECT run_id, payload_encoding, payload FROM recommendation_run_evidence "
+                "WHERE capture_status='complete'"
+            ).fetchall():
+                rid = str(rrow["run_id"] or "")
+                if (
+                    not rid
+                    or rid in selected_runs
+                    or rrow["payload_encoding"] != "zlib-json"
+                    or not rrow["payload"]
+                ):
+                    continue
+                try:
+                    rpayload = json.loads(zlib.decompress(bytes(rrow["payload"])))
+                except Exception:
+                    continue
+                pools = rpayload.get("pools") if isinstance(rpayload, Mapping) else None
+                if not isinstance(pools, Mapping):
+                    continue
+                matched_in_run = False
+                for pool_key in ("base", "personalized", "final"):
+                    for pitem in pools.get(pool_key) or ():
+                        if not isinstance(pitem, Mapping) or not _candidate_has_shelf_evidence(pitem):
+                            continue
+                        cid = _candidate_id(pitem) or _profile_candidate_id(pitem)
+                        if (cid is not None and cid in live_matched_shelf_cids) or shelf_lookup.matches(pitem):
+                            matched_in_run = True
+                            break
+                    if matched_in_run:
+                        selected_runs.add(rid)
+                        break
     if candidates:
         scoring_batch_ids.update(
             str(row["batch_id"])
@@ -2523,22 +2548,23 @@ def purge_recommendation_evidence(
                 ).fetchall()
             )
         if not clear_all_evidence:
-            from .identity import book_row_identity_match_keys
+            from .identity import AsymmetricIdentityLookup
 
-            purged_read_keys: set[tuple[str, ...]] = set()
+            purged_read_rows: list[dict[str, Any]] = []
             for start in range(0, len(reads), 400):
                 batch = reads[start : start + 400]
                 read_marks = ",".join("?" for _ in batch)
                 for rrow in connection.execute(
-                    "SELECT r.title, r.author, r.isbn, r.openlibrary_work_id, "
+                    "SELECT r.title, r.author, r.additional_authors, r.isbn, r.openlibrary_work_id, "
                     "m.verified_work_id AS quality_work_id, m.identity_provider AS quality_provider, "
                     "m.identity_provider_id AS quality_provider_id "
                     f"FROM reads r LEFT JOIN read_metadata m ON m.read_id=r.id "
                     f"WHERE r.id IN ({read_marks})",
                     batch,
                 ).fetchall():
-                    purged_read_keys.update(book_row_identity_match_keys(dict(rrow)))
-            if purged_read_keys:
+                    purged_read_rows.append(dict(rrow))
+            purged_read_lookup = AsymmetricIdentityLookup.from_rows(purged_read_rows)
+            if purged_read_lookup:
                 for brow in connection.execute(
                     "SELECT id, payload_encoding, payload FROM scoring_batches "
                     "WHERE capture_status='complete'"
@@ -2565,7 +2591,7 @@ def purge_recommendation_evidence(
                             and cinput.get("id") is not None
                             and not isinstance(cinput.get("id"), bool)
                             and int(cinput["id"]) in boosted_ids
-                            and (set(book_row_identity_match_keys(cinput)) & purged_read_keys)
+                            and purged_read_lookup.matches(cinput)
                         ):
                             scoring_batch_ids.add(bid)
                             break

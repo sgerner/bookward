@@ -2419,32 +2419,43 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
     """Purge recommendation evidence for removed shelf rows not remaining on any shelf or in reads."""
     if not previous_rows:
         return
-    remaining_keys: set[tuple[str, ...]] = set()
-    for row in con.execute(
-        "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
-        "FROM goodreads_shelf_items"
-    ).fetchall():
-        remaining_keys.update(book_row_identity_match_keys(dict(row)))
+    from .identity import AsymmetricIdentityLookup
+
+    remaining_lookup = AsymmetricIdentityLookup.from_rows(
+        dict(row)
+        for row in con.execute(
+            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
+            "FROM goodreads_shelf_items"
+        ).fetchall()
+    )
     removed_rows = [
-        row
-        for row in previous_rows
-        if not set(book_row_identity_match_keys(row)).issubset(remaining_keys)
+        row for row in previous_rows if not remaining_lookup.matches(row)
     ]
     if not removed_rows:
         return
-    read_keys: set[tuple[str, ...]] = set()
-    for row in con.execute(
-        "SELECT title, author, additional_authors, isbn, openlibrary_work_id FROM reads"
-    ).fetchall():
-        read_keys.update(book_row_identity_match_keys(dict(row)))
+    raw_reads = [
+        dict(row)
+        for row in con.execute(
+            "SELECT id, title, author, additional_authors, isbn, openlibrary_work_id FROM reads"
+        ).fetchall()
+    ]
+    read_metadata_rows = [
+        dict(row)
+        for row in con.execute(
+            "SELECT read_id, verified_work_id, identity_provider, "
+            "identity_provider_id, identity_hash "
+            "FROM read_metadata WHERE verified_work_id != ''"
+        ).fetchall()
+    ]
+    read_lookup = AsymmetricIdentityLookup.from_rows(
+        read_identity_rows_with_current_verified_work_ids(raw_reads, read_metadata_rows)
+    )
     # Intentional: books promoted from shelves into `reads` remain part
     # of the user's library and retain prior batches/runs so read-outcome
     # attribution and score provenance stay intact (erased via `read_ids`
     # if the read row itself is later purged).
     deleted_shelf_rows = [
-        row
-        for row in removed_rows
-        if not (set(book_row_identity_match_keys(row)) & read_keys)
+        row for row in removed_rows if not read_lookup.matches(row)
     ]
     if deleted_shelf_rows:
         from .decision_evidence import purge_recommendation_evidence

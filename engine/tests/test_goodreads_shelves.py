@@ -1463,3 +1463,100 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
         ("goodreads_rss", "RSS Removed Boosted"),
     ]
 
+
+def test_purge_deleted_shelf_evidence_does_not_collide_with_remaining_or_read_series_sequels(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect, transaction
+    from afterword_engine.main import tracked_recommendations
+
+    db_path = tmp_path / "sequel_shelf_purge.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) "
+            "VALUES(999, 'Curated', 'https://example.com/feed', 'rss', 1)"
+        )
+        for cid, title in (
+            (201, "The Dark Tower: The Gunslinger"),
+            (202, "The Dark Tower: The Drawing of the Three"),
+        ):
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, description, genres, status, normalized_key) "
+                "VALUES(?, 999, ?, 'Stephen King', 'Dark fantasy', '[\"fantasy\"]', 'new', ?)",
+                (cid, title, normalize_key(title, "Stephen King")),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, "
+                "metadata_confidence=1.0 WHERE candidate_id=?",
+                (cid,),
+            )
+
+    csv_initial = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "The Dark Tower: The Waste Lands,Stephen King,5,2025/05/01,2025/04/01,read,\n"
+        "The Dark Tower: The Gunslinger,Stephen King,0,,2026/01/10,to-read,\n"
+        "The Dark Tower: The Drawing of the Three,Stephen King,0,,2026/01/11,to-read,\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(csv_initial) == 1
+
+    # Score & serve Gunslinger first, then score & serve Drawing of the Three separately.
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected' WHERE id=202")
+    assert asyncio.run(score_all("local", "hashing-768")) == 1
+    with connect() as con:
+        _, gunslinger_run = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        gunslinger_batch = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=201"
+        ).fetchone()[0]
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected' WHERE id=201")
+        con.execute("UPDATE candidates SET status='new', score=0.0 WHERE id=202")
+    assert asyncio.run(score_all("local", "hashing-768")) == 1
+    with connect() as con:
+        _, drawing_run = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        drawing_batch = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=202"
+        ).fetchone()[0]
+
+    # Re-import CSV dropping Gunslinger from to-read while keeping Waste Lands (read) and Drawing (to-read).
+    csv_after = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "The Dark Tower: The Waste Lands,Stephen King,5,2025/05/01,2025/04/01,read,\n"
+        "The Dark Tower: The Drawing of the Three,Stephen King,0,,2026/01/11,to-read,\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(csv_after) == 1
+
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?", (gunslinger_batch,)
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (gunslinger_run,)
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?", (drawing_batch,)
+            ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (drawing_run,)
+            ).fetchone()
+            is not None
+        )
+

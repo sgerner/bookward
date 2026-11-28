@@ -27,7 +27,13 @@ from afterword_engine.main import recommendation_list
 from afterword_engine.discovery_slate import diversify_discovery_slate, empty_diagnostics
 from afterword_engine.embeddings import content_hash
 from afterword_engine.exploration import epsilon_tail_explore
-from afterword_engine.identity import book_identity, book_identity_match_index, book_row_identity_match_keys
+from afterword_engine.identity import (
+    ReadIdentityIndex,
+    book_identity,
+    book_identity_match_index,
+    book_row_identity_match_keys,
+)
+from afterword_engine.ingestion import read_identity_rows_with_current_verified_work_ids
 from afterword_engine.interaction_personalization import (
     load_cached_candidate_vectors,
     load_interaction_events,
@@ -100,8 +106,15 @@ def _fixture_connection(snapshot: Mapping[str, Any]) -> sqlite3.Connection:
         );
         CREATE TABLE reads (
             id INTEGER PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL,
+            additional_authors TEXT NOT NULL DEFAULT '',
             rating REAL, read_at TEXT, isbn TEXT, source TEXT NOT NULL DEFAULT '',
             created_at TEXT, openlibrary_work_id TEXT
+        );
+        CREATE TABLE read_metadata (
+            read_id INTEGER PRIMARY KEY, verified_work_id TEXT NOT NULL DEFAULT '',
+            identity_provider TEXT NOT NULL DEFAULT '',
+            identity_provider_id TEXT NOT NULL DEFAULT '',
+            identity_hash TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE feedback (
             id INTEGER PRIMARY KEY, candidate_id INTEGER NOT NULL, action TEXT NOT NULL,
@@ -172,16 +185,33 @@ def _fixture_connection(snapshot: Mapping[str, Any]) -> sqlite3.Connection:
         ],
     )
     con.executemany(
-        """INSERT INTO reads(id,title,author,rating,read_at,isbn,source,created_at,openlibrary_work_id)
-        VALUES(?,?,?,?,?,?,?,?,?)""",
+        """INSERT INTO reads(
+            id,title,author,additional_authors,rating,read_at,isbn,source,created_at,openlibrary_work_id
+        ) VALUES(?,?,?,?,?,?,?,?,?,?)""",
         [
             (
                 int(item["id"]), str(item.get("title") or ""),
-                str(item.get("author") or ""), item.get("rating"), item.get("read_at"),
+                str(item.get("author") or ""), str(item.get("additional_authors") or ""),
+                item.get("rating"), item.get("read_at"),
                 item.get("isbn"), str(item.get("source") or ""), item.get("created_at"),
                 item.get("openlibrary_work_id"),
             )
             for item in snapshot.get("reads", [])
+        ],
+    )
+    con.executemany(
+        """INSERT INTO read_metadata(
+            read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash
+        ) VALUES(?,?,?,?,?)""",
+        [
+            (
+                int(item["read_id"]), str(item.get("verified_work_id") or ""),
+                str(item.get("identity_provider") or ""),
+                str(item.get("identity_provider_id") or ""),
+                str(item.get("identity_hash") or ""),
+            )
+            for item in snapshot.get("read_metadata", [])
+            if item.get("read_id") is not None
         ],
     )
     con.executemany(
@@ -381,16 +411,24 @@ def _score_eligible_candidates(connection: sqlite3.Connection) -> list[dict[str,
         FROM candidates c
         JOIN sources s ON s.id=c.source_id
         JOIN candidate_quality q ON q.candidate_id=c.id
-        WHERE c.status IN ('new','recommended')
+        WHERE c.status IN ('new','recommended','maybe_later')
           AND q.quality_status='accepted'
           AND s.enabled=1
     """
-    read_keys = book_identity_match_index(
-        [dict(item) for item in connection.execute("SELECT * FROM reads").fetchall()]
+    read_history = [dict(item) for item in connection.execute("SELECT * FROM reads").fetchall()]
+    read_metadata_rows = [
+        dict(item)
+        for item in connection.execute(
+            "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
+            "FROM read_metadata WHERE verified_work_id!=''"
+        ).fetchall()
+    ]
+    read_identity_index = ReadIdentityIndex.from_reads(
+        read_identity_rows_with_current_verified_work_ids(read_history, read_metadata_rows)
     )
     return [
         dict(item) for item in connection.execute(query).fetchall()
-        if not book_row_identity_match_keys(dict(item)) & read_keys
+        if not read_identity_index.matches(dict(item))
     ]
 
 
