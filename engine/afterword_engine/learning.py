@@ -174,11 +174,17 @@ def create_recommendation_run(
             )
         try:
             con.execute("SAVEPOINT archive_served_exposures")
+            precomputed_identities = (
+                decision_evidence.get("_identity_hashes")
+                if isinstance(decision_evidence, Mapping)
+                else None
+            )
             archive_served_exposures(
                 con,
                 run_id=run_id,
                 recommendations=items,
                 presented_at=now,
+                identity_hashes=precomputed_identities,
             )
             con.execute("RELEASE SAVEPOINT archive_served_exposures")
         except Exception:
