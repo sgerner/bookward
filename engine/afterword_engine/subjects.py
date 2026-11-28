@@ -9,6 +9,8 @@ import unicodedata
 
 
 _CLASSIFICATION_PREFIX = re.compile(r"^\s*\d{2,3}\.\d{1,3}\s+")
+_SERIES_PREFIX = re.compile(r"^series\s*:\s*", re.IGNORECASE)
+_NYT_PREFIX = re.compile(r"^nyt\s*:", re.IGNORECASE)
 _WHITESPACE = re.compile(r"\s+")
 _HTML_TAG = re.compile(r"<[^>]*>")
 _NOISE_SUBJECTS = {
@@ -19,6 +21,55 @@ _NOISE_SUBJECTS = {
     "open library staff picks",
     "staff picks",
 }
+
+
+def _iter_raw_subjects(value: object) -> list[str]:
+    if isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except (TypeError, ValueError):
+            values: list[object] = [value]
+        else:
+            values = list(decoded) if isinstance(decoded, (list, tuple)) else [decoded]
+    elif isinstance(value, (list, tuple, set)):
+        values = list(value)
+    else:
+        return []
+
+    cleaned: list[str] = []
+    for raw in values:
+        if isinstance(raw, dict):
+            raw = raw.get("name") or raw.get("subject") or raw.get("value") or raw.get("text") or ""
+        subject = unicodedata.normalize("NFKC", str(raw or ""))
+        subject = _WHITESPACE.sub(" ", _HTML_TAG.sub(" ", subject)).strip(" \t\r\n,;|")
+        subject = subject[:160].strip()
+        if subject:
+            cleaned.append(subject)
+    return cleaned
+
+
+def extract_series_subjects(value: object, limit: int = 4) -> list[str]:
+    """Return cleaned series tag values extracted from raw `series:` subjects."""
+
+    if limit <= 0:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for subject in _iter_raw_subjects(value):
+        if not _SERIES_PREFIX.match(subject):
+            continue
+        series_raw = _SERIES_PREFIX.sub("", subject).strip(" \t\r\n,;|_/-")
+        series_clean = _WHITESPACE.sub(" ", series_raw.replace("_", " ")).strip()
+        if not series_clean or len(series_clean) > 120:
+            continue
+        key = _subject_key(series_clean)
+        if not key or len(key) < 2 or key in seen:
+            continue
+        seen.add(key)
+        found.append(f"series:{series_clean}")
+        if len(found) >= limit:
+            break
+    return found
 
 
 def _subject_key(value: str) -> str:
@@ -34,27 +85,10 @@ def normalize_subjects(value: object, limit: int = 8) -> list[str]:
     if limit <= 0:
         return []
 
-    if isinstance(value, str):
-        try:
-            decoded = json.loads(value)
-        except (TypeError, ValueError):
-            values = [value]
-        else:
-            values = decoded if isinstance(decoded, (list, tuple)) else [decoded]
-    elif isinstance(value, (list, tuple)):
-        values = list(value)
-    else:
-        return []
-
     subjects: list[str] = []
     seen: set[str] = set()
-    for raw in values:
-        if isinstance(raw, dict):
-            raw = raw.get("name") or raw.get("subject") or raw.get("value") or raw.get("text") or ""
-        subject = unicodedata.normalize("NFKC", str(raw or ""))
-        subject = _WHITESPACE.sub(" ", _HTML_TAG.sub(" ", subject)).strip(" \t\r\n,;|")
-        subject = subject[:160].strip()
-        if not subject or subject.casefold().startswith("nyt:"):
+    for subject in _iter_raw_subjects(value):
+        if _NYT_PREFIX.match(subject) or _SERIES_PREFIX.match(subject):
             continue
         subject = _CLASSIFICATION_PREFIX.sub("", subject).strip()
         if not subject or len(subject) > 80:

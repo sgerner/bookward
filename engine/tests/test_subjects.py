@@ -43,3 +43,30 @@ def test_embedding_document_uses_clean_subject_text_not_raw_catalog_fields():
 
 def test_read_embedding_document_preserves_historical_cache_representation():
     assert document({"title": "A read", "author": "Writer", "rating": 5}) == "A read Writer [] "
+
+
+def test_subjects_exclude_raw_series_tags_and_extract_series_subjects_separately():
+    from afterword_engine.subjects import extract_series_subjects
+
+    raw = [
+        "Fantasy",
+        "series:Alex_Stern",
+        " series:The_Broken_Earth ",
+        "nyt:hardcover-fiction=2023-01-29",
+        "Dark Academia",
+    ]
+    assert normalize_subjects(raw) == ["Fantasy", "Dark Academia"]
+    assert extract_series_subjects(raw) == ["series:Alex Stern", "series:The Broken Earth"]
+
+    text = document(
+        {
+            "title": "Hell Bent",
+            "author": "Leigh Bardugo",
+            "description": "A descent into the underworld.",
+            "genres": raw,
+        }
+    )
+    assert "series:" not in text.lower()
+    assert "alex_stern" not in text.lower()
+    assert "Subjects: Fantasy; Dark Academia" in text
+

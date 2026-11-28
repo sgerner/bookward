@@ -979,3 +979,62 @@ def test_scoring_work_lookup_serving_and_digest_include_shared_active_candidate(
     matching_digest = [item for item in digest_candidates if item["id"] == candidate["id"]]
     assert len(matching_digest) == 1
     assert matching_digest[0]["source_name"] == "Curated Sci-Fi"
+
+
+def test_open_library_ingestion_strips_series_tags_from_genres_and_surfaces_series_label(database):
+    from afterword_engine.ingestion import (
+        _parse_open_library,
+        _persist_scanned_candidate_chunk,
+    )
+    from afterword_engine.main import recommendation_list
+
+    parsed = _parse_open_library(
+        {
+            "works": [
+                {
+                    "key": "/works/OLSERIES5W",
+                    "title": "The Obelisk Gate",
+                    "authors": [{"name": "N. K. Jemisin"}],
+                    "subject": [
+                        "Science Fiction",
+                        "series:The_Broken_Earth",
+                        "nyt:trade-fiction-paperback=2016-09-04",
+                        "Fantasy",
+                    ],
+                    "first_publish_year": 2016,
+                }
+            ]
+        },
+        "https://openlibrary.org/subjects/fantasy.json",
+    )
+    assert len(parsed) == 1
+    assert parsed[0]["genres"] == ["Science Fiction", "Fantasy"]
+    assert parsed[0]["_series_tags"] == ["series:The Broken Earth"]
+
+    with transaction() as con:
+        sid = con.execute(
+            "INSERT INTO sources(name,url,enabled,weight) VALUES(?,?,1,1.0) RETURNING id",
+            ("Open Library Fantasy", "https://openlibrary.org/subjects/fantasy.json"),
+        ).fetchone()[0]
+    source_row = row("SELECT * FROM sources WHERE id=?", (sid,))
+    _persist_scanned_candidate_chunk(source_row, parsed, checked_at="2026-11-01 00:00:00")
+
+    stored = row("SELECT id,genres FROM candidates WHERE title='The Obelisk Gate'")
+    assert json.loads(stored["genres"]) == ["Science Fiction", "Fantasy"]
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected' WHERE id!=?", (stored["id"],))
+        con.execute(
+            "UPDATE candidates SET status='recommended',score=91.5 WHERE id=?",
+            (stored["id"],),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+            (stored["id"],),
+        )
+
+    served = recommendation_list(status="recommended", limit=None)
+    assert len(served) == 1
+    assert served[0]["genres"] == ["Science Fiction", "Fantasy"]
+    assert served[0]["series_label"] == "The Broken Earth"
+

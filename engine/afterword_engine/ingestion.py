@@ -67,7 +67,7 @@ from .security import (
     sanitize_pinned_error_message,
     validate_public_url,
 )
-from .subjects import normalize_subjects
+from .subjects import extract_series_subjects, normalize_subjects
 
 GOODREADS_TIP_RE = re.compile(
     r'''new\s+Tip\(\$\('(?P<id>bookCover[^']+)'\),\s*"(?P<body>(?:\\.|[^"\\])*)"\s*,''',
@@ -473,18 +473,22 @@ def _parse_open_library(payload, source_url):
         subjects = work.get("subject") or work.get("subjects") or []
         if isinstance(subjects, str):
             subjects = [subjects]
+        series_tags = extract_series_subjects(subjects)
+        parsed_item = {
+            "title": title[:500],
+            "author": author[:300],
+            "description": _clean_text(description),
+            "cover_url": safe_cover_url(f"https://covers.openlibrary.org/b/id/{int(cover_id)}-L.jpg", source_url) if str(cover_id).isdigit() else "",
+            "source_url": source,
+            "release_date": _date_value(raw_release_date),
+            "date_kind": _date_kind(raw_release_date),
+            "genres": normalize_subjects(subjects, limit=8),
+        }
+        if series_tags:
+            parsed_item["_series_tags"] = series_tags
         items.append(
             _with_source_isbn(
-                {
-                    "title": title[:500],
-                    "author": author[:300],
-                    "description": _clean_text(description),
-                    "cover_url": safe_cover_url(f"https://covers.openlibrary.org/b/id/{int(cover_id)}-L.jpg", source_url) if str(cover_id).isdigit() else "",
-                    "source_url": source,
-                    "release_date": _date_value(raw_release_date),
-                    "date_kind": _date_kind(raw_release_date),
-                    "genres": [str(subject)[:80] for subject in subjects[:8] if subject],
-                },
+                parsed_item,
                 [work.get(key) for key in ("isbn13", "isbn10", "isbn")],
             )
         )
@@ -4119,7 +4123,19 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             limit=METADATA_GENRE_LIMIT,
         )
         genres_json = json.dumps(genres, ensure_ascii=False, separators=(",", ":"))
-        source_fields = set(item.get("_source_provided_fields", []))
+        source_series_tags = [
+            str(tag) for tag in (item.get("_series_tags") or []) if str(tag).strip()
+        ]
+        if "_source_provided_fields" in item:
+            source_fields = set(item.get("_source_provided_fields", []))
+        else:
+            source_fields = {
+                field
+                for field in ("description", "cover_url", "release_date", "genres")
+                if item.get(field)
+            }
+        if source_series_tags:
+            source_fields.add("genres")
         existing_release_date = str(existing["release_date"] or "").strip() if existing else ""
         existing_date_kind = str(existing["date_kind"] or "").strip().lower() if existing else ""
         incoming_release_date = str(item.get("release_date") or "").strip() or None
@@ -4221,14 +4237,24 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                         }
                         for field in source_fields
                     },
-                    "source_payloads": [],
+                    "source_payloads": (
+                        [
+                            {
+                                "provider": "source",
+                                "provider_id": str(source["id"]),
+                                "payload": {"series_tags": source_series_tags},
+                            }
+                        ]
+                        if source_series_tags
+                        else []
+                    ),
                 }
             }
             contributed = {
                 "description": description_added,
                 "cover_url": cover_added,
                 "release_date": release_added,
-                "genres": genres_added,
+                "genres": genres_added or bool(source_series_tags),
             }
             for field, applied in contributed.items():
                 if not applied:
@@ -4456,7 +4482,7 @@ async def scan_source(source):
         item["_scan_enrichment_id"] = item_index
         item["_source_provided_fields"] = [
             field for field in ("description", "cover_url", "release_date", "genres")
-            if item.get(field)
+            if item.get(field) or (field == "genres" and item.get("_series_tags"))
         ]
         item["_source_provider_id"] = str(source["id"])
         stored = stored_candidates.get(
