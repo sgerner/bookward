@@ -8,7 +8,7 @@ import numpy as np
 from .database import fenced_async, rows, transaction, connect
 from .embeddings import get_embedder, content_hash, vector_blob
 from .ranking import normalized_vector_matrix as _normalized_vectors, rank_candidates
-from .identity import ReadIdentityIndex
+from .identity import BookIdentityProfile, ReadIdentityIndex
 from .subjects import normalize_subjects
 SCORING_BATCH_SIZE = 256
 LOGGER = logging.getLogger(__name__)
@@ -228,10 +228,15 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         "WHERE c.status IN ('new','recommended','maybe_later') AND q.quality_status='accepted' "
         "AND s.enabled=1"
     )
-    candidates = [
-        item for item in candidates
-        if not read_identity_index.matches(item)
-    ]
+    candidate_profiles_by_id: dict[int, BookIdentityProfile] = {}
+    unread_candidates = []
+    for item in candidates:
+        profile = BookIdentityProfile.from_row(item)
+        if read_identity_index.matches_profile(profile):
+            continue
+        candidate_profiles_by_id[int(item["id"])] = profile
+        unread_candidates.append(item)
+    candidates = unread_candidates
     with transaction() as con:
         con.execute(
             """UPDATE candidates SET status='new', score=0, explanation='[]',
@@ -279,7 +284,6 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         for item, vector in zip(candidate_items, all_candidate_vectors)
     }
     candidate_vectors = [vectors_by_id[int(item["id"])] for item in candidates]
-    from .identity import book_row_identity_match_keys
     with connect() as con:
         shelf_rows = con.execute(
             "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id FROM goodreads_shelf_items"
@@ -288,7 +292,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     currently_reading_keys: set[tuple[str, ...]] = set()
     for srow in shelf_rows:
         target = currently_reading_keys if srow["shelf"] == "currently-reading" else to_read_keys
-        target.update(book_row_identity_match_keys(dict(srow)))
+        target.update(BookIdentityProfile.from_row(srow).match_keys)
 
     ranked = rank_candidates(reads, read_vectors, candidates, candidate_vectors)
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
@@ -298,7 +302,10 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         written = []
         to_read_written_ids: list[int] = []
         for candidate in ranked:
-            cand_keys = set(book_row_identity_match_keys(candidate))
+            profile = candidate_profiles_by_id.get(int(candidate["id"]))
+            if profile is None:
+                profile = BookIdentityProfile.from_row(candidate)
+            cand_keys = profile.match_keys
             if cand_keys & currently_reading_keys and candidate.get("status") in {"new", "recommended"}:
                 con.execute(
                     "UPDATE candidates SET status='hidden', score=0, explanation='[]', score_batch_id=NULL, "

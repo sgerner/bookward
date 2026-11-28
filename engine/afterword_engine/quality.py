@@ -51,13 +51,13 @@ from .covers import (
 from .database import connect, persist_metadata_field_provenance, private_setting, row, rows, transaction
 from .http_bounds import JSON_CONTENT_TYPES, stream_response_async
 from .identity import (
+    BookIdentityProfile,
     ReadIdentityIndex,
     _AUTHOR_SUFFIXES,
     _title_without_format_suffix,
     book_author_identity_key,
     book_identity,
     book_identity_match_index,
-    book_row_identity_match_keys,
     canonical_part,
 )
 from .isbn import canonical_isbn, isbn_parts, isbn_parts_from_source
@@ -3124,12 +3124,20 @@ def _dedupe_and_hide(con) -> int:
             "FROM read_metadata WHERE verified_work_id!=''"
         ).fetchall()
     ]
+    active_profiles = {
+        int(item["id"]): BookIdentityProfile.from_row(item)
+        for item in active
+    }
     read_index = ReadIdentityIndex.from_reads(
         read_identity_rows_with_current_verified_work_ids(
             read_rows, read_metadata_rows
         )
     )
-    overlap = [item for item in active if read_index.matches(item)]
+    overlap = [
+        item
+        for item in active
+        if read_index.matches_profile(active_profiles[int(item["id"])])
+    ]
     reject_candidates((item["id"] for item in overlap), "read_overlap")
     overlap_ids = {item["id"] for item in overlap}
 
@@ -3145,9 +3153,10 @@ def _dedupe_and_hide(con) -> int:
         ).fetchall()
     )
     shortlisted_overlap = [
-        item for item in active
+        item
+        for item in active
         if item["id"] not in overlap_ids
-        and book_row_identity_match_keys(item) & shortlisted_keys
+        and (active_profiles[int(item["id"])].match_keys & shortlisted_keys)
     ]
     reject_candidates((item["id"] for item in shortlisted_overlap), "shortlisted_overlap")
 
@@ -3177,7 +3186,10 @@ def _dedupe_and_hide(con) -> int:
     seen_keys = set()
     duplicate_ids = []
     for item in ordered:
-        keys = book_row_identity_match_keys(item)
+        profile = active_profiles.get(int(item["id"]))
+        if profile is None:
+            profile = BookIdentityProfile.from_row(item)
+        keys = profile.match_keys
         if keys & seen_keys:
             duplicate_ids.append(int(item["id"]))
             continue

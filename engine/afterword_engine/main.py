@@ -169,11 +169,11 @@ from .llm_reranker import (
 
 rerank_with_llm_sync = _default_rerank_with_llm_sync
 from .identity import (
+    BookIdentityProfile,
     ReadIdentityIndex,
     book_identity,
     book_identity_match_index,
     book_openlibrary_work_id,
-    book_row_identity_match_keys,
 )
 from .isbn import isbn_parts
 from . import profiles as identity_store
@@ -3647,13 +3647,14 @@ def _recommendation_rows(
         if item["status"] == "saved":
             visible.append(item)
             continue
-        keys = book_row_identity_match_keys(item)
         if item["status"] == "imported":
             if not include_imported:
                 continue
             visible.append(item)
             continue
-        if read_identity_index.matches(item) or keys & shortlisted_keys:
+        profile = BookIdentityProfile.from_row(item)
+        keys = profile.match_keys
+        if read_identity_index.matches_profile(profile) or keys & shortlisted_keys:
             continue
         if item["status"] == "recommended" and keys & seen_recommendation_keys:
             continue
@@ -5417,8 +5418,13 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
                 candidate = candidate_rows.get(candidate_id)
                 if not candidate:
                     continue
-                keys = book_row_identity_match_keys(candidate)
-                if read_identity_index.matches(candidate) or keys & shortlisted_keys or keys & seen_keys:
+                profile = BookIdentityProfile.from_row(candidate)
+                keys = profile.match_keys
+                if (
+                    read_identity_index.matches_profile(profile)
+                    or keys & shortlisted_keys
+                    or keys & seen_keys
+                ):
                     continue
                 seen_keys.update(keys)
                 items.append(_format_recommendation_item(candidate))

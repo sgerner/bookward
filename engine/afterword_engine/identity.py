@@ -474,6 +474,47 @@ def _work_match_keys(item) -> set[tuple[str, str, str]]:
     return {("work", provider, identifier)}
 
 
+_EMPTY_STR_FROZENSET: frozenset[str] = frozenset()
+_EMPTY_KEY_FROZENSET: frozenset[tuple[str, ...]] = frozenset()
+
+
+def _author_identity_state(
+    author: object,
+    additional_authors: object = "",
+) -> tuple[set[str], str, bool]:
+    author_keys = book_author_identity_keys(author, additional_authors)
+    if author_keys:
+        return author_keys, "", False
+    raw_primary = canonical_part(author)
+    raw_secondary = canonical_part(additional_authors)
+    is_unknown = raw_primary in {"", "unknown author"} and not raw_secondary
+    return author_keys, (raw_primary if is_unknown else ""), is_unknown
+
+
+def _author_title_keys_from_state(
+    title_keys: set[str],
+    author_keys: set[str],
+    unknown_primary: str,
+    is_unknown_author: bool,
+    *,
+    include_individual_contributors: bool = True,
+) -> set[tuple[str, str]]:
+    if not title_keys:
+        return set()
+    if author_keys:
+        full_author_key = f"set:{'&'.join(sorted(author_keys))}"
+        if include_individual_contributors:
+            return {
+                (author_key, title_key)
+                for author_key in (*author_keys, full_author_key)
+                for title_key in title_keys
+            }
+        return {(full_author_key, title_key) for title_key in title_keys}
+    if is_unknown_author:
+        return {(unknown_primary, title_key) for title_key in title_keys}
+    return set()
+
+
 def _author_title_keys_for_row(
     title_keys: set[str],
     author: object,
@@ -483,24 +524,94 @@ def _author_title_keys_for_row(
 ) -> set[tuple[str, str]]:
     if not title_keys:
         return set()
-    author_keys = book_author_identity_keys(author, additional_authors)
-    if author_keys:
-        full_author_key = f"set:{'&'.join(sorted(author_keys))}"
-        emitted_authors = (
-            set(author_keys) | {full_author_key}
-            if include_individual_contributors
-            else {full_author_key}
+    author_keys, unknown_primary, is_unknown_author = _author_identity_state(
+        author, additional_authors
+    )
+    return _author_title_keys_from_state(
+        title_keys,
+        author_keys,
+        unknown_primary,
+        is_unknown_author,
+        include_individual_contributors=include_individual_contributors,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class BookIdentityProfile:
+    """Single-pass normalized identity bundle for a read, shelf, or candidate row."""
+
+    exact_keys: frozenset[tuple[str, ...]]
+    prefix_keys: frozenset[tuple[str, ...]]
+    match_keys: frozenset[tuple[str, ...]]
+    exact_title_keys: frozenset[str]
+    prefix_title_keys: frozenset[str]
+    title_keys: frozenset[str]
+    author_keys: frozenset[str]
+    is_unknown_author: bool
+
+    @classmethod
+    def from_row(cls, item) -> "BookIdentityProfile":
+        if isinstance(item, cls):
+            return item
+        title = _row_value(item, "title")
+        author = _row_value(item, "author")
+        additional_authors = _row_value(item, "additional_authors")
+
+        exact_titles, prefix_titles = _split_title_match_keys(title)
+        author_keys, unknown_primary, is_unknown_author = _author_identity_state(
+            author, additional_authors
         )
-        return {
-            (author_key, title_key)
-            for author_key in emitted_authors
-            for title_key in title_keys
-        }
-    raw_primary = canonical_part(author)
-    raw_secondary = canonical_part(additional_authors)
-    if raw_primary in {"", "unknown author"} and not raw_secondary:
-        return {(raw_primary, title_key) for title_key in title_keys}
-    return set()
+
+        exact_keys: set[tuple[str, ...]] = _author_title_keys_from_state(
+            exact_titles,
+            author_keys,
+            unknown_primary,
+            is_unknown_author,
+            include_individual_contributors=True,
+        )
+        exact_keys.update(_isbn_match_keys(item))
+        exact_keys.update(_work_match_keys(item))
+
+        raw_prefix_keys = _author_title_keys_from_state(
+            prefix_titles,
+            author_keys,
+            unknown_primary,
+            is_unknown_author,
+            include_individual_contributors=False,
+        )
+        prefix_keys_set = raw_prefix_keys - exact_keys if raw_prefix_keys else set()
+
+        exact_keys_fs = frozenset(exact_keys) if exact_keys else _EMPTY_KEY_FROZENSET
+        prefix_keys_fs = (
+            frozenset(prefix_keys_set) if prefix_keys_set else _EMPTY_KEY_FROZENSET
+        )
+        match_keys_fs = (
+            exact_keys_fs | prefix_keys_fs if prefix_keys_fs else exact_keys_fs
+        )
+
+        exact_titles_fs = (
+            frozenset(exact_titles) if exact_titles else _EMPTY_STR_FROZENSET
+        )
+        prefix_titles_fs = (
+            frozenset(prefix_titles) if prefix_titles else _EMPTY_STR_FROZENSET
+        )
+        title_keys_fs = (
+            exact_titles_fs | prefix_titles_fs if prefix_titles_fs else exact_titles_fs
+        )
+        author_keys_fs = (
+            frozenset(author_keys) if author_keys else _EMPTY_STR_FROZENSET
+        )
+
+        return cls(
+            exact_keys=exact_keys_fs,
+            prefix_keys=prefix_keys_fs,
+            match_keys=match_keys_fs,
+            exact_title_keys=exact_titles_fs,
+            prefix_title_keys=prefix_titles_fs,
+            title_keys=title_keys_fs,
+            author_keys=author_keys_fs,
+            is_unknown_author=is_unknown_author,
+        )
 
 
 def book_row_exact_and_prefix_match_keys(
@@ -516,39 +627,14 @@ def book_row_exact_and_prefix_match_keys(
     partial co-author adaptations against each other.
     """
 
-    title = _row_value(item, "title")
-    author = _row_value(item, "author")
-    additional_authors = _row_value(item, "additional_authors")
-    exact_titles, prefix_titles = _split_title_match_keys(title)
-    exact_keys: set[tuple[str, ...]] = set(
-        _author_title_keys_for_row(
-            exact_titles,
-            author,
-            additional_authors,
-            include_individual_contributors=True,
-        )
-    )
-    exact_keys.update(_isbn_match_keys(item))
-    exact_keys.update(_work_match_keys(item))
-    prefix_keys: set[tuple[str, ...]] = (
-        set(
-            _author_title_keys_for_row(
-                prefix_titles,
-                author,
-                additional_authors,
-                include_individual_contributors=False,
-            )
-        )
-        - exact_keys
-    )
-    return exact_keys, prefix_keys
+    profile = BookIdentityProfile.from_row(item)
+    return set(profile.exact_keys), set(profile.prefix_keys)
 
 
 def book_row_identity_match_keys(item) -> set[tuple[str, ...]]:
     """Return title and stable catalog keys for a read or candidate row."""
 
-    exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
-    return exact_keys | prefix_keys
+    return set(BookIdentityProfile.from_row(item).match_keys)
 
 
 def book_openlibrary_work_id(item) -> str:
@@ -578,11 +664,13 @@ def read_metadata_identity_hash(read) -> str:
 
 
 def _is_unknown_author_row(item) -> bool:
-    if book_row_author_identity_keys(item):
-        return False
-    raw_primary = canonical_part(_row_value(item, "author"))
-    raw_secondary = canonical_part(_row_value(item, "additional_authors"))
-    return raw_primary in {"", "unknown author"} and not raw_secondary
+    if isinstance(item, BookIdentityProfile):
+        return item.is_unknown_author
+    _, _, is_unknown = _author_identity_state(
+        _row_value(item, "author"),
+        _row_value(item, "additional_authors"),
+    )
+    return is_unknown
 
 
 def book_identity_match_keys(
@@ -593,15 +681,20 @@ def book_identity_match_keys(
     """Return indexed keys used by the conservative same-work matcher."""
 
     exact_titles, prefix_titles = _split_title_match_keys(title)
-    return _author_title_keys_for_row(
+    author_keys, unknown_primary, is_unknown_author = _author_identity_state(
+        author, additional_authors
+    )
+    return _author_title_keys_from_state(
         exact_titles,
-        author,
-        additional_authors,
+        author_keys,
+        unknown_primary,
+        is_unknown_author,
         include_individual_contributors=True,
-    ) | _author_title_keys_for_row(
+    ) | _author_title_keys_from_state(
         prefix_titles,
-        author,
-        additional_authors,
+        author_keys,
+        unknown_primary,
+        is_unknown_author,
         include_individual_contributors=False,
     )
 
@@ -611,7 +704,7 @@ def book_identity_match_index(items) -> set[tuple[str, ...]]:
 
     index: set[tuple[str, ...]] = set()
     for item in items:
-        index.update(book_row_identity_match_keys(item))
+        index.update(BookIdentityProfile.from_row(item).match_keys)
     return index
 
 
@@ -639,28 +732,21 @@ class ReadIdentityIndex:
 
     @classmethod
     def from_reads(cls, reads) -> "ReadIdentityIndex":
-        rows = list(reads)
         all_match_keys: set[tuple[str, ...]] = set()
         exact_match_keys: set[tuple[str, ...]] = set()
         all_title_keys: set[str] = set()
         exact_title_keys: set[str] = set()
         unknown_all_titles: set[str] = set()
         unknown_exact_titles: set[str] = set()
-        for read in rows:
-            read_exact, read_prefix = book_row_exact_and_prefix_match_keys(read)
-            exact_match_keys.update(read_exact)
-            all_match_keys.update(read_exact)
-            all_match_keys.update(read_prefix)
-            exact_titles, prefix_titles = _split_title_match_keys(
-                _row_value(read, "title")
-            )
-            exact_title_keys.update(exact_titles)
-            all_title_keys.update(exact_titles)
-            all_title_keys.update(prefix_titles)
-            if _is_unknown_author_row(read):
-                unknown_exact_titles.update(exact_titles)
-                unknown_all_titles.update(exact_titles)
-                unknown_all_titles.update(prefix_titles)
+        for read in reads:
+            profile = BookIdentityProfile.from_row(read)
+            exact_match_keys.update(profile.exact_keys)
+            all_match_keys.update(profile.match_keys)
+            exact_title_keys.update(profile.exact_title_keys)
+            all_title_keys.update(profile.title_keys)
+            if profile.is_unknown_author:
+                unknown_exact_titles.update(profile.exact_title_keys)
+                unknown_all_titles.update(profile.title_keys)
         return cls(
             match_keys=frozenset(all_match_keys),
             title_keys=frozenset(all_title_keys),
@@ -670,26 +756,43 @@ class ReadIdentityIndex:
             unknown_author_exact_title_keys=frozenset(unknown_exact_titles),
         )
 
+    def matches_profile(self, profile: BookIdentityProfile) -> bool:
+        """Return whether a parsed candidate bundle identifies a known read."""
+
+        if not isinstance(profile, BookIdentityProfile):
+            profile = BookIdentityProfile.from_row(profile)
+        if (profile.exact_keys & self.match_keys) or (
+            bool(profile.prefix_keys)
+            and bool(self.exact_match_keys)
+            and bool(profile.prefix_keys & self.exact_match_keys)
+        ):
+            return True
+        if profile.is_unknown_author:
+            return bool(
+                (profile.exact_title_keys & self.title_keys)
+                or (
+                    bool(profile.prefix_title_keys)
+                    and bool(self.exact_title_keys)
+                    and bool(profile.prefix_title_keys & self.exact_title_keys)
+                )
+            )
+        if profile.author_keys and self.unknown_author_title_keys:
+            return bool(
+                (profile.exact_title_keys & self.unknown_author_title_keys)
+                or (
+                    bool(profile.prefix_title_keys)
+                    and bool(self.unknown_author_exact_title_keys)
+                    and bool(
+                        profile.prefix_title_keys & self.unknown_author_exact_title_keys
+                    )
+                )
+            )
+        return False
+
     def matches(self, candidate) -> bool:
         """Return whether a provider result identifies a known read."""
 
-        cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(candidate)
-        if (cand_exact & self.match_keys) or (cand_prefix & self.exact_match_keys):
-            return True
-        cand_exact_titles, cand_prefix_titles = _split_title_match_keys(
-            _row_value(candidate, "title")
-        )
-        if _is_unknown_author_row(candidate):
-            return bool(
-                (cand_exact_titles & self.title_keys)
-                or (cand_prefix_titles & self.exact_title_keys)
-            )
-        if book_row_author_identity_keys(candidate):
-            return bool(
-                (cand_exact_titles & self.unknown_author_title_keys)
-                or (cand_prefix_titles & self.unknown_author_exact_title_keys)
-            )
-        return False
+        return self.matches_profile(BookIdentityProfile.from_row(candidate))
 
 
 def book_identity(title: object, author: object) -> str:
