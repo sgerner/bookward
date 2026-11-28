@@ -216,24 +216,24 @@ export class CdpBrowserSession {
 		});
 	}
 
-	static async launch(viewport = { width: 1280, height: 900 }): Promise<CdpBrowserSession> {
+	static async launch(
+		viewport = { width: 1280, height: 900 },
+		options: { forceReducedMotion?: boolean } = {},
+	): Promise<CdpBrowserSession> {
 		const chromeBin = resolveChromeBinary();
-		const proc = spawn(
-			chromeBin,
-			[
-				'--headless',
-				'--no-sandbox',
-				'--disable-gpu',
-				'--disable-dev-shm-usage',
-				'--disable-background-networking',
-				'--force-prefers-reduced-motion',
-				'--remote-debugging-pipe',
-				'about:blank',
-			],
-			{
-				stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'],
-			},
-		);
+		const args = [
+			'--headless',
+			'--no-sandbox',
+			'--disable-gpu',
+			'--disable-dev-shm-usage',
+			'--disable-background-networking',
+			...(options.forceReducedMotion === false ? [] : ['--force-prefers-reduced-motion']),
+			'--remote-debugging-pipe',
+			'about:blank',
+		];
+		const proc = spawn(chromeBin, args, {
+			stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'],
+		});
 		const pipeWrite = proc.stdio[3] as Writable;
 		const pipeRead = proc.stdio[4] as Readable;
 		const session = new CdpBrowserSession(proc, pipeWrite, pipeRead);
