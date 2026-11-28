@@ -21,6 +21,7 @@ services:
   engine:
     build: ./engine
     restart: unless-stopped
+    stop_grace_period: 30s
     environment:
       AFTERWORD_DB: /data/afterword.db
       AFTERWORD_AUTH_USERNAME: ${AFTERWORD_AUTH_USERNAME:-bookward}

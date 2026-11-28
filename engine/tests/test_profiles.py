@@ -4834,3 +4834,290 @@ def test_admin_password_reset_blocks_sso_only_accounts_and_rejects_reserved_user
 
     reloaded = profiles.account_by_id(sso_reader["id"])
     assert reloaded["must_change_password"] is False
+
+
+def test_worker_stop_cancels_after_grace_joins_heartbeat_before_requeue_and_shields_release(
+    identity_store, monkeypatch
+):
+    assert jobs.JOB_LEASE_SECONDS == 300
+    assert jobs.JOB_MAX_ATTEMPTS == 3
+    assert jobs.JOB_STOP_GRACE_SECONDS == 5.0
+
+    monkeypatch.setattr(jobs, "JOB_STOP_GRACE_SECONDS", 0.12)
+    monkeypatch.setattr(jobs, "JOB_HEARTBEAT_SECONDS", 0.02)
+
+    with profile_scope("legacy"):
+        initialize(seed_demo=False)
+        job_id = enqueue_job("sync", dedupe=True)
+
+    cancelled_at: float | None = None
+    heartbeat_threads_at_requeue: list[bool] = []
+    real_requeue = jobs._requeue_aborted_job
+
+    def spy_requeue(profile_id: str, jid: str, lease_token: str, epoch: int) -> bool:
+        import threading as _threading
+
+        hb_alive = any(
+            t.is_alive() and t.name == f"job-heartbeat-{jid[:8]}"
+            for t in _threading.enumerate()
+        )
+        heartbeat_threads_at_requeue.append(hb_alive)
+        time.sleep(0.05)
+        return real_requeue(profile_id, jid, lease_token, epoch)
+
+    monkeypatch.setattr(jobs, "_requeue_aborted_job", spy_requeue)
+
+    async def run_graceful_stop():
+        nonlocal cancelled_at
+        started = asyncio.Event()
+
+        async def slow_sync_handler(kind: str):
+            nonlocal cancelled_at
+            assert kind == "sync"
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled_at = time.monotonic()
+                raise
+
+        stop = asyncio.Event()
+        worker = asyncio.create_task(worker_loop(slow_sync_handler, stop))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        stop_set_at = time.monotonic()
+        stop.set()
+        # During the cooperative window, the handler is still running.
+        await asyncio.sleep(0.03)
+        assert cancelled_at is None
+        await asyncio.wait_for(worker, timeout=2.0)
+        assert cancelled_at is not None
+        assert cancelled_at - stop_set_at >= 0.10
+
+    asyncio.run(run_graceful_stop())
+    assert heartbeat_threads_at_requeue == [False]
+
+    with profile_scope("legacy"), connect() as con:
+        row_after = con.execute(
+            "SELECT status,lease_token,heartbeat_at,started_at,attempts FROM jobs WHERE id=?",
+            (job_id,),
+        ).fetchone()
+    assert row_after["status"] == "queued"
+    assert row_after["lease_token"] is None
+    assert row_after["heartbeat_at"] is None
+    assert row_after["started_at"] is None
+    assert row_after["attempts"] == 0
+
+    # Now verify outer task cancellation arriving mid-_requeue_aborted_job still completes lease release.
+    requeue_entered = Event()
+    release_requeue = Event()
+
+    def blocking_requeue(profile_id: str, jid: str, lease_token: str, epoch: int) -> bool:
+        import threading as _threading
+
+        hb_alive = any(
+            t.is_alive() and t.name == f"job-heartbeat-{jid[:8]}"
+            for t in _threading.enumerate()
+        )
+        heartbeat_threads_at_requeue.append(hb_alive)
+        requeue_entered.set()
+        release_requeue.wait(timeout=2.0)
+        return real_requeue(profile_id, jid, lease_token, epoch)
+
+    monkeypatch.setattr(jobs, "_requeue_aborted_job", blocking_requeue)
+
+    async def run_shielded_outer_cancel():
+        started = asyncio.Event()
+
+        async def slow_sync_handler(kind: str):
+            assert kind == "sync"
+            started.set()
+            await asyncio.Event().wait()
+
+        stop = asyncio.Event()
+        worker = asyncio.create_task(worker_loop(slow_sync_handler, stop))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            stop.set()
+            assert await asyncio.to_thread(requeue_entered.wait, 2.0)
+            # Cancel the outer worker task while _requeue_aborted_job is executing.
+            worker.cancel()
+            await asyncio.sleep(0.02)
+            release_requeue.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(worker, timeout=2.0)
+        finally:
+            release_requeue.set()
+            stop.set()
+
+    asyncio.run(run_shielded_outer_cancel())
+    assert heartbeat_threads_at_requeue == [False, False]
+
+    with profile_scope("legacy"), connect() as con:
+        shielded_row = con.execute(
+            "SELECT status,lease_token,attempts FROM jobs WHERE id=?",
+            (job_id,),
+        ).fetchone()
+    assert shielded_row["status"] == "queued"
+    assert shielded_row["lease_token"] is None
+    assert shielded_row["attempts"] == 0
+
+
+def test_worker_stop_preserves_cooperative_quality_subbatch_and_survives_three_graceful_restarts(
+    identity_store, monkeypatch
+):
+    import json
+    from afterword_engine import quality as quality_module
+
+    # 1. Cooperative subbatch stop in quality.py completes cleanly within the 5s grace window.
+    monkeypatch.setattr(jobs, "JOB_STOP_GRACE_SECONDS", 5.0)
+    monkeypatch.setattr(quality_module, "QUALITY_AUDIT_SUBBATCH_SIZE", 1)
+
+    with profile_scope("legacy"):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            source_id = con.execute(
+                "INSERT INTO sources(name,url,kind,enabled) VALUES('Coop Feed','https://example.com/coop-feed','web',1)"
+            ).lastrowid
+            for idx in range(3):
+                cid = con.execute(
+                    "INSERT INTO candidates(title,author,source_url,source_id,status,normalized_key) "
+                    "VALUES(?,?,?,?,'new',?)",
+                    (
+                        f"Coop Book {idx}",
+                        "Coop Author",
+                        f"https://example.com/coop-{idx}",
+                        source_id,
+                        f"coop-book-{idx}",
+                    ),
+                ).lastrowid
+                con.execute(
+                    "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,audit_version) VALUES(?,'pending',0)",
+                    (cid,),
+                )
+        quality_job_id = enqueue_job("candidate_quality", dedupe=True)
+
+    audited_titles: list[str] = []
+
+    async def run_cooperative_quality():
+        stop_for_quality = asyncio.Event()
+
+        async def fake_audit_one(candidate, *_args, **_kwargs):
+            audited_titles.append(candidate["title"])
+            # Signal shutdown during the first subbatch; quality.py must finish subbatch 1
+            # cooperatively and exit without waiting 5s or raising CancelledError.
+            stop_for_quality.set()
+            return {
+                "candidate_id": int(candidate["id"]),
+                "quality_status": "accepted",
+                "quality_score": 0.9,
+                "flags": [],
+                "provider": "openlibrary",
+                "provider_id": "OL1W",
+                "work_id": "openlibrary:OL1W",
+                "isbn13": "",
+                "isbn10": "",
+            }
+
+        monkeypatch.setattr(quality_module, "_audit_one", fake_audit_one)
+
+        async def quality_handler(kind: str):
+            assert kind == "candidate_quality"
+            return await quality_module.audit_candidates(only_pending=True, limit=10)
+
+        await asyncio.wait_for(
+            worker_loop(quality_handler, stop_for_quality), timeout=3.0
+        )
+
+    started_wall = time.monotonic()
+    asyncio.run(run_cooperative_quality())
+    quality_elapsed = time.monotonic() - started_wall
+    assert quality_elapsed < 1.5
+    assert len(audited_titles) == 1
+
+    with profile_scope("legacy"), connect() as con:
+        qjob = con.execute(
+            "SELECT status,result,lease_token FROM jobs WHERE id=?",
+            (quality_job_id,),
+        ).fetchone()
+    assert qjob["status"] == "complete"
+    assert qjob["lease_token"] is None
+    parsed_result = json.loads(qjob["result"])
+    assert parsed_result["stopped"] is True
+    assert parsed_result["audited"] == 1
+
+    # 2. Three consecutive graceful restarts during an active job keep attempts == 0,
+    #    never mark the job failed, preserve unowned leases, and allow run #4 to succeed.
+    monkeypatch.setattr(jobs, "JOB_STOP_GRACE_SECONDS", 0.05)
+    fresh_ts = jobs.now()
+    with profile_scope("legacy"):
+        sync_job_id = enqueue_job("sync", dedupe=True)
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO jobs(id,kind,status,started_at,heartbeat_at,lease_token,attempts) "
+                "VALUES('foreign-running','score','running',?,?,'other-worker-token',2)",
+                (fresh_ts, fresh_ts),
+            )
+
+    allow_completion = False
+
+    async def restartable_handler(kind: str):
+        assert kind == "sync"
+        if not allow_completion:
+            await asyncio.Event().wait()
+        return {"synced": True}
+
+    for restart_idx in range(3):
+        in_flight = asyncio.Event()
+
+        async def wrapped_handler(kind: str):
+            in_flight.set()
+            return await restartable_handler(kind)
+
+        async def run_single_restart():
+            stop = asyncio.Event()
+            worker = asyncio.create_task(worker_loop(wrapped_handler, stop))
+            await asyncio.wait_for(in_flight.wait(), timeout=2.0)
+            stop.set()
+            await asyncio.wait_for(worker, timeout=2.0)
+
+        asyncio.run(run_single_restart())
+        with profile_scope("legacy"), connect() as con:
+            state = con.execute(
+                "SELECT status,attempts,lease_token,error FROM jobs WHERE id=?",
+                (sync_job_id,),
+            ).fetchone()
+            foreign = con.execute(
+                "SELECT status,attempts,lease_token FROM jobs WHERE id='foreign-running'"
+            ).fetchone()
+            deduped_id = enqueue_job("sync", dedupe=True)
+        assert deduped_id == sync_job_id
+        assert state["status"] == "queued", f"restart {restart_idx} left status={state['status']}"
+        assert state["attempts"] == 0
+        assert state["lease_token"] is None
+        assert state["error"] is None
+        assert foreign["status"] == "running"
+        assert foreign["lease_token"] == "other-worker-token"
+        assert foreign["attempts"] == 2
+
+    allow_completion = True
+
+    async def run_final_completion():
+        stop = asyncio.Event()
+
+        async def completing_handler(kind: str):
+            res = await restartable_handler(kind)
+            stop.set()
+            return res
+
+        await asyncio.wait_for(worker_loop(completing_handler, stop), timeout=2.0)
+
+    asyncio.run(run_final_completion())
+    with profile_scope("legacy"), connect() as con:
+        completed = con.execute(
+            "SELECT status,attempts,lease_token,result FROM jobs WHERE id=?",
+            (sync_job_id,),
+        ).fetchone()
+    assert completed["status"] == "complete"
+    assert completed["attempts"] == 1
+    assert completed["lease_token"] is None
+    assert json.loads(completed["result"]) == {"synced": True}

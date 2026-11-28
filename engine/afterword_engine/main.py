@@ -186,6 +186,7 @@ SOURCE_SYNC_ERROR_RETRY_SECONDS = 6 * 60 * 60
 GOODREADS_RSS_MAX_ATTEMPTS = 3
 SCHEDULER_INITIAL_DELAY_SECONDS = 5
 SCHEDULER_POLL_SECONDS = 60
+LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS = 20.0
 ENRICHMENT_RETRY_POLL_SECONDS = 300
 QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS = 120.0
 QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY = "candidate_quality_recovery_chain_started_at"
@@ -1290,6 +1291,13 @@ async def lifespan(app):
     digest_scheduler = asyncio.create_task(digest_scheduler_loop(stop))
     goodreads_scheduler = asyncio.create_task(goodreads_rss_scheduler_loop(stop))
     backup_scheduler = asyncio.create_task(backup_scheduler_loop(stop))
+    background_tasks = (
+        scheduler,
+        digest_scheduler,
+        goodreads_scheduler,
+        backup_scheduler,
+        worker,
+    )
     # Backfill older rows in the worker so catalog lookups never delay API
     # startup. The dedupe flag keeps restarts from creating duplicate work.
     for profile_id in identity_store.profile_ids():
@@ -1312,11 +1320,39 @@ async def lifespan(app):
         yield
     finally:
         stop.set()
-        await scheduler
-        await digest_scheduler
-        await goodreads_scheduler
-        await backup_scheduler
-        await worker
+        try:
+            done, pending = await asyncio.wait(
+                background_tasks,
+                timeout=max(0.0, float(LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS)),
+            )
+        except asyncio.CancelledError:
+            for task in background_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*background_tasks, return_exceptions=True)
+            raise
+        if pending:
+            LOGGER.warning(
+                "Cancelling %d background loop(s) after %.1fs shutdown drain window",
+                len(pending),
+                LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS,
+            )
+            for task in pending:
+                task.cancel()
+            pending_results = await asyncio.gather(*pending, return_exceptions=True)
+            for result in pending_results:
+                if isinstance(result, Exception) and not isinstance(
+                    result, asyncio.CancelledError
+                ):
+                    LOGGER.error(
+                        "Background loop raised during forced shutdown",
+                        exc_info=result,
+                    )
+        for task in done:
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    raise exc
 
 app = FastAPI(title="Bookward Engine", version="0.1.0", lifespan=lifespan)
 

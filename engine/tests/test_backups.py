@@ -2738,3 +2738,57 @@ def test_backup_scheduler_loop_runs_due_checks_off_event_loop_thread(
     assert observed_threads["profile_due"] and loop_thread_id not in observed_threads["profile_due"]
     assert alice["profile_id"] not in checked_profiles
     assert set(checked_profiles) == {"legacy", bob["profile_id"]}
+
+
+def test_scheduled_backup_skips_snapshot_when_stop_set_during_maintenance(
+    database, monkeypatch
+):
+    profiles.initialize_auth()
+    profiles.create_first_admin("sched-owner", "sched-owner-cred-long-enough")
+    from afterword_engine.tenancy import profile_scope
+
+    with profile_scope("legacy"):
+        initialize(seed_demo=False)
+
+    monkeypatch.setattr(backups, "BACKUP_INITIAL_DELAY_SECONDS", 0)
+    monkeypatch.setattr(backups, "BACKUP_POLL_SECONDS", 0.05)
+
+    stop = asyncio.Event()
+    maintenance_runs: list[str] = []
+    snapshot_calls: list[str] = []
+
+    monkeypatch.setattr(backups, "auth_backup_is_due", lambda now=None: False)
+    monkeypatch.setattr(backups, "maintenance_is_due", lambda now=None: True)
+    monkeypatch.setattr(backups, "backup_is_due", lambda now=None: True)
+
+    def maintenance_sets_stop():
+        from afterword_engine.tenancy import current_profile_id
+
+        maintenance_runs.append(current_profile_id() or "legacy")
+        stop.set()
+        return {"pruned": 0}
+
+    def unexpected_create_backup(*args, **kwargs):
+        from afterword_engine.tenancy import current_profile_id
+
+        snapshot_calls.append(current_profile_id() or "legacy")
+        return {"id": "unexpected"}
+
+    monkeypatch.setattr(backups, "run_scheduled_maintenance", maintenance_sets_stop)
+    monkeypatch.setattr(backups, "create_backup", unexpected_create_backup)
+
+    asyncio.run(asyncio.wait_for(backups.backup_scheduler_loop(stop), timeout=2.0))
+
+    assert len(maintenance_runs) == 1
+    assert snapshot_calls == []
+
+    # Direct helper calls with stop already set also skip auth and profile snapshots.
+    auth_calls: list[int] = []
+    monkeypatch.setattr(backups, "auth_backup_is_due", lambda now=None: True)
+    monkeypatch.setattr(
+        backups, "create_auth_backup", lambda *a, **kw: auth_calls.append(1)
+    )
+    assert backups._run_scheduled_auth_backup(stop=stop) is None
+    assert backups._run_scheduled_profile_backup("legacy", stop=stop) is None
+    assert auth_calls == []
+    assert snapshot_calls == []

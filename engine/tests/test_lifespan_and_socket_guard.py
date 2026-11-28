@@ -314,3 +314,321 @@ def test_pytester_unmocked_external_call_fails_active_test_immediately(
         ]
     )
     assert elapsed < 2.0
+
+
+def test_container_and_uvicorn_graceful_shutdown_budgets_are_aligned() -> None:
+    import yaml
+
+    repo_root = Path(__file__).resolve().parents[2]
+    compose_data = yaml.safe_load((repo_root / "compose.yaml").read_text(encoding="utf-8"))
+    engine_service = compose_data["services"]["engine"]
+    assert engine_service.get("stop_grace_period") == "30s"
+
+    dockerfile_text = (repo_root / "engine" / "Dockerfile").read_text(encoding="utf-8")
+    cmd_lines = [
+        line.strip()
+        for line in dockerfile_text.splitlines()
+        if line.strip().startswith("CMD ")
+    ]
+    assert cmd_lines == [
+        'CMD ["uvicorn", "afterword_engine.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "25"]'
+    ]
+    assert main_module.LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS == 20.0
+
+
+def test_lifespan_drains_loops_concurrently_and_cancels_stragglers_after_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "db", str(tmp_path / "concurrent-drain.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.setattr(settings, "enable_background_loops", True)
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    loop_names = (
+        "worker_loop",
+        "source_scheduler_loop",
+        "digest_scheduler_loop",
+        "goodreads_rss_scheduler_loop",
+        "backup_scheduler_loop",
+    )
+    drained: list[str] = []
+
+    async def slow_worker(_handler, stop: asyncio.Event) -> None:
+        await stop.wait()
+        await asyncio.sleep(0.15)
+        drained.append("worker_loop")
+
+    def make_slow_scheduler(name: str):
+        async def _scheduler(stop: asyncio.Event) -> None:
+            await stop.wait()
+            await asyncio.sleep(0.15)
+            drained.append(name)
+
+        return _scheduler
+
+    monkeypatch.setattr(main_module, "worker_loop", slow_worker)
+    for name in loop_names[1:]:
+        monkeypatch.setattr(main_module, name, make_slow_scheduler(name))
+
+    with TestClient(app) as client:
+        assert client.get("/api/health").status_code == 200
+        shutdown_started = time.monotonic()
+    elapsed = time.monotonic() - shutdown_started
+    assert set(drained) == set(loop_names)
+    # Sequential awaits would take >= 0.75s (5 * 0.15s); concurrent drain takes ~0.15s.
+    assert elapsed < 0.55
+
+    # Now verify stragglers remaining after LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS are cancelled and awaited.
+    monkeypatch.setattr(main_module, "LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS", 0.08)
+    cancelled_loops: list[str] = []
+
+    async def hung_worker(_handler, _stop: asyncio.Event) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled_loops.append("worker_loop")
+            raise
+
+    async def hung_backup_scheduler(_stop: asyncio.Event) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled_loops.append("backup_scheduler_loop")
+            raise
+
+    def make_fast_scheduler(name: str):
+        async def _scheduler(stop: asyncio.Event) -> None:
+            await stop.wait()
+
+        return _scheduler
+
+    monkeypatch.setattr(main_module, "worker_loop", hung_worker)
+    monkeypatch.setattr(main_module, "backup_scheduler_loop", hung_backup_scheduler)
+    for name in (
+        "source_scheduler_loop",
+        "digest_scheduler_loop",
+        "goodreads_rss_scheduler_loop",
+    ):
+        monkeypatch.setattr(main_module, name, make_fast_scheduler(name))
+
+    with TestClient(app) as client:
+        assert client.get("/api/health").status_code == 200
+        timeout_started = time.monotonic()
+    timeout_elapsed = time.monotonic() - timeout_started
+    assert set(cancelled_loops) == {"worker_loop", "backup_scheduler_loop"}
+    assert timeout_elapsed < 0.6
+
+
+def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_touching_foreign_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import signal
+    import subprocess
+    import sys
+    import uuid
+    from datetime import datetime, timezone
+
+    db_path = tmp_path / "sigterm-engine.db"
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", str(backup_dir))
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    profiles.initialize_auth()
+    owner_cred = f"cred-{uuid.uuid4().hex}"
+    profiles.create_first_admin("owner", owner_cred)
+    api_token = profiles.create_profile_api_token("legacy", "SIGTERM token")["token"]
+
+    embed_request_started = threading.Event()
+    release_embed_server = threading.Event()
+
+    def slow_ollama_server(server_sock: socket.socket) -> None:
+        server_sock.settimeout(12.0)
+        while not release_embed_server.is_set():
+            try:
+                conn, _ = server_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                try:
+                    conn.recv(4096)
+                except OSError:
+                    continue
+                embed_request_started.set()
+                release_embed_server.wait(timeout=12.0)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as mock_ollama:
+        mock_ollama.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        mock_ollama.bind(("127.0.0.1", 0))
+        mock_ollama.listen(4)
+        ollama_port = mock_ollama.getsockname()[1]
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            uvicorn_port = probe.getsockname()[1]
+
+        ollama_thread = threading.Thread(
+            target=slow_ollama_server, args=(mock_ollama,), daemon=True
+        )
+        ollama_thread.start()
+
+        fresh_now = datetime.now(timezone.utc).isoformat()
+        foreign_job_id = str(uuid.uuid4())
+        with profile_scope("legacy"):
+            initialize(seed_demo=False)
+            with transaction() as con:
+                source_id = con.execute(
+                    "SELECT id FROM sources WHERE url='builtin://upcoming'"
+                ).fetchone()[0]
+                con.execute(
+                    "INSERT INTO reads(title,author,rating,source) VALUES('Dune','Frank Herbert',5,'test')"
+                )
+                cid = con.execute(
+                    "INSERT INTO candidates(title,author,source_url,source_id,status,normalized_key) "
+                    "VALUES('Hyperion','Dan Simmons','https://example.com/hyperion',?,'new','hyperion-dan-simmons')",
+                    (source_id,),
+                ).lastrowid
+                con.execute(
+                    "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9,audit_version=? "
+                    "WHERE candidate_id=?",
+                    (QUALITY_VERSION, cid),
+                )
+                # Pre-insert an unowned running job from another healthy worker; neither startup
+                # nor SIGTERM shutdown may reclaim it before its 300-second lease expires.
+                con.execute(
+                    "INSERT INTO jobs(id,kind,status,started_at,heartbeat_at,lease_token,attempts) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (
+                        foreign_job_id,
+                        "rebuild_embeddings",
+                        "running",
+                        fresh_now,
+                        fresh_now,
+                        "foreign-worker-lease",
+                        1,
+                    ),
+                )
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "AFTERWORD_DB": str(db_path),
+                "AFTERWORD_BACKUP_DIR": str(backup_dir),
+                "AFTERWORD_BACKUP_INTERVAL_HOURS": "0",
+                "AFTERWORD_SOURCE_SYNC_INTERVAL_HOURS": "0",
+                "AFTERWORD_ENABLE_BACKGROUND_LOOPS": "true",
+                "AFTERWORD_EMBEDDING_BACKEND": "ollama",
+                "AFTERWORD_EMBEDDING_MODEL": "slow-test-embed",
+                "AFTERWORD_EMBEDDING_URL": f"http://127.0.0.1:{ollama_port}",
+            }
+        )
+        env.pop("AFTERWORD_SECRET_KEY", None)
+
+        engine_dir = Path(__file__).resolve().parents[1]
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import signal, sys, uvicorn; "
+                    "signal.signal(signal.SIGTERM, lambda *_: None); "
+                    "sys.exit(uvicorn.main())"
+                ),
+                "afterword_engine.main:app",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(uvicorn_port),
+                "--timeout-graceful-shutdown",
+                "25",
+            ],
+            cwd=str(engine_dir),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            health_deadline = time.monotonic() + 10.0
+            healthy = False
+            while time.monotonic() < health_deadline:
+                if proc.poll() is not None:
+                    break
+                try:
+                    resp = httpx.get(
+                        f"http://127.0.0.1:{uvicorn_port}/api/health", timeout=0.5
+                    )
+                    if resp.status_code == 200:
+                        healthy = True
+                        break
+                except httpx.HTTPError:
+                    time.sleep(0.1)
+            assert healthy, f"Uvicorn failed to start: {proc.stdout.read() if proc.stdout else ''}"
+
+            score_resp = httpx.post(
+                f"http://127.0.0.1:{uvicorn_port}/api/v1/score",
+                headers={"Authorization": f"Bearer {api_token}"},
+                timeout=5.0,
+            )
+            assert score_resp.status_code == 200
+            score_job_id = score_resp.json()["job_id"]
+
+            assert embed_request_started.wait(timeout=5.0), (
+                "Active score job never reached mock embedding endpoint"
+            )
+
+            sigterm_sent_at = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            exit_code = proc.wait(timeout=10.0)
+            shutdown_elapsed = time.monotonic() - sigterm_sent_at
+            output = proc.stdout.read() if proc.stdout else ""
+            assert exit_code == 0, f"Expected exit code 0 on SIGTERM, got {exit_code}:\n{output}"
+            assert shutdown_elapsed < 10.0
+        finally:
+            release_embed_server.set()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
+            ollama_thread.join(timeout=2.0)
+
+    with profile_scope("legacy"), connect() as con:
+        score_row = con.execute(
+            "SELECT status,lease_token,heartbeat_at,started_at,attempts FROM jobs WHERE id=?",
+            (score_job_id,),
+        ).fetchone()
+        foreign_row = con.execute(
+            "SELECT status,lease_token,attempts FROM jobs WHERE id=?",
+            (foreign_job_id,),
+        ).fetchone()
+
+    assert score_row["status"] == "queued"
+    assert score_row["lease_token"] is None
+    assert score_row["heartbeat_at"] is None
+    assert score_row["started_at"] is None
+    assert score_row["attempts"] == 0
+
+    assert foreign_row["status"] == "running"
+    assert foreign_row["lease_token"] == "foreign-worker-lease"
+    assert foreign_row["attempts"] == 1
+
+    # Post-restart v1 deduplicated routes return a runnable queued job rather than a dead running job.
+    with TestClient(app) as client:
+        auth_headers = {"Authorization": f"Bearer {api_token}"}
+        post_restart_score = client.post("/api/v1/score", headers=auth_headers)
+        assert post_restart_score.status_code == 200
+        assert post_restart_score.json()["job_id"] == score_job_id
+        job_detail = client.get(f"/api/v1/jobs/{score_job_id}", headers=auth_headers)
+        assert job_detail.status_code == 200
+        assert job_detail.json()["status"] == "queued"
+
+        post_restart_sync = client.post("/api/v1/sync", headers=auth_headers)
+        assert post_restart_sync.status_code == 200
+        sync_id = post_restart_sync.json()["job_id"]
+        sync_detail = client.get(f"/api/v1/jobs/{sync_id}", headers=auth_headers)
+        assert sync_detail.status_code == 200
+        assert sync_detail.json()["status"] == "queued"
