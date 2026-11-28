@@ -60,9 +60,16 @@ from .backups import (
     restore_backup,
     retry_pending_auth_backup_scrubs,
 )
-from .decision_evidence import EVIDENCE_SCHEMA_VERSION, set_evidence_rotation_enabled
+from .decision_evidence import (
+    EVIDENCE_SCHEMA_VERSION,
+    _embedding_configuration,
+    _identity_hash as _evidence_identity_hash,
+    _legacy_batch_policy_target,
+    _safe_identifier as _safe_evidence_identifier,
+    set_evidence_rotation_enabled,
+)
 from .maintenance import set_storage_retention_enabled
-from .embeddings import get_embedder
+from .embeddings import get_embedder, resolve_embedding_target
 from .covers import canonical_book_source_url, fallback_cover_url, validate_google_books_api_key
 from . import ingestion
 from .ingestion import (
@@ -2400,6 +2407,9 @@ class EngineSettings(BaseModel):
     ):
         if validate_embedding:
             if self.embedding_backend not in {"local","fastembed","ollama","openai-compatible"}: raise ValueError("Unsupported embedding backend")
+            _, resolved_model = resolve_embedding_target(self.embedding_backend, self.embedding_model)
+            if self.embedding_backend == "openai-compatible" and not resolved_model:
+                raise ValueError("OpenAI-compatible providers require an explicit model name")
             parsed = urlparse(self.embedding_url) if self.embedding_url else None
             if parsed and parsed.scheme not in {"http","https"}: raise ValueError("embedding URL must use HTTP or HTTPS")
             if parsed and (parsed.username or parsed.password or parsed.query or parsed.fragment): raise ValueError("embedding URL cannot contain credentials, query parameters, or fragments")
@@ -4017,6 +4027,68 @@ def _clear_explicit_feedback_outcomes(
     )
 
 
+def _candidates_need_rescore(con, candidate_ids: Sequence[int]) -> bool:
+    unique_ids = sorted({int(cid) for cid in candidate_ids if cid is not None})
+    if not unique_ids:
+        return False
+    active_backend, active_model = _embedding_configuration(con)
+    placeholders = ",".join("?" for _ in unique_ids)
+    rows_found = con.execute(
+        "SELECT c.id, c.status, c.title, c.author, c.score, c.score_batch_id, "
+        "b.capture_status, b.embedding_backend, b.embedding_model, "
+        "b.payload_encoding, b.payload, b.payload_bytes, b.payload_sha256, "
+        "sbc.candidate_id AS linked_candidate_id, sbc.score AS batch_score, "
+        "sbc.identity_hash AS batch_identity_hash "
+        "FROM candidates c "
+        "LEFT JOIN scoring_batches b ON b.id=c.score_batch_id "
+        "LEFT JOIN scoring_batch_candidates sbc "
+        "  ON sbc.batch_id=b.id AND sbc.candidate_id=c.id "
+        f"WHERE c.id IN ({placeholders})",
+        unique_ids,
+    ).fetchall()
+    if len(rows_found) != len(unique_ids):
+        return True
+    for item in rows_found:
+        if str(item["status"]) == "new":
+            return True
+        batch_id = item["score_batch_id"]
+        if not isinstance(batch_id, str) or not batch_id:
+            return True
+        if str(item["capture_status"] or "") != "complete":
+            return True
+        if item["linked_candidate_id"] is None:
+            return True
+        try:
+            if float(item["score"]) != float(item["batch_score"]):
+                return True
+        except (TypeError, ValueError, OverflowError):
+            return True
+        if _evidence_identity_hash(item["title"], item["author"]) != str(
+            item["batch_identity_hash"] or ""
+        ):
+            return True
+        raw_backend = str(item["embedding_backend"] or "")
+        raw_model = str(item["embedding_model"] or "")
+        batch_backend = (
+            _safe_evidence_identifier(raw_backend, fallback="") if raw_backend else ""
+        )
+        batch_model = (
+            _safe_evidence_identifier(raw_model, fallback="") if raw_model else ""
+        )
+        if not batch_backend or not batch_model:
+            legacy_backend, legacy_model = _legacy_batch_policy_target(
+                item["payload_encoding"],
+                item["payload"],
+                item["payload_bytes"],
+                item["payload_sha256"],
+            )
+            batch_backend = batch_backend or legacy_backend
+            batch_model = batch_model or legacy_model
+        if (batch_backend, batch_model) != (active_backend, active_model):
+            return True
+    return False
+
+
 @app.post("/api/recommendations/{candidate_id}/feedback")
 def feedback(candidate_id: int, payload: FeedbackIn):
     status = {
@@ -4025,6 +4097,7 @@ def feedback(candidate_id: int, payload: FeedbackIn):
         "maybe_later": "maybe_later",
         "restore": "recommended",
     }[payload.action]
+    needs_rescore = False
     with transaction() as con:
         candidate = con.execute(
             "SELECT c.status, COALESCE(s.enabled, 0) AS source_enabled, "
@@ -4067,6 +4140,10 @@ def feedback(candidate_id: int, payload: FeedbackIn):
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+        if status == "recommended":
+            needs_rescore = _candidates_need_rescore(con, [candidate_id])
+    if needs_rescore:
+        enqueue_job("score", dedupe=True)
     result = {
         "id": candidate_id,
         "status": status,
@@ -4162,8 +4239,14 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
 
 @app.post("/api/recommendations/{candidate_id}/undo")
 def undo_feedback(candidate_id: int, payload: UndoFeedbackIn):
+    needs_rescore = False
     with transaction() as con:
-        return _undo_feedback_in_connection(con, candidate_id, payload.decision_id)
+        restored = _undo_feedback_in_connection(con, candidate_id, payload.decision_id)
+        if restored["status"] in {"recommended", "new"}:
+            needs_rescore = _candidates_need_rescore(con, [candidate_id])
+    if needs_rescore:
+        enqueue_job("score", dedupe=True)
+    return restored
 
 
 @app.post("/api/recommendations/{candidate_id}/read")
@@ -4302,6 +4385,13 @@ def bulk_feedback(payload: BulkFeedbackIn):
                 and previous_status != "read"
             ):
                 decisions.append({"id": candidate_id, "decision_id": int(feedback_id)})
+        needs_rescore = (
+            status == "recommended"
+            and bool(found)
+            and _candidates_need_rescore(con, found)
+        )
+    if needs_rescore:
+        enqueue_job("score", dedupe=True)
     return {
         "updated": len(found),
         "skipped": len(ids) - len(found),
@@ -4315,9 +4405,19 @@ def bulk_feedback(payload: BulkFeedbackIn):
 def bulk_undo_feedback(payload: BulkUndoFeedbackIn):
     items = list(dict.fromkeys((item.id, item.decision_id) for item in payload.decisions))
     restored = []
+    needs_rescore = False
     with transaction() as con:
         for candidate_id, decision_id in items:
             restored.append(_undo_feedback_in_connection(con, candidate_id, decision_id))
+        returning_ids = [
+            int(item["id"])
+            for item in restored
+            if item["status"] in {"recommended", "new"}
+        ]
+        if returning_ids:
+            needs_rescore = _candidates_need_rescore(con, returning_ids)
+    if needs_rescore:
+        enqueue_job("score", dedupe=True)
     return {"undone": len(restored), "items": restored}
 
 
@@ -5764,9 +5864,13 @@ def safe_settings(*, include_api_tokens: bool = True, connection=None, private=N
     except ValueError:
         media_type = "audiobook"
     digest = safe_digest_settings(private, connection)
+    embedding_backend, embedding_model = resolve_embedding_target(
+        private.get("embedding_backend") or settings.embedding_backend,
+        private.get("embedding_model") or settings.embedding_model,
+    )
     result = {
-        "embedding_backend": private.get("embedding_backend", settings.embedding_backend),
-        "embedding_model": private.get("embedding_model", settings.embedding_model),
+        "embedding_backend": embedding_backend,
+        "embedding_model": embedding_model,
         "embedding_url": private.get("embedding_url", settings.embedding_url),
         "embedding_api_key_set": bool(private.get("embedding_api_key")),
         "librarr_url": private.get("librarr_url", ""),
@@ -5857,7 +5961,15 @@ async def update_settings(payload: EngineSettings):
                 merged[key] = stored.get(key, "")
         return base, merged
 
-    current = private_settings()
+    def _resolved_target_spec(cfg: dict) -> tuple[str, str, str]:
+        resolved_backend, resolved_model = resolve_embedding_target(
+            cfg.get("embedding_backend"),
+            cfg.get("embedding_model"),
+        )
+        normalized_url = str(cfg.get("embedding_url") or "").strip().rstrip("/")
+        return resolved_backend, resolved_model, normalized_url
+
+    current = await asyncio.to_thread(private_settings)
     current_values, values = _merge_settings(current)
     has_embedding_fields = any(key in payload.model_fields_set for key in embedding_fields)
     has_librarr_fields = any(key in payload.model_fields_set for key in librarr_fields)
@@ -5875,9 +5987,16 @@ async def update_settings(payload: EngineSettings):
         and not values["librarr_api_key"].strip()
     ):
         raise HTTPException(400, "Enter a Librarr API key for the first connection.")
-    embedding_changed = any(
-        key in payload.model_fields_set and values[key] != current_values[key]
-        for key in embedding_fields
+    target_changed_initial = (
+        has_embedding_fields
+        and _resolved_target_spec(values) != _resolved_target_spec(current_values)
+    )
+    embedding_changed = has_embedding_fields and (
+        target_changed_initial
+        or any(
+            key in payload.model_fields_set and values[key] != current_values[key]
+            for key in embedding_fields
+        )
     )
     if embedding_changed:
         test = await asyncio.to_thread(
@@ -5893,23 +6012,55 @@ async def update_settings(payload: EngineSettings):
                 400,
                 f"Embedding provider check failed: {safe_error_message(health.get('error','unknown error'))}",
             )
+        resolved_test_backend = getattr(test, "name", values["embedding_backend"])
+        updates["embedding_backend"] = resolved_test_backend
         updates["embedding_model"] = test.model
+        values["embedding_backend"] = resolved_test_backend
         values["embedding_model"] = test.model
     else:
-        health = {"ok": True, "checked": False, "model": values["embedding_model"]}
-    with transaction() as con:
-        _, final_values = _merge_settings(private_settings(con))
-        if (
-            "librarr_url" in payload.model_fields_set
-            and final_values["librarr_url"].strip()
-            and not final_values["librarr_api_key"].strip()
-        ):
-            raise HTTPException(400, "Enter a Librarr API key for the first connection.")
-        for key, value in final_values.items():
-            secret = key.endswith("api_key")
-            stored = seal(value) if secret and value else value
-            con.execute("INSERT INTO settings(key,value,secret) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret,updated_at=CURRENT_TIMESTAMP",(key,stored,1 if secret else 0))
-    return {"saved":True,"embedding":health}
+        _, resolved_unchanged_model = resolve_embedding_target(
+            values["embedding_backend"],
+            values["embedding_model"],
+        )
+        health = {"ok": True, "checked": False, "model": resolved_unchanged_model}
+
+    def _persist_settings_and_enqueue() -> str | None:
+        with transaction() as con:
+            before_values, final_values = _merge_settings(private_settings(con))
+            if (
+                "librarr_url" in payload.model_fields_set
+                and final_values["librarr_url"].strip()
+                and not final_values["librarr_api_key"].strip()
+            ):
+                raise HTTPException(
+                    400, "Enter a Librarr API key for the first connection."
+                )
+            resolved_backend, resolved_model = resolve_embedding_target(
+                final_values["embedding_backend"],
+                final_values["embedding_model"],
+            )
+            final_values["embedding_backend"] = resolved_backend
+            final_values["embedding_model"] = resolved_model
+            should_rebuild = (
+                has_embedding_fields
+                and _resolved_target_spec(final_values)
+                != _resolved_target_spec(before_values)
+            )
+            for key, value in final_values.items():
+                secret = key.endswith("api_key")
+                stored = seal(value) if secret and value else value
+                con.execute(
+                    "INSERT INTO settings(key,value,secret) VALUES(?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,"
+                    "secret=excluded.secret,updated_at=CURRENT_TIMESTAMP",
+                    (key, stored, 1 if secret else 0),
+                )
+        if should_rebuild:
+            return enqueue_followup_job("rebuild_embeddings")
+        return None
+
+    rebuild_job_id = await asyncio.to_thread(_persist_settings_and_enqueue)
+    return {"saved": True, "embedding": health, "rebuild_job_id": rebuild_job_id}
 
 
 bearer_scheme = HTTPBearer(auto_error=False)

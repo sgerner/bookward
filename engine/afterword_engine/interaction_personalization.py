@@ -20,7 +20,7 @@ import numpy as np
 
 from .config import settings
 from .database import rows
-from .embeddings import content_hash
+from .embeddings import content_hash, resolve_embedding_target
 from .identity import book_identity
 from .scoring import document
 from .subjects import normalize_subjects, resolve_subject_label, subject_display_map
@@ -137,8 +137,10 @@ def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarra
                 "SELECT key,value FROM settings WHERE key IN ('embedding_backend','embedding_model')"
             )
         }
-    backend = configured.get("embedding_backend", settings.embedding_backend)
-    model = configured.get("embedding_model", settings.embedding_model)
+    backend, model = resolve_embedding_target(
+        configured.get("embedding_backend") or settings.embedding_backend,
+        configured.get("embedding_model") or settings.embedding_model,
+    )
     hashes = {item_id: content_hash(document(item)) for item_id, item in item_by_id.items()}
     result: dict[int, np.ndarray] = {}
     item_ids = list(item_by_id)

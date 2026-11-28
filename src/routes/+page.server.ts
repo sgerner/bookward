@@ -1236,7 +1236,10 @@ export const actions: Actions = {
     if (!backend.success || !model.success)
       return fail(400, { message: "Choose an embedding backend and model." });
     try {
-      await engine("/api/settings", {
+      const result = await engine<{
+        saved?: boolean;
+        rebuild_job_id?: string | number | null;
+      }>("/api/settings", {
         method: "PUT",
         body: JSON.stringify({
           embedding_backend: backend.data,
@@ -1245,7 +1248,11 @@ export const actions: Actions = {
           embedding_api_key: String(data.get("apiKey") || ""),
         }),
       });
-      return { message: "Embedding provider saved and checked." };
+      return {
+        message: result?.rebuild_job_id
+          ? "Embedding provider saved and checked. Embedding rebuild queued."
+          : "Embedding provider saved and checked.",
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }

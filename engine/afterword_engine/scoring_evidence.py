@@ -21,6 +21,7 @@ from .decision_evidence import (
     _canonical_json,
     _identity_hash,
     _json_value,
+    _legacy_batch_policy_target,
     _runtime_source_lineage,
     _safe_identifier,
     rotate_recommendation_evidence_if_needed,
@@ -134,6 +135,8 @@ def _incomplete(
     read_count: int = 0,
     candidate_count: int = 0,
     vector_count: int = 0,
+    embedding_backend: str = "",
+    embedding_model: str = "",
 ) -> dict[str, Any]:
     return {
         "schema_version": SCORING_BATCH_SCHEMA_VERSION,
@@ -143,7 +146,27 @@ def _incomplete(
         "read_count": max(0, int(read_count)),
         "candidate_count": max(0, int(candidate_count)),
         "vector_count": max(0, int(vector_count)),
+        "embedding_backend": (
+            _safe_identifier(embedding_backend, fallback="") if embedding_backend else ""
+        ),
+        "embedding_model": (
+            _safe_identifier(embedding_model, fallback="") if embedding_model else ""
+        ),
     }
+
+
+def _batch_embedding_columns(evidence: Mapping[str, Any]) -> tuple[str, str]:
+    policy = evidence.get("policy")
+    raw_backend = evidence.get("embedding_backend") or (
+        policy.get("embedding_backend") if isinstance(policy, Mapping) else ""
+    )
+    raw_model = evidence.get("embedding_model") or (
+        policy.get("embedding_model") if isinstance(policy, Mapping) else ""
+    )
+    return (
+        _safe_identifier(raw_backend, fallback="") if raw_backend else "",
+        _safe_identifier(raw_model, fallback="") if raw_model else "",
+    )
 
 
 def build_scoring_batch_evidence(
@@ -173,6 +196,8 @@ def build_scoring_batch_evidence(
     read_count = len(read_history) if hasattr(read_history, "__len__") else 0
     candidate_count = len(candidates) if hasattr(candidates, "__len__") else 0
     vector_count = 0
+    configured_backend = _safe_identifier(backend)
+    configured_model = _safe_identifier(model)
     try:
         all_reads = _bounded_list(read_history, MAX_SCORING_READS, "read_limit_exceeded")
         reads = _bounded_list(rated_reads, MAX_SCORING_READS, "read_limit_exceeded")
@@ -272,8 +297,6 @@ def build_scoring_batch_evidence(
                 }
             )
 
-        configured_backend = _safe_identifier(backend)
-        configured_model = _safe_identifier(model)
         vector_artifacts = []
         vector_bytes_total = 0
         source_documents: dict[tuple[str, int], tuple[str, Mapping[str, Any]]] = {}
@@ -416,6 +439,8 @@ def build_scoring_batch_evidence(
             read_count=read_count,
             candidate_count=candidate_count,
             vector_count=vector_count,
+            embedding_backend=configured_backend,
+            embedding_model=configured_model,
         )
     except Exception:
         LOGGER.warning("Scoring batch evidence capture failed")
@@ -425,6 +450,8 @@ def build_scoring_batch_evidence(
             read_count=read_count,
             candidate_count=candidate_count,
             vector_count=vector_count,
+            embedding_backend=configured_backend,
+            embedding_model=configured_model,
         )
 
 
@@ -448,10 +475,12 @@ def _insert_incomplete(connection, *, batch_id: str, evidence: Mapping[str, Any]
     if used_bytes + marker_bytes > MAX_STORED_EVIDENCE_BYTES:
         LOGGER.warning("Scoring batch evidence marker skipped because the shared evidence budget is full")
         return "unavailable"
+    embedding_backend, embedding_model = _batch_embedding_columns(evidence)
     connection.execute(
-        "INSERT INTO scoring_batches(" 
-        "id,schema_version,capture_status,reason,captured_at,read_count,candidate_count,vector_count) "
-        "VALUES(?,?,?,?,?,?,?,?)",
+        "INSERT INTO scoring_batches("
+        "id,schema_version,capture_status,reason,captured_at,read_count,candidate_count,"
+        "vector_count,embedding_backend,embedding_model) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
         (
             batch_id,
             SCORING_BATCH_SCHEMA_VERSION,
@@ -461,6 +490,8 @@ def _insert_incomplete(connection, *, batch_id: str, evidence: Mapping[str, Any]
             max(0, int(evidence.get("read_count") or 0)),
             max(0, int(evidence.get("candidate_count") or 0)),
             max(0, int(evidence.get("vector_count") or 0)),
+            embedding_backend,
+            embedding_model,
         ),
     )
     return "incomplete"
@@ -613,11 +644,12 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
         return _insert_incomplete(connection, batch_id=batch_id, evidence=evidence, reason="validation_failed")
 
     payload_sha256 = hashlib.sha256(raw_json).hexdigest()
+    embedding_backend, embedding_model = _batch_embedding_columns(evidence)
     connection.execute(
-        "INSERT INTO scoring_batches(" 
-        "id,schema_version,capture_status,reason,captured_at,payload_encoding,payload,payload_sha256," 
-        "payload_bytes,read_count,candidate_count,vector_count) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO scoring_batches("
+        "id,schema_version,capture_status,reason,captured_at,payload_encoding,payload,payload_sha256,"
+        "payload_bytes,read_count,candidate_count,vector_count,embedding_backend,embedding_model) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             batch_id,
             schema_version,
@@ -631,6 +663,8 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
             len(evidence["read_history"]),
             len(evidence["candidate_outputs"]),
             len(vector_records),
+            embedding_backend,
+            embedding_model,
         ),
     )
     for entity_type, entity_id, backend, model, dimensions, raw, artifact_hash in vector_records:
@@ -668,18 +702,23 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
     """Load and verify a scoring replay artifact and all referenced vectors."""
 
     row = connection.execute(
-        "SELECT schema_version,capture_status,reason,captured_at,payload_encoding,payload," 
-        "payload_sha256,payload_bytes,read_count,candidate_count,vector_count "
+        "SELECT schema_version,capture_status,reason,captured_at,payload_encoding,payload,"
+        "payload_sha256,payload_bytes,read_count,candidate_count,vector_count,"
+        "embedding_backend,embedding_model "
         "FROM scoring_batches WHERE id=?",
         (batch_id,),
     ).fetchone()
     if row is None:
         return None
+    stored_backend = _safe_identifier(row["embedding_backend"], fallback="") if row["embedding_backend"] else ""
+    stored_model = _safe_identifier(row["embedding_model"], fallback="") if row["embedding_model"] else ""
     result = {
         "schema_version": int(row["schema_version"]),
         "capture_status": str(row["capture_status"]),
         "reason": str(row["reason"] or ""),
         "captured_at": str(row["captured_at"]),
+        "embedding_backend": stored_backend,
+        "embedding_model": stored_model,
     }
     if row["capture_status"] != "complete":
         return result
@@ -717,6 +756,15 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
             or len(set(to_read_ids)) != len(to_read_ids)
         ):
             raise ValueError("Scoring batch Goodreads shelf match manifest is invalid")
+    if not result["embedding_backend"] or not result["embedding_model"]:
+        legacy_backend, legacy_model = _legacy_batch_policy_target(
+            row["payload_encoding"],
+            row["payload"],
+            row["payload_bytes"],
+            row["payload_sha256"],
+        )
+        result["embedding_backend"] = result["embedding_backend"] or legacy_backend
+        result["embedding_model"] = result["embedding_model"] or legacy_model
     vectors = []
     for descriptor in payload.get("vectors", []):
         if not isinstance(descriptor, dict):

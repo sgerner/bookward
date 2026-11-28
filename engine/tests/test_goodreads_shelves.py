@@ -753,8 +753,8 @@ def test_migration_32_recovers_hidden_rows_preserving_user_feedback_dedupes_shel
         finally:
             con_a.close()
         assert rescored[50][0] == "recommended" and rescored[50][1] > 0
-        assert rescored[51] == ("rejected", 79.5)
-        # #309 rescores deferred candidates; the migration must only preserve the user status.
+        # Eager batch rescoring refreshes restorable rejected and deferred scores while preserving user status.
+        assert rescored[51][0] == "rejected" and rescored[51][1] > 0
         assert rescored[52][0] == "maybe_later"
         assert rescored[53] == ("hidden", 0.0)
         assert rescored[54][0] == "recommended" and rescored[54][1] > 0
@@ -1289,7 +1289,7 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
     assert csv_removed_run is not None
     assert csv_removed_batch is not None
     with transaction() as con:
-        con.execute("UPDATE candidates SET status='saved' WHERE id=101")
+        con.execute("UPDATE candidates SET status='read' WHERE id=101")
         con.execute(
             "INSERT INTO feedback(candidate_id, action, previous_status) "
             "VALUES(101, 'save', 'recommended')"

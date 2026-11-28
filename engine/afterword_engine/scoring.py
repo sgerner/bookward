@@ -217,16 +217,25 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     )
     read_identity_index = ReadIdentityIndex.from_reads(read_identity_history)
     candidates = rows(
-        "SELECT c.*, s.name source_name, s.weight source_weight, "
-        "q.work_id quality_work_id,q.provider quality_provider,"
-        "q.provider_id AS quality_provider_id,"
-        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
-        "CASE WHEN q.quality_score>0 THEN q.quality_score "
+        "SELECT c.*, COALESCE(s.name, '') AS source_name, "
+        "COALESCE(s.weight, 1.0) AS source_weight, "
+        "COALESCE(q.work_id, '') AS quality_work_id, "
+        "COALESCE(q.provider, '') AS quality_provider, "
+        "COALESCE(q.provider_id, '') AS quality_provider_id, "
+        "COALESCE(q.isbn13, '') AS quality_isbn13, "
+        "COALESCE(q.isbn10, '') AS quality_isbn10, "
+        "CASE WHEN COALESCE(q.quality_score, 0)>0 THEN q.quality_score "
         "WHEN q.quality_status='accepted' THEN 0.85 ELSE 0 END AS catalog_confidence "
-        "FROM candidates c JOIN sources s ON s.id=c.source_id "
-        "JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE c.status IN ('new','recommended','maybe_later') AND q.quality_status='accepted' "
-        "AND s.enabled=1"
+        "FROM candidates c "
+        "LEFT JOIN sources s ON s.id=c.source_id "
+        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+        "WHERE c.status IN ('saved','imported') "
+        "OR (c.status IN ('new','recommended','maybe_later') "
+        "    AND q.quality_status='accepted' AND COALESCE(s.enabled, 0)=1) "
+        "OR (c.status='rejected' AND q.quality_status='accepted' "
+        "    AND COALESCE(s.enabled, 0)=1 "
+        "    AND EXISTS (SELECT 1 FROM feedback f WHERE f.candidate_id=c.id "
+        "                AND f.action='reject' AND f.undone_at IS NULL))"
     )
     candidates = [
         item for item in candidates

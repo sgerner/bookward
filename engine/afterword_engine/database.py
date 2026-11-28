@@ -1613,6 +1613,13 @@ MIGRATIONS = [
           );
         """,
     ),
+    (
+        33,
+        """
+        ALTER TABLE scoring_batches ADD COLUMN embedding_backend TEXT NOT NULL DEFAULT '';
+        ALTER TABLE scoring_batches ADD COLUMN embedding_model TEXT NOT NULL DEFAULT '';
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the

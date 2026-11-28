@@ -2877,6 +2877,35 @@ describe("page actions", () => {
     });
   });
 
+  it("reports a queued embedding rebuild when configureEmbeddings changes the active target", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          saved: true,
+          embedding: { ok: true, checked: true },
+          rebuild_job_id: "job-rebuild-123",
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.set("backend", "fastembed");
+    body.set("model", "BAAI/bge-small-en-v1.5");
+    body.set("url", "");
+    body.set("apiKey", "");
+    const result = await actions.configureEmbeddings!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(result).toEqual({
+      message: "Embedding provider saved and checked. Embedding rebuild queued.",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("toggles the default source in one engine request and forwards 404 when absent", async () => {
     const fetchMock = vi
       .fn()
