@@ -4843,7 +4843,7 @@ def test_worker_stop_cancels_after_grace_joins_heartbeat_before_requeue_and_shie
     assert jobs.JOB_MAX_ATTEMPTS == 3
     assert jobs.JOB_STOP_GRACE_SECONDS == 5.0
 
-    monkeypatch.setattr(jobs, "JOB_STOP_GRACE_SECONDS", 0.12)
+    monkeypatch.setattr(jobs, "JOB_STOP_GRACE_SECONDS", 0.25)
     monkeypatch.setattr(jobs, "JOB_HEARTBEAT_SECONDS", 0.02)
 
     with profile_scope("legacy"):
@@ -4891,7 +4891,7 @@ def test_worker_stop_cancels_after_grace_joins_heartbeat_before_requeue_and_shie
         assert cancelled_at is None
         await asyncio.wait_for(worker, timeout=2.0)
         assert cancelled_at is not None
-        assert cancelled_at - stop_set_at >= 0.10
+        assert cancelled_at - stop_set_at >= 0.20
 
     asyncio.run(run_graceful_stop())
     assert heartbeat_threads_at_requeue == [False]
@@ -4960,6 +4960,85 @@ def test_worker_stop_cancels_after_grace_joins_heartbeat_before_requeue_and_shie
     assert shielded_row["status"] == "queued"
     assert shielded_row["lease_token"] is None
     assert shielded_row["attempts"] == 0
+
+    # Verify lost-lease cancellation does NOT call _requeue_aborted_job or refund attempts,
+    # allowing _reap_abandoned_jobs() to fail a job that exhausts JOB_MAX_ATTEMPTS.
+    monkeypatch.setattr(jobs, "JOB_LEASE_SECONDS", 0.08)
+    monkeypatch.setattr(jobs, "JOB_DEFERRED_HEARTBEAT_RETRY_SECONDS", 0.02)
+    monkeypatch.setattr(jobs, "JOB_REAPER_SECONDS", 0.02)
+    lost_lease_requeues: list[str] = []
+
+    def unexpected_requeue(profile_id: str, jid: str, lease_token: str, epoch: int) -> bool:
+        lost_lease_requeues.append(jid)
+        return real_requeue(profile_id, jid, lease_token, epoch)
+
+    monkeypatch.setattr(jobs, "_requeue_aborted_job", unexpected_requeue)
+    with profile_scope("legacy"), transaction() as con:
+        con.execute(
+            "UPDATE jobs SET attempts=? WHERE id=?",
+            (jobs.JOB_MAX_ATTEMPTS - 1, job_id),
+        )
+        legacy_path = profile_database_path("legacy")
+
+    async def run_lost_lease_max_attempts():
+        in_handler = Event()
+        handler_cancelled = Event()
+        lock_held = Event()
+        release_lock = Event()
+        stop = asyncio.Event()
+
+        def hold_lock():
+            with database_lock(legacy_path):
+                lock_held.set()
+                release_lock.wait(timeout=2.0)
+
+        async def hung_handler(kind: str):
+            assert kind == "sync"
+            in_handler.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                handler_cancelled.set()
+                raise
+
+        worker = asyncio.create_task(worker_loop(hung_handler, stop))
+        holder = Thread(target=hold_lock, daemon=True)
+        try:
+            assert await asyncio.to_thread(in_handler.wait, 2.0)
+            holder.start()
+            assert await asyncio.to_thread(lock_held.wait, 2.0)
+            assert await asyncio.to_thread(handler_cancelled.wait, 2.0)
+            release_lock.set()
+            await asyncio.to_thread(holder.join, 2.0)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with profile_scope("legacy"), connect() as con:
+                    st = con.execute(
+                        "SELECT status FROM jobs WHERE id=?", (job_id,)
+                    ).fetchone()["status"]
+                if st == "failed":
+                    break
+                await asyncio.sleep(0.02)
+            stop.set()
+            await asyncio.wait_for(worker, timeout=2.0)
+        finally:
+            release_lock.set()
+            stop.set()
+            await asyncio.gather(worker, return_exceptions=True)
+            if holder.is_alive():
+                await asyncio.to_thread(holder.join, 2.0)
+
+    asyncio.run(run_lost_lease_max_attempts())
+    assert lost_lease_requeues == []
+    with profile_scope("legacy"), connect() as con:
+        expired_row = con.execute(
+            "SELECT status,lease_token,attempts,error FROM jobs WHERE id=?",
+            (job_id,),
+        ).fetchone()
+    assert expired_row["status"] == "failed"
+    assert expired_row["lease_token"] is None
+    assert expired_row["attempts"] == jobs.JOB_MAX_ATTEMPTS
+    assert "Job lease expired after maximum attempts" in (expired_row["error"] or "")
 
 
 def test_worker_stop_preserves_cooperative_quality_subbatch_and_survives_three_graceful_restarts(
