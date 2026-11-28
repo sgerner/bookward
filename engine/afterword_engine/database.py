@@ -1613,6 +1613,13 @@ MIGRATIONS = [
           );
         """,
     ),
+    (
+        33,
+        """
+        CREATE INDEX IF NOT EXISTS idx_recommendation_events_candidate_type_time
+            ON recommendation_events(candidate_id, event_type, occurred_at DESC);
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
