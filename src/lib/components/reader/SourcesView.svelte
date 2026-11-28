@@ -1,0 +1,781 @@
+<script lang="ts">
+  import { enhance, type SubmitFunction } from "$app/forms";
+  import { fade, fly } from "svelte/transition";
+  import {
+    Check,
+    Link2,
+    RefreshCw,
+    Search,
+    Sparkles,
+    TriangleAlert,
+  } from "@lucide/svelte";
+  import InlineAlert from "#lib/components/InlineAlert.svelte";
+  import ProfileField from "#lib/components/ProfileField.svelte";
+  import StatusRegion from "#lib/components/StatusRegion.svelte";
+  import SwitchControl from "#lib/components/SwitchControl.svelte";
+  import { actionResultMessage } from "#lib/action-result-message.js";
+  import type { View } from "#lib/page-state.js";
+  import { formatSourceScanStatus, sourceScanTone } from "#lib/source-health.js";
+  import type {
+    FormState,
+    OptimisticChange,
+    OptimisticFactory,
+    ReaderPageData,
+    SetPendingFn,
+  } from "./types.js";
+
+  type SourceFilter = "all" | "permanent" | "one_time";
+
+  let {
+    data,
+    formState: formStateProp,
+    activeView,
+    defaultSourceEnabled,
+    activeSourceCount,
+    sourceEnabled,
+    optimisticDefaultToggle,
+    optimisticSourceToggle,
+    setPending,
+    withPending,
+    isPending,
+    announceActionError,
+    onSourceEdited,
+    motionDuration,
+    motionDelay,
+  }: {
+    data: ReaderPageData;
+    formState: FormState;
+    activeView: View;
+    defaultSourceEnabled: boolean;
+    activeSourceCount: number;
+    sourceEnabled: (source: { id: number; enabled: number }) => boolean;
+    optimisticDefaultToggle: () => OptimisticChange;
+    optimisticSourceToggle: OptimisticFactory;
+    setPending: SetPendingFn;
+    withPending: (key: string, add: boolean) => void;
+    isPending: (key: string) => boolean;
+    announceActionError: (message: string) => void;
+    onSourceEdited: () => void;
+    motionDuration: (duration: number) => number;
+    motionDelay: (index: number, step?: number) => number;
+  } = $props();
+
+  const formState = $derived(formStateProp);
+
+  let sourceFilter = $state<SourceFilter>("all");
+  let openSourceEditIds = $state(new Set<number>());
+  let sourceEditDrafts = $state<Record<number, { label: string; url: string }>>(
+    {},
+  );
+  let sourceScheduleOverride = $state<number | null>(null);
+
+  const sourceSyncIntervalHours = $derived(
+    sourceScheduleOverride ?? data.profile.source_sync_interval_hours,
+  );
+
+  const permanentSources = $derived(
+    data.sources.filter((source) => source.lifecycle !== "one_time"),
+  );
+  const oneTimeSources = $derived(
+    data.sources.filter((source) => source.lifecycle === "one_time"),
+  );
+  const activePermanentSourceCount = $derived(
+    permanentSources.filter(sourceEnabled).length,
+  );
+  const activeOneTimeSourceCount = $derived(
+    oneTimeSources.filter(sourceEnabled).length,
+  );
+  const sourceGroups = $derived([
+    {
+      key: "permanent" as const,
+      label: "Permanent feeds",
+      description: "Reviewed automatically on your cadence.",
+      active: activePermanentSourceCount,
+      sources: permanentSources,
+    },
+    {
+      key: "one_time" as const,
+      label: "One-time imports",
+      description: "Scanned once, then kept for discovery.",
+      active: activeOneTimeSourceCount,
+      sources: oneTimeSources,
+    },
+  ]);
+  const visibleSourceGroups = $derived(
+    sourceFilter === "all"
+      ? sourceGroups
+      : sourceGroups.filter((group) => group.key === sourceFilter),
+  );
+  const sourceFilterOptions = $derived([
+    {
+      value: "all" as const,
+      label: "All",
+      count: permanentSources.length + oneTimeSources.length,
+    },
+    {
+      value: "permanent" as const,
+      label: "Permanent",
+      count: permanentSources.length,
+    },
+    {
+      value: "one_time" as const,
+      label: "One-time",
+      count: oneTimeSources.length,
+    },
+  ]);
+
+  function formatSourceScan(value: string | null, status: string | null) {
+    return formatSourceScanStatus(value, status);
+  }
+
+  function optimisticSourceSchedule(formData: FormData) {
+    const nextValue = Number(formData.get("intervalHours"));
+    if (!Number.isInteger(nextValue)) return;
+    sourceScheduleOverride = nextValue;
+    return {
+      commit: () => {
+        if (sourceScheduleOverride === nextValue) sourceScheduleOverride = null;
+      },
+      rollback: () => {
+        if (sourceScheduleOverride === nextValue) sourceScheduleOverride = null;
+      },
+    };
+  }
+
+  function setSourceEditOpen(id: number, isOpen: boolean) {
+    if (openSourceEditIds.has(id) === isOpen) return;
+    const next = new Set(openSourceEditIds);
+    if (isOpen) next.add(id);
+    else next.delete(id);
+    openSourceEditIds = next;
+  }
+
+  function sourceEditDraftValue(
+    source: { id: number; label: string; url: string },
+    field: "label" | "url",
+  ) {
+    const draft = sourceEditDrafts[source.id];
+    if (draft) return draft[field];
+    if (formState?.editSource?.id === source.id)
+      return formState.editSource[field];
+    return source[field];
+  }
+
+  function updateSourceEditDraft(
+    source: { id: number; label: string; url: string },
+    field: "label" | "url",
+    value: string,
+  ) {
+    const existing = sourceEditDrafts[source.id] ?? {
+      label: sourceEditDraftValue(source, "label"),
+      url: sourceEditDraftValue(source, "url"),
+    };
+    sourceEditDrafts = {
+      ...sourceEditDrafts,
+      [source.id]: { ...existing, [field]: value },
+    };
+  }
+
+  function enhanceSourceEdit(sourceId: number): SubmitFunction {
+    const key = `edit-source-${sourceId}`;
+    return ({ formData }) => {
+      withPending(key, true);
+      const submittedLabel = String(formData.get("label") ?? "");
+      const submittedUrl = String(formData.get("url") ?? "");
+      sourceEditDrafts = {
+        ...sourceEditDrafts,
+        [sourceId]: { label: submittedLabel, url: submittedUrl },
+      };
+      setSourceEditOpen(sourceId, true);
+      return async ({ update, result }) => {
+        const succeeded =
+          result.type === "success" || result.type === "redirect";
+        try {
+          if (result.type === "error") {
+            announceActionError(actionResultMessage(result));
+            return;
+          }
+          await update({ reset: false, navigate: false });
+          if (succeeded) {
+            const nextDrafts = { ...sourceEditDrafts };
+            delete nextDrafts[sourceId];
+            sourceEditDrafts = nextDrafts;
+            setSourceEditOpen(sourceId, false);
+            onSourceEdited();
+          }
+        } catch (error) {
+          announceActionError(
+            error instanceof Error
+              ? error.message
+              : "The request could not be completed.",
+          );
+        } finally {
+          withPending(key, false);
+        }
+      };
+    };
+  }
+</script>
+
+<section class="mb-6 min-w-0 max-w-2xl">
+  <h1
+    class="text-reflow text-4xl font-semibold tracking-tight text-surface-950-50 sm:text-5xl"
+  >
+    Choose your sources.
+  </h1>
+</section>
+<section
+  class="grid min-w-0 gap-5 lg:grid-cols-[minmax(0,1.5fr)_minmax(18rem,1fr)]"
+>
+  <div
+    in:fly={{
+      y: 12,
+      duration: motionDuration(300),
+      delay: motionDelay(0),
+    }}
+    class="card min-w-0 preset-tonal-surface p-4 sm:p-6"
+  >
+    <div class="mb-4 flex min-w-0 flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+      <div>
+        <h2 class="font-semibold text-surface-950-50">
+          Available sources
+        </h2>
+        <p class="mt-1 text-sm text-surface-700-300">
+          {activeSourceCount} active source{activeSourceCount === 1
+            ? ""
+            : "s"}
+        </p>
+      </div>
+      <div
+        class="flex min-w-0 w-full flex-wrap items-center gap-1 preset-tonal-surface p-1 sm:w-auto"
+        role="tablist"
+        aria-label="Filter sources by lifecycle"
+      >
+        {#each sourceFilterOptions as option}
+          <button
+            type="button"
+            role="tab"
+            id={`source-tab-${option.value}`}
+            aria-controls="source-filter-panel"
+            aria-selected={sourceFilter === option.value}
+            tabindex={sourceFilter === option.value ? 0 : -1}
+            class={`text-reflow min-h-9 min-w-0 flex-1 px-2 py-1.5 text-center text-xs font-medium leading-tight transition sm:flex-none sm:px-3 ${sourceFilter === option.value ? "preset-filled-secondary-500" : "text-surface-700-300 hover:preset-tonal-secondary"}`}
+            onclick={() => (sourceFilter = option.value)}
+            onkeydown={(event) => {
+              if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+              event.preventDefault();
+              const current = sourceFilterOptions.findIndex((item) => item.value === option.value);
+              const next = event.key === "Home" ? 0 : event.key === "End" ? sourceFilterOptions.length - 1 : (current + (event.key === "ArrowRight" ? 1 : -1) + sourceFilterOptions.length) % sourceFilterOptions.length;
+              sourceFilter = sourceFilterOptions[next].value;
+              document.getElementById(`source-tab-${sourceFilterOptions[next].value}`)?.focus();
+            }}
+          >
+            {option.label}
+            <span class="ml-1 opacity-70">{option.count}</span>
+          </button>
+        {/each}
+      </div>
+    </div>
+    <div id="source-filter-panel" role="tabpanel" aria-labelledby={`source-tab-${sourceFilter}`} tabindex="0" class="min-w-0 divide-y divide-surface-200-800">
+      <StatusRegion
+        message={formState?.sourcePreview
+          ? formState.sourcePreview.count === 0
+            ? `Preview matched 0 of ${formState.sourcePreview.rawCount} book${formState.sourcePreview.rawCount === 1 ? "" : "s"}. Saving zero-match filters will keep existing candidates.`
+            : `Preview matched ${formState.sourcePreview.count} of ${formState.sourcePreview.rawCount} book${formState.sourcePreview.rawCount === 1 ? "" : "s"}.`
+          : ""}
+        immediate
+        paused={activeView !== "sources"}
+      />
+      {#if sourceFilter === "all"}
+        <div
+          in:fly={{ x: -10, duration: motionDuration(240) }}
+          class="flex min-h-24 flex-wrap items-center gap-4 py-4"
+        >
+          <span
+            class="grid size-10 shrink-0 place-items-center preset-tonal-tertiary"
+            ><Sparkles size={18} /></span
+          >
+          <div class="min-w-0 flex-1 basis-[8rem]">
+            <h3 class="text-reflow font-medium text-surface-950-50">
+              Bookward demo books
+            </h3>
+            <p class="text-reflow mt-1 text-sm text-surface-700-300">
+              A small offline sample to test a fresh installation.
+            </p>
+            <span class="mt-1 block text-xs text-surface-600-400"
+              >Bundled sample</span
+            >
+          </div>
+          <form
+            class="ml-auto shrink-0"
+            method="POST"
+            action="?/toggleDefault"
+            use:enhance={setPending("toggle-default", () => optimisticDefaultToggle())}
+          >
+            <ProfileField profileId={data.user?.profile_id} />
+            <SwitchControl
+              type="submit"
+              tone="primary"
+              checked={defaultSourceEnabled}
+              ariaLabel="Toggle Bookward demo books"
+              disabled={isPending("toggle-default")}
+              busy={isPending("toggle-default")}
+            />
+          </form>
+        </div>
+      {/if}
+      {#key sourceFilter}
+        <div in:fade={{ duration: motionDuration(160) }} out:fade={{ duration: motionDuration(100) }}>
+          {#each visibleSourceGroups as group}
+            <div
+              class="flex min-w-0 flex-wrap items-start justify-between gap-3 border-b border-surface-200-800 px-1 py-4 sm:items-end sm:gap-4"
+            >
+              <div class="min-w-0 flex-1 basis-[8rem]">
+                <h3 class="text-reflow font-semibold text-surface-950-50">
+                  {group.label}
+                </h3>
+                <p class="text-reflow mt-1 text-sm text-surface-700-300">
+                  {group.description}
+                </p>
+              </div>
+              <span class="badge h-auto max-w-[45%] shrink-0 whitespace-normal text-right leading-tight preset-tonal-surface"
+                >{group.active} active · {group.sources.length} total</span
+              >
+            </div>
+            {#if group.sources.length}
+              {#each group.sources as source (source.id)}<div
+                  in:fly={{
+                    x: -10,
+                    duration: motionDuration(240),
+                    delay: motionDelay(source.id % 5, 24),
+                  }}
+                  out:fade={{ duration: motionDuration(120) }}
+                  class="flex min-h-24 min-w-0 flex-wrap items-start gap-3 border-b border-surface-200-800 py-4 last:border-b-0 sm:items-center sm:gap-4"
+                >
+                  <span
+                    class={`grid size-10 shrink-0 place-items-center ${source.lifecycle === "one_time" ? "preset-tonal-tertiary" : "preset-tonal-secondary"}`}
+                    ><Link2 size={18} /></span
+                  >
+                  <div class="min-w-0 flex-1 basis-[8rem]">
+                    <h3 class="text-reflow font-medium text-surface-950-50">
+                      {source.label}
+                    </h3>
+                    <p class="url-reflow mt-1 text-sm text-surface-700-300">
+                      {source.url}
+                    </p>
+                    <span class="mt-1 block break-words text-xs text-surface-600-400">
+                      {#if source.lifecycle === "one_time"}
+                        One-time import
+                        {#if source.kind !== "association" && source.kind !== "builtin"}
+                          <span aria-hidden="true"> · </span>
+                          <form
+                            class="inline-flex"
+                            method="POST"
+                            action="?/switchSourceLifecycle"
+                            use:enhance={setPending(`source-lifecycle-${source.id}`)}
+                          >
+                            <ProfileField profileId={data.user?.profile_id} />
+                            <input type="hidden" name="id" value={source.id} />
+                            <input type="hidden" name="lifecycle" value="permanent" />
+                            <button
+                              class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-500-300 disabled:opacity-50"
+                              type="submit"
+                              disabled={isPending(`source-lifecycle-${source.id}`)}
+                              aria-busy={isPending(`source-lifecycle-${source.id}`)}
+                            >Switch to Permanent Feed</button>
+                          </form>
+                        {/if}
+                        <span aria-hidden="true"> · </span>
+                        <span
+                          class={sourceScanTone(source.last_scanned_at, source.last_status) === "error"
+                            ? "font-medium text-error-600-400"
+                            : sourceScanTone(source.last_scanned_at, source.last_status) === "warning"
+                              ? "font-medium text-warning-700-300"
+                              : ""}
+                        >{formatSourceScan(source.last_scanned_at, source.last_status)}</span>
+                      {:else}
+                        Permanent feed
+                        {#if source.kind !== "association" && source.kind !== "builtin"}
+                          <span aria-hidden="true"> · </span>
+                          <form
+                            class="inline-flex"
+                            method="POST"
+                            action="?/switchSourceLifecycle"
+                            use:enhance={setPending(`source-lifecycle-${source.id}`)}
+                          >
+                            <ProfileField profileId={data.user?.profile_id} />
+                            <input type="hidden" name="id" value={source.id} />
+                            <input type="hidden" name="lifecycle" value="one_time" />
+                            <button
+                              class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-500-300 disabled:opacity-50"
+                              type="submit"
+                              disabled={isPending(`source-lifecycle-${source.id}`)}
+                              aria-busy={isPending(`source-lifecycle-${source.id}`)}
+                            >Switch to One-Time Import</button>
+                          </form>
+                        {/if}
+                        <span aria-hidden="true"> · </span>
+                        <span
+                          class={sourceScanTone(source.last_scanned_at, source.last_status) === "error"
+                            ? "font-medium text-error-600-400"
+                            : sourceScanTone(source.last_scanned_at, source.last_status) === "warning"
+                              ? "font-medium text-warning-700-300"
+                              : ""}
+                        >{formatSourceScan(source.last_scanned_at, source.last_status)}</span>
+                      {/if}
+                    </span>
+                    <div class="mt-2 flex flex-col gap-1">
+                      {#if source.is_custom}
+                        <details
+                          class="w-full max-w-full"
+                          open={openSourceEditIds.has(source.id) || formState?.editSource?.id === source.id}
+                          ontoggle={(event) => {
+                            const isOpen = (event.currentTarget as HTMLDetailsElement).open;
+                            setSourceEditOpen(source.id, isOpen);
+                          }}
+                        >
+                          <summary class="min-h-8 cursor-pointer py-2 text-xs font-medium text-secondary-600-400 hover:text-secondary-500-300">
+                            Edit source
+                          </summary>
+                          <form
+                            class="mt-2 w-full min-w-0 space-y-3 border-l-2 border-secondary-500/30 pl-3"
+                            method="POST"
+                            action="?/editSource"
+                            use:enhance={enhanceSourceEdit(source.id)}
+                          >
+                            <ProfileField profileId={data.user?.profile_id} />
+                            <input type="hidden" name="id" value={source.id} />
+                            <label class="block text-xs font-medium text-surface-800-200">
+                              Name
+                              <input
+                                class="input mt-1 w-full min-w-0 max-w-full text-sm"
+                                name="label"
+                                value={sourceEditDraftValue(source, "label")}
+                                oninput={(event) => updateSourceEditDraft(source, "label", (event.currentTarget as HTMLInputElement).value)}
+                                minlength={2}
+                                maxlength={100}
+                                required
+                              />
+                            </label>
+                            <label class="block text-xs font-medium text-surface-800-200">
+                              Public URL
+                              <input
+                                class="input mt-1 w-full min-w-0 max-w-full text-sm"
+                                name="url"
+                                type="url"
+                                value={sourceEditDraftValue(source, "url")}
+                                oninput={(event) => updateSourceEditDraft(source, "url", (event.currentTarget as HTMLInputElement).value)}
+                                placeholder="https://…"
+                                required
+                              />
+                            </label>
+                            <p class="text-xs leading-5 text-surface-600-400">
+                              Previously discovered books kept from earlier scans stay attributed to this source after a URL change.
+                            </p>
+                            <InlineAlert
+                              size="sm"
+                              message={formState?.error && formState?.editSource?.id === source.id ? formState.message : ""}
+                            />
+                            <button
+                              class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
+                              type="submit"
+                              disabled={isPending(`edit-source-${source.id}`)}
+                              aria-busy={isPending(`edit-source-${source.id}`)}
+                            >{#if isPending(`edit-source-${source.id}`)}<RefreshCw size={14} class="animate-spin" />{:else}<Check size={14} />{/if} Save source</button>
+                          </form>
+                        </details>
+                      {/if}
+                      {#if source.kind !== "association" && source.kind !== "builtin"}
+                        <details
+                          class="w-full max-w-full"
+                          open={formState?.sourcePreview?.id === source.id || formState?.zeroMatchConfirm?.id === source.id || undefined}
+                        >
+                          <summary class="min-h-8 cursor-pointer py-2 text-xs font-medium text-secondary-600-400 hover:text-secondary-500-300">
+                            Filters{source.filters.include_genres.length || source.filters.exclude_genres.length
+                              ? ` · ${source.filters.include_genres.length + source.filters.exclude_genres.length} set`
+                              : ""}
+                          </summary>
+                          <form
+                            class="mt-2 w-full min-w-0 space-y-3 border-l-2 border-secondary-500/30 pl-3"
+                            method="POST"
+                            action="?/configureSourceFilters"
+                            use:enhance={setPending(`source-filters-${source.id}`)}
+                          >
+                            <ProfileField profileId={data.user?.profile_id} />
+                            <input type="hidden" name="id" value={source.id} />
+                            <input type="hidden" name="url" value={source.url} />
+                            <input type="hidden" name="currentUrl" value={source.url} />
+                            <label class="block text-xs font-medium text-surface-800-200">
+                              Include genres
+                              <input
+                                class="input mt-1 w-full min-w-0 max-w-full text-sm"
+                                name="includeGenres"
+                                value={formState?.sourcePreview?.id === source.id
+                                  ? formState.sourcePreview.includeGenres
+                                  : formState?.zeroMatchConfirm?.id === source.id
+                                    ? formState.zeroMatchConfirm.includeGenres
+                                    : source.filters.include_genres.join(", ")}
+                                placeholder="science fiction, fantasy"
+                              />
+                            </label>
+                            <label class="block text-xs font-medium text-surface-800-200">
+                              Exclude genres
+                              <input
+                                class="input mt-1 w-full min-w-0 max-w-full text-sm"
+                                name="excludeGenres"
+                                value={formState?.sourcePreview?.id === source.id
+                                  ? formState.sourcePreview.excludeGenres
+                                  : formState?.zeroMatchConfirm?.id === source.id
+                                    ? formState.zeroMatchConfirm.excludeGenres
+                                    : source.filters.exclude_genres.join(", ")}
+                                placeholder="romance, cookbook"
+                              />
+                            </label>
+                            <p class="text-xs leading-5 text-surface-600-400">
+                              Separate genres with commas. An include filter requires a matching genre tag; untagged books remain eligible with exclusions alone.
+                            </p>
+                            {#if formState?.sourcePreview?.id === source.id}
+                              <div
+                                class={`border-l-2 p-2.5 text-xs leading-5 ${formState.sourcePreview.count === 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+                              >
+                                {#if formState.sourcePreview.count === 0}
+                                  Preview matched 0 of {formState.sourcePreview.rawCount} book{formState.sourcePreview.rawCount === 1 ? "" : "s"}. Saving zero-match filters will keep existing candidates.
+                                {:else}
+                                  Preview matched {formState.sourcePreview.count} of {formState.sourcePreview.rawCount} book{formState.sourcePreview.rawCount === 1 ? "" : "s"}.
+                                {/if}
+                              </div>
+                            {/if}
+                            {#if formState?.zeroMatchConfirm?.id === source.id}
+                              <div
+                                class="space-y-2 border-l-2 border-warning-500 preset-tonal-warning p-3 text-xs leading-5"
+                                role="alert"
+                              >
+                                <p class="font-medium">
+                                  0 of {formState.zeroMatchConfirm.rawCount} book{formState.zeroMatchConfirm.rawCount === 1 ? "" : "s"} matched these filters. Existing candidates will be retained, and no new books will import until a title matches.
+                                </p>
+                                <button
+                                  class="btn btn-sm btn-reflow min-h-9 preset-filled-warning-500"
+                                  type="submit"
+                                  name="confirmZeroMatch"
+                                  value="1"
+                                  disabled={isPending(`source-filters-${source.id}`)}
+                                  aria-busy={isPending(`source-filters-${source.id}`)}
+                                ><TriangleAlert size={14} /> Confirm & save zero-match filters</button>
+                              </div>
+                            {/if}
+                            <div class="flex flex-wrap items-center gap-2">
+                              <button
+                                class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                                type="submit"
+                                name="intent"
+                                value="preview"
+                                disabled={isPending(`source-filters-${source.id}`)}
+                                aria-busy={isPending(`source-filters-${source.id}`)}
+                              ><Search size={14} /> Preview matches</button>
+                              <button
+                                class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
+                                type="submit"
+                                name="intent"
+                                value="save"
+                                disabled={isPending(`source-filters-${source.id}`)}
+                                aria-busy={isPending(`source-filters-${source.id}`)}
+                              >{#if isPending(`source-filters-${source.id}`)}<RefreshCw size={14} class="animate-spin" />{:else}<Check size={14} />{/if} Save filters</button>
+                            </div>
+                          </form>
+                        </details>
+                      {/if}
+                    </div>
+                  </div>
+                  <div class="ml-auto flex shrink-0 items-center gap-2">
+                    {#if source.kind === "web" && sourceEnabled(source)}
+                      <form
+                        method="POST"
+                        action="?/refreshSource"
+                        use:enhance={setPending(`refresh-source-${source.id}`)}
+                      >
+                        <ProfileField profileId={data.user?.profile_id} />
+                        <input type="hidden" name="id" value={source.id} />
+                        <button
+                          type="submit"
+                          class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-secondary"
+                          aria-label={`Refresh ${source.label}`}
+                          title={`Refresh ${source.label}`}
+                          disabled={isPending(`refresh-source-${source.id}`)}
+                          aria-busy={isPending(`refresh-source-${source.id}`)}
+                        >
+                          <RefreshCw
+                            size={15}
+                            class={isPending(`refresh-source-${source.id}`) ? "animate-spin" : ""}
+                          />
+                        </button>
+                      </form>
+                    {/if}
+                    <form
+                      class="shrink-0"
+                      method="POST"
+                      action="?/toggleSource"
+                      use:enhance={setPending(`toggle-source-${source.id}`, optimisticSourceToggle)}
+                    >
+                      <ProfileField profileId={data.user?.profile_id} />
+                      <input
+                        type="hidden"
+                        name="id"
+                        value={source.id}
+                      /><SwitchControl
+                        type="submit"
+                        tone="primary"
+                        checked={sourceEnabled(source)}
+                        ariaLabel={`Toggle ${source.label}`}
+                        disabled={isPending(`toggle-source-${source.id}`)}
+                        busy={isPending(`toggle-source-${source.id}`)}
+                      />
+                    </form>
+                  </div>
+                </div>{/each}
+            {:else}
+              <div class="border-b border-surface-200-800 px-1 py-5 text-sm text-surface-600-400">
+                {group.key === "permanent"
+                  ? "No permanent feeds yet. Add a source to scan it on your cadence."
+                  : "No one-time imports yet. Add a source when you want a single snapshot."}
+              </div>
+            {/if}
+          {/each}
+        </div>
+      {/key}
+    </div>
+  </div>
+  <div class="min-w-0 space-y-5">
+    <form
+      in:fly={{
+        y: 12,
+        duration: motionDuration(300),
+        delay: motionDelay(1),
+      }}
+      class="card min-w-0 preset-tonal-surface p-4 sm:p-6"
+      method="POST"
+      action="?/configureSourceSchedule"
+      use:enhance={setPending("source-schedule", optimisticSourceSchedule)}
+    >
+      <ProfileField profileId={data.user?.profile_id} />
+      <div class="mb-4 flex items-center gap-3">
+        <span
+          class="grid size-10 shrink-0 place-items-center preset-tonal-secondary"
+          ><RefreshCw size={18} /></span
+        >
+        <div>
+          <h2 class="font-semibold text-surface-950-50">
+            Refresh cadence
+          </h2>
+          <p class="text-sm text-surface-700-300">
+            Permanent feeds only
+          </p>
+        </div>
+      </div>
+      <label class="block text-sm font-medium text-surface-800-200"
+        >Scan permanent sources<select
+          class="select mt-2 w-full min-w-0 max-w-full"
+          name="intervalHours"
+        >
+          <option value="0" selected={sourceSyncIntervalHours === 0}>Manual only</option>
+          <option value="6" selected={sourceSyncIntervalHours === 6}>Every 6 hours</option>
+          <option value="24" selected={sourceSyncIntervalHours === 24}>Daily (UTC)</option>
+          <option value="168" selected={sourceSyncIntervalHours === 168}>Weekly</option>
+        </select></label
+      >
+      <p class="mt-3 text-sm leading-6 text-surface-700-300">
+        One-time imports never enter this loop. A scheduled pass
+        keeps scanning even when the browser is closed.
+      </p>
+      <button
+        class="btn btn-reflow mt-4 min-h-11 w-full preset-filled-secondary-500"
+        type="submit"
+        disabled={isPending("source-schedule")}
+        aria-busy={isPending("source-schedule")}
+        >{#if isPending("source-schedule")}<RefreshCw
+            size={16}
+            class="animate-spin"
+          />{:else}<Check size={16} />{/if} Save cadence</button
+      >
+    </form>
+    <form
+      in:fly={{
+        y: 12,
+        duration: motionDuration(300),
+        delay: motionDelay(2),
+      }}
+      class="card h-fit min-w-0 preset-tonal-surface p-4 sm:p-6"
+      method="POST"
+      action="?/source"
+      use:enhance={setPending("source")}
+    >
+      <ProfileField profileId={data.user?.profile_id} />
+      <div class="flex items-center gap-3">
+        <span
+          class="grid size-10 shrink-0 place-items-center preset-tonal-tertiary"
+          ><Link2 size={18} /></span
+        >
+        <h2 class="text-lg font-semibold text-surface-950-50">
+          Add a source
+        </h2>
+      </div>
+      <label
+        class="mt-5 block text-sm font-medium text-surface-800-200"
+        >Name (optional)<input
+          class="input mt-2 w-full min-w-0 max-w-full"
+          name="label"
+          placeholder="Defaults to the website name"
+        /></label
+      ><label
+        class="mt-4 block text-sm font-medium text-surface-800-200"
+        >Public URL<input
+          class="input mt-2 w-full min-w-0 max-w-full"
+          name="url"
+          type="url"
+          placeholder="https://…"
+          required
+        /></label
+      ><label
+        class="mt-4 block text-sm font-medium text-surface-800-200"
+        >Source type<select class="select mt-2 w-full min-w-0 max-w-full" name="lifecycle">
+          <option value="permanent">Permanent feed · keep it fresh</option>
+          <option value="one_time">One-time import · scan once</option>
+        </select></label
+      ><details class="mt-4 border-l-2 border-tertiary-500/30 pl-3">
+        <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-tertiary-600-400 hover:text-tertiary-500-300">
+          Optional filters
+        </summary>
+        <div class="mt-3 space-y-3">
+          <label class="block text-xs font-medium text-surface-800-200">
+            Include genres
+            <input
+              class="input mt-1 w-full min-w-0 max-w-full text-sm"
+              name="includeGenres"
+              placeholder="science fiction, fantasy"
+            />
+          </label>
+          <label class="block text-xs font-medium text-surface-800-200">
+            Exclude genres
+            <input
+              class="input mt-1 w-full min-w-0 max-w-full text-sm"
+              name="excludeGenres"
+              placeholder="romance, cookbook"
+            />
+          </label>
+          <p class="text-xs leading-5 text-surface-600-400">
+            Comma-separated. An include filter requires a matching genre tag; untagged books remain eligible with exclusions alone.
+          </p>
+        </div>
+      </details
+      ><button
+        class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-tertiary-500"
+        type="submit"
+        disabled={isPending("source")}
+        aria-busy={isPending("source")}
+        >{#if isPending("source")}<RefreshCw
+            size={16}
+            class="animate-spin"
+          />{:else}<Link2 size={16} />{/if} Add source</button
+      >
+    </form>
+  </div>
+</section>

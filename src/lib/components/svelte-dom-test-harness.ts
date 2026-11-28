@@ -39,10 +39,13 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 		};
 	`,
 	'$app/navigation': `
+		import { page } from '$app/state';
 		export async function invalidateAll() {}
 		export function pushState(url, state) {
 			if (typeof window !== 'undefined' && url) {
-				window.history.pushState(state ?? {}, '', String(url));
+				const resolved = new URL(String(url), window.location.href);
+				window.history.pushState(state ?? {}, '', resolved);
+				page.url = resolved;
 			}
 		}
 		export async function goto() {}

@@ -10,7 +10,9 @@ export type FocusTarget =
   | readonly FocusTarget[];
 
 export type ModalFocusOptions = {
+  opener?: Element | null;
   fallback?: FocusTarget | readonly FocusTarget[];
+  restoreFocus?: boolean;
 };
 
 const activeModalStack: HTMLElement[] = [];
@@ -151,7 +153,8 @@ export function modalFocus(
     };
   }
 
-  const previousFocus = doc.activeElement;
+  let previousFocus =
+    currentOptions.opener !== undefined ? currentOptions.opener : doc.activeElement;
   const lockedBody = doc.body?.style ? doc.body : null;
   let released = false;
 
@@ -208,6 +211,9 @@ export function modalFocus(
           lockedBody.style.overflow = previousBodyOverflow;
         }
       }
+    }
+    if (currentOptions.restoreFocus === false) {
+      return;
     }
     if (isFocusableTarget(previousFocus)) {
       previousFocus.focus({ preventScroll: true });
@@ -313,6 +319,9 @@ export function modalFocus(
   return {
     update(nextOptions: ModalFocusOptions = {}) {
       currentOptions = nextOptions;
+      if (nextOptions.opener !== undefined) {
+        previousFocus = nextOptions.opener;
+      }
     },
     destroy() {
       releaseModal();

@@ -101,10 +101,15 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 	});
 
 	it('wires all five filter and sort selects in +page.svelte via srLabel and bind:value without aria-label overrides', () => {
-		const pageSource = readFileSync(
+		const pageOnlySource = readFileSync(
 			fileURLToPath(new URL('../../routes/+page.svelte', import.meta.url)),
 			'utf8',
 		);
+		const historyPanelMarkup = readFileSync(
+			fileURLToPath(new URL('./reader/ReadingHistoryPanel.svelte', import.meta.url)),
+			'utf8',
+		).replace(/^\s*<script\b[^>]*>[\s\S]*?<\/script>\s*/, '');
+		const pageSource = `${pageOnlySource}\n${historyPanelMarkup}`;
 		const selects = collectLabeledSelects(parse(pageSource, { modern: true }).fragment);
 		expect(selects).toHaveLength(5);
 
@@ -670,10 +675,14 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 
 		// 4. Settings -> Weekly Digest: SwitchControl label/description AXTree & live click toggle
 		await session.evaluate(`
-			(() => {
+			(async () => {
 				const navButtons = Array.from(document.querySelectorAll('header nav button'));
 				const settingsBtn = navButtons.find((b) => b.textContent?.includes('Settings'));
 				settingsBtn.click();
+				window.__flush();
+				for (let i = 0; i < 20 && !document.getElementById('digest-enabled'); i++) {
+					await new Promise((r) => setTimeout(r, 15));
+				}
 				window.__flush();
 			})()
 		`);

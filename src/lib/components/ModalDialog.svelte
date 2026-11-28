@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { modalFocus } from '#lib/actions/modal-focus.js';
+	import { modalFocus, type FocusTarget as ModalFallbackTarget } from '#lib/actions/modal-focus.js';
 
 	/**
 	 * Native `<dialog>` modal primitive promoted to the browser Top Layer via
@@ -15,6 +15,8 @@
 		onClose?: () => void;
 		closeOnBackdrop?: boolean;
 		restoreFocus?: boolean;
+		opener?: Element | null;
+		fallback?: ModalFallbackTarget | readonly ModalFallbackTarget[];
 	};
 
 	type FocusTarget = {
@@ -39,7 +41,12 @@
 		initialOptions: ModalDialogActionOptions = {},
 	) {
 		let options = initialOptions;
-		const previousFocus = typeof document !== 'undefined' ? document.activeElement : null;
+		let previousFocus =
+			options.opener !== undefined
+				? options.opener
+				: typeof document !== 'undefined'
+					? document.activeElement
+					: null;
 		const usedShowModal = typeof node.showModal === 'function';
 
 		if (usedShowModal) {
@@ -57,7 +64,11 @@
 			typeof document !== 'undefined' &&
 			typeof HTMLElement !== 'undefined' &&
 			typeof getComputedStyle === 'function'
-				? modalFocus(node)
+				? modalFocus(node, {
+						opener: previousFocus,
+						fallback: options.fallback,
+						restoreFocus: options.restoreFocus,
+					})
 				: null;
 		node.scrollTop = 0;
 
@@ -107,6 +118,14 @@
 		return {
 			update(nextOptions: ModalDialogActionOptions = {}) {
 				options = nextOptions;
+				if (nextOptions.opener !== undefined) {
+					previousFocus = nextOptions.opener;
+				}
+				focusTrap?.update({
+					opener: previousFocus,
+					fallback: nextOptions.fallback,
+					restoreFocus: nextOptions.restoreFocus,
+				});
 			},
 			destroy() {
 				node.removeEventListener('cancel', handleCancel);
@@ -117,10 +136,10 @@
 						document.removeEventListener('pointerdown', handleFallbackPointerDown);
 					}
 				}
-				focusTrap?.destroy();
 				if (node.open && typeof node.close === 'function') {
 					node.close();
 				}
+				focusTrap?.destroy();
 				const currentActive = typeof document !== 'undefined' ? document.activeElement : null;
 				if (
 					options.restoreFocus !== false &&
@@ -146,6 +165,8 @@
 		ariaDescribedby = undefined,
 		closeOnBackdrop = true,
 		restoreFocus = true,
+		opener = undefined,
+		restoreFallback = undefined,
 		onClose = undefined,
 		class: className = '',
 		children,
@@ -157,6 +178,8 @@
 		ariaDescribedby?: string;
 		closeOnBackdrop?: boolean;
 		restoreFocus?: boolean;
+		opener?: Element | null;
+		restoreFallback?: ModalFallbackTarget | readonly ModalFallbackTarget[];
 		onClose?: () => void;
 		class?: string;
 		children: Snippet;
@@ -172,7 +195,7 @@
 
 {#if open}
 	<dialog
-		use:attachModalDialog={{ onClose, closeOnBackdrop, restoreFocus }}
+		use:attachModalDialog={{ onClose, closeOnBackdrop, restoreFocus, opener, fallback: restoreFallback }}
 		{id}
 		aria-label={ariaLabel}
 		aria-labelledby={ariaLabelledby}

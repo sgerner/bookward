@@ -22,10 +22,26 @@ type AstNode = {
 };
 
 function readPageAst() {
-  const source = readFileSync(
+  const pageSource = readFileSync(
     fileURLToPath(new URL("../../routes/+page.svelte", import.meta.url)),
     "utf8",
   );
+  const readerFiles = [
+    "./reader/SourcesView.svelte",
+    "./reader/SettingsView.svelte",
+    "./reader/ReadingHistoryPanel.svelte",
+    "./reader/MarkReadModal.svelte",
+    "./reader/LibrarrModal.svelte",
+  ];
+  const subMarkup = readerFiles
+    .map((rel) =>
+      readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8").replace(
+        /^\s*<script\b[^>]*>[\s\S]*?<\/script>\s*/,
+        "",
+      ),
+    )
+    .join("\n");
+  const source = `${pageSource}\n${subMarkup}`;
   const ast = parse(source, { modern: true });
   return { source, fragment: ast.fragment as unknown as AstNode };
 }

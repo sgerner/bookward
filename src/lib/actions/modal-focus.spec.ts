@@ -230,6 +230,22 @@ describe("modalFocus", () => {
     expect(trigger.focus).toHaveBeenCalledWith({ preventScroll: true });
     expect(fakeDocument.activeElement).toBe(trigger);
   });
+
+  it("restores pre-captured opener on destroy even when document.activeElement changed before mount", () => {
+    const preImportTrigger = new FakeElement();
+    const otherFocused = new FakeElement();
+    otherFocused.focus();
+
+    const { dialog, initial } = createDialogWithControls();
+    const handle = modalFocus(dialog as unknown as HTMLElement, {
+      opener: preImportTrigger as unknown as Element,
+    });
+    expect(fakeDocument.activeElement).toBe(initial);
+
+    handle.destroy();
+    expect(preImportTrigger.focus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(fakeDocument.activeElement).toBe(preImportTrigger);
+  });
 });
 
 describe("modalFocus SSR safety", () => {
