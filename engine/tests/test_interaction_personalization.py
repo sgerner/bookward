@@ -871,3 +871,198 @@ def test_five_thousand_events_equivalence_and_speedup():
     )
     assert actual_ranked == expected_ranked
     assert actual_diag == expected_diag
+
+
+def test_six_rejected_collaborations_qualify_writer_cap_multi_author_delta_and_spare_one_off_collaborators():
+    events = []
+    # Six rejected collaborations by Writer Alpha with six distinct one-off collaborators.
+    for index in range(1, 7):
+        events.append(
+            {
+                "id": index,
+                "candidate_id": index,
+                "event_type": "reject",
+                "value": None,
+                "occurred_at": NOW.isoformat(),
+                "title": f"Alpha Collab {index}",
+                "author": f"Writer Alpha (Goodreads Author) & OneOff Partner {index}",
+                "genres": ["Neutral topic"],
+            }
+        )
+    # Six rejected collaborations by Writer Beta with six distinct one-off collaborators.
+    for index in range(1, 7):
+        cid = 20 + index
+        events.append(
+            {
+                "id": cid,
+                "candidate_id": cid,
+                "event_type": "reject",
+                "value": None,
+                "occurred_at": NOW.isoformat(),
+                "title": f"Beta Collab {index}",
+                "author": f"Writer Beta, Jr. with Beta Partner {index}",
+                "genres": ["Neutral topic"],
+            }
+        )
+    # Twelve saved books by distinct authors so complement and mature/Wilson gates pass cleanly.
+    for index in range(1, 13):
+        cid = 50 + index
+        events.append(
+            {
+                "id": cid,
+                "candidate_id": cid,
+                "event_type": "save",
+                "value": None,
+                "occurred_at": NOW.isoformat(),
+                "title": f"Saved Favorite {index}",
+                "author": f"Saved Writer {index}",
+                "genres": ["Other topic"],
+            }
+        )
+    # Six saved collaborations by Writer Gamma to verify positive clean contributor naming & section order.
+    for index in range(1, 7):
+        cid = 80 + index
+        events.append(
+            {
+                "id": cid,
+                "candidate_id": cid,
+                "event_type": "save",
+                "value": None,
+                "occurred_at": NOW.isoformat(),
+                "title": f"Gamma Collab {index}",
+                "author": f"Writer Gamma (Author) and Gamma Partner {index}",
+                "genres": ["Neutral topic"],
+            }
+        )
+
+    candidates = [
+        {
+            "id": 901,
+            "title": "Alpha Solo",
+            "author": "Writer Alpha",
+            "genres": ["Unseen subject"],
+            "score": 60.0,
+            "status": "recommended",
+            "metadata_confidence": 1.0,
+            "explanation": ["Closest highly rated title: Anchor", "From Sci-Fi Feed"],
+        },
+        {
+            "id": 902,
+            "title": "Alpha & Beta Mega Collaboration",
+            "author": "Writer Alpha (Goodreads Author) & Writer Beta",
+            "genres": ["Unseen subject"],
+            "score": 60.0,
+            "status": "recommended",
+            "metadata_confidence": 1.0,
+            "explanation": [],
+        },
+        {
+            "id": 903,
+            "title": "One-Off Partner Solo",
+            "author": "OneOff Partner 1",
+            "genres": ["Unseen subject"],
+            "score": 60.0,
+            "status": "recommended",
+            "metadata_confidence": 1.0,
+            "explanation": [],
+        },
+        {
+            "id": 904,
+            "title": "Gamma & Unrelated Coauthor",
+            "author": "Unrelated Coauthor & Writer Gamma (Goodreads Author)",
+            "genres": ["Unseen subject"],
+            "score": 60.0,
+            "status": "recommended",
+            "metadata_confidence": 1.0,
+            "explanation": [
+                "Closest highly rated title: Anchor",
+                "From Sci-Fi Feed",
+                "Reduced: catalog details are sparse",
+            ],
+        },
+    ]
+
+    ranked, diagnostics = personalize_recommendations(candidates, events, now=NOW)
+    by_id = {item["id"]: item for item in ranked}
+
+    assert diagnostics["applied"] is True
+    # Writer Alpha solo is penalized.
+    assert by_id[901]["score"] < 60.0
+    assert 60.0 - by_id[901]["score"] <= ip.MAX_AUTHOR_ADJUSTMENT
+    # Combined Alpha + Beta author penalty never exceeds MAX_AUTHOR_ADJUSTMENT = 4.0.
+    assert by_id[902]["score"] >= 60.0 - ip.MAX_AUTHOR_ADJUSTMENT
+    assert 60.0 - by_id[902]["score"] <= ip.MAX_AUTHOR_ADJUSTMENT
+    assert by_id[902]["explanation"] == [
+        "Lowered using books you rejected or rated poorly (author Writer Alpha)"
+    ] or by_id[902]["explanation"] == [
+        "Lowered using books you rejected or rated poorly (author Writer Beta)"
+    ]
+    assert "Goodreads Author" not in " ".join(by_id[902]["explanation"])
+
+    # One-off collaborator is completely spared.
+    assert by_id[903]["score"] == 60.0
+    assert by_id[903]["explanation"] == []
+
+    # Positive co-author adjustment names only clean contributor "Writer Gamma" and preserves section order.
+    assert by_id[904]["score"] > 60.0
+    assert by_id[904]["explanation"] == [
+        "Closest highly rated title: Anchor",
+        "Raised using books you shortlisted, added to Librarr, or rated highly (author Writer Gamma)",
+        "From Sci-Fi Feed",
+        "Reduced: catalog details are sparse",
+    ]
+
+
+def test_placeholder_authors_never_qualify_as_shared_live_author_feature():
+    events = [
+        {
+            "id": idx,
+            "candidate_id": idx,
+            "event_type": "reject",
+            "value": None,
+            "occurred_at": NOW.isoformat(),
+            "title": f"Unknown Anthology {idx}",
+            "author": "Unknown author" if idx <= 6 else "Various",
+            "genres": [f"Unique reject genre {idx}"],
+        }
+        for idx in range(1, 13)
+    ] + [
+        {
+            "id": 20 + idx,
+            "candidate_id": 20 + idx,
+            "event_type": "save",
+            "value": None,
+            "occurred_at": NOW.isoformat(),
+            "title": f"Saved Known {idx}",
+            "author": f"Distinct Writer {idx}",
+            "genres": [f"Unique save genre {idx}"],
+        }
+        for idx in range(1, 7)
+    ]
+    candidates = [
+        {
+            "id": 501,
+            "title": "New Unknown Candidate",
+            "author": "Unknown author",
+            "genres": ["Fresh genre"],
+            "score": 55.0,
+            "status": "recommended",
+            "metadata_confidence": 1.0,
+            "explanation": [],
+        },
+        {
+            "id": 502,
+            "title": "New Various Candidate",
+            "author": "Various",
+            "genres": ["Fresh genre"],
+            "score": 55.0,
+            "status": "recommended",
+            "metadata_confidence": 1.0,
+            "explanation": [],
+        },
+    ]
+
+    ranked, diagnostics = personalize_recommendations(candidates, events, now=NOW)
+    assert diagnostics["applied"] is False
+    assert [item["score"] for item in ranked] == [55.0, 55.0]
+

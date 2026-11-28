@@ -1340,3 +1340,114 @@ def test_clear_all_evidence_preserves_user_feedback_rows(database):
         ]
         assert saved_feedback == sorted([(eligible_id, "save"), (dismissed_id, "reject")])
 
+
+def test_scoring_batch_replay_matches_archived_for_v3_and_legacy_v2_contributor_keys(
+    database,
+):
+    from afterword_engine.scoring_evidence import (
+        SCORING_POLICY_VERSION,
+        load_scoring_batch,
+        verify_scoring_batch_replay,
+    )
+    from afterword_engine.ranking import rank_candidates
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('embedding_backend','local',0) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('embedding_model','test-model',0) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+        r1_id = con.execute(
+            "INSERT INTO reads(title, author, additional_authors, rating, read_at, source) "
+            "VALUES('The Talisman', 'Stephen King', 'Peter Straub', 5, '2026-04-10', 'goodreads_csv')"
+        ).lastrowid
+        r2_id = con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('Baseline Novel', 'Baseline Writer', 3, '2026-03-10', 'goodreads_csv')"
+        ).lastrowid
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        cid = con.execute(
+            "INSERT INTO candidates(title, author, description, genres, status, source_id, normalized_key) "
+            "VALUES('Ghost Story', 'Peter Straub (Goodreads Author)', 'A literary horror classic.', '[\"Horror\"]', 'new', ?, 'ghost story peter straub')",
+            (source_id,),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.9, metadata_confidence=0.9 "
+            "WHERE candidate_id=?",
+            (cid,),
+        )
+        r1 = dict(con.execute("SELECT * FROM reads WHERE id=?", (r1_id,)).fetchone())
+        r2 = dict(con.execute("SELECT * FROM reads WHERE id=?", (r2_id,)).fetchone())
+        cand = dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone())
+        _store_vector(con, "read", r1_id, r1, [0.85, 0.25, 0.15])
+        _store_vector(con, "read", r2_id, r2, [0.15, 0.85, 0.20])
+        _store_vector(con, "candidate", cid, cand, [0.82, 0.28, 0.18])
+
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+
+    with connect() as con:
+        v3_batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=?", (cid,)
+        ).fetchone()[0]
+        v3_loaded = load_scoring_batch(con, v3_batch_id)
+
+    assert v3_loaded["decision"]["policy"]["version"] == SCORING_POLICY_VERSION
+    assert any(
+        "You rated a book by this author highly" in line
+        for line in v3_loaded["decision"]["candidate_outputs"][0]["explanation"]
+    )
+    v3_verify = verify_scoring_batch_replay(v3_loaded)
+    assert v3_verify["matches_archived"] is True
+    assert v3_verify["max_score_drift"] == 0.0
+
+    # Construct a legacy v2 snapshot from the same inputs scored with legacy unsplit author keys
+    # (where reads.additional_authors and '(Goodreads Author)' did not match) and verify replay parity.
+    legacy_decision = json.loads(
+        json.dumps(
+            {
+                k: v
+                for k, v in v3_loaded["decision"].items()
+                if k != "vectors" and not k.startswith("_")
+            }
+        )
+    )
+    legacy_decision["policy"]["version"] = "rank-candidates-source-confidence-era-gated-v2"
+    vector_map = {
+        (item["entity_type"], int(item["entity_id"])): np.frombuffer(
+            bytes(item["vector_bytes"]), dtype="<f4"
+        )
+        for item in v3_loaded["decision"]["vectors"]
+    }
+    legacy_ranked = rank_candidates(
+        legacy_decision["rated_read_inputs"],
+        [vector_map[("read", int(r["id"]))] for r in legacy_decision["rated_read_inputs"]],
+        legacy_decision["candidate_inputs"],
+        [vector_map[("candidate", int(c["id"]))] for c in legacy_decision["candidate_inputs"]],
+        legacy_author_keys=True,
+    )
+    assert legacy_ranked[0]["score"] < v3_loaded["decision"]["candidate_outputs"][0]["score"]
+    legacy_decision["candidate_outputs"] = [
+        {
+            "candidate_id": int(legacy_ranked[0]["id"]),
+            "base_score": float(legacy_ranked[0]["score"]),
+            "score": float(legacy_ranked[0]["score"]),
+            "shelf_boost": 0.0,
+            "on_goodreads_to_read": False,
+            "metadata_confidence": float(legacy_ranked[0]["metadata_confidence"]),
+            "explanation": list(legacy_ranked[0]["explanation"]),
+        }
+    ]
+    legacy_decision["vectors"] = v3_loaded["decision"]["vectors"]
+
+    legacy_verify = verify_scoring_batch_replay(legacy_decision)
+    assert legacy_verify["matches_archived"] is True
+    assert legacy_verify["max_score_drift"] == 0.0
+
+
+

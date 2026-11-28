@@ -1165,3 +1165,37 @@ def test_article_led_subtitle_sequels_do_not_match_each_other(database):
         gunslinger_cid: "rejected",
         drawing_cid: "recommended",
     }
+
+
+def test_book_author_display_map_strips_role_notes_splits_coauthors_and_skips_placeholders():
+    from afterword_engine.identity import (
+        book_author_display_map,
+        book_row_author_display_map,
+    )
+
+    assert book_author_display_map(
+        "Neil Gaiman (Goodreads Author) & Terry Pratchett (Author)"
+    ) == {
+        "neil gaiman": "Neil Gaiman",
+        "terry pratchett": "Terry Pratchett",
+    }
+    assert book_author_display_map("N. K. Jemisin (Goodreads Author)") == {
+        "nk jemisin": "N. K. Jemisin",
+    }
+    assert book_author_display_map("Kurt Vonnegut, Jr. (Author)") == {
+        "kurt vonnegut": "Kurt Vonnegut",
+    }
+    assert book_author_display_map("Atkinson, Kate") == {
+        "atkinson kate": "Atkinson, Kate",
+    }
+    assert book_author_display_map("", "Unknown author", "Various", "Anonymous") == {}
+    assert book_row_author_display_map(
+        {
+            "author": "Amal El-Mohtar (Goodreads Author)",
+            "additional_authors": "Max Gladstone (Author), Unknown author",
+        }
+    ) == {
+        "amal el mohtar": "Amal El-Mohtar",
+        "max gladstone": "Max Gladstone",
+    }
+

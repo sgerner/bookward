@@ -30,6 +30,14 @@ from .scoring import document
 
 
 LOGGER = logging.getLogger(__name__)
+SCORING_POLICY_VERSION = "rank-candidates-source-confidence-era-gated-v3"
+_LEGACY_SCORING_POLICY_VERSIONS = frozenset(
+    {
+        "",
+        "rank-candidates-source-confidence-era-gated-v1",
+        "rank-candidates-source-confidence-era-gated-v2",
+    }
+)
 SCORING_BATCH_SCHEMA_VERSION = 2
 SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS = frozenset({1, 2})
 MAX_SCORING_READS = 10_000
@@ -361,7 +369,7 @@ def build_scoring_batch_evidence(
             "captured_at": captured_at,
             "policy": {
                 "name": "materialized_base_score",
-                "version": "rank-candidates-source-confidence-era-gated-v2",
+                "version": SCORING_POLICY_VERSION,
                 "runtime_code_id": lineage["runtime_code_id"],
                 "source_hashes": lineage["source_hashes"],
                 "deployment_build_id": _safe_identifier(os.environ.get("BOOKWARD_BUILD_ID")),
@@ -898,8 +906,25 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
             and "On your Goodreads to-read shelf" in item["explanation"]
         }
 
+    policy = decision.get("policy")
+    policy_version = (
+        str(policy.get("version") or "").strip()
+        if isinstance(policy, Mapping)
+        else ""
+    )
+    use_legacy_author_keys = (
+        policy_version != SCORING_POLICY_VERSION
+        and (
+            policy_version in _LEGACY_SCORING_POLICY_VERSIONS
+            or policy_version.endswith(("-v1", "-v2"))
+        )
+    )
     ranked = rank_candidates(
-        rated_reads, read_vectors, candidate_inputs, candidate_vectors
+        rated_reads,
+        read_vectors,
+        candidate_inputs,
+        candidate_vectors,
+        legacy_author_keys=use_legacy_author_keys,
     )
     replayed_outputs: list[dict[str, Any]] = []
     for candidate in ranked:

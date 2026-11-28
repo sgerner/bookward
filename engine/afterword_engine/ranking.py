@@ -6,7 +6,13 @@ from typing import Any
 
 import numpy as np
 
-from .identity import book_author_identity_key, book_identity
+from .identity import (
+    _clean_author_display,
+    book_author_display_map,
+    book_author_identity_keys,
+    book_identity,
+    book_row_author_identity_keys,
+)
 from .read_dates import read_day as _read_day
 from .subjects import normalize_subjects, resolve_subject_label, subject_display_map
 
@@ -36,7 +42,7 @@ def _normalize_feature_token(
     token: str,
     *,
     subject_labels: dict[str, str],
-    candidate_author: str,
+    author_labels: dict[str, str],
 ) -> str:
     stripped = token.strip()
     if stripped.startswith("subject "):
@@ -45,9 +51,14 @@ def _normalize_feature_token(
         return f"subject {display_subject}" if display_subject else stripped
     if stripped.startswith("author "):
         raw_author = stripped[len("author "):].strip()
-        candidate_key = book_author_identity_key(candidate_author)
-        if candidate_author and candidate_key and book_author_identity_key(raw_author) == candidate_key:
-            return f"author {candidate_author}"
+        raw_keys = book_author_identity_keys(raw_author)
+        if len(raw_keys) == 1:
+            raw_key = next(iter(raw_keys))
+            if raw_key in author_labels:
+                return f"author {author_labels[raw_key]}"
+        cleaned_raw = _clean_author_display(raw_author)
+        if cleaned_raw and cleaned_raw != raw_author:
+            return f"author {cleaned_raw}"
         return stripped
     return stripped
 
@@ -95,6 +106,7 @@ def normalize_explanation_items(
     *,
     genres: object = None,
     author: object = None,
+    additional_authors: object = None,
     release_date: object = None,
     first_publication_year: object = None,
 ) -> list[str]:
@@ -102,7 +114,7 @@ def normalize_explanation_items(
     if not isinstance(explanation, list):
         return []
     subject_labels = subject_display_map(genres, limit=8) if genres is not None else {}
-    candidate_author = str(author or "").strip()
+    author_labels = book_author_display_map(author, additional_authors)
     year_hint = first_publication_year if first_publication_year is not None else release_date
 
     positives: list[str] = []
@@ -136,7 +148,7 @@ def normalize_explanation_items(
                 _normalize_feature_token(
                     part,
                     subject_labels=subject_labels,
-                    candidate_author=candidate_author,
+                    author_labels=author_labels,
                 )
                 for part in raw_details.split(",")
             ]
@@ -225,6 +237,7 @@ def rank_candidates(
     *,
     exclude_candidate_identity: bool = False,
     publication_era: bool = True,
+    legacy_author_keys: bool = False,
 ) -> list[dict[str, Any]]:
     """Rank candidates using positive/negative neighborhoods and author affinity.
 
@@ -283,10 +296,15 @@ def rank_candidates(
         for column, history_index in enumerate(negative_history_indices)
     }
     author_history_indices: dict[str, list[int]] = {}
-    for index, (item, _) in enumerate(all_ratings):
-        author_history_indices.setdefault(
-            book_identity("", item.get("author", "")), []
-        ).append(index)
+    if legacy_author_keys:
+        for index, (item, _) in enumerate(all_ratings):
+            author_history_indices.setdefault(
+                book_identity("", item.get("author", "")), []
+            ).append(index)
+    else:
+        for index, (item, _) in enumerate(all_ratings):
+            for author_key in book_row_author_identity_keys(item):
+                author_history_indices.setdefault(author_key, []).append(index)
     era_fit = None
     # History diagnostics deliberately omit this fitted feature: fitting its
     # gates with the target's own rating would leak the leave-one-out label.
@@ -300,6 +318,7 @@ def rank_candidates(
             return [item["score"] for item in rank_candidates(
                 history_rows, history_vectors, query_rows, query_vectors,
                 exclude_candidate_identity=True, publication_era=False,
+                legacy_author_keys=legacy_author_keys,
             )]
 
         era_fit = fit_publication_era_signal(
@@ -315,7 +334,6 @@ def rank_candidates(
         negative_sim = vectors @ neg_matrix.T if len(neg_matrix) else np.empty((len(batch), 0), dtype=np.float32)
         all_sim = vectors @ all_matrix.T if len(all_matrix) else np.empty((len(batch), 0), dtype=np.float32)
         for offset, candidate in enumerate(batch):
-            author = book_identity("", candidate.get("author", ""))
             excluded_index = (
                 history_index_by_identity.get(book_identity(candidate.get("title", ""), candidate.get("author", "")))
                 if exclude_candidate_identity
@@ -344,10 +362,26 @@ def rank_candidates(
             negative_max = float(negative_values.max()) if len(negative_values) else 0.0
             positive_top = float(_top_weighted(positive_values.reshape(1, -1), default=.25)[0])
 
+            if legacy_author_keys:
+                legacy_author = book_identity("", candidate.get("author", ""))
+                matched_indices = [
+                    index
+                    for index in author_history_indices.get(legacy_author, ())
+                    if index != excluded_index
+                ]
+            else:
+                candidate_authors = book_row_author_identity_keys(candidate)
+                matched_indices = sorted(
+                    {
+                        index
+                        for author_key in candidate_authors
+                        for index in author_history_indices.get(author_key, ())
+                        if index != excluded_index
+                    }
+                )
             author_ratings = [
                 float(all_ratings[index][0].get("rating") or 0)
-                for index in author_history_indices.get(author, [])
-                if index != excluded_index
+                for index in matched_indices
             ]
             if author_ratings:
                 author_mean = sum(author_ratings) / len(author_ratings)

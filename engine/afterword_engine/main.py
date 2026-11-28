@@ -2819,6 +2819,18 @@ def _complete_tracked_recommendations(
 
     if can_personalize and not prepared["fallback_triggered"] and ranked is not None:
         try:
+            if pool_summary is not None:
+                all_recommended = [
+                    item for item in ranked if item.get("status") == "recommended"
+                ]
+                pool_summary["recommended_total"] = len(all_recommended)
+                pool_summary["recommendation_genres"] = _distinct_genres(all_recommended)
+            if is_filtered:
+                ranked = [
+                    item
+                    for item in ranked
+                    if _matches_recommendation_filter(item, search=search, genre=genre)
+                ]
             recommended = [
                 item for item in ranked if item.get("status") == "recommended"
             ]
@@ -2854,7 +2866,7 @@ def _complete_tracked_recommendations(
                         for key, value in llm_diag.items()
                         if key not in {"adjustments", "rankings"}
                     }
-                # Apply bounded anti-redundancy swaps after LLM score adjustments.
+                # Apply bounded anti-redundancy swaps after filtering and any LLM score adjustments.
                 diversified, discovery_metadata = diversify_discovery_slate(
                     recommended, cached_vectors
                 )
@@ -2865,20 +2877,8 @@ def _complete_tracked_recommendations(
                 discovery_metadata = empty_discovery_slate_diagnostics(
                     "no_recommended_candidates"
                 )
-            if pool_summary is not None:
-                all_recommended = [
-                    item for item in ranked if item.get("status") == "recommended"
-                ]
-                pool_summary["recommended_total"] = len(all_recommended)
-                pool_summary["recommendation_genres"] = _distinct_genres(all_recommended)
             if not is_filtered:
                 final_pool = [dict(item) for item in ranked]
-            else:
-                ranked = [
-                    item
-                    for item in ranked
-                    if _matches_recommendation_filter(item, search=search, genre=genre)
-                ]
             if recommended_limit is not None and status is None and offset == 0:
                 recommended_out = [
                     item for item in ranked if item.get("status") == "recommended"

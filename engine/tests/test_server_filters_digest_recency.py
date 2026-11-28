@@ -420,3 +420,235 @@ def test_decision_archive_orders_newest_active_decision_first_and_filters_by_sta
             params={"status": "decisions", "search": "gamma writer", "limit": 10},
         ).json()
         assert [item["id"] for item in searched_decisions] == [low_score_id]
+
+
+def test_filtered_recommendations_diversify_after_filtering_preserve_pagination_and_omit_excluded_genre_variety_notes(
+    database, monkeypatch
+):
+    from afterword_engine.identity import book_row_author_identity_keys
+    from afterword_engine.main import tracked_recommendations
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        # Seed 3 top-scoring Cyber Noir books by the same author so unfiltered global
+        # diversification swaps the highest-scoring Space Opera book (Book 4) into rank 3
+        # with an author-repeat variety note on unfiltered views.
+        c1 = _seed_candidate(
+            con,
+            title="Noir Repeat One",
+            author="Noir Crowder",
+            score=99.0,
+            genres=["Cyber Noir"],
+        )
+        c2 = _seed_candidate(
+            con,
+            title="Noir Repeat Two",
+            author="Noir Crowder",
+            score=98.5,
+            genres=["Cyber Noir"],
+        )
+        c3 = _seed_candidate(
+            con,
+            title="Noir Repeat Three",
+            author="Noir Crowder",
+            score=98.0,
+            genres=["Cyber Noir"],
+        )
+        # Seed Space Opera books: 3 books sharing contributor "A. B. Spacer" across initials,
+        # role notes, and co-authors, followed by distinct Space Opera authors so post-filter
+        # diversification caps A. B. Spacer at 2 in the Space Opera top-8 without giving the
+        # first Space Opera book a stale Cyber Noir variety note!
+        s1 = _seed_candidate(
+            con,
+            title="Starlight Frontier One",
+            author="A. B. Spacer (Goodreads Author)",
+            score=97.5,
+            genres=["Space Opera"],
+            description="Galactic armada expedition alpha.",
+        )
+        s2 = _seed_candidate(
+            con,
+            title="Starlight Frontier Two",
+            author="A.B. Spacer & CoPilot One",
+            score=97.0,
+            genres=["Space Opera"],
+            description="Galactic armada expedition beta.",
+        )
+        s3 = _seed_candidate(
+            con,
+            title="Starlight Frontier Three",
+            author="A. B. Spacer, Jr.",
+            score=96.2,
+            genres=["Space Opera"],
+            description="Galactic armada expedition gamma.",
+        )
+        orbit_scores = (97.2, 96.8, 96.6, 96.4, 96.0, 95.8, 95.6)
+        others = []
+        for idx, orbit_score in enumerate(orbit_scores, start=1):
+            others.append(
+                _seed_candidate(
+                    con,
+                    title=f"Independent Orbit {idx}",
+                    author=f"Orbit Writer {idx}",
+                    score=orbit_score,
+                    genres=["Space Opera"],
+                    description=f"Galactic armada independent voyage {idx}.",
+                )
+            )
+        all_ids = [c1, c2, c3, s1, s2, s3, *others]
+
+    # Orthogonal cached vectors ensure only contributor-repeat swaps occur, with zero embedder calls.
+    vectors = {cid: [0.0] * len(all_ids) for cid in all_ids}
+    for pos, cid in enumerate(all_ids):
+        vectors[cid][pos] = 1.0
+    monkeypatch.setattr(
+        "afterword_engine.main.load_cached_candidate_vectors",
+        lambda items, connection=None: vectors,
+    )
+    monkeypatch.setattr(
+        "afterword_engine.main.get_embedder",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("Serving must never instantiate an embedder")
+        ),
+    )
+
+    # Unfiltered slate promotes s1 into slot 3 with a variety note because Noir Crowder had 3 books.
+    unfiltered, _ = tracked_recommendations(status="recommended", limit=8, offset=0)
+    unfiltered_s1 = next(item for item in unfiltered if item["id"] == s1)
+    assert any("Moved up for variety" in line for line in unfiltered_s1["explanation"])
+
+    # Enable LLM reranking in settings and guard httpx clients so filtered queries prove zero external LLM calls.
+    import httpx
+
+    with transaction() as con:
+        for key, value, secret in (
+            ("llm_rerank_enabled", "1", 0),
+            ("llm_rerank_api_url", "https://api.openai.com/v1", 0),
+            ("llm_rerank_model", "gpt-4o-mini", 0),
+            ("llm_rerank_api_key", seal("sk-test-filtered-never-called"), 1),
+        ):
+            con.execute(
+                "INSERT INTO settings(key, value, secret) VALUES(?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, secret=excluded.secret",
+                (key, value, secret),
+            )
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("Filtered serving must never call external LLM reranker")
+        ),
+    )
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("Filtered serving must never call external LLM reranker")
+        ),
+    )
+
+    # Filtered genre query computes full-pool summary BEFORE filtering and diversifies AFTER filtering.
+    pool_summary: dict = {}
+    filtered_full, _ = tracked_recommendations(
+        status="recommended",
+        limit=20,
+        offset=0,
+        genre="Space Opera",
+        pool_summary=pool_summary,
+    )
+    assert pool_summary["recommended_total"] == len(all_ids)
+    assert pool_summary["recommendation_genres"] == ["Cyber Noir", "Space Opera"]
+
+    # s1 is #1 in Space Opera, so it was NOT moved up in Space Opera and carries ZERO excluded-genre variety notes!
+    assert filtered_full[0]["id"] == s1
+    assert not any(
+        "Moved up for variety" in line for line in filtered_full[0]["explanation"]
+    )
+
+    # Filtered top-8 caps normalized contributor "ab spacer" at 2 (pushing s3 out of top-8 within MAX_DISPLACEMENT=3)
+    # and promotes Independent Orbit 5 & 6 with variety notes.
+    top_eight = filtered_full[:8]
+    spacer_in_top_eight = [
+        item["id"]
+        for item in top_eight
+        if "ab spacer" in book_row_author_identity_keys(item)
+    ]
+    assert spacer_in_top_eight == [s1, s2]
+    assert top_eight[6]["id"] == others[4]
+    assert top_eight[7]["id"] == others[5]
+    assert any("Moved up for variety" in line for line in top_eight[6]["explanation"])
+
+    # Filtered pagination matches the diversified filtered order across page boundaries.
+    page_one, _ = tracked_recommendations(
+        status="recommended", limit=4, offset=0, genre="Space Opera"
+    )
+    page_two, _ = tracked_recommendations(
+        status="recommended", limit=4, offset=4, genre="Space Opera"
+    )
+    assert [item["id"] for item in page_one] + [item["id"] for item in page_two] == [
+        item["id"] for item in top_eight
+    ]
+
+    # Search filter also diversifies matching results after filtering.
+    searched, _ = tracked_recommendations(
+        status="recommended", limit=8, offset=0, search="galactic armada"
+    )
+    assert [item["id"] for item in searched] == [item["id"] for item in top_eight]
+
+
+def test_rescored_additional_authors_candidates_update_weekly_digest_preview(database):
+    import asyncio
+    from afterword_engine.digest import digest_preview
+    from afterword_engine.scoring import score_all
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO reads(title, author, additional_authors, rating, read_at, source) "
+            "VALUES('Good Omens', 'Neil Gaiman', 'Terry Pratchett', 5, '2026-05-01', 'goodreads_csv')"
+        )
+        for idx in range(1, 5):
+            con.execute(
+                "INSERT INTO reads(title, author, rating, read_at, source) VALUES(?, ?, 3, '2026-04-01', 'goodreads_csv')",
+                (f"Neutral Read {idx}", f"Neutral Author {idx}"),
+            )
+        coauthor_cid = _seed_candidate(
+            con,
+            title="Going Postal",
+            author="Terry Pratchett (Goodreads Author)",
+            score=0.0,
+            genres=["Fantasy"],
+            status="new",
+        )
+        other_cid = _seed_candidate(
+            con,
+            title="Unrelated Fantasy",
+            author="Different Fantasy Writer",
+            score=0.0,
+            genres=["Fantasy"],
+            status="new",
+        )
+
+    class _ConstantEmbedder:
+        name = "local"
+        model = "digest-coauthor-test"
+
+        async def embed(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    assert asyncio.run(score_all(embedder=_ConstantEmbedder())) == 2
+
+    preview = digest_preview(
+        {
+            "digest_minimum_score": 0,
+            "digest_maximum_books": 5,
+            "digest_only_new": False,
+        }
+    )
+    assert [item["id"] for item in preview["items"][:2]] == [coauthor_cid, other_cid]
+    assert preview["items"][0]["score"] > preview["items"][1]["score"]
+    assert "You rated a book by this author highly" in preview["items"][0]["explanation"]
+

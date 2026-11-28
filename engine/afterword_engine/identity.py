@@ -279,6 +279,63 @@ def book_author_identity_keys(*values: object) -> set[str]:
     return keys
 
 
+def _clean_author_display(value: object) -> str:
+    """Return a display-safe contributor string without role notes or trailing et al."""
+
+    text = unicodedata.normalize("NFKC", str(value or "")).strip()
+    if not text:
+        return ""
+    text = _AUTHOR_ROLE_NOTE.sub("", text).strip()
+    text = re.sub(r"(?:\s*,?\s*\bet\s+al\.?)+\s*$", "", text, flags=re.IGNORECASE).strip()
+    return " ".join(text.split())
+
+
+def book_author_display_map(*values: object) -> dict[str, str]:
+    """Map normalized contributor keys to clean human-readable contributor names."""
+
+    labels: dict[str, str] = {}
+    for raw_value in values:
+        text = _clean_author_display(raw_value)
+        if not text:
+            continue
+        segments = [
+            cleaned
+            for part in _AUTHOR_SEPARATOR.split(text)
+            if (cleaned := _clean_author_display(part))
+        ]
+        segment_pairs = [
+            (key, segment)
+            for segment in segments
+            if (key := _author_match_key(segment)) and key not in _NON_AUTHOR_KEYS
+        ]
+        if not segment_pairs:
+            continue
+        if len(segment_pairs) == 1:
+            key, label = segment_pairs[0]
+            labels.setdefault(key, label)
+            continue
+        full_pairs = [
+            (key, label) for key, label in segment_pairs if len(key.split()) >= 2
+        ]
+        if full_pairs:
+            for key, label in full_pairs:
+                labels.setdefault(key, label)
+        else:
+            fallback = _author_match_key(text)
+            if fallback and fallback not in _NON_AUTHOR_KEYS:
+                labels.setdefault(fallback, text)
+    return labels
+
+
+def book_row_author_display_map(item) -> dict[str, str]:
+    """Return normalized contributor key -> clean display name for a book row."""
+
+    return book_author_display_map(
+        _row_value(item, "author"),
+        _row_value(item, "additional_authors"),
+    )
+
+
 def book_row_author_identity_keys(item) -> set[str]:
     """Return normalized contributor keys for a read, shelf, or candidate row.
 
