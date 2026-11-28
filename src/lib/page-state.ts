@@ -56,6 +56,18 @@ export type ReadingHistoryScoreBatchOutcome =
 export const READING_HISTORY_SCORE_BATCH_SIZE = 200;
 const LEGACY_READING_HISTORY_SCORE_BATCH_SIZE = 20;
 
+export function shouldResetReadingHistoryAfterAction(key: string): boolean {
+  return (
+    key.startsWith("read-") ||
+    key.startsWith("shortlist-read-") ||
+    key === "goodreads-rss" ||
+    key === "csv-import" ||
+    key === "goodreads-csv" ||
+    key === "embeddings" ||
+    key === "rebuild-embeddings"
+  );
+}
+
 export async function runReadingHistoryScoreBatches(params: {
   total: number;
   startOffset: number;
@@ -76,6 +88,9 @@ export async function runReadingHistoryScoreBatches(params: {
   let buffered = new Map(params.initialBuffer);
 
   while (currentOffset < params.total) {
+    if (params.isCurrent && !params.isCurrent()) {
+      return { status: "stale" };
+    }
     let response: ReadingHistoryScoreBatchResponse;
     try {
       response = await params.fetchBatch(currentOffset, activeBatchSize);
@@ -123,6 +138,9 @@ export async function runReadingHistoryScoreBatches(params: {
     }
     buffered = nextBuffer;
     currentOffset += activeBatchSize;
+    if (params.isCurrent && !params.isCurrent()) {
+      return { status: "stale" };
+    }
     params.onBatch?.({ nextOffset: currentOffset, buffered });
   }
 

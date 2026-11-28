@@ -10,6 +10,7 @@ import {
   reconcileBookMutation,
   reconcilePagedBooks,
   runReadingHistoryScoreBatches,
+  shouldResetReadingHistoryAfterAction,
   sortReadingHistory,
   type DecisionFilter,
   type ReadingHistoryScorePatch,
@@ -743,5 +744,60 @@ describe("batched reading-history score buffering and sorting", () => {
     expect(
       sortReadingHistory(items, "score_high", true).map((item) => item.id),
     ).toEqual([12, 11, 10, 13]);
+  });
+
+  it("resets cached reading history after embedding configuration and rebuild actions", () => {
+    expect(shouldResetReadingHistoryAfterAction("embeddings")).toBe(true);
+    expect(shouldResetReadingHistoryAfterAction("rebuild-embeddings")).toBe(true);
+    expect(shouldResetReadingHistoryAfterAction("read-42")).toBe(true);
+    expect(shouldResetReadingHistoryAfterAction("shortlist-read-7")).toBe(true);
+    expect(shouldResetReadingHistoryAfterAction("goodreads-rss")).toBe(true);
+    expect(shouldResetReadingHistoryAfterAction("csv-import")).toBe(true);
+    expect(shouldResetReadingHistoryAfterAction("goodreads-csv")).toBe(true);
+
+    expect(shouldResetReadingHistoryAfterAction("sync")).toBe(false);
+    expect(shouldResetReadingHistoryAfterAction("source")).toBe(false);
+    expect(shouldResetReadingHistoryAfterAction("save-42")).toBe(false);
+  });
+
+  it("cancels in-flight score batches via readingHistoryGeneration when embedding actions submit", async () => {
+    let readingHistoryGeneration = 1;
+    let readingHistoryScoreOffset = 0;
+    let bufferedReadingHistoryScores = new Map<number, ReadingHistoryScorePatch>();
+    const requestedRanges: Array<[number, number]> = [];
+
+    const activeGeneration = readingHistoryGeneration;
+    const outcome = await runReadingHistoryScoreBatches({
+      total: 400,
+      startOffset: readingHistoryScoreOffset,
+      initialBuffer: bufferedReadingHistoryScores,
+      isCurrent: () => activeGeneration === readingHistoryGeneration,
+      fetchBatch: async (offset, limit) => {
+        requestedRanges.push([offset, limit]);
+        // Simulate embedding form submit bumping readingHistoryGeneration while batch 0 is in flight.
+        readingHistoryGeneration += 1;
+        return {
+          ok: true,
+          status: 200,
+          scores: [
+            {
+              id: 1,
+              algorithm_score: 91.5,
+              algorithm_explanation: ["Stale model score"],
+              metadata_confidence: 1,
+            },
+          ],
+        };
+      },
+      onBatch: ({ nextOffset, buffered }) => {
+        readingHistoryScoreOffset = nextOffset;
+        bufferedReadingHistoryScores = buffered;
+      },
+    });
+
+    expect(outcome).toEqual({ status: "stale" });
+    expect(requestedRanges).toEqual([[0, 200]]);
+    expect(readingHistoryScoreOffset).toBe(0);
+    expect(bufferedReadingHistoryScores.size).toBe(0);
   });
 });

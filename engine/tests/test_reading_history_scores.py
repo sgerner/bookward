@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 from pathlib import Path
 import sqlite3
@@ -9,8 +10,9 @@ from fastapi.testclient import TestClient
 from auth_helpers import authenticated_headers
 from afterword_engine import main, profiles
 from afterword_engine.config import settings
-from afterword_engine.database import initialize, transaction
+from afterword_engine.database import initialize, normalize_key, transaction
 from afterword_engine.embeddings import get_embedder
+from afterword_engine.identity import read_metadata_identity_hash
 from afterword_engine.ranking import rank_candidates
 from afterword_engine.scoring import cached_vectors
 from afterword_engine.tenancy import profile_scope
@@ -120,6 +122,7 @@ def test_100_read_profile_scores_in_single_pass_with_single_rated_read_scan_and_
             "description": "",
             "genres": "[]",
             "source_weight": 1,
+            "catalog_confidence": 0.0,
         }
         for item in items
     ]
@@ -384,3 +387,488 @@ def test_reading_history_scores_db_connect_error_not_logged_as_score_calculation
     ]
 
 
+def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_asymmetric_identity(
+    database, monkeypatch
+):
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM sources")
+        source_id = int(
+            con.execute(
+                "INSERT INTO sources(name,kind,url,weight,enabled) VALUES('Test Feed','rss','https://example.com/rss',1.0,1)"
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,created_at) "
+            "VALUES('run-1','discover','v1',2,'2026-02-01T10:00:00Z'),"
+            "('run-2','discover','v1',2,'2026-02-02T10:00:00Z')"
+        )
+
+        # 1. Unserved read_overlap rejection with score=0.0 -> rank_score must be None.
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) "
+            "VALUES('Overlap Unserved','Ursula K. Le Guin',5,'2026-02-10','goodreads_csv')"
+        )
+        overlap_cand_id = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    source_id,
+                    "Overlap Unserved",
+                    "Ursula K. Le Guin",
+                    "rejected",
+                    0.0,
+                    normalize_key("Overlap Unserved", "Ursula K. Le Guin"),
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,flags_json) "
+            "VALUES(?,?,?,?)",
+            (overlap_cand_id, "rejected", 0.0, '["read_overlap"]'),
+        )
+
+        # 2. Zero-impression manual_history read whose candidate has status='read' and score=83.5 -> None.
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) "
+            "VALUES('Already Read Historical','Octavia E. Butler',4,NULL,'manual_history')"
+        )
+        manual_cand_id = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    source_id,
+                    "Already Read Historical",
+                    "Octavia E. Butler",
+                    "read",
+                    83.5,
+                    normalize_key("Already Read Historical", "Octavia E. Butler"),
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score) "
+            "VALUES(?,?,?)",
+            (manual_cand_id, "accepted", 0.92),
+        )
+
+        # 3. Punctuation + subtitle variant ("N. K. Jemisin" vs "N.K. Jemisin", ": A Novel")
+        #    with multiple impressions: must pick newest COALESCE(visible_at, presented_at) exposure.
+        con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) "
+            "VALUES('The Fifth Season','N. K. Jemisin',5,'2026-02-15','manual')"
+        )
+        punct_cand_id = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    source_id,
+                    "The Fifth Season: A Novel",
+                    "N.K. Jemisin",
+                    "read",
+                    12.3,
+                    normalize_key(
+                        "The Fifth Season: A Novel",
+                        "N.K. Jemisin",
+                    ),
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score) "
+            "VALUES(?,?,?)",
+            (punct_cand_id, "accepted", 0.95),
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+            "VALUES('run-1',?,1,74.2,1.0,'2026-02-01T10:00:00Z','2026-02-05T18:00:00Z'),"
+            "('run-2',?,2,61.0,1.0,'2026-02-02T10:00:00Z',NULL)",
+            (punct_cand_id, punct_cand_id),
+        )
+
+        # 4. Co-author via additional_authors ("Neil Gaiman" on candidate vs additional_authors on read).
+        con.execute(
+            "INSERT INTO reads(title,author,additional_authors,rating,read_at,source) "
+            "VALUES('Good Omens: A Novel','Terry Pratchett','Neil Gaiman',5,'2026-02-12','goodreads_csv')"
+        )
+        coauthor_cand_id = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    source_id,
+                    "Good Omens",
+                    "Neil Gaiman",
+                    "rejected",
+                    0.0,
+                    normalize_key("Good Omens", "Neil Gaiman"),
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,flags_json) "
+            "VALUES(?,?,?,?)",
+            (coauthor_cand_id, "rejected", 0.91, '["read_overlap"]'),
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at) "
+            "VALUES('run-1',?,3,88.6,1.0,'2026-02-01T10:00:00Z')",
+            (coauthor_cand_id,),
+        )
+
+        # 5. Verified work ID projected from read_metadata matches served candidate edition.
+        work_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,isbn,rating,read_at,source) "
+                "VALUES('The Shadow of the Torturer','Gene Wolfe','9780671540661',5,'2026-02-14','goodreads_csv')"
+            ).lastrowid
+        )
+        work_read_row = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (work_read_id,)).fetchone()
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,"
+            "identity_provider_id,identity_hash,description,genres) VALUES(?,?,?,?,?,?,?)",
+            (
+                work_read_id,
+                "/works/OL14872900W",
+                "openlibrary",
+                "/works/OL14872900W",
+                read_metadata_identity_hash(work_read_row),
+                "Severian's exile.",
+                '["Science Fiction"]',
+            ),
+        )
+        work_cand_id = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    source_id,
+                    "L'Ombre du bourreau",
+                    "Gene Wolfe",
+                    "recommended",
+                    40.0,
+                    normalize_key("L'Ombre du bourreau", "Gene Wolfe"),
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,work_id,provider,provider_id) "
+            "VALUES(?,?,?,?,?,?)",
+            (work_cand_id, "accepted", 0.93, "/works/OL14872900W", "openlibrary", "/works/OL14872900W"),
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at) "
+            "VALUES('run-2',?,1,91.3,1.0,'2026-02-02T10:00:00Z')",
+            (work_cand_id,),
+        )
+
+    impression_queries: list[str] = []
+    real_connect = main.connect
+
+    class ImpressionAuditConnection:
+        def __init__(self, inner: sqlite3.Connection):
+            self._inner = inner
+
+        def execute(self, sql: str, parameters=()):
+            if "FROM recommendation_impressions" in sql and "EXISTS" not in sql:
+                impression_queries.append(sql)
+            return self._inner.execute(sql, parameters)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(
+        main, "connect", lambda: ImpressionAuditConnection(real_connect())
+    )
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        response = client.get("/api/reading-history", headers=headers)
+        assert response.status_code == 200
+        payload = response.json()
+        assert len(impression_queries) == 3
+
+        token_resp = client.post(
+            "/api/tokens", json={"name": "history-test"}, headers=headers
+        )
+        assert token_resp.status_code == 200
+        api_token = token_resp.json()["token"]
+        v1_response = client.get(
+            "/api/v1/reading-history",
+            headers={"Authorization": f"Bearer {api_token}"},
+        )
+        assert v1_response.status_code == 200
+        assert v1_response.json() == payload
+
+    assert len(impression_queries) == 6
+    assert all("WHERE candidate_id=?" in sql and "LIMIT 1" in sql for sql in impression_queries)
+
+    expected_keys = {
+        "id",
+        "title",
+        "author",
+        "rating",
+        "read_at",
+        "source",
+        "created_at",
+        "rank_score",
+        "algorithm_score",
+        "algorithm_explanation",
+        "metadata_confidence",
+    }
+    assert all(set(entry.keys()) == expected_keys for entry in payload)
+
+    by_title = {entry["title"]: entry["rank_score"] for entry in payload}
+    assert by_title == {
+        "Overlap Unserved": None,
+        "Already Read Historical": None,
+        "The Fifth Season": pytest.approx(74.2),
+        "Good Omens: A Novel": pytest.approx(88.6),
+        "The Shadow of the Torturer": pytest.approx(91.3),
+    }
+
+
+def test_reading_history_scores_grounds_read_metadata_and_verified_overlap_confidence(
+    database,
+):
+    rich_synopsis = (
+        "Deep space archaeology aboard orbital ruins uncovers ancient alien "
+        "artifacts, interstellar diplomacy, linguistic puzzles, and first-contact "
+        "mysteries across a fractured galactic civilization of sentient starships, "
+        "forgotten jumpgates, and archival monastic orders preserving lost "
+        "astronomical cartography, relic translation matrices, and diplomatic "
+        "treaties across contested frontier star systems and deep-time vaults."
+    )
+    assert len(rich_synopsis) >= 400
+    dislike_synopsis = (
+        "Suburban kitchen remodeling budget worksheets, tax deduction checklists, "
+        "appliance warranty forms, and HOA fence paint regulations for modern "
+        "homeowners."
+    )
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM sources")
+        source_id = int(
+            con.execute(
+                "INSERT INTO sources(name,kind,url,weight,enabled) VALUES('Catalog Feed','rss','https://example.com/feed',1.0,1)"
+            ).lastrowid
+        )
+
+        # Seed anchor rated reads so the profile has clear positive/negative poles.
+        for idx in range(1, 5):
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+                (
+                    f"Orbital Relic Archive {idx}",
+                    f"Anchor Positive {idx}",
+                    5,
+                    f"2026-01-0{idx}",
+                    "goodreads_csv",
+                ),
+            )
+        for idx in range(1, 4):
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+                (
+                    f"Homeowner Tax Ledger {idx}",
+                    f"Anchor Negative {idx}",
+                    1,
+                    f"2026-01-1{idx}",
+                    "goodreads_csv",
+                ),
+            )
+
+        # A. Unmatched sparse import -> catalog_confidence=0.0 -> metadata_confidence=0.0, score=50.0.
+        unmatched_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Orbital Relic Archive Unmatched','Anchor Positive 1',5,'2026-02-01','goodreads_csv')"
+            ).lastrowid
+        )
+
+        # B. Verified read_metadata + unverified read_overlap candidate:
+        #    unverified overlap must be skipped so verified read_metadata text & confidence win.
+        verified_meta_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,isbn,rating,read_at,source) "
+                "VALUES('Relics of the Star Archive','A. B. Cerenkov','9780316500008',5,'2026-02-02','goodreads_csv')"
+            ).lastrowid
+        )
+        verified_meta_read = dict(
+            con.execute(
+                "SELECT * FROM reads WHERE id=?", (verified_meta_read_id,)
+            ).fetchone()
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,"
+            "identity_provider_id,identity_hash,description,description_kind,genres) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                verified_meta_read_id,
+                "/works/OL500001W",
+                "openlibrary",
+                "/works/OL500001W",
+                read_metadata_identity_hash(verified_meta_read),
+                rich_synopsis,
+                "synopsis",
+                json.dumps(
+                    [
+                        "Science Fiction",
+                        "Space Opera",
+                        "First Contact",
+                        "Xenolinguistics",
+                    ]
+                ),
+            ),
+        )
+        unverified_overlap_cand_id = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,description,genres,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    source_id,
+                    "Relics of the Star Archive",
+                    "A.B. Cerenkov",
+                    dislike_synopsis,
+                    '["Personal Finance"]',
+                    "rejected",
+                    0.0,
+                    normalize_key("Relics of the Star Archive", "A.B. Cerenkov"),
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,flags_json) "
+            "VALUES(?,?,?,?)",
+            (unverified_overlap_cand_id, "rejected", 0.0, '["read_overlap"]'),
+        )
+
+        # C. Stale read_metadata (identity_hash no longer matches after title/author/ISBN change) -> 0.0.
+        stale_meta_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,isbn,rating,read_at,source) "
+                "VALUES('Edited Title After Enrichment','Changed Author','9780140449136',5,'2026-02-03','goodreads_csv')"
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,"
+            "identity_provider_id,identity_hash,description,description_kind,genres) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                stale_meta_read_id,
+                "/works/OL500002W",
+                "openlibrary",
+                "/works/OL500002W",
+                "f" * 64,
+                rich_synopsis,
+                "synopsis",
+                json.dumps(["Science Fiction", "Space Opera", "Archaeology"]),
+            ),
+        )
+
+        # D. Negative-cache read_metadata (no verified_work_id or provider) -> 0.0.
+        negative_meta_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,isbn,rating,read_at,source) "
+                "VALUES('Orbital Relic Unresolved','Unknown Lookup','9780061120084',5,'2026-02-04','goodreads_csv')"
+            ).lastrowid
+        )
+        negative_meta_read = dict(
+            con.execute(
+                "SELECT * FROM reads WHERE id=?", (negative_meta_read_id,)
+            ).fetchone()
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,"
+            "identity_provider_id,identity_hash,description,genres) VALUES(?,?,?,?,?,?,?)",
+            (
+                negative_meta_read_id,
+                "",
+                "",
+                "",
+                read_metadata_identity_hash(negative_meta_read),
+                "",
+                "[]",
+            ),
+        )
+
+        # E. Formerly-verified candidate (work_id set, quality_score=0.0, later flagged read_overlap)
+        #    matched via co-author + subtitle -> preserves 0.85 work_id confidence instead of collapsing to 50.0.
+        verified_overlap_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,additional_authors,rating,read_at,source) "
+                "VALUES('Orbital Relic Archive: Complete Edition','Primary Writer','Coauthor Match',5,'2026-02-05','goodreads_csv')"
+            ).lastrowid
+        )
+        verified_overlap_cand_id = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,description,genres,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    source_id,
+                    "Orbital Relic Archive",
+                    "Coauthor Match",
+                    rich_synopsis,
+                    json.dumps(
+                        [
+                            "Science Fiction",
+                            "Space Opera",
+                            "First Contact",
+                            "Xenolinguistics",
+                        ]
+                    ),
+                    "rejected",
+                    0.0,
+                    normalize_key("Orbital Relic Archive", "Coauthor Match"),
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,work_id,provider,provider_id,flags_json) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (
+                verified_overlap_cand_id,
+                "rejected",
+                0.0,
+                "/works/OL500005W",
+                "openlibrary",
+                "/works/OL500005W",
+                '["read_overlap"]',
+            ),
+        )
+
+    scores = asyncio.run(main.reading_history_scores(offset=0, limit=200))
+    by_id = {entry["id"]: entry for entry in scores}
+
+    assert by_id[unmatched_id]["metadata_confidence"] == 0.0
+    assert by_id[unmatched_id]["algorithm_score"] == pytest.approx(50.0)
+
+    assert by_id[verified_meta_read_id]["metadata_confidence"] == pytest.approx(1.0)
+    assert by_id[verified_meta_read_id]["algorithm_score"] != pytest.approx(50.0)
+
+    assert by_id[stale_meta_read_id]["metadata_confidence"] == 0.0
+    assert by_id[stale_meta_read_id]["algorithm_score"] == pytest.approx(50.0)
+
+    assert by_id[negative_meta_read_id]["metadata_confidence"] == 0.0
+    assert by_id[negative_meta_read_id]["algorithm_score"] == pytest.approx(50.0)
+
+    # 0.45 * 0.85 + 0.40 * 1.0 + 0.15 * 1.0 = 0.9325
+    assert by_id[verified_overlap_read_id]["metadata_confidence"] == pytest.approx(
+        0.9325
+    )
+    assert by_id[verified_overlap_read_id]["algorithm_score"] > 50.0

@@ -104,6 +104,7 @@
     reconcileBookMutation,
     reconcilePagedBooks,
     runReadingHistoryScoreBatches,
+    shouldResetReadingHistoryAfterAction,
     sortReadingHistory,
     type DecisionFilter,
     type ReadingHistoryScorePatch,
@@ -1140,11 +1141,12 @@
             };
           },
           onBatch: ({ nextOffset, buffered }) => {
+            if (generation !== readingHistoryGeneration) return;
             bufferedReadingHistoryScores = buffered;
             readingHistoryScoreOffset = nextOffset;
           },
         });
-        if (outcome.status === "stale") return;
+        if (outcome.status === "stale" || generation !== readingHistoryGeneration) return;
         if (outcome.status === "error") {
           readingHistoryScoreOffset = outcome.nextOffset;
           bufferedReadingHistoryScores = outcome.buffered;
@@ -1468,6 +1470,14 @@
         formData.set(submitter.name, submitter.value);
       }
       withPending(key, true);
+      const cancelEmbeddingScoreBatches =
+        (key === "embeddings" || key === "rebuild-embeddings") &&
+        readingHistoryScoreTask !== null;
+      if (cancelEmbeddingScoreBatches) {
+        readingHistoryGeneration += 1;
+        readingHistoryScoreTask = null;
+        readingHistoryScoreRefreshQueued = false;
+      }
       let change: OptimisticChange | void;
       try {
         change = optimistic?.(formData);
@@ -1482,6 +1492,13 @@
           } catch {
             // A rollback must never obscure the action result.
           }
+          if (
+            cancelEmbeddingScoreBatches &&
+            readingHistoryState === "ready" &&
+            readingHistoryScoreState !== "ready"
+          ) {
+            void loadReadingHistoryScores(readingHistory.length);
+          }
         };
         try {
           if (!succeeded) {
@@ -1495,14 +1512,7 @@
           if (succeeded && key === "sync") {
             resetClientPagination();
           }
-          if (
-            succeeded &&
-            (key.startsWith("read-") ||
-              key.startsWith("shortlist-read-") ||
-              key === "goodreads-rss" ||
-              key === "csv-import" ||
-              key === "goodreads-csv")
-          ) {
+          if (succeeded && shouldResetReadingHistoryAfterAction(key)) {
             resetReadingHistory();
           }
           if (succeeded) change?.commit?.();
