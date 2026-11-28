@@ -210,20 +210,6 @@ class AssociationCache:
                     (provider, stale_key),
                 )
 
-    def purge(self, provider: str | None = None) -> int:
-        now = _timestamp(_utc_now())
-        with transaction() as con:
-            if provider:
-                con.execute(
-                    "DELETE FROM association_cache WHERE provider=? AND expires_at<=?",
-                    (provider, now),
-                )
-            else:
-                cursor = con.execute(
-                    "DELETE FROM association_cache WHERE expires_at<=?", (now,)
-                )
-            return cursor.rowcount
-
 
 class RateLimiter:
     """Serialize requests and enforce a minimum interval between them."""
