@@ -422,7 +422,7 @@ def _parse_apple_entries(entries, source_url):
                         "cover_url": _apple_cover(entry, summary, source_url),
                         "source_url": link,
                         "release_date": _date_value(release),
-                        "genres": genres[:8],
+                        "genres": normalize_subjects(genres, limit=METADATA_GENRE_LIMIT),
                     },
                     [entry.get(key) for key in ("isbn13", "isbn10", "isbn")]
                     if isinstance(entry, dict)
@@ -483,7 +483,7 @@ def _parse_open_library(payload, source_url):
                     "source_url": source,
                     "release_date": _date_value(raw_release_date),
                     "date_kind": _date_kind(raw_release_date),
-                    "genres": [str(subject)[:80] for subject in subjects[:8] if subject],
+                    "genres": normalize_subjects(subjects, limit=METADATA_GENRE_LIMIT),
                 },
                 [work.get(key) for key in ("isbn13", "isbn10", "isbn")],
             )
@@ -513,7 +513,7 @@ def _parse_nytimes(payload, source_url):
                     "cover_url": safe_cover_url(book.get("book_image", ""), source_url),
                     "source_url": source,
                     "release_date": _date_value(book.get("published_date")),
-                    "genres": [str(book.get("list_name", "")).strip()] if book.get("list_name") else [],
+                    "genres": [],
                 },
                 [
                     book.get("primary_isbn13"),
@@ -3637,36 +3637,54 @@ async def enrich_penguin_random_house_items(items):
         return await asyncio.gather(*(enrich(item) for item in items))
 
 
-def normalize_stored_candidate_subjects() -> int:
-    """Clean legacy source tags and keep stored subjects normalized."""
-
+def _normalize_stored_candidate_subject_ids() -> set[int]:
     candidates = rows("SELECT id,genres FROM candidates")
-    updates = []
+    updates: list[tuple[str, int]] = []
+    updated_ids: set[int] = set()
     for candidate in candidates:
+        raw_genres = candidate.get("genres")
+        normalized_list = normalize_subjects(raw_genres, limit=METADATA_GENRE_LIMIT)
+        existing_list = None
+        if isinstance(raw_genres, str) and raw_genres.strip():
+            try:
+                parsed = json.loads(raw_genres)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, list) and all(isinstance(entry, str) for entry in parsed):
+                existing_list = parsed
+        if existing_list is not None and existing_list == normalized_list:
+            continue
         normalized = json.dumps(
-            normalize_subjects(candidate.get("genres"), limit=METADATA_GENRE_LIMIT),
+            normalized_list,
             ensure_ascii=False,
             separators=(",", ":"),
         )
-        if normalized != (candidate.get("genres") or "[]"):
-            updates.append((normalized, candidate["id"]))
+        if normalized != (raw_genres or "[]"):
+            candidate_id = int(candidate["id"])
+            updates.append((normalized, candidate_id))
+            updated_ids.add(candidate_id)
     if updates:
         with transaction() as con:
             con.executemany(
                 "UPDATE candidates SET genres=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 updates,
             )
-    return len(updates)
+    return updated_ids
 
 
-def normalize_stored_candidate_catalog_dates() -> int:
-    """Canonicalize legacy catalog dates without inventing field provenance."""
+def normalize_stored_candidate_subjects() -> int:
+    """Clean legacy source tags and keep stored subjects normalized."""
 
+    return len(_normalize_stored_candidate_subject_ids())
+
+
+def _normalize_stored_candidate_catalog_date_ids() -> set[int]:
     candidates = rows(
         "SELECT id,release_date,date_kind FROM candidates "
         "WHERE date_kind='catalog' AND release_date IS NOT NULL AND TRIM(release_date)!=''"
     )
-    updates = []
+    updates: list[tuple[str, str, int]] = []
+    updated_ids: set[int] = set()
     for candidate in candidates:
         canonical_date, precision = _publication_date(candidate.get("release_date"))
         if not canonical_date or not precision:
@@ -3681,14 +3699,22 @@ def normalize_stored_candidate_catalog_dates() -> int:
         if not 1 <= parsed_date.year <= 9999:
             continue
         if (canonical_date, precision) != (candidate.get("release_date"), candidate.get("date_kind")):
-            updates.append((canonical_date, precision, candidate["id"]))
+            candidate_id = int(candidate["id"])
+            updates.append((canonical_date, precision, candidate_id))
+            updated_ids.add(candidate_id)
     if updates:
         with transaction() as con:
             con.executemany(
                 "UPDATE candidates SET release_date=?,date_kind=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 updates,
             )
-    return len(updates)
+    return updated_ids
+
+
+def normalize_stored_candidate_catalog_dates() -> int:
+    """Canonicalize legacy catalog dates without inventing field provenance."""
+
+    return len(_normalize_stored_candidate_catalog_date_ids())
 
 
 def _persist_metadata_field_provenance(
@@ -3833,9 +3859,11 @@ def candidate_metadata_refresh_remaining(
 
 def _prepare_missing_candidate_metadata_inputs(
     reference_time: datetime,
-) -> tuple[int, list[dict], list[dict]]:
-    normalize_stored_candidate_subjects()
-    normalized_catalog_dates = normalize_stored_candidate_catalog_dates()
+) -> tuple[set[int], list[dict], list[dict]]:
+    repaired_ids = (
+        _normalize_stored_candidate_subject_ids()
+        | _normalize_stored_candidate_catalog_date_ids()
+    )
 
     candidates = rows(
         "SELECT c.id,c.title,c.author,c.description,c.cover_url,c.source_url,c.release_date,c.date_kind,c.genres,"
@@ -3877,7 +3905,7 @@ def _prepare_missing_candidate_metadata_inputs(
         ),
     )
     if not candidates:
-        return normalized_catalog_dates, [], []
+        return repaired_ids, [], []
     inputs = []
     for candidate in candidates:
         item = {**candidate, "genres": _stored_genre_values(candidate.get("genres"))}
@@ -3896,15 +3924,15 @@ def _prepare_missing_candidate_metadata_inputs(
             item["_expected_provider_id"] = candidate.get("_legacy_metadata_provider_id") or ""
             item["_prefer_catalog_synopsis"] = True
         inputs.append(item)
-    return normalized_catalog_dates, candidates, inputs
+    return repaired_ids, candidates, inputs
 
 
 def _persist_missing_candidate_metadata(
     candidates: list[dict],
     enriched: list[dict],
     reference_time: datetime,
-) -> int:
-    changed = 0
+) -> set[int]:
+    changed_ids: set[int] = set()
     with transaction() as con:
         for previous, item in zip(candidates, enriched):
             description = item.get("description", "")
@@ -3945,7 +3973,7 @@ def _persist_missing_candidate_metadata(
             release_changed = bool(release_date and not previous.get("release_date"))
             genres_changed = len(genres) > len(previous_genres)
             if description_changed or cover_changed or release_changed or genres_changed:
-                changed += 1
+                changed_ids.add(int(item["id"]))
             con.execute(
                 """UPDATE candidates SET
                 description=CASE WHEN (description='' AND ?!='') OR ?=1 THEN ? ELSE description END,
@@ -4025,7 +4053,7 @@ def _persist_missing_candidate_metadata(
                     item["id"],
                 ),
             )
-    return changed
+    return changed_ids
 
 
 async def refresh_missing_candidate_metadata(*, now: datetime | None = None):
@@ -4034,19 +4062,19 @@ async def refresh_missing_candidate_metadata(*, now: datetime | None = None):
     reference_time = now or datetime.now(timezone.utc)
     if reference_time.tzinfo is None:
         reference_time = reference_time.replace(tzinfo=timezone.utc)
-    normalized_catalog_dates, candidates, inputs = await asyncio.to_thread(
+    repaired_ids, candidates, inputs = await asyncio.to_thread(
         _prepare_missing_candidate_metadata_inputs, reference_time
     )
     if not candidates:
-        return normalized_catalog_dates
+        return len(repaired_ids)
     enriched = await enrich_book_metadata(inputs)
-    changed = await asyncio.to_thread(
+    changed_ids = await asyncio.to_thread(
         _persist_missing_candidate_metadata,
         candidates,
         enriched,
         reference_time,
     )
-    return changed + normalized_catalog_dates
+    return len(repaired_ids | changed_ids)
 
 
 def _parse_utc_timestamp(value) -> datetime | None:

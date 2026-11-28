@@ -1810,3 +1810,66 @@ def test_candidate_quality_recovery_job_reaudits_non_isbn_v4_rows_and_preserves_
     }
     assert after_candidate["description"] == ""
     assert json.loads(after_candidate["genres"]) == ["Literary fiction"]
+
+
+def test_metadata_job_scrubs_stored_candidate_subjects_and_queues_single_deduped_score_job(
+    database, monkeypatch
+):
+    with transaction() as con:
+        con.execute("DELETE FROM jobs WHERE kind='score'")
+        cid = con.execute(
+            "INSERT INTO candidates(title,author,description,cover_url,source_url,release_date,date_kind,genres,normalized_key) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                "Complete Candidate With Noisy Subjects",
+                "Steady Writer",
+                "Already has a verified synopsis.",
+                "https://covers.openlibrary.org/b/id/987654-L.jpg",
+                "https://example.com/noisy-book",
+                "2023-05-10",
+                "day",
+                json.dumps(
+                    [
+                        "In library",
+                        "Accessible book",
+                        "Protected DAISY",
+                        "Hardcover Fiction",
+                        "FICTION / Mystery &amp; Detective / Cozy",
+                    ]
+                ),
+                "complete candidate with noisy subjects steady writer",
+            ),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version=?,metadata_version=?,metadata_checked_at='2026-10-01T00:00:00+00:00' "
+            "WHERE candidate_id=?",
+            (QUALITY_VERSION, METADATA_NORMALIZATION_VERSION, cid),
+        )
+
+    provider_calls = []
+
+    async def fail_if_provider_called(items, **_kwargs):
+        provider_calls.append(items)
+        return items
+
+    from afterword_engine import ingestion as ingestion_mod
+
+    monkeypatch.setattr(ingestion_mod, "enrich_book_metadata", fail_if_provider_called)
+
+    first = asyncio.run(handle_job("metadata"))
+    assert first["metadata"] == 1
+    assert provider_calls == []
+    assert json.loads(row("SELECT genres FROM candidates WHERE id=?", (cid,))["genres"]) == [
+        "Fiction",
+        "Mystery & Detective",
+        "Cozy",
+    ]
+    queued_scores = row("SELECT COUNT(*) AS count FROM jobs WHERE kind='score' AND status='queued'")["count"]
+    assert queued_scores == 1
+
+    # Running metadata maintenance again with the score job still queued neither re-updates
+    # clean rows nor creates duplicate score jobs.
+    second = asyncio.run(handle_job("metadata"))
+    assert second["metadata"] == 0
+    assert provider_calls == []
+    assert row("SELECT COUNT(*) AS count FROM jobs WHERE kind='score' AND status='queued'")["count"] == 1

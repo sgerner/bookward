@@ -5620,3 +5620,139 @@ def test_csv_upload_routes_handle_storygraph_and_goodreads(database):
         )
         assert bad_res.status_code == 400
         assert "StoryGraph" in bad_res.json()["detail"]
+
+
+def test_open_library_and_nytimes_parsers_keep_clean_topical_subjects():
+    ol_items = ingestion._parse_open_library(
+        {
+            "works": [
+                {
+                    "key": "/works/OL999W",
+                    "title": "Archive Heavy Work",
+                    "authors": [{"name": "Ada Writer"}],
+                    "subject": [
+                        "In library",
+                        "Accessible book",
+                        "Protected DAISY",
+                        "Borrowable",
+                        "Books to borrow",
+                        "Lending library",
+                        "Internet Archive",
+                        "OverDrive",
+                        "Printdisabled",
+                        "Space opera",
+                        "First contact",
+                    ],
+                }
+            ]
+        },
+        "https://openlibrary.org/subjects/science_fiction.json",
+    )
+    assert len(ol_items) == 1
+    assert ol_items[0]["genres"] == ["Space opera", "First contact"]
+
+    nyt_items = ingestion._parse_nytimes(
+        {
+            "results": {
+                "lists": [
+                    {
+                        "books": [
+                            {
+                                "title": "Chart Book",
+                                "author": "Bestseller Author",
+                                "description": "Publisher summary.",
+                                "list_name": "Combined Print and E-Book Fiction",
+                                "amazon_product_url": "https://books.example/chart-book",
+                            }
+                        ]
+                    }
+                ]
+            }
+        },
+        "https://api.nytimes.com/svc/books/v3/lists/overview.json",
+    )
+    assert len(nyt_items) == 1
+    assert nyt_items[0]["genres"] == []
+
+
+def test_jsonld_entity_genres_deduplicate_with_catalog_and_suffixed_audiobooks_survive_genre_filter(
+    database, monkeypatch
+):
+    html_doc = """
+    <html><head>
+      <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "Book",
+            "name": "Encoded Mystery",
+            "author": {"@type": "Person", "name": "Clara Detective"},
+            "genre": ["Mystery &amp; Detective", "FICTION / Mystery &amp; Detective / Cozy"]
+          },
+          {
+            "@type": "Audiobook",
+            "name": "Greenlights (Unabridged)",
+            "author": {"@type": "Person", "name": "Matthew McConaughey"}
+          }
+        ]
+      }
+      </script>
+    </head><body></body></html>
+    """
+    parsed = ingestion.parse_book_items(
+        html_doc.encode("utf-8"),
+        "text/html",
+        "https://publisher.example/list",
+    )
+    by_title = {item["title"]: item for item in parsed}
+    assert by_title["Encoded Mystery"]["genres"] == [
+        "Mystery & Detective",
+        "Fiction",
+        "Cozy",
+    ]
+    assert by_title["Greenlights (Unabridged)"]["genres"] == []
+
+    queried_titles: list[tuple[str, str]] = []
+
+    async def fake_resolve(title, author, *_args, **_kwargs):
+        queried_titles.append((title, author))
+        if title.startswith("Encoded Mystery"):
+            return {
+                "cover_url": "https://covers.openlibrary.org/b/id/111-L.jpg",
+                "description": "A cozy village detective novel.",
+                "release_date": "2024-04-01",
+                "date_kind": "day",
+                "genres": ["Mystery & Detective", "Cozy"],
+                "provider": "openlibrary",
+                "provider_id": "/works/OLMYSTERY",
+                "work_id": "/works/OLMYSTERY",
+                "title_match": 1.0,
+                "author_match": 1.0,
+            }
+        if title == "Greenlights (Unabridged)":
+            return {
+                "cover_url": "https://covers.openlibrary.org/b/id/222-L.jpg",
+                "description": "Memoir by Matthew McConaughey.",
+                "release_date": "2020-10-20",
+                "date_kind": "day",
+                "genres": ["Biography", "Memoir"],
+                "provider": "openlibrary",
+                "provider_id": "/works/OLGREEN",
+                "work_id": "/works/OLGREEN",
+                "title_match": 1.0,
+                "author_match": 1.0,
+            }
+        return {}
+
+    monkeypatch.setattr("afterword_engine.ingestion.resolve_book_metadata", fake_resolve)
+    enriched = asyncio.run(ingestion.enrich_book_metadata(parsed))
+    enriched_by_title = {item["title"]: item for item in enriched}
+
+    assert enriched_by_title["Encoded Mystery"]["genres"] == [
+        "Mystery & Detective",
+        "Fiction",
+        "Cozy",
+    ]
+    filtered_bio = ingestion.filter_source_items(enriched, {"include_genres": "Biography"})
+    assert [item["title"] for item in filtered_bio] == ["Greenlights (Unabridged)"]

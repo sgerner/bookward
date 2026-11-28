@@ -23,7 +23,12 @@ from .database import rows
 from .embeddings import content_hash
 from .identity import book_identity
 from .scoring import document
-from .subjects import normalize_subjects, resolve_subject_label, subject_display_map
+from .subjects import (
+    NOISE_SUBJECTS,
+    normalize_subjects,
+    resolve_subject_label,
+    subject_display_map,
+)
 
 
 MAX_INTERACTION_EVENTS = 5_000
@@ -54,12 +59,17 @@ _SEMANTIC_MATURE_PRIOR_WEIGHT = 1.0
 _SEMANTIC_MIN_OBSERVATIONS = 10
 _MAX_SEMANTIC_ADJUSTMENT = 4.0
 _MAX_MATURE_SEMANTIC_ADJUSTMENT = 5.0
-_NONINFORMATIVE_SUBJECTS = {
+_NONINFORMATIVE_SUBJECTS = NOISE_SUBJECTS | {
+    "abridged",
+    "audio",
+    "audio book",
     "audio books",
     "audiobook",
     "audiobooks",
     "book",
     "books",
+    "e book",
+    "e books",
     "ebook",
     "ebooks",
     "fiction",
@@ -67,13 +77,32 @@ _NONINFORMATIVE_SUBJECTS = {
     "fiction literature",
     "general",
     "general fiction",
+    "general non fiction",
+    "general nonfiction",
+    "hardcover",
+    "juvenile fiction",
+    "juvenile non fiction",
+    "juvenile nonfiction",
+    "large print",
+    "large print books",
+    "large type",
     "large type books",
     "literary",
+    "literary collections",
     "literature",
+    "mass market",
+    "non fiction",
+    "non fiction general",
     "nonfiction",
     "nonfiction general",
     "novel",
     "novels",
+    "paperback",
+    "trade paperback",
+    "unabridged",
+    "young adult fiction",
+    "young adult non fiction",
+    "young adult nonfiction",
 }
 
 
@@ -264,7 +293,7 @@ def _book_features(item: dict[str, Any]) -> set[str]:
         key = f"author:{normalized_author}"
         keys.add(key)
 
-    for subject in normalize_subjects(item.get("genres"), limit=8):
+    for subject in normalize_subjects(item.get("genres"), limit=12):
         normalized_subject = _feature_key(subject)
         if (
             not normalized_subject
@@ -667,7 +696,7 @@ def personalize_recommendations(
                     detail = "publication era"
                 else:
                     subject_key = feature.removeprefix("subject:")
-                    subject_labels = subject_display_map(item.get("genres"), limit=8)
+                    subject_labels = subject_display_map(item.get("genres"), limit=12)
                     subject_label = resolve_subject_label(subject_key, subject_labels)
                     detail = f"subject {subject_label}"
                 message += f" ({detail})"
