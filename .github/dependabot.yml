@@ -29,11 +29,13 @@ updates:
           - "*"
         exclude-patterns:
           - pytest
+          - pytest-xdist
           - respx
           - sentence-transformers
       engine-tooling:
         patterns:
           - pytest
+          - pytest-xdist
           - respx
           - sentence-transformers
 

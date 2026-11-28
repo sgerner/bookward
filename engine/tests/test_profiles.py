@@ -277,6 +277,123 @@ def test_password_reset_and_change_revoke_old_sessions(identity_store):
     assert changed_login["must_change_password"] is False
 
 
+@pytest.mark.production_kdf
+def test_production_kdf_defaults_enforce_argon2id_rehash_and_pbkdf2_iterations(
+    identity_store,
+):
+    from argon2 import PasswordHasher, Type
+    from afterword_engine import api_tokens
+    from afterword_engine.secrets import auth_registry_key
+
+    assert profiles.PASSWORD_HASHER.type is Type.ID
+    assert profiles.PASSWORD_HASHER.time_cost == 3
+    assert profiles.PASSWORD_HASHER.memory_cost == 65536
+    assert profiles.PASSWORD_HASHER.parallelism == 2
+    assert profiles.DUMMY_PASSWORD_HASH.startswith("$argon2id$v=19$m=65536,t=3,p=2$")
+    assert profiles.PASSWORD_HASHER.check_needs_rehash(profiles.DUMMY_PASSWORD_HASH) is False
+
+    with profiles.auth_connect() as con:
+        owner_hash = con.execute(
+            "SELECT password_hash FROM accounts WHERE id=?",
+            (identity_store["id"],),
+        ).fetchone()["password_hash"]
+    assert owner_hash.startswith("$argon2id$v=19$m=65536,t=3,p=2$")
+    assert profiles.PASSWORD_HASHER.check_needs_rehash(owner_hash) is False
+
+    sample_cred = f"rehash-reader-{uuid.uuid4().hex}"
+    reader = profiles.create_account("rehash-reader", sample_cred)
+    weak_hasher = PasswordHasher(time_cost=1, memory_cost=1024, parallelism=1)
+    weak_hash = weak_hasher.hash(sample_cred)
+    assert profiles.PASSWORD_HASHER.check_needs_rehash(weak_hash) is True
+    with profiles.auth_connect() as con:
+        con.execute(
+            "UPDATE accounts SET password_hash=? WHERE id=?",
+            (weak_hash, reader["id"]),
+        )
+        con.commit()
+
+    authenticated = profiles.authenticate_local("rehash-reader", sample_cred)
+    assert authenticated is not None
+    assert authenticated["id"] == reader["id"]
+    with profiles.auth_connect() as con:
+        upgraded_hash = con.execute(
+            "SELECT password_hash FROM accounts WHERE id=?",
+            (reader["id"],),
+        ).fetchone()["password_hash"]
+    assert upgraded_hash != weak_hash
+    assert upgraded_hash.startswith("$argon2id$v=19$m=65536,t=3,p=2$")
+    assert profiles.PASSWORD_HASHER.check_needs_rehash(upgraded_hash) is False
+
+    assert api_tokens.TOKEN_HASH_ITERATIONS == 600_000
+    created_token = profiles.create_profile_api_token("legacy", "Production PBKDF2 audit")
+    raw_token = created_token["token"]
+    expected_digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        raw_token.encode("utf-8"),
+        api_tokens.TOKEN_HASH_SALT + auth_registry_key(),
+        600_000,
+    ).hex()
+    assert api_tokens.hash_api_token(raw_token) == expected_digest
+    with profiles.auth_connect() as con:
+        stored_digest = con.execute(
+            "SELECT token_hash FROM api_tokens WHERE id=?",
+            (created_token["id"],),
+        ).fetchone()["token_hash"]
+    assert stored_digest == expected_digest
+    assert profiles.authenticate_api_token(raw_token)["id"] == created_token["id"]
+
+
+def test_restore_production_kdf_override_flushes_verified_token_digests_and_rehashes(
+    identity_store, restore_production_kdf
+):
+    from argon2 import Type
+    from afterword_engine import api_tokens
+
+    assert profiles.PASSWORD_HASHER.time_cost == 1
+    assert profiles.PASSWORD_HASHER.memory_cost == 1024
+    assert profiles.PASSWORD_HASHER.parallelism == 1
+    assert api_tokens.TOKEN_HASH_ITERATIONS == 1_000
+
+    reader_cred = f"override-reader-{uuid.uuid4().hex}"
+    reader = profiles.create_account("override-reader", reader_cred)
+    fast_token = profiles.create_profile_api_token(reader["profile_id"], "Fast token")
+    assert profiles.authenticate_api_token(fast_token["token"]) is not None
+    assert profiles.has_cached_api_token(fast_token["token"]) is True
+    assert len(profiles._VERIFIED_TOKEN_DIGESTS) == 1
+
+    restore_production_kdf()
+
+    assert len(profiles._VERIFIED_TOKEN_DIGESTS) == 0
+    assert profiles.has_cached_api_token(fast_token["token"]) is False
+    assert profiles.PASSWORD_HASHER.type is Type.ID
+    assert profiles.PASSWORD_HASHER.time_cost == 3
+    assert profiles.PASSWORD_HASHER.memory_cost == 65536
+    assert profiles.PASSWORD_HASHER.parallelism == 2
+    assert profiles.DUMMY_PASSWORD_HASH.startswith("$argon2id$v=19$m=65536,t=3,p=2$")
+    assert api_tokens.TOKEN_HASH_ITERATIONS == 600_000
+
+    # Fast-iteration token digests no longer resolve through stale cache entries.
+    assert profiles.authenticate_api_token(fast_token["token"]) is None
+    prod_token = profiles.create_profile_api_token(reader["profile_id"], "Production token")
+    assert profiles.authenticate_api_token(prod_token["token"])["id"] == prod_token["id"]
+
+    # Signing in after restoring production KDFs upgrades the lightweight Argon2id hash.
+    with profiles.auth_connect() as con:
+        before_hash = con.execute(
+            "SELECT password_hash FROM accounts WHERE id=?",
+            (reader["id"],),
+        ).fetchone()["password_hash"]
+    assert profiles.PASSWORD_HASHER.check_needs_rehash(before_hash) is True
+    assert profiles.authenticate_local("override-reader", reader_cred)["id"] == reader["id"]
+    with profiles.auth_connect() as con:
+        after_hash = con.execute(
+            "SELECT password_hash FROM accounts WHERE id=?",
+            (reader["id"],),
+        ).fetchone()["password_hash"]
+    assert after_hash.startswith("$argon2id$v=19$m=65536,t=3,p=2$")
+    assert profiles.PASSWORD_HASHER.check_needs_rehash(after_hash) is False
+
+
 def test_multi_ip_login_isolation_429_retry_after_single_warning_and_argon_skip(
     identity_store, monkeypatch, caplog
 ):
