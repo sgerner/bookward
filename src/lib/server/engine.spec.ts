@@ -233,4 +233,26 @@ describe('private engine client', () => {
 		vi.stubEnv('ENGINE_SERVICE_SECRET', '');
 		await expect(engine('/auth/config')).rejects.toThrow(/ENGINE_SERVICE_SECRET must be set/);
 	});
+
+	it('keeps a 30-second default timeout budget and honors explicit timeoutMs overrides', async () => {
+		const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockImplementation(() =>
+				Promise.resolve(
+					new Response(JSON.stringify({ ok: true }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					})
+				)
+			)
+		);
+
+		await engine('/api/overview');
+		await engine('/api/settings', { method: 'PUT', body: '{}' }, 120_000);
+
+		expect(timeoutSpy).toHaveBeenNthCalledWith(1, 30_000);
+		expect(timeoutSpy).toHaveBeenNthCalledWith(2, 120_000);
+		timeoutSpy.mockRestore();
+	});
 });

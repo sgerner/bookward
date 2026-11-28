@@ -1236,15 +1236,20 @@ export const actions: Actions = {
     if (!backend.success || !model.success)
       return fail(400, { message: "Choose an embedding backend and model." });
     try {
-      await engine("/api/settings", {
-        method: "PUT",
-        body: JSON.stringify({
-          embedding_backend: backend.data,
-          embedding_model: model.data,
-          embedding_url: String(data.get("url") || ""),
-          embedding_api_key: String(data.get("apiKey") || ""),
-        }),
-      });
+      await engine(
+        "/api/settings",
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            embedding_backend: backend.data,
+            embedding_model: model.data,
+            embedding_url: String(data.get("url") || ""),
+            embedding_api_key: String(data.get("apiKey") || ""),
+          }),
+          ...(request.signal ? { signal: request.signal } : {}),
+        },
+        120_000,
+      );
       return { message: "Embedding provider saved and checked." };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });

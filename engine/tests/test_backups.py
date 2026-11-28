@@ -1748,7 +1748,7 @@ def test_in_flight_api_writes_during_restore_return_conflict_without_mutating_re
                     json={
                         "embedding_backend": "ollama",
                         "embedding_model": "mxbai-embed-large",
-                        "embedding_url": "http://127.0.0.1:11434",
+                        "embedding_url": "http://ollama:11434",
                     },
                 )
             )

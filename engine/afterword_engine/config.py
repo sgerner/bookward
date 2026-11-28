@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     # Public origin used in digest links. It is deliberately separate from
     # the internal engine URL so Docker installs can link to the web service.
     public_url: str = "http://localhost:5173"
+    embedding_allowed_hosts: str = "ollama"
     librarr_allowed_hosts: str = "librarr"
     smtp_allowed_hosts: str = ""
     # Exploration is deliberately opt-in.  The ranking path and response

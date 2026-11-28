@@ -62,7 +62,7 @@ from .backups import (
 )
 from .decision_evidence import EVIDENCE_SCHEMA_VERSION, set_evidence_rotation_enabled
 from .maintenance import set_storage_retention_enabled
-from .embeddings import get_embedder
+from .embeddings import embedding_allowed_hosts, get_embedder
 from .covers import canonical_book_source_url, fallback_cover_url, validate_google_books_api_key
 from . import ingestion
 from .ingestion import (
@@ -1384,6 +1384,7 @@ def _recover_profile_for_request(profile_id: str) -> None:
 @app.middleware("http")
 async def authenticate_engine_request(request: Request, call_next):
     """Select a profile only from a verified session or profile-owned API token."""
+    request.state.is_client_disconnected = request.is_disconnected
     path = request.url.path
     if request.method == "OPTIONS" or path == "/api/health":
         return await call_next(request)
@@ -2396,6 +2397,7 @@ class EngineSettings(BaseModel):
         *,
         validate_embedding: bool = True,
         validate_librarr: bool = True,
+        check_embedding_host: bool = True,
         check_librarr_host: bool = True,
     ):
         if validate_embedding:
@@ -2404,6 +2406,8 @@ class EngineSettings(BaseModel):
             if parsed and parsed.scheme not in {"http","https"}: raise ValueError("embedding URL must use HTTP or HTTPS")
             if parsed and (parsed.username or parsed.password or parsed.query or parsed.fragment): raise ValueError("embedding URL cannot contain credentials, query parameters, or fragments")
             if self.embedding_backend in {"ollama","openai-compatible"} and not self.embedding_url: raise ValueError("Remote embedding providers require an endpoint URL")
+            if check_embedding_host and self.embedding_url:
+                validate_service_url(self.embedding_url, embedding_allowed_hosts())
         if validate_librarr:
             parsed = urlparse(self.librarr_url) if self.librarr_url else None
             if parsed and parsed.scheme not in {"http","https"}: raise ValueError("Librarr URL must use HTTP or HTTPS")
@@ -5827,9 +5831,12 @@ def delete_api_token(token_id: int):
 def revoke_api_token(token_id: int):
     return _revoke_api_token(token_id)
 
+EMBEDDING_VERIFICATION_TIMEOUT_SECONDS = 90.0
+
+
 @app.put("/api/settings")
 @fenced_async
-async def update_settings(payload: EngineSettings):
+async def update_settings(payload: EngineSettings, request: Request):
     embedding_fields = (
         "embedding_backend", "embedding_model", "embedding_url", "embedding_api_key"
     )
@@ -5837,7 +5844,7 @@ async def update_settings(payload: EngineSettings):
         "librarr_url", "librarr_api_key", "librarr_media_type"
     )
     updates = payload.model_dump(exclude_unset=True)
-    for key in ("embedding_api_key", "librarr_api_key"):
+    for key in ("embedding_url", "embedding_api_key", "librarr_url", "librarr_api_key"):
         if key in updates:
             updates[key] = updates[key].strip()
 
@@ -5857,18 +5864,24 @@ async def update_settings(payload: EngineSettings):
                 merged[key] = stored.get(key, "")
         return base, merged
 
-    current = private_settings()
+    current = await asyncio.to_thread(private_settings)
     current_values, values = _merge_settings(current)
     has_embedding_fields = any(key in payload.model_fields_set for key in embedding_fields)
     has_librarr_fields = any(key in payload.model_fields_set for key in librarr_fields)
     try:
-        EngineSettings(**values).validate_values(
-            validate_embedding=has_embedding_fields or not payload.model_fields_set,
-            validate_librarr=has_librarr_fields or not payload.model_fields_set,
-            check_librarr_host="librarr_url" in payload.model_fields_set,
+        await asyncio.to_thread(
+            lambda: EngineSettings(**values).validate_values(
+                validate_embedding=has_embedding_fields or not payload.model_fields_set,
+                validate_librarr=has_librarr_fields or not payload.model_fields_set,
+                check_embedding_host=(
+                    "embedding_url" in payload.model_fields_set
+                    or values["embedding_backend"] in {"ollama", "openai-compatible"}
+                ),
+                check_librarr_host="librarr_url" in payload.model_fields_set,
+            )
         )
     except ValueError as exc:
-        raise HTTPException(400, safe_error_message(exc))
+        raise HTTPException(400, safe_error_message(exc)) from exc
     if (
         "librarr_url" in payload.model_fields_set
         and values["librarr_url"].strip()
@@ -5880,14 +5893,31 @@ async def update_settings(payload: EngineSettings):
         for key in embedding_fields
     )
     if embedding_changed:
-        test = await asyncio.to_thread(
-            get_embedder,
-            values["embedding_backend"],
-            values["embedding_model"],
-            values["embedding_url"],
-            values["embedding_api_key"],
-        )
-        health = await test.health()
+        async def _verify_embedding_provider():
+            embedder = await asyncio.to_thread(
+                get_embedder,
+                values["embedding_backend"],
+                values["embedding_model"],
+                values["embedding_url"],
+                values["embedding_api_key"],
+            )
+            return embedder, await embedder.health()
+
+        try:
+            test, health = await asyncio.wait_for(
+                _verify_embedding_provider(),
+                timeout=EMBEDDING_VERIFICATION_TIMEOUT_SECONDS,
+            )
+        except TimeoutError as exc:
+            raise HTTPException(
+                400,
+                "Embedding provider check failed: verification timed out after 90 seconds",
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                400,
+                f"Embedding provider check failed: {safe_error_message(exc)}",
+            ) from exc
         if not health.get("ok"):
             raise HTTPException(
                 400,
@@ -5897,18 +5927,30 @@ async def update_settings(payload: EngineSettings):
         values["embedding_model"] = test.model
     else:
         health = {"ok": True, "checked": False, "model": values["embedding_model"]}
-    with transaction() as con:
-        _, final_values = _merge_settings(private_settings(con))
-        if (
-            "librarr_url" in payload.model_fields_set
-            and final_values["librarr_url"].strip()
-            and not final_values["librarr_api_key"].strip()
-        ):
-            raise HTTPException(400, "Enter a Librarr API key for the first connection.")
-        for key, value in final_values.items():
-            secret = key.endswith("api_key")
-            stored = seal(value) if secret and value else value
-            con.execute("INSERT INTO settings(key,value,secret) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret,updated_at=CURRENT_TIMESTAMP",(key,stored,1 if secret else 0))
+    is_client_disconnected = getattr(request.state, "is_client_disconnected", None)
+    disconnected = (
+        await is_client_disconnected()
+        if is_client_disconnected is not None
+        else await request.is_disconnected()
+    )
+    if disconnected or await request.is_disconnected():
+        return JSONResponse({"saved": False}, status_code=499)
+
+    def _commit_settings():
+        with transaction() as con:
+            _, final_values = _merge_settings(private_settings(con))
+            if (
+                "librarr_url" in payload.model_fields_set
+                and final_values["librarr_url"].strip()
+                and not final_values["librarr_api_key"].strip()
+            ):
+                raise HTTPException(400, "Enter a Librarr API key for the first connection.")
+            for key, value in final_values.items():
+                secret = key.endswith("api_key")
+                stored = seal(value) if secret and value else value
+                con.execute("INSERT INTO settings(key,value,secret) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret,updated_at=CURRENT_TIMESTAMP",(key,stored,1 if secret else 0))
+
+    await asyncio.to_thread(_commit_settings)
     return {"saved":True,"embedding":health}
 
 
