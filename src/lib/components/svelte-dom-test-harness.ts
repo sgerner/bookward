@@ -48,8 +48,63 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 		export async function goto() {}
 	`,
 	'$app/forms': `
-		export function enhance() {
-			return { destroy() {} };
+		export function enhance(formElement, submit) {
+			if (!formElement || typeof formElement.addEventListener !== 'function') {
+				return { destroy() {} };
+			}
+			const handleSubmit = async (event) => {
+				event.preventDefault();
+				let cancelled = false;
+				const action = new URL(
+					formElement.getAttribute('action') || window.location.href,
+					window.location.href,
+				);
+				const formData = new FormData(formElement);
+				const callback =
+					typeof submit === 'function'
+						? await submit({
+								action,
+								formData,
+								formElement,
+								controller: new AbortController(),
+								submitter: event.submitter ?? null,
+								cancel: () => {
+									cancelled = true;
+								},
+							})
+						: undefined;
+				if (cancelled) return;
+				const mockHandler =
+					typeof window !== 'undefined' ? window.__mockFormAction : undefined;
+				if (typeof mockHandler !== 'function') return;
+				const outcome = await mockHandler({
+					action,
+					formData,
+					formElement,
+					submitter: event.submitter ?? null,
+				});
+				if (!outcome || typeof callback !== 'function') return;
+				await callback({
+					action,
+					formData,
+					formElement,
+					result: outcome.result,
+					update: async (opts) => {
+						if (opts?.reset && typeof formElement.reset === 'function') {
+							formElement.reset();
+						}
+						if (typeof outcome.apply === 'function') {
+							await outcome.apply(opts);
+						}
+					},
+				});
+			};
+			formElement.addEventListener('submit', handleSubmit);
+			return {
+				destroy() {
+					formElement.removeEventListener('submit', handleSubmit);
+				},
+			};
 		}
 		export async function applyAction() {}
 		export function deserialize(text) {
@@ -76,6 +131,20 @@ export async function compileSvelteClientBundle(options: {
 		resolveId(source, importer) {
 			if (source in SVELTEKIT_SHIMS) {
 				return `\0shim:${source}`;
+			}
+			if (source === '#lib') {
+				const tsIdx = join(rootDir, 'src/lib/index.ts');
+				if (existsSync(tsIdx)) return tsIdx;
+				return join(rootDir, 'src/lib/index.js');
+			}
+			if (source.startsWith('#lib/')) {
+				const sub = source.slice('#lib/'.length);
+				const direct = join(rootDir, 'src/lib', sub);
+				if (existsSync(direct)) return direct;
+				if (sub.endsWith('.js')) {
+					const tsPath = join(rootDir, 'src/lib', `${sub.slice(0, -3)}.ts`);
+					if (existsSync(tsPath)) return tsPath;
+				}
 			}
 			if (source.endsWith('.svg')) {
 				return '\0shim:svg';

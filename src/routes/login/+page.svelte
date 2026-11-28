@@ -1,15 +1,14 @@
 <script lang="ts">
-	import { enhance, type SubmitFunction } from '$app/forms';
-	import { tick } from 'svelte';
 	import type { ActionData, PageData } from './$types';
 	import { ArrowRight, BookOpen, Check, KeyRound, RefreshCw, Sparkles } from '@lucide/svelte';
 	import FormField from '#lib/components/FormField.svelte';
 	import {
+		enhanceValidatedForm,
 		fieldError,
-		focusFirstInvalidControl,
 		formErrorBanner,
 		formValue,
-		isCredentialError
+		isCredentialError,
+		type EnhanceValidatedFormOptions
 	} from '#lib/form-errors.js';
 	import bookwardMark from '#lib/assets/bookward-mark.svg';
 
@@ -20,19 +19,13 @@
 	const loginRateLimited = $derived(
 		Boolean(form && form.formId === 'login' && 'rateLimited' in form && form.rateLimited)
 	);
-	const trackSubmission: SubmitFunction = ({ formElement }) => {
-		submitting = true;
-		return async ({ result, update }) => {
-			try {
-				await update({ reset: result.type === 'success' });
-				if (result.type === 'failure') {
-					await tick();
-					focusFirstInvalidControl(formElement);
-				}
-			} finally {
-				submitting = false;
-			}
-		};
+	const loginEnhanceOptions: EnhanceValidatedFormOptions = {
+		onStart: () => {
+			submitting = true;
+		},
+		onFinish: () => {
+			submitting = false;
+		}
 	};
 </script>
 
@@ -108,7 +101,7 @@
 					<p id="setup-description" class="mt-3 text-base leading-7 text-surface-700-300">
 						Choose a username and password for the first administrator. Setup closes as soon as this account is created.
 					</p>
-					<form class="mt-8 grid gap-5" method="POST" action="?/setup" use:enhance={trackSubmission} aria-describedby="setup-description">
+					<form class="mt-8 grid gap-5" method="POST" action="?/setup" use:enhanceValidatedForm={loginEnhanceOptions} aria-describedby="setup-description">
 						<FormField
 							id="setup-username"
 							label="Username"
@@ -161,7 +154,7 @@
 					<h1 id="login-title" class="text-3xl font-semibold tracking-tight text-surface-950-50 sm:text-4xl">Sign in</h1>
 					<p class="mt-3 text-base leading-7 text-surface-700-300">Your Bookward profile opens automatically after you sign in.</p>
 					{#if data.error}<p class="mt-5 rounded-xl border border-error-500/30 p-3 text-sm leading-6 preset-tonal-error" role="alert">{data.error}</p>{/if}
-					<form class="mt-8 grid gap-5" method="POST" action="?/login" use:enhance={trackSubmission}>
+					<form class="mt-8 grid gap-5" method="POST" action="?/login" use:enhanceValidatedForm={loginEnhanceOptions}>
 						<input type="hidden" name="next" value={data.next} />
 						{#if loginBanner}
 							{#if loginRateLimited}
