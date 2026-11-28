@@ -67,11 +67,17 @@ def _release_step(publish_workflow: dict) -> dict:
     raise AssertionError("Missing Determine latest release step (id: release)")
 
 
-def _run_determine_latest_release(repo_dir: Path, release_script: str, release_tag: str) -> str:
+def _run_determine_latest_release_outputs(
+    repo_dir: Path,
+    release_script: str,
+    release_tag: str,
+    owner: str = "sgerner",
+) -> dict[str, str]:
     output_file = repo_dir / "github_output.txt"
     output_file.write_text("", encoding="utf-8")
     env = {
         **os.environ,
+        "OWNER": owner,
         "RELEASE": release_tag,
         "GITHUB_OUTPUT": str(output_file),
     }
@@ -81,12 +87,25 @@ def _run_determine_latest_release(repo_dir: Path, release_script: str, release_t
         env=env,
         check=True,
     )
-    outputs = dict(
+    return dict(
         line.split("=", 1)
         for line in output_file.read_text(encoding="utf-8").splitlines()
         if "=" in line
     )
-    return outputs["latest"]
+
+
+def _run_determine_latest_release(
+    repo_dir: Path,
+    release_script: str,
+    release_tag: str,
+    owner: str = "sgerner",
+) -> str:
+    return _run_determine_latest_release_outputs(
+        repo_dir,
+        release_script,
+        release_tag,
+        owner=owner,
+    )["latest"]
 
 
 def _init_git_repo(repo_dir: Path, tags: list[str] | tuple[str, ...] = ()) -> None:
@@ -206,11 +225,29 @@ def test_publish_job_determines_latest_release_after_lock_with_full_tag_history(
     release_idx = step_indices["release"]
     web_meta_idx = step_indices["web-metadata"]
     engine_meta_idx = step_indices["engine-metadata"]
-    push_web_idx = step_indices["Publish Bookward image"]
-    push_engine_idx = step_indices["Publish engine image"]
+    push_web_idx = step_indices["web-build"]
+    push_engine_idx = step_indices["engine-build"]
+    promote_idx = step_indices["promote-tags"]
 
-    assert checkout_idx < release_idx < web_meta_idx < push_web_idx < push_engine_idx
-    assert release_idx < engine_meta_idx < push_engine_idx
+    assert steps[push_web_idx]["name"] == "Publish Bookward image"
+    assert steps[push_engine_idx]["name"] == "Publish engine image"
+    assert (
+        checkout_idx
+        < release_idx
+        < web_meta_idx
+        < push_web_idx
+        < push_engine_idx
+        < promote_idx
+    )
+    assert release_idx < engine_meta_idx < push_engine_idx < promote_idx
+
+    for build_idx in (push_web_idx, push_engine_idx):
+        build_with = steps[build_idx]["with"]
+        assert "tags" not in build_with
+        assert "push" not in build_with
+        assert build_with["sbom"] is True
+        assert "push-by-digest=true" in build_with["outputs"]
+        assert "name-canonical=true" in build_with["outputs"]
 
     checkout_step = steps[checkout_idx]
     assert checkout_step.get("with", {}).get("fetch-depth") == 0
@@ -242,7 +279,14 @@ def test_determine_latest_release_script_evaluates_highest_semver_tag(
     repo_dir = tmp_path / "repo"
     _init_git_repo(repo_dir, existing_tags)
 
-    assert _run_determine_latest_release(repo_dir, release_script, candidate_tag) == expected_latest
+    outputs = _run_determine_latest_release_outputs(
+        repo_dir,
+        release_script,
+        candidate_tag,
+        owner="Bookward-Fork",
+    )
+    assert outputs["owner"] == "bookward-fork"
+    assert outputs["latest"] == expected_latest
 
 
 def test_serialized_publish_orders_always_leave_latest_on_highest_release(tmp_path: Path):
