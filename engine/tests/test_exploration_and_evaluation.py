@@ -231,7 +231,13 @@ def test_report_loads_json_join_and_cli_emits_json(tmp_path: Path):
     rows = load_rows(path)
     report = build_report(rows, bootstrap_iterations=3, minimums={"runs": 0, "labeled_impressions": 0, "positive_impressions": 0, "negative_impressions": 0})
     assert report["protocol"].startswith("temporal run split")
-    assert set(report["splits"]["test"]) == {"champion"}
+    assert set(report["splits"]["test"]) == {"champion", "facets", "signal_diagnostics"}
+    assert set(report["splits"]["test"]["facets"]) == {
+        "interest",
+        "shortlist_intent",
+        "completion",
+        "enjoyment",
+    }
     result = subprocess.run(
         [sys.executable, "engine/scripts/evaluate_recommendations.py", str(path), "--bootstrap-iterations", "1", "--minimum-runs", "0", "--minimum-labeled-impressions", "0", "--minimum-positive-impressions", "0", "--minimum-negative-impressions", "0"],
         check=True,
@@ -584,7 +590,9 @@ def test_signal_diagnostics_reports_multiclass_facets_and_per_kind_counts():
     assert diagnostics["shortlist_intent"]["auc"] == pytest.approx(1.0)
     assert diagnostics["explicit_ratings"]["labeled_impressions"] == 3
     assert diagnostics["explicit_ratings"]["auc"] == pytest.approx(1.0)
-    assert diagnostics["completion"]["labeled_impressions"] == 1
+    assert diagnostics["enjoyment"] == diagnostics["explicit_ratings"]
+    assert diagnostics["completion"]["labeled_impressions"] == 4
+    assert diagnostics["completion"]["positive_impressions"] == 4
     assert diagnostics["completion"]["auc"] is None
     assert diagnostics["save"]["labeled_impressions"] == 1
     assert diagnostics["explicit_feedback"]["labeled_impressions"] == 1
@@ -897,3 +905,246 @@ def test_sqlite_cli_preserves_report_contract_with_shortlisted_neutral_reads(tmp
     assert report["enjoyment"]["precision_at_20"] == pytest.approx(0.5)
     assert report["signal_diagnostics"]["explicit_ratings"]["auc"] is None
     assert report["signal_diagnostics"]["explicit_ratings"]["grade_concordance"] == pytest.approx(1.0)
+    assert (
+        report["signal_diagnostics"]["explicit_ratings"]["precision_at_20"]
+        == report["enjoyment"]["precision_at_20"]
+    )
+
+
+def test_load_rows_reconstructs_legacy_interest_events_and_scores_interest_facet():
+    corpus = {
+        "recommendation_runs": [
+            {"id": "run-1", "created_at": "2026-01-01T00:00:00Z"},
+        ],
+        "recommendation_impressions": [
+            {"id": 1, "run_id": "run-1", "candidate_id": 101, "rank": 1, "score": 98.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 2, "run_id": "run-1", "candidate_id": 102, "rank": 2, "score": 94.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 3, "run_id": "run-1", "candidate_id": 103, "rank": 3, "score": 90.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 4, "run_id": "run-1", "candidate_id": 104, "rank": 4, "score": 80.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 5, "run_id": "run-1", "candidate_id": 105, "rank": 5, "score": 70.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 6, "run_id": "run-1", "candidate_id": 106, "rank": 6, "score": 60.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+        ],
+        "recommendation_outcomes": [],
+        "recommendation_events": [
+            {"id": 11, "event_key": "evt-detail-101", "run_id": "run-1", "candidate_id": 101, "event_type": "detail_open", "occurred_at": "2026-01-01T01:00:00Z"},
+            {"id": 12, "event_key": "evt-source-102", "run_id": None, "candidate_id": 102, "event_type": "source_open", "occurred_at": "2026-01-01T02:00:00Z"},
+            {"id": 13, "event_key": "evt-search-103", "run_id": "run-1", "candidate_id": 103, "event_type": "librarr_search", "occurred_at": "2026-01-01T03:00:00Z"},
+            # Inspected then explicitly rejected -> explicit rejection wins in interest
+            {"id": 14, "event_key": "evt-detail-104", "run_id": "run-1", "candidate_id": 104, "event_type": "detail_open", "occurred_at": "2026-01-01T04:00:00Z"},
+            {"id": 15, "event_key": "feedback:1", "run_id": "run-1", "candidate_id": 104, "event_type": "reject", "occurred_at": "2026-01-01T05:00:00Z"},
+            # Saved without card inspection -> excluded from interest, unacted 106 stays censored
+            {"id": 16, "event_key": "feedback:2", "run_id": "run-1", "candidate_id": 105, "event_type": "save", "occurred_at": "2026-01-01T06:00:00Z"},
+        ],
+    }
+    rows = load_rows(corpus)
+    by_cand = {item["candidate_id"]: item for item in rows}
+    assert by_cand[101]["label_kind"] == "detail_open"
+    assert by_cand[101]["label"] == 1.0
+    assert by_cand[102]["label_kind"] == "source_open"
+    assert by_cand[102]["label"] == 1.0
+    assert by_cand[103]["label_kind"] == "librarr_search"
+    assert by_cand[103]["label"] == 1.0
+    assert by_cand[104]["label_kind"] == "explicit_feedback"
+    assert by_cand[104]["label"] == 0.0
+    assert by_cand[106]["label"] is None
+
+    diagnostics = signal_diagnostics(rows)
+    interest = diagnostics["interest"]
+    assert interest["labeled_impressions"] == 4
+    assert interest["positive_impressions"] == 3
+    assert interest["negative_impressions"] == 1
+    assert interest["auc"] == pytest.approx(1.0)
+
+
+def test_completion_facet_scores_all_rated_and_unrated_reads_positive_and_rejections_negative():
+    assert set(evaluation.FACET_SIGNAL_KINDS) == {
+        "interest",
+        "shortlist_intent",
+        "completion",
+        "enjoyment",
+    }
+    corpus = {
+        "recommendation_runs": [{"id": "run-1", "created_at": "2026-01-01T00:00:00Z"}],
+        "recommendation_impressions": [
+            {"id": 1, "run_id": "run-1", "candidate_id": 1, "rank": 1, "score": 99.0, "propensity": 1.0},
+            {"id": 2, "run_id": "run-1", "candidate_id": 2, "rank": 2, "score": 95.0, "propensity": 1.0},
+            {"id": 3, "run_id": "run-1", "candidate_id": 3, "rank": 3, "score": 90.0, "propensity": 1.0},
+            {"id": 4, "run_id": "run-1", "candidate_id": 4, "rank": 4, "score": 85.0, "propensity": 1.0},
+            {"id": 5, "run_id": "run-1", "candidate_id": 5, "rank": 5, "score": 70.0, "propensity": 1.0},
+            {"id": 6, "run_id": "run-1", "candidate_id": 6, "rank": 6, "score": 60.0, "propensity": 1.0},
+            {"id": 7, "run_id": "run-1", "candidate_id": 7, "rank": 7, "score": 50.0, "propensity": 1.0},
+        ],
+        "recommendation_outcomes": [
+            {"impression_id": 1, "label": 1.0, "confidence": 1.0, "label_kind": "rating_positive", "attributed_at": "2026-01-02T00:00:00Z"},
+            {"impression_id": 2, "label": 0.5, "confidence": 0.25, "label_kind": "rating_neutral", "attributed_at": "2026-01-02T00:00:00Z"},
+            {"impression_id": 3, "label": 0.0, "confidence": 1.0, "label_kind": "rating_negative", "attributed_at": "2026-01-02T00:00:00Z"},
+            {"impression_id": 4, "label": 0.75, "confidence": 0.4, "label_kind": "completed_unrated", "attributed_at": "2026-01-02T00:00:00Z"},
+            {"impression_id": 5, "label": 0.0, "confidence": 0.8, "label_kind": "explicit_feedback", "attributed_at": "2026-01-02T00:00:00Z"},
+            # Unread save and unacted impression must remain censored in completion
+            {"impression_id": 6, "label": 1.0, "confidence": 0.8, "label_kind": "explicit_feedback", "attributed_at": "2026-01-02T00:00:00Z"},
+        ],
+    }
+    rows = load_rows(corpus)
+    completion_rows = evaluation._facet_rows(rows, "completion")
+    assert [item["impression_id"] for item in completion_rows] == [1, 2, 3, 4, 5]
+    assert [item["label"] for item in completion_rows] == [1.0, 1.0, 1.0, 1.0, 0.0]
+
+    diagnostics = signal_diagnostics(rows)
+    completion = diagnostics["completion"]
+    assert completion["labeled_impressions"] == 5
+    assert completion["positive_impressions"] == 4
+    assert completion["negative_impressions"] == 1
+    assert completion["auc"] == pytest.approx(1.0)
+
+
+def test_select_primary_outcome_prefers_newer_decision_within_equal_priority_tier():
+    selected_reject = evaluation._select_primary_outcome(
+        [
+            {
+                "label": 1.0,
+                "confidence": 0.8,
+                "label_kind": "explicit_feedback",
+                "attributed_at": "2026-01-01T10:00:00Z",
+            },
+            {
+                "label": 0.0,
+                "confidence": 0.5,
+                "label_kind": "explicit_feedback",
+                "attributed_at": "2026-01-02T10:00:00Z",
+            },
+        ]
+    )
+    assert selected_reject is not None
+    assert selected_reject["label"] == 0.0
+
+    selected_save = evaluation._select_primary_outcome(
+        [
+            {
+                "label": 0.0,
+                "confidence": 0.8,
+                "label_kind": "reject",
+                "attributed_at": "2026-01-01T10:00:00Z",
+            },
+            {
+                "label": 1.0,
+                "confidence": 0.5,
+                "label_kind": "save",
+                "attributed_at": "2026-01-02T10:00:00Z",
+            },
+        ]
+    )
+    assert selected_save is not None
+    assert selected_save["label"] == 1.0
+
+
+def test_cutoff_event_log_reconstruction_preserves_precutoff_saves_and_unrated_reads():
+    corpus = {
+        "recommendation_runs": [
+            {"id": f"run-{day}", "created_at": f"2026-01-0{day}T00:00:00Z"}
+            for day in range(1, 6)
+        ],
+        "recommendation_impressions": [
+            # Train runs (run-1..run-3, cutoff = 2026-01-04T00:00:00Z)
+            {"id": 11, "run_id": "run-1", "candidate_id": 101, "rank": 1, "score": 98.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 12, "run_id": "run-1", "candidate_id": 102, "rank": 2, "score": 94.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 13, "run_id": "run-1", "candidate_id": 103, "rank": 3, "score": 88.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 14, "run_id": "run-1", "candidate_id": 104, "rank": 4, "score": 70.0, "propensity": 1.0, "presented_at": "2026-01-01T00:00:00Z"},
+            {"id": 21, "run_id": "run-2", "candidate_id": 201, "rank": 1, "score": 92.0, "propensity": 1.0, "presented_at": "2026-01-02T00:00:00Z"},
+            {"id": 31, "run_id": "run-3", "candidate_id": 301, "rank": 1, "score": 91.0, "propensity": 1.0, "presented_at": "2026-01-03T00:00:00Z"},
+            # Validation run (run-4, cutoff = 2026-01-05T00:00:00Z)
+            {"id": 41, "run_id": "run-4", "candidate_id": 401, "rank": 1, "score": 96.0, "propensity": 1.0, "presented_at": "2026-01-04T00:00:00Z"},
+            {"id": 42, "run_id": "run-4", "candidate_id": 402, "rank": 2, "score": 72.0, "propensity": 1.0, "presented_at": "2026-01-04T00:00:00Z"},
+            # Test run (run-5, cutoff = None)
+            {"id": 51, "run_id": "run-5", "candidate_id": 501, "rank": 1, "score": 97.0, "propensity": 1.0, "presented_at": "2026-01-05T00:00:00Z"},
+            {"id": 52, "run_id": "run-5", "candidate_id": 502, "rank": 2, "score": 75.0, "propensity": 1.0, "presented_at": "2026-01-05T00:00:00Z"},
+        ],
+        # Current DB outcomes reflect post-cutoff test mutations (101 flipped to reject, 102 restored, 103 rated 2★)
+        "recommendation_outcomes": [
+            {"id": 1, "impression_id": 11, "event_id": 1002, "label": 0.0, "confidence": 0.5, "label_kind": "explicit_feedback", "attributed_at": "2026-01-06T00:00:00Z"},
+            {"id": 2, "impression_id": 13, "event_id": 1005, "read_id": 7, "label": 0.0, "confidence": 1.0, "label_kind": "rating_negative", "attributed_at": "2026-01-06T02:00:00Z"},
+            {"id": 3, "impression_id": 14, "event_id": 1007, "label": 0.0, "confidence": 0.8, "label_kind": "explicit_feedback", "attributed_at": "2026-01-02T06:00:00Z"},
+            {"id": 4, "impression_id": 41, "event_id": 1008, "label": 1.0, "confidence": 1.0, "label_kind": "rating_positive", "attributed_at": "2026-01-04T12:00:00Z"},
+            {"id": 5, "impression_id": 42, "event_id": 1009, "label": 0.5, "confidence": 0.25, "label_kind": "rating_neutral", "attributed_at": "2026-01-04T13:00:00Z"},
+            {"id": 6, "impression_id": 51, "event_id": 1010, "label": 1.0, "confidence": 1.0, "label_kind": "rating_positive", "attributed_at": "2026-01-05T12:00:00Z"},
+            {"id": 7, "impression_id": 52, "event_id": 1011, "label": 0.5, "confidence": 0.25, "label_kind": "rating_neutral", "attributed_at": "2026-01-05T13:00:00Z"},
+        ],
+        "recommendation_events": [
+            # Candidate 101: saved in train, flipped to reject from Shortlist in test
+            {"id": 1001, "event_key": "feedback:1", "run_id": "run-1", "candidate_id": 101, "event_type": "save", "occurred_at": "2026-01-02T01:00:00Z"},
+            {"id": 1002, "event_key": "feedback:2", "run_id": None, "candidate_id": 101, "event_type": "reject", "occurred_at": "2026-01-06T00:00:00Z"},
+            # Candidate 102: saved in train, restored from Shortlist in test
+            {"id": 1003, "event_key": "feedback:3", "run_id": "run-1", "candidate_id": 102, "event_type": "save", "occurred_at": "2026-01-02T02:00:00Z"},
+            {"id": 1004, "event_key": "feedback:4", "run_id": None, "candidate_id": 102, "event_type": "restore", "occurred_at": "2026-01-06T01:00:00Z"},
+            # Candidate 103: completed unrated in train, rated 2★ in test
+            {"id": 1005, "event_key": "read:00000007", "run_id": "run-1", "candidate_id": 103, "event_type": "read", "value": 2.0, "occurred_at": "2026-01-02T05:00:00Z"},
+            {
+                "id": 1006,
+                "event_key": "read:00000007:rating:00000001",
+                "run_id": "run-1",
+                "candidate_id": 103,
+                "event_type": "read_rating_edit",
+                "value": 2.0,
+                "occurred_at": "2026-01-06T02:00:00Z",
+                "metadata": json.dumps({"previous_value": None, "read_event_id": 1005, "read_id": 7}),
+            },
+            # Candidate 104: rejected in train
+            {"id": 1007, "event_key": "feedback:5", "run_id": "run-1", "candidate_id": 104, "event_type": "reject", "occurred_at": "2026-01-02T06:00:00Z"},
+            # Validation and test reads
+            {"id": 1008, "event_key": "read:00000008", "run_id": "run-4", "candidate_id": 401, "event_type": "read", "value": 5.0, "occurred_at": "2026-01-04T12:00:00Z"},
+            {"id": 1009, "event_key": "read:00000009", "run_id": "run-4", "candidate_id": 402, "event_type": "read", "value": 3.0, "occurred_at": "2026-01-04T13:00:00Z"},
+            {"id": 1010, "event_key": "read:00000010", "run_id": "run-5", "candidate_id": 501, "event_type": "read", "value": 5.0, "occurred_at": "2026-01-05T12:00:00Z"},
+            {"id": 1011, "event_key": "read:00000011", "run_id": "run-5", "candidate_id": 502, "event_type": "read", "value": 3.0, "occurred_at": "2026-01-05T13:00:00Z"},
+        ],
+    }
+    rows = load_rows(corpus)
+    by_sample = {item["candidate_id"]: item for item in rows}
+    assert by_sample[101]["label"] == 0.0
+    assert by_sample[102]["label"] is None
+    assert by_sample[103]["label_kind"] == "rating_negative"
+
+    splits = temporal_split(rows)
+    by_train = {item["candidate_id"]: item for item in splits["train"]}
+    assert by_train[101]["label"] == 1.0
+    assert by_train[101]["label_kind"] == "explicit_feedback"
+    assert by_train[102]["label"] == 1.0
+    assert by_train[102]["label_kind"] == "explicit_feedback"
+    assert by_train[103]["label"] == 0.75
+    assert by_train[103]["label_kind"] == "completed_unrated"
+
+    report = build_report(rows, bootstrap_iterations=0)
+    assert set(report["sample"]["facets"]) == {
+        "interest",
+        "shortlist_intent",
+        "completion",
+        "enjoyment",
+    }
+    for split_name in ("train", "validation", "test"):
+        split = report["splits"][split_name]
+        assert set(split["facets"]) == {
+            "interest",
+            "shortlist_intent",
+            "completion",
+            "enjoyment",
+        }
+        assert (
+            split["facets"]["enjoyment"]["precision_at_20"]
+            == split["signal_diagnostics"]["explicit_ratings"]["precision_at_20"]
+        )
+        assert (
+            split["facets"]["enjoyment"]["grade_concordance"]
+            == split["signal_diagnostics"]["explicit_ratings"]["grade_concordance"]
+        )
+
+    assert report["splits"]["train"]["facets"]["shortlist_intent"]["positive_impressions"] == 2
+    assert report["splits"]["train"]["facets"]["shortlist_intent"]["negative_impressions"] == 1
+    assert report["splits"]["train"]["facets"]["completion"]["positive_impressions"] == 1
+    assert report["splits"]["train"]["facets"]["enjoyment"]["labeled_impressions"] == 0
+    assert (
+        report["enjoyment"]["precision_at_20"]
+        == report["signal_diagnostics"]["explicit_ratings"]["precision_at_20"]
+    )
+    assert (
+        report["enjoyment"]["grade_concordance"]
+        == report["signal_diagnostics"]["explicit_ratings"]["grade_concordance"]
+    )
+

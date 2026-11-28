@@ -2444,3 +2444,272 @@ def test_storygraph_csv_import_attributes_dated_fractional_rating_outcomes(datab
     assert event["occurred_at"] == "2099/01/10"
     assert outcome["label"] == 1.0
     assert outcome["label_kind"] == "rating_positive"
+    assert outcome["attributed_at"] == "2099/01/10"
+
+
+def test_telemetry_events_record_interest_outcomes_without_entering_online_personalization(database):
+    from afterword_engine.evaluation import load_rows, signal_diagnostics
+
+    recommendations, run_id = tracked_recommendations()
+    c1, c2, c3, c4 = [item["id"] for item in recommendations[:4]]
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        token = client.post(
+            "/api/settings/api-tokens", json={"name": "Telemetry v1 test"}
+        ).json()["token"]
+        v1_headers = {"Authorization": f"Bearer {token}"}
+        resp_root = client.post(
+            "/api/telemetry/events",
+            json={
+                "events": [
+                    {
+                        "event_key": "telemetry-detail-0001",
+                        "candidate_id": c1,
+                        "run_id": run_id,
+                        "event_type": "detail_open",
+                        "source": "ui",
+                        "metadata": {"surface": "discover"},
+                    },
+                    {
+                        "event_key": "telemetry-source-0002",
+                        "candidate_id": c2,
+                        "run_id": run_id,
+                        "event_type": "source_open",
+                        "source": "ui",
+                        "metadata": {"surface": "discover"},
+                    },
+                ]
+            },
+        )
+        resp_v1 = client.post(
+            "/api/v1/telemetry/events",
+            headers=v1_headers,
+            json={
+                "events": [
+                    {
+                        "event_key": "telemetry-search-0003",
+                        "candidate_id": c3,
+                        "run_id": run_id,
+                        "event_type": "librarr_search",
+                        "source": "ui",
+                        "metadata": {"surface": "discover"},
+                    }
+                ]
+            },
+        )
+        client.post(
+            f"/api/recommendations/{c4}/feedback",
+            json={"action": "reject", "run_id": run_id},
+        )
+        forged_rating_edit = client.post(
+            "/api/telemetry/events",
+            json={
+                "events": [
+                    {
+                        "event_key": "forged-rating-edit-001",
+                        "candidate_id": c1,
+                        "run_id": run_id,
+                        "event_type": "read_rating_edit",
+                        "value": 5.0,
+                    }
+                ]
+            },
+        )
+
+    assert resp_root.status_code == 200
+    assert resp_root.json()["accepted"] == 2
+    assert resp_v1.status_code == 200
+    assert resp_v1.json()["accepted"] == 1
+    assert forged_rating_edit.status_code == 422
+
+    recorded = rows(
+        "SELECT o.label, o.label_kind, o.confidence, o.attributed_at, e.occurred_at "
+        "FROM recommendation_outcomes o "
+        "JOIN recommendation_events e ON e.id = o.event_id "
+        "WHERE e.event_key IN ('telemetry-detail-0001', 'telemetry-source-0002', 'telemetry-search-0003') "
+        "ORDER BY e.id"
+    )
+    assert [item["label_kind"] for item in recorded] == [
+        "detail_open",
+        "source_open",
+        "librarr_search",
+    ]
+    assert all(item["label"] == 1.0 and item["confidence"] == 0.5 for item in recorded)
+    assert all(item["attributed_at"] == item["occurred_at"] for item in recorded)
+
+    # Card inspection telemetry must stay out of online serving personalization.
+    interaction_types = {item["event_type"] for item in load_interaction_events()}
+    assert interaction_types.isdisjoint({"detail_open", "source_open", "librarr_search"})
+
+    eval_rows = [item for item in load_rows(database) if item["run_id"] == run_id]
+    diagnostics = signal_diagnostics(eval_rows)
+    assert diagnostics["interest"]["labeled_impressions"] == 4
+    assert diagnostics["interest"]["positive_impressions"] == 3
+    assert diagnostics["interest"]["negative_impressions"] == 1
+
+
+def test_feedback_and_bulk_feedback_v1_clear_superseded_explicit_outcomes_on_save_reject_flips(database):
+    from afterword_engine.evaluation import load_rows
+
+    recommendations, run_id = tracked_recommendations()
+    c1, c2 = recommendations[0]["id"], recommendations[1]["id"]
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        token = client.post(
+            "/api/settings/api-tokens", json={"name": "Feedback v1 test"}
+        ).json()["token"]
+        v1_headers = {"Authorization": f"Bearer {token}"}
+        # 0.8-confidence save in Discover followed by 0.5-confidence reject from Shortlist (no run_id)
+        save_resp = client.post(
+            f"/api/v1/recommendations/{c1}/feedback",
+            headers=v1_headers,
+            json={"action": "save", "run_id": run_id},
+        )
+        assert save_resp.status_code == 200
+        reject_resp = client.post(
+            f"/api/v1/recommendations/{c1}/feedback",
+            headers=v1_headers,
+            json={"action": "reject"},
+        )
+        assert reject_resp.status_code == 200
+
+        c1_outcomes = rows(
+            "SELECT o.label, o.confidence, o.label_kind FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id = o.impression_id "
+            "WHERE i.candidate_id=?",
+            (c1,),
+        )
+        assert c1_outcomes == [{"label": 0.0, "confidence": 0.5, "label_kind": "explicit_feedback"}]
+        by_cand = {item["candidate_id"]: item for item in load_rows(database) if item["run_id"] == run_id}
+        assert by_cand[c1]["label"] == 0.0
+
+        # Undo the reject -> restores the active save outcome
+        undo_resp = client.post(
+            f"/api/v1/recommendations/{c1}/undo",
+            headers=v1_headers,
+            json={"decision_id": reject_resp.json()["decision_id"]},
+        )
+        assert undo_resp.status_code == 200
+        by_cand_after_undo = {item["candidate_id"]: item for item in load_rows(database) if item["run_id"] == run_id}
+        assert by_cand_after_undo[c1]["label"] == 1.0
+
+        # Bulk-feedback flip: save -> reject via /api/v1/recommendations/bulk-feedback
+        assert client.post(
+            "/api/v1/recommendations/bulk-feedback",
+            headers=v1_headers,
+            json={"ids": [c2], "action": "save", "run_id": run_id},
+        ).status_code == 200
+        assert client.post(
+            "/api/v1/recommendations/bulk-feedback",
+            headers=v1_headers,
+            json={"ids": [c2], "action": "reject"},
+        ).status_code == 200
+
+        c2_outcomes = rows(
+            "SELECT o.label, o.confidence, o.label_kind FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id = o.impression_id "
+            "WHERE i.candidate_id=?",
+            (c2,),
+        )
+        assert c2_outcomes == [{"label": 0.0, "confidence": 0.5, "label_kind": "explicit_feedback"}]
+        with connect() as con:
+            # Unlinked Shortlist reject retracts the prior run-linked save from run evidence
+            evidence_outcomes = [
+                item
+                for item in load_decision_evidence(con, run_id)["outcomes"]
+                if item["candidate_id"] == c2
+            ]
+            assert evidence_outcomes == []
+
+        # Flipping back with run_id records the new run-linked decision in both outcomes and evidence
+        assert client.post(
+            "/api/recommendations/bulk-feedback",
+            json={"ids": [c2], "action": "save", "run_id": run_id},
+        ).status_code == 200
+        assert client.post(
+            "/api/recommendations/bulk-feedback",
+            json={"ids": [c2], "action": "reject", "run_id": run_id},
+        ).status_code == 200
+        with connect() as con:
+            evidence_outcomes = [
+                item
+                for item in load_decision_evidence(con, run_id)["outcomes"]
+                if item["candidate_id"] == c2
+            ]
+            assert [item["label"] for item in evidence_outcomes] == [0.0]
+
+    with transaction() as con:
+        assert (
+            con.execute("SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1").fetchone()["used_bytes"]
+            == _expected_evidence_budget(con)
+        )
+
+
+def test_dated_csv_and_rss_imports_during_test_retain_all_precutoff_train_and_validation_outcomes(
+    database, monkeypatch
+):
+    import afterword_engine.ingestion as ingestion_module
+    from afterword_engine.evaluation import build_report, load_rows, temporal_split
+    from afterword_engine.ingestion import import_goodreads_rss
+
+    # Create 5 chronological runs (train: days 1..3, validation: day 4, test: day 5)
+    run_candidates: list[dict] = []
+    for day in range(1, 6):
+        recs, r_id = tracked_recommendations()
+        ts = f"2025-03-0{day}T00:00:00+00:00"
+        with transaction() as con:
+            con.execute("UPDATE recommendation_runs SET created_at=? WHERE id=?", (ts, r_id))
+            con.execute(
+                "UPDATE recommendation_impressions SET presented_at=?, visible_at=? WHERE run_id=?",
+                (ts, ts, r_id),
+            )
+        run_candidates.append({"run_id": r_id, "recs": recs})
+
+    train_book = run_candidates[0]["recs"][0]
+    val_book = run_candidates[3]["recs"][1]
+
+    # Import Goodreads CSV (dated in train) and Goodreads RSS (dated in validation) after test
+    csv_buf = io.StringIO()
+    writer = csv.writer(csv_buf)
+    writer.writerow(["Title", "Author", "My Rating", "Date Read", "Exclusive Shelf"])
+    writer.writerow([train_book["title"], train_book["author"], "5", "2025/03/02", "read"])
+    assert import_goodreads_csv(csv_buf.getvalue().encode("utf-8")) == 1
+
+    async def fake_fetch_bytes(*_args, **_kwargs):
+        return b"", "application/rss+xml"
+
+    class ValidationFeed:
+        entries = [
+            {
+                "title": val_book["title"],
+                "author_name": val_book["author"],
+                "user_rating": "4",
+                "user_read_at": "Mon, 04 Mar 2025 12:00:00 +0000",
+            }
+        ]
+
+    monkeypatch.setattr(ingestion_module, "fetch_bytes", fake_fetch_bytes)
+    monkeypatch.setattr(ingestion_module.feedparser, "parse", lambda _content: ValidationFeed())
+    assert asyncio.run(
+        import_goodreads_rss("https://www.goodreads.com/review/list_rss/reader?shelf=read")
+    ) == 1
+
+    db_outcomes = rows("SELECT attributed_at, label_kind FROM recommendation_outcomes ORDER BY id")
+    assert {item["attributed_at"] for item in db_outcomes} == {
+        "2025/03/02",
+        "Mon, 04 Mar 2025 12:00:00 +0000",
+    }
+
+    eval_rows = load_rows(database)
+    splits = temporal_split(eval_rows)
+    train_by_run_cand = {(r["run_id"], r["candidate_id"]): r for r in splits["train"]}
+    val_by_run_cand = {(r["run_id"], r["candidate_id"]): r for r in splits["validation"]}
+    assert train_by_run_cand[(run_candidates[0]["run_id"], train_book["id"])]["label"] == 1.0
+    assert val_by_run_cand[(run_candidates[3]["run_id"], val_book["id"])]["label"] == 1.0
+
+    report = build_report(eval_rows, bootstrap_iterations=0)
+    assert report["splits"]["train"]["facets"]["completion"]["positive_impressions"] == 1
+    assert report["splits"]["train"]["facets"]["enjoyment"]["positive_impressions"] == 1
+    assert report["splits"]["validation"]["facets"]["completion"]["positive_impressions"] == 1
+    assert report["splits"]["validation"]["facets"]["enjoyment"]["positive_impressions"] == 1
+

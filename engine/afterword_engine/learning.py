@@ -17,6 +17,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from .database import transaction
@@ -51,6 +52,7 @@ EVENT_TYPES = {
     "maybe_later",
     "restore",
     "read",
+    "read_rating_edit",
 }
 HISTORICAL_READ_SOURCES = frozenset({"manual_history", "goodreads_csv", "storygraph_csv"})
 INACTIVE_CANDIDATE_STATUSES = frozenset({"rejected", "maybe_later", "hidden"})
@@ -279,8 +281,10 @@ def _record_outcome(
 ):
     if impression_id is None:
         return "none"
+    target_attributed_at = attributed_at or utc_now()
     existing = con.execute(
-        "SELECT id,read_id,label,label_kind,confidence FROM recommendation_outcomes WHERE impression_id=? AND event_id=?",
+        "SELECT id,read_id,label,label_kind,confidence,attributed_at "
+        "FROM recommendation_outcomes WHERE impression_id=? AND event_id=?",
         (impression_id, event_id),
     ).fetchone()
     if existing and (
@@ -288,6 +292,7 @@ def _record_outcome(
         and float(existing["label"]) == float(label)
         and existing["label_kind"] == label_kind
         and float(existing["confidence"]) == float(confidence)
+        and (attributed_at is None or existing["attributed_at"] == target_attributed_at)
     ):
         return "unchanged"
     con.execute(
@@ -302,7 +307,7 @@ def _record_outcome(
             label,
             label_kind,
             confidence,
-            attributed_at or utc_now(),
+            target_attributed_at,
         ),
     )
     return "updated" if existing else "created"
@@ -371,6 +376,8 @@ def record_event_in_connection(
             raise ValueError("Event key was already used for a different event")
         event_id = int(existing["id"])
         duplicate = True
+        if occurred_at is None and existing["occurred_at"]:
+            timestamp = str(existing["occurred_at"])
         if (
             event_type == "read"
             and run_id is None
@@ -458,7 +465,7 @@ def record_event_in_connection(
                         f"WHERE event_id=? AND impression_id!=? AND label_kind IN ({read_kind_marks})",
                         (event_id, int(impression["id"]), *READ_OUTCOME_LABEL_KINDS),
                     ).rowcount
-            outcome_at = utc_now()
+            outcome_at = timestamp
             outcome_status = _record_outcome(
                 con,
                 impression_id=int(impression["id"]) if impression else None,
@@ -566,7 +573,10 @@ def _read_time(value: Any):
         try:
             parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
-            parsed = datetime.strptime(raw, "%Y/%m/%d")
+            try:
+                parsed = parsedate_to_datetime(raw)
+            except (TypeError, ValueError, OverflowError):
+                parsed = datetime.strptime(raw, "%Y/%m/%d")
     except (TypeError, ValueError):
         return None, False
     return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).astimezone(timezone.utc), False
@@ -717,6 +727,11 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
         # Candidate foreign keys cascade on delete, so any surviving read event
         # points to a live catalog candidate that this read no longer matches.
         if not matched_by_id:
+            con.execute(
+                "UPDATE recommendation_events SET run_id=NULL "
+                "WHERE event_type='read_rating_edit' AND event_key GLOB ?",
+                (f"read:{read_id:08d}:rating:*",),
+            )
             for existing_event in existing_events:
                 record_event_in_connection(
                     con,
@@ -819,6 +834,11 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
         candidate_id = int(candidate["id"])
         impression = impressions_by_candidate[candidate_id]
         if impression is None:
+            con.execute(
+                "UPDATE recommendation_events SET run_id=NULL "
+                "WHERE event_type='read_rating_edit' AND event_key GLOB ?",
+                (f"read:{read_id:08d}:rating:*",),
+            )
             for existing_event in existing_events:
                 record_event_in_connection(
                     con,
@@ -919,13 +939,19 @@ def attribute_read_outcomes(connection=None) -> dict[str, int]:
         return _attribute_read_outcomes_in_connection(con)
 
 
-def sync_read_rating_in_connection(con, read: dict[str, Any]) -> dict[str, int]:
+def sync_read_rating_in_connection(
+    con,
+    read: dict[str, Any],
+    *,
+    occurred_at: str | None = None,
+) -> dict[str, int]:
     """Synchronize read telemetry and attributed outcomes after an inline rating edit."""
 
     read_id = int(read["id"])
     rating_raw = read.get("rating")
     rating_value = _validate_value(float(rating_raw) if rating_raw is not None else None)
     label, label_kind, confidence = _read_label(read)
+    edit_at = str(occurred_at).strip() if occurred_at and str(occurred_at).strip() else utc_now()
 
     existing_events = [
         dict(item)
@@ -973,17 +999,48 @@ def sync_read_rating_in_connection(con, read: dict[str, Any]) -> dict[str, int]:
                 and rating_value is not None
                 and float(existing_value) != float(rating_value)
             )
-            timestamp = str(ev["occurred_at"]) if ev.get("occurred_at") else utc_now()
+            timestamp = str(ev["occurred_at"]) if ev.get("occurred_at") else edit_at
+            archive_run_id = (
+                str(impression["run_id"])
+                if impression is not None and impression["run_id"] is not None
+                else run_id
+            )
             archived_revision = None
             if value_changed:
                 con.execute(
                     "UPDATE recommendation_events SET value=?,occurred_at=? WHERE id=?",
                     (rating_value, timestamp, event_id),
                 )
-                archive_run_id = (
-                    str(impression["run_id"])
-                    if impression is not None and impression["run_id"] is not None
-                    else run_id
+                seq_row = con.execute(
+                    "SELECT COUNT(*) AS cnt FROM recommendation_events WHERE event_key GLOB ?",
+                    (f"read:{read_id:08d}:rating:*",),
+                ).fetchone()
+                next_seq = int(seq_row["cnt"] if seq_row else 0) + 1
+                while con.execute(
+                    "SELECT 1 FROM recommendation_events WHERE event_key=?",
+                    (f"read:{read_id:08d}:rating:{next_seq:08d}",),
+                ).fetchone():
+                    next_seq += 1
+                con.execute(
+                    "INSERT INTO recommendation_events("
+                    "event_key,run_id,candidate_id,event_type,value,source,occurred_at,metadata"
+                    ") VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        f"read:{read_id:08d}:rating:{next_seq:08d}",
+                        archive_run_id,
+                        candidate_id,
+                        "read_rating_edit",
+                        rating_value,
+                        str(ev.get("source") or "ui"),
+                        edit_at,
+                        _json_metadata(
+                            {
+                                "previous_value": existing_value,
+                                "read_event_id": event_id,
+                                "read_id": read_id,
+                            }
+                        ),
+                    ),
                 )
                 if archive_run_id:
                     archived_revision = archive_recommendation_event(
@@ -994,11 +1051,11 @@ def sync_read_rating_in_connection(con, read: dict[str, Any]) -> dict[str, int]:
                         event_type="read",
                         value=rating_value,
                         source=str(ev.get("source") or "read_import"),
-                        occurred_at=timestamp,
+                        occurred_at=edit_at,
                     )
             events_updated += 1
             if impression is not None:
-                outcome_at = utc_now()
+                outcome_at = edit_at if (value_changed and rating_value is not None) else timestamp
                 outcome_status = _record_outcome(
                     con,
                     impression_id=int(impression["id"]),
@@ -1337,6 +1394,11 @@ def reconcile_read_outcomes_in_connection(
         event_ids.append(event_id)
 
     if impression is None or event_id is None:
+        con.execute(
+            "UPDATE recommendation_events SET run_id=NULL "
+            "WHERE event_type='read_rating_edit' AND event_key GLOB ?",
+            (f"read:{read_id:08d}:rating:*",),
+        )
         if event_ids:
             event_placeholders = ",".join("?" for _ in event_ids)
             removed = con.execute(
@@ -1356,7 +1418,12 @@ def reconcile_read_outcomes_in_connection(
             "outcomes_deleted": max(0, int(removed)),
         }
 
-    outcome_at = utc_now()
+    con.execute(
+        "UPDATE recommendation_events SET run_id=? "
+        "WHERE event_type='read_rating_edit' AND event_key GLOB ?",
+        (target_run_id, f"read:{read_id:08d}:rating:*"),
+    )
+    outcome_at = occurred_at
     result_outcome = _record_outcome(
         con,
         impression_id=int(impression["id"]),
