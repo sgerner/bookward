@@ -3588,8 +3588,9 @@ def _recommendation_rows(
             archive_terms = []
             if "rejected" in statuses:
                 archive_terms.append(
-                    "(c.status='rejected' AND EXISTS(SELECT 1 FROM feedback f "
-                    "WHERE f.candidate_id=c.id AND f.action='reject' AND f.undone_at IS NULL))"
+                    "(c.status='rejected' AND COALESCE((SELECT f.action FROM feedback f "
+                    "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
+                    "ORDER BY f.id DESC LIMIT 1),'')='reject')"
                 )
             if "maybe_later" in statuses:
                 archive_terms.append("c.status='maybe_later'")

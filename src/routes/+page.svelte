@@ -4,6 +4,7 @@
   import { page } from "$app/state";
   import { onMount, tick, untrack } from "svelte";
   import { flip } from "svelte/animate";
+  import { SvelteMap } from "svelte/reactivity";
   import { fade, fly, scale, slide } from "svelte/transition";
   import {
     ArrowRight,
@@ -165,8 +166,9 @@
     metadata_confidence: number | null;
   };
   type LibrarrResult = Record<string, unknown>;
+  type UndoneItemPayload = { id: number; status: string };
   type OptimisticChange = {
-    commit?: () => void;
+    commit?: (undoneItems?: ReadonlyArray<UndoneItemPayload>) => void;
     rollback?: () => void;
   };
   type OptimisticFactory = (formData: FormData) => OptimisticChange | void;
@@ -270,15 +272,17 @@
   );
   let previousDiscoverSearch = "";
   let previousDiscoverGenre = "";
-  const undoBookSnapshots = new Map<
-    number,
-    {
-      book: PageBook;
-      previousStatus: string;
-      discoverIndex: number;
-      decisionIndex: number;
-    }
-  >();
+  type UndoBookSnapshot = {
+    book: PageBook;
+    previousStatus: string;
+    discoverIndex: number;
+    discoverViewIndex: number;
+    decisionIndex: number;
+    decisionViewIndex: number;
+    queriedDecisionIndex: number;
+    queriedDecisionKey: string;
+  };
+  const undoBookSnapshots = new SvelteMap<number, UndoBookSnapshot>();
   let pendingActions = $state(new Set<string>());
   let sourceFilter = $state<SourceFilter>("all");
   let librarrSearchOpen = $state(false);
@@ -325,10 +329,12 @@
   let apiTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
   let revealedApiToken = $state<string | null>(null);
   let transientNotice = $state<TransientNotice | null>(null);
-  let undoBanner = $state<UndoBanner | null>(null);
+  let undoBanners = $state<UndoBanner[]>([]);
+  let announcedUndo = $state<UndoBanner | null>(null);
   const notifications = createNotificationChannels((snapshot) => {
     transientNotice = snapshot.transientNotice;
-    undoBanner = snapshot.undoBanner;
+    undoBanners = snapshot.undoBanners;
+    announcedUndo = snapshot.announcedUndo;
   });
   let defaultSourceEnabledOverride = $state<boolean | null>(null);
   let sourceEnabledOverrides = $state<Record<number, boolean>>({});
@@ -491,7 +497,28 @@
         byId.set(book.id, withStatusOverride(book));
       }
     }
+    for (const [id, snap] of undoBookSnapshots) {
+      if (!byId.has(id) && bookStatusOverrides[id] !== undefined) {
+        byId.set(id, withStatusOverride(snap.book));
+      }
+    }
     return [...byId.values()];
+  });
+  function resolveUndoBook(id: number): PageBook | undefined {
+    return allBooks.find((book) => book.id === id) ?? undoBookSnapshots.get(id)?.book;
+  }
+  function undoBannerBookTitle(banner: UndoBanner): string {
+    if (!banner.decisions.length) return "";
+    const first = resolveUndoBook(banner.decisions[0].id);
+    if (banner.decisions.length === 1) return first?.title?.trim() ?? "";
+    const firstTitle = first?.title?.trim() ?? "";
+    if (!firstTitle) return "";
+    return `${firstTitle} + ${banner.decisions.length - 1} more`;
+  }
+  const undoAnnouncementMessage = $derived.by(() => {
+    if (!announcedUndo) return "";
+    const title = undoBannerBookTitle(announcedUndo);
+    return title ? `${title}: ${announcedUndo.message}` : announcedUndo.message;
   });
   const activeDigestReviewBooks = $derived.by(() => {
     if (Array.isArray(data.digestReview.books)) {
@@ -511,6 +538,26 @@
       seen.add(raw.id);
       const book = withStatusOverride(raw);
       if (book.status === "recommended") items.push(book);
+    }
+    const optimisticRestored = allBooks
+      .filter(
+        (book) =>
+          !seen.has(book.id) &&
+          bookStatusOverrides[book.id] === "recommended" &&
+          book.status === "recommended",
+      )
+      .sort(
+        (left, right) =>
+          (undoBookSnapshots.get(left.id)?.discoverViewIndex ?? Number.MAX_SAFE_INTEGER) -
+          (undoBookSnapshots.get(right.id)?.discoverViewIndex ?? Number.MAX_SAFE_INTEGER),
+      );
+    for (const book of optimisticRestored) {
+      const targetIndex = undoBookSnapshots.get(book.id)?.discoverViewIndex;
+      if (targetIndex !== undefined && targetIndex >= 0 && targetIndex <= items.length) {
+        items.splice(targetIndex, 0, book);
+      } else {
+        items.push(book);
+      }
     }
     return items;
   });
@@ -586,13 +633,23 @@
     const decisionIdSet = new Set(
       [...data.decisions, ...additionalDecisionBooks].map((book) => book.id),
     );
-    const optimisticNewDecisions = allBooks.filter(
+    const optimisticDecisions = allBooks.filter(
       (book) =>
         !decisionIdSet.has(book.id) &&
         ["rejected", "maybe_later"].includes(book.status),
     );
-    const seen = new Set<number>(optimisticNewDecisions.map((book) => book.id));
-    const ordered = [...optimisticNewDecisions];
+    const optimisticNew: PageBook[] = [];
+    const optimisticRestored: PageBook[] = [];
+    for (const book of optimisticDecisions) {
+      const savedViewIndex = undoBookSnapshots.get(book.id)?.decisionViewIndex;
+      if (savedViewIndex !== undefined && savedViewIndex >= 0) {
+        optimisticRestored.push(book);
+      } else {
+        optimisticNew.push(book);
+      }
+    }
+    const seen = new Set<number>(optimisticDecisions.map((book) => book.id));
+    const ordered = [...optimisticNew];
     for (const raw of [...data.decisions, ...additionalDecisionBooks]) {
       if (seen.has(raw.id)) continue;
       seen.add(raw.id);
@@ -600,6 +657,15 @@
       if (["rejected", "maybe_later"].includes(book.status)) {
         ordered.push(book);
       }
+    }
+    optimisticRestored.sort(
+      (left, right) =>
+        (undoBookSnapshots.get(left.id)?.decisionViewIndex ?? 0) -
+        (undoBookSnapshots.get(right.id)?.decisionViewIndex ?? 0),
+    );
+    for (const book of optimisticRestored) {
+      const targetIndex = undoBookSnapshots.get(book.id)?.decisionViewIndex ?? ordered.length;
+      ordered.splice(Math.min(Math.max(0, targetIndex), ordered.length), 0, book);
     }
     return ordered;
   });
@@ -1417,11 +1483,25 @@
             announceActionError(actionResultMessage(result));
             return;
           }
+          if (result.type === "failure" && (result.status === 404 || result.status === 409)) {
+            notifications.clearUndoKey(key);
+          }
           if (succeeded) {
             notifications.clearUndoKey(key);
           }
+          const undoneItems =
+            result.type === "success" &&
+            Array.isArray(
+              (result.data as { undone_items?: unknown } | undefined)?.undone_items,
+            )
+              ? (
+                  result.data as {
+                    undone_items: ReadonlyArray<UndoneItemPayload>;
+                  }
+                ).undone_items
+              : undefined;
           await update({ navigate: false });
-          if (succeeded) change?.commit?.();
+          if (succeeded) change?.commit?.(undoneItems);
         } catch (error) {
           rollback();
           announceActionError(
@@ -1541,6 +1621,19 @@
     return pendingActions.has(key);
   }
 
+  function isBookMutationPending(bookId: number) {
+    return (
+      pendingActions.has(`save-${bookId}`) ||
+      pendingActions.has(`pass-${bookId}`) ||
+      pendingActions.has(`later-${bookId}`) ||
+      pendingActions.has(`restore-${bookId}`) ||
+      pendingActions.has(`import-${bookId}`) ||
+      pendingActions.has(`read-${bookId}`) ||
+      pendingActions.has(`shortlist-read-${bookId}`) ||
+      (pendingActions.has("shortlist-bulk") && selectedDigestIds.has(bookId))
+    );
+  }
+
   function setSourceEditOpen(id: number, isOpen: boolean) {
     if (openSourceEditIds.has(id) === isOpen) return;
     const next = new Set(openSourceEditIds);
@@ -1618,6 +1711,7 @@
     id: number,
     status: string,
     fallbackBook?: PageBook,
+    restoreQueriedDecisionIndex?: number,
   ) {
     const knownBook = allBooks.find((item) => item.id === id) ?? fallbackBook;
     const prevFilteredDiscover = filteredDiscoverBooks.find((item) => item.id === id);
@@ -1658,7 +1752,18 @@
       (decisionFilter === "all" || decisionFilter === status) &&
       matchesBookFilter(knownBook, decisionsSearch, decisionsGenre)
     ) {
-      queriedDecisionBooks = [{ ...knownBook, status }, ...queriedDecisionBooks];
+      const nextQueried = [...queriedDecisionBooks];
+      const updated = { ...knownBook, status };
+      if (
+        restoreQueriedDecisionIndex !== undefined &&
+        restoreQueriedDecisionIndex >= 0 &&
+        restoreQueriedDecisionIndex <= nextQueried.length
+      ) {
+        nextQueried.splice(restoreQueriedDecisionIndex, 0, updated);
+      } else {
+        nextQueried.unshift(updated);
+      }
+      queriedDecisionBooks = nextQueried;
       queriedDecisionOffset += 1;
     } else {
       queriedDecisionBooks = updateSlice(queriedDecisionBooks);
@@ -1671,17 +1776,30 @@
     recordUndo = false,
   ): OptimisticChange | void {
     const discoverIndex = additionalDiscoverBooks.findIndex((item) => item.id === id);
+    const discoverViewIndex = unfilteredDiscoverBooks.findIndex((item) => item.id === id);
     const decisionIndex = additionalDecisionBooks.findIndex((item) => item.id === id);
+    const decisionViewIndex = unfilteredDecisionBooks.findIndex((item) => item.id === id);
+    const queriedDecisionIndex = queriedDecisionBooks.findIndex((item) => item.id === id);
+    const queriedDecisionKey = queriedDecisionLoadedKey;
     const book = allBooks.find((item) => item.id === id);
     if (!book) return;
-    if (recordUndo && ["saved", "rejected", "maybe_later"].includes(status)) {
+    const previousUndoSnapshot = undoBookSnapshots.get(id);
+    if (
+      recordUndo &&
+      ["saved", "rejected", "maybe_later", "recommended"].includes(status) &&
+      book.status !== "read"
+    ) {
       undoBookSnapshots.set(id, {
         book: { ...book },
         previousStatus: book.status,
         discoverIndex,
+        discoverViewIndex,
         decisionIndex,
+        decisionViewIndex,
+        queriedDecisionIndex,
+        queriedDecisionKey,
       });
-    } else if (status === "recommended" || status === "read") {
+    } else if (status === "read") {
       undoBookSnapshots.delete(id);
     }
     const snapshot = { ...book };
@@ -1712,7 +1830,13 @@
         bookStatusOverrides = next;
       },
       rollback: () => {
-        if (recordUndo) undoBookSnapshots.delete(id);
+        if (recordUndo) {
+          if (previousUndoSnapshot) {
+            undoBookSnapshots.set(id, previousUndoSnapshot);
+          } else {
+            undoBookSnapshots.delete(id);
+          }
+        }
         if (bookStatusOverrides[id] !== status) return;
         const next = { ...bookStatusOverrides };
         if (previous === undefined) delete next[id];
@@ -1755,17 +1879,23 @@
     }
     bookStatusOverrides = nextOverrides;
     return {
-      commit: () => {
+      commit: (undoneItems) => {
         let nextDiscover = additionalDiscoverBooks;
         let nextDecisions = additionalDecisionBooks;
+        const resolvedStatuses = new Map<number, string>();
         for (const entry of entries) {
+          const serverRestored = undoneItems?.find(
+            (item) => item.id === entry.id,
+          )?.status;
+          const finalStatus = serverRestored || entry.restoredStatus;
+          resolvedStatuses.set(entry.id, finalStatus);
           const reconciled = reconcileBookMutation({
             serverBooks: data.books,
             serverDecisions: data.decisions,
             additionalDiscoverBooks: nextDiscover,
             additionalDecisionBooks: nextDecisions,
             id: entry.id,
-            nextStatus: entry.restoredStatus,
+            nextStatus: finalStatus,
             snapshot: entry.snapshot,
             restoreDiscoverIndex: entry.undoSnapshot?.discoverIndex,
             restoreDecisionIndex: entry.undoSnapshot?.decisionIndex,
@@ -1775,8 +1905,11 @@
           undoBookSnapshots.delete(entry.id);
           applyCommittedStatusToClientSlices(
             entry.id,
-            entry.restoredStatus,
+            finalStatus,
             entry.snapshot,
+            entry.undoSnapshot?.queriedDecisionKey === queriedDecisionLoadedKey
+              ? entry.undoSnapshot?.queriedDecisionIndex
+              : undefined,
           );
         }
         additionalDiscoverBooks = nextDiscover;
@@ -1787,7 +1920,10 @@
         unfilteredDecisionOffset = data.decisions.length + nextDecisions.length;
         const cleaned = { ...bookStatusOverrides };
         for (const entry of entries) {
-          if (cleaned[entry.id] === entry.restoredStatus) {
+          if (
+            cleaned[entry.id] === entry.restoredStatus ||
+            cleaned[entry.id] === resolvedStatuses.get(entry.id)
+          ) {
             delete cleaned[entry.id];
           }
         }
@@ -1894,9 +2030,17 @@
     }
   }
 
-  function optimisticImport(formData: FormData) {
+  function optimisticImport(formData: FormData): OptimisticChange | undefined {
     const id = Number(formData.get("id"));
-    return Number.isInteger(id) ? optimisticBookStatus(id, "imported") : undefined;
+    if (!Number.isInteger(id)) return undefined;
+    const change = optimisticBookStatus(id, "imported");
+    return {
+      commit: () => {
+        change?.commit?.();
+        notifications.clearUndoForBook(id);
+      },
+      rollback: () => change?.rollback?.(),
+    };
   }
 
   function optimisticShortlistBulk(formData: FormData) {
@@ -2992,7 +3136,10 @@
       };
       if (!response.ok)
         throw new Error(payloadErrorMessage(payload, "Librarr could not add that book."));
-      if (librarrSearchBook) recordBookEvent(librarrSearchBook.id, "librarr_import", { result_index: index });
+      if (librarrSearchBook) {
+        recordBookEvent(librarrSearchBook.id, "librarr_import", { result_index: index });
+        notifications.clearUndoForBook(librarrSearchBook.id);
+      }
       librarrSearchMessage = `${resultTitle(result)} added to Librarr.`;
       if (closeAfter) {
         announceActionSuccess(`${resultTitle(result)} added to Librarr.`);
@@ -3098,7 +3245,7 @@
                 status: "saved",
                 run_id: String(allBooks.find((book) => book.id === id)?.recommendation_run_id || ""),
               });
-              const change = optimisticBookStatus(id, "saved");
+              const change = optimisticBookStatus(id, "saved", true);
               try {
                 const response = await fetch("?/decide", {
                   method: "POST",
@@ -3258,23 +3405,26 @@
         aria-atomic="true"
       >{transientNotice?.message ?? ""}</div>
       <StatusRegion
-        message={undoBanner?.message ?? ""}
+        message={undoAnnouncementMessage}
         immediate
         announceOnMount
       />
-      {#if undoBanner || transientNotice}
+      {#if undoBanners.length > 0 || transientNotice}
         <div
           inert={Boolean(markReadBook || librarrSearchOpen)}
           class="pointer-events-none fixed inset-x-0 top-[calc(env(safe-area-inset-top)+4.75rem)] z-50 flex flex-col items-end gap-3 px-4 sm:inset-x-auto sm:right-5 sm:w-[min(26rem,calc(100vw-2.5rem))] sm:px-0"
         >
-          {#if undoBanner}
-            {#key undoBanner.key}
+          <div
+            class="pointer-events-auto flex max-h-[calc(100dvh-env(safe-area-inset-top)-5.25rem)] w-full max-w-md flex-col gap-2.5 overflow-x-hidden overflow-y-auto overscroll-contain"
+          >
+            {#each undoBanners as banner (banner.key)}
+              {@const bannerTitle = undoBannerBookTitle(banner)}
               <div
                 in:fly={{ x: 24, y: -8, duration: motionDuration(240) }}
                 out:fly={{ x: 16, duration: motionDuration(170) }}
-                class="pointer-events-auto relative w-full max-w-md overflow-hidden rounded-2xl border border-success-500/25 bg-surface-50-950/90 p-4 text-sm shadow-2xl shadow-primary-500/10 backdrop-blur-xl"
+                class="relative w-full shrink-0 overflow-hidden rounded-2xl border border-success-500/25 bg-surface-50-950/90 p-4 text-sm shadow-2xl shadow-primary-500/10 backdrop-blur-xl"
                 role="group"
-                aria-label="Decision undo notification"
+                aria-label={bannerTitle ? `Decision undo notification for ${bannerTitle}` : "Decision undo notification"}
               >
                 <span
                   aria-hidden="true"
@@ -3293,28 +3443,33 @@
                     >
                       All set
                     </p>
+                    {#if bannerTitle}
+                      <p class="mb-0.5 line-clamp-2 break-words font-semibold leading-snug text-surface-950-50">
+                        {bannerTitle}
+                      </p>
+                    {/if}
                     <p class="leading-relaxed text-surface-900-100">
-                      {undoBanner.message}
+                      {banner.message}
                     </p>
                     <form
                       method="POST"
                       action="?/undoDecision"
                       class="mt-3"
-                      use:enhance={submitUndoDecision(undoBanner.key)}
+                      use:enhance={submitUndoDecision(banner.key)}
                     >
                       <ProfileField profileId={data.user?.profile_id} />
-                      {#each undoBanner.decisions as item (`${item.id}-${item.decision_id}`)}
+                      {#each banner.decisions as item (`${item.id}-${item.decision_id}`)}
                         <input type="hidden" name="id" value={item.id} />
                         <input type="hidden" name="decision_id" value={item.decision_id} />
                       {/each}
                       <button
                         type="submit"
                         class="btn btn-sm min-h-9 preset-tonal-primary"
-                        disabled={isPending(undoBanner.key)}
-                        aria-busy={isPending(undoBanner.key)}
-                        aria-label={`Undo ${undoBanner.undo_label ?? "this decision"}`}
+                        disabled={isPending(banner.key) || banner.decisions.some((item) => isBookMutationPending(item.id))}
+                        aria-busy={isPending(banner.key)}
+                        aria-label={bannerTitle ? `Undo ${banner.undo_label ?? "this decision"} for ${bannerTitle}` : `Undo ${banner.undo_label ?? "this decision"}`}
                       >
-                        {#if isPending(undoBanner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<History size={14} />{/if}
+                        {#if isPending(banner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<History size={14} />{/if}
                         Undo
                       </button>
                     </form>
@@ -3322,65 +3477,65 @@
                   <button
                     type="button"
                     class="btn btn-icon btn-sm min-h-8 min-w-8 shrink-0 preset-tonal-surface"
-                    aria-label="Dismiss undo notification"
-                    onclick={() => notifications.dismissUndo()}
+                    aria-label={bannerTitle ? `Dismiss undo notification for ${bannerTitle}` : "Dismiss undo notification"}
+                    onclick={() => notifications.dismissUndo(banner.key)}
                   >
                     <X size={15} />
                   </button>
                 </div>
               </div>
-            {/key}
-          {/if}
-          {#if transientNotice}
-            <div
-              class="pointer-events-auto w-full max-w-md"
-              role="group"
-              aria-label={formIsError ? "Action error notification" : "Action success notification"}
-              onpointerenter={() => notifications.setPointerInside(true)}
-              onpointerleave={() => notifications.setPointerInside(false)}
-              onfocusin={() => notifications.setFocusInside(true)}
-              onfocusout={onNotificationFocusOut}
-            >
-              {#key transientNotice.id}
-                <div
-                  in:fly={{ x: 24, y: -8, duration: motionDuration(240) }}
-                  out:fly={{ x: 16, duration: motionDuration(170) }}
-                  class={`relative w-full overflow-hidden rounded-2xl border bg-surface-50-950/90 p-4 text-sm shadow-2xl shadow-primary-500/10 backdrop-blur-xl ${formIsError ? "border-error-500/25" : "border-success-500/25"}`}
-                >
-                  <span
-                    aria-hidden="true"
-                    class={`absolute inset-y-0 left-0 w-1 ${formIsError ? "bg-error-500" : "bg-success-500"}`}
-                  ></span>
-                  <div class="flex items-start gap-3 pl-1">
+            {/each}
+            {#if transientNotice}
+              <div
+                class="w-full shrink-0"
+                role="group"
+                aria-label={formIsError ? "Action error notification" : "Action success notification"}
+                onpointerenter={() => notifications.setPointerInside(true)}
+                onpointerleave={() => notifications.setPointerInside(false)}
+                onfocusin={() => notifications.setFocusInside(true)}
+                onfocusout={onNotificationFocusOut}
+              >
+                {#key transientNotice.id}
+                  <div
+                    in:fly={{ x: 24, y: -8, duration: motionDuration(240) }}
+                    out:fly={{ x: 16, duration: motionDuration(170) }}
+                    class={`relative w-full overflow-hidden rounded-2xl border bg-surface-50-950/90 p-4 text-sm shadow-2xl shadow-primary-500/10 backdrop-blur-xl ${formIsError ? "border-error-500/25" : "border-success-500/25"}`}
+                  >
                     <span
-                      class={`mt-0.5 grid size-9 shrink-0 place-items-center rounded-xl ${formIsError ? "preset-tonal-error" : "preset-tonal-success"}`}
                       aria-hidden="true"
-                    >
-                      {#if formIsError}<CircleHelp size={18} />{:else}<Check size={18} />{/if}
-                    </span>
-                    <div class="min-w-0 flex-1">
-                      <p
-                        class={`mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] ${formIsError ? "text-error-600-400" : "text-success-600-400"}`}
+                      class={`absolute inset-y-0 left-0 w-1 ${formIsError ? "bg-error-500" : "bg-success-500"}`}
+                    ></span>
+                    <div class="flex items-start gap-3 pl-1">
+                      <span
+                        class={`mt-0.5 grid size-9 shrink-0 place-items-center rounded-xl ${formIsError ? "preset-tonal-error" : "preset-tonal-success"}`}
+                        aria-hidden="true"
                       >
-                        {formIsError ? "Action needs attention" : "All set"}
-                      </p>
-                      <p class="leading-relaxed text-surface-900-100">
-                        {transientNotice.message}
-                      </p>
+                        {#if formIsError}<CircleHelp size={18} />{:else}<Check size={18} />{/if}
+                      </span>
+                      <div class="min-w-0 flex-1">
+                        <p
+                          class={`mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] ${formIsError ? "text-error-600-400" : "text-success-600-400"}`}
+                        >
+                          {formIsError ? "Action needs attention" : "All set"}
+                        </p>
+                        <p class="leading-relaxed text-surface-900-100">
+                          {transientNotice.message}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        class="btn btn-icon btn-sm min-h-8 min-w-8 shrink-0 preset-tonal-surface"
+                        aria-label="Dismiss notification"
+                        onclick={() => notifications.dismissTransient()}
+                      >
+                        <X size={15} />
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      class="btn btn-icon btn-sm min-h-8 min-w-8 shrink-0 preset-tonal-surface"
-                      aria-label="Dismiss notification"
-                      onclick={() => notifications.dismissTransient()}
-                    >
-                      <X size={15} />
-                    </button>
                   </div>
-                </div>
-              {/key}
-            </div>
-          {/if}
+                {/key}
+              </div>
+            {/if}
+          </div>
         </div>
       {/if}
 

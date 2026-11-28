@@ -772,3 +772,103 @@ def test_reconciling_read_in_multi_book_slate_preserves_other_slate_events_outco
     assert [item["version"] for item in rows("SELECT version FROM schema_migrations ORDER BY version")] == [
         item[0] for item in MIGRATIONS
     ]
+
+
+def test_passed_archive_requires_newest_non_undone_reject_and_excludes_quality_rejections(database):
+    headers = authenticated_headers()
+    with transaction() as con:
+        restored_then_quality_rejected = _insert_accepted_candidate(
+            con, title="Restored Then Quality Rejected"
+        )
+        restored_then_undone = _insert_accepted_candidate(
+            con, title="Restored Then Restore Undone"
+        )
+        reject_undone_then_quality_rejected = _insert_accepted_candidate(
+            con, title="Reject Undone Then Quality Rejected"
+        )
+        active_passed = _insert_accepted_candidate(
+            con, title="Active Reader Pass"
+        )
+
+    client = TestClient(app, headers=headers)
+    token = client.post("/api/settings/api-tokens", json={"name": "Archive Audit"}).json()["token"]
+    v1_headers = {"Authorization": f"Bearer {token}"}
+
+    # 1. Reader passes, restores to Discover, then catalog quality rejects the candidate.
+    assert client.post(
+        f"/api/recommendations/{restored_then_quality_rejected}/feedback",
+        json={"action": "reject"},
+    ).status_code == 200
+    assert client.post(
+        f"/api/recommendations/{restored_then_quality_rejected}/feedback",
+        json={"action": "restore"},
+    ).status_code == 200
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status='rejected', score=0, explanation='[]' WHERE id=?",
+            (restored_then_quality_rejected,),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='rejected' WHERE candidate_id=?",
+            (restored_then_quality_rejected,),
+        )
+
+    # 2. Reader passes, restores to Discover, then undoes the restore -> back to active Passed.
+    assert client.post(
+        f"/api/recommendations/{restored_then_undone}/feedback",
+        json={"action": "reject"},
+    ).status_code == 200
+    restore_resp = client.post(
+        f"/api/recommendations/{restored_then_undone}/feedback",
+        json={"action": "restore"},
+    )
+    assert restore_resp.status_code == 200
+    assert client.post(
+        f"/api/recommendations/{restored_then_undone}/undo",
+        json={"decision_id": restore_resp.json()["decision_id"]},
+    ).status_code == 200
+
+    # 3. Reader passes, undoes the pass, then catalog quality rejects the candidate.
+    reject_resp = client.post(
+        f"/api/recommendations/{reject_undone_then_quality_rejected}/feedback",
+        json={"action": "reject"},
+    )
+    assert reject_resp.status_code == 200
+    assert client.post(
+        f"/api/recommendations/{reject_undone_then_quality_rejected}/undo",
+        json={"decision_id": reject_resp.json()["decision_id"]},
+    ).status_code == 200
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status='rejected', score=0, explanation='[]' WHERE id=?",
+            (reject_undone_then_quality_rejected,),
+        )
+
+    # 4. Control: active reader pass.
+    assert client.post(
+        f"/api/recommendations/{active_passed}/feedback",
+        json={"action": "reject"},
+    ).status_code == 200
+
+    overview_decision_ids = {item["id"] for item in client.get("/api/overview").json()["decisions"]}
+    decisions_ids = {
+        item["id"]
+        for item in client.get("/api/recommendations?status=decisions&limit=24&offset=0").json()
+    }
+    rejected_ids = {
+        item["id"]
+        for item in client.get("/api/recommendations?status=rejected&limit=24&offset=0").json()
+    }
+    v1_rejected_ids = {
+        item["id"]
+        for item in client.get(
+            "/api/v1/recommendations?status=rejected&limit=24&offset=0",
+            headers=v1_headers,
+        ).json()
+    }
+
+    expected_passed = {restored_then_undone, active_passed}
+    for actual in (overview_decision_ids, decisions_ids, rejected_ids, v1_rejected_ids):
+        assert expected_passed.issubset(actual)
+        assert restored_then_quality_rejected not in actual
+        assert reject_undone_then_quality_rejected not in actual

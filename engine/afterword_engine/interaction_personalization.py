@@ -97,6 +97,19 @@ def load_interaction_events(
             FROM recommendation_events e
             JOIN candidates c ON c.id=e.candidate_id
             WHERE e.event_type IN ('save','reject','maybe_later','restore','read','librarr_import')
+              AND NOT (
+                  COALESCE(e.event_key, '') LIKE 'undo-feedback:%'
+                  AND e.event_type='restore'
+              )
+              AND NOT (
+                  COALESCE(e.event_key, '') LIKE 'feedback:%'
+                  AND EXISTS (
+                      SELECT 1 FROM feedback uf
+                      WHERE uf.id = CAST(substr(e.event_key, 10) AS INTEGER)
+                        AND uf.undone_at IS NOT NULL
+                        AND e.event_key = 'feedback:' || uf.id
+                  )
+              )
             UNION ALL
             SELECT 1000000000+f.id AS id,f.candidate_id,f.action AS event_type,
                    NULL AS value,f.created_at AS occurred_at,
@@ -104,6 +117,7 @@ def load_interaction_events(
             FROM feedback f
             JOIN candidates c ON c.id=f.candidate_id
             WHERE f.action IN ('save','reject','maybe_later','restore')
+              AND f.undone_at IS NULL
               AND NOT EXISTS (
                   SELECT 1 FROM recommendation_events e
                   WHERE e.event_key='feedback:' || f.id

@@ -41,6 +41,17 @@ def load_unacted_visible_impression_counts(
                       FROM recommendation_events e
                       WHERE e.candidate_id = i.candidate_id
                         AND e.event_type IN ('maybe_later', 'restore')
+                        AND COALESCE(e.source, '') != 'ui_undo'
+                        AND COALESCE(e.event_key, '') NOT LIKE 'undo-feedback:%'
+                        AND NOT (
+                            e.event_key LIKE 'feedback:%'
+                            AND EXISTS (
+                                SELECT 1 FROM feedback uf
+                                WHERE uf.id = CAST(substr(e.event_key, 10) AS INTEGER)
+                                  AND uf.undone_at IS NOT NULL
+                                  AND e.event_key = 'feedback:' || uf.id
+                            )
+                        )
                       UNION ALL
                       SELECT julianday(f.created_at) AS reset_day
                       FROM feedback f
@@ -61,6 +72,17 @@ def load_unacted_visible_impression_counts(
               FROM recommendation_events e
               WHERE e.candidate_id = i.candidate_id
                 AND e.event_type IN ('save', 'reject', 'librarr_import', 'read')
+                AND COALESCE(e.source, '') != 'ui_undo'
+                AND COALESCE(e.event_key, '') NOT LIKE 'undo-feedback:%'
+                AND NOT (
+                    e.event_key LIKE 'feedback:%'
+                    AND EXISTS (
+                        SELECT 1 FROM feedback uf
+                        WHERE uf.id = CAST(substr(e.event_key, 10) AS INTEGER)
+                          AND uf.undone_at IS NOT NULL
+                          AND e.event_key = 'feedback:' || uf.id
+                    )
+                )
                 AND julianday(e.occurred_at) > COALESCE(
                     (
                         SELECT MAX(restore_day)
@@ -69,6 +91,17 @@ def load_unacted_visible_impression_counts(
                             FROM recommendation_events r
                             WHERE r.candidate_id = i.candidate_id
                               AND r.event_type = 'restore'
+                              AND COALESCE(r.source, '') != 'ui_undo'
+                              AND COALESCE(r.event_key, '') NOT LIKE 'undo-feedback:%'
+                              AND NOT (
+                                  r.event_key LIKE 'feedback:%'
+                                  AND EXISTS (
+                                      SELECT 1 FROM feedback urf
+                                      WHERE urf.id = CAST(substr(r.event_key, 10) AS INTEGER)
+                                        AND urf.undone_at IS NOT NULL
+                                        AND r.event_key = 'feedback:' || urf.id
+                                  )
+                              )
                             UNION ALL
                             SELECT julianday(rf.created_at) AS restore_day
                             FROM feedback rf

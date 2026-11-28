@@ -656,17 +656,41 @@ export const actions: Actions = {
     }
     try {
       if (decisions.length === 1) {
-        await engine(`/api/recommendations/${decisions[0].id}/undo`, {
+        const payload = (await engine(`/api/recommendations/${decisions[0].id}/undo`, {
           method: "POST",
           body: JSON.stringify({ decision_id: decisions[0].decision_id }),
-        });
-        return { message: "Decision undone." };
+        })) as { id?: unknown; status?: unknown } | null;
+        const restoredId = Number(payload?.id);
+        const restoredStatus =
+          typeof payload?.status === "string" ? payload.status.trim() : "";
+        return {
+          message: "Decision undone.",
+          ...(Number.isInteger(restoredId) &&
+          restoredId > 0 &&
+          restoredStatus &&
+          restoredStatus !== "recommended"
+            ? { undone_items: [{ id: restoredId, status: restoredStatus }] }
+            : {}),
+        };
       }
-      await engine("/api/recommendations/bulk-undo", {
+      const payload = (await engine("/api/recommendations/bulk-undo", {
         method: "POST",
         body: JSON.stringify({ decisions }),
-      });
-      return { message: "Decisions undone." };
+      })) as { items?: Array<{ id?: unknown; status?: unknown }> } | null;
+      const undoneItems = Array.isArray(payload?.items)
+        ? payload.items
+            .map((item) => ({
+              id: Number(item?.id),
+              status: typeof item?.status === "string" ? item.status.trim() : "",
+            }))
+            .filter((item) => Number.isInteger(item.id) && item.id > 0 && item.status)
+        : [];
+      return {
+        message: "Decisions undone.",
+        ...(undoneItems.some((item) => item.status !== "recommended")
+          ? { undone_items: undoneItems }
+          : {}),
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }

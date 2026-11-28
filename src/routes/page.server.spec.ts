@@ -444,6 +444,60 @@ describe("page actions", () => {
     });
   });
 
+  it("includes undone_items when undoDecision restores a History or Shortlist status", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 126, status: "maybe_later" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            undone: 2,
+            items: [
+              { id: 126, status: "rejected" },
+              { id: 127, status: "saved" },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const singleBody = new FormData();
+    singleBody.set("id", "126");
+    singleBody.set("decision_id", "61");
+    const singleResult = await actions.undoDecision!({
+      request: new Request("http://afterword.test", { method: "POST", body: singleBody }),
+    } as never);
+    expect(singleResult).toEqual({
+      message: "Decision undone.",
+      undone_items: [{ id: 126, status: "maybe_later" }],
+    });
+
+    const bulkBody = new FormData();
+    bulkBody.append("id", "126");
+    bulkBody.append("decision_id", "62");
+    bulkBody.append("id", "127");
+    bulkBody.append("decision_id", "63");
+    const bulkResult = await actions.undoDecision!({
+      request: new Request("http://afterword.test", { method: "POST", body: bulkBody }),
+    } as never);
+    expect(bulkResult).toEqual({
+      message: "Decisions undone.",
+      undone_items: [
+        { id: 126, status: "rejected" },
+        { id: 127, status: "saved" },
+      ],
+    });
+  });
+
   it("routes multi-item Undo requests to bulk-undo and propagates 409 conflicts", async () => {
     const fetchMock = vi
       .fn()

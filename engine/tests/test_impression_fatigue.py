@@ -134,3 +134,97 @@ def test_load_unacted_visible_impression_counts_excludes_acted_and_old(tmp_path:
         assert counts == {10: 2}
     finally:
         con.close()
+
+
+def test_undo_compensation_and_undone_feedback_preserve_prior_impression_fatigue(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from datetime import timedelta
+    from fastapi.testclient import TestClient
+    from afterword_engine.database import transaction
+    from afterword_engine.main import app
+    from auth_helpers import authenticated_headers
+
+    db_path = tmp_path / "fatigue_undo.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+    headers = authenticated_headers()
+    base_now = datetime.now(timezone.utc)
+
+    with transaction() as con:
+        con.execute(
+            "INSERT OR IGNORE INTO sources(id, name, url, kind, enabled) "
+            "VALUES(999, 'List', 'https://example.com', 'rss', 1)"
+        )
+        cids: dict[str, int] = {}
+        for idx, key in enumerate(("save", "reject", "maybe_later", "legacy_undone"), start=201):
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, status, score, normalized_key) "
+                "VALUES(?, 999, ?, 'Author', 'recommended', 85.0, ?)",
+                (idx, f"Candidate {key}", f"candidate-{key}|author"),
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status) "
+                "VALUES(?, 'accepted')",
+                (idx,),
+            )
+            cids[key] = idx
+            for day_offset in range(8, 1, -1):
+                day_iso = (base_now - timedelta(days=day_offset)).strftime("%Y-%m-%dT12:00:00Z")
+                run_id = f"run-{idx}-{day_offset}"
+                con.execute(
+                    "INSERT OR IGNORE INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+                    "VALUES(?, 'default', '1', 4, ?)",
+                    (run_id, day_iso),
+                )
+                con.execute(
+                    "INSERT INTO recommendation_impressions(run_id, candidate_id, rank, score, propensity, presented_at, visible_at) "
+                    "VALUES(?, ?, 1, 85.0, 1.0, ?, ?)",
+                    (run_id, idx, day_iso, day_iso),
+                )
+
+        # Legacy undone maybe_later feedback row without a recommendation_events row
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status, created_at, undone_at) "
+            "VALUES(?, 'maybe_later', 'recommended', ?, ?)",
+            (
+                cids["legacy_undone"],
+                (base_now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                (base_now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            ),
+        )
+
+    with TestClient(app, headers=headers) as client:
+        for action_key in ("save", "reject", "maybe_later"):
+            cid = cids[action_key]
+            decided = client.post(
+                f"/api/recommendations/{cid}/feedback",
+                json={"action": action_key},
+            )
+            assert decided.status_code == 200
+            decision_id = decided.json()["decision_id"]
+            undone = client.post(
+                f"/api/recommendations/{cid}/undo",
+                json={"decision_id": decision_id},
+            )
+            assert undone.status_code == 200
+            assert undone.json() == {"id": cid, "status": "recommended"}
+
+    with transaction() as con:
+        counts = load_unacted_visible_impression_counts(
+            con,
+            window_days=21,
+            now=base_now + timedelta(minutes=5),
+        )
+        for key, cid in cids.items():
+            assert counts.get(cid) == 7, f"Expected 7 unacted visible days preserved for {key}, got {counts}"
+            ranked, diag = apply_impression_fatigue(
+                [{"id": cid, "status": "recommended", "score": 85.0}],
+                counts,
+                grace_days=3,
+                penalty_per_day=0.75,
+                max_penalty=4.5,
+            )
+            assert diag["max_penalty"] == 3.0
+            assert ranked[0]["fatigue_penalty"] == 3.0
+            assert ranked[0]["score"] == 82.0

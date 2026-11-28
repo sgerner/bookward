@@ -2444,3 +2444,155 @@ def test_storygraph_csv_import_attributes_dated_fractional_rating_outcomes(datab
     assert event["occurred_at"] == "2099/01/10"
     assert outcome["label"] == 1.0
     assert outcome["label_kind"] == "rating_positive"
+
+
+def test_undone_legacy_and_event_feedback_excluded_across_personalization_scoring_maintenance_and_reranker(
+    database,
+):
+    import asyncio
+    import json
+    import sqlite3
+    from afterword_engine.llm_reranker import build_rerank_prompt
+    from afterword_engine.maintenance import prune_stale_and_dismissed_embeddings
+    from afterword_engine.scoring import score_all
+
+    recommendations, run_id = tracked_recommendations()
+    undone_save_cid = recommendations[0]["id"]
+    undone_reject_cid = recommendations[1]["id"]
+    legacy_undone_save_cid = recommendations[2]["id"]
+    legacy_undone_reject_cid = recommendations[3]["id"]
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        s_dec = client.post(
+            f"/api/recommendations/{undone_save_cid}/feedback",
+            json={"action": "save", "run_id": run_id},
+        ).json()
+        assert client.post(
+            f"/api/recommendations/{undone_save_cid}/undo",
+            json={"decision_id": s_dec["decision_id"]},
+        ).status_code == 200
+
+        r_dec = client.post(
+            f"/api/recommendations/{undone_reject_cid}/feedback",
+            json={"action": "reject", "run_id": run_id},
+        ).json()
+        assert client.post(
+            f"/api/recommendations/{undone_reject_cid}/undo",
+            json={"decision_id": r_dec["decision_id"]},
+        ).status_code == 200
+
+    with transaction() as con:
+        # Legacy undone feedback rows without corresponding recommendation_events rows;
+        # mark legacy_undone_reject_cid as 'rejected' (e.g. system quality rejection) so
+        # score_all only embeds it if interaction_candidates selects it.
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status, undone_at) "
+            "VALUES(?, 'save', 'recommended', CURRENT_TIMESTAMP)",
+            (legacy_undone_save_cid,),
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status, undone_at) "
+            "VALUES(?, 'reject', 'recommended', CURRENT_TIMESTAMP)",
+            (legacy_undone_reject_cid,),
+        )
+        con.execute(
+            "UPDATE candidates SET status='rejected' WHERE id=?",
+            (legacy_undone_reject_cid,),
+        )
+        con.execute(
+            "DELETE FROM embeddings WHERE entity_type='candidate' AND entity_id=?",
+            (legacy_undone_reject_cid,),
+        )
+
+    events = load_interaction_events()
+    leaked_ids = {
+        undone_save_cid,
+        undone_reject_cid,
+        legacy_undone_save_cid,
+        legacy_undone_reject_cid,
+    }
+    assert not ({item["candidate_id"] for item in events} & leaked_ids)
+
+    _, learning = personalize_recommendations([], events)
+    assert learning["observed_books"] == 0
+
+    prompt_messages = build_rerank_prompt(
+        [],
+        [{"id": 999999, "title": "Probe Candidate", "author": "Probe Author", "score": 80.0}],
+        interaction_events=events,
+        top_k=10,
+    )
+    prompt_payload = json.loads(prompt_messages[1]["content"])
+    assert prompt_payload["recent_discovery_saved_books"] == []
+    assert prompt_payload["recent_discovery_rejected_books"] == []
+
+    # score_all must not select legacy_undone_reject_cid as an active interaction candidate
+    asyncio.run(score_all())
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM embeddings WHERE entity_type='candidate' AND entity_id=?",
+            (legacy_undone_reject_cid,),
+        )["count"]
+        == 0
+    )
+
+    # maintenance.prune_stale_and_dismissed_embeddings must not retain an embedding solely due to undone feedback
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO embeddings(entity_type, entity_id, backend, model, dimensions, content_hash, vector) "
+            "SELECT 'candidate', ?, backend, model, dimensions, content_hash, vector FROM embeddings LIMIT 1",
+            (legacy_undone_reject_cid,),
+        )
+    pruned = prune_stale_and_dismissed_embeddings()
+    assert pruned["removed_dismissed"] >= 1
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM embeddings WHERE entity_type='candidate' AND entity_id=?",
+            (legacy_undone_reject_cid,),
+        )["count"]
+        == 0
+    )
+
+    # Verify compatibility with audit_production_pipeline.py's minimal recommendation_events schema (no source column)
+    audit_con = sqlite3.connect(":memory:")
+    audit_con.row_factory = sqlite3.Row
+    try:
+        audit_con.executescript(
+            """
+            CREATE TABLE candidates (
+                id INTEGER PRIMARY KEY,
+                title TEXT,
+                author TEXT,
+                genres TEXT,
+                description TEXT,
+                release_date TEXT
+            );
+            CREATE TABLE feedback (
+                id INTEGER PRIMARY KEY,
+                candidate_id INTEGER,
+                action TEXT,
+                created_at TEXT,
+                previous_status TEXT,
+                undone_at TEXT
+            );
+            CREATE TABLE recommendation_events (
+                id INTEGER PRIMARY KEY,
+                event_key TEXT,
+                candidate_id INTEGER,
+                event_type TEXT,
+                value REAL,
+                occurred_at TEXT,
+                metadata TEXT
+            );
+            INSERT INTO candidates VALUES (1, 'Undone Legacy', 'Author A', '["Sci-Fi"]', 'Desc', '2026-01-01');
+            INSERT INTO candidates VALUES (2, 'Active Legacy', 'Author B', '["Sci-Fi"]', 'Desc', '2026-01-01');
+            INSERT INTO feedback VALUES (10, 1, 'save', '2026-10-01T00:00:00Z', 'recommended', '2026-10-01T00:05:00Z');
+            INSERT INTO feedback VALUES (11, 2, 'reject', '2026-10-02T00:00:00Z', 'recommended', NULL);
+            """
+        )
+        audit_events = load_interaction_events(audit_con)
+        assert [(item["candidate_id"], item["event_type"]) for item in audit_events] == [
+            (2, "reject")
+        ]
+    finally:
+        audit_con.close()
