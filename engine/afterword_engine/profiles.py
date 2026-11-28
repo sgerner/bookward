@@ -562,115 +562,133 @@ def create_account(username: str, password: str, display_name: str = "", role: s
     return account_by_id(account_id)
 
 
-def update_password(account_id: str, password: str, username: str | None = None) -> None:
+def _resolve_password_target(
+    con,
+    account_id: str,
+    *,
+    raw_username: str = "",
+    allow_enrollment: bool,
+) -> tuple[sqlite3.Row, str | None]:
+    current = con.execute(
+        "SELECT username,normalized_username,has_local_username,status FROM accounts WHERE id=?",
+        (account_id,),
+    ).fetchone()
+    if not current or current["status"] != "active":
+        raise LookupError("Account not found.")
+    if _row_has_local_username(current):
+        if raw_username and normalize_username(raw_username) != normalize_username(
+            current["username"]
+        ):
+            raise ValueError("Username cannot be changed once set.")
+        return current, None
+    if not allow_enrollment:
+        raise ValueError(
+            "SSO-only accounts must choose a local username before a password can be reset."
+        )
+    if not raw_username:
+        raise ValueError("Choose a username for local sign-in.")
+    return current, validate_username(raw_username)
+
+
+def _set_account_password(
+    account_id: str,
+    password: str,
+    *,
+    username: str | None = None,
+    must_change_password: bool,
+    allow_enrollment: bool,
+    password_change_only: bool,
+) -> None:
     if len(password) < 12 or len(password) > 1024:
         raise ValueError("Use a password between 12 and 1024 characters.")
     raw_username = username.strip() if username is not None else ""
     with auth_connect() as con:
-        current = con.execute(
-            "SELECT username,has_local_username,status FROM accounts WHERE id=?", (account_id,)
-        ).fetchone()
-        if not current or current["status"] != "active":
-            raise LookupError("Account not found.")
-        currently_local = _row_has_local_username(current)
-        if currently_local:
-            if raw_username and normalize_username(raw_username) != normalize_username(current["username"]):
-                raise ValueError("Username cannot be changed once set.")
-            claimed_username = ""
-        else:
-            if not raw_username:
-                raise ValueError("Choose a username for local sign-in.")
-            claimed_username = validate_username(raw_username)
+        _resolve_password_target(
+            con,
+            account_id,
+            raw_username=raw_username,
+            allow_enrollment=allow_enrollment,
+        )
     password_hash = PASSWORD_HASHER.hash(password)
+    must_change_flag = int(must_change_password)
     with auth_connect() as con:
         con.execute("BEGIN IMMEDIATE")
         try:
-            current = con.execute(
-                "SELECT username,normalized_username,has_local_username,status FROM accounts WHERE id=?",
-                (account_id,),
-            ).fetchone()
-            if not current or current["status"] != "active":
-                raise LookupError("Account not found.")
-            if _row_has_local_username(current):
-                if raw_username and normalize_username(raw_username) != normalize_username(current["username"]):
-                    raise ValueError("Username cannot be changed once set.")
+            current, claimed_username = _resolve_password_target(
+                con,
+                account_id,
+                raw_username=raw_username,
+                allow_enrollment=allow_enrollment,
+            )
+            if claimed_username is None:
                 con.execute(
-                    "UPDATE accounts SET password_hash=?,must_change_password=0,auth_version=auth_version+1,updated_at=CURRENT_TIMESTAMP "
+                    "UPDATE accounts SET password_hash=?,must_change_password=?,auth_version=auth_version+1,updated_at=CURRENT_TIMESTAMP "
                     "WHERE id=? AND status='active'",
-                    (password_hash, account_id),
+                    (password_hash, must_change_flag, account_id),
                 )
                 cleared_usernames = [current["normalized_username"]]
             else:
-                if not raw_username:
-                    raise ValueError("Choose a username for local sign-in.")
-                claimed_username = claimed_username or validate_username(raw_username)
                 claimed_normalized = normalize_username(claimed_username)
                 con.execute(
-                    "UPDATE accounts SET username=?,normalized_username=?,has_local_username=1,password_hash=?,must_change_password=0,auth_version=auth_version+1,updated_at=CURRENT_TIMESTAMP "
+                    "UPDATE accounts SET username=?,normalized_username=?,has_local_username=1,password_hash=?,must_change_password=?,auth_version=auth_version+1,updated_at=CURRENT_TIMESTAMP "
                     "WHERE id=? AND status='active'",
-                    (claimed_username, claimed_normalized, password_hash, account_id),
+                    (
+                        claimed_username,
+                        claimed_normalized,
+                        password_hash,
+                        must_change_flag,
+                        account_id,
+                    ),
                 )
-                cleared_usernames = list(dict.fromkeys([current["normalized_username"], claimed_normalized]))
+                cleared_usernames = list(
+                    dict.fromkeys([current["normalized_username"], claimed_normalized])
+                )
             con.execute(
                 "UPDATE auth_sessions SET revoked_at=CURRENT_TIMESTAMP WHERE account_id=? AND revoked_at IS NULL",
                 (account_id,),
             )
             for norm_username in cleared_usernames:
-                con.execute(
-                    "DELETE FROM login_attempts WHERE normalized_username=? AND ("
-                    "(remote_address>='session:' AND remote_address<'session;') OR "
-                    "(remote_address>='pwchange:' AND remote_address<'pwchange;')"
-                    ") AND succeeded=0",
-                    (norm_username,),
+                if password_change_only:
+                    con.execute(
+                        "DELETE FROM login_attempts WHERE normalized_username=? AND ("
+                        "(remote_address>='session:' AND remote_address<'session;') OR "
+                        "(remote_address>='pwchange:' AND remote_address<'pwchange;')"
+                        ") AND succeeded=0",
+                        (norm_username,),
+                    )
+                else:
+                    con.execute(
+                        "DELETE FROM login_attempts WHERE normalized_username=? AND succeeded=0",
+                        (norm_username,),
+                    )
+                _clear_account_lockout_notices(
+                    con, norm_username, password_change_only=password_change_only
                 )
-                _clear_account_lockout_notices(con, norm_username, password_change_only=True)
         except Exception:
             con.rollback()
             raise
     invalidate_auth_caches(account_id=account_id)
+
+
+def update_password(account_id: str, password: str, username: str | None = None) -> None:
+    _set_account_password(
+        account_id,
+        password,
+        username=username,
+        must_change_password=False,
+        allow_enrollment=True,
+        password_change_only=True,
+    )
 
 
 def reset_password(account_id: str, password: str) -> None:
-    if len(password) < 12 or len(password) > 1024:
-        raise ValueError("Use a password between 12 and 1024 characters.")
-    with auth_connect() as con:
-        target = con.execute(
-            "SELECT username,has_local_username,status FROM accounts WHERE id=?", (account_id,)
-        ).fetchone()
-        if not target or target["status"] != "active":
-            raise LookupError("Account not found.")
-        if not _row_has_local_username(target):
-            raise ValueError("SSO-only accounts must choose a local username before a password can be reset.")
-    password_hash = PASSWORD_HASHER.hash(password)
-    with auth_connect() as con:
-        con.execute("BEGIN IMMEDIATE")
-        try:
-            target = con.execute(
-                "SELECT username,normalized_username,has_local_username,status FROM accounts WHERE id=?",
-                (account_id,),
-            ).fetchone()
-            if not target or target["status"] != "active":
-                raise LookupError("Account not found.")
-            if not _row_has_local_username(target):
-                raise ValueError("SSO-only accounts must choose a local username before a password can be reset.")
-            con.execute(
-                "UPDATE accounts SET password_hash=?,must_change_password=1,auth_version=auth_version+1,updated_at=CURRENT_TIMESTAMP "
-                "WHERE id=? AND status='active'",
-                (password_hash, account_id),
-            )
-            con.execute(
-                "UPDATE auth_sessions SET revoked_at=CURRENT_TIMESTAMP WHERE account_id=? AND revoked_at IS NULL",
-                (account_id,),
-            )
-            con.execute(
-                "DELETE FROM login_attempts WHERE normalized_username=? AND succeeded=0",
-                (target["normalized_username"],),
-            )
-            _clear_account_lockout_notices(con, target["normalized_username"])
-        except Exception:
-            con.rollback()
-            raise
-    invalidate_auth_caches(account_id=account_id)
+    _set_account_password(
+        account_id,
+        password,
+        must_change_password=True,
+        allow_enrollment=False,
+        password_change_only=False,
+    )
 
 
 def _account(row) -> dict:

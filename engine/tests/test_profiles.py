@@ -4834,3 +4834,195 @@ def test_admin_password_reset_blocks_sso_only_accounts_and_rejects_reserved_user
 
     reloaded = profiles.account_by_id(sso_reader["id"])
     assert reloaded["must_change_password"] is False
+
+
+def test_update_password_clears_session_and_pwchange_lockouts_for_surrogate_and_claimed_usernames_while_keeping_ip_lockouts(
+    identity_store,
+):
+    from datetime import timedelta
+
+    sso_reader = profiles.create_oidc_account(
+        "https://identity.example",
+        "lockout-enroll-subject",
+        "lockout-enroll@example.test",
+        "Lockout Enroll Reader",
+    )
+    surrogate_norm = sso_reader["username"]
+    claimed_display = "Claimed-Lockout-Reader"
+    claimed_norm = profiles.normalize_username(claimed_display)
+
+    enrolled_cred = f"enroll-{uuid.uuid4().hex}"
+    rotated_cred = f"rotate-{uuid.uuid4().hex}"
+    admin_cred = f"admin-{uuid.uuid4().hex}"
+
+    session_bucket = "session:enrollsessiondigest"
+    pwchange_bucket = "pwchange:203.0.113.88"
+    ip_bucket = "203.0.113.88"
+
+    now_dt = profiles.utc_now()
+    now_iso = profiles.iso(now_dt)
+    unlock_iso = profiles.iso(now_dt + timedelta(minutes=15))
+
+    with profiles.auth_connect() as con:
+        for norm_name in (surrogate_norm, claimed_norm):
+            for bucket in (session_bucket, pwchange_bucket, ip_bucket):
+                for _ in range(profiles.LOGIN_FAILURE_LIMIT):
+                    con.execute(
+                        "INSERT INTO login_attempts(normalized_username,remote_address,succeeded,attempted_at) "
+                        "VALUES(?,?,0,?)",
+                        (norm_name, bucket, now_iso),
+                    )
+                con.execute(
+                    "INSERT INTO auth_meta(key,value) VALUES(?,?)",
+                    (profiles._lockout_notice_key(norm_name, bucket), unlock_iso),
+                )
+
+    profiles.update_password(sso_reader["id"], enrolled_cred, username=claimed_display)
+
+    def count_failed(con, norm_name: str, bucket: str) -> int:
+        return con.execute(
+            "SELECT COUNT(*) FROM login_attempts WHERE normalized_username=? AND remote_address=? AND succeeded=0",
+            (norm_name, bucket),
+        ).fetchone()[0]
+
+    def has_notice(con, norm_name: str, bucket: str) -> bool:
+        return (
+            con.execute(
+                "SELECT 1 FROM auth_meta WHERE key=?",
+                (profiles._lockout_notice_key(norm_name, bucket),),
+            ).fetchone()
+            is not None
+        )
+
+    with profiles.auth_connect() as con:
+        for norm_name in (surrogate_norm, claimed_norm):
+            assert count_failed(con, norm_name, session_bucket) == 0
+            assert count_failed(con, norm_name, pwchange_bucket) == 0
+            assert has_notice(con, norm_name, session_bucket) is False
+            assert has_notice(con, norm_name, pwchange_bucket) is False
+            assert count_failed(con, norm_name, ip_bucket) == profiles.LOGIN_FAILURE_LIMIT
+            assert has_notice(con, norm_name, ip_bucket) is True
+
+    # IP login lockout remains active on the claimed username, while session/pwchange verification succeeds.
+    with pytest.raises(profiles.LoginRateLimitError):
+        profiles.authenticate_local(claimed_display, enrolled_cred, ip_bucket)
+    verified = profiles.authenticate_local(
+        claimed_display,
+        enrolled_cred,
+        session_bucket,
+        scope="session",
+        client_address=ip_bucket,
+    )
+    assert verified is not None
+    assert verified["id"] == sso_reader["id"]
+    assert profiles.authenticate_local(claimed_display, enrolled_cred, "198.51.100.77") is not None
+
+    # Re-lock session and pwchange buckets on the local username, then rotate password again.
+    rotate_session_bucket = "session:rotatesessiondigest"
+    for _ in range(profiles.LOGIN_FAILURE_LIMIT):
+        assert (
+            profiles.authenticate_local(
+                claimed_display,
+                WRONG_PASSWORD,
+                rotate_session_bucket,
+                scope="session",
+                client_address=ip_bucket,
+            )
+            is None
+        )
+    with pytest.raises(profiles.LoginRateLimitError):
+        profiles.authenticate_local(
+            claimed_display,
+            enrolled_cred,
+            rotate_session_bucket,
+            scope="session",
+            client_address=ip_bucket,
+        )
+
+    profiles.update_password(sso_reader["id"], rotated_cred)
+
+    with profiles.auth_connect() as con:
+        assert count_failed(con, claimed_norm, rotate_session_bucket) == 0
+        assert count_failed(con, claimed_norm, pwchange_bucket) == 0
+        assert has_notice(con, claimed_norm, rotate_session_bucket) is False
+        assert has_notice(con, claimed_norm, pwchange_bucket) is False
+        assert count_failed(con, claimed_norm, ip_bucket) == profiles.LOGIN_FAILURE_LIMIT
+        assert has_notice(con, claimed_norm, ip_bucket) is True
+
+    with pytest.raises(profiles.LoginRateLimitError):
+        profiles.authenticate_local(claimed_display, rotated_cred, ip_bucket)
+
+    # Admin password reset clears the remaining IP lockout too.
+    profiles.reset_password(sso_reader["id"], admin_cred)
+    with profiles.auth_connect() as con:
+        assert count_failed(con, claimed_norm, ip_bucket) == 0
+        assert has_notice(con, claimed_norm, ip_bucket) is False
+    reset_authenticated = profiles.authenticate_local(claimed_display, admin_cred, ip_bucket)
+    assert reset_authenticated is not None
+    assert reset_authenticated["must_change_password"] is True
+
+
+def test_password_update_and_reset_deactivation_during_hashing_rolls_back(
+    identity_store, monkeypatch
+):
+    initial_cred = f"init-{uuid.uuid4().hex}"
+    next_cred = f"next-{uuid.uuid4().hex}"
+    reader = profiles.create_account("race-deactivate-reader", initial_cred)
+    active_session, _ = profiles.create_session(reader["id"])
+    api_tok = profiles.create_profile_api_token(reader["profile_id"], "Race Token")["token"]
+    assert profiles.authenticate_api_token(api_tok) is not None
+    assert profiles.has_cached_api_token(api_tok) is True
+
+    with profiles.auth_connect() as con:
+        before = con.execute(
+            "SELECT password_hash, auth_version FROM accounts WHERE id=?",
+            (reader["id"],),
+        ).fetchone()
+
+    class DeactivatingHasher:
+        def hash(self, raw_value: str) -> str:
+            with profiles.auth_connect() as con:
+                con.execute(
+                    "UPDATE accounts SET status='disabled' WHERE id=?",
+                    (reader["id"],),
+                )
+            return f"custom-hash:{raw_value}"
+
+    monkeypatch.setattr(profiles, "PASSWORD_HASHER", DeactivatingHasher())
+
+    with pytest.raises(LookupError, match="Account not found"):
+        profiles.update_password(reader["id"], next_cred)
+    assert profiles.has_cached_api_token(api_tok) is True
+
+    with profiles.auth_connect() as con:
+        mid = con.execute(
+            "SELECT password_hash, auth_version FROM accounts WHERE id=?",
+            (reader["id"],),
+        ).fetchone()
+        revoked = con.execute(
+            "SELECT revoked_at FROM auth_sessions WHERE account_id=?",
+            (reader["id"],),
+        ).fetchone()["revoked_at"]
+        assert mid["password_hash"] == before["password_hash"]
+        assert mid["auth_version"] == before["auth_version"]
+        assert revoked is None
+        con.execute("UPDATE accounts SET status='active' WHERE id=?", (reader["id"],))
+
+    with pytest.raises(LookupError, match="Account not found"):
+        profiles.reset_password(reader["id"], next_cred)
+    assert profiles.has_cached_api_token(api_tok) is True
+
+    with profiles.auth_connect() as con:
+        after = con.execute(
+            "SELECT password_hash, auth_version FROM accounts WHERE id=?",
+            (reader["id"],),
+        ).fetchone()
+        revoked_after = con.execute(
+            "SELECT revoked_at FROM auth_sessions WHERE account_id=?",
+            (reader["id"],),
+        ).fetchone()["revoked_at"]
+    assert after["password_hash"] == before["password_hash"]
+    assert after["auth_version"] == before["auth_version"]
+    assert revoked_after is None
+    assert active_session
+
