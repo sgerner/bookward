@@ -23,10 +23,6 @@ dependencies = [
 local-model = ["sentence-transformers==6.3.0"]
 dev = ["pytest==9.2.0", "respx==0.23.1"]
 
-[tool.uv]
-# FastEmbed currently caps Pillow below 13.0.0; this engine uses TextEmbedding only.
-override-dependencies = ["pillow==13.0.0"]
-
 [dependency-groups]
 build = ["hatchling==1.33.0"]
 

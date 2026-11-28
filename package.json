@@ -37,8 +37,5 @@
 		"vite": "8.3.8",
 		"vitest": "^5.1.1"
 	},
-	"overrides": {
-		"cookie": "2.0.1"
-	},
 	"allowScripts": {}
 }
