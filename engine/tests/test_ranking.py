@@ -45,7 +45,7 @@ def test_batching_and_duplicate_reads_are_deterministic():
     second = rank_candidates(reads, [[1, 0], [1, 0]], candidates, vectors)
     assert [(x["id"], x["score"]) for x in first] == [(x["id"], x["score"]) for x in second]
     assert len(first) == 80
-    single = rank_candidates([reads[1]], [[1, 0]], candidates, vectors)
+    single = rank_candidates([reads[0]], [[1, 0]], candidates, vectors)
     assert [r["score"] for r in first] == [r["score"] for r in single]
 
 
@@ -415,4 +415,131 @@ def test_format_recommendation_item_normalizes_legacy_explanations():
         "Raised using books you shortlisted, added to Librarr, or rated highly (author Ian McDonald, subject Sci-Fi & Fantasy)",
         "Lowered after appearing on several recent days without a decision",
     ]
+
+
+def test_duplicate_and_variant_reads_keep_most_recent_rated_entry_and_keep_sequels_distinct():
+    older_paperback = {
+        "id": 1,
+        "title": "This Is How You Lose the Time War",
+        "author": "Amal El-Mohtar",
+        "additional_authors": "Max Gladstone",
+        "rating": 1,
+        "read_at": "2020-05-01",
+    }
+    newer_subtitled = {
+        "id": 2,
+        "title": "This Is How You Lose the Time War: The Letters of Red and Blue",
+        "author": "Max Gladstone & Amal El-Mohtar",
+        "rating": 5,
+        "read_at": "2026-04-10",
+    }
+    candidate = book(10, "Near Time War", "Another Author")
+    with_variants = rank_candidates(
+        [older_paperback, newer_subtitled],
+        [[1.0, 0.0], [1.0, 0.0]],
+        [candidate],
+        [[1.0, 0.0]],
+    )
+    only_latest = rank_candidates(
+        [newer_subtitled],
+        [[1.0, 0.0]],
+        [candidate],
+        [[1.0, 0.0]],
+    )
+    assert with_variants[0]["score"] == only_latest[0]["score"]
+    assert with_variants[0]["score"] > 90.0
+
+    # Even if the newer read has a lower row ID than a later archival import,
+    # explicit read_at recency wins.
+    newer_lower_id = {
+        "id": 5,
+        "title": "Piranesi",
+        "author": "Susanna Clarke",
+        "rating": 1,
+        "read_at": "2026-06-01",
+        "isbn": "9781635575637",
+    }
+    older_higher_id = {
+        "id": 9,
+        "title": "Piranesi (Unabridged)",
+        "author": "Susanna Clarke",
+        "rating": 5,
+        "read_at": "2021-01-15",
+        "isbn": "9781526622426",
+    }
+    chronological = rank_candidates(
+        [newer_lower_id, older_higher_id],
+        [[1.0, 0.0], [1.0, 0.0]],
+        [candidate],
+        [[1.0, 0.0]],
+    )
+    expected_latest = rank_candidates(
+        [newer_lower_id],
+        [[1.0, 0.0]],
+        [candidate],
+        [[1.0, 0.0]],
+    )
+    assert chronological[0]["score"] == expected_latest[0]["score"]
+
+    # Leave-one-out excludes variant editions so a read's own rating does not leak.
+    neighbor = {
+        "id": 3,
+        "title": "Independent Neighbor",
+        "author": "Third Author",
+        "rating": 3,
+        "read_at": "2025-01-01",
+    }
+    loo_variant = rank_candidates(
+        [newer_subtitled, neighbor],
+        [[1.0, 0.0], [0.0, 1.0]],
+        [
+            {
+                "id": -1,
+                "title": "This Is How You Lose the Time War",
+                "author": "Amal El-Mohtar, Max Gladstone",
+            }
+        ],
+        [[1.0, 0.0]],
+        exclude_candidate_identity=True,
+    )
+    loo_explicit = rank_candidates(
+        [neighbor],
+        [[0.0, 1.0]],
+        [
+            {
+                "id": -1,
+                "title": "This Is How You Lose the Time War",
+                "author": "Amal El-Mohtar, Max Gladstone",
+            }
+        ],
+        [[1.0, 0.0]],
+    )
+    assert loo_variant[0]["score"] == loo_explicit[0]["score"]
+
+    # Sequels, omnibuses, and solo-authored subtitled adaptations remain distinct works.
+    distinct_reads = [
+        {"id": 1, "title": "Dune", "author": "Frank Herbert", "rating": 5},
+        {"id": 2, "title": "Dune Messiah", "author": "Frank Herbert", "rating": 1},
+        {"id": 3, "title": "Dune / Dune Messiah", "author": "Frank Herbert", "rating": 1},
+        {
+            "id": 4,
+            "title": "This Is How You Lose the Time War",
+            "author": "Amal El-Mohtar",
+            "additional_authors": "Max Gladstone",
+            "rating": 5,
+        },
+        {
+            "id": 5,
+            "title": "This Is How You Lose the Time War: The Stage Adaptation",
+            "author": "Amal El-Mohtar",
+            "rating": 1,
+        },
+    ]
+    ranked_distinct = rank_candidates(
+        distinct_reads,
+        [[1.0, 0.0]] * len(distinct_reads),
+        [{"id": 99, "title": "New Sci-Fi", "author": "Frank Herbert"}],
+        [[1.0, 0.0]],
+    )[0]
+    assert any("mixed ratings" in reason for reason in ranked_distinct["explanation"])
 

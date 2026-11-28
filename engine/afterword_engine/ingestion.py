@@ -8,6 +8,7 @@ import ipaddress
 import json
 import re
 import math
+import sqlite3
 import unicodedata
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -41,9 +42,12 @@ from .database import (
     upsert_candidate_source,
 )
 from .identity import (
+    BookRowIdentityMatcher,
+    _isbn_match_keys,
     book_author_identity_key,
     book_author_identity_keys,
     book_catalog_title_identity_key,
+    book_identity,
     book_identity_match_keys,
     book_openlibrary_work_id,
     book_row_author_identity_keys,
@@ -59,7 +63,7 @@ from .http_bounds import (
     validate_response_headers,
 )
 from .isbn import canonical_isbn, isbn_parts, isbn_parts_from_source
-from .read_dates import read_day
+from .read_dates import read_day, read_recency_key
 from .security import (
     BLOCKED_HOSTS,
     redact_url,
@@ -818,6 +822,14 @@ def _storygraph_primary_author(value) -> str:
     return primary[:300]
 
 
+def _storygraph_additional_authors(value) -> str:
+    parts = [part.strip() for part in str(value or "").split(",") if part.strip()]
+    if len(parts) <= 1:
+        return ""
+    start = 2 if parts[1].casefold() in _STORYGRAPH_AUTHOR_SUFFIXES else 1
+    return ", ".join(parts[start:])[:500]
+
+
 def _storygraph_isbn(value) -> str | None:
     cleaned = str(value or "").strip().strip('="').strip()
     if not cleaned or not _STORYGRAPH_ISBN_CANDIDATE_RE.fullmatch(cleaned):
@@ -892,7 +904,7 @@ def import_csv(content: bytes) -> dict[str, int | str]:
             title = str(source_row.get("Title") or "").strip()[:500]
             if source == "storygraph_csv":
                 author = _storygraph_primary_author(source_row.get("Authors"))
-                additional_authors = ""
+                additional_authors = _storygraph_additional_authors(source_row.get("Authors"))
                 shelf = str(source_row.get("Read Status") or "").strip().lower()
                 isbn = _storygraph_isbn(source_row.get("ISBN/UID"))
                 rating_raw = str(source_row.get("Star Rating") or "").strip()
@@ -959,6 +971,7 @@ def import_csv(content: bytes) -> dict[str, int | str]:
             con.execute(
                 "DELETE FROM goodreads_shelf_items WHERE source IN ('goodreads_csv', 'legacy')"
             )
+        read_reconciler = ExistingReadReconciler(con) if count > 0 else None
         for kind, values in batches:
             if kind == "shelf":
                 con.executemany(
@@ -978,26 +991,23 @@ def import_csv(content: bytes) -> dict[str, int | str]:
             # Shelf-to-read promotion intentionally preserves prior scoring batches
             # and serving runs so `attribute_read_outcomes()` can link this completed
             # read to preceding impressions while the book remains in `reads`.
-            con.executemany(
-                "DELETE FROM goodreads_shelf_items WHERE title=? AND author=?",
-                ((item[0], item[1]) for item in values),
-            )
-            con.executemany(
-                "INSERT INTO reads("
-                "title,author,additional_authors,rating,read_at,isbn,source"
-                ") VALUES(?,?,?,?,?,?,?) "
-                "ON CONFLICT(title,author) DO UPDATE SET "
-                "additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), "
-                "reads.additional_authors),"
-                "rating=excluded.rating,read_at=COALESCE(excluded.read_at,reads.read_at),"
-                "openlibrary_work_id=CASE WHEN excluded.isbn IS NOT NULL "
-                "AND excluded.isbn IS NOT reads.isbn THEN '' ELSE reads.openlibrary_work_id END,"
-                "openlibrary_lookup_attempted_at=CASE WHEN excluded.isbn IS NOT NULL "
-                "AND excluded.isbn IS NOT reads.isbn THEN NULL "
-                "ELSE reads.openlibrary_lookup_attempted_at END,"
-                "isbn=COALESCE(excluded.isbn,reads.isbn)",
-                values,
-            )
+            incoming_items = [
+                {
+                    "title": item[0],
+                    "author": item[1],
+                    "additional_authors": item[2],
+                    "rating": item[3],
+                    "read_at": item[4],
+                    "isbn": item[5],
+                    "source": item[6],
+                }
+                for item in values
+            ]
+            delete_matching_goodreads_shelf_items_in_connection(con, incoming_items)
+            assert read_reconciler is not None
+            read_reconciler.upsert_import_batch(values)
+        if read_reconciler is not None:
+            read_reconciler.reconcile_shortlist()
         if previous_shelf_rows:
             purge_deleted_shelf_evidence(con, previous_shelf_rows)
         # Importing a history is also the point at which naturally supplied
@@ -1342,6 +1352,261 @@ def read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
         )
         projected.append(item)
     return projected
+
+
+def load_verified_read_metadata_rows_in_connection(con) -> list[dict]:
+    """Return verified ``read_metadata`` rows when the table exists."""
+
+    try:
+        return [
+            dict(item)
+            for item in con.execute(
+                "SELECT read_id,verified_work_id,identity_provider,"
+                "identity_provider_id,identity_hash "
+                "FROM read_metadata WHERE verified_work_id!=''"
+            ).fetchall()
+        ]
+    except sqlite3.OperationalError as exc:
+        if "no such table: read_metadata" not in str(exc).casefold():
+            raise
+        return []
+
+
+def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
+    """Transition all shortlisted (`saved` / `imported`) candidates matching ``items`` to `read`."""
+
+    rows_list = [dict(item) for item in items if item]
+    if not rows_list:
+        return []
+    matcher = BookRowIdentityMatcher(rows_list)
+    shortlisted = [
+        dict(row)
+        for row in con.execute(
+            "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,"
+            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
+            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,"
+            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider_id ELSE '' END AS quality_provider_id,"
+            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,"
+            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10 "
+            "FROM candidates c "
+            "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+            "WHERE c.status IN ('saved','imported')"
+        ).fetchall()
+    ]
+    matched_ids = [
+        int(candidate["id"])
+        for candidate in shortlisted
+        if matcher.matches(candidate)
+    ]
+    for start in range(0, len(matched_ids), 400):
+        chunk = matched_ids[start : start + 400]
+        placeholders = ",".join("?" for _ in chunk)
+        con.execute(
+            f"UPDATE candidates SET status='read',updated_at=CURRENT_TIMESTAMP WHERE id IN ({placeholders})",
+            chunk,
+        )
+    return matched_ids
+
+
+def delete_matching_goodreads_shelf_items_in_connection(con, items) -> None:
+    """Remove Goodreads/StoryGraph shelf rows promoted to completed reads."""
+
+    rows_list = [dict(item) for item in items if item]
+    if not rows_list:
+        return
+    con.executemany(
+        "DELETE FROM goodreads_shelf_items WHERE title=? AND author=?",
+        ((str(item.get("title") or ""), str(item.get("author") or "")) for item in rows_list),
+    )
+
+
+class ExistingReadReconciler:
+    """Variant-aware ``reads`` lookup and batch upsert helper inside a transaction."""
+
+    def __init__(self, con):
+        self.con = con
+        raw_reads = [
+            dict(item)
+            for item in con.execute(
+                "SELECT * FROM reads WHERE source!='demo' ORDER BY id"
+            ).fetchall()
+        ]
+        self._metadata_rows = load_verified_read_metadata_rows_in_connection(con)
+        self.items = read_identity_rows_with_current_verified_work_ids(
+            raw_reads, self._metadata_rows
+        )
+        self._by_exact_pair: dict[tuple[str, str], int] = {
+            (str(item["title"]), str(item["author"])): idx
+            for idx, item in enumerate(self.items)
+        }
+        self._matcher = BookRowIdentityMatcher(self.items)
+        self._batch_pos = 0
+        self._batch_recency_by_read_id: dict[int, tuple[int, float, str, int]] = {}
+        self._touched_items: list[dict] = []
+
+    def _project_row(self, row_dict: dict) -> dict:
+        return read_identity_rows_with_current_verified_work_ids(
+            [row_dict], self._metadata_rows
+        )[0]
+
+    def find_match(self, query_item: dict) -> tuple[dict | None, int | None, bool]:
+        pair = (
+            str(query_item.get("title") or ""),
+            str(query_item.get("author") or ""),
+        )
+        exact_idx = self._by_exact_pair.get(pair)
+        if exact_idx is not None:
+            return self.items[exact_idx], exact_idx, True
+        indices = self._matcher.matching_indices(query_item)
+        if not indices:
+            return None, None, False
+        exact_identity = book_identity(
+            query_item.get("title", ""), query_item.get("author", "")
+        )
+        query_isbns = _isbn_match_keys(query_item)
+
+        def _rank(idx: int):
+            row_item = self.items[idx]
+            return (
+                1
+                if book_identity(row_item.get("title", ""), row_item.get("author", ""))
+                == exact_identity
+                else 0,
+                1 if bool(query_isbns and (_isbn_match_keys(row_item) & query_isbns)) else 0,
+                read_recency_key(row_item),
+            )
+
+        best_idx = max(indices, key=_rank)
+        return self.items[best_idx], best_idx, False
+
+    def upsert_import_batch(self, values: list[tuple]) -> None:
+        for title, author, additional_authors, rating, read_at, isbn, source in values:
+            self._batch_pos += 1
+            incoming = {
+                "title": title,
+                "author": author,
+                "additional_authors": additional_authors or "",
+                "rating": rating,
+                "read_at": read_at,
+                "isbn": isbn,
+                "source": source,
+            }
+            self._touched_items.append(incoming)
+            incoming_recency = read_recency_key(
+                incoming, fallback_order=self._batch_pos
+            )
+            matched, match_idx, is_exact_pair = self.find_match(incoming)
+            if matched is None:
+                cursor = self.con.execute(
+                    "INSERT INTO reads("
+                    "title,author,additional_authors,rating,read_at,isbn,source"
+                    ") VALUES(?,?,?,?,?,?,?)",
+                    (
+                        title,
+                        author,
+                        additional_authors or "",
+                        rating,
+                        read_at,
+                        isbn,
+                        source,
+                    ),
+                )
+                inserted = dict(
+                    self.con.execute(
+                        "SELECT * FROM reads WHERE id=?", (cursor.lastrowid,)
+                    ).fetchone()
+                )
+                projected = self._project_row(inserted)
+                idx = self._matcher.add(projected)
+                self.items.append(projected)
+                self._by_exact_pair[
+                    (str(inserted["title"]), str(inserted["author"]))
+                ] = idx
+                self._batch_recency_by_read_id[int(inserted["id"])] = incoming_recency
+                continue
+
+            assert match_idx is not None
+            read_id = int(matched["id"])
+            prior_batch_recency = self._batch_recency_by_read_id.get(read_id)
+            inc_add = str(additional_authors or "").strip()
+            target_additional = (
+                inc_add if inc_add else str(matched.get("additional_authors") or "")
+            )
+            incoming_day = read_day(read_at)
+            existing_day = read_day(matched.get("read_at"))
+            older_than_prior_batch = (
+                prior_batch_recency is not None
+                and incoming_recency < prior_batch_recency
+            )
+            older_dated_variant = (
+                not is_exact_pair
+                and incoming_day is not None
+                and existing_day is not None
+                and incoming_day < existing_day
+            )
+            if older_than_prior_batch or older_dated_variant:
+                target_rating = matched.get("rating")
+                target_read_at = matched.get("read_at")
+            else:
+                target_rating = rating
+                target_read_at = (
+                    read_at if read_at is not None else matched.get("read_at")
+                )
+                self._batch_recency_by_read_id[read_id] = (
+                    max(prior_batch_recency, incoming_recency)
+                    if prior_batch_recency is not None
+                    else incoming_recency
+                )
+
+            if is_exact_pair:
+                old_isbn = matched.get("isbn")
+                isbn_changed = isbn is not None and isbn != old_isbn
+                target_isbn = isbn if isbn is not None else old_isbn
+                target_work_id = (
+                    "" if isbn_changed else str(matched.get("openlibrary_work_id") or "")
+                )
+                target_lookup_at = (
+                    None
+                    if isbn_changed
+                    else matched.get("openlibrary_lookup_attempted_at")
+                )
+            else:
+                target_isbn = matched.get("isbn") or isbn
+                target_work_id = str(matched.get("openlibrary_work_id") or "")
+                target_lookup_at = matched.get("openlibrary_lookup_attempted_at")
+
+            self.con.execute(
+                "UPDATE reads SET additional_authors=?,rating=?,read_at=?,"
+                "openlibrary_work_id=?,openlibrary_lookup_attempted_at=?,isbn=? "
+                "WHERE id=?",
+                (
+                    target_additional,
+                    target_rating,
+                    target_read_at,
+                    target_work_id,
+                    target_lookup_at,
+                    target_isbn,
+                    read_id,
+                ),
+            )
+            updated = dict(
+                self.con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
+            )
+            projected = self._project_row(updated)
+            self.items[match_idx] = projected
+            self._matcher.update(match_idx, projected)
+            if read_id not in self._batch_recency_by_read_id:
+                self._batch_recency_by_read_id[read_id] = read_recency_key(updated)
+
+    def reconcile_shortlist(self) -> list[int]:
+        touched_reads = [
+            item
+            for item in self.items
+            if int(item["id"]) in self._batch_recency_by_read_id
+        ]
+        return transition_matching_shortlist_candidates_to_read(
+            self.con, [*touched_reads, *self._touched_items]
+        )
 
 
 def _returned_identifiers_match_read(returned, wanted13, wanted10):
@@ -2540,23 +2805,27 @@ async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None
         # serving runs so `attribute_read_outcomes()` can attach outcomes to earlier
         # exposures while the book remains in `reads`.
         if read_rows:
-            con.executemany(
-                "DELETE FROM goodreads_shelf_items WHERE title=? AND author=?",
-                ((item[0], item[1]) for item in read_rows),
+            incoming_rss_items = [
+                {
+                    "title": item[0],
+                    "author": item[1],
+                    "additional_authors": "",
+                    "rating": item[2],
+                    "read_at": item[3],
+                    "isbn": item[4],
+                    "source": "goodreads_rss",
+                }
+                for item in read_rows
+            ]
+            delete_matching_goodreads_shelf_items_in_connection(con, incoming_rss_items)
+            rss_reconciler = ExistingReadReconciler(con)
+            rss_reconciler.upsert_import_batch(
+                [
+                    (item[0], item[1], "", item[2], item[3], item[4], "goodreads_rss")
+                    for item in read_rows
+                ]
             )
-        con.executemany(
-            "INSERT INTO reads(title,author,rating,read_at,isbn,source) "
-            "VALUES(?,?,?,?,?,'goodreads_rss') "
-            "ON CONFLICT(title,author) DO UPDATE SET "
-            "rating=excluded.rating,read_at=COALESCE(excluded.read_at,reads.read_at),"
-            "openlibrary_work_id=CASE WHEN excluded.isbn IS NOT NULL "
-            "AND excluded.isbn IS NOT reads.isbn THEN '' ELSE reads.openlibrary_work_id END,"
-            "openlibrary_lookup_attempted_at=CASE WHEN excluded.isbn IS NOT NULL "
-            "AND excluded.isbn IS NOT reads.isbn THEN NULL "
-            "ELSE reads.openlibrary_lookup_attempted_at END,"
-            "isbn=COALESCE(excluded.isbn,reads.isbn)",
-            read_rows,
-        )
+            rss_reconciler.reconcile_shortlist()
         attribute_read_outcomes(con)
     return count
 

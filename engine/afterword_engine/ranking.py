@@ -6,8 +6,8 @@ from typing import Any
 
 import numpy as np
 
-from .identity import book_author_identity_key, book_identity
-from .read_dates import read_day as _read_day
+from .identity import BookRowIdentityMatcher, book_author_identity_key, book_identity
+from .read_dates import _parse_read_datetime, read_day as _read_day
 from .subjects import normalize_subjects, resolve_subject_label, subject_display_map
 
 
@@ -217,6 +217,22 @@ def _metadata_confidence(candidate: dict[str, Any]) -> float:
     )
 
 
+def _ranked_read_recency_key(
+    read: dict[str, Any],
+    *,
+    position: int = 0,
+) -> tuple[int, float, str, int]:
+    raw_read_at = str(read.get("read_at") or "").strip()
+    has_read_at = 1 if raw_read_at else 0
+    parsed = _parse_read_datetime(raw_read_at) if has_read_at else None
+    timestamp = parsed.timestamp() if parsed is not None else 0.0
+    try:
+        read_id = int(read.get("id") or 0)
+    except (TypeError, ValueError):
+        read_id = 0
+    return (has_read_at, timestamp, raw_read_at, read_id if read_id else position)
+
+
 def rank_candidates(
     reads: Sequence[dict[str, Any]],
     read_vectors: Sequence[Sequence[float]],
@@ -230,9 +246,9 @@ def rank_candidates(
 
     The returned rows contain the original candidate fields plus ``score`` and
     ``explanation``. Duplicate read identities are deterministically reduced to
-    the lowest read id, which keeps repeated imports from overweighting history.
-    ``exclude_candidate_identity`` supports leave-one-out scoring for books that
-    are already in the read history.
+    the most recent rated entry, which keeps repeated imports from overweighting
+    history while reflecting updated ratings. ``exclude_candidate_identity``
+    supports leave-one-out scoring for books that are already in the read history.
     """
     if len(reads) != len(read_vectors) or len(candidates) != len(candidate_vectors):
         raise ValueError("items and embedding vectors must have equal lengths")
@@ -241,17 +257,23 @@ def rank_candidates(
     read_matrix = normalized_vector_matrix(read_vectors)
     dimensions = read_matrix.shape[1]
     candidate_matrix = normalized_vector_matrix(candidate_vectors, dimensions or None)
-    unique: dict[str, tuple[dict[str, Any], np.ndarray]] = {}
-    for read, vector in zip(reads, read_matrix):
+    rated_pairs: list[tuple[tuple[int, float, str, int], dict[str, Any], np.ndarray]] = []
+    for position, (read, vector) in enumerate(zip(reads, read_matrix)):
         if not 1 <= float(read.get("rating") or 0) <= 5:
             continue
-        identity = book_identity(read.get("title", ""), read.get("author", ""))
-        read_id = read.get("id", 0)
-        previous = unique.get(identity)
-        if previous is None or read_id < previous[0].get("id", 0):
-            unique[identity] = (read, vector)
+        rated_pairs.append(
+            (_ranked_read_recency_key(read, position=position), read, vector)
+        )
+    rated_pairs.sort(key=lambda entry: entry[0], reverse=True)
+    kept_matcher = BookRowIdentityMatcher()
+    kept_pairs: list[tuple[dict[str, Any], np.ndarray]] = []
+    for _recency_key, read, vector in rated_pairs:
+        if kept_matcher.matches(read):
+            continue
+        kept_matcher.add(read)
+        kept_pairs.append((read, vector))
     # Ignore unrated/out-of-range values and resolve similarity ties by read id.
-    history = sorted(unique.values(), key=lambda pair: pair[0].get("id", 0))
+    history = sorted(kept_pairs, key=lambda pair: pair[0].get("id", 0))
     positives = [(item, vector) for item, vector in history if float(item.get("rating") or 0) >= 4]
     negatives = [(item, vector) for item, vector in history if 0 < float(item.get("rating") or 0) <= 2]
     all_ratings = history
@@ -261,8 +283,11 @@ def rank_candidates(
     pos_matrix = np.stack([v for _, v in positives]) if positives else np.empty((0, dimensions), dtype=np.float32)
     neg_matrix = np.stack([v for _, v in negatives]) if negatives else np.empty((0, dimensions), dtype=np.float32)
     all_matrix = np.stack([v for _, v in all_ratings]) if all_ratings else np.empty((0, dimensions), dtype=np.float32)
-    history_identities = [book_identity(item.get("title", ""), item.get("author", "")) for item, _ in all_ratings]
-    history_index_by_identity = {identity: index for index, identity in enumerate(history_identities)}
+    history_matcher = (
+        BookRowIdentityMatcher([item for item, _ in all_ratings])
+        if exclude_candidate_identity
+        else None
+    )
     all_history_indices = np.arange(len(all_ratings), dtype=np.int64)
     positive_history_indices = np.asarray([
         index for index, (item, _) in enumerate(all_ratings)
@@ -316,26 +341,35 @@ def rank_candidates(
         all_sim = vectors @ all_matrix.T if len(all_matrix) else np.empty((len(batch), 0), dtype=np.float32)
         for offset, candidate in enumerate(batch):
             author = book_identity("", candidate.get("author", ""))
-            excluded_index = (
-                history_index_by_identity.get(book_identity(candidate.get("title", ""), candidate.get("author", "")))
-                if exclude_candidate_identity
-                else None
+            excluded_indices = (
+                history_matcher.matching_indices(candidate)
+                if history_matcher is not None
+                else []
             )
+            excluded_index_set = set(excluded_indices)
             profile_indices = (
-                np.delete(all_history_indices, excluded_index)
-                if excluded_index is not None
+                np.delete(all_history_indices, excluded_indices)
+                if excluded_indices
                 else all_history_indices
             )
-            excluded_positive_column = positive_column_by_history_index.get(excluded_index)
+            excluded_positive_columns = [
+                positive_column_by_history_index[idx]
+                for idx in excluded_indices
+                if idx in positive_column_by_history_index
+            ]
             positive_columns = (
-                np.delete(all_positive_columns, excluded_positive_column)
-                if excluded_positive_column is not None
+                np.delete(all_positive_columns, excluded_positive_columns)
+                if excluded_positive_columns
                 else all_positive_columns
             )
-            excluded_negative_column = negative_column_by_history_index.get(excluded_index)
+            excluded_negative_columns = [
+                negative_column_by_history_index[idx]
+                for idx in excluded_indices
+                if idx in negative_column_by_history_index
+            ]
             negative_columns = (
-                np.delete(all_negative_columns, excluded_negative_column)
-                if excluded_negative_column is not None
+                np.delete(all_negative_columns, excluded_negative_columns)
+                if excluded_negative_columns
                 else all_negative_columns
             )
             positive_values = positive_sim[offset, positive_columns]
@@ -347,7 +381,7 @@ def rank_candidates(
             author_ratings = [
                 float(all_ratings[index][0].get("rating") or 0)
                 for index in author_history_indices.get(author, [])
-                if index != excluded_index
+                if index not in excluded_index_set
             ]
             if author_ratings:
                 author_mean = sum(author_ratings) / len(author_ratings)

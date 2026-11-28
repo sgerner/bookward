@@ -438,6 +438,7 @@ def _work_match_keys(item) -> set[tuple[str, str, str]]:
         _row_value(item, "quality_work_id"),
         _row_value(item, "work_id"),
         _row_value(item, "openlibrary_work_id"),
+        _row_value(item, "publication_work_id"),
     )
     raw = next((str(value).strip() for value in values if value), "")
     source_url = str(_row_value(item, "source_url") or "").strip()
@@ -549,6 +550,78 @@ def book_row_identity_match_keys(item) -> set[tuple[str, ...]]:
 
     exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
     return exact_keys | prefix_keys
+
+
+def book_rows_match(left, right) -> bool:
+    """Return whether two book, read, or candidate rows share a work identity."""
+
+    left_exact, left_prefix = book_row_exact_and_prefix_match_keys(left)
+    right_exact, right_prefix = book_row_exact_and_prefix_match_keys(right)
+    return bool(
+        (left_exact & (right_exact | right_prefix))
+        or (left_prefix & right_exact)
+    )
+
+
+class BookRowIdentityMatcher:
+    """Indexed exact/prefix work-identity matcher over a sequence of book rows."""
+
+    __slots__ = ("_items", "_by_any_key", "_by_exact_key")
+
+    def __init__(self, items=()):
+        self._items: list[object] = []
+        self._by_any_key: dict[tuple[str, ...], list[int]] = {}
+        self._by_exact_key: dict[tuple[str, ...], list[int]] = {}
+        for item in items:
+            self.add(item)
+
+    def add(self, item) -> int:
+        index = len(self._items)
+        self._items.append(item)
+        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
+        for key in exact_keys:
+            self._by_exact_key.setdefault(key, []).append(index)
+            self._by_any_key.setdefault(key, []).append(index)
+        for key in prefix_keys:
+            self._by_any_key.setdefault(key, []).append(index)
+        return index
+
+    def update(self, index: int, item) -> None:
+        self._items[index] = item
+        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
+        for key in exact_keys:
+            exact_bucket = self._by_exact_key.setdefault(key, [])
+            if index not in exact_bucket:
+                exact_bucket.append(index)
+            any_bucket = self._by_any_key.setdefault(key, [])
+            if index not in any_bucket:
+                any_bucket.append(index)
+        for key in prefix_keys:
+            any_bucket = self._by_any_key.setdefault(key, [])
+            if index not in any_bucket:
+                any_bucket.append(index)
+
+    def matching_indices(self, query) -> list[int]:
+        query_exact, query_prefix = book_row_exact_and_prefix_match_keys(query)
+        matched: set[int] = set()
+        for key in query_exact:
+            matched.update(self._by_any_key.get(key, ()))
+        for key in query_prefix:
+            matched.update(self._by_exact_key.get(key, ()))
+        return sorted(matched)
+
+    def matching_rows(self, query) -> list[object]:
+        return [self._items[index] for index in self.matching_indices(query)]
+
+    def matches(self, query) -> bool:
+        query_exact, query_prefix = book_row_exact_and_prefix_match_keys(query)
+        for key in query_exact:
+            if key in self._by_any_key:
+                return True
+        for key in query_prefix:
+            if key in self._by_exact_key:
+                return True
+        return False
 
 
 def book_openlibrary_work_id(item) -> str:
