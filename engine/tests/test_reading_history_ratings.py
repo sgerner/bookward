@@ -577,3 +577,188 @@ def test_rating_edits_preserve_cached_metadata_and_embeddings_without_lookup_job
         "SELECT kind FROM jobs WHERE kind IN ('read_metadata','read_work_identities')"
     )
     assert lookup_jobs == []
+
+
+def test_unrated_csv_and_rss_syncs_preserve_bookward_ratings_while_explicit_ratings_update(
+    database, monkeypatch
+):
+    from afterword_engine import ingestion
+    from afterword_engine.ingestion import import_csv, import_goodreads_rss
+
+    headers = authenticated_headers()
+    recs, run_id = tracked_recommendations(limit=5)
+    assert recs and run_id
+    exposed_a = recs[0]
+    exposed_b = recs[1]
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2026-01-01T00:00:00+00:00'"
+        )
+
+    # 1. Import unrated Goodreads CSV row (My Rating = 0) -> stored as NULL, completed_unrated
+    initial_csv = (
+        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        f'"{exposed_a["title"]}","{exposed_a["author"]}",0,2026/02/10,read\n'
+    ).encode("utf-8")
+    assert import_csv(initial_csv) == {"imported": 1, "source": "goodreads_csv"}
+    read_a = row(
+        "SELECT * FROM reads WHERE title=? AND author=?",
+        (exposed_a["title"], exposed_a["author"]),
+    )
+    assert read_a["rating"] is None
+    read_a_id = int(read_a["id"])
+
+    # 2. Save 5-star rating in Bookward via PUT /api/reading-history/{read_id}
+    client = TestClient(app, headers=headers)
+    put_resp = client.put(f"/api/reading-history/{read_a_id}", json={"rating": 5})
+    assert put_resp.status_code == 200
+    assert row("SELECT rating FROM reads WHERE id=?", (read_a_id,))["rating"] == pytest.approx(5.0)
+    assert (
+        row("SELECT label_kind FROM recommendation_outcomes WHERE read_id=?", (read_a_id,))[
+            "label_kind"
+        ]
+        == "rating_positive"
+    )
+
+    # 3. Subsequent unrated Goodreads CSV (0 and blank) preserves the 5-star Bookward rating
+    unrated_gr_csv = (
+        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        f'"{exposed_a["title"]}","{exposed_a["author"]}",0,2026/02/10,read\n'
+    ).encode("utf-8")
+    assert import_csv(unrated_gr_csv) == {"imported": 1, "source": "goodreads_csv"}
+    assert row("SELECT rating FROM reads WHERE id=?", (read_a_id,))["rating"] == pytest.approx(5.0)
+
+    blank_gr_csv = (
+        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        f'"{exposed_a["title"]}","{exposed_a["author"]}","",2026/02/10,read\n'
+    ).encode("utf-8")
+    assert import_csv(blank_gr_csv) == {"imported": 1, "source": "goodreads_csv"}
+    assert row("SELECT rating FROM reads WHERE id=?", (read_a_id,))["rating"] == pytest.approx(5.0)
+
+    # 4. Subsequent unrated StoryGraph CSV (blank and 0.0) also preserves the 5-star Bookward rating
+    unrated_sg_csv = (
+        "Title,Authors,Read Status,Star Rating,Last Date Read\n"
+        f'"{exposed_a["title"]}","{exposed_a["author"]}",read,,2026/02/10\n'
+    ).encode("utf-8")
+    assert import_csv(unrated_sg_csv) == {"imported": 1, "source": "storygraph_csv"}
+    assert row("SELECT rating FROM reads WHERE id=?", (read_a_id,))["rating"] == pytest.approx(5.0)
+
+    zero_sg_csv = (
+        "Title,Authors,Read Status,Star Rating,Last Date Read\n"
+        f'"{exposed_a["title"]}","{exposed_a["author"]}",read,0.0,2026/02/10\n'
+    ).encode("utf-8")
+    assert import_csv(zero_sg_csv) == {"imported": 1, "source": "storygraph_csv"}
+    assert row("SELECT rating FROM reads WHERE id=?", (read_a_id,))["rating"] == pytest.approx(5.0)
+
+    # 5. Goodreads RSS sync with 0 and 0.0 user_rating normalizes to None and preserves existing rating
+    rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>{exposed_a["title"]}</title>
+        <author_name>{exposed_a["author"]}</author_name>
+        <user_rating>0</user_rating>
+        <user_read_at>Wed, 11 Feb 2026 00:00:00 +0000</user_read_at>
+      </item>
+      <item>
+        <title>{exposed_b["title"]}</title>
+        <author_name>{exposed_b["author"]}</author_name>
+        <user_rating>0.0</user_rating>
+        <user_read_at>Thu, 12 Feb 2026 00:00:00 +0000</user_read_at>
+      </item>
+    </channel></rss>""".encode("utf-8")
+
+    async def fake_fetch_bytes(url: str, **kwargs):
+        return rss_xml, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_fetch_bytes)
+    rss_url = "https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read"
+    assert asyncio.run(import_goodreads_rss(rss_url)) == 2
+
+    # Existing Bookward rating stays 5.0 and positive
+    assert row("SELECT rating FROM reads WHERE id=?", (read_a_id,))["rating"] == pytest.approx(5.0)
+    assert (
+        row("SELECT label_kind FROM recommendation_outcomes WHERE read_id=?", (read_a_id,))[
+            "label_kind"
+        ]
+        == "rating_positive"
+    )
+
+    # Newly imported 0.0 RSS read is stored as NULL and attributed as completed_unrated (never negative)
+    read_b = row(
+        "SELECT * FROM reads WHERE title=? AND author=?",
+        (exposed_b["title"], exposed_b["author"]),
+    )
+    assert read_b["rating"] is None
+    outcome_b = row("SELECT * FROM recommendation_outcomes WHERE read_id=?", (int(read_b["id"]),))
+    assert outcome_b["label_kind"] == "completed_unrated"
+    assert outcome_b["label"] == pytest.approx(0.75)
+    assert outcome_b["confidence"] == pytest.approx(0.4)
+    event_b = row("SELECT value FROM recommendation_events WHERE id=?", (outcome_b["event_id"],))
+    assert event_b["value"] is None
+
+    # 6. Explicit non-zero external ratings still update reads.rating
+    explicit_csv = (
+        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        f'"{exposed_a["title"]}","{exposed_a["author"]}",4,2026/02/10,read\n'
+    ).encode("utf-8")
+    assert import_csv(explicit_csv) == {"imported": 1, "source": "goodreads_csv"}
+    assert row("SELECT rating FROM reads WHERE id=?", (read_a_id,))["rating"] == pytest.approx(4.0)
+
+    explicit_rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>{exposed_a["title"]}</title>
+        <author_name>{exposed_a["author"]}</author_name>
+        <user_rating>3</user_rating>
+        <user_read_at>Wed, 11 Feb 2026 00:00:00 +0000</user_read_at>
+      </item>
+    </channel></rss>""".encode("utf-8")
+
+    async def fake_fetch_explicit_bytes(url: str, **kwargs):
+        return explicit_rss_xml, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_fetch_explicit_bytes)
+    assert asyncio.run(import_goodreads_rss(rss_url)) == 1
+    assert row("SELECT rating FROM reads WHERE id=?", (read_a_id,))["rating"] == pytest.approx(3.0)
+
+
+def test_zero_star_read_label_and_legacy_zero_rated_rows_attribute_as_completed_unrated(database):
+    from afterword_engine.learning import _read_label, attribute_read_outcomes
+
+    for unrated_input in (None, 0, 0.0, "0", "0.0", -1, -0.5, float("nan"), float("inf"), ""):
+        assert _read_label({"rating": unrated_input}) == (0.75, "completed_unrated", 0.4)
+
+    assert _read_label({"rating": 1}) == (0.0, "rating_negative", 1.0)
+    assert _read_label({"rating": 2}) == (0.0, "rating_negative", 1.0)
+    assert _read_label({"rating": 3}) == (0.5, "rating_neutral", 0.25)
+    assert _read_label({"rating": 4}) == (1.0, "rating_positive", 1.0)
+    assert _read_label({"rating": 5}) == (1.0, "rating_positive", 1.0)
+
+    recs, run_id = tracked_recommendations(limit=5)
+    assert recs and run_id
+    exposed = recs[0]
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2026-01-01T00:00:00+00:00' "
+            "WHERE candidate_id=?",
+            (exposed["id"],),
+        )
+        legacy_read_id = con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,0.0,'2026-02-01','goodreads_rss')",
+            (exposed["title"], exposed["author"]),
+        ).lastrowid
+
+    result = attribute_read_outcomes()
+    assert result["reads_attributed"] >= 1
+    outcome = row("SELECT * FROM recommendation_outcomes WHERE read_id=?", (legacy_read_id,))
+    assert outcome["label_kind"] == "completed_unrated"
+    assert outcome["label"] == pytest.approx(0.75)
+    assert outcome["confidence"] == pytest.approx(0.4)
+    ev = row("SELECT value FROM recommendation_events WHERE id=?", (outcome["event_id"],))
+    assert ev["value"] is None
+    neg_count = row(
+        "SELECT COUNT(*) AS count FROM recommendation_outcomes WHERE label_kind='rating_negative'"
+    )["count"]
+    assert neg_count == 0
+

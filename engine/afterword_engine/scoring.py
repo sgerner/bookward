@@ -212,10 +212,81 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     )
     from .ingestion import read_identity_rows_with_current_verified_work_ids
 
+    from .identity import book_row_identity_match_keys
+
     read_identity_history = read_identity_rows_with_current_verified_work_ids(
         read_history, read_metadata_rows
     )
     read_identity_index = ReadIdentityIndex.from_reads(read_identity_history)
+    with transaction() as con:
+        currently_reading_rows = con.execute(
+            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
+            "FROM goodreads_shelf_items WHERE shelf='currently-reading'"
+        ).fetchall()
+        initial_currently_reading_keys: set[tuple[str, ...]] = set()
+        for srow in currently_reading_rows:
+            initial_currently_reading_keys.update(
+                book_row_identity_match_keys(dict(srow))
+            )
+        recoverable_hidden = con.execute(
+            """SELECT c.id, c.title, c.author, c.source_url, c.isbn13, c.isbn10,
+                      CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,
+                      CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,
+                      CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider_id ELSE '' END AS quality_provider_id,
+                      CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,
+                      CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10
+               FROM candidates c
+               LEFT JOIN candidate_quality q ON q.candidate_id=c.id
+               WHERE c.status='hidden'
+                 AND NOT EXISTS (
+                     SELECT 1 FROM feedback f
+                     WHERE f.candidate_id=c.id
+                       AND f.undone_at IS NULL
+                       AND f.action IN ('reject','maybe_later')
+                       AND f.id=(
+                           SELECT MAX(f2.id) FROM feedback f2
+                           WHERE f2.candidate_id=c.id
+                             AND f2.undone_at IS NULL
+                       )
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM recommendation_events e
+                     WHERE e.candidate_id=c.id
+                       AND e.event_type IN ('reject','maybe_later')
+                       AND e.id=(
+                           SELECT MAX(e2.id) FROM recommendation_events e2
+                           WHERE e2.candidate_id=c.id
+                             AND e2.event_type IN ('save','reject','maybe_later','restore','read','librarr_import')
+                       )
+                 )"""
+        ).fetchall()
+        recover_ids = [
+            int(row["id"])
+            for row in recoverable_hidden
+            if not (
+                set(book_row_identity_match_keys(dict(row)))
+                & initial_currently_reading_keys
+            )
+        ]
+        for start in range(0, len(recover_ids), 500):
+            chunk = recover_ids[start : start + 500]
+            marks = ",".join("?" for _ in chunk)
+            con.execute(
+                f"UPDATE candidates SET status='new', score=0, explanation='[]', "
+                f"score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP "
+                f"WHERE status='hidden' AND id IN ({marks})",
+                chunk,
+            )
+        con.execute(
+            """UPDATE candidates SET status='new', score=0, explanation='[]',
+            score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
+            WHERE status='recommended' AND id IN (
+                SELECT c.id FROM candidates c
+                LEFT JOIN sources s ON s.id=c.source_id
+                LEFT JOIN candidate_quality q ON q.candidate_id=c.id
+                WHERE COALESCE(s.enabled, 0)=0 OR COALESCE(q.quality_status, 'pending')!='accepted'
+            )"""
+        )
     candidates = rows(
         "SELECT c.*, s.name source_name, s.weight source_weight, "
         "q.work_id quality_work_id,q.provider quality_provider,"
@@ -232,17 +303,6 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         item for item in candidates
         if not read_identity_index.matches(item)
     ]
-    with transaction() as con:
-        con.execute(
-            """UPDATE candidates SET status='new', score=0, explanation='[]',
-            score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
-            WHERE status='recommended' AND id IN (
-                SELECT c.id FROM candidates c
-                LEFT JOIN sources s ON s.id=c.source_id
-                LEFT JOIN candidate_quality q ON q.candidate_id=c.id
-                WHERE COALESCE(s.enabled, 0)=0 OR COALESCE(q.quality_status, 'pending')!='accepted'
-            )"""
-        )
     if not candidates: return 0
     interaction_candidates = rows(
         """SELECT DISTINCT c.* FROM candidates c WHERE c.id IN (
@@ -279,22 +339,19 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         for item, vector in zip(candidate_items, all_candidate_vectors)
     }
     candidate_vectors = [vectors_by_id[int(item["id"])] for item in candidates]
-    from .identity import book_row_identity_match_keys
-    with connect() as con:
-        shelf_rows = con.execute(
-            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id FROM goodreads_shelf_items"
-        ).fetchall()
-    to_read_keys: set[tuple[str, ...]] = set()
-    currently_reading_keys: set[tuple[str, ...]] = set()
-    for srow in shelf_rows:
-        target = currently_reading_keys if srow["shelf"] == "currently-reading" else to_read_keys
-        target.update(book_row_identity_match_keys(dict(srow)))
-
     ranked = rank_candidates(reads, read_vectors, candidates, candidate_vectors)
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
     batch_id = uuid.uuid4().hex
     captured_at = datetime.now(timezone.utc).isoformat()
     with transaction() as con:
+        shelf_rows = con.execute(
+            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id FROM goodreads_shelf_items"
+        ).fetchall()
+        to_read_keys: set[tuple[str, ...]] = set()
+        currently_reading_keys: set[tuple[str, ...]] = set()
+        for srow in shelf_rows:
+            target = currently_reading_keys if srow["shelf"] == "currently-reading" else to_read_keys
+            target.update(book_row_identity_match_keys(dict(srow)))
         written = []
         to_read_written_ids: list[int] = []
         for candidate in ranked:

@@ -426,6 +426,24 @@ const updateSourceLifecycle = async (
     return fail(engineStatus(error), { message: message(error) });
   }
 };
+type SyncedShelves = Partial<Record<"to-read" | "currently-reading", number>>;
+
+function formatSyncedShelvesSummary(shelves?: SyncedShelves | null): string | null {
+  if (!shelves) return null;
+  const toRead = Math.max(0, Math.trunc(Number(shelves["to-read"] ?? 0) || 0));
+  const currentlyReading = Math.max(
+    0,
+    Math.trunc(Number(shelves["currently-reading"] ?? 0) || 0),
+  );
+  const total = toRead + currentlyReading;
+  if (total === 0) return null;
+  const parts: string[] = [];
+  if (toRead > 0) parts.push(`${toRead} to-read`);
+  if (currentlyReading > 0) parts.push(`${currentlyReading} currently-reading`);
+  const shelfNoun = total === 1 ? "shelf book" : "shelf books";
+  return `${total} ${shelfNoun} (${parts.join(", ")})`;
+}
+
 async function handleCsvImport(request: Request) {
   let incoming: FormData;
   try {
@@ -444,13 +462,23 @@ async function handleCsvImport(request: Request) {
   const body = new FormData();
   body.set("file", file, file.name);
   try {
-    const result = await engine<{ imported: number; source?: string }>(
-      "/api/import/csv",
-      { method: "POST", body },
-    );
+    const result = await engine<{
+      imported: number;
+      source?: string;
+      shelves?: SyncedShelves;
+    }>("/api/import/csv", { method: "POST", body });
     const provider =
       result.source === "storygraph_csv" ? "The StoryGraph" : "Goodreads";
     const noun = result.imported === 1 ? "book" : "books";
+    const shelfSummary = formatSyncedShelvesSummary(result.shelves);
+    if (shelfSummary) {
+      if (result.imported === 0) {
+        return { message: `Synced ${shelfSummary} from ${provider}.` };
+      }
+      return {
+        message: `Imported ${result.imported} ${noun} and synced ${shelfSummary} from ${provider}.`,
+      };
+    }
     return { message: `Imported ${result.imported} ${noun} from ${provider}.` };
   } catch (error) {
     return fail(engineStatus(error), { message: message(error) });
@@ -1144,12 +1172,27 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
     try {
-      const result = await engine<{ imported: number }>(
-        "/api/import/goodreads/rss",
-        { method: "POST", body: JSON.stringify({ url: url.data }) },
-      );
+      const result = await engine<{
+        imported: number;
+        shelves?: SyncedShelves;
+      }>("/api/import/goodreads/rss", {
+        method: "POST",
+        body: JSON.stringify({ url: url.data }),
+      });
+      const noun = result.imported === 1 ? "book" : "books";
+      const shelfSummary = formatSyncedShelvesSummary(result.shelves);
+      if (shelfSummary) {
+        if (result.imported === 0) {
+          return {
+            message: `Saved and synced ${shelfSummary} from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
+          };
+        }
+        return {
+          message: `Saved and synced ${result.imported} ${noun} and ${shelfSummary} from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
+        };
+      }
       return {
-        message: `Saved and synced ${result.imported} books from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
+        message: `Saved and synced ${result.imported} ${noun} from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
       };
     } catch (error) {
       return fail(502, {

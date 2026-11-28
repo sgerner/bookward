@@ -2915,4 +2915,127 @@ describe("page actions", () => {
       "http://127.0.0.1:8000/api/sources/default/toggle",
     );
   });
+
+  it("includes synced shelf counts in CSV completion notices when unread shelves are imported", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 0,
+            source: "goodreads_csv",
+            shelves: { "to-read": 2, "currently-reading": 1 },
+            job_id: "job-gr-shelves",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 0,
+            source: "storygraph_csv",
+            shelves: { "to-read": 1, "currently-reading": 0 },
+            job_id: "job-sg-shelves",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 2,
+            source: "goodreads_csv",
+            shelves: { "to-read": 4, "currently-reading": 0 },
+            job_id: "job-gr-mixed",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const makeCsvRequest = (name: string) => {
+      const body = new FormData();
+      body.set("file", new File(["Title,Author\nBook,Author\n"], name, { type: "text/csv" }));
+      return new Request("http://afterword.test", { method: "POST", body });
+    };
+
+    await expect(
+      actions.importCsv!({ request: makeCsvRequest("goodreads.csv") } as never),
+    ).resolves.toEqual({
+      message: "Synced 3 shelf books (2 to-read, 1 currently-reading) from Goodreads.",
+    });
+
+    await expect(
+      actions.importCsv!({ request: makeCsvRequest("storygraph.csv") } as never),
+    ).resolves.toEqual({
+      message: "Synced 1 shelf book (1 to-read) from The StoryGraph.",
+    });
+
+    await expect(
+      actions.importGoodreadsCsv!({ request: makeCsvRequest("mixed.csv") } as never),
+    ).resolves.toEqual({
+      message: "Imported 2 books and synced 4 shelf books (4 to-read) from Goodreads.",
+    });
+  });
+
+  it("includes synced shelf counts in connectGoodreads RSS notices when imported is 0 or mixed", async () => {
+    const fetchMock = vi
+      .fn()
+      // 1) shelf-only RSS sync: PUT settings + POST rss
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ saved: true, configured: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 0,
+            shelves: { "to-read": 5, "currently-reading": 2 },
+            job_id: "job-rss-shelves",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 2) completed-only RSS sync with zero shelves: PUT settings + POST rss
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ saved: true, configured: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 1,
+            shelves: { "to-read": 0, "currently-reading": 0 },
+            job_id: "job-rss-reads",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const makeRssRequest = () => {
+      const body = new FormData();
+      body.set("url", "https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read");
+      return new Request("http://afterword.test", { method: "POST", body });
+    };
+
+    await expect(
+      actions.connectGoodreads!({ request: makeRssRequest() } as never),
+    ).resolves.toEqual({
+      message:
+        "Saved and synced 7 shelf books (5 to-read, 2 currently-reading) from Goodreads. Automatic sync runs nightly at 02:00 UTC.",
+    });
+
+    await expect(
+      actions.connectGoodreads!({ request: makeRssRequest() } as never),
+    ).resolves.toEqual({
+      message:
+        "Saved and synced 1 book from Goodreads. Automatic sync runs nightly at 02:00 UTC.",
+    });
+  });
 });

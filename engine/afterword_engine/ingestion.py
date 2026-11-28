@@ -868,7 +868,9 @@ def _storygraph_read_date(last_date_read, dates_read) -> str | None:
     return best_date
 
 
-def import_csv(content: bytes) -> dict[str, int | str]:
+def import_csv(
+    content: bytes, *, include_shelves: bool = False
+) -> dict[str, int | str | dict[str, int]]:
     if len(content) > 10_000_000: raise ValueError("CSV is larger than 10 MB")
     try:
         text = content.decode("utf-8-sig", errors="strict")
@@ -989,7 +991,7 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                 "ON CONFLICT(title,author) DO UPDATE SET "
                 "additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), "
                 "reads.additional_authors),"
-                "rating=excluded.rating,read_at=COALESCE(excluded.read_at,reads.read_at),"
+                "rating=COALESCE(excluded.rating,reads.rating),read_at=COALESCE(excluded.read_at,reads.read_at),"
                 "openlibrary_work_id=CASE WHEN excluded.isbn IS NOT NULL "
                 "AND excluded.isbn IS NOT reads.isbn THEN '' ELSE reads.openlibrary_work_id END,"
                 "openlibrary_lookup_attempted_at=CASE WHEN excluded.isbn IS NOT NULL "
@@ -1000,11 +1002,22 @@ def import_csv(content: bytes) -> dict[str, int | str]:
             )
         if previous_shelf_rows:
             purge_deleted_shelf_evidence(con, previous_shelf_rows)
+        synced_shelves = {"to-read": 0, "currently-reading": 0}
+        if include_shelves and has_shelf_rows:
+            for srow in con.execute(
+                "SELECT shelf, COUNT(*) AS total FROM goodreads_shelf_items "
+                "WHERE source='goodreads_csv' GROUP BY shelf"
+            ).fetchall():
+                shelf_name = str(srow["shelf"])
+                if shelf_name in synced_shelves:
+                    synced_shelves[shelf_name] = int(srow["total"])
         # Importing a history is also the point at which naturally supplied
         # ratings can become outcomes for recommendations shown earlier. Import
         # lazily to keep the ingestion module independent of the telemetry
         # module during application startup.
         attribute_read_outcomes(con)
+    if include_shelves:
+        return {"imported": count, "source": source, "shelves": synced_shelves}
     return {"imported": count, "source": source}
 
 
@@ -2527,9 +2540,12 @@ async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None
             author = str(entry.get("author_name") or entry.get("book_author_name") or "Unknown author").strip()[:300]
             if not title: continue
             raw_rating = entry.get("user_rating")
-            try: rating = float(raw_rating) if raw_rating else None
-            except ValueError: rating = None
-            if rating is not None and (not math.isfinite(rating) or not 0 <= rating <= 5): rating = None
+            try:
+                rating = float(raw_rating) if raw_rating not in (None, "") else None
+            except (TypeError, ValueError):
+                rating = None
+            if rating is not None and (not math.isfinite(rating) or rating <= 0 or rating > 5):
+                rating = None
             read_at = _read_date_value(entry.get("user_read_at"))
             isbn = str(entry.get("isbn13") or entry.get("isbn") or "").strip('="')[:32] or None
             read_rows.append((title, author, rating, read_at, isbn))
@@ -2548,7 +2564,7 @@ async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None
             "INSERT INTO reads(title,author,rating,read_at,isbn,source) "
             "VALUES(?,?,?,?,?,'goodreads_rss') "
             "ON CONFLICT(title,author) DO UPDATE SET "
-            "rating=excluded.rating,read_at=COALESCE(excluded.read_at,reads.read_at),"
+            "rating=COALESCE(excluded.rating,reads.rating),read_at=COALESCE(excluded.read_at,reads.read_at),"
             "openlibrary_work_id=CASE WHEN excluded.isbn IS NOT NULL "
             "AND excluded.isbn IS NOT reads.isbn THEN '' ELSE reads.openlibrary_work_id END,"
             "openlibrary_lookup_attempted_at=CASE WHEN excluded.isbn IS NOT NULL "

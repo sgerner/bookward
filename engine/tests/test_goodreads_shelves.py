@@ -1463,3 +1463,242 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
         ("goodreads_rss", "RSS Removed Boosted"),
     ]
 
+
+def test_score_all_recovers_hidden_candidates_removed_from_currently_reading_without_dismissal(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect, transaction
+
+    db_path = tmp_path / "recover_hidden.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, weight, enabled) "
+            "VALUES(999, 'Test Catalog', 'https://example.com/feed.xml', 'rss', 1.0, 1)"
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, rating, source) "
+            "VALUES('The Martian', 'Andy Weir', 5, 'goodreads_csv')"
+        )
+        seeded = [
+            # 201: starts on currently-reading -> hidden, then removed -> recovers to recommended
+            (201, "Removed Paused Book", "Author One", "new", 0.0),
+            # 202: starts on currently-reading -> hidden, then moved to to-read -> recovers + +10 boost
+            (202, "Moved Back To Read", "Author Two", "new", 0.0),
+            # 203: hidden with active reject in feedback -> stays hidden
+            (203, "Rejected Hidden Book", "Author Three", "hidden", 0.0),
+            # 204: hidden with active maybe_later in recommendation_events + later passive visible event -> stays hidden
+            (204, "Deferred Event Hidden Book", "Author Four", "hidden", 0.0),
+            # 205: hidden with undone reject feedback + restore event -> recovers to recommended
+            (205, "Undone Reject Book", "Author Five", "hidden", 0.0),
+            # 206: remains on currently-reading -> stays hidden
+            (206, "Still Reading Book", "Author Six", "new", 0.0),
+        ]
+        for cid, title, author, status, score in seeded:
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, status, score, explanation, normalized_key) "
+                "VALUES(?, 999, ?, ?, ?, ?, '[]', ?)",
+                (cid, title, author, status, score, normalize_key(title, author)),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', metadata_confidence=1.0 WHERE candidate_id=?",
+                (cid,),
+            )
+        con.execute(
+            "INSERT INTO feedback(id, candidate_id, action, previous_status) "
+            "VALUES(10, 203, 'reject', 'recommended')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key, candidate_id, event_type, source) "
+            "VALUES('manual-defer:204', 204, 'maybe_later', 'ui')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key, candidate_id, event_type, source) "
+            "VALUES('passive-visible:204', 204, 'visible', 'ui')"
+        )
+        con.execute(
+            "INSERT INTO feedback(id, candidate_id, action, previous_status, undone_at) "
+            "VALUES(11, 205, 'reject', 'recommended', '2026-03-01 00:00:00')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key, candidate_id, event_type, source) "
+            "VALUES('feedback:11', 205, 'reject', 'ui')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key, candidate_id, event_type, source) "
+            "VALUES('undo-feedback:11', 205, 'restore', 'ui_undo')"
+        )
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) VALUES('currently-reading', 'goodreads_csv', ?, ?)",
+            [
+                ("Removed Paused Book", "Author One"),
+                ("Moved Back To Read", "Author Two"),
+                ("Still Reading Book", "Author Six"),
+            ],
+        )
+
+    # First scoring run hides 201, 202, 206 while recovering 205 and keeping 203, 204 hidden.
+    asyncio.run(score_all("local", "hashing-768"))
+    with connect() as con:
+        first_run = {
+            cid: (status, score, explanation)
+            for cid, status, score, explanation in con.execute(
+                "SELECT id, status, score, explanation FROM candidates WHERE id BETWEEN 201 AND 206 ORDER BY id"
+            ).fetchall()
+        }
+    assert first_run[201][:2] == ("hidden", 0.0)
+    assert first_run[202][:2] == ("hidden", 0.0)
+    assert first_run[203][:2] == ("hidden", 0.0)
+    assert first_run[204][:2] == ("hidden", 0.0)
+    assert first_run[205][0] == "recommended" and first_run[205][1] > 0
+    assert first_run[206][:2] == ("hidden", 0.0)
+
+    # Remove 201 from currently-reading and move 202 to to-read via CSV sync.
+    followup_csv = (
+        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        "The Martian,Andy Weir,5,2025/05/01,read\n"
+        "Moved Back To Read,Author Two,0,,to-read\n"
+        "Still Reading Book,Author Six,0,,currently-reading\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(followup_csv) == 1
+
+    # Single scoring run immediately restores 201 and 202 (with to-read boost) while keeping 203, 204, 206 hidden.
+    asyncio.run(score_all("local", "hashing-768"))
+    with connect() as con:
+        second_run = {
+            cid: (status, score, explanation)
+            for cid, status, score, explanation in con.execute(
+                "SELECT id, status, score, explanation FROM candidates WHERE id BETWEEN 201 AND 206 ORDER BY id"
+            ).fetchall()
+        }
+    assert second_run[201][0] == "recommended" and second_run[201][1] > 0
+    assert second_run[202][0] == "recommended" and second_run[202][1] > 0
+    assert "On your Goodreads to-read shelf" in second_run[202][2]
+    assert second_run[203][:2] == ("hidden", 0.0)
+    assert second_run[204][:2] == ("hidden", 0.0)
+    assert second_run[205][0] == "recommended"
+    assert second_run[206][:2] == ("hidden", 0.0)
+
+
+def test_mark_recommendation_read_deletes_matching_shelves_across_all_sources_and_preserves_attribution(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect, row, transaction
+    from afterword_engine.main import tracked_recommendations
+
+    db_path = tmp_path / "mark_read_shelves.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, weight, enabled) "
+            "VALUES(999, 'Test Catalog', 'https://example.com/feed.xml', 'rss', 1.0, 1)"
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, rating, source) "
+            "VALUES('Dune', 'Frank Herbert', 5, 'goodreads_csv')"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, isbn13, status, score, explanation, normalized_key) "
+            "VALUES(301, 999, 'Piranesi', 'Susanna Clarke', '9781635575637', 'new', 0.0, '[]', ?)",
+            (normalize_key("Piranesi", "Susanna Clarke"),),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', isbn13='9781635575637', metadata_confidence=1.0 "
+            "WHERE candidate_id=301"
+        )
+        # Seed matching shelf rows across goodreads_csv, goodreads_rss, and legacy (exact + subtitle/ISBN match)
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) "
+            "VALUES('to-read', 'goodreads_csv', 'Piranesi', 'Susanna Clarke', '9781635575637')"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) "
+            "VALUES('to-read', 'goodreads_rss', 'Piranesi: A Novel', 'Susanna Clarke', '9781635575637')"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) "
+            "VALUES('currently-reading', 'legacy', 'Piranesi', 'Susanna Clarke', NULL)"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) "
+            "VALUES('to-read', 'goodreads_csv', 'Unrelated Shelf Book', 'Other Author', NULL)"
+        )
+
+    # Temporarily clear legacy currently-reading so 301 is served and gets an impression, then re-seed all 3 sources
+    with transaction() as con:
+        con.execute("DELETE FROM goodreads_shelf_items WHERE source='legacy'")
+    asyncio.run(score_all("local", "hashing-768"))
+    recs, run_id = tracked_recommendations(limit=5)
+    assert any(int(r["id"]) == 301 for r in recs) and run_id
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2026-01-01T00:00:00+00:00' WHERE candidate_id=301"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) "
+            "VALUES('currently-reading', 'legacy', 'Piranesi', 'Susanna Clarke', NULL)"
+        )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        resp = client.post("/api/recommendations/301/read", json={"rating": 5})
+        assert resp.status_code == 200
+        read_id = int(resp.json()["read_id"])
+
+    with connect() as con:
+        remaining = [
+            tuple(item)
+            for item in con.execute(
+                "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source, title"
+            ).fetchall()
+        ]
+    assert remaining == [("goodreads_csv", "to-read", "Unrelated Shelf Book")]
+    outcome = row("SELECT * FROM recommendation_outcomes WHERE read_id=?", (read_id,))
+    assert outcome is not None
+    assert outcome["label_kind"] == "rating_positive"
+
+
+def test_csv_import_endpoint_returns_synced_shelf_counts_without_changing_import_csv_default(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.ingestion import import_csv
+
+    db_path = tmp_path / "csv_shelf_counts.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    shelf_only_gr = (
+        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        "Book A,Author A,0,,to-read\n"
+        "Book B,Author B,0,,to-read\n"
+        "Book C,Author C,0,,currently-reading\n"
+    ).encode("utf-8")
+
+    # Default direct call signature stays unchanged for backward compatibility
+    assert import_csv(shelf_only_gr) == {"imported": 0, "source": "goodreads_csv"}
+    assert import_csv(shelf_only_gr, include_shelves=True) == {
+        "imported": 0,
+        "source": "goodreads_csv",
+        "shelves": {"to-read": 2, "currently-reading": 1},
+    }
+
+    shelf_only_sg = (
+        "Title,Authors,Read Status,Star Rating,Last Date Read\n"
+        "Story A,Writer A,to-read,,\n"
+    ).encode("utf-8")
+    with TestClient(app, headers=authenticated_headers()) as client:
+        res = client.post(
+            "/api/import/csv",
+            files={"file": ("storygraph.csv", shelf_only_sg, "text/csv")},
+        )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["imported"] == 0
+    assert body["source"] == "storygraph_csv"
+    assert body["shelves"] == {"to-read": 1, "currently-reading": 0}
+    assert body["job_id"]
+
+
