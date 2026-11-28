@@ -4,7 +4,13 @@ import type { Actions, PageServerLoad } from './$types';
 import { SESSION_COOKIE, sessionCookieOptions } from '#lib/server/cookies.js';
 import { EngineError, engine } from '#lib/server/engine.js';
 import { formatWaitDuration } from '#lib/lockout-ui.js';
-import { currentClientIp, resolveClientAddress, withRequestContext } from '#lib/server/request-context.js';
+import {
+	currentClientIp,
+	currentClientLabel,
+	resolveClientAddress,
+	resolveClientLabel,
+	withRequestContext
+} from '#lib/server/request-context.js';
 import { safeNext } from '#lib/server/safe-next.js';
 
 type AuthConfig = { setup_required: boolean; local_login_enabled: boolean; oidc_enabled: boolean };
@@ -68,9 +74,10 @@ export const actions: Actions = {
 			return formFail(400, 'login', summary, fieldErrors, { username: cleanUsername });
 		}
 		const clientIp = currentClientIp() ?? resolveClientAddress(event);
+		const clientLabel = currentClientLabel() ?? resolveClientLabel(event);
 		let result: SessionResult;
 		try {
-			result = await withRequestContext({ clientIp }, () =>
+			result = await withRequestContext({ clientIp, clientLabel }, () =>
 				engine<SessionResult>('/auth/login', {
 					method: 'POST',
 					body: JSON.stringify({ username, password })
@@ -111,7 +118,8 @@ export const actions: Actions = {
 		cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
 		throw redirect(303, safeNext(form.get('next')));
 	},
-	setup: async ({ request, cookies, url }) => {
+	setup: async (event) => {
+		const { request, cookies, url } = event;
 		const form = await request.formData();
 		const username = String(form.get('username') || '');
 		const cleanUsername = username.trim();
@@ -134,12 +142,16 @@ export const actions: Actions = {
 					: (fieldErrors.username ?? fieldErrors.password!);
 			return formFail(400, 'setup', summary, fieldErrors, { username: cleanUsername });
 		}
+		const clientIp = currentClientIp() ?? resolveClientAddress(event);
+		const clientLabel = currentClientLabel() ?? resolveClientLabel(event);
 		let result: SessionResult;
 		try {
-			result = await engine<SessionResult>('/auth/setup', {
-				method: 'POST',
-				body: JSON.stringify({ username, password })
-			});
+			result = await withRequestContext({ clientIp, clientLabel }, () =>
+				engine<SessionResult>('/auth/setup', {
+					method: 'POST',
+					body: JSON.stringify({ username, password })
+				})
+			);
 		} catch (error) {
 			const status = error instanceof EngineError ? error.status : 503;
 			const msg = error instanceof Error ? error.message : 'Account setup is unavailable.';

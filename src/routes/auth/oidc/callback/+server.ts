@@ -6,11 +6,19 @@ import {
 	sessionCookieOptions
 } from '#lib/server/cookies.js';
 import { EngineError, engine } from '#lib/server/engine.js';
+import {
+	currentClientIp,
+	currentClientLabel,
+	resolveClientAddress,
+	resolveClientLabel,
+	withRequestContext
+} from '#lib/server/request-context.js';
 import { safeNext } from '#lib/server/safe-next.js';
 
 type CallbackResult = { linked?: boolean; enroll_verified?: boolean; session_token?: string; max_age?: number };
 
-export const GET: RequestHandler = async ({ url, cookies }) => {
+export const GET: RequestHandler = async (event) => {
+	const { url, cookies } = event;
 	const stateCookie = cookies.get('oidc_state');
 	const rawIntent = cookies.get('oidc_intent');
 	const intent = rawIntent === 'link' || rawIntent === 'enroll' ? rawIntent : 'login';
@@ -34,11 +42,20 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
 	if (!stateCookie || !code || !state) {
 		throw redirect(303, intent === 'login' ? loginLocation('sso') : accountErrorLocation);
 	}
+	const clientIp = currentClientIp() ?? resolveClientAddress(event);
+	const clientLabel = currentClientLabel() ?? resolveClientLabel(event);
 	try {
 		const query = new URLSearchParams({ code, state });
-		const result = await engine<CallbackResult>(`/auth/oidc/callback?${query}`, {
-			headers: { 'x-oidc-state': stateCookie }
-		});
+		const result = await withRequestContext(
+			{
+				...(clientIp !== undefined ? { clientIp } : {}),
+				...(clientLabel !== undefined ? { clientLabel } : {})
+			},
+			() =>
+				engine<CallbackResult>(`/auth/oidc/callback?${query}`, {
+					headers: { 'x-oidc-state': stateCookie }
+				})
+		);
 		if (result.session_token) {
 			cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
 			throw redirect(303, next);

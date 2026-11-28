@@ -1533,3 +1533,47 @@ def test_backup_file_unlink_error_and_interrupted_legacy_erasure_recover_on_star
         assert row("SELECT COUNT(*) AS count FROM reads")["count"] == 0
     assert b"owner" not in profiles.auth_path().read_bytes()
 
+
+def test_account_erasure_scrubs_session_metadata_from_live_registry_and_backups(
+    identity_store, monkeypatch
+):
+    import hashlib
+
+    monkeypatch.setattr(settings, "backup_retention_count", 5)
+    reader = profiles.create_account("sessionwipe", _fake_cred("wipe-001"), "Session Wipe")
+    _populate_profile_activity(reader["profile_id"])
+    raw_token, _ = profiles.create_session(
+        reader["id"],
+        client_label="Kobo e-reader",
+        auth_method="oidc",
+        ip_prefix="198.51.100.0/24",
+    )
+    sessions = profiles.list_account_sessions(
+        reader["id"],
+        current_token_hash=hashlib.sha256(raw_token.encode()).hexdigest(),
+    )
+    assert len(sessions) == 1
+    opaque_session_id = sessions[0]["session_id"]
+
+    snap = backups.create_auth_backup(prune=True)
+    snap_path = backups.auth_backup_directory() / f"{snap['id']}.sqlite3"
+    assert opaque_session_id.encode("utf-8") in snap_path.read_bytes()
+    assert b"198.51.100.0/24" in snap_path.read_bytes()
+
+    owner_session, _ = profiles.create_session(identity_store["id"])
+    with TestClient(app) as client:
+        res = client.request(
+            "DELETE",
+            f"/admin/accounts/{reader['id']}",
+            headers={"x-bookward-session": owner_session},
+            json=_admin_delete_payload("sessionwipe", _fake_cred("owner")),
+        )
+        assert res.status_code == 200
+
+    live_bytes = profiles.auth_path().read_bytes()
+    assert opaque_session_id.encode("utf-8") not in live_bytes
+    assert b"198.51.100.0/24" not in live_bytes
+    assert opaque_session_id.encode("utf-8") not in snap_path.read_bytes()
+    assert b"198.51.100.0/24" not in snap_path.read_bytes()
+
+

@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -107,6 +108,7 @@ CREATE TABLE IF NOT EXISTS oidc_identities (
 );
 CREATE TABLE IF NOT EXISTS auth_sessions (
     token_hash TEXT PRIMARY KEY,
+    session_id TEXT,
     account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     auth_version INTEGER NOT NULL,
     created_at TEXT NOT NULL,
@@ -114,7 +116,10 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     idle_expires_at TEXT NOT NULL,
     absolute_expires_at TEXT NOT NULL,
     revoked_at TEXT,
-    enrollment_verified_at TEXT
+    enrollment_verified_at TEXT,
+    client_label TEXT NOT NULL DEFAULT 'Web browser',
+    auth_method TEXT NOT NULL DEFAULT 'password',
+    ip_prefix TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_auth_sessions_account ON auth_sessions(account_id, revoked_at);
 CREATE TABLE IF NOT EXISTS auth_transactions (
@@ -391,6 +396,96 @@ def is_enrollment_verified(value: str | None, *, now: datetime | None = None) ->
     return timedelta(seconds=-60) <= age <= timedelta(minutes=ENROLLMENT_VERIFICATION_MINUTES)
 
 
+DEFAULT_CLIENT_LABEL = "Web browser"
+ALLOWED_AUTH_METHODS: frozenset[str] = frozenset({"password", "oidc"})
+_EREADER_LABELS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bKobo\b", re.IGNORECASE), "Kobo e-reader"),
+    (re.compile(r"\b(?:Kindle|Silk|KF[A-Z]{2,})\b", re.IGNORECASE), "Kindle"),
+    (re.compile(r"\bPocketBook\b", re.IGNORECASE), "PocketBook e-reader"),
+    (re.compile(r"\bTolino\b", re.IGNORECASE), "Tolino e-reader"),
+    (re.compile(r"\b(?:BOOX|Onyx)\b", re.IGNORECASE), "Boox e-reader"),
+    (re.compile(r"\b(?:Ebook|eReader)\b", re.IGNORECASE), "e-Reader"),
+)
+_BROWSER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:Edg|EdgiOS|EdgA|Edge)/", re.IGNORECASE), "Edge"),
+    (re.compile(r"\b(?:OPR|Opera)/", re.IGNORECASE), "Opera"),
+    (re.compile(r"\bVivaldi/", re.IGNORECASE), "Vivaldi"),
+    (re.compile(r"\bSamsungBrowser/", re.IGNORECASE), "Samsung Internet"),
+    (re.compile(r"\b(?:Firefox|FxiOS)/", re.IGNORECASE), "Firefox"),
+    (re.compile(r"\b(?:CriOS|Chrome|Chromium)/", re.IGNORECASE), "Chrome"),
+    (re.compile(r"\bSafari/", re.IGNORECASE), "Safari"),
+)
+_PLATFORM_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:iPhone|iPod)\b", re.IGNORECASE), "iPhone"),
+    (re.compile(r"\biPad\b", re.IGNORECASE), "iPad"),
+    (re.compile(r"\bAndroid\b", re.IGNORECASE), "Android"),
+    (re.compile(r"\bCrOS\b", re.IGNORECASE), "ChromeOS"),
+    (re.compile(r"\b(?:Macintosh|Mac OS X)\b", re.IGNORECASE), "macOS"),
+    (re.compile(r"\bWindows\b", re.IGNORECASE), "Windows"),
+    (re.compile(r"\bLinux\b", re.IGNORECASE), "Linux"),
+)
+ALLOWED_CLIENT_LABELS: frozenset[str] = frozenset(
+    {
+        DEFAULT_CLIENT_LABEL,
+        *(label for _, label in _EREADER_LABELS),
+        *(browser for _, browser in _BROWSER_PATTERNS),
+        *(f"Browser on {platform}" for _, platform in _PLATFORM_PATTERNS),
+        *(
+            f"{browser} on {platform}"
+            for _, browser in _BROWSER_PATTERNS
+            for _, platform in _PLATFORM_PATTERNS
+        ),
+    }
+)
+_CANONICAL_LABELS: dict[str, str] = {label: label for label in ALLOWED_CLIENT_LABELS}
+
+
+def normalize_client_label(value: str | None) -> str:
+    if not value:
+        return DEFAULT_CLIENT_LABEL
+    return _CANONICAL_LABELS.get(value.strip(), DEFAULT_CLIENT_LABEL)
+
+
+def parse_client_label(user_agent: str | None) -> str:
+    if not user_agent:
+        return DEFAULT_CLIENT_LABEL
+    direct = _CANONICAL_LABELS.get(user_agent.strip())
+    if direct is not None:
+        return direct
+    bounded = user_agent[:512]
+    for pattern, label in _EREADER_LABELS:
+        if pattern.search(bounded):
+            return label
+    browser = ""
+    for pattern, candidate in _BROWSER_PATTERNS:
+        if pattern.search(bounded):
+            browser = candidate
+            break
+    platform = ""
+    for pattern, candidate in _PLATFORM_PATTERNS:
+        if pattern.search(bounded):
+            platform = candidate
+            break
+    if browser and platform:
+        return _CANONICAL_LABELS[f"{browser} on {platform}"]
+    if browser:
+        return _CANONICAL_LABELS[browser]
+    if platform:
+        return _CANONICAL_LABELS[f"Browser on {platform}"]
+    return DEFAULT_CLIENT_LABEL
+
+
+def _backfill_session_ids(con) -> None:
+    missing = con.execute(
+        "SELECT rowid FROM auth_sessions WHERE session_id IS NULL OR session_id = ''"
+    ).fetchall()
+    for item in missing:
+        con.execute(
+            "UPDATE auth_sessions SET session_id=? WHERE rowid=?",
+            (uuid.uuid4().hex, item["rowid"]),
+        )
+
+
 def _backfill_has_local_username(con) -> None:
     candidates = con.execute(
         "SELECT id,normalized_username,password_hash FROM accounts WHERE normalized_username LIKE 'oidc:%'"
@@ -445,6 +540,30 @@ def initialize_auth() -> None:
         session_columns = {row[1] for row in con.execute("PRAGMA table_info(auth_sessions)")}
         if "enrollment_verified_at" not in session_columns:
             con.execute("ALTER TABLE auth_sessions ADD COLUMN enrollment_verified_at TEXT")
+        if "session_id" not in session_columns:
+            con.execute("ALTER TABLE auth_sessions ADD COLUMN session_id TEXT")
+        if "client_label" not in session_columns:
+            con.execute(
+                "ALTER TABLE auth_sessions ADD COLUMN client_label TEXT NOT NULL DEFAULT 'Web browser'"
+            )
+        if "auth_method" not in session_columns:
+            con.execute(
+                "ALTER TABLE auth_sessions ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'password'"
+            )
+            con.execute(
+                "UPDATE auth_sessions SET auth_method='oidc' "
+                "WHERE account_id IN (SELECT id FROM accounts WHERE password_hash IS NULL)"
+            )
+        if "ip_prefix" not in session_columns:
+            con.execute(
+                "ALTER TABLE auth_sessions ADD COLUMN ip_prefix TEXT NOT NULL DEFAULT ''"
+            )
+        # Idempotent; runs every start so a crash between ALTER and backfill self-heals.
+        _backfill_session_ids(con)
+        con.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_auth_sessions_session_id "
+            "ON auth_sessions(session_id)"
+        )
         transaction_sql = con.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='auth_transactions'"
         ).fetchone()
@@ -754,6 +873,30 @@ def _redact_ip_for_log(raw_address: str) -> str:
     if isinstance(parsed, ipaddress.IPv4Address):
         return str(ipaddress.ip_network(f"{parsed}/24", strict=False))
     return str(ipaddress.ip_network(f"{parsed}/48", strict=False))
+
+
+def mask_session_ip_prefix(raw_address: str | None) -> str:
+    cleaned = (raw_address or "").strip()
+    if not cleaned or len(cleaned) > 80:
+        return ""
+    if "/" in cleaned:
+        try:
+            net = ipaddress.ip_network(cleaned, strict=False)
+        except ValueError:
+            return ""
+        if isinstance(net, ipaddress.IPv4Network) and net.prefixlen == 24:
+            return str(ipaddress.ip_network(f"{net.network_address}/24", strict=False))
+        if isinstance(net, ipaddress.IPv6Network) and net.prefixlen == 48:
+            if net.network_address.ipv4_mapped is not None:
+                return str(
+                    ipaddress.ip_network(f"{net.network_address.ipv4_mapped}/24", strict=False)
+                )
+            return str(ipaddress.ip_network(f"{net.network_address}/48", strict=False))
+        return ""
+    redacted = _redact_ip_for_log(cleaned)
+    if redacted in {"unknown", "non-ip-peer"}:
+        return ""
+    return redacted
 
 
 def _emit_rate_limit_warning(
@@ -1125,24 +1268,49 @@ def authenticate_local(
     return None
 
 
-def create_session(account_id: str) -> tuple[str, dict]:
+def create_session(
+    account_id: str,
+    *,
+    client_label: str = DEFAULT_CLIENT_LABEL,
+    auth_method: Literal["password", "oidc"] = "password",
+    client_address: str = "",
+    ip_prefix: str = "",
+) -> tuple[str, dict]:
     raw = secrets.token_urlsafe(48)
+    session_id = uuid.uuid4().hex
+    safe_label = parse_client_label(client_label)
+    safe_method = auth_method if auth_method in ALLOWED_AUTH_METHODS else "password"
+    safe_ip_prefix = (
+        mask_session_ip_prefix(ip_prefix)
+        if ip_prefix
+        else mask_session_ip_prefix(client_address)
+    )
     now = utc_now()
     with auth_connect() as con:
         found = con.execute(
             "SELECT a.* FROM accounts a JOIN profiles p ON p.id=a.profile_id "
-            "WHERE a.id=? AND a.status='active' AND p.status='active'", (account_id,)
+            "WHERE a.id=? AND a.status='active' AND p.status='active'",
+            (account_id,),
         ).fetchone()
         if not found:
             raise LookupError("Account is unavailable.")
         con.execute(
-            "INSERT INTO auth_sessions(token_hash,account_id,auth_version,created_at,last_seen_at,idle_expires_at,absolute_expires_at) "
-            "VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO auth_sessions("
+            "token_hash,session_id,account_id,auth_version,created_at,last_seen_at,"
+            "idle_expires_at,absolute_expires_at,client_label,auth_method,ip_prefix"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (
-                hashlib.sha256(raw.encode()).hexdigest(), account_id,
-                found["auth_version"], iso(now), iso(now),
+                hashlib.sha256(raw.encode()).hexdigest(),
+                session_id,
+                account_id,
+                found["auth_version"],
+                iso(now),
+                iso(now),
                 iso(now + timedelta(hours=SESSION_IDLE_HOURS)),
                 iso(now + timedelta(days=SESSION_ABSOLUTE_DAYS)),
+                safe_label,
+                safe_method,
+                safe_ip_prefix,
             ),
         )
         return raw, _account(found)
@@ -1156,7 +1324,8 @@ def resolve_session(raw: str | None):
     with auth_connect() as con:
         con.execute("BEGIN IMMEDIATE")
         found = con.execute(
-            "SELECT a.*,s.token_hash,s.created_at session_created_at,s.idle_expires_at,s.absolute_expires_at,"
+            "SELECT a.*,s.token_hash,s.session_id,s.created_at session_created_at,"
+            "s.idle_expires_at,s.absolute_expires_at,"
             "s.auth_version session_auth_version,s.enrollment_verified_at "
             "FROM auth_sessions s JOIN accounts a ON a.id=s.account_id "
             "JOIN profiles p ON p.id=a.profile_id "
@@ -1170,17 +1339,164 @@ def resolve_session(raw: str | None):
             con.execute("UPDATE auth_sessions SET revoked_at=? WHERE token_hash=?", (iso(now), digest))
             con.commit()
             return None
-        con.execute(
-            "UPDATE auth_sessions SET last_seen_at=?,idle_expires_at=? WHERE token_hash=?",
-            (iso(now), min(now + timedelta(hours=SESSION_IDLE_HOURS), datetime.fromisoformat(found["absolute_expires_at"])).isoformat(timespec="seconds"), digest),
-        )
+        session_id = found["session_id"] or uuid.uuid4().hex
+        if not found["session_id"]:
+            con.execute(
+                "UPDATE auth_sessions SET session_id=?,last_seen_at=?,idle_expires_at=? WHERE token_hash=?",
+                (
+                    session_id,
+                    iso(now),
+                    min(
+                        now + timedelta(hours=SESSION_IDLE_HOURS),
+                        datetime.fromisoformat(found["absolute_expires_at"]),
+                    ).isoformat(timespec="seconds"),
+                    digest,
+                ),
+            )
+        else:
+            con.execute(
+                "UPDATE auth_sessions SET last_seen_at=?,idle_expires_at=? WHERE token_hash=?",
+                (
+                    iso(now),
+                    min(
+                        now + timedelta(hours=SESSION_IDLE_HOURS),
+                        datetime.fromisoformat(found["absolute_expires_at"]),
+                    ).isoformat(timespec="seconds"),
+                    digest,
+                ),
+            )
         con.commit()
         account = _account(found)
+        account["session_id"] = session_id
         account["session_created_at"] = found["session_created_at"]
         account["session_token_hash"] = found["token_hash"]
         account["enrollment_verified_at"] = found["enrollment_verified_at"]
         account["enrollment_verified"] = is_enrollment_verified(found["enrollment_verified_at"], now=now)
         return account
+
+
+def _session_timestamp_active(raw_expiry: str | None, now: datetime) -> bool:
+    if not raw_expiry:
+        return False
+    try:
+        parsed = datetime.fromisoformat(str(raw_expiry).replace(" ", "T").replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return now < parsed
+
+
+def list_account_sessions(account_id: str, *, current_token_hash: str | None = None) -> list[dict]:
+    now = utc_now()
+    with auth_connect() as con:
+        rows = con.execute(
+            "SELECT s.token_hash,s.session_id,s.created_at,s.last_seen_at,"
+            "s.idle_expires_at,s.absolute_expires_at,s.client_label,s.auth_method,s.ip_prefix "
+            "FROM auth_sessions s "
+            "JOIN accounts a ON a.id=s.account_id "
+            "JOIN profiles p ON p.id=a.profile_id "
+            "WHERE s.account_id=? AND s.revoked_at IS NULL "
+            "AND s.auth_version=a.auth_version AND a.status='active' AND p.status='active' "
+            "ORDER BY s.last_seen_at DESC,s.created_at DESC",
+            (account_id,),
+        ).fetchall()
+    active: list[dict] = []
+    for item in rows:
+        if not item["session_id"]:
+            continue
+        if not _session_timestamp_active(item["idle_expires_at"], now):
+            continue
+        if not _session_timestamp_active(item["absolute_expires_at"], now):
+            continue
+        is_current = bool(
+            current_token_hash and hmac.compare_digest(item["token_hash"], current_token_hash)
+        )
+        method = item["auth_method"] if item["auth_method"] in ALLOWED_AUTH_METHODS else "password"
+        active.append(
+            {
+                "session_id": str(item["session_id"]),
+                "client_label": normalize_client_label(item["client_label"]),
+                "auth_method": method,
+                "ip_prefix": mask_session_ip_prefix(item["ip_prefix"]),
+                "created_at": str(item["created_at"]),
+                "last_seen_at": str(item["last_seen_at"]),
+                "idle_expires_at": str(item["idle_expires_at"]),
+                "absolute_expires_at": str(item["absolute_expires_at"]),
+                "is_current": is_current,
+            }
+        )
+    active.sort(key=lambda entry: (0 if entry["is_current"] else 1))
+    return active
+
+
+def revoke_account_session(
+    account_id: str, session_id: str, *, current_token_hash: str
+) -> None:
+    if not current_token_hash:
+        raise PermissionError("Authentication required.")
+    clean_id = (session_id or "").strip()
+    if not clean_id or len(clean_id) > 128 or any(ord(ch) < 32 for ch in clean_id):
+        raise LookupError("Session not found.")
+    now = iso(utc_now())
+    with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        target = con.execute(
+            "SELECT token_hash,client_label FROM auth_sessions "
+            "WHERE account_id=? AND session_id=?",
+            (account_id, clean_id),
+        ).fetchone()
+        if not target:
+            con.rollback()
+            raise LookupError("Session not found.")
+        if hmac.compare_digest(target["token_hash"], current_token_hash):
+            con.rollback()
+            raise ValueError("Use Sign out to end your current session.")
+        con.execute(
+            "UPDATE auth_sessions SET revoked_at=COALESCE(revoked_at,?) "
+            "WHERE account_id=? AND session_id=?",
+            (now, account_id, clean_id),
+        )
+        con.commit()
+    LOGGER.info(
+        "audit action=revoke_session account_id=%s client=%s",
+        _sanitize_log_field(account_id),
+        _sanitize_log_field(normalize_client_label(target["client_label"])),
+    )
+
+
+def revoke_other_sessions(account_id: str, *, current_token_hash: str) -> int:
+    if not current_token_hash:
+        raise PermissionError("Authentication required.")
+    now_dt = utc_now()
+    now = iso(now_dt)
+    with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        candidates = con.execute(
+            "SELECT s.idle_expires_at,s.absolute_expires_at,s.auth_version,a.auth_version AS current_auth_version "
+            "FROM auth_sessions s JOIN accounts a ON a.id=s.account_id "
+            "WHERE s.account_id=? AND s.token_hash!=? AND s.revoked_at IS NULL",
+            (account_id, current_token_hash),
+        ).fetchall()
+        active_count = sum(
+            1
+            for item in candidates
+            if item["auth_version"] == item["current_auth_version"]
+            and _session_timestamp_active(item["idle_expires_at"], now_dt)
+            and _session_timestamp_active(item["absolute_expires_at"], now_dt)
+        )
+        con.execute(
+            "UPDATE auth_sessions SET revoked_at=? "
+            "WHERE account_id=? AND token_hash!=? AND revoked_at IS NULL",
+            (now, account_id, current_token_hash),
+        )
+        con.commit()
+    LOGGER.info(
+        "audit action=revoke_other_sessions account_id=%s revoked_count=%d",
+        _sanitize_log_field(account_id),
+        int(active_count),
+    )
+    return int(active_count)
 
 
 def mark_session_enrollment_verified(raw: str | None) -> bool:

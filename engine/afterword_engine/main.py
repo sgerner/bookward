@@ -311,6 +311,47 @@ def _request_client_ip(request: Request) -> str:
     return _verified_client_ip(request)
 
 
+def _request_client_label(request: Request) -> str:
+    if getattr(request.state, "service_authenticated", False):
+        forwarded = request.headers.get("x-bookward-client-label")
+        if forwarded and forwarded.strip() in identity_store.ALLOWED_CLIENT_LABELS:
+            return identity_store.normalize_client_label(forwarded)
+    return identity_store.parse_client_label(request.headers.get("user-agent"))
+
+
+def _trusted_session_ip_prefix(request: Request) -> str:
+    if not getattr(request.state, "service_authenticated", False):
+        return ""
+    forwarded = _normalize_ip(request.headers.get("x-bookward-client-ip"))
+    if not forwarded:
+        return ""
+    return identity_store.mask_session_ip_prefix(forwarded)
+
+
+def _issue_session(
+    account_id: str,
+    request: Request,
+    *,
+    auth_method: Literal["password", "oidc"],
+) -> tuple[str, dict]:
+    return identity_store.create_session(
+        account_id,
+        client_label=_request_client_label(request),
+        auth_method=auth_method,
+        ip_prefix=_trusted_session_ip_prefix(request),
+    )
+
+
+def _session_token_hash(account: dict, request: Request) -> str:
+    stored = account.get("session_token_hash")
+    if isinstance(stored, str) and stored:
+        return stored
+    raw = request.headers.get("x-bookward-session") or ""
+    if not raw:
+        return ""
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 def _require_admin(request):
     account = _principal(request)
     if account["role"] != "admin":
@@ -1397,6 +1438,7 @@ async def authenticate_engine_request(request: Request, call_next):
                 headers={"cache-control": "no-store"},
             )
         service_authenticated = True
+    request.state.service_authenticated = service_authenticated
     request.state.client_ip = _verified_client_ip(
         request, service_authenticated=service_authenticated
     )
@@ -1580,16 +1622,16 @@ def local_login(payload: LocalLoginIn, request: Request):
         ) from exc
     if not account:
         raise HTTPException(401, "Username or password is incorrect")
-    raw, account = identity_store.create_session(account["id"])
+    raw, account = _issue_session(account["id"], request, auth_method="password")
     return {"session_token": raw, "max_age": identity_store.SESSION_IDLE_HOURS * 3600, "account": account}
 
 
 @app.post("/auth/setup")
-def initial_admin_setup(payload: InitialAdminIn):
+def initial_admin_setup(payload: InitialAdminIn, request: Request):
     try:
         account = identity_store.create_first_admin(payload.username, payload.password)
         _ensure_profile_database("legacy")
-        raw, account = identity_store.create_session(account["id"])
+        raw, account = _issue_session(account["id"], request, auth_method="password")
         return {"session_token": raw, "max_age": identity_store.SESSION_IDLE_HOURS * 3600, "account": account}
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
@@ -1618,6 +1660,54 @@ def auth_me(request: Request):
 def auth_logout(request: Request):
     identity_store.revoke_session(request.headers.get("x-bookward-session"))
     return {"logged_out": True}
+
+
+@app.get("/auth/sessions")
+def auth_list_sessions(request: Request):
+    account = _principal(request)
+    token_hash = _session_token_hash(account, request)
+    if not token_hash:
+        raise HTTPException(401, "Authentication required")
+    return {
+        "sessions": identity_store.list_account_sessions(
+            account["id"], current_token_hash=token_hash
+        )
+    }
+
+
+@app.post("/auth/sessions/revoke-others")
+@app.delete("/auth/sessions")
+def auth_revoke_other_sessions(request: Request):
+    account = _principal(request)
+    token_hash = _session_token_hash(account, request)
+    if not token_hash:
+        raise HTTPException(401, "Authentication required")
+    try:
+        revoked_count = identity_store.revoke_other_sessions(
+            account["id"], current_token_hash=token_hash
+        )
+    except PermissionError as exc:
+        raise HTTPException(401, str(exc)) from exc
+    return {"revoked": True, "revoked_count": revoked_count}
+
+
+@app.delete("/auth/sessions/{session_id}")
+def auth_revoke_session(session_id: str, request: Request):
+    account = _principal(request)
+    token_hash = _session_token_hash(account, request)
+    if not token_hash:
+        raise HTTPException(401, "Authentication required")
+    try:
+        identity_store.revoke_account_session(
+            account["id"], session_id, current_token_hash=token_hash
+        )
+    except PermissionError as exc:
+        raise HTTPException(401, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"revoked": True, "session_id": session_id.strip()}
 
 
 @app.post("/auth/password/change")
@@ -1655,7 +1745,7 @@ def change_password(payload: PasswordChangeIn, request: Request):
         raise HTTPException(400, str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
-    raw, updated = identity_store.create_session(account["id"])
+    raw, updated = _issue_session(account["id"], request, auth_method="password")
     return {
         "changed": True,
         "session_token": raw,
@@ -2112,7 +2202,7 @@ async def oidc_callback(request: Request, code: str = Query(min_length=1, max_le
     except Exception as exc:
         LOGGER.exception("Could not initialize OIDC profile %s", account["profile_id"])
         raise HTTPException(503, "Your Bookward profile is temporarily unavailable. Please try again.") from exc
-    raw, account = identity_store.create_session(account["id"])
+    raw, account = _issue_session(account["id"], request, auth_method="oidc")
     return {"session_token": raw, "max_age": identity_store.SESSION_IDLE_HOURS * 3600, "account": account}
 
 

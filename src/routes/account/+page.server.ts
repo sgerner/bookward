@@ -9,13 +9,26 @@ import { EngineError, engine } from '#lib/server/engine.js';
 import { formatWaitDuration } from '#lib/lockout-ui.js';
 import {
 	currentClientIp,
+	currentClientLabel,
 	currentSessionToken,
 	resolveClientAddress,
+	resolveClientLabel,
 	setCurrentSessionToken,
 	withRequestContext
 } from '#lib/server/request-context.js';
 
 type IdentityInfo = { id: number; issuer: string; email: string; created_at: string };
+export type ActiveSession = {
+	session_id: string;
+	client_label: string;
+	auth_method: 'password' | 'oidc';
+	ip_prefix: string;
+	created_at: string;
+	last_seen_at: string;
+	expires_at: string;
+	is_current: boolean;
+};
+type SessionsResponse = { sessions: ActiveSession[] };
 type AuthMethods = {
 	password_enabled: boolean;
 	has_local_username?: boolean;
@@ -51,15 +64,18 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 	if (!locals.user) throw redirect(303, '/login');
 	let methods: AuthMethods;
 	let config: AuthConfig;
+	let sessionsPayload: SessionsResponse | undefined;
 	try {
-		[methods, config] = await Promise.all([
+		[methods, config, sessionsPayload] = await Promise.all([
 			engine<AuthMethods>('/auth/identities'),
-			engine<AuthConfig>('/auth/config')
+			engine<AuthConfig>('/auth/config'),
+			engine<SessionsResponse>('/auth/sessions')
 		]);
 	} catch (error) {
 		if (error instanceof EngineError && error.status === 401) throw redirect(303, '/login');
 		throw httpError(503, "Bookward's recommendation engine is unavailable.");
 	}
+	const sessions = Array.isArray(sessionsPayload?.sessions) ? sessionsPayload.sessions : [];
 	const hasLocalUsername = ownsLocalUsername(
 		locals.user.username,
 		methods.has_local_username ?? locals.user.has_local_username
@@ -72,6 +88,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 			has_local_username: hasLocalUsername
 		},
 		methods: { ...methods, has_local_username: hasLocalUsername, enrollment_verified: enrollmentVerified },
+		sessions,
 		oidcEnabled: config.oidc_enabled,
 		enrollmentVerified,
 		forcePasswordChange: url.searchParams.get('force_password_change') === '1',
@@ -127,20 +144,23 @@ export const actions: Actions = {
 			});
 		}
 		const clientIp = currentClientIp() ?? resolveClientAddress(event);
+		const clientLabel = currentClientLabel() ?? resolveClientLabel(event);
 		try {
 			const payload = !hasLocalUsername
 				? { username, current_password, new_password }
 				: { current_password, new_password };
-			const result = await withRequestContext({ sessionToken: currentSessionToken(), clientIp }, () =>
-				engine<{
-					session_token: string;
-					max_age: number;
-					username?: string;
-					has_local_username?: boolean;
-				}>('/auth/password/change', {
-					method: 'POST',
-					body: JSON.stringify(payload)
-				})
+			const result = await withRequestContext(
+				{ sessionToken: currentSessionToken(), clientIp, clientLabel },
+				() =>
+					engine<{
+						session_token: string;
+						max_age: number;
+						username?: string;
+						has_local_username?: boolean;
+					}>('/auth/password/change', {
+						method: 'POST',
+						body: JSON.stringify(payload)
+					})
 			);
 			cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
 			setCurrentSessionToken(result.session_token);
@@ -197,6 +217,43 @@ export const actions: Actions = {
 			return fail(error instanceof EngineError ? error.status : 503, {
 				formId: 'unlink',
 				message: error instanceof Error ? error.message : 'Login method could not be removed.'
+			});
+		}
+	},
+	revokeSession: async ({ request }) => {
+		const form = await request.formData();
+		const sessionId = String(form.get('session_id') || '').trim();
+		if (!sessionId || sessionId.length > 128 || !/^[A-Za-z0-9_-]+$/.test(sessionId)) {
+			return fail(400, { formId: 'revokeSession', message: 'Choose a valid active session.' });
+		}
+		try {
+			await engine(`/auth/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+			return { formId: 'revokeSession', message: 'Session signed out.' };
+		} catch (error) {
+			return fail(error instanceof EngineError ? error.status : 503, {
+				formId: 'revokeSession',
+				message: error instanceof Error ? error.message : 'Session could not be signed out.'
+			});
+		}
+	},
+	revokeOtherSessions: async () => {
+		try {
+			const result = await engine<{ revoked_count?: number }>('/auth/sessions/revoke-others', {
+				method: 'POST',
+				body: '{}'
+			});
+			const count = typeof result?.revoked_count === 'number' ? result.revoked_count : 0;
+			const message =
+				count === 1
+					? 'Signed out 1 other session.'
+					: count > 1
+						? `Signed out ${count} other sessions.`
+						: 'Other sessions signed out.';
+			return { formId: 'revokeOtherSessions', message };
+		} catch (error) {
+			return fail(error instanceof EngineError ? error.status : 503, {
+				formId: 'revokeOtherSessions',
+				message: error instanceof Error ? error.message : 'Other sessions could not be signed out.'
 			});
 		}
 	},

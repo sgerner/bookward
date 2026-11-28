@@ -8,7 +8,14 @@ import {
 	sanitizeEngineMessage,
 	validateClientIpConfig
 } from './engine';
-import { withRequestContext, withSessionToken } from './request-context';
+import {
+	ALLOWED_CLIENT_LABELS,
+	DEFAULT_CLIENT_LABEL,
+	parseClientLabel,
+	resolveClientLabel,
+	withRequestContext,
+	withSessionToken
+} from './request-context';
 
 afterEach(() => {
 	vi.unstubAllGlobals();
@@ -232,5 +239,79 @@ describe('private engine client', () => {
 		vi.stubEnv('ADDRESS_HEADER', 'x-forwarded-for');
 		vi.stubEnv('ENGINE_SERVICE_SECRET', '');
 		await expect(engine('/auth/config')).rejects.toThrow(/ENGINE_SERVICE_SECRET must be set/);
+	});
+
+	it('maps User-Agent strings to allowlisted coarse labels and strips spoofed client label headers', async () => {
+		expect(
+			parseClientLabel(
+				'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:131.0) Gecko/20100101 Firefox/131.0'
+			)
+		).toBe('Firefox on macOS');
+		expect(
+			parseClientLabel(
+				'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1'
+			)
+		).toBe('Safari on iPhone');
+		expect(
+			parseClientLabel(
+				'Mozilla/5.0 (Linux; U; Android 2.0; en-us;) AppleWebKit/533.1 (KHTML, like Gecko) Version/4.0 Mobile Safari/533.1 (Kobo Touch)'
+			)
+		).toBe('Kobo e-reader');
+		expect(
+			parseClientLabel(
+				'Mozilla/5.0 (X11; U; Linux armv7l like Android; en-us) AppleWebKit/531.2+ (KHTML, like Gecko) Version/5.0 Safari/533.2+ Kindle/3.0+'
+			)
+		).toBe('Kindle');
+		expect(parseClientLabel('CustomAgent/9.9\r\ninjected: 1')).toBe(DEFAULT_CLIENT_LABEL);
+		for (const sample of [
+			'Firefox on macOS',
+			'Safari on iPhone',
+			'Kobo e-reader',
+			'Kindle',
+			DEFAULT_CLIENT_LABEL
+		]) {
+			expect(ALLOWED_CLIENT_LABELS.has(sample)).toBe(true);
+		}
+
+		expect(
+			resolveClientLabel({
+				request: new Request('https://bookward.test/account', {
+					headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Edg/131.0.0.0' }
+				})
+			})
+		).toBe('Edge on Windows');
+
+		const fetchMock = vi.fn().mockImplementation(() =>
+			Promise.resolve(
+				new Response(JSON.stringify({ ok: true }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				})
+			)
+		);
+		vi.stubGlobal('fetch', fetchMock);
+
+		await withRequestContext({ clientLabel: 'Kobo e-reader' }, () =>
+			engine('/auth/login', {
+				method: 'POST',
+				headers: { 'x-bookward-client-label': 'Safari on iPhone' },
+				body: '{}'
+			})
+		);
+
+		let [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+		let headers = new Headers(init.headers);
+		expect(headers.get('x-bookward-client-label')).toBe('Kobo e-reader');
+
+		await withRequestContext({ clientLabel: 'Unallowlisted Custom String' }, () =>
+			engine('/auth/login', {
+				method: 'POST',
+				headers: { 'x-bookward-client-label': 'Firefox on macOS' },
+				body: '{}'
+			})
+		);
+		[, init] = fetchMock.mock.calls[1] as [string, RequestInit];
+		headers = new Headers(init.headers);
+		expect(headers.get('x-bookward-client-label')).toBeNull();
 	});
 });

@@ -12,7 +12,24 @@
 	} from '#lib/form-errors.js';
 	import type { ActionData, PageData } from './$types';
 
-	let { data, form }: { data: PageData; form: ActionData } = $props();
+	type AccountPageData = Omit<PageData, 'sessions'> & { sessions?: PageData['sessions'] };
+	let { data, form }: { data: AccountPageData; form: ActionData } = $props();
+	const sessionTime = new Intl.DateTimeFormat('en', {
+		dateStyle: 'medium',
+		timeStyle: 'short',
+		timeZone: 'UTC'
+	});
+	const formatSessionTimestamp = (value: string) => {
+		const parsed = new Date(value);
+		if (Number.isNaN(parsed.getTime())) return value;
+		return `${sessionTime.format(parsed)} UTC`;
+	};
+	const sessionAuthMethodLabel = (method: string) =>
+		method === 'oidc' ? 'Single sign-on' : 'Password';
+	const activeSessions = $derived(data.sessions ?? []);
+	const otherSessionsCount = $derived(
+		activeSessions.filter((session) => !session.is_current).length
+	);
 	const isFormRateLimited = (formId: string) =>
 		Boolean(form && form.formId === formId && 'rateLimited' in form && form.rateLimited);
 	const changePasswordRateLimited = $derived(isFormRateLimited('changePassword'));
@@ -213,6 +230,86 @@
 		{#if data.oidcEnabled}
 			<a class="btn btn-reflow preset-tonal-primary mt-5" href="/auth/oidc/start?intent=link&amp;profile_id={encodeURIComponent(data.user.profile_id)}">Link SSO identity</a>
 			<p class="mt-2 text-xs text-surface-700-300">Linking requires a sign-in within the last 10 minutes. Sign out and back in if asked to confirm.</p>
+		{/if}
+	</section>
+	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6">
+		<h2 class="text-xl font-semibold">Active sessions</h2>
+		<p class="mt-1 text-sm text-surface-700-300">Review browsers and devices currently signed in to this profile, and sign out sessions you no longer use.</p>
+		{#if formSuccessBanner(form, 'revokeSession')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'revokeSession')}</p>
+		{/if}
+		{#if formSuccessBanner(form, 'revokeOtherSessions')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'revokeOtherSessions')}</p>
+		{/if}
+		{#if formErrorBanner(form, 'revokeSession')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'revokeSession')}</p>
+		{/if}
+		{#if formErrorBanner(form, 'revokeOtherSessions')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'revokeOtherSessions')}</p>
+		{/if}
+		{#if activeSessions.length}
+			<div class="mt-4 grid gap-3">
+				{#each activeSessions as session (session.session_id)}
+					<div class="flex flex-wrap items-start justify-between gap-3 rounded-xl bg-surface-100-800 p-3">
+						<div class="grid min-w-0 gap-1">
+							<div class="flex flex-wrap items-center gap-2">
+								<p class="text-reflow font-medium">{session.client_label}</p>
+								{#if session.is_current}
+									<span class="badge text-reflow preset-tonal-primary">Current session</span>
+								{/if}
+							</div>
+							<p class="text-reflow text-sm text-surface-700-300">
+								{sessionAuthMethodLabel(session.auth_method)}{#if session.ip_prefix}{' '}<span aria-hidden="true">·</span> Network <code class="url-reflow font-mono text-xs">{session.ip_prefix}</code>{/if}
+							</p>
+							<p class="text-reflow text-xs text-surface-700-300">
+								Signed in {formatSessionTimestamp(session.created_at)} <span aria-hidden="true">·</span> Last active {formatSessionTimestamp(session.last_seen_at)}
+							</p>
+						</div>
+						{#if !session.is_current}
+							<details class="min-w-0 max-w-full">
+								<summary
+									class="btn btn-sm btn-reflow cursor-pointer preset-tonal-error"
+									aria-label={`Revoke ${session.client_label} session`}
+								>Revoke</summary>
+								<form
+									method="POST"
+									action="?/revokeSession"
+									use:enhance={enhanceForm}
+									class="mt-2 grid min-w-0 max-w-xs justify-items-start gap-2"
+								>
+									<ProfileField profileId={data.user?.profile_id} />
+									<input type="hidden" name="session_id" value={session.session_id} />
+									<p class="text-reflow text-xs text-surface-700-300">This browser or device will need to sign in again.</p>
+									<button
+										class="btn btn-sm btn-reflow preset-filled-error-500"
+										type="submit"
+										aria-label={`Confirm revoke: ${session.client_label}`}
+									>Confirm revoke</button>
+								</form>
+							</details>
+						{/if}
+					</div>
+				{/each}
+			</div>
+		{:else}
+			<p class="mt-4 text-sm text-surface-700-300">No active sessions found for this profile.</p>
+		{/if}
+		{#if otherSessionsCount > 0}
+			<details class="mt-5 min-w-0 max-w-full">
+				<summary class="btn btn-reflow cursor-pointer preset-tonal-error">Sign out other sessions</summary>
+				<form
+					method="POST"
+					action="?/revokeOtherSessions"
+					use:enhance={enhanceForm}
+					class="mt-3 grid min-w-0 max-w-md justify-items-start gap-2"
+				>
+					<ProfileField profileId={data.user?.profile_id} />
+					<p class="text-reflow text-xs text-surface-700-300">
+						Sign out {otherSessionsCount === 1 ? '1 other active session' : `all ${otherSessionsCount} other active sessions`} while keeping this browser signed in.
+					</p>
+					<button class="btn btn-sm btn-reflow preset-filled-error-500" type="submit">Confirm sign out other sessions</button>
+				</form>
+			</details>
 		{/if}
 	</section>
 	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6">

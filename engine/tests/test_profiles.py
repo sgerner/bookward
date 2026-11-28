@@ -4834,3 +4834,490 @@ def test_admin_password_reset_blocks_sso_only_accounts_and_rejects_reserved_user
 
     reloaded = profiles.account_by_id(sso_reader["id"])
     assert reloaded["must_change_password"] is False
+
+
+def test_legacy_auth_sessions_migration_backfills_opaque_ids_idempotently(
+    tmp_path: Path, monkeypatch
+):
+    from datetime import datetime, timedelta, timezone
+
+    legacy_root = tmp_path / "legacy-auth-upgrade"
+    legacy_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "db", str(legacy_root / "afterword.db"))
+    auth_file = profiles.auth_path()
+    auth_file.parent.mkdir(parents=True, exist_ok=True)
+
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    future_iso = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(timespec="seconds")
+    raw_token_1 = "legacy-raw-token-one"
+    raw_token_2 = "legacy-raw-token-two"
+    hash_1 = hashlib.sha256(raw_token_1.encode()).hexdigest()
+    hash_2 = hashlib.sha256(raw_token_2.encode()).hexdigest()
+
+    con = sqlite3.connect(auth_file)
+    try:
+        con.executescript(
+            """
+            CREATE TABLE profiles (
+                id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                profile_id TEXT NOT NULL UNIQUE REFERENCES profiles(id),
+                username TEXT NOT NULL,
+                normalized_username TEXT NOT NULL UNIQUE,
+                has_local_username INTEGER NOT NULL DEFAULT 1,
+                display_name TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT 'user',
+                status TEXT NOT NULL DEFAULT 'active',
+                password_hash TEXT,
+                must_change_password INTEGER NOT NULL DEFAULT 0,
+                auth_version INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE auth_sessions (
+                token_hash TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                auth_version INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                idle_expires_at TEXT NOT NULL,
+                absolute_expires_at TEXT NOT NULL,
+                revoked_at TEXT,
+                enrollment_verified_at TEXT
+            );
+            """
+        )
+        con.execute(
+            "INSERT INTO profiles(id, display_name, created_at) VALUES('legacy', 'My profile', ?)",
+            (now_iso,),
+        )
+        con.execute(
+            "INSERT INTO accounts(id, profile_id, username, normalized_username, has_local_username, "
+            "display_name, role, status, password_hash, must_change_password, auth_version, created_at, updated_at) "
+            "VALUES('acc-legacy', 'legacy', 'upgraded', 'upgraded', 1, 'Upgraded', 'admin', 'active', "
+            "'argon2-placeholder', 0, 1, ?, ?)",
+            (now_iso, now_iso),
+        )
+        con.execute(
+            "INSERT INTO auth_sessions(token_hash, account_id, auth_version, created_at, last_seen_at, idle_expires_at, absolute_expires_at) "
+            "VALUES(?, 'acc-legacy', 1, ?, ?, ?, ?)",
+            (hash_1, now_iso, now_iso, future_iso, future_iso),
+        )
+        con.execute(
+            "INSERT INTO auth_sessions(token_hash, account_id, auth_version, created_at, last_seen_at, idle_expires_at, absolute_expires_at, revoked_at) "
+            "VALUES(?, 'acc-legacy', 1, ?, ?, ?, ?, ?)",
+            (hash_2, now_iso, now_iso, future_iso, future_iso, now_iso),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    # Run initialize_auth twice to confirm idempotent migration and unique index creation.
+    profiles.initialize_auth()
+    profiles.initialize_auth()
+
+    with profiles.auth_connect() as verify_con:
+        cols = {
+            row[1]
+            for row in verify_con.execute("PRAGMA table_info(auth_sessions)").fetchall()
+        }
+        assert {"session_id", "client_label", "auth_method", "ip_prefix"}.issubset(cols)
+        migrated_rows = verify_con.execute(
+            "SELECT token_hash, session_id, client_label, auth_method, ip_prefix FROM auth_sessions"
+        ).fetchall()
+        assert len(migrated_rows) == 2
+        seen_ids = set()
+        for row in migrated_rows:
+            assert row["session_id"]
+            assert row["session_id"] not in {hash_1, hash_2}
+            assert row["client_label"] == "Web browser"
+            assert row["auth_method"] == "password"
+            assert row["ip_prefix"] == ""
+            seen_ids.add(row["session_id"])
+        assert len(seen_ids) == 2
+
+    listed = profiles.list_account_sessions("acc-legacy", current_token_hash=hash_1)
+    assert len(listed) == 1
+    assert listed[0]["is_current"] is True
+    assert listed[0]["client_label"] == "Web browser"
+    assert "token_hash" not in listed[0]
+    assert hash_1 not in str(listed)
+
+
+@respx.mock
+def test_session_metadata_allowlist_and_trusted_proxy_ip_prefix_across_auth_endpoints(
+    tmp_path: Path, monkeypatch, caplog
+):
+    fresh_root = tmp_path / "fresh-setup"
+    fresh_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "db", str(fresh_root / "afterword.db"))
+    monkeypatch.setattr(settings, "service_secret", "")
+    profiles.initialize_auth()
+
+    # User-Agent parser only emits allowlisted coarse labels and drops arbitrary strings/newlines.
+    malicious_ua = "EvilBrowser/1.0\r\naction=forged_log token=secret"
+    assert profiles.parse_client_label(malicious_ua) == "Web browser"
+    assert profiles.parse_client_label(
+        "Mozilla/5.0 (Linux; U; Android 2.0; en-us;) AppleWebKit/533.1 (Kobo Touch)"
+    ) == "Kobo e-reader"
+    assert profiles.parse_client_label(
+        "Mozilla/5.0 (X11; U; Linux armv7l like Android; en-us) Kindle/3.0+"
+    ) == "Kindle"
+
+    caplog.set_level(logging.INFO)
+    with TestClient(app) as client:
+        # 1. /auth/setup without trusted service_secret must NOT record spoofed client IP prefixes.
+        setup_res = client.post(
+            "/auth/setup",
+            headers={
+                "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14.0; rv:132.0) Gecko/20100101 Firefox/132.0",
+                "x-bookward-client-ip": "198.51.100.77",
+            },
+            json={
+                "username": "founder",
+                "password": "founder-password-1234",
+                "display_name": "Founder",
+            },
+        )
+        assert setup_res.status_code == 200
+        setup_token = setup_res.json()["session_token"]
+        setup_sessions = client.get(
+            "/auth/sessions", headers={"x-bookward-session": setup_token}
+        ).json()["sessions"]
+        assert len(setup_sessions) == 1
+        assert setup_sessions[0]["client_label"] == "Firefox on macOS"
+        assert setup_sessions[0]["auth_method"] == "password"
+        assert setup_sessions[0]["ip_prefix"] == ""
+
+        # Enable trusted proxy forwarding via service_secret.
+        monkeypatch.setattr(settings, "service_secret", "internal-proxy-secret")
+
+        # 2. /auth/login records masked /24 IPv4 prefix and allowlisted label, stripping raw UA.
+        login_res = client.post(
+            "/auth/login",
+            headers={
+                "x-bookward-service": "internal-proxy-secret",
+                "x-bookward-client-ip": "198.51.100.77",
+                "x-bookward-client-label": malicious_ua,
+                "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Version/18.1 Mobile/15E148 Safari/604.1",
+            },
+            json={"username": "founder", "password": "founder-password-1234"},
+        )
+        assert login_res.status_code == 200
+        login_token = login_res.json()["session_token"]
+
+        # 3. /auth/password/change rotates session and records IPv6 /48 prefix + coarse label.
+        pw_change_res = client.post(
+            "/auth/password/change",
+            headers={
+                "x-bookward-service": "internal-proxy-secret",
+                "x-bookward-session": login_token,
+                "x-bookward-client-ip": "2001:db8:cafe:1234:5678::99",
+                "x-bookward-client-label": "Kobo e-reader",
+            },
+            json={
+                "current_password": "founder-password-1234",
+                "new_password": "founder-rotated-password-5678",
+            },
+        )
+        assert pw_change_res.status_code == 200
+        rotated_token = pw_change_res.json()["session_token"]
+        rotated_sessions = client.get(
+            "/auth/sessions",
+            headers={
+                "x-bookward-service": "internal-proxy-secret",
+                "x-bookward-session": rotated_token,
+            },
+        ).json()["sessions"]
+        assert len(rotated_sessions) == 1
+        assert rotated_sessions[0]["client_label"] == "Kobo e-reader"
+        assert rotated_sessions[0]["auth_method"] == "password"
+        assert rotated_sessions[0]["ip_prefix"] == "2001:db8:cafe::/48"
+
+        # 4. /auth/oidc/callback records auth_method == 'oidc', coarse label, and /24 prefix.
+        issuer = "https://idp.session.example"
+        client_id = "bookward-session-client"
+        monkeypatch.setattr(settings, "oidc_issuer", issuer)
+        monkeypatch.setattr(settings, "oidc_client_id", client_id)
+        monkeypatch.setattr(settings, "oidc_client_secret", "oidc-session-secret")
+        monkeypatch.setattr(
+            settings, "oidc_redirect_uri", "https://bookward.example/auth/oidc/callback"
+        )
+        monkeypatch.setattr(settings, "oidc_auto_provision", True)
+
+        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        public = private_key.public_key().public_numbers()
+
+        def encoded_integer(value: int) -> str:
+            raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
+            return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+        respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "issuer": issuer,
+                    "authorization_endpoint": f"{issuer}/authorize",
+                    "token_endpoint": f"{issuer}/token",
+                    "jwks_uri": f"{issuer}/jwks",
+                },
+            )
+        )
+        respx.get(f"{issuer}/jwks").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "keys": [
+                        {
+                            "kty": "RSA",
+                            "use": "sig",
+                            "alg": "RS256",
+                            "kid": "session-oidc-key",
+                            "n": encoded_integer(public.n),
+                            "e": encoded_integer(public.e),
+                        }
+                    ]
+                },
+            )
+        )
+        expected_nonce = ""
+
+        def issue_oidc_token(_req):
+            now = int(time.time())
+            signed = jwt.encode(
+                {
+                    "iss": issuer,
+                    "sub": "oidc-session-subject-1",
+                    "aud": client_id,
+                    "iat": now,
+                    "exp": now + 600,
+                    "nonce": expected_nonce,
+                    "email": "ereader@example.test",
+                    "name": "OIDC Reader",
+                },
+                private_key,
+                algorithm="RS256",
+                headers={"kid": "session-oidc-key"},
+            )
+            return httpx.Response(200, json={"id_token": signed})
+
+        respx.post(f"{issuer}/token").mock(side_effect=issue_oidc_token)
+
+        start = client.get(
+            "/auth/oidc/start", headers={"x-bookward-service": "internal-proxy-secret"}
+        )
+        assert start.status_code == 200
+        auth_query = parse_qs(urlparse(start.json()["authorization_url"]).query)
+        expected_nonce = auth_query["nonce"][0]
+
+        callback = client.get(
+            "/auth/oidc/callback",
+            params={"code": "valid-oidc-code", "state": auth_query["state"][0]},
+            headers={
+                "x-bookward-service": "internal-proxy-secret",
+                "x-oidc-state": start.json()["csrf"],
+                "x-bookward-client-ip": "203.0.113.200",
+                "x-bookward-client-label": "Kindle",
+            },
+        )
+        assert callback.status_code == 200
+        oidc_token = callback.json()["session_token"]
+        oidc_sessions = client.get(
+            "/auth/sessions",
+            headers={
+                "x-bookward-service": "internal-proxy-secret",
+                "x-bookward-session": oidc_token,
+            },
+        ).json()["sessions"]
+        assert len(oidc_sessions) == 1
+        assert oidc_sessions[0]["client_label"] == "Kindle"
+        assert oidc_sessions[0]["auth_method"] == "oidc"
+        assert oidc_sessions[0]["ip_prefix"] == "203.0.113.0/24"
+
+    # Never log raw session tokens or SHA-256 token_hash digests.
+    for sensitive in (
+        setup_token,
+        login_token,
+        rotated_token,
+        oidc_token,
+        hashlib.sha256(rotated_token.encode()).hexdigest(),
+        hashlib.sha256(oidc_token.encode()).hexdigest(),
+    ):
+        assert all(sensitive not in rec.getMessage() for rec in caplog.records)
+
+
+def test_list_and_revoke_sessions_for_password_and_oidc_only_accounts(identity_store, caplog):
+    from datetime import datetime, timedelta, timezone
+
+    reader = profiles.create_account("multisess", "multisess-password-long", "Multi Reader")
+    other_reader = profiles.create_account("neighbor", "neighbor-password-long", "Neighbor")
+    sso_only = profiles.create_oidc_account(
+        "https://idp.example.test",
+        "sso-multisess-sub",
+        "sso-multi@example.test",
+        "SSO Multi Reader",
+    )
+
+    desktop_token, _ = profiles.create_session(
+        reader["id"],
+        client_label="Firefox on macOS",
+        auth_method="password",
+        ip_prefix="198.51.100.0/24",
+    )
+    phone_token, _ = profiles.create_session(
+        reader["id"],
+        client_label="Safari on iPhone",
+        auth_method="password",
+        ip_prefix="198.51.100.0/24",
+    )
+    kobo_token, _ = profiles.create_session(
+        reader["id"],
+        client_label="Kobo e-reader",
+        auth_method="oidc",
+        ip_prefix="",
+    )
+    expired_token, _ = profiles.create_session(reader["id"], client_label="Chrome on Linux")
+    revoked_token, _ = profiles.create_session(reader["id"], client_label="Edge on Windows")
+    stale_ver_token, _ = profiles.create_session(reader["id"], client_label="Opera on Windows")
+    neighbor_token, _ = profiles.create_session(other_reader["id"], client_label="Chrome on macOS")
+
+    past_iso = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(timespec="seconds")
+    with profiles.auth_connect() as con:
+        con.execute(
+            "UPDATE auth_sessions SET idle_expires_at=?, absolute_expires_at=? WHERE token_hash=?",
+            (past_iso, past_iso, hashlib.sha256(expired_token.encode()).hexdigest()),
+        )
+        con.execute(
+            "UPDATE auth_sessions SET revoked_at=? WHERE token_hash=?",
+            (past_iso, hashlib.sha256(revoked_token.encode()).hexdigest()),
+        )
+        con.execute(
+            "UPDATE auth_sessions SET auth_version=999 WHERE token_hash=?",
+            (hashlib.sha256(stale_ver_token.encode()).hexdigest(),),
+        )
+
+    neighbor_session_id = profiles.list_account_sessions(
+        other_reader["id"],
+        current_token_hash=hashlib.sha256(neighbor_token.encode()).hexdigest(),
+    )[0]["session_id"]
+
+    caplog.set_level(logging.INFO, logger="afterword_engine.profiles")
+    with TestClient(app) as client:
+        listed_res = client.get("/auth/sessions", headers={"x-bookward-session": desktop_token})
+        assert listed_res.status_code == 200
+        sessions = listed_res.json()["sessions"]
+        assert len(sessions) == 3
+        by_label = {item["client_label"]: item for item in sessions}
+        assert set(by_label) == {"Firefox on macOS", "Safari on iPhone", "Kobo e-reader"}
+        assert by_label["Firefox on macOS"]["is_current"] is True
+        assert by_label["Safari on iPhone"]["is_current"] is False
+        assert by_label["Kobo e-reader"]["is_current"] is False
+        for item in sessions:
+            assert "token_hash" not in item
+
+        # Reject revoking the caller's own session with 400.
+        self_revoke = client.delete(
+            f"/auth/sessions/{by_label['Firefox on macOS']['session_id']}",
+            headers={"x-bookward-session": desktop_token},
+        )
+        assert self_revoke.status_code == 400
+        assert "Sign out" in self_revoke.json()["detail"]
+
+        # Reject revoking another account's session or unknown ID with 404.
+        cross_revoke = client.delete(
+            f"/auth/sessions/{neighbor_session_id}",
+            headers={"x-bookward-session": desktop_token},
+        )
+        assert cross_revoke.status_code == 404
+        unknown_revoke = client.delete(
+            "/auth/sessions/nonexistent_session_identifier",
+            headers={"x-bookward-session": desktop_token},
+        )
+        assert unknown_revoke.status_code == 404
+        assert (
+            client.get("/auth/me", headers={"x-bookward-session": neighbor_token}).status_code
+            == 200
+        )
+
+        # Revoke a single target session (Safari on iPhone): target immediately gets 401, others stay 200.
+        phone_id = by_label["Safari on iPhone"]["session_id"]
+        revoke_phone = client.delete(
+            f"/auth/sessions/{phone_id}",
+            headers={"x-bookward-session": desktop_token},
+        )
+        assert revoke_phone.status_code == 200
+        assert (
+            client.get("/auth/me", headers={"x-bookward-session": phone_token}).status_code == 401
+        )
+        assert (
+            client.get("/auth/me", headers={"x-bookward-session": desktop_token}).status_code
+            == 200
+        )
+        assert (
+            client.get("/auth/me", headers={"x-bookward-session": kobo_token}).status_code == 200
+        )
+
+        # Revoke all other sessions on password account: Kobo gets 401, desktop stays 200.
+        revoke_others = client.post(
+            "/auth/sessions/revoke-others",
+            headers={"x-bookward-session": desktop_token},
+        )
+        assert revoke_others.status_code == 200
+        assert revoke_others.json()["revoked_count"] == 1
+        assert (
+            client.get("/auth/me", headers={"x-bookward-session": kobo_token}).status_code == 401
+        )
+        assert (
+            client.get("/auth/me", headers={"x-bookward-session": desktop_token}).status_code
+            == 200
+        )
+
+        # OIDC-only account can revoke both a single session and all remaining other sessions without a password.
+        sso_current, _ = profiles.create_session(
+            sso_only["id"], client_label="Safari on iPad", auth_method="oidc"
+        )
+        sso_tablet, _ = profiles.create_session(
+            sso_only["id"], client_label="Kindle", auth_method="oidc"
+        )
+        sso_laptop, _ = profiles.create_session(
+            sso_only["id"], client_label="Chrome on macOS", auth_method="oidc"
+        )
+        sso_list = client.get(
+            "/auth/sessions", headers={"x-bookward-session": sso_current}
+        ).json()["sessions"]
+        sso_by_label = {item["client_label"]: item for item in sso_list}
+
+        sso_single = client.delete(
+            f"/auth/sessions/{sso_by_label['Kindle']['session_id']}",
+            headers={"x-bookward-session": sso_current},
+        )
+        assert sso_single.status_code == 200
+        assert (
+            client.get("/auth/me", headers={"x-bookward-session": sso_tablet}).status_code == 401
+        )
+
+        sso_bulk = client.delete(
+            "/auth/sessions",
+            headers={"x-bookward-session": sso_current},
+        )
+        assert sso_bulk.status_code == 200
+        assert sso_bulk.json()["revoked_count"] == 1
+        assert (
+            client.get("/auth/me", headers={"x-bookward-session": sso_laptop}).status_code == 401
+        )
+        assert (
+            client.get("/auth/me", headers={"x-bookward-session": sso_current}).status_code == 200
+        )
+
+    for raw_tok in (desktop_token, phone_token, kobo_token, sso_current, sso_tablet, sso_laptop):
+        digest = hashlib.sha256(raw_tok.encode()).hexdigest()
+        assert all(
+            raw_tok not in rec.getMessage() and digest not in rec.getMessage()
+            for rec in caplog.records
+        )
+

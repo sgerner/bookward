@@ -15,6 +15,7 @@ import {
 } from '#lib/server/cookies.js';
 import {
 	resolveClientAddress,
+	resolveClientLabel,
 	withRequestContext,
 	withSessionToken
 } from '#lib/server/request-context.js';
@@ -201,7 +202,8 @@ export const handle: Handle = async ({ event, resolve }) => {
 	if (isAsset(path)) return withSecurityHeaders(await resolve(event));
 
 	const clientIp = resolveClientAddress(event);
-	return withRequestContext({ clientIp }, async () => {
+	const clientLabel = resolveClientLabel(event);
+	return withRequestContext({ clientIp, clientLabel }, async () => {
 		const session = event.cookies.get(SESSION_COOKIE);
 
 		if (isPublicApiPath(path)) return withSecurityHeaders(await resolve(event));
@@ -276,7 +278,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 				return withSecurityHeaders(new Response(ENGINE_UNAVAILABLE_MESSAGE, { status: 503, headers: { 'cache-control': 'no-store' } }));
 			}
 			event.locals.engineUnavailable = true;
-			const response = await withSessionToken(session, () => resolve(event), clientIp);
+			const response = await withSessionToken(session, () => resolve(event), clientIp, clientLabel);
 			response.headers.set('cache-control', 'private, no-store');
 			return withSecurityHeaders(response);
 		}
@@ -305,7 +307,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 		event.locals.user = user;
 		if (user.must_change_password && path !== '/account' && !path.startsWith('/auth/')) throw redirect(303, '/account?force_password_change=1');
 		event.cookies.set(SESSION_COOKIE, session, sessionRefreshCookieOptions(event.url));
-		const response = await withSessionToken(session, () => resolve(event), clientIp);
+		const response = await withSessionToken(session, () => resolve(event), clientIp, clientLabel);
 		response.headers.set('cache-control', 'private, no-store');
 		return withSecurityHeaders(response);
 	});

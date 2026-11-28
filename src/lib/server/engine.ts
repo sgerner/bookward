@@ -1,5 +1,10 @@
 const env = process.env;
-import { currentClientIp, currentSessionToken } from '#lib/server/request-context.js';
+import {
+	ALLOWED_CLIENT_LABELS,
+	currentClientIp,
+	currentClientLabel,
+	currentSessionToken
+} from '#lib/server/request-context.js';
 
 const base = (env.ENGINE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
 
@@ -40,11 +45,16 @@ function internalHeaders(headers?: HeadersInit, accept = 'application/json') {
   merged.set('accept', accept);
   merged.delete('x-bookward-service');
   merged.delete('x-bookward-client-ip');
+  merged.delete('x-bookward-client-label');
   if (env.ENGINE_SERVICE_SECRET?.trim()) merged.set('x-bookward-service', env.ENGINE_SERVICE_SECRET);
   const session = currentSessionToken();
   if (session) merged.set('x-bookward-session', session);
   const clientIp = currentClientIp();
   if (clientIp) merged.set('x-bookward-client-ip', clientIp);
+  const clientLabel = currentClientLabel();
+  if (clientLabel && ALLOWED_CLIENT_LABELS.has(clientLabel)) {
+    merged.set('x-bookward-client-label', clientLabel);
+  }
   return merged;
 }
 export const ENGINE_UNAVAILABLE_MESSAGE = "Bookward's recommendation engine is unavailable.";

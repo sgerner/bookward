@@ -660,4 +660,164 @@ describe('account page server', () => {
 			path: '/'
 		});
 	});
+
+	it('loads active sessions from /auth/sessions and redirects on 401', async () => {
+		const sampleSessions = [
+			{
+				session_id: 'sess_current_1',
+				client_label: 'Firefox on macOS',
+				auth_method: 'password',
+				ip_prefix: '198.51.100.0/24',
+				created_at: '2026-11-28T10:00:00+00:00',
+				last_seen_at: '2026-11-28T12:00:00+00:00',
+				expires_at: '2026-12-28T12:00:00+00:00',
+				is_current: true
+			},
+			{
+				session_id: 'sess_kobo_2',
+				client_label: 'Kobo e-reader',
+				auth_method: 'oidc',
+				ip_prefix: '',
+				created_at: '2026-11-27T08:00:00+00:00',
+				last_seen_at: '2026-11-28T09:15:00+00:00',
+				expires_at: '2026-12-28T09:15:00+00:00',
+				is_current: false
+			}
+		];
+		engine
+			.mockResolvedValueOnce({
+				password_enabled: true,
+				has_local_username: true,
+				enrollment_verified: false,
+				oidc_identities: []
+			})
+			.mockResolvedValueOnce({ oidc_enabled: true })
+			.mockResolvedValueOnce({ sessions: sampleSessions });
+
+		const loaded = await load({
+			locals: {
+				user: {
+					id: 'reader-1',
+					profile_id: 'reader-profile',
+					username: 'reader',
+					has_local_username: true,
+					display_name: 'Reader',
+					role: 'user',
+					must_change_password: false
+				}
+			},
+			url: new URL('https://bookward.test/account')
+		} as never);
+
+		expect(loaded).toMatchObject({
+			sessions: sampleSessions,
+			oidcEnabled: true
+		});
+		expect(engine).toHaveBeenCalledWith('/auth/sessions');
+
+		engine
+			.mockResolvedValueOnce({
+				password_enabled: true,
+				has_local_username: true,
+				oidc_identities: []
+			})
+			.mockResolvedValueOnce({ oidc_enabled: false })
+			.mockRejectedValueOnce(new EngineError('Authentication required', 401));
+
+		await expect(
+			load({
+				locals: {
+					user: {
+						id: 'reader-1',
+						profile_id: 'reader-profile',
+						username: 'reader',
+						has_local_username: true,
+						display_name: 'Reader',
+						role: 'user',
+						must_change_password: false
+					}
+				},
+				url: new URL('https://bookward.test/account')
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/login'
+		});
+	});
+
+	it('validates and dispatches revokeSession and revokeOtherSessions actions', async () => {
+		const invalidSession = await actions.revokeSession!({
+			request: new Request('https://bookward.test/account?/revokeSession', {
+				method: 'POST',
+				headers: { 'content-type': 'application/x-www-form-urlencoded' },
+				body: new URLSearchParams({ session_id: '../bad id!' })
+			})
+		} as never);
+		expect(invalidSession).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'revokeSession',
+				error: true,
+				message: 'Choose a valid active session.'
+			}
+		});
+		expect(engine).not.toHaveBeenCalled();
+
+		engine.mockResolvedValueOnce({ revoked: true, session_id: 'sess_other_9' });
+		const revokedOne = await actions.revokeSession!({
+			request: new Request('https://bookward.test/account?/revokeSession', {
+				method: 'POST',
+				headers: { 'content-type': 'application/x-www-form-urlencoded' },
+				body: new URLSearchParams({ session_id: 'sess_other_9' })
+			})
+		} as never);
+		expect(revokedOne).toEqual({
+			formId: 'revokeSession',
+			message: 'Session signed out.'
+		});
+		expect(engine).toHaveBeenLastCalledWith('/auth/sessions/sess_other_9', {
+			method: 'DELETE'
+		});
+
+		engine.mockRejectedValueOnce(
+			new EngineError('Use Sign out to end your current session', 400)
+		);
+		const currentRejected = await actions.revokeSession!({
+			request: new Request('https://bookward.test/account?/revokeSession', {
+				method: 'POST',
+				headers: { 'content-type': 'application/x-www-form-urlencoded' },
+				body: new URLSearchParams({ session_id: 'sess_current_1' })
+			})
+		} as never);
+		expect(currentRejected).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'revokeSession',
+				error: true,
+				message: 'Use Sign out to end your current session'
+			}
+		});
+
+		engine.mockResolvedValueOnce({ revoked_count: 2 });
+		const revokedOthers = await actions.revokeOtherSessions!({} as never);
+		expect(revokedOthers).toEqual({
+			formId: 'revokeOtherSessions',
+			message: 'Signed out 2 other sessions.'
+		});
+		expect(engine).toHaveBeenLastCalledWith('/auth/sessions/revoke-others', {
+			method: 'POST',
+			body: '{}'
+		});
+
+		engine.mockRejectedValueOnce(new EngineError('Service unavailable', 503));
+		const failedOthers = await actions.revokeOtherSessions!({} as never);
+		expect(failedOthers).toMatchObject({
+			status: 503,
+			data: {
+				formId: 'revokeOtherSessions',
+				error: true,
+				message: 'Service unavailable'
+			}
+		});
+	});
 });
