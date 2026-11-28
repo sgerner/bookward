@@ -1251,6 +1251,311 @@ def test_scheduled_sync_retries_only_failed_sources_and_stops_after_all_fail(dat
     assert result["errors"][0]["id"] == failed_id
 
 
+@respx.mock
+def test_sync_fetches_sources_concurrently_with_single_shared_client_and_semaphore(
+    database, monkeypatch
+):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+
+    async def no_enrichment(items):
+        return items
+
+    async def no_metadata():
+        return 0
+
+    async def no_audit(*, only_pending=False, limit=None):
+        return {"audited": 0, "accepted": 0, "quarantine": 0, "rejected": 0, "enriched": 0}
+
+    monkeypatch.setattr(ingestion, "enrich_book_metadata", no_enrichment)
+    monkeypatch.setattr(main, "refresh_missing_candidate_metadata", no_metadata)
+    monkeypatch.setattr(main, "audit_candidates", no_audit)
+
+    original_source_client = ingestion._source_client
+    created_clients: list[httpx.AsyncClient] = []
+
+    def tracking_source_client() -> httpx.AsyncClient:
+        client = original_source_client()
+        created_clients.append(client)
+        return client
+
+    monkeypatch.setattr(ingestion, "_source_client", tracking_source_client)
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        for idx in range(10):
+            con.execute(
+                "INSERT INTO sources(name,url,enabled,lifecycle) VALUES(?,?,1,'permanent')",
+                (f"Feed {idx}", f"https://feed-{idx}.example.test/books.xml"),
+            )
+
+    in_flight = 0
+    max_in_flight = 0
+    seen_hosts: list[str] = []
+
+    async def feed_side_effect(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, max_in_flight
+        host = request.headers.get("Host", "")
+        seen_hosts.append(host)
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.08)
+            rss = f"""<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0"><channel>
+              <item>
+                <title>Title from {host}</title>
+                <author>Author {host}</author>
+                <description>Synopsis for {host}</description>
+                <link>https://{host}/book</link>
+              </item>
+            </channel></rss>"""
+            return httpx.Response(
+                200, text=rss, headers={"content-type": "application/rss+xml"}
+            )
+        finally:
+            in_flight -= 1
+
+    respx.get("https://93.184.216.34/books.xml").mock(side_effect=feed_side_effect)
+
+    result = asyncio.run(handle_job("sync"))
+
+    assert result["collected"] == 10
+    assert result["errors"] == []
+    assert len(created_clients) == 1
+    assert max_in_flight == ingestion.SOURCE_SYNC_CONCURRENCY == 8
+    assert set(seen_hosts) == {f"feed-{idx}.example.test" for idx in range(10)}
+
+
+@respx.mock
+def test_sync_commit_gate_preserves_earlier_source_ownership_when_later_feed_finishes_first(
+    database, monkeypatch
+):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+
+    async def no_enrichment(items):
+        return items
+
+    async def no_metadata():
+        return 0
+
+    async def no_audit(*, only_pending=False, limit=None):
+        return {"audited": 0, "accepted": 0, "quarantine": 0, "rejected": 0, "enriched": 0}
+
+    monkeypatch.setattr(ingestion, "enrich_book_metadata", no_enrichment)
+    monkeypatch.setattr(main, "refresh_missing_candidate_metadata", no_metadata)
+    monkeypatch.setattr(main, "audit_candidates", no_audit)
+
+    original_finalize = ingestion._finalize_scanned_source_items
+    commit_order: list[int] = []
+
+    def tracking_finalize(source, items, remaining_items, raw_count):
+        commit_order.append(int(source["id"]))
+        return original_finalize(source, items, remaining_items, raw_count)
+
+    monkeypatch.setattr(ingestion, "_finalize_scanned_source_items", tracking_finalize)
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        con.execute("DELETE FROM candidates")
+        earlier_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,lifecycle) VALUES(?,?,1,'permanent')",
+            ("Slow earlier feed", "https://slow.example.test/shared.json"),
+        ).lastrowid
+        later_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,lifecycle) VALUES(?,?,1,'permanent')",
+            ("Fast later feed", "https://fast.example.test/shared.json"),
+        ).lastrowid
+    assert earlier_id < later_id
+
+    fetch_completed_order: list[str] = []
+
+    async def shared_feed_side_effect(request: httpx.Request) -> httpx.Response:
+        host = request.headers.get("Host", "")
+        if host == "slow.example.test":
+            await asyncio.sleep(0.12)
+            payload = {
+                "@type": "Book",
+                "name": "Shared Horizon",
+                "author": "Clara Vance",
+                "description": "Earlier curated synopsis.",
+                "isbn": "9780061120084",
+                "url": "https://slow.example.test/books/shared-horizon",
+            }
+        else:
+            payload = {
+                "@type": "Book",
+                "name": "Shared Horizon",
+                "author": "Clara Vance",
+                "description": "Later fast synopsis.",
+                "isbn": "9780143127741",
+                "url": "https://fast.example.test/books/shared-horizon",
+            }
+        fetch_completed_order.append(host)
+        return httpx.Response(200, json=payload)
+
+    respx.get("https://93.184.216.34/shared.json").mock(
+        side_effect=shared_feed_side_effect
+    )
+
+    result = asyncio.run(handle_job("sync"))
+
+    assert result["collected"] == 2
+    assert result["errors"] == []
+    assert fetch_completed_order == ["fast.example.test", "slow.example.test"]
+    assert commit_order == [earlier_id, later_id]
+    candidate = row(
+        "SELECT * FROM candidates WHERE normalized_key=?",
+        (normalize_key("Shared Horizon", "Clara Vance"),),
+    )
+    assert candidate["source_id"] == earlier_id
+    assert candidate["description"] == "Earlier curated synopsis."
+    assert candidate["isbn13"] == "9780061120084"
+
+
+@respx.mock
+def test_sync_isolates_failures_unblocks_commit_gate_isolates_goodreads_blogs_and_skips_empty_client(
+    database, monkeypatch
+):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+
+    async def no_enrichment(items):
+        return items
+
+    async def no_metadata():
+        return 0
+
+    async def no_audit(*, only_pending=False, limit=None):
+        return {"audited": 0, "accepted": 0, "quarantine": 0, "rejected": 0, "enriched": 0}
+
+    monkeypatch.setattr(ingestion, "enrich_book_metadata", no_enrichment)
+    monkeypatch.setattr(main, "refresh_missing_candidate_metadata", no_metadata)
+    monkeypatch.setattr(main, "audit_candidates", no_audit)
+
+    original_source_client = ingestion._source_client
+    created_clients: list[httpx.AsyncClient] = []
+
+    def tracking_source_client() -> httpx.AsyncClient:
+        client = original_source_client()
+        created_clients.append(client)
+        return client
+
+    monkeypatch.setattr(ingestion, "_source_client", tracking_source_client)
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+
+    empty_sync = asyncio.run(handle_job("sync"))
+    assert empty_sync["collected"] == 0
+    assert empty_sync["errors"] == []
+    assert created_clients == []
+
+    with transaction() as con:
+        timeout_one_time_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,lifecycle) VALUES(?,?,1,'one_time')",
+            ("Timed out one-time", "https://timeout.example.test/feed.xml"),
+        ).lastrowid
+        healthy_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,lifecycle) VALUES(?,?,1,'permanent')",
+            ("Healthy feed", "https://healthy.example.test/feed.xml"),
+        ).lastrowid
+        blog_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,lifecycle) VALUES(?,?,1,'permanent')",
+            ("Goodreads blog", "https://www.goodreads.com/blog/show/99-upcoming"),
+        ).lastrowid
+
+    async def feed_handler(request: httpx.Request) -> httpx.Response:
+        host = request.headers.get("Host", "")
+        if host == "timeout.example.test":
+            await asyncio.sleep(0.06)
+            raise httpx.ReadTimeout("source timed out", request=request)
+        rss = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item><title>Healthy Arrival</title><author>Nora Bell</author></item>
+        </channel></rss>"""
+        return httpx.Response(
+            200, text=rss, headers={"content-type": "application/rss+xml"}
+        )
+
+    respx.get("https://93.184.216.34/feed.xml").mock(side_effect=feed_handler)
+    respx.get("https://93.184.216.34/blog/show/99-upcoming").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<html><body>
+            <div class="tooltipTrigger book" data-resource-id="77">
+              <a href="/book/show/77-blog-pick">Blog Pick</a>
+            </div>
+            </body></html>""",
+            headers={"content-type": "text/html"},
+        )
+    )
+    respx.get("https://93.184.216.34/tooltips").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "tooltips": {
+                    "Book.77": """<section class='tooltip'>
+                      <h2><a class='readable' href='/book/show/77-blog-pick'>Blog Pick</a></h2>
+                      by <a class='authorName'>Eli Stone</a>
+                    </section>"""
+                }
+            },
+        )
+    )
+
+    mixed_result = asyncio.run(handle_job("sync"))
+    assert mixed_result["collected"] == 2
+    assert [err["id"] for err in mixed_result["errors"]] == [timeout_one_time_id]
+    # 1 shared sync client + 1 isolated Goodreads blog client.
+    assert len(created_clients) == 2
+
+    timed_out_row = row("SELECT * FROM sources WHERE id=?", (timeout_one_time_id,))
+    assert timed_out_row["last_status"].startswith("error:")
+    assert timed_out_row["last_scanned_at"] is None
+    assert row("SELECT last_status FROM sources WHERE id=?", (healthy_id,))["last_status"] == "ok:1"
+    assert row("SELECT last_status FROM sources WHERE id=?", (blog_id,))["last_status"] == "ok:1"
+
+    # Verify concurrent sync_due when all due permanent feeds fail out of order.
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        due_slow_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,lifecycle) VALUES(?,?,1,'permanent')",
+            ("Due slow fail", "https://due-slow.example.test/fail.xml"),
+        ).lastrowid
+        due_fast_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,lifecycle) VALUES(?,?,1,'permanent')",
+            ("Due fast fail", "https://due-fast.example.test/fail.xml"),
+        ).lastrowid
+
+    async def fail_handler(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("Host") == "due-slow.example.test":
+            await asyncio.sleep(0.05)
+        return httpx.Response(503, text="unavailable", headers={"content-type": "text/plain"})
+
+    respx.get("https://93.184.216.34/fail.xml").mock(side_effect=fail_handler)
+
+    due_failed = asyncio.run(handle_job("sync_due"))
+    assert due_failed["skipped"] == "all_sources_failed"
+    assert [err["id"] for err in due_failed["errors"]] == [due_slow_id, due_fast_id]
+
+
 def test_goodreads_rss_scheduler_retries_failed_daily_job_with_a_cap(database):
     with transaction() as con:
         con.execute(

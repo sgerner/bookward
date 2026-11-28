@@ -80,6 +80,7 @@ from .ingestion import (
     refresh_read_work_identities,
     refresh_missing_candidate_metadata,
     scan_source,
+    source_sync_context,
 )
 from .http_bounds import (
     JSON_CONTENT_TYPES,
@@ -415,7 +416,8 @@ def source_sync_due_sources(now=None):
         now = now.replace(tzinfo=timezone.utc)
     sources = rows(
         "SELECT * FROM sources WHERE enabled=1 "
-        "AND kind NOT IN ('builtin','association') AND lifecycle='permanent'"
+        "AND kind NOT IN ('builtin','association') AND lifecycle='permanent' "
+        "ORDER BY id ASC"
     )
     due = []
     for source in sources:
@@ -1221,19 +1223,45 @@ async def handle_job(kind: str):
                 "AND (lifecycle='permanent' OR ("
                 "lifecycle='one_time' AND last_scanned_at IS NULL "
                 "AND NOT (last_attempted_at IS NOT NULL AND COALESCE(last_status,'') IN ('empty:0','filtered:0'))"
-                "))",
+                ")) "
+                "ORDER BY id ASC",
             )
-        for source in sources:
-            try:
-                total += await scan_source(source)
-            except RestoreEpochError:
-                raise
-            except Exception as exc:
-                message = safe_error_message(exc)
-                await asyncio.to_thread(
-                    _record_source_scan_error, source["id"], message
-                )
-                errors.append({"id": source["id"], "name": source["name"], "error": message})
+        if sources:
+            async with source_sync_context(len(sources)) as sync_batch:
+                async def _scan_synced_source(index: int, source: dict[str, Any]):
+                    async with sync_batch.source_slot(index) as commit_gate:
+                        try:
+                            return await scan_source(source), None
+                        except RestoreEpochError:
+                            raise
+                        except Exception as exc:
+                            message = safe_error_message(exc)
+                            await commit_gate.wait()
+                            await asyncio.to_thread(
+                                _record_source_scan_error, source["id"], message
+                            )
+                            return 0, {
+                                "id": source["id"],
+                                "name": source["name"],
+                                "error": message,
+                            }
+
+                tasks = [
+                    asyncio.create_task(_scan_synced_source(index, source))
+                    for index, source in enumerate(sources)
+                ]
+                try:
+                    results = await asyncio.gather(*tasks)
+                except BaseException:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+            for collected, error in results:
+                total += collected
+                if error is not None:
+                    errors.append(error)
         if kind == "sync_due" and len(errors) == len(sources):
             return {"collected": total, "errors": errors, "skipped": "all_sources_failed"}
         metadata = await refresh_missing_candidate_metadata()
