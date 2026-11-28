@@ -94,11 +94,22 @@ FEED_AUTODISCOVERY_TYPES = frozenset(
         "application/rss+xml",
         "application/atom+xml",
         "application/rdf+xml",
+        "application/feed+json",
         "text/rss+xml",
         "text/atom+xml",
     }
 )
 COMMENT_FEED_RE = re.compile(r"(?:^|[\W_])comments?(?:$|[\W_\d])", re.I)
+JSON_FEED_VERSION_RE = re.compile(
+    r"^https?://(?:www\.)?jsonfeed\.org/version/1(?:\.\d+)?/?$",
+    re.I,
+)
+JSON_FEED_HINT_RE = re.compile(
+    r"(?:^|[\W_])(?:feeds?|jsonfeed|rss|atom|syndication)(?:$|[\W_\d])",
+    re.I,
+)
+OEMBED_HINT_RE = re.compile(r"(?:^|[\W_])oembed(?:$|[\W_\d])", re.I)
+WP_JSON_PATH_RE = re.compile(r"(?:^|/)wp-json(?:/|$)", re.I)
 SOURCE_FILTER_MAX_GENRES = 12
 SOURCE_FILTER_GENRE_MAX_LENGTH = 80
 READ_WORK_IDENTITY_BATCH_SIZE = 25
@@ -3086,10 +3097,32 @@ def _canonical_feed_candidate_url(raw_href: str, base_url: str) -> str:
     return str(resolved)
 
 
+def _is_json_feed_payload(payload: object) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    version = payload.get("version")
+    if not isinstance(version, str) or not JSON_FEED_VERSION_RE.match(version.strip()):
+        return False
+    return isinstance(payload.get("items"), list)
+
+
+def _decode_json_feed_bytes(content: bytes) -> dict | None:
+    stripped = content.removeprefix(b"\xef\xbb\xbf").lstrip()
+    if not stripped.startswith(b"{"):
+        return None
+    try:
+        payload = json.loads(stripped)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return payload if _is_json_feed_payload(payload) else None
+
+
 def _is_feed_response(content: bytes, content_type: str) -> bool:
     lowered_type = str(content_type or "").lower()
     stripped = content.lstrip()
     if stripped.startswith((b"<?xml", b"<rss", b"<feed", b"<rdf:")):
+        return True
+    if _decode_json_feed_bytes(content) is not None:
         return True
     if "xhtml" in lowered_type:
         return False
@@ -3109,8 +3142,34 @@ def _should_discover_html_feeds(content: bytes, content_type: str, source_url: s
     return not _is_feed_response(content, content_type)
 
 
+def _is_generic_rest_link(rels: set[str], mime_type: str, title: str, parsed) -> bool:
+    if "oembed" in rels or "https://api.w.org/" in rels or "oembed" in mime_type:
+        return True
+    if OEMBED_HINT_RE.search(title) or OEMBED_HINT_RE.search(f"{parsed.path}?{parsed.query}"):
+        return True
+    if WP_JSON_PATH_RE.search(parsed.path):
+        return True
+    return any(
+        key.casefold() == "rest_route"
+        for key, _ in parse_qsl(parsed.query, keep_blank_values=True)
+    )
+
+
+def _is_json_feed_link_hint(rels: set[str], title: str, parsed) -> bool:
+    if any(JSON_FEED_HINT_RE.search(part) for part in rels if part != "alternate"):
+        return True
+    if JSON_FEED_HINT_RE.search(title) or JSON_FEED_HINT_RE.search(parsed.path):
+        return True
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        if JSON_FEED_HINT_RE.search(key):
+            return True
+        if key.casefold() not in {"url", "redirect", "return_to", "next"} and JSON_FEED_HINT_RE.search(value):
+            return True
+    return False
+
+
 def discover_feed_urls(content: bytes, page_url: str, original_url: str = "") -> list[str]:
-    """Extract alternate RSS and Atom feed URLs per the RSS Autodiscovery spec."""
+    """Extract alternate RSS, Atom, and JSON Feed URLs from HTML link tags."""
     soup = BeautifulSoup(content, "html.parser")
     excluded = {
         key
@@ -3131,7 +3190,7 @@ def discover_feed_urls(content: bytes, page_url: str, original_url: str = "") ->
         if "alternate" not in rels or "stylesheet" in rels:
             continue
         mime_type = str(link.get("type") or "").split(";", 1)[0].strip().casefold()
-        if mime_type not in FEED_AUTODISCOVERY_TYPES:
+        if mime_type not in FEED_AUTODISCOVERY_TYPES and mime_type != "application/json":
             continue
         candidate = _canonical_feed_candidate_url(link.get("href", ""), page_url)
         if not candidate:
@@ -3140,6 +3199,10 @@ def discover_feed_urls(content: bytes, page_url: str, original_url: str = "") ->
             continue
         parsed = urlparse(candidate)
         title = str(link.get("title") or "")
+        if _is_generic_rest_link(rels, mime_type, title, parsed):
+            continue
+        if mime_type == "application/json" and not _is_json_feed_link_hint(rels, title, parsed):
+            continue
         is_comment = bool(
             COMMENT_FEED_RE.search(title)
             or COMMENT_FEED_RE.search(f"{parsed.path}?{parsed.query}")
@@ -3154,6 +3217,123 @@ def discover_feed_urls(content: bytes, page_url: str, original_url: str = "") ->
         seen.add(key)
         ordered.append(candidate)
     return ordered
+
+
+def _json_feed_author(node: object) -> str:
+    if not isinstance(node, dict):
+        return ""
+    raw_authors = node.get("authors")
+    if isinstance(raw_authors, list):
+        names: list[str] = []
+        for entry in raw_authors:
+            raw_name = entry.get("name") if isinstance(entry, dict) else entry
+            if isinstance(raw_name, str):
+                cleaned = _clean_text(raw_name, 300)
+                if cleaned and cleaned not in names:
+                    names.append(cleaned)
+        if names:
+            return ", ".join(names)[:300]
+    raw_author = node.get("author")
+    if isinstance(raw_author, dict):
+        raw_name = raw_author.get("name")
+        return _clean_text(raw_name, 300) if isinstance(raw_name, str) else ""
+    if isinstance(raw_author, str):
+        return _clean_text(raw_author, 300)
+    return ""
+
+
+def _json_feed_description(entry: dict) -> str:
+    summary = entry.get("summary")
+    if isinstance(summary, str):
+        cleaned = _clean_text(summary, 4000)
+        if cleaned:
+            return cleaned
+    content_text = entry.get("content_text")
+    if isinstance(content_text, str):
+        cleaned = re.sub(r"\s+", " ", content_text).strip()[:4000]
+        if cleaned:
+            return cleaned
+    content_html = entry.get("content_html")
+    if isinstance(content_html, str):
+        cleaned = _clean_text(content_html, 4000)
+        if cleaned:
+            return cleaned
+    return ""
+
+
+def _json_feed_item_url(value: object, base_url: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    raw = value.strip()
+    candidate = urljoin(base_url, raw) if base_url else raw
+    return metadata_url(candidate)
+
+
+def _parse_json_feed_items(payload: dict, source_url: str) -> list[dict]:
+    raw_items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(raw_items, list):
+        return []
+    feed_author = _json_feed_author(payload)
+    base_url = (
+        metadata_url(source_url)
+        or metadata_url(payload.get("feed_url"))
+        or metadata_url(payload.get("home_page_url"))
+    )
+    items: list[dict] = []
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            continue
+        raw_title = entry.get("title")
+        title = _clean_text(raw_title, 500) if isinstance(raw_title, str) else ""
+        if not title:
+            continue
+        author = _json_feed_author(entry) or feed_author or "Unknown author"
+        resolved_url = _json_feed_item_url(entry.get("url"), base_url)
+        resolved_external_url = _json_feed_item_url(entry.get("external_url"), base_url)
+        item_source_url = resolved_url or resolved_external_url or metadata_url(source_url)
+        cover_url = ""
+        for raw_image in (entry.get("image"), entry.get("banner_image")):
+            if isinstance(raw_image, str) and raw_image.strip():
+                candidate_image = raw_image.strip()
+                if not candidate_image.startswith("data:"):
+                    cover_url = safe_cover_url(
+                        urljoin(base_url, candidate_image) if base_url else candidate_image,
+                        source_url,
+                    )
+                    if cover_url:
+                        break
+        raw_tags = entry.get("tags")
+        genres = normalize_subjects(
+            raw_tags if isinstance(raw_tags, (list, tuple, str)) else [],
+            limit=METADATA_GENRE_LIMIT,
+        )
+        raw_published = entry.get("date_published")
+        release_date, date_kind = _schema_release(
+            raw_published if isinstance(raw_published, str) else ""
+        )
+        items.append(
+            _with_source_isbn(
+                {
+                    "title": title,
+                    "author": author,
+                    "description": _json_feed_description(entry),
+                    "cover_url": cover_url,
+                    "source_url": item_source_url,
+                    "release_date": release_date,
+                    "date_kind": date_kind,
+                    "genres": genres,
+                },
+                [
+                    entry.get("isbn13"),
+                    entry.get("isbn10"),
+                    entry.get("isbn"),
+                    *isbn_parts_from_source((), resolved_external_url),
+                ],
+            )
+        )
+        if len(items) >= settings.source_max_items:
+            break
+    return items
 
 
 def parse_book_items(content: bytes, content_type: str, source_url: str):
@@ -3186,9 +3366,13 @@ def parse_book_items(content: bytes, content_type: str, source_url: str):
     payloads = []
     soup = None
     if "json" in lowered_type or "javascript" in lowered_type:
-        try: payloads = [json.loads(content)]
-        except (json.JSONDecodeError, UnicodeDecodeError): return []
+        try:
+            payloads = [json.loads(content.removeprefix(b"\xef\xbb\xbf"))]
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return []
         payload = payloads[0]
+        if _is_json_feed_payload(payload):
+            return _parse_json_feed_items(payload, source_url)
         if _is_apple_source(source_url) and isinstance(payload, dict):
             feed = payload.get("feed", {})
             entries = feed.get("entry") if isinstance(feed, dict) else None
@@ -3206,6 +3390,9 @@ def parse_book_items(content: bytes, content_type: str, source_url: str):
         if _source_matches(source_url, "api.nytimes.com") and isinstance(payload, dict):
             return _parse_nytimes(payload, source_url)
     else:
+        json_feed = _decode_json_feed_bytes(content)
+        if json_feed is not None:
+            return _parse_json_feed_items(json_feed, source_url)
         if _is_goodreads_blog_source(source_url):
             return _parse_goodreads_blog(content, source_url)
         if _is_editorial_source(source_url):

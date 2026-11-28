@@ -829,6 +829,279 @@ def test_autodiscovery_enforces_ssrf_caps_fetches_and_keeps_direct_html_single_f
     assert not unused_feed.called
 
 
+def test_discover_feed_urls_supports_json_feed_and_skips_generic_rest_links():
+    html_doc = b"""
+    <html>
+      <head>
+        <link rel="alternate" type="application/json" title="JSON" href="/wp-json/wp/v2/pages/42" />
+        <link rel="alternate" type="application/json" title="WP REST Feed" href="/wp-json/wp/v2/posts" />
+        <link rel="alternate" type="application/json" href="/?rest_route=/wp/v2/posts" />
+        <link rel="alternate" type="application/json+oembed" href="/wp-json/oembed/1.0/embed?url=https%3A%2F%2Fnewsletter.example.test%2Fbook-feed" />
+        <link rel="alternate" type="application/json" title="oEmbed Feed" href="/oembed.json?url=https%3A%2F%2Fnewsletter.example.test%2Fpost" />
+        <link rel="alternate" type="application/json" title="JSON" href="/api/config.json" />
+        <link rel="alternate" type="application/json" href="/api/share?url=https%3A%2F%2Fnewsletter.example.test%2Ffeed" />
+        <link rel="alternate" type="application/json" title="Reader Feedback" href="/feedback.json" />
+        <link rel="alternate" type="application/feed+json" href="http://newsletter.example.test/insecure.json" />
+        <link rel="alternate" type="application/feed+json" href="https://127.0.0.1/local.json" />
+        <link rel="alternate" type="application/feed+json" title="Comments JSON" href="/comments/feed.json#latest" />
+        <link rel="alternate" type="application/feed+json; charset=utf-8" href="index.json#main" />
+        <link rel="alternate" type="application/json" title="Book Reviews Feed" href="/posts.json" />
+        <link rel="alternate feed" type="application/json" href="/dispatches.json" />
+        <link rel="alternate" type="application/json" href="../feeds/books.json" />
+        <link rel="alternate" type="application/json" href="/?feed=json" />
+      </head>
+    </html>
+    """
+    discovered = discover_feed_urls(
+        html_doc,
+        "https://newsletter.example.test/blog/",
+        original_url="https://newsletter.example.test",
+    )
+    assert discovered == [
+        "https://newsletter.example.test/blog/index.json",
+        "https://newsletter.example.test/posts.json",
+        "https://newsletter.example.test/dispatches.json",
+        "https://newsletter.example.test/feeds/books.json",
+        "https://newsletter.example.test/?feed=json",
+        "https://newsletter.example.test/comments/feed.json",
+    ]
+
+
+def test_json_feed_detection_and_parsing_supports_v1_and_v1_1_and_rejects_non_feed_json(
+    monkeypatch,
+):
+    feed_v1_1 = {
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": "Book Dispatches",
+        "authors": [{"name": "Editorial Desk"}],
+        "items": [
+            {
+                "id": "microblog-1",
+                "content_text": "Short untitled note that should be skipped.",
+            },
+            {
+                "id": "post-1",
+                "title": "The Spear Cuts Through Water",
+                "authors": [{"name": "Simon Jimenez"}, {"name": "Guest Critic"}],
+                "summary": "  A mythic fantasy epic.  ",
+                "content_html": "<p>Full review body that should not override summary.</p>",
+                "url": "/reviews/spear-cuts-through-water",
+                "external_url": "https://www.amazon.com/dp/0593156560",
+                "image": "/images/spear.jpg",
+                "date_published": "2025-09-12T14:30:00Z",
+                "tags": ["Fantasy", "fantasy", "Staff Picks", "Speculative Fiction"],
+            },
+            {
+                "id": "post-2",
+                "title": "Chain-Gang All-Stars",
+                "summary": "",
+                "content_text": "A sharp near-future satire.",
+                "url": "javascript:alert(1)",
+                "external_url": "books/chain-gang",
+                "image": "http://newsletter.example.test/insecure.jpg",
+                "banner_image": "https://covers.openlibrary.org/b/id/128945-L.jpg#top",
+                "date_published": "2023-05",
+                "isbn13": "9780593446638",
+                "isbn10": "0593446631",
+            },
+            {
+                "id": "post-3",
+                "title": "Piranesi",
+                "author": {"name": "Susanna Clarke"},
+                "content_html": "<p>A house of <em>infinite</em> halls &amp; tides.</p>",
+                "image": "https://untrusted.other.test/cover.jpg",
+                "banner_image": "/banners/piranesi.png",
+                "date_published": "2020",
+                "isbn": "9781635575633",  # invalid checksum
+            },
+        ],
+    }
+    raw_v1_1 = b"\xef\xbb\xbf  \n" + json.dumps(feed_v1_1).encode("utf-8")
+    assert ingestion._is_json_feed_payload(feed_v1_1)
+    assert ingestion._is_feed_response(raw_v1_1, "application/feed+json; charset=utf-8")
+    assert ingestion._is_feed_response(raw_v1_1, "text/plain")
+
+    monkeypatch.setattr(settings, "source_max_items", 2)
+    capped = parse_book_items(raw_v1_1, "application/feed+json", "https://newsletter.example.test/blog/feed.json")
+    assert len(capped) == 2
+
+    monkeypatch.setattr(settings, "source_max_items", 250)
+    parsed = parse_book_items(raw_v1_1, "text/plain; charset=utf-8", "https://newsletter.example.test/blog/feed.json")
+    assert len(parsed) == 3
+
+    first, second, third = parsed
+    assert first["title"] == "The Spear Cuts Through Water"
+    assert first["author"] == "Simon Jimenez, Guest Critic"
+    assert first["description"] == "A mythic fantasy epic."
+    assert first["source_url"] == "https://newsletter.example.test/reviews/spear-cuts-through-water"
+    assert first["cover_url"] == "https://newsletter.example.test/images/spear.jpg"
+    assert first["release_date"] == "2025-09-12"
+    assert first["date_kind"] == "day"
+    assert first["genres"] == ["Fantasy", "Speculative Fiction"]
+    assert first["isbn10"] == "0593156560"
+    assert first["isbn13"] == "9780593156568"
+
+    assert second["title"] == "Chain-Gang All-Stars"
+    assert second["author"] == "Editorial Desk"
+    assert second["description"] == "A sharp near-future satire."
+    assert second["source_url"] == "https://newsletter.example.test/blog/books/chain-gang"
+    assert second["cover_url"] == "https://covers.openlibrary.org/b/id/128945-L.jpg"
+    assert second["release_date"] == "2023-05-01"
+    assert second["date_kind"] == "month"
+    assert second["isbn13"] == "9780593446638"
+    assert second["isbn10"] == "0593446631"
+
+    assert third["title"] == "Piranesi"
+    assert third["author"] == "Susanna Clarke"
+    assert third["description"] == "A house of infinite halls & tides."
+    assert third["source_url"] == "https://newsletter.example.test/blog/feed.json"
+    assert third["cover_url"] == "https://newsletter.example.test/banners/piranesi.png"
+    assert third["release_date"] == "2020-01-01"
+    assert third["date_kind"] == "year"
+    assert "isbn13" not in third and "isbn10" not in third
+
+    feed_v1_0 = {
+        "version": "https://jsonfeed.org/version/1",
+        "title": "Minimal V1 Feed",
+        "author": {"name": "Legacy Feed Author"},
+        "items": [{"id": "1", "title": "A Psalm for the Wild-Built"}],
+    }
+    parsed_v1_0 = parse_book_items(
+        json.dumps(feed_v1_0).encode("utf-8"),
+        "application/json",
+        "https://newsletter.example.test/feed.json",
+    )
+    assert len(parsed_v1_0) == 1
+    assert parsed_v1_0[0]["title"] == "A Psalm for the Wild-Built"
+    assert parsed_v1_0[0]["author"] == "Legacy Feed Author"
+
+    for non_feed in (
+        b'{"items": [{"title": "Missing version"}]}',
+        b'{"version": "https://jsonfeed.org/version/2", "items": [{"title": "Wrong major"}]}',
+        b'{"version": "https://jsonfeed.org/version/1.1", "items": "not-a-list"}',
+        b'[{"id": 1, "title": {"rendered": "WP REST post"}}]',
+        b"{invalid json",
+    ):
+        assert not ingestion._is_feed_response(non_feed, "application/feed+json")
+        assert not ingestion._is_feed_response(non_feed, "application/json")
+        assert parse_book_items(non_feed, "application/json", "https://newsletter.example.test/api.json") == []
+
+    jsonld_book = json.dumps(
+        {"@context": "https://schema.org", "@type": "Book", "name": "Schema Book", "author": "Schema Author"}
+    ).encode("utf-8")
+    assert parse_book_items(jsonld_book, "application/ld+json", "https://newsletter.example.test/book.json")[0][
+        "title"
+    ] == "Schema Book"
+
+
+@respx.mock
+def test_preview_and_scan_source_autodiscover_json_feed_and_resolve_urls(database, monkeypatch):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    monkeypatch.setattr(ingestion, "enrich_book_metadata", lambda items: asyncio.sleep(0, result=items))
+
+    respx.get("https://93.184.216.34/").mock(
+        return_value=httpx.Response(
+            200,
+            text="""
+            <html>
+              <head>
+                <link rel="alternate" type="application/json" title="JSON" href="/wp-json/wp/v2/pages/1" />
+                <link rel="alternate" type="application/json" href="/wp-json/oembed/1.0/embed?url=https%3A%2F%2Fnewsletter.example.test%2F" />
+                <link rel="alternate" type="application/json" title="Feed Status" href="/status-feed.json" />
+                <link rel="alternate" type="application/feed+json" title="Books JSON Feed" href="/feed.json#entries" />
+              </head>
+              <body><p>Subscribe for weekly book notes.</p></body>
+            </html>
+            """,
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
+    )
+    wp_rest = respx.get("https://93.184.216.34/wp-json/wp/v2/pages/1").mock(
+        return_value=httpx.Response(200, json={"id": 1}, headers={"content-type": "application/json"})
+    )
+    wp_oembed = respx.get("https://93.184.216.34/wp-json/oembed/1.0/embed").mock(
+        return_value=httpx.Response(200, json={"type": "rich"}, headers={"content-type": "application/json"})
+    )
+    non_feed_json = respx.get("https://93.184.216.34/status-feed.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "@context": "https://schema.org",
+                "@type": "Book",
+                "name": "Should Not Parse From Non-Feed Autodiscovery",
+                "author": "Ignored Author",
+            },
+            headers={"content-type": "application/json"},
+        )
+    )
+    respx.get("https://93.184.216.34/feed.json").mock(
+        return_value=httpx.Response(
+            301,
+            headers={"location": "https://www.newsletter.example.test/feeds/books.json#top"},
+        )
+    )
+    json_feed = respx.get("https://93.184.216.34/feeds/books.json").mock(
+        return_value=httpx.Response(
+            200,
+            text=json.dumps(
+                {
+                    "version": "https://jsonfeed.org/version/1.1",
+                    "title": "Weekly Books",
+                    "items": [
+                        {
+                            "id": "entry-1",
+                            "title": "Martyr!",
+                            "authors": [{"name": "Kaveh Akbar"}],
+                            "summary": "A poet searches for meaning across art and grief.",
+                            "url": "../posts/martyr",
+                            "image": "../assets/martyr-cover.jpg",
+                            "date_published": "2024-01-23T08:00:00Z",
+                            "tags": ["Literary Fiction"],
+                        }
+                    ],
+                }
+            ),
+            headers={"content-type": "text/plain; charset=utf-8"},
+        )
+    )
+
+    preview = asyncio.run(preview_source("https://newsletter.example.test/"))
+    assert not wp_rest.called
+    assert not wp_oembed.called
+    assert non_feed_json.called
+    assert json_feed.called
+    assert preview["url"] == "https://www.newsletter.example.test/feeds/books.json"
+    assert preview["content_type"] == "text/plain; charset=utf-8"
+    assert preview["count"] == 1
+    assert preview["sample"][0]["title"] == "Martyr!"
+    assert preview["sample"][0]["author"] == "Kaveh Akbar"
+    assert preview["sample"][0]["source_url"] == "https://www.newsletter.example.test/posts/martyr"
+    assert preview["sample"][0]["cover_url"] == "https://www.newsletter.example.test/assets/martyr-cover.jpg"
+    assert preview["sample"][0]["genres"] == ["Literary Fiction"]
+
+    with transaction() as con:
+        cursor = con.execute(
+            "INSERT INTO sources(name, url) VALUES(?, ?)",
+            ("Weekly Books", preview["url"]),
+        )
+    source = row("SELECT * FROM sources WHERE id=?", (cursor.lastrowid,))
+    assert asyncio.run(scan_source(source)) == 1
+    stored_candidate = row(
+        "SELECT * FROM candidates WHERE normalized_key=?",
+        (normalize_key("Martyr!", "Kaveh Akbar"),),
+    )
+    assert stored_candidate["source_url"] == "https://www.newsletter.example.test/posts/martyr"
+    assert stored_candidate["cover_url"] == "https://www.newsletter.example.test/assets/martyr-cover.jpg"
+    assert stored_candidate["release_date"] == "2024-01-23"
+    assert json.loads(stored_candidate["genres"]) == ["Literary Fiction"]
+
+
 @respx.mock
 def test_source_endpoints_persist_resolved_feed_url_and_reject_duplicate_canonical_feed(
     database, monkeypatch
