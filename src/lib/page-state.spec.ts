@@ -1,14 +1,18 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   READING_HISTORY_SCORE_BATCH_SIZE,
+  appendPagedBooks,
   applyReadingHistoryScores,
+  buildRecommendationsSearchParams,
   buildViewUrl,
   createUrlNavigationController,
+  fetchRecommendationsPage,
   isSameNavigationUrl,
   mergeLoadedBooks,
   readUrlViewState,
   reconcileBookMutation,
   reconcilePagedBooks,
+  runPagedRecommendationsRequest,
   runReadingHistoryScoreBatches,
   sortReadingHistory,
   type DecisionFilter,
@@ -743,5 +747,417 @@ describe("batched reading-history score buffering and sorting", () => {
     expect(
       sortReadingHistory(items, "score_high", true).map((item) => item.id),
     ).toEqual([12, 11, 10, 13]);
+  });
+});
+
+describe("paged recommendation fetch, abort, and deduplication helpers", () => {
+  type TrackedTestBook = TestBook & {
+    recommendation_run_id: string;
+  };
+
+  const trackedBook = (
+    id: number,
+    status = "recommended",
+    runId = "run-abcd1234",
+  ): TrackedTestBook => ({
+    id,
+    title: `Book ${id}`,
+    status,
+    recommendation_run_id: runId,
+  });
+
+  it("builds URLSearchParams with status, limit, offset, and optional trimmed search and genre", () => {
+    expect(
+      buildRecommendationsSearchParams({
+        status: "recommended",
+        limit: 8,
+        offset: 0,
+      }).toString(),
+    ).toBe("status=recommended&limit=8&offset=0");
+
+    expect(
+      buildRecommendationsSearchParams({
+        status: "decisions",
+        limit: 24,
+        offset: 24,
+        search: "   ",
+        genre: "",
+      }).toString(),
+    ).toBe("status=decisions&limit=24&offset=24");
+
+    expect(
+      buildRecommendationsSearchParams({
+        status: "maybe_later",
+        limit: 24,
+        offset: 48,
+        search: "  solarpunk  ",
+        genre: " Science Fiction ",
+      }).toString(),
+    ).toBe(
+      "status=maybe_later&limit=24&offset=48&search=solarpunk&genre=Science+Fiction",
+    );
+  });
+
+  it("forwards profileHeaders and AbortSignal, normalizes has_more, and retains recommendation_run_id", async () => {
+    const controller = new AbortController();
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      Response.json({
+        items: [
+          trackedBook(11, "recommended", "run-discover-001"),
+          trackedBook(12, "recommended", ""),
+        ],
+        has_more: true,
+      }),
+    );
+
+    const firstPage = await fetchRecommendationsPage<TrackedTestBook>({
+      query: {
+        status: "recommended",
+        limit: 8,
+        offset: 0,
+        search: "quasar",
+        genre: "Mystery",
+      },
+      headers: { "x-bookward-profile": "profile-42" },
+      signal: controller.signal,
+      fetchFn: fetchMock,
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0&search=quasar&genre=Mystery",
+      {
+        headers: { "x-bookward-profile": "profile-42" },
+        signal: controller.signal,
+      },
+    );
+    expect(firstPage).toEqual({
+      items: [
+        {
+          id: 11,
+          title: "Book 11",
+          status: "recommended",
+          recommendation_run_id: "run-discover-001",
+        },
+        {
+          id: 12,
+          title: "Book 12",
+          status: "recommended",
+          recommendation_run_id: "",
+        },
+      ],
+      hasMore: true,
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      Response.json({
+        items: [trackedBook(13, "rejected", "")],
+        has_more: "yes",
+      }),
+    );
+    const nonBooleanHasMore = await fetchRecommendationsPage<TrackedTestBook>({
+      query: { status: "rejected", limit: 24, offset: 0 },
+      fetchFn: fetchMock,
+    });
+    expect(nonBooleanHasMore.hasMore).toBe(false);
+  });
+
+  it("parses message, detail, malformed items, and non-JSON error fallbacks via payloadErrorMessage", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+
+    fetchMock.mockResolvedValueOnce(
+      Response.json(
+        { message: "  Choose a valid recommendation page.  " },
+        { status: 400 },
+      ),
+    );
+    await expect(
+      fetchRecommendationsPage({
+        query: { status: "recommended", limit: 8, offset: 0 },
+        fetchFn: fetchMock,
+      }),
+    ).rejects.toThrow("Choose a valid recommendation page.");
+
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ detail: "  Engine unavailable  " }, { status: 503 }),
+    );
+    await expect(
+      fetchRecommendationsPage({
+        query: { status: "decisions", limit: 24, offset: 0 },
+        fallbackError: "Past decisions could not be loaded.",
+        fetchFn: fetchMock,
+      }),
+    ).rejects.toThrow("Engine unavailable");
+
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ items: "invalid", has_more: false }, { status: 200 }),
+    );
+    await expect(
+      fetchRecommendationsPage({
+        query: { status: "recommended", limit: 8, offset: 0 },
+        fallbackError: "Recommendations could not be loaded.",
+        fetchFn: fetchMock,
+      }),
+    ).rejects.toThrow("Recommendations could not be loaded.");
+
+    fetchMock.mockResolvedValueOnce(
+      new Response("Bad Gateway", {
+        status: 502,
+        headers: { "content-type": "text/plain" },
+      }),
+    );
+    await expect(
+      fetchRecommendationsPage({
+        query: { status: "rejected", limit: 24, offset: 24 },
+        fallbackError: "Past decisions could not be loaded.",
+        fetchFn: fetchMock,
+      }),
+    ).rejects.toThrow("Past decisions could not be loaded.");
+  });
+
+  it("deduplicates incoming IDs against server and client slices while advancing offset by payload.items.length", () => {
+    const serverSlice = [
+      trackedBook(1, "recommended", "run-initial"),
+      trackedBook(2, "recommended", "run-initial"),
+    ];
+    const currentPaged = [trackedBook(25, "recommended", "run-page-2")];
+    const incomingPayloadItems = [
+      trackedBook(2, "recommended", "run-page-3"),
+      trackedBook(25, "recommended", "run-page-3"),
+      trackedBook(26, "recommended", "run-page-3"),
+      trackedBook(26, "recommended", "run-duplicate"),
+      trackedBook(27, "recommended", "run-page-3"),
+    ];
+
+    const appended = appendPagedBooks({
+      current: currentPaged,
+      incoming: incomingPayloadItems,
+      offset: 24,
+      exclude: serverSlice,
+    });
+
+    expect(appended.nextOffset).toBe(29);
+    expect(appended.items).toEqual([
+      trackedBook(25, "recommended", "run-page-2"),
+      trackedBook(26, "recommended", "run-page-3"),
+      trackedBook(27, "recommended", "run-page-3"),
+    ]);
+  });
+
+  it("aborts superseded AbortControllers, keeps loading active until the latest request finishes, and suppresses stale responses", async () => {
+    let activeController: AbortController | null = null;
+    let loading = false;
+    let errorMessage = "prior error";
+    const committedKeys: string[] = [];
+    const errorCallbacks: string[] = [];
+
+    let resolveFirst!: (value: Response) => void;
+    let resolveSecond!: (value: Response) => void;
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+
+    const firstTask = runPagedRecommendationsRequest<TrackedTestBook>({
+      query: { status: "recommended", limit: 8, offset: 0, search: "du" },
+      headers: { "x-bookward-profile": "reader-1" },
+      fetchFn: fetchMock,
+      getController: () => activeController,
+      setController: (next) => {
+        activeController = next;
+      },
+      setLoading: (next) => {
+        loading = next;
+      },
+      setError: (next) => {
+        errorMessage = next;
+      },
+      onSuccess: () => {
+        committedKeys.push("du");
+      },
+      onError: (msg) => {
+        errorCallbacks.push(msg);
+      },
+    });
+
+    const firstController = activeController as AbortController | null;
+    expect(firstController).not.toBeNull();
+    expect(firstController?.signal.aborted).toBe(false);
+    expect(loading).toBe(true);
+    expect(errorMessage).toBe("");
+
+    // Supersede with a newer filter query before the first request resolves.
+    const secondTask = runPagedRecommendationsRequest<TrackedTestBook>({
+      query: { status: "recommended", limit: 8, offset: 0, search: "dune" },
+      headers: { "x-bookward-profile": "reader-1" },
+      fetchFn: fetchMock,
+      getController: () => activeController,
+      setController: (next) => {
+        activeController = next;
+      },
+      setLoading: (next) => {
+        loading = next;
+      },
+      setError: (next) => {
+        errorMessage = next;
+      },
+      onSuccess: () => {
+        committedKeys.push("dune");
+      },
+      onError: (msg) => {
+        errorCallbacks.push(msg);
+      },
+    });
+
+    expect(firstController?.signal.aborted).toBe(true);
+    expect(activeController).not.toBe(firstController);
+
+    // Even if the superseded response resolves, it is ignored and does not clear loading.
+    resolveFirst(
+      Response.json({
+        items: [trackedBook(1, "recommended", "run-stale")],
+        has_more: false,
+      }),
+    );
+    expect(await firstTask).toEqual({ status: "aborted" });
+    expect(loading).toBe(true);
+    expect(activeController).not.toBeNull();
+    expect(committedKeys).toEqual([]);
+
+    resolveSecond(
+      Response.json({
+        items: [trackedBook(2, "recommended", "run-fresh")],
+        has_more: true,
+      }),
+    );
+    const secondOutcome = await secondTask;
+    expect(secondOutcome).toEqual({
+      status: "ready",
+      items: [trackedBook(2, "recommended", "run-fresh")],
+      hasMore: true,
+    });
+    expect(committedKeys).toEqual(["dune"]);
+    expect(errorCallbacks).toEqual([]);
+    expect(loading).toBe(false);
+    expect(activeController).toBeNull();
+  });
+
+  it("suppresses AbortError rejections and stale load-more filter keys, while distinguishing initial vs load-more errors", async () => {
+    let controller: AbortController | null = null;
+    let loading = false;
+    let errorMessage = "";
+    const onError = vi.fn();
+
+    // 1. Direct AbortError rejection is suppressed without setting error state.
+    const abortError = new DOMException("The operation was aborted.", "AbortError");
+    const abortedOutcome = await runPagedRecommendationsRequest<TrackedTestBook>({
+      query: { status: "recommended", limit: 8, offset: 8 },
+      fetchFn: vi.fn<typeof fetch>().mockRejectedValueOnce(abortError),
+      getController: () => controller,
+      setController: (next) => {
+        controller = next;
+      },
+      setLoading: (next) => {
+        loading = next;
+      },
+      setError: (next) => {
+        errorMessage = next;
+      },
+      onError,
+    });
+    expect(abortedOutcome).toEqual({ status: "aborted" });
+    expect(errorMessage).toBe("");
+    expect(onError).not.toHaveBeenCalled();
+    expect(loading).toBe(false);
+    expect(controller).toBeNull();
+
+    // 2. Stale load-more key (active filter changed while request was in flight) does not commit.
+    let activeKey = "decisions\u0000mystery\u0000";
+    const expectedKey = activeKey;
+    const onStaleSuccess = vi.fn();
+    const staleOutcome = await runPagedRecommendationsRequest<TrackedTestBook>({
+      query: { status: "decisions", limit: 24, offset: 24, search: "mystery" },
+      fetchFn: vi.fn<typeof fetch>().mockImplementationOnce(async () => {
+        activeKey = "rejected\u0000mystery\u0000";
+        return Response.json({
+          items: [trackedBook(90, "rejected", "")],
+          has_more: false,
+        });
+      }),
+      getController: () => controller,
+      setController: (next) => {
+        controller = next;
+      },
+      setLoading: (next) => {
+        loading = next;
+      },
+      isCurrent: () => activeKey === expectedKey,
+      onSuccess: onStaleSuccess,
+    });
+    expect(staleOutcome).toEqual({ status: "stale" });
+    expect(onStaleSuccess).not.toHaveBeenCalled();
+    expect(loading).toBe(false);
+    expect(controller).toBeNull();
+
+    // 3. Non-aborted error invokes setError and onError with the view-specific fallback.
+    let loadedCards = [trackedBook(101, "rejected", "")];
+    const errorOutcome = await runPagedRecommendationsRequest<TrackedTestBook>({
+      query: { status: "decisions", limit: 24, offset: 24 },
+      fallbackError: "Past decisions could not be loaded.",
+      fetchFn: vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(Response.json({}, { status: 500 })),
+      getController: () => controller,
+      setController: (next) => {
+        controller = next;
+      },
+      setLoading: (next) => {
+        loading = next;
+      },
+      setError: (next) => {
+        errorMessage = next;
+      },
+    });
+    expect(errorOutcome).toEqual({
+      status: "error",
+      message: "Past decisions could not be loaded.",
+    });
+    expect(errorMessage).toBe("Past decisions could not be loaded.");
+    expect(loadedCards).toEqual([trackedBook(101, "rejected", "")]);
+    expect(loading).toBe(false);
+    expect(controller).toBeNull();
+
+    // Initial filter fetch passes onError to reset slices on non-aborted failure.
+    await runPagedRecommendationsRequest<TrackedTestBook>({
+      query: { status: "decisions", limit: 24, offset: 0, search: "fail" },
+      fallbackError: "Past decisions could not be loaded.",
+      fetchFn: vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          Response.json({ message: "Database locked" }, { status: 503 }),
+        ),
+      getController: () => controller,
+      setController: (next) => {
+        controller = next;
+      },
+      setError: (next) => {
+        errorMessage = next;
+      },
+      onError: () => {
+        loadedCards = [];
+      },
+    });
+    expect(errorMessage).toBe("Database locked");
+    expect(loadedCards).toEqual([]);
   });
 });
