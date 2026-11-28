@@ -47,11 +47,13 @@
   import MarkReadErrorAlert from "#lib/components/MarkReadErrorAlert.svelte";
   import PopoverDialog from "#lib/components/PopoverDialog.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
+  import SegmentedTabs from "#lib/components/SegmentedTabs.svelte";
   import StarRating from "#lib/components/StarRating.svelte";
   import StarRatingBadge from "#lib/components/StarRatingBadge.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import SwitchControl from "#lib/components/SwitchControl.svelte";
   import ThemePicker from "#lib/components/ThemePicker.svelte";
+  import ToggleButtonGroup from "#lib/components/ToggleButtonGroup.svelte";
   import {
     copyApiTokenText,
     type ApiTokenCopyStatus,
@@ -3188,10 +3190,16 @@
       >
         {#each navItems as item}{@const Icon = item.icon}<button
             type="button"
-            class={`btn btn-sm min-h-11 ${activeView === item.id ? "preset-filled-primary-500" : "preset-tonal-surface text-surface-700-300"}`}
+            data-active={activeView === item.id ? "true" : "false"}
+            class={`primary-nav-btn btn btn-sm btn-reflow relative min-h-11 ${activeView === item.id ? "font-semibold preset-filled-primary-500" : "font-normal preset-tonal-surface text-surface-700-300"}`}
             aria-current={activeView === item.id ? "page" : undefined}
             onclick={() => go(item.id)}
-            ><Icon size={16} strokeWidth={1.8} /><span>{item.label}</span>{#if item.id === "saved"}<span class="badge badge-sm preset-tonal-secondary">{shortlistTotalCount}</span>{/if}</button
+            ><Icon size={16} strokeWidth={activeView === item.id ? 2.2 : 1.8} aria-hidden="true" /><span>{item.label}</span>{#if item.id === "saved"}<span class="badge badge-sm preset-tonal-secondary">{shortlistTotalCount}</span>{/if}{#if activeView === item.id}<span
+                in:scale={{ duration: motionDuration(150) }}
+                out:fade={{ duration: motionDuration(90) }}
+                class="size-1.5 shrink-0 rounded-full bg-current"
+                aria-hidden="true"
+              ></span>{/if}</button
       >{/each}
       </nav>
       <div class="ml-auto flex shrink-0 items-center gap-2">
@@ -3475,12 +3483,17 @@
             paused={activeView !== "decisions"}
           />
           <section class="mb-6" aria-label="History filters">
-            <div class="flex flex-wrap gap-2" role="group" aria-label="Filter history">
-              <button type="button" class={`btn btn-sm min-h-10 ${decisionFilter === "all" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "all"} onclick={() => selectDecisionFilter("all")}>All</button>
-              <button type="button" class={`btn btn-sm btn-reflow min-h-10 ${decisionFilter === "maybe_later" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "maybe_later"} onclick={() => selectDecisionFilter("maybe_later")}>Maybe later</button>
-              <button type="button" class={`btn btn-sm min-h-10 ${decisionFilter === "rejected" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "rejected"} onclick={() => selectDecisionFilter("rejected")}>Passed</button>
-              <button type="button" class={`btn btn-sm btn-reflow min-h-10 ${decisionFilter === "read" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "read"} onclick={() => selectDecisionFilter("read")}>Read ({data.readCount})</button>
-            </div>
+            <ToggleButtonGroup
+              ariaLabel="Filter history"
+              value={decisionFilter}
+              options={[
+                { value: "all", label: "All" },
+                { value: "maybe_later", label: "Maybe later" },
+                { value: "rejected", label: "Passed" },
+                { value: "read", label: `Read (${data.readCount})` },
+              ]}
+              onSelect={selectDecisionFilter}
+            />
             {#if decisionFilter === "maybe_later" || decisionFilter === "all"}
               <p class="mt-2.5 text-xs leading-5 text-surface-700-300">
                 <strong>Maybe later</strong> never expires — books set aside are permanently hidden from Discover and weekly digests until you shortlist, mark read, pass, or return them to Discover.
@@ -4058,35 +4071,13 @@
                         : "s"}
                     </p>
                   </div>
-                  <div
-                    class="flex min-w-0 w-full flex-wrap items-center gap-1 preset-tonal-surface p-1 sm:w-auto"
-                    role="tablist"
-                    aria-label="Filter sources by lifecycle"
-                  >
-                    {#each sourceFilterOptions as option}
-                      <button
-                        type="button"
-                        role="tab"
-                        id={`source-tab-${option.value}`}
-                        aria-controls="source-filter-panel"
-                        aria-selected={sourceFilter === option.value}
-                        tabindex={sourceFilter === option.value ? 0 : -1}
-                        class={`text-reflow min-h-9 min-w-0 flex-1 px-2 py-1.5 text-center text-xs font-medium leading-tight transition sm:flex-none sm:px-3 ${sourceFilter === option.value ? "preset-filled-secondary-500" : "text-surface-700-300 hover:preset-tonal-secondary"}`}
-                        onclick={() => (sourceFilter = option.value)}
-                        onkeydown={(event) => {
-                          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-                          event.preventDefault();
-                          const current = sourceFilterOptions.findIndex((item) => item.value === option.value);
-                          const next = event.key === "Home" ? 0 : event.key === "End" ? sourceFilterOptions.length - 1 : (current + (event.key === "ArrowRight" ? 1 : -1) + sourceFilterOptions.length) % sourceFilterOptions.length;
-                          sourceFilter = sourceFilterOptions[next].value;
-                          document.getElementById(`source-tab-${sourceFilterOptions[next].value}`)?.focus();
-                        }}
-                      >
-                        {option.label}
-                        <span class="ml-1 opacity-70">{option.count}</span>
-                      </button>
-                    {/each}
-                  </div>
+                  <SegmentedTabs
+                    ariaLabel="Filter sources by lifecycle"
+                    idPrefix="source-tab"
+                    panelId="source-filter-panel"
+                    bind:value={sourceFilter}
+                    tabs={sourceFilterOptions}
+                  />
                 </div>
                 <div id="source-filter-panel" role="tabpanel" aria-labelledby={`source-tab-${sourceFilter}`} tabindex="0" class="min-w-0 divide-y divide-surface-200-800">
                   <StatusRegion
@@ -5929,12 +5920,13 @@
   >
     {#each navItems as item}{@const Icon = item.icon}<button
         type="button"
-        class={`relative flex min-h-16 flex-1 flex-col items-center justify-center gap-1 px-1 py-1.5 text-xs sm:px-1.5 ${activeView === item.id ? "text-primary-600-400" : "text-surface-700-300"}`}
+        class={`relative flex min-h-16 flex-1 flex-col items-center justify-center gap-1 px-1 py-1.5 text-xs sm:px-1.5 ${activeView === item.id ? "font-semibold text-primary-600-400" : "font-normal text-surface-700-300"}`}
         aria-current={activeView === item.id ? "page" : undefined}
         onclick={() => go(item.id)}
         ><Icon
           size={19}
           strokeWidth={activeView === item.id ? 2.2 : 1.8}
+          aria-hidden="true"
         /><span class="flex items-center gap-0.5">{item.shortLabel}{#if item.id === "saved"}<span class="badge badge-sm px-1 preset-tonal-secondary">{shortlistTotalCount}</span>{/if}</span>{#if activeView === item.id}<span
             in:scale={{ duration: motionDuration(150) }}
             out:fade={{ duration: motionDuration(90) }}
@@ -6010,20 +6002,15 @@
 
             <div class="mt-5">
               <p class="text-sm font-semibold text-surface-950-50">When did you read this book?</p>
-              <div class="mt-2 grid grid-cols-2 gap-2" role="group" aria-label="When did you read this book?">
-                <button
-                  type="button"
-                  class={`btn btn-sm btn-reflow min-h-10 ${!markReadHistorical ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
-                  aria-pressed={!markReadHistorical}
-                  onclick={() => (markReadHistorical = false)}
-                >Finished recently</button>
-                <button
-                  type="button"
-                  class={`btn btn-sm btn-reflow min-h-10 ${markReadHistorical ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
-                  aria-pressed={markReadHistorical}
-                  onclick={() => (markReadHistorical = true)}
-                >Read in the past</button>
-              </div>
+              <ToggleButtonGroup
+                ariaLabel="When did you read this book?"
+                class="mt-2 grid grid-cols-[repeat(auto-fit,minmax(min(100%,7.5em),1fr))] gap-2"
+                bind:value={markReadHistorical}
+                options={[
+                  { value: false, label: "Finished recently" },
+                  { value: true, label: "Read in the past" },
+                ]}
+              />
             </div>
 
             <div class="mt-5">
@@ -6285,3 +6272,55 @@
     </ModalDialog>
   {/if}
 </div>
+
+<style>
+  .primary-nav-btn {
+    border: 1px solid var(--control-border, currentColor);
+    transition:
+      background-color 140ms ease,
+      border-color 140ms ease,
+      color 140ms ease,
+      box-shadow 140ms ease;
+  }
+
+  .primary-nav-btn[data-active="true"] {
+    border: 2px solid var(--control-border-strong, currentColor);
+  }
+
+  .primary-nav-btn:not(:disabled):focus-visible {
+    position: relative;
+    z-index: 1;
+    outline: 2px solid var(--focus-ring-outer);
+    outline-offset: 2px;
+    box-shadow:
+      0 0 0 2px var(--focus-ring-inner),
+      0 0 0 4px var(--focus-ring-outer);
+  }
+
+  .primary-nav-btn[data-active="true"]:not(:disabled):focus-visible {
+    box-shadow:
+      0 0 0 2px var(--focus-ring-swatch-inner),
+      0 0 0 4px var(--focus-ring-outer);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .primary-nav-btn {
+      transition: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .primary-nav-btn {
+      border: 1px solid ButtonText;
+    }
+
+    .primary-nav-btn[data-active="true"] {
+      border: 2px solid Highlight;
+    }
+
+    .primary-nav-btn:not(:disabled):focus-visible {
+      outline: 2px solid Highlight;
+      outline-offset: 2px;
+    }
+  }
+</style>

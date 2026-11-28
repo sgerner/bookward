@@ -7,7 +7,10 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { THEMES } from '#lib/theme.js';
 import ChipToggle, { nextChipPressed } from './ChipToggle.svelte';
 import RadioGroup, { type RadioItemState } from './RadioGroup.svelte';
+import SegmentedTabs from './SegmentedTabs.svelte';
 import SwitchControl, { nextSwitchChecked } from './SwitchControl.svelte';
+import ThemePicker from './ThemePicker.svelte';
+import ToggleButtonGroup from './ToggleButtonGroup.svelte';
 import { CdpBrowserSession, compileSvelteClientBundle } from './svelte-dom-test-harness';
 
 type AstElement = {
@@ -57,7 +60,16 @@ function getStaticAttr(el: AstElement, name: string): string | undefined {
 }
 
 describe('ChipToggle primitive', () => {
-	it('renders inactive and active aria-pressed states with matching Skeleton fill classes', () => {
+	it('renders inactive and active aria-pressed states with matching Skeleton fill classes and non-color cues', () => {
+		const chipSource = readFileSync(
+			fileURLToPath(new URL('./ChipToggle.svelte', import.meta.url)),
+			'utf8',
+		);
+		expect(chipSource).toContain('border: 2px solid var(--control-border-strong, currentColor)');
+		expect(chipSource).toContain('var(--focus-ring-outer)');
+		expect(chipSource).toContain('border: 2px solid Highlight');
+		expect(chipSource).toContain('prefers-reduced-motion: reduce');
+
 		const inactive = render(ChipToggle, {
 			props: {
 				pressed: false,
@@ -68,7 +80,11 @@ describe('ChipToggle primitive', () => {
 		expect(inactive.body).toContain('type="button"');
 		expect(inactive.body).toContain('aria-label="Science Fiction filter"');
 		expect(inactive.body).toContain('aria-pressed="false"');
+		expect(inactive.body).toContain('data-pressed="false"');
 		expect(inactive.body).toContain('preset-tonal-secondary');
+		expect(inactive.body).toContain('font-normal');
+		expect(inactive.body).not.toContain('font-semibold');
+		expect(inactive.body).not.toContain('<svg');
 		expect(inactive.body).not.toContain('preset-filled-secondary-500');
 
 		const active = render(ChipToggle, {
@@ -79,11 +95,278 @@ describe('ChipToggle primitive', () => {
 			},
 		});
 		expect(active.body).toContain('aria-pressed="true"');
+		expect(active.body).toContain('data-pressed="true"');
 		expect(active.body).toContain('preset-filled-secondary-500');
+		expect(active.body).toContain('font-semibold');
+		expect(active.body).toContain('<svg');
+		expect(active.body).toContain('aria-hidden="true"');
 		expect(active.body).not.toContain('preset-tonal-secondary');
 
 		expect(nextChipPressed(false)).toBe(true);
 		expect(nextChipPressed(true)).toBe(false);
+	});
+});
+
+describe('ToggleButtonGroup and SegmentedTabs primitives', () => {
+	it('renders ToggleButtonGroup with decorative Check icon, semibold active label, 2px border CSS, and Read ( prefix preservation', () => {
+		const groupSource = readFileSync(
+			fileURLToPath(new URL('./ToggleButtonGroup.svelte', import.meta.url)),
+			'utf8',
+		);
+		expect(groupSource).toContain('border: 2px solid var(--control-border-strong, currentColor)');
+		expect(groupSource).toContain('border: 2px solid Highlight');
+		expect(groupSource).toContain('prefers-reduced-motion: reduce');
+
+		const rendered = render(ToggleButtonGroup, {
+			props: {
+				ariaLabel: 'Filter history',
+				value: 'read',
+				options: [
+					{ value: 'all', label: 'All' },
+					{ value: 'maybe_later', label: 'Maybe later' },
+					{ value: 'rejected', label: 'Passed' },
+					{ value: 'read', label: 'Read (35)' },
+				],
+			},
+		});
+		expect(rendered.body).toContain('role="group"');
+		expect(rendered.body).toContain('aria-label="Filter history"');
+		expect(rendered.body.match(/aria-pressed="true"/g)).toHaveLength(1);
+		expect(rendered.body.match(/aria-pressed="false"/g)).toHaveLength(3);
+		expect(rendered.body.match(/data-pressed="true"/g)).toHaveLength(1);
+		expect(rendered.body.match(/<svg\b/g)).toHaveLength(1);
+		expect(rendered.body).toContain('btn-reflow');
+		expect(rendered.body).toContain('font-semibold preset-filled-primary-500');
+
+		// Ensure the Read button's textContent (stripping HTML tags) starts with "Read (" without duplicate text cues
+		const buttonMatches = [...rendered.body.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/g)];
+		expect(buttonMatches).toHaveLength(4);
+		const readButtonText = buttonMatches[3][1].replace(/<[^>]+>/g, '').trim();
+		expect(readButtonText).toBe('Read (35)');
+		expect(readButtonText.startsWith('Read (')).toBe(true);
+	});
+
+	it('renders SegmentedTabs with single roving tabindex="0", 2px indicator bar, semibold active tab, and opaque counts', () => {
+		const tabsSource = readFileSync(
+			fileURLToPath(new URL('./SegmentedTabs.svelte', import.meta.url)),
+			'utf8',
+		);
+		expect(tabsSource).not.toContain('opacity-');
+		expect(tabsSource).toContain('height: 2px');
+		expect(tabsSource).toContain('border: 2px solid var(--control-border-strong, currentColor)');
+		expect(tabsSource).toContain('border: 2px solid Highlight');
+		expect(tabsSource).toContain('prefers-reduced-motion: reduce');
+
+		const rendered = render(SegmentedTabs, {
+			props: {
+				ariaLabel: 'Filter sources by lifecycle',
+				idPrefix: 'source-tab',
+				panelId: 'source-filter-panel',
+				value: 'permanent',
+				tabs: [
+					{ value: 'all', label: 'All', count: 5 },
+					{ value: 'permanent', label: 'Permanent', count: 3 },
+					{ value: 'one_time', label: 'One-time', count: 2 },
+				],
+			},
+		});
+		expect(rendered.body).toContain('role="tablist"');
+		expect(rendered.body).toContain('aria-label="Filter sources by lifecycle"');
+		expect(rendered.body.match(/role="tab"/g)).toHaveLength(3);
+		expect(rendered.body.match(/aria-selected="true"/g)).toHaveLength(1);
+		expect(rendered.body.match(/aria-selected="false"/g)).toHaveLength(2);
+		expect(rendered.body.match(/tabindex="0"/g)).toHaveLength(1);
+		expect(rendered.body.match(/tabindex="-1"/g)).toHaveLength(2);
+		expect(rendered.body).toContain('id="source-tab-permanent"');
+		expect(rendered.body).toContain('aria-controls="source-filter-panel"');
+		expect(rendered.body.match(/\bsegmented-tab-bar\b/g)).toHaveLength(1);
+		expect(rendered.body).not.toContain('opacity-70');
+	});
+});
+
+describe('Selector primitives real Svelte 5 client DOM and roving focus interactions', () => {
+	let selectorSession: CdpBrowserSession;
+
+	beforeAll(async () => {
+		const bundle = await compileSvelteClientBundle({
+			entryFile: 'src/lib/components/__virtual_selectors_entry.ts',
+			files: {
+				'src/lib/components/__virtual_SelectorHost.svelte': `
+					<script lang="ts">
+						import ChipToggle from './ChipToggle.svelte';
+						import SegmentedTabs from './SegmentedTabs.svelte';
+						import ToggleButtonGroup from './ToggleButtonGroup.svelte';
+
+						let genrePressed = $state(false);
+						let historical = $state(false);
+						let sourceTab = $state<'all' | 'permanent' | 'one_time'>('all');
+					</script>
+
+					<div id="chip-wrap">
+						<ChipToggle
+							bind:pressed={genrePressed}
+							label="Science Fiction"
+							ariaLabel="Science Fiction filter"
+						/>
+					</div>
+
+					<div id="timing-wrap">
+						<ToggleButtonGroup
+							ariaLabel="When did you read this book?"
+							bind:value={historical}
+							options={[
+								{ value: false, label: 'Finished recently' },
+								{ value: true, label: 'Read in the past' },
+							]}
+						/>
+					</div>
+
+					<div id="tabs-wrap">
+						<SegmentedTabs
+							ariaLabel="Filter sources by lifecycle"
+							idPrefix="source-tab"
+							panelId="source-filter-panel"
+							bind:value={sourceTab}
+							tabs={[
+								{ value: 'all', label: 'All', count: 5 },
+								{ value: 'permanent', label: 'Permanent', count: 3 },
+								{ value: 'one_time', label: 'One-time', count: 2 },
+							]}
+						/>
+					</div>
+				`,
+				'src/lib/components/__virtual_selectors_entry.ts': `
+					import { flushSync, mount } from 'svelte';
+					import SelectorHost from './__virtual_SelectorHost.svelte';
+
+					mount(SelectorHost, { target: document.getElementById('app')! });
+					(window as unknown as { __flush: typeof flushSync }).__flush = flushSync;
+				`,
+			},
+		});
+		selectorSession = await CdpBrowserSession.launch();
+		await selectorSession.loadBundle(bundle);
+	}, 30_000);
+
+	afterAll(async () => {
+		await selectorSession?.close();
+	});
+
+	it('updates 2px active borders, decorative checkmarks/bars, roving focus, and clean AXTree names without duplicate labels', async () => {
+		const chipInitialAx = await selectorSession.getAxSummary('#chip-wrap button');
+		expect(chipInitialAx.name).toBe('Science Fiction filter');
+
+		const chipToggled = await selectorSession.evaluate<{
+			idleBorder: string;
+			activeBorder: string;
+			hasCheckSvg: boolean;
+		}>(`
+			(() => {
+				const btn = document.querySelector('#chip-wrap button');
+				const idleBorder = getComputedStyle(btn).borderTopWidth;
+				btn.click();
+				window.__flush();
+				return {
+					idleBorder,
+					activeBorder: getComputedStyle(btn).borderTopWidth,
+					hasCheckSvg: Boolean(btn.querySelector('svg')),
+				};
+			})()
+		`);
+		expect(chipToggled).toEqual({
+			idleBorder: '1px',
+			activeBorder: '2px',
+			hasCheckSvg: true,
+		});
+		const chipActiveAx = await selectorSession.getAxSummary('#chip-wrap button');
+		expect(chipActiveAx.name).toBe('Science Fiction filter');
+
+		// Verify ToggleButtonGroup updates aria-pressed, 2px active border, and single-announcement AX name
+		const toggleResult = await selectorSession.evaluate<{
+			firstPressed: string | null;
+			secondPressed: string | null;
+			firstBorder: string;
+			secondBorder: string;
+			svgCount: number;
+		}>(`
+			(() => {
+				const [recentBtn, pastBtn] = document.querySelectorAll('#timing-wrap button');
+				pastBtn.click();
+				window.__flush();
+				return {
+					firstPressed: recentBtn.getAttribute('aria-pressed'),
+					secondPressed: pastBtn.getAttribute('aria-pressed'),
+					firstBorder: getComputedStyle(recentBtn).borderTopWidth,
+					secondBorder: getComputedStyle(pastBtn).borderTopWidth,
+					svgCount: document.querySelectorAll('#timing-wrap svg').length,
+				};
+			})()
+		`);
+		expect(toggleResult).toEqual({
+			firstPressed: 'false',
+			secondPressed: 'true',
+			firstBorder: '1px',
+			secondBorder: '2px',
+			svgCount: 1,
+		});
+		const activeTimingAx = await selectorSession.getAxSummary(
+			'#timing-wrap button[aria-pressed="true"]',
+		);
+		expect(activeTimingAx.name).toBe('Read in the past');
+
+		// Verify SegmentedTabs roving focus (ArrowRight, End, Home) updates tabindex, aria-selected, focus, and 2px bar
+		const tabNavigation = await selectorSession.evaluate<{
+			afterArrowRight: { activeId: string; selectedIds: string[]; tabStops: string[]; barCount: number; activeBorder: string };
+			afterEnd: { activeId: string; selectedIds: string[] };
+			afterHome: { activeId: string; selectedIds: string[] };
+		}>(`
+			(() => {
+				const tabs = () => Array.from(document.querySelectorAll('#tabs-wrap [role="tab"]'));
+				tabs()[0].focus();
+				tabs()[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+				window.__flush();
+				const afterArrowRight = {
+					activeId: document.activeElement?.id ?? '',
+					selectedIds: tabs().filter((t) => t.getAttribute('aria-selected') === 'true').map((t) => t.id),
+					tabStops: tabs().map((t) => t.getAttribute('tabindex') ?? ''),
+					barCount: document.querySelectorAll('#tabs-wrap .segmented-tab-bar').length,
+					activeBorder: getComputedStyle(tabs()[1]).borderTopWidth,
+				};
+
+				tabs()[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }));
+				window.__flush();
+				const afterEnd = {
+					activeId: document.activeElement?.id ?? '',
+					selectedIds: tabs().filter((t) => t.getAttribute('aria-selected') === 'true').map((t) => t.id),
+				};
+
+				tabs()[2].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }));
+				window.__flush();
+				const afterHome = {
+					activeId: document.activeElement?.id ?? '',
+					selectedIds: tabs().filter((t) => t.getAttribute('aria-selected') === 'true').map((t) => t.id),
+				};
+
+				return { afterArrowRight, afterEnd, afterHome };
+			})()
+		`);
+		expect(tabNavigation).toEqual({
+			afterArrowRight: {
+				activeId: 'source-tab-permanent',
+				selectedIds: ['source-tab-permanent'],
+				tabStops: ['-1', '0', '-1'],
+				barCount: 1,
+				activeBorder: '2px',
+			},
+			afterEnd: {
+				activeId: 'source-tab-one_time',
+				selectedIds: ['source-tab-one_time'],
+			},
+			afterHome: {
+				activeId: 'source-tab-all',
+				selectedIds: ['source-tab-all'],
+			},
+		});
 	});
 });
 
@@ -407,6 +690,21 @@ describe('ThemePicker and +page.svelte ARIA wiring', () => {
 		expect(themePickerSource).toContain('id="appearance-theme-legend"');
 		expect(themePickerSource).toContain('labelledBy="appearance-theme-legend"');
 		expect(themePickerSource.match(/<RadioGroup/g)).toHaveLength(2);
+		expect(themePickerSource).toContain('border: 2px solid var(--control-border-strong, currentColor)');
+		expect(themePickerSource).toContain('strokeWidth={radio.checked ? 2.2 : 1.8}');
+
+		const pickerHtml = render(ThemePicker, { props: { compact: false } }).body;
+		const modeSectionMatch = pickerHtml.match(
+			/aria-labelledby="appearance-color-mode-legend"[\s\S]*?<\/fieldset>/,
+		);
+		expect(modeSectionMatch).not.toBeNull();
+		const modeHtml = modeSectionMatch![0];
+		expect(modeHtml.match(/data-active="true"/g)).toHaveLength(1);
+		expect(modeHtml.match(/data-active="false"/g)).toHaveLength(2);
+		// Active mode radio renders both mode icon and Check SVG (4 total SVGs across 3 mode buttons: 2 on active + 1 each on 2 inactive)
+		expect(modeHtml.match(/<svg\b/g)).toHaveLength(4);
+		expect(modeHtml).toContain('stroke-width="2.2"');
+		expect(modeHtml).toContain('font-semibold');
 
 		const switchControlAst = collectAstElements(
 			parse(
@@ -484,6 +782,81 @@ describe('ThemePicker and +page.svelte ARIA wiring', () => {
 					getStaticAttr(el, 'id') === `${id}-description`,
 			);
 			expect(matchingDescription, `missing <p id="${id}-description">`).toBeDefined();
+		}
+	});
+
+	it('blocks raw color-only aria-pressed and tablist selectors in route templates and enforces non-color cues on navigation', () => {
+		const routePaths = [
+			'../../routes/+page.svelte',
+			'../../routes/account/+page.svelte',
+			'../../routes/admin/+page.svelte',
+			'../../routes/login/+page.svelte',
+		];
+
+		for (const relPath of routePaths) {
+			const source = readFileSync(fileURLToPath(new URL(relPath, import.meta.url)), 'utf8');
+			const elements = collectAstElements(parse(source, { modern: true }).fragment);
+
+			const rawAriaPressedButtons = elements.filter(
+				(el) =>
+					el.type === 'RegularElement' &&
+					el.name === 'button' &&
+					el.attributes.some((attr) => attr.type === 'Attribute' && attr.name === 'aria-pressed'),
+			);
+			expect(
+				rawAriaPressedButtons.map((el) => source.slice(el.start, el.end)),
+				`${relPath} must use ChipToggle or ToggleButtonGroup instead of raw aria-pressed <button>`,
+			).toEqual([]);
+
+			const rawTabsOrTablists = elements.filter(
+				(el) =>
+					el.type === 'RegularElement' &&
+					(getStaticAttr(el, 'role') === 'tablist' || getStaticAttr(el, 'role') === 'tab'),
+			);
+			expect(
+				rawTabsOrTablists.map((el) => source.slice(el.start, el.end)),
+				`${relPath} must use SegmentedTabs instead of raw role="tablist" or role="tab" elements`,
+			).toEqual([]);
+		}
+
+		const pageSource = readFileSync(
+			fileURLToPath(new URL('../../routes/+page.svelte', import.meta.url)),
+			'utf8',
+		);
+		const pageElements = collectAstElements(parse(pageSource, { modern: true }).fragment);
+
+		const toggleGroups = pageElements.filter(
+			(el) => el.type === 'Component' && el.name === 'ToggleButtonGroup',
+		);
+		expect(toggleGroups.map((el) => getStaticAttr(el, 'ariaLabel'))).toEqual([
+			'Filter history',
+			'When did you read this book?',
+		]);
+
+		const segmentedTabs = pageElements.filter(
+			(el) => el.type === 'Component' && el.name === 'SegmentedTabs',
+		);
+		expect(segmentedTabs.map((el) => getStaticAttr(el, 'ariaLabel'))).toEqual([
+			'Filter sources by lifecycle',
+		]);
+
+		for (const navLabel of ['Primary navigation', 'Mobile navigation']) {
+			const navEl = pageElements.find(
+				(el) =>
+					el.type === 'RegularElement' &&
+					el.name === 'nav' &&
+					getStaticAttr(el, 'aria-label') === navLabel,
+			);
+			expect(navEl, `missing <nav aria-label="${navLabel}">`).toBeDefined();
+			const navSnippet = pageSource.slice(navEl!.start, navEl!.end);
+			expect(navSnippet, `${navLabel} missing active strokeWidth 2.2`).toContain('2.2');
+			expect(navSnippet, `${navLabel} missing semibold active label`).toContain('font-semibold');
+			expect(navSnippet, `${navLabel} missing decorative rounded-full active dot`).toContain(
+				'rounded-full',
+			);
+			expect(navSnippet, `${navLabel} active dot must be aria-hidden`).toContain(
+				'aria-hidden="true"',
+			);
 		}
 	});
 });

@@ -386,4 +386,84 @@ describe('WCAG 2.2 non-text and focus contrast across all 48 theme-mode pairs', 
 			expect(contrastRatio(swatchFocusInner, activeSwatchFill)).toBeGreaterThanOrEqual(3);
 		},
 	);
+
+	it.each(themeModePairs)(
+		'achieves >= 3:1 ChipToggle active fill contrast against inactive chips and card surfaces plus >= 4.5:1 / >= 3:1 selector labels and icons in $theme ($mode)',
+		async ({ theme, mode }) => {
+			const vars = await loadThemeVars(theme, mode);
+			const surfaceBg = resolveColorExpr('var(--color-surface-50-950)', vars, mode);
+			const oppositeSurfaceBg = resolveColorExpr('var(--color-surface-950-50)', vars, mode);
+			const rootBg = resolveColorExpr(
+				mode === 'light' ? 'var(--color-root-bg-light)' : 'var(--color-root-bg-dark)',
+				vars,
+				mode,
+			);
+			const primary500 = resolveColorExpr('var(--color-primary-500)', vars, mode);
+			const primaryContrast500 = resolveColorExpr('var(--color-primary-contrast-500)', vars, mode);
+			const secondary500 = resolveColorExpr('var(--color-secondary-500)', vars, mode);
+			const secondaryContrast500 = resolveColorExpr(
+				'var(--color-secondary-contrast-500)',
+				vars,
+				mode,
+			);
+			const secondaryTonalBg = resolveColorExpr('var(--color-secondary-50-950)', vars, mode);
+			const secondaryTonalFg = resolveColorExpr('var(--color-secondary-950-50)', vars, mode);
+			const surfaceMutedFg = resolveColorExpr('var(--color-surface-700-300)', vars, mode);
+			const activeBorder = resolveColorExpr('var(--control-border-strong)', vars, mode);
+
+			// WCAG 2.2 SC 1.4.11 / G209: active ChipToggle fill (`--color-secondary-500`) >= 3:1
+			// against inactive `preset-tonal-secondary`, `preset-tonal-surface`, root, 8% card gradients,
+			// 10% `preset-tonal`, and Past Decisions tonal cards (`warning`, `error`, `success`).
+			expect(contrastRatio(secondary500, secondaryTonalBg)).toBeGreaterThanOrEqual(3);
+			expect(contrastRatio(secondary500, surfaceBg)).toBeGreaterThanOrEqual(3);
+			expect(contrastRatio(secondary500, rootBg)).toBeGreaterThanOrEqual(3);
+			expect(
+				contrastRatio(
+					secondary500,
+					resolveColorExpr(
+						'color-mix(in oklab, var(--color-primary-500) 8%, var(--color-surface-50-950))',
+						vars,
+						mode,
+					),
+				),
+			).toBeGreaterThanOrEqual(3);
+			expect(
+				contrastRatio(
+					secondary500,
+					resolveColorExpr(
+						'color-mix(in oklab, var(--color-secondary-500) 8%, var(--color-surface-50-950))',
+						vars,
+						mode,
+					),
+				),
+			).toBeGreaterThanOrEqual(3);
+			expect(
+				contrastRatio(
+					secondary500,
+					{
+						L: surfaceBg.L * 0.9 + oppositeSurfaceBg.L * 0.1,
+						a: surfaceBg.a * 0.9 + oppositeSurfaceBg.a * 0.1,
+						b: surfaceBg.b * 0.9 + oppositeSurfaceBg.b * 0.1,
+					},
+				),
+			).toBeGreaterThanOrEqual(3);
+			for (const decisionRole of ['warning', 'error', 'success'] as const) {
+				const decisionCardBg = resolveColorExpr(
+					`var(--color-${decisionRole}-50-950)`,
+					vars,
+					mode,
+				);
+				expect(contrastRatio(secondary500, decisionCardBg)).toBeGreaterThanOrEqual(3);
+			}
+
+			// WCAG 2.2 SC 1.4.11 / G207 (>= 3:1 icons, active bars, dots, and 2px borders)
+			// and SC 1.4.3 (>= 4.5:1 active labels and opaque SegmentedTabs counts).
+			expect(contrastRatio(secondaryContrast500, secondary500)).toBeGreaterThanOrEqual(4.5);
+			expect(contrastRatio(primaryContrast500, primary500)).toBeGreaterThanOrEqual(4.5);
+			expect(contrastRatio(secondaryTonalFg, secondaryTonalBg)).toBeGreaterThanOrEqual(4.5);
+			expect(contrastRatio(surfaceMutedFg, surfaceBg)).toBeGreaterThanOrEqual(4.5);
+			expect(contrastRatio(activeBorder, surfaceBg)).toBeGreaterThanOrEqual(3);
+			expect(contrastRatio(activeBorder, rootBg)).toBeGreaterThanOrEqual(3);
+		},
+	);
 });

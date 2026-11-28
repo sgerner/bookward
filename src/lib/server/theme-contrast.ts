@@ -424,12 +424,18 @@ function calibrateFilledPairForMode(
 	surfaceBg: OklchColor,
 	mode: 'light' | 'dark',
 	requireSwitchBoundary: boolean,
+	extraBoundaryBackgrounds: readonly OklchColor[] = [],
 ): { c500: OklchColor; contrast500: OklchColor } {
 	let c500 = parseCssColor(formatOklch(orig500));
-	if (requireSwitchBoundary && contrastRatio(c500, surfaceBg) < SWITCH_TARGET_RATIO) {
+	const tonalBg = mode === 'light' ? role50 : role950;
+	const boundaryBackgrounds = [surfaceBg, tonalBg, ...extraBoundaryBackgrounds];
+	if (
+		requireSwitchBoundary &&
+		boundaryBackgrounds.some((bg) => contrastRatio(c500, bg) < SWITCH_TARGET_RATIO)
+	) {
 		c500 = calibrateLightnessForContrast(
 			c500,
-			[surfaceBg],
+			boundaryBackgrounds,
 			SWITCH_TARGET_RATIO,
 			mode === 'light' ? 'darker' : 'lighter',
 		);
@@ -708,10 +714,49 @@ export function calibrateThemeTokens(
 			c50 = calibrateLightnessForContrast(c50, [c950], TONAL_TARGET_RATIO, 'lighter');
 		}
 		roleTonalEndpoints[role] = { c50, c950 };
+	}
 
+	const darkCardTintEndpoint: OklchColor = { L: 0, C: 0, H: 0, hueNone: true };
+	const lightCardTintEndpoint: OklchColor = { L: 1, C: 0, H: 0, hueNone: true };
+	const lightCardSurfaceTints: OklchColor[] = [
+		mixSrgbAlpha(surface50, darkCardTintEndpoint, 0.1),
+		mixOklab(surface50, darkCardTintEndpoint, 0.1),
+	];
+	const darkCardSurfaceTints: OklchColor[] = [
+		mixSrgbAlpha(surface950, lightCardTintEndpoint, 0.1),
+		mixOklab(surface950, lightCardTintEndpoint, 0.1),
+	];
+	const decisionRoles = ['warning', 'error', 'success'] as const;
+
+	for (const role of THEME_COLOR_ROLES) {
+		const { c50, c950 } = roleTonalEndpoints[role];
 		const orig500 = role === 'surface' ? calibratedSurface['500'] : colorOf(`--color-${role}-500`);
 		const origContrast500 = colorOf(`--color-${role}-contrast-500`);
 		const needsSwitchContrast = switchRoles.has(role);
+		const lightExtraBoundaries =
+			role === 'surface'
+				? []
+				: role === 'secondary'
+					? [
+							...lightCardSurfaceTints,
+							...decisionRoles.flatMap((decisionRole) => [
+								roleTonalEndpoints[decisionRole].c50,
+								mixSrgbAlpha(roleTonalEndpoints[decisionRole].c50, darkCardTintEndpoint, 0.08),
+							]),
+						]
+					: lightCardSurfaceTints;
+		const darkExtraBoundaries =
+			role === 'surface'
+				? []
+				: role === 'secondary'
+					? [
+							...darkCardSurfaceTints,
+							...decisionRoles.flatMap((decisionRole) => [
+								roleTonalEndpoints[decisionRole].c950,
+								mixSrgbAlpha(roleTonalEndpoints[decisionRole].c950, lightCardTintEndpoint, 0.08),
+							]),
+						]
+					: darkCardSurfaceTints;
 
 		roleFilled[role] = {
 			light: calibrateFilledPairForMode(
@@ -722,6 +767,7 @@ export function calibrateThemeTokens(
 				surface50,
 				'light',
 				needsSwitchContrast,
+				lightExtraBoundaries,
 			),
 			dark: calibrateFilledPairForMode(
 				orig500,
@@ -731,6 +777,7 @@ export function calibrateThemeTokens(
 				surface950,
 				'dark',
 				needsSwitchContrast,
+				darkExtraBoundaries,
 			),
 		};
 	}
