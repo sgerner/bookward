@@ -1165,3 +1165,30 @@ def test_article_led_subtitle_sequels_do_not_match_each_other(database):
         gunslinger_cid: "rejected",
         drawing_cid: "recommended",
     }
+
+
+def test_read_identity_index_matches_storygraph_secondary_contributors_and_suffixes():
+    read_rows = [
+        {
+            "title": "This Is How You Lose the Time War",
+            "author": "Amal El-Mohtar",
+            "additional_authors": "Max Gladstone (Author), Someone Else (Narrator)",
+        },
+        {
+            "title": "Three-Body Problem",
+            "author": "Cixin Liu",
+            "additional_authors": "Ken Liu (Translator)",
+        },
+        {
+            "title": "Generational Collaboration",
+            "author": "Walter M. Miller, Jr.",
+            "additional_authors": "Arthur Clarke, Sr., Frank Herbert, III, Brian Herbert, IV (Co-author)",
+        },
+    ]
+    index = ReadIdentityIndex.from_reads(read_rows)
+
+    assert index.matches({"title": "This Is How You Lose the Time War", "author": "Max Gladstone"})
+    assert index.matches({"title": "Three-Body Problem", "author": "Ken Liu"})
+    assert index.matches({"title": "Generational Collaboration", "author": "Arthur Clarke"})
+    assert index.matches({"title": "Generational Collaboration", "author": "Frank Herbert"})
+    assert index.matches({"title": "Generational Collaboration", "author": "Brian Herbert"})

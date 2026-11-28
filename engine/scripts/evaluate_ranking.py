@@ -347,7 +347,7 @@ def prepare(data, backend, model):
     valid = []
     excluded = {"unrated": 0, "undated": 0, "missing_or_stale_vector": 0, "duplicate_work": 0}
     for item in projected_reads:
-        if item.get("rating") is None or not 1 <= float(item["rating"]) <= 5:
+        if item.get("rating") is None or not 0 < float(item["rating"]) <= 5:
             excluded["unrated"] += 1
             continue
         date = read_time(item.get("read_at"))
@@ -469,11 +469,11 @@ def baseline(reads, vectors, candidates, candidate_vectors):
     history = vectors / np.maximum(norms, 1e-12)
     query = candidate_vectors / np.maximum(np.linalg.norm(candidate_vectors, axis=1, keepdims=True), 1e-12)
     similarities = query @ history.T
-    positive = np.array([r["rating"] >= 4 for r in reads])
-    negative = np.array([r["rating"] <= 2 for r in reads])
+    positive = np.array([float(r["rating"]) >= 3.5 for r in reads])
+    negative = np.array([0 < float(r["rating"]) <= 2.5 for r in reads])
     best_positive = similarities[:, positive].max(axis=1) if positive.any() else np.full(len(candidates), .25)
     best_negative = similarities[:, negative].max(axis=1) if negative.any() else np.zeros(len(candidates))
-    authors = {r["author"].casefold() for r in reads if r["rating"] >= 4}
+    authors = {r["author"].casefold() for r in reads if float(r["rating"]) >= 3.5}
     bonus = np.array([7 if c["author"].casefold() in authors else 0 for c in candidates])
     return np.round(np.clip(42 + 48 * best_positive - 24 * best_negative + bonus, 0, 100), 1)
 

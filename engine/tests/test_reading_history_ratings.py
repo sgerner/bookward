@@ -79,6 +79,12 @@ def test_inline_rating_set_change_clear_and_validation(database):
     assert clear_resp.json()["rating"] is None
     assert row("SELECT rating FROM reads WHERE id=?", (read_id,))["rating"] is None
 
+    # Quarter-star ratings (0.25 to 5.0) are accepted, preserving exact quarters and integer canonicalization
+    for quarter_in, expected_out in [(0.25, 0.25), (0.5, 0.5), (3.75, 3.75), ("4.5", 4.5), (4.0, 4)]:
+        q_resp = client.put(f"/api/reading-history/{read_id}", json={"rating": quarter_in})
+        assert q_resp.status_code == 200
+        assert q_resp.json()["rating"] == expected_out
+
     # Empty or whitespace-only strings are rejected with 400 (never silently clearing)
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": 4}).status_code == 200
     for blank in ("", "   "):
@@ -86,8 +92,8 @@ def test_inline_rating_set_change_clear_and_validation(database):
         assert empty_resp.status_code == 400
         assert row("SELECT rating FROM reads WHERE id=?", (read_id,))["rating"] == 4
 
-    # Reject invalid ratings and missing IDs
-    for invalid in [0, -1, 6, 3.5, 4.0, True, False, "0", "6", "4.5", "five", [], {}]:
+    # Reject invalid ratings (0, out-of-range, non-quarter fractions, booleans, malformed) and missing IDs
+    for invalid in [0, 0.0, 0.1, -0.25, -1, 5.25, 6, 3.3, 3.125, True, False, "0", "6", "3.3", "1e0", "five", [], {}]:
         bad = client.put(f"/api/reading-history/{read_id}", json={"rating": invalid})
         assert bad.status_code == 422, f"Expected 422 for {invalid!r}, got {bad.status_code}"
 

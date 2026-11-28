@@ -35,7 +35,7 @@ _TRAILING_PAREN = re.compile(r"^(.*?)\s*\(([^()]+)\)\s*$")
 _TITLE_SEPARATOR = re.compile(r"\s+(?:-|–|—)\s+|\s*:\s*")
 _RIGHT_TITLE_SEPARATOR = re.compile(r"^(.*)(?:\s+(?:-|–|—)\s+|\s*:\s*)(.+?)\s*$")
 _AUTHOR_SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "v", "vi", "vii", "viii"}
-_AUTHOR_ROLE_NOTE = re.compile(r"\s*\((?:goodreads\s+)?author\)", re.IGNORECASE)
+_AUTHOR_ROLE_NOTE = re.compile(r"\s*\([^()]*\)")
 _AUTHOR_SEPARATOR = re.compile(
     r"\s*(?:,|;|&|/|\band\b|\bwith\b)\s*",
     re.IGNORECASE,

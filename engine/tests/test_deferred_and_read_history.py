@@ -497,7 +497,8 @@ def test_put_reading_history_updates_and_clears_fields_reconciles_outcomes_and_v
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": ""}).status_code == 400
     assert client.put(f"/api/reading-history/{read_id}", json={"read_at": ""}).status_code == 400
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": True}).status_code == 422
-    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 3.5}).status_code == 422
+    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 3.3}).status_code == 422
+    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 0.1}).status_code == 422
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": 0}).status_code == 422
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": 6}).status_code == 422
     assert client.put("/api/reading-history/0", json={"rating": 4}).status_code == 404
@@ -505,6 +506,13 @@ def test_put_reading_history_updates_and_clears_fields_reconciles_outcomes_and_v
 
     outcome = row("SELECT label,label_kind FROM recommendation_outcomes WHERE read_id=?", (read_id,))
     assert outcome["label"] == 1.0
+    assert outcome["label_kind"] == "rating_positive"
+
+    quarter = client.put(f"/api/reading-history/{read_id}", json={"rating": 3.5})
+    assert quarter.status_code == 200
+    assert quarter.json()["rating"] == 3.5
+    outcome = row("SELECT label,label_kind FROM recommendation_outcomes WHERE read_id=?", (read_id,))
+    assert outcome["label"] == 0.75
     assert outcome["label_kind"] == "rating_positive"
 
     with transaction() as con:

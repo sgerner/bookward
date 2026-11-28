@@ -3,6 +3,7 @@ import ipaddress
 import json
 import asyncio
 import logging
+import math
 import base64
 import hmac
 import re
@@ -784,7 +785,7 @@ def _finish_read_work_identities_job(result: dict[str, Any]) -> None:
 def _rated_publication_years() -> dict[int, tuple[Any, Any]]:
     from .publication_year_metadata import attach_publication_years
 
-    rated = rows("SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id")
+    rated = rows("SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id")
     with connect() as con:
         attach_publication_years(con, rated, [])
     return {
@@ -2283,31 +2284,36 @@ class MarkReadIn(BaseModel):
 
 
 class ReadingHistoryRatingIn(BaseModel):
-    rating: int | None = None
+    rating: int | float | None = None
     read_at: str | None = Field(default=None, max_length=64)
 
     @field_validator("rating", mode="before")
     @classmethod
-    def validate_whole_star_rating(cls, value: Any) -> int | None:
+    def validate_whole_star_rating(cls, value: Any) -> int | float | None:
+        msg = "Rating must be between 0.25 and 5 in 0.25-star increments, or null for unrated"
         if value is None:
             return None
         if isinstance(value, bool):
-            raise ValueError("Rating must be a whole number between 1 and 5, or null for unrated")
-        if isinstance(value, int):
-            if 1 <= value <= 5:
-                return value
-            raise ValueError("Rating must be a whole number between 1 and 5, or null for unrated")
-        if isinstance(value, str):
+            raise ValueError(msg)
+        parsed: float
+        if isinstance(value, (int, float)):
+            parsed = float(value)
+        elif isinstance(value, str):
             trimmed = value.strip()
             if trimmed == "":
-                raise HTTPException(
-                    400,
-                    "Rating must be a whole number between 1 and 5, or null for unrated",
-                )
-            if trimmed in {"1", "2", "3", "4", "5"}:
-                return int(trimmed)
-            raise ValueError("Rating must be a whole number between 1 and 5, or null for unrated")
-        raise ValueError("Rating must be a whole number between 1 and 5, or null for unrated")
+                raise HTTPException(400, msg)
+            if not re.fullmatch(r"\d+(?:\.\d+)?", trimmed):
+                raise ValueError(msg)
+            parsed = float(trimmed)
+        else:
+            raise ValueError(msg)
+        if not math.isfinite(parsed):
+            raise ValueError(msg)
+        steps = round(parsed * 4.0)
+        if not (1 <= steps <= 20 and abs(parsed * 4.0 - steps) < 1e-9):
+            raise ValueError(msg)
+        canonical = steps / 4.0
+        return int(canonical) if canonical.is_integer() else canonical
 
     @field_validator("read_at", mode="before")
     @classmethod
@@ -3384,7 +3390,7 @@ def _load_reading_history_rater_inputs(
     rated_reads = [
         dict(item)
         for item in connection.execute(
-            "SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id"
+            "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id"
         ).fetchall()
     ]
     read_embedding_rows = [

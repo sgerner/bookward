@@ -602,11 +602,21 @@ def _read_label(read: dict[str, Any]):
         rating = float(rating)
     except (TypeError, ValueError):
         return 0.75, "completed_unrated", 0.4
+    if not math.isfinite(rating) or rating <= 0:
+        return 0.75, "completed_unrated", 0.4
     if rating >= 4:
         return 1.0, "rating_positive", 1.0
     if rating <= 2:
         return 0.0, "rating_negative", 1.0
-    return 0.5, "rating_neutral", 0.25
+    if rating == 3:
+        return 0.5, "rating_neutral", 0.25
+    label = 0.5 + (rating - 3.0) / 2.0
+    confidence = 0.25 + 0.75 * abs(rating - 3.0)
+    if rating >= 3.5:
+        return label, "rating_positive", confidence
+    if rating <= 2.5:
+        return label, "rating_negative", confidence
+    return label, "rating_neutral", confidence
 
 
 def _impression_sort_key(impression) -> tuple[datetime, int]:

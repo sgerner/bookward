@@ -794,8 +794,9 @@ STORYGRAPH_IDENTIFYING_HEADERS = frozenset(
     {"Read Status", "ISBN/UID", "Star Rating", "Last Date Read", "Dates Read"}
 )
 _STORYGRAPH_AUTHOR_SUFFIXES = frozenset(
-    {"jr", "jr.", "sr", "sr.", "ii", "iii", "iv"}
+    {"jr", "jr.", "sr", "sr.", "ii", "iii", "iv", "v", "vi", "vii", "viii"}
 )
+_STORYGRAPH_ROLE_NOTE_RE = re.compile(r"\s*\([^()]*\)")
 _STORYGRAPH_ISBN_CANDIDATE_RE = re.compile(r"^[0-9\s-]+[0-9Xx]?$")
 
 
@@ -808,14 +809,51 @@ def _detect_csv_source(fieldnames) -> str:
     raise ValueError("CSV must match Goodreads or The StoryGraph export format")
 
 
+def _storygraph_author_entries(value) -> list[str]:
+    cleaned = _STORYGRAPH_ROLE_NOTE_RE.sub("", str(value or "")).strip()
+    if not cleaned:
+        return []
+    parts = [part.strip() for part in re.split(r"[,;]", cleaned) if part.strip()]
+    entries: list[str] = []
+    for part in parts:
+        if entries and part.casefold() in _STORYGRAPH_AUTHOR_SUFFIXES:
+            entries[-1] = f"{entries[-1]}, {part}"
+        else:
+            entries.append(part)
+    return entries
+
+
+def _storygraph_authors(authors_value, contributors_value="") -> tuple[str, str]:
+    from .identity import book_author_identity_key
+
+    author_entries = _storygraph_author_entries(authors_value)
+    if not author_entries:
+        return "", ""
+    primary = author_entries[0][:300]
+    seen_keys: set[str] = set()
+    primary_key = book_author_identity_key(primary) or primary.casefold()
+    if primary_key:
+        seen_keys.add(primary_key)
+
+    secondary: list[str] = []
+    for candidate in (*author_entries[1:], *_storygraph_author_entries(contributors_value)):
+        if candidate.casefold() in _STORYGRAPH_AUTHOR_SUFFIXES:
+            continue
+        key = book_author_identity_key(candidate) or candidate.casefold()
+        if not key or key in seen_keys:
+            continue
+        seen_keys.add(key)
+        next_joined = f"{', '.join(secondary)}, {candidate}" if secondary else candidate
+        if len(next_joined) > 500:
+            if not secondary:
+                secondary.append(candidate[:500])
+            break
+        secondary.append(candidate)
+    return primary, ", ".join(secondary)[:500]
+
+
 def _storygraph_primary_author(value) -> str:
-    parts = [part.strip() for part in str(value or "").split(",") if part.strip()]
-    if not parts:
-        return ""
-    primary = parts[0]
-    if len(parts) > 1 and parts[1].casefold() in _STORYGRAPH_AUTHOR_SUFFIXES:
-        primary = f"{primary}, {parts[1]}"
-    return primary[:300]
+    return _storygraph_authors(value, "")[0]
 
 
 def _storygraph_isbn(value) -> str | None:
@@ -891,8 +929,10 @@ def import_csv(content: bytes) -> dict[str, int | str]:
             # DictReader uses None for fields omitted from a truncated row.
             title = str(source_row.get("Title") or "").strip()[:500]
             if source == "storygraph_csv":
-                author = _storygraph_primary_author(source_row.get("Authors"))
-                additional_authors = ""
+                author, additional_authors = _storygraph_authors(
+                    source_row.get("Authors"),
+                    source_row.get("Contributors"),
+                )
                 shelf = str(source_row.get("Read Status") or "").strip().lower()
                 isbn = _storygraph_isbn(source_row.get("ISBN/UID"))
                 rating_raw = str(source_row.get("Star Rating") or "").strip()
@@ -921,11 +961,20 @@ def import_csv(content: bytes) -> dict[str, int | str]:
             else:
                 if shelf and shelf != "read": continue
                 try:
-                    rating = float(rating_raw or 0) or None
+                    parsed_rating = float(rating_raw) if rating_raw else 0.0
                 except (TypeError, ValueError) as exc:
-                    raise ValueError(f"CSV row {row_number} ({title!r}): rating must be numeric and between 0 and 5. No books were imported.") from exc
-                if rating is not None and (not math.isfinite(rating) or not 0 <= rating <= 5):
-                    raise ValueError(f"CSV row {row_number} ({title!r}): rating must be between 0 and 5. No books were imported.")
+                    raise ValueError(
+                        f"CSV row {row_number} ({title!r}): rating must be numeric and between 0.25 and 5 (or 0 for unrated). No books were imported."
+                    ) from exc
+                if not math.isfinite(parsed_rating):
+                    raise ValueError(
+                        f"CSV row {row_number} ({title!r}): rating must be between 0.25 and 5 (or 0 for unrated). No books were imported."
+                    )
+                rating = None if parsed_rating == 0.0 else parsed_rating
+                if rating is not None and not 0.25 <= rating <= 5.0:
+                    raise ValueError(
+                        f"CSV row {row_number} ({title!r}): rating must be between 0.25 and 5 (or 0 for unrated). No books were imported."
+                    )
                 kind = "read"
                 values = (
                     title,
@@ -989,7 +1038,7 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                 "ON CONFLICT(title,author) DO UPDATE SET "
                 "additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), "
                 "reads.additional_authors),"
-                "rating=excluded.rating,read_at=COALESCE(excluded.read_at,reads.read_at),"
+                "rating=COALESCE(excluded.rating,reads.rating),read_at=COALESCE(excluded.read_at,reads.read_at),"
                 "openlibrary_work_id=CASE WHEN excluded.isbn IS NOT NULL "
                 "AND excluded.isbn IS NOT reads.isbn THEN '' ELSE reads.openlibrary_work_id END,"
                 "openlibrary_lookup_attempted_at=CASE WHEN excluded.isbn IS NOT NULL "

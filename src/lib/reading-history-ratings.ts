@@ -1,5 +1,5 @@
 export const RATING_VALIDATION_MESSAGE =
-  "Rating must be a whole number from 1 to 5, or null for unrated.";
+  "Rating must be between 0.25 and 5 in 0.25-star increments, or null for unrated.";
 export const HISTORY_ID_VALIDATION_MESSAGE = "Choose a valid reading history entry.";
 
 export type ParsedValue<T> =
@@ -9,6 +9,17 @@ export type ParsedValue<T> =
 const hasOwn = (record: object, key: PropertyKey): boolean =>
   Object.prototype.hasOwnProperty.call(record, key);
 
+function normalizeQuarterStarNumber(numeric: number): ParsedValue<number> {
+  if (!Number.isFinite(numeric)) {
+    return { ok: false, message: RATING_VALIDATION_MESSAGE };
+  }
+  const steps = Math.round(numeric * 4);
+  if (steps < 1 || steps > 20 || Math.abs(numeric * 4 - steps) > 1e-9) {
+    return { ok: false, message: RATING_VALIDATION_MESSAGE };
+  }
+  return { ok: true, value: steps / 4 };
+}
+
 export function parseWholeStarRating(raw: unknown): ParsedValue<number | null> {
   if (raw === null) {
     return { ok: true, value: null };
@@ -17,20 +28,19 @@ export function parseWholeStarRating(raw: unknown): ParsedValue<number | null> {
     return { ok: false, message: RATING_VALIDATION_MESSAGE };
   }
   if (typeof raw === "number") {
-    if (Number.isInteger(raw) && raw >= 1 && raw <= 5) {
-      return { ok: true, value: raw };
-    }
-    return { ok: false, message: RATING_VALIDATION_MESSAGE };
+    return normalizeQuarterStarNumber(raw);
   }
   if (typeof raw === "string") {
     const trimmed = raw.trim();
-    if (/^[1-5]$/.test(trimmed)) {
-      return { ok: true, value: Number(trimmed) };
+    if (!/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      return { ok: false, message: RATING_VALIDATION_MESSAGE };
     }
-    return { ok: false, message: RATING_VALIDATION_MESSAGE };
+    return normalizeQuarterStarNumber(Number(trimmed));
   }
   return { ok: false, message: RATING_VALIDATION_MESSAGE };
 }
+
+export const parseQuarterStarRating = parseWholeStarRating;
 
 export function parseReadingHistoryId(raw: unknown): ParsedValue<number> {
   if (typeof raw === "boolean") {

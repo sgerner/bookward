@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { render } from 'svelte/server';
 import StarRating from './StarRating.svelte';
+import StarRatingBadge from './StarRatingBadge.svelte';
 
 describe('shared StarRating component', () => {
 	it('renders a RadioGroup of five star radios with a single tabindex="0" stop and no clear button when unrated', () => {
@@ -74,5 +75,47 @@ describe('shared StarRating component', () => {
 		expect(body).toContain('aria-label="1 star" aria-checked="false" tabindex="-1"');
 		expect(body).toContain('data-rating-clear="recent-10"');
 		expect(body).toContain('Clear rating');
+	});
+
+	it('renders floor-filled stars, unchecked radios, Clear rating, and exact StarRatingBadge for 0.5 and 3.75 fractional ratings', () => {
+		const halfBadge = render(StarRatingBadge, { props: { rating: 0.5 } }).body;
+		const halfStars = render(StarRating, {
+			props: {
+				value: 0.5,
+				label: 'Rating for Sub-Star Book',
+				groupKey: 'history-21',
+			},
+		}).body;
+
+		expect(halfBadge).toContain('0.5 ★');
+		expect(halfBadge).toContain('Your rating: 0.5 stars');
+		expect(halfStars.match(/role="radio"/g)).toHaveLength(5);
+		expect(halfStars.match(/data-active="true"/g)).toBeNull();
+		expect(halfStars.match(/data-active="false"/g)).toHaveLength(5);
+		expect(halfStars.match(/aria-checked="true"/g)).toBeNull();
+		expect(halfStars.match(/aria-checked="false"/g)).toHaveLength(5);
+		expect(halfStars).toContain('aria-label="1 star" aria-checked="false" tabindex="0"');
+		expect(halfStars).toContain('data-rating-clear="history-21"');
+		expect(halfStars).toContain('Clear rating');
+
+		const threeQuarterBadge = render(StarRatingBadge, { props: { rating: 3.75 } }).body;
+		const threeQuarterStars = render(StarRating, {
+			props: {
+				value: 3.75,
+				label: 'Rating for StoryGraph Favorite',
+				groupKey: 'recent-22',
+			},
+		}).body;
+
+		expect(threeQuarterBadge).toContain('3.75 ★');
+		expect(threeQuarterBadge).toContain('Your rating: 3.75 stars');
+		expect(threeQuarterStars.match(/role="radio"/g)).toHaveLength(5);
+		expect(threeQuarterStars.match(/data-active="true"/g)).toHaveLength(3);
+		expect(threeQuarterStars.match(/data-active="false"/g)).toHaveLength(2);
+		expect(threeQuarterStars.match(/aria-checked="true"/g)).toBeNull();
+		expect(threeQuarterStars.match(/aria-checked="false"/g)).toHaveLength(5);
+		expect(threeQuarterStars).toContain('aria-label="1 star" aria-checked="false" tabindex="0"');
+		expect(threeQuarterStars).toContain('data-rating-clear="recent-22"');
+		expect(threeQuarterStars).toContain('Clear rating');
 	});
 });

@@ -39,11 +39,13 @@
 	const resolvedSize = $derived(size ?? (groupKey ? 'sm' : 'md'));
 	const resolvedSelectOnMove = $derived(selectOnMove ?? onchange === undefined);
 	const ratings = $derived(Array.from({ length: max }, (_, index) => index + 1));
-	const normalizedValue = $derived(
-		typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= max
-			? value
-			: null,
+	const hasPositiveRating = $derived(
+		typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= max,
 	);
+	const checkedValue = $derived(
+		hasPositiveRating && Number.isInteger(value) ? (value as number) : null,
+	);
+	const filledStars = $derived(hasPositiveRating ? Math.floor(value as number) : 0);
 
 	let ratingGroup = $state<{ focusFirst: () => void } | null>(null);
 	let lastRadioTrigger: HTMLElement | null = null;
@@ -79,7 +81,7 @@
 	}
 
 	function clearFromRadio(trigger: HTMLElement | null) {
-		if (normalizedValue === null) {
+		if (!hasPositiveRating) {
 			lastRadioTrigger = null;
 			return;
 		}
@@ -109,7 +111,7 @@
 	<RadioGroup
 		bind:this={ratingGroup}
 		items={ratings}
-		value={normalizedValue}
+		value={checkedValue}
 		labelledBy={resolvedLabelledBy}
 		columns={1}
 		selectOnMove={resolvedSelectOnMove}
@@ -119,7 +121,7 @@
 		onClear={() => clearFromRadio(resolveRadioTrigger())}
 	>
 		{#snippet item(rating, radio)}
-			{@const active = (normalizedValue ?? 0) >= rating}
+			{@const active = filledStars >= rating}
 			<button
 				type="button"
 				role="radio"
@@ -141,7 +143,7 @@
 			</button>
 		{/snippet}
 	</RadioGroup>
-	{#if normalizedValue !== null}
+	{#if hasPositiveRating}
 		<button
 			type="button"
 			{disabled}

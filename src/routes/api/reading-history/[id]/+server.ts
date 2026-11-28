@@ -1,8 +1,8 @@
 import type { RequestHandler } from "./$types";
 import {
   RATING_VALIDATION_MESSAGE,
+  parseQuarterStarRating,
   parseReadingHistoryId,
-  parseWholeStarRating,
 } from "#lib/reading-history-ratings.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 
@@ -79,7 +79,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
 
   const payload: { rating?: number | null; read_at?: string | null } = {};
   if (hasRating) {
-    const parsedRating = parseWholeStarRating(record.rating);
+    const parsedRating = parseQuarterStarRating(record.rating);
     if (!parsedRating.ok) {
       return Response.json({ message: parsedRating.message }, { status: 400 });
     }
