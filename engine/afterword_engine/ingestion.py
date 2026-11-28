@@ -8,7 +8,9 @@ import ipaddress
 import json
 import re
 import math
+import sqlite3
 import unicodedata
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -29,6 +31,7 @@ from .covers import (
     wait_for_openlibrary_request_slot,
 )
 from .database import (
+    connect,
     demote_orphaned_recommended_candidates,
     normalize_key,
     persist_metadata_field_provenance,
@@ -40,6 +43,7 @@ from .database import (
     transaction,
     upsert_candidate_source,
 )
+from .tenancy import profile_database_path
 from .identity import (
     book_author_identity_key,
     book_author_identity_keys,
@@ -3156,6 +3160,32 @@ def discover_feed_urls(content: bytes, page_url: str, original_url: str = "") ->
     return ordered
 
 
+def _extract_feed_entry_genres(entry: object) -> list[str]:
+    if not isinstance(entry, Mapping):
+        return []
+    raw_categories: list[str] = []
+    tags = entry.get("tags")
+    if isinstance(tags, (list, tuple)):
+        for tag in tags:
+            if isinstance(tag, Mapping):
+                value = str(tag.get("label") or tag.get("term") or "").strip()
+            else:
+                value = str(tag or "").strip()
+            if value:
+                raw_categories.append(value)
+    if not raw_categories:
+        category = entry.get("category")
+        if isinstance(category, Mapping):
+            fallback = str(category.get("label") or category.get("term") or "").strip()
+            if fallback:
+                raw_categories.append(fallback)
+        elif isinstance(category, (list, tuple)):
+            raw_categories.extend(str(item).strip() for item in category if str(item).strip())
+        elif category:
+            raw_categories.append(str(category).strip())
+    return normalize_subjects(raw_categories, limit=METADATA_GENRE_LIMIT)
+
+
 def parse_book_items(content: bytes, content_type: str, source_url: str):
     lowered_type = str(content_type or "").lower()
     if (
@@ -3177,6 +3207,7 @@ def parse_book_items(content: bytes, content_type: str, source_url: str):
                         urljoin(source_url, str(e.get("link"))) if e.get("link") else "",
                         source_url,
                     ),
+                    "genres": _extract_feed_entry_genres(e),
                 },
                 [e.get(key) for key in ("isbn13", "isbn10", "isbn")],
             )
@@ -4288,6 +4319,31 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             )
 
 
+def _load_stored_preview_genres(possible_keys: list[str]) -> dict[str, list[str]]:
+    if not possible_keys or not profile_database_path().exists():
+        return {}
+    stored_genres: dict[str, list[str]] = {}
+    try:
+        with connect() as con:
+            for start in range(0, len(possible_keys), 400):
+                key_batch = possible_keys[start : start + 400]
+                if not key_batch:
+                    continue
+                placeholders = ",".join("?" for _ in key_batch)
+                for candidate in con.execute(
+                    f"SELECT normalized_key, genres FROM candidates WHERE normalized_key IN ({placeholders})",
+                    tuple(key_batch),
+                ).fetchall():
+                    genres = _stored_genre_values(candidate["genres"])
+                    if genres:
+                        stored_genres[str(candidate["normalized_key"])] = genres
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return {}
+        raise
+    return stored_genres
+
+
 async def preview_source(url, filters=None):
     params = inspect.signature(_fetch_and_parse_source).parameters
     if "include_resolved_url" in params:
@@ -4297,12 +4353,40 @@ async def preview_source(url, filters=None):
     else:
         content_type, items = await _fetch_and_parse_source(url)
         resolved_url = url
-    filtered = filter_source_items(items, filters)
+    cleaned_items = _clean_parsed_subjects(items)
+    possible_keys = list(
+        dict.fromkeys(
+            normalize_key(item["title"], item.get("author", "Unknown author"))
+            for item in cleaned_items
+            if item.get("title")
+        )
+    )
+    stored_genres_by_key = (
+        await asyncio.to_thread(_load_stored_preview_genres, possible_keys)
+        if possible_keys
+        else {}
+    )
+    hydrated_items = []
+    for item in cleaned_items:
+        key = (
+            normalize_key(item["title"], item.get("author", "Unknown author"))
+            if item.get("title")
+            else ""
+        )
+        stored_genres = stored_genres_by_key.get(key, [])
+        merged_genres = normalize_subjects(
+            stored_genres + normalize_subjects(item.get("genres", []), limit=METADATA_GENRE_LIMIT),
+            limit=METADATA_GENRE_LIMIT,
+        )
+        hydrated_items.append({**item, "genres": merged_genres})
+    filtered = filter_source_items(hydrated_items, filters)
+    untagged_count = sum(1 for item in hydrated_items if not item.get("genres"))
     return {
         "url": resolved_url,
         "content_type": content_type,
         "count": len(filtered),
-        "raw_count": len(items),
+        "raw_count": len(hydrated_items),
+        "untagged_count": untagged_count,
         "sample": filtered[:5],
     }
 

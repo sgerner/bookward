@@ -3080,6 +3080,45 @@ def tracked_recommendations(
     return _complete_tracked_recommendations(prepared, connection=None)
 
 
+def _active_overview_jobs(connection) -> dict[str, Any]:
+    active_rows = connection.execute(
+        "SELECT id, kind, status FROM jobs WHERE status IN ('queued', 'running') ORDER BY created_at ASC"
+    ).fetchall()
+    source_ids: list[int] = []
+    seen_sources: set[int] = set()
+    sync_active = False
+    score_active = False
+    job_ids: list[str] = []
+    for item in active_rows:
+        kind = str(item["kind"] or "")
+        job_id = str(item["id"] or "")
+        matched = False
+        if kind.startswith("source:"):
+            raw_source_id = kind.partition(":")[2]
+            if raw_source_id.isdigit():
+                parsed_id = int(raw_source_id)
+                if parsed_id not in seen_sources:
+                    seen_sources.add(parsed_id)
+                    source_ids.append(parsed_id)
+                matched = True
+        elif kind in {"sync", "sync_due"}:
+            sync_active = True
+            matched = True
+        elif kind in {"score", "rebuild_embeddings"}:
+            score_active = True
+            matched = True
+        if matched and job_id:
+            job_ids.append(job_id)
+    source_ids.sort()
+    return {
+        "active": bool(source_ids or sync_active or score_active),
+        "source_ids": source_ids,
+        "sync": sync_active,
+        "score": score_active,
+        "job_ids": job_ids,
+    }
+
+
 def overview_payload(
     *,
     include_api_tokens: bool = True,
@@ -3141,6 +3180,7 @@ def overview_payload(
             connection=connection,
             private=private,
         )
+        jobs_payload = _active_overview_jobs(connection)
 
     if deferred_prepared is not None:
         recommendations, run_id = _complete_tracked_recommendations(
@@ -3166,6 +3206,7 @@ def overview_payload(
         "sources": sources_list,
         "history": history_list,
         "settings": settings_payload,
+        "jobs": jobs_payload,
     }
 
 
@@ -4733,13 +4774,16 @@ def _is_builtin_demo_source(source) -> bool:
     return source["url"] == "builtin://upcoming" or source["kind"] == "builtin"
 
 
+def _completed_one_time_snapshot(source) -> bool:
+    return source["lifecycle"] == "one_time" and bool(source["last_scanned_at"])
+
+
 def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int]:
     became_enabled = not source["enabled"]
     purged_demo = 0
     con.execute(
         "UPDATE sources SET enabled=1-enabled, "
-        "last_scanned_at=CASE WHEN enabled=0 AND lifecycle='one_time' THEN NULL ELSE last_scanned_at END, "
-        "last_attempted_at=CASE WHEN enabled=0 AND lifecycle='one_time' THEN NULL ELSE last_attempted_at END "
+        "last_attempted_at=CASE WHEN enabled=0 AND lifecycle='one_time' AND last_scanned_at IS NULL THEN NULL ELSE last_attempted_at END "
         "WHERE id=?",
         (source_id,),
     )
@@ -4753,8 +4797,10 @@ def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int]:
 
 def _source_toggle_job_id(
     source_id: int, source, became_enabled: bool, purged_demo: int
-) -> int | None:
+) -> str | int | None:
     if became_enabled and source["kind"] not in {"builtin", "association"}:
+        if _completed_one_time_snapshot(source):
+            return enqueue_job("score", dedupe=True)
         return enqueue_job(f"source:{source_id}", dedupe=True)
     if _is_builtin_demo_source(source) and (purged_demo > 0 or became_enabled):
         return enqueue_job("score", dedupe=True)
@@ -4765,7 +4811,8 @@ def _source_toggle_job_id(
 def toggle_default_source():
     with transaction() as con:
         source = con.execute(
-            "SELECT id,url,enabled,kind,lifecycle FROM sources WHERE is_default=1 ORDER BY name,id LIMIT 1"
+            "SELECT id,url,enabled,kind,lifecycle,last_scanned_at,last_attempted_at,last_status "
+            "FROM sources WHERE is_default=1 ORDER BY name,id LIMIT 1"
         ).fetchone()
         if not source:
             raise HTTPException(404, "Default source not found.")
@@ -4778,12 +4825,19 @@ def toggle_default_source():
 @app.put("/api/sources/{source_id}/toggle")
 def toggle_source(source_id:int):
     with transaction() as con:
-        source = con.execute("SELECT url,enabled,kind,lifecycle FROM sources WHERE id=?", (source_id,)).fetchone()
+        source = con.execute(
+            "SELECT url,enabled,kind,lifecycle,last_scanned_at,last_attempted_at,last_status "
+            "FROM sources WHERE id=?",
+            (source_id,),
+        ).fetchone()
         if not source: raise HTTPException(404,"Source not found")
         became_enabled, purged_demo = _toggle_source_row(con, source_id, source)
     if became_enabled and source["kind"] not in {"builtin", "association"}:
-        _bump_source_scan_generation(source_id)
-        job_id = enqueue_followup_job(f"source:{source_id}")
+        if _completed_one_time_snapshot(source):
+            job_id = enqueue_job("score", dedupe=True)
+        else:
+            _bump_source_scan_generation(source_id)
+            job_id = enqueue_followup_job(f"source:{source_id}")
     elif _is_builtin_demo_source(source) and (purged_demo > 0 or became_enabled):
         job_id = enqueue_job("score", dedupe=True)
     else:

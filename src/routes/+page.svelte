@@ -111,6 +111,13 @@
     type View,
   } from "#lib/page-state.js";
   import { formatSourceScanStatus, sourceScanTone } from "#lib/source-health.js";
+  import {
+    formatSourcePreviewSummary,
+    IDLE_OVERVIEW_JOBS,
+    normalizeOverviewJobs,
+    reconcileTrackedJobIds,
+    shouldPollOverviewJobs,
+  } from "#lib/overview-jobs.js";
   import bookwardMark from "#lib/assets/bookward-mark.svg";
 
   type FilterableView = "discover" | "saved" | "decisions";
@@ -123,6 +130,7 @@
   type FormState = {
     message?: string;
     error?: boolean;
+    job_id?: string;
     token?: string;
     id?: number;
     undo_id?: number;
@@ -138,6 +146,8 @@
       url: string;
       count: number;
       rawCount: number;
+      untaggedCount?: number;
+      pendingCatalogCount?: number;
       includeGenres: string;
       excludeGenres: string;
     };
@@ -334,6 +344,8 @@
   let sourceEnabledOverrides = $state<Record<number, boolean>>({});
   let openSourceEditIds = $state(new Set<number>());
   let sourceEditDrafts = $state<Record<number, { label: string; url: string }>>({});
+  let trackedJobIds = $state<string[]>([]);
+  let previousOverviewWorkActive = false;
   let sourceScheduleOverride = $state<number | null>(null);
   let librarrUrlOverride = $state<string | null>(null);
   let librarrConnectedOverride = $state<boolean | null>(null);
@@ -803,12 +815,67 @@
             ? "Catalog audit has books due."
             : "Catalog audit up to date.",
   );
+  const overviewJobs = $derived(
+    data.overviewJobs ? normalizeOverviewJobs(data.overviewJobs) : IDLE_OVERVIEW_JOBS,
+  );
+  const overviewPollingActive = $derived(
+    shouldPollOverviewJobs(activeView, overviewJobs, trackedJobIds),
+  );
+  function recordReturnedActionJob(resultData: unknown) {
+    const rawJobId =
+      resultData && typeof resultData === "object"
+        ? (resultData as { job_id?: unknown }).job_id
+        : undefined;
+    const jobId = typeof rawJobId === "string" ? rawJobId.trim() : "";
+    if (!jobId) return;
+    const nextJobs = untrack(() => overviewJobs);
+    if (!nextJobs.active && nextJobs.job_ids.length === 0) return;
+    if (nextJobs.job_ids.length > 0 && !nextJobs.job_ids.includes(jobId)) return;
+    const current = untrack(() => trackedJobIds);
+    if (!current.includes(jobId)) {
+      trackedJobIds = [...current, jobId];
+    }
+  }
+  function isSourceScanning(source: { id: number; enabled: number; lifecycle: string; kind: string }) {
+    if (overviewJobs.source_ids.includes(source.id)) return true;
+    return (
+      overviewJobs.sync &&
+      source.kind === "web" &&
+      source.lifecycle !== "one_time" &&
+      sourceEnabled(source)
+    );
+  }
+  $effect(() => {
+    const jobs = overviewJobs;
+    const currentTracked = untrack(() => trackedJobIds);
+    const nextTracked = reconcileTrackedJobIds(currentTracked, jobs);
+    if (
+      nextTracked.length !== currentTracked.length ||
+      nextTracked.some((id, index) => id !== currentTracked[index])
+    ) {
+      trackedJobIds = nextTracked;
+    }
+    const isActive = jobs.active || nextTracked.length > 0;
+    if (previousOverviewWorkActive && !isActive) {
+      untrack(() => {
+        if (hasActiveDiscoverFilter) reloadFilteredDiscover();
+        if (isQueriedDecisionMode) reloadQueriedDecisions();
+      });
+    }
+    previousOverviewWorkActive = isActive;
+  });
   $effect(() => {
     if (typeof window === "undefined") return;
-    if (activeView !== "settings" || !catalogAudit.active) return;
+    if (activeView === "settings" && catalogAudit.active) {
+      const timer = window.setInterval(() => {
+        void invalidateAll();
+      }, 4000);
+      return () => window.clearInterval(timer);
+    }
+    if (!overviewPollingActive) return;
     const timer = window.setInterval(() => {
       void invalidateAll();
-    }, 4000);
+    }, 3000);
     return () => window.clearInterval(timer);
   });
   const filteredLlmProviders = $derived.by(() => {
@@ -1492,6 +1559,9 @@
             return;
           }
           await update({ navigate: false });
+          if (succeeded && result.type === "success") {
+            recordReturnedActionJob(result.data);
+          }
           if (succeeded && key === "sync") {
             resetClientPagination();
           }
@@ -1594,6 +1664,9 @@
           }
           await update({ reset: false, navigate: false });
           if (succeeded) {
+            if (result.type === "success") {
+              recordReturnedActionJob(result.data);
+            }
             const nextDrafts = { ...sourceEditDrafts };
             delete nextDrafts[sourceId];
             sourceEditDrafts = nextDrafts;
@@ -2467,8 +2540,19 @@
     }
   }
 
-  function formatSourceScan(value: string | null, status: string | null) {
-    return formatSourceScanStatus(value, status);
+  function formatSourceScan(
+    value: string | null,
+    status: string | null,
+    source?: { id: number; enabled: number; lifecycle: string; kind: string },
+  ) {
+    if (source && isSourceScanning(source)) {
+      return "Scanning now…";
+    }
+    const base = formatSourceScanStatus(value, status);
+    if (source && overviewJobs.score && sourceEnabled(source)) {
+      return `${base} · Refreshing recommendations…`;
+    }
+    return base;
   }
 
   function formatDeliveryDate(value: string | null | undefined) {
@@ -4091,9 +4175,12 @@
                 <div id="source-filter-panel" role="tabpanel" aria-labelledby={`source-tab-${sourceFilter}`} tabindex="0" class="min-w-0 divide-y divide-surface-200-800">
                   <StatusRegion
                     message={formState?.sourcePreview
-                      ? formState.sourcePreview.count === 0
-                        ? `Preview matched 0 of ${formState.sourcePreview.rawCount} book${formState.sourcePreview.rawCount === 1 ? "" : "s"}. Saving zero-match filters will keep existing candidates.`
-                        : `Preview matched ${formState.sourcePreview.count} of ${formState.sourcePreview.rawCount} book${formState.sourcePreview.rawCount === 1 ? "" : "s"}.`
+                      ? formatSourcePreviewSummary({
+                          count: formState.sourcePreview.count,
+                          rawCount: formState.sourcePreview.rawCount,
+                          pendingCatalogCount:
+                            formState.sourcePreview.pendingCatalogCount ?? 0,
+                        })
                       : ""}
                     immediate
                     paused={activeView !== "sources"}
@@ -4199,12 +4286,14 @@
                                 {/if}
                                 <span aria-hidden="true"> · </span>
                                 <span
-                                  class={sourceScanTone(source.last_scanned_at, source.last_status) === "error"
-                                    ? "font-medium text-error-600-400"
-                                    : sourceScanTone(source.last_scanned_at, source.last_status) === "warning"
-                                      ? "font-medium text-warning-700-300"
-                                      : ""}
-                                >{formatSourceScan(source.last_scanned_at, source.last_status)}</span>
+                                  class={isSourceScanning(source)
+                                    ? "font-medium text-secondary-600-400"
+                                    : sourceScanTone(source.last_scanned_at, source.last_status) === "error"
+                                      ? "font-medium text-error-600-400"
+                                      : sourceScanTone(source.last_scanned_at, source.last_status) === "warning"
+                                        ? "font-medium text-warning-700-300"
+                                        : ""}
+                                >{formatSourceScan(source.last_scanned_at, source.last_status, source)}</span>
                               {:else}
                                 Permanent feed
                                 {#if source.kind !== "association" && source.kind !== "builtin"}
@@ -4228,12 +4317,14 @@
                                 {/if}
                                 <span aria-hidden="true"> · </span>
                                 <span
-                                  class={sourceScanTone(source.last_scanned_at, source.last_status) === "error"
-                                    ? "font-medium text-error-600-400"
-                                    : sourceScanTone(source.last_scanned_at, source.last_status) === "warning"
-                                      ? "font-medium text-warning-700-300"
-                                      : ""}
-                                >{formatSourceScan(source.last_scanned_at, source.last_status)}</span>
+                                  class={isSourceScanning(source)
+                                    ? "font-medium text-secondary-600-400"
+                                    : sourceScanTone(source.last_scanned_at, source.last_status) === "error"
+                                      ? "font-medium text-error-600-400"
+                                      : sourceScanTone(source.last_scanned_at, source.last_status) === "warning"
+                                        ? "font-medium text-warning-700-300"
+                                        : ""}
+                                >{formatSourceScan(source.last_scanned_at, source.last_status, source)}</span>
                               {/if}
                             </span>
                             <div class="mt-2 flex flex-col gap-1">
@@ -4344,17 +4435,18 @@
                                       />
                                     </label>
                                     <p class="text-xs leading-5 text-surface-600-400">
-                                      Separate genres with commas. An include filter requires a matching genre tag; untagged books remain eligible with exclusions alone.
+                                      Separate genres with commas. Untagged books are checked against the catalog during scanning when include genres are set, and remain eligible with exclusions alone.
                                     </p>
                                     {#if formState?.sourcePreview?.id === source.id}
                                       <div
-                                        class={`border-l-2 p-2.5 text-xs leading-5 ${formState.sourcePreview.count === 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+                                        class={`border-l-2 p-2.5 text-xs leading-5 ${formState.sourcePreview.count === 0 && (formState.sourcePreview.pendingCatalogCount ?? 0) === 0 ? "border-warning-500 preset-tonal-warning" : formState.sourcePreview.count === 0 ? "border-secondary-500 preset-tonal-secondary" : "border-success-500 preset-tonal-success"}`}
                                       >
-                                        {#if formState.sourcePreview.count === 0}
-                                          Preview matched 0 of {formState.sourcePreview.rawCount} book{formState.sourcePreview.rawCount === 1 ? "" : "s"}. Saving zero-match filters will keep existing candidates.
-                                        {:else}
-                                          Preview matched {formState.sourcePreview.count} of {formState.sourcePreview.rawCount} book{formState.sourcePreview.rawCount === 1 ? "" : "s"}.
-                                        {/if}
+                                        {formatSourcePreviewSummary({
+                                          count: formState.sourcePreview.count,
+                                          rawCount: formState.sourcePreview.rawCount,
+                                          pendingCatalogCount:
+                                            formState.sourcePreview.pendingCatalogCount ?? 0,
+                                        })}
                                       </div>
                                     {/if}
                                     {#if formState?.zeroMatchConfirm?.id === source.id}
@@ -4417,7 +4509,7 @@
                                 >
                                   <RefreshCw
                                     size={15}
-                                    class={isPending(`refresh-source-${source.id}`) ? "animate-spin" : ""}
+                                    class={isPending(`refresh-source-${source.id}`) || isSourceScanning(source) ? "animate-spin" : ""}
                                   />
                                 </button>
                               </form>
@@ -4574,7 +4666,7 @@
                         />
                       </label>
                       <p class="text-xs leading-5 text-surface-600-400">
-                        Comma-separated. An include filter requires a matching genre tag; untagged books remain eligible with exclusions alone.
+                        Comma-separated. Untagged books are checked against the catalog during scanning when include genres are set, and remain eligible with exclusions alone.
                       </p>
                     </div>
                   </details

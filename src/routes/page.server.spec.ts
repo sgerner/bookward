@@ -581,6 +581,7 @@ describe("page actions", () => {
     expect(result).toEqual({
       message:
         "Permanent source added; its first scan is queued (3 books detected).",
+      job_id: "4",
     });
     expect(fetchMock).toHaveBeenNthCalledWith(
       1,
@@ -1312,8 +1313,11 @@ describe("page actions", () => {
     const result = await pending;
 
     expect(result).toEqual({
-      message: "Refresh is still running (sync-123).",
+      message:
+        "Source refresh is continuing in the background; views will update automatically.",
+      job_id: "sync-123456",
     });
+    expect((result as { message: string }).message).not.toContain("sync-123");
     expect(fetchMock).toHaveBeenCalledTimes(21);
   });
 
@@ -1863,7 +1867,10 @@ describe("page actions", () => {
           body: toOneTime,
         }),
       } as never),
-    ).resolves.toEqual({ message: "Source changed to a one-time import." });
+    ).resolves.toEqual({
+      message: "Source changed to a one-time import.",
+      job_id: "job-source-14",
+    });
 
     const toPermanent = new FormData();
     toPermanent.set("id", "14");
@@ -1875,7 +1882,10 @@ describe("page actions", () => {
           body: toPermanent,
         }),
       } as never),
-    ).resolves.toEqual({ message: "Source restored to a permanent feed." });
+    ).resolves.toEqual({
+      message: "Source restored to a permanent feed.",
+      job_id: "job-source-14",
+    });
 
     const refresh = new FormData();
     refresh.set("id", "14");
@@ -1886,7 +1896,10 @@ describe("page actions", () => {
           body: refresh,
         }),
       } as never),
-    ).resolves.toEqual({ message: "Source refresh queued." });
+    ).resolves.toEqual({
+      message: "Source refresh queued.",
+      job_id: "job-source-14",
+    });
 
     expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
       lifecycle: "one_time",
@@ -2914,5 +2927,391 @@ describe("page actions", () => {
     expect(fetchMock.mock.calls[1][0]).toBe(
       "http://127.0.0.1:8000/api/sources/default/toggle",
     );
+  });
+
+  it("accepts untagged feeds under include_genres while still blocking zero-book and all-excluded tagged previews", async () => {
+    const fetchMock = vi
+      .fn()
+      // 1) source action with untagged books under includeGenres -> allowed + explains catalog verification
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            raw_count: 3,
+            untagged_count: 3,
+            url: "https://books.example/untagged.rss",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 21, job_id: "job-source-21" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // 2) source action where every book IS tagged and excluded -> blocked (400)
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            raw_count: 4,
+            untagged_count: 0,
+            url: "https://books.example/tagged.rss",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const untaggedForm = new FormData();
+    untaggedForm.set("label", "Untagged Sci-Fi Feed");
+    untaggedForm.set("url", "https://books.example/untagged.rss");
+    untaggedForm.set("includeGenres", "Science Fiction");
+    const savedUntagged = await actions.source!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: untaggedForm,
+      }),
+    } as never);
+    expect(savedUntagged).toEqual({
+      message:
+        "Permanent source added; its first scan is queued (3 untagged books pending catalog verification).",
+      job_id: "job-source-21",
+    });
+
+    const excludedTaggedForm = new FormData();
+    excludedTaggedForm.set("label", "Excluded Tagged Feed");
+    excludedTaggedForm.set("url", "https://books.example/tagged.rss");
+    excludedTaggedForm.set("includeGenres", "Cyberpunk");
+    const rejectedTagged = (await actions.source!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: excludedTaggedForm,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(rejectedTagged.status).toBe(400);
+    expect(rejectedTagged.data.message).toBe("No books matched these filters.");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("handles untagged books in editSource and configureSourceFilters without false zero-match warnings", async () => {
+    const existingSources = [
+      {
+        id: 14,
+        name: "Filtered Feed",
+        url: "https://books.example/old.rss",
+        enabled: 1,
+        kind: "web",
+        is_default: 0,
+        is_custom: true,
+        lifecycle: "permanent",
+        filters: { include_genres: ["Fantasy"], exclude_genres: [] },
+        last_status: "ok:2",
+        last_scanned_at: "2026-10-01T00:00:00Z",
+      },
+    ];
+    const fetchMock = vi
+      .fn()
+      // 1) editSource URL change with untagged books under existing include_genres -> succeeds
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(existingSources), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            raw_count: 2,
+            untagged_count: 2,
+            url: "https://books.example/new-untagged.rss",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 14, job_id: "job-edit-14" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // 2) editSource URL change where all books are tagged and excluded -> blocked (400)
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(existingSources), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            raw_count: 3,
+            untagged_count: 0,
+            url: "https://books.example/new-excluded.rss",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 3) configureSourceFilters preview with confirmed + untagged books
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 1,
+            raw_count: 4,
+            untagged_count: 2,
+            url: "https://books.example/old.rss",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 4) configureSourceFilters save with 0 confirmed + 3 untagged -> skips zeroMatchConfirm and saves immediately
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            raw_count: 3,
+            untagged_count: 3,
+            url: "https://books.example/old.rss",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 14, job_id: "job-filter-14" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // 5) configureSourceFilters URL change where every tagged book is excluded -> blocked (400)
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            raw_count: 4,
+            untagged_count: 0,
+            url: "https://books.example/moved-excluded.rss",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const editUntagged = new FormData();
+    editUntagged.set("id", "14");
+    editUntagged.set("label", "Filtered Feed");
+    editUntagged.set("url", "https://books.example/new-untagged.rss");
+    const editSaved = await actions.editSource!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: editUntagged,
+      }),
+    } as never);
+    expect(editSaved).toEqual({
+      message:
+        "Source updated; a fresh scan is queued (2 untagged books pending catalog verification). Earlier books stay attributed to this source.",
+      job_id: "job-edit-14",
+    });
+
+    const editExcluded = new FormData();
+    editExcluded.set("id", "14");
+    editExcluded.set("label", "Filtered Feed");
+    editExcluded.set("url", "https://books.example/new-excluded.rss");
+    const editRejected = (await actions.editSource!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: editExcluded,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(editRejected.status).toBe(400);
+    expect(editRejected.data.message).toBe("No books matched these filters.");
+
+    const previewForm = new FormData();
+    previewForm.set("id", "14");
+    previewForm.set("intent", "preview");
+    previewForm.set("url", "https://books.example/old.rss");
+    previewForm.set("currentUrl", "https://books.example/old.rss");
+    previewForm.set("includeGenres", "Fantasy");
+    const previewResult = await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: previewForm,
+      }),
+    } as never);
+    expect(previewResult).toEqual({
+      message:
+        "Preview matched 1 of 4 books (2 untagged books pending catalog verification during scanning).",
+      sourcePreview: {
+        id: 14,
+        count: 1,
+        rawCount: 4,
+        untaggedCount: 2,
+        pendingCatalogCount: 2,
+        includeGenres: "Fantasy",
+        excludeGenres: "",
+        url: "https://books.example/old.rss",
+      },
+    });
+
+    const saveUntaggedFilters = new FormData();
+    saveUntaggedFilters.set("id", "14");
+    saveUntaggedFilters.set("intent", "save");
+    saveUntaggedFilters.set("url", "https://books.example/old.rss");
+    saveUntaggedFilters.set("currentUrl", "https://books.example/old.rss");
+    saveUntaggedFilters.set("includeGenres", "Fantasy");
+    const savedFilters = await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: saveUntaggedFilters,
+      }),
+    } as never);
+    expect(savedFilters).toEqual({
+      message:
+        "Source filters updated (3 untagged books pending catalog verification); a fresh scan is queued.",
+      job_id: "job-filter-14",
+    });
+
+    const blockedMovedFilters = new FormData();
+    blockedMovedFilters.set("id", "14");
+    blockedMovedFilters.set("intent", "save");
+    blockedMovedFilters.set("url", "https://books.example/moved-excluded.rss");
+    blockedMovedFilters.set("currentUrl", "https://books.example/old.rss");
+    blockedMovedFilters.set("includeGenres", "Fantasy");
+    const blockedMovedResult = (await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: blockedMovedFilters,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(blockedMovedResult.status).toBe(400);
+    expect(blockedMovedResult.data.message).toBe(
+      "No books matched these filters.",
+    );
+  });
+
+  it("preserves returned job_id across toggleSource, toggleDefault, and lifecycle alias actions and exposes overviewJobs in load()", async () => {
+    const fetchMock = vi
+      .fn()
+      // toggleSource re-enabling
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ id: 9, enabled: 1, job_id: "job-score-9" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // toggleDefault re-enabling
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ id: 1, enabled: 1, job_id: "job-default-1" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // switchSourceToOneTime
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 9, job_id: null }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // switchSourceToPermanent
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ id: 9, job_id: "job-source-9" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // load() /api/overview
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            recommendations: [],
+            decisions: [],
+            history: [],
+            sources: [],
+            jobs: {
+              active: true,
+              source_ids: [9],
+              sync: false,
+              score: true,
+              job_ids: ["job-source-9", "job-score-9"],
+            },
+            settings: {
+              embedding_backend: "local",
+              embedding_model: "hashing-768",
+              embedding_url: "",
+              embedding_api_key_set: false,
+              librarr_url: "",
+              librarr_api_key_set: false,
+              librarr_media_type: "audiobook",
+              digest: {},
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const toggleForm = new FormData();
+    toggleForm.set("id", "9");
+    await expect(
+      actions.toggleSource!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: toggleForm,
+        }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Source preference updated; refresh queued.",
+      job_id: "job-score-9",
+    });
+
+    await expect(
+      actions.toggleDefault!({
+        request: new Request("http://afterword.test", { method: "POST" }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Upcoming-book source updated; recommendations refreshing.",
+      job_id: "job-default-1",
+    });
+
+    const lifecycleForm = new FormData();
+    lifecycleForm.set("id", "9");
+    await expect(
+      actions.switchSourceToOneTime!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: lifecycleForm,
+        }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Source changed to a one-time import.",
+    });
+
+    await expect(
+      actions.switchSourceToPermanent!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: lifecycleForm,
+        }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Source changed to a permanent feed; a fresh scan is queued.",
+      job_id: "job-source-9",
+    });
+
+    const loaded = (await load({
+      url: new URL("http://afterword.test/?view=sources"),
+      cookies: { get: () => "cerberus" },
+      locals: { user: { id: "u1", username: "reader" } },
+    } as never)) as { overviewJobs: unknown };
+    expect(loaded.overviewJobs).toEqual({
+      active: true,
+      source_ids: [9],
+      sync: false,
+      score: true,
+      job_ids: ["job-source-9", "job-score-9"],
+    });
   });
 });

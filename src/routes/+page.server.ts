@@ -8,6 +8,7 @@ import {
   isPayloadTooLarge,
 } from "#lib/server/engine.js";
 import { toPageBook } from "#lib/server/recommendations.js";
+import { normalizeOverviewJobs } from "#lib/overview-jobs.js";
 import { z } from "zod";
 
 type SourceFilters = {
@@ -149,6 +150,13 @@ type Overview = {
       last_used_at: string | null;
       revoked_at: string | null;
     }>;
+  };
+  jobs?: {
+    active?: boolean;
+    source_ids?: number[];
+    sync?: boolean;
+    score?: boolean;
+    job_ids?: string[];
   };
 };
 
@@ -309,6 +317,7 @@ export const load: PageServerLoad = async ({ url, locals }) => {
     readCount: overview.counts?.reads ?? overview.history.length,
     backupStatus,
     catalogQuality,
+    overviewJobs: normalizeOverviewJobs(overview.jobs),
     digestReview: {
       requested: Boolean(digestPeriod),
       ids: digestReviewIds,
@@ -375,6 +384,33 @@ const sourceFiltersFromForm = (data: FormData): SourceFilters => ({
   include_genres: sourceGenreList(data.get("includeGenres")),
   exclude_genres: sourceGenreList(data.get("excludeGenres")),
 });
+type SourcePreviewResponse = {
+  count: number;
+  raw_count?: number;
+  untagged_count?: number;
+  url?: string;
+};
+const queuedJobFields = (
+  payload: { job_id?: string | number | null } | null | undefined,
+) =>
+  payload?.job_id !== undefined &&
+  payload?.job_id !== null &&
+  String(payload.job_id).trim() !== ""
+    ? { job_id: String(payload.job_id).trim() }
+    : {};
+const formatPreviewDetectionDetail = (
+  count: number,
+  pendingCatalogCount: number,
+  matchedVerb = "detected",
+) => {
+  if (count === 0 && pendingCatalogCount > 0) {
+    return `${pendingCatalogCount} untagged book${pendingCatalogCount === 1 ? "" : "s"} pending catalog verification`;
+  }
+  if (count > 0 && pendingCatalogCount > 0) {
+    return `${count} genre match${count === 1 ? "" : "es"}, ${pendingCatalogCount} untagged book${pendingCatalogCount === 1 ? "" : "s"} pending catalog verification`;
+  }
+  return `${count} book${count === 1 ? "" : "s"} ${matchedVerb}`;
+};
 const optionalFormText = (data: FormData, key: string) => {
   const value = formText(data, key);
   return value || undefined;
@@ -412,15 +448,19 @@ const updateSourceLifecycle = async (
   if (!id.success || !lifecycle.success)
     return fail(400, { message: "Invalid source." });
   try {
-    await engine(`/api/sources/${id.data}`, {
-      method: "PUT",
-      body: JSON.stringify({ lifecycle: lifecycle.data }),
-    });
+    const updated = await engine<{ job_id?: string | number | null }>(
+      `/api/sources/${id.data}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ lifecycle: lifecycle.data }),
+      },
+    );
     return {
       message:
         lifecycle.data === "one_time"
           ? "Source changed to a one-time import."
           : "Source restored to a permanent feed.",
+      ...queuedJobFields(updated),
     };
   } catch (error) {
     return fail(engineStatus(error), { message: message(error) });
@@ -733,31 +773,52 @@ export const actions: Actions = {
       return fail(400, { message: "Add a valid name and public URL." });
     const name = label.data ?? new URL(url.data).hostname.replace(/^www\./i, "");
     try {
-      const preview = await engine<{ count: number; url?: string }>("/api/sources/preview", {
+      const preview = await engine<SourcePreviewResponse>("/api/sources/preview", {
         method: "POST",
         body: JSON.stringify({ url: url.data, filters }),
       });
-      if (preview.count === 0)
+      const rawCount =
+        typeof preview.raw_count === "number" ? preview.raw_count : preview.count;
+      const untaggedCount =
+        typeof preview.untagged_count === "number" ? preview.untagged_count : 0;
+      const pendingCatalogCount =
+        filters.include_genres.length > 0 ? untaggedCount : 0;
+      if (rawCount === 0 && pendingCatalogCount === 0)
         return fail(400, {
-          message: filters.include_genres.length || filters.exclude_genres.length
-            ? "No books matched these filters."
-            : "No recognizable books were found at that URL.",
+          message:
+            typeof preview.raw_count !== "number" &&
+            (filters.include_genres.length || filters.exclude_genres.length)
+              ? "No books matched these filters."
+              : "No recognizable books were found at that URL.",
+        });
+      if (preview.count === 0 && pendingCatalogCount === 0)
+        return fail(400, {
+          message: "No books matched these filters.",
         });
       const resolvedUrl =
         typeof preview.url === "string" && preview.url.trim()
           ? preview.url.trim()
           : url.data;
-      await engine("/api/sources", {
-        method: "POST",
-        body: JSON.stringify({
-          name,
-          url: resolvedUrl,
-          lifecycle,
-          filters,
-        }),
-      });
+      const created = await engine<{ job_id?: string | number | null }>(
+        "/api/sources",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            name,
+            url: resolvedUrl,
+            lifecycle,
+            filters,
+          }),
+        },
+      );
+      const detectionDetail = formatPreviewDetectionDetail(
+        preview.count,
+        pendingCatalogCount,
+        "detected",
+      );
       return {
-        message: `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${preview.count} book${preview.count === 1 ? "" : "s"} detected).`,
+        message: `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${detectionDetail}).`,
+        ...queuedJobFields(created),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -812,19 +873,31 @@ export const actions: Actions = {
           include_genres: [],
           exclude_genres: [],
         };
-        const preview = await engine<{ count: number; url?: string }>(
+        const preview = await engine<SourcePreviewResponse>(
           "/api/sources/preview",
           {
             method: "POST",
             body: JSON.stringify({ url: url.data, filters }),
           },
         );
-        if (preview.count === 0)
+        const rawCount =
+          typeof preview.raw_count === "number" ? preview.raw_count : preview.count;
+        const untaggedCount =
+          typeof preview.untagged_count === "number" ? preview.untagged_count : 0;
+        const pendingCatalogCount =
+          filters.include_genres.length > 0 ? untaggedCount : 0;
+        if (rawCount === 0 && pendingCatalogCount === 0)
           return fail(400, {
             message:
-              filters.include_genres.length || filters.exclude_genres.length
+              typeof preview.raw_count !== "number" &&
+              (filters.include_genres.length || filters.exclude_genres.length)
                 ? "No books matched these filters."
                 : "No recognizable books were found at that URL.",
+            editSource: editState,
+          });
+        if (preview.count === 0 && pendingCatalogCount === 0)
+          return fail(400, {
+            message: "No books matched these filters.",
             editSource: editState,
           });
         const resolvedUrl =
@@ -843,27 +916,39 @@ export const actions: Actions = {
             message: "A source with that URL already exists.",
             editSource: editState,
           });
-        await engine(`/api/sources/${id.data}`, {
-          method: "PUT",
-          body: JSON.stringify({ name: label.data, url: resolvedUrl }),
-        });
+        const updated = await engine<{ job_id?: string | number | null }>(
+          `/api/sources/${id.data}`,
+          {
+            method: "PUT",
+            body: JSON.stringify({ name: label.data, url: resolvedUrl }),
+          },
+        );
         const resolvedUrlChanged =
           resolvedComparable !== comparableSourceUrl(current.url);
         const provenanceNote = resolvedUrlChanged
           ? " Earlier books stay attributed to this source."
           : "";
+        const detectionDetail = formatPreviewDetectionDetail(
+          preview.count,
+          pendingCatalogCount,
+          "detected",
+        );
         return {
           message:
             current.enabled && resolvedUrlChanged
-              ? `Source updated; a fresh scan is queued (${preview.count} book${preview.count === 1 ? "" : "s"} detected).${provenanceNote}`
-              : `Source updated (${preview.count} book${preview.count === 1 ? "" : "s"} detected).${provenanceNote}`,
+              ? `Source updated; a fresh scan is queued (${detectionDetail}).${provenanceNote}`
+              : `Source updated (${detectionDetail}).${provenanceNote}`,
+          ...queuedJobFields(updated),
         };
       }
-      await engine(`/api/sources/${id.data}`, {
-        method: "PUT",
-        body: JSON.stringify({ name: label.data }),
-      });
-      return { message: "Source updated." };
+      const updated = await engine<{ job_id?: string | number | null }>(
+        `/api/sources/${id.data}`,
+        {
+          method: "PUT",
+          body: JSON.stringify({ name: label.data }),
+        },
+      );
+      return { message: "Source updated.", ...queuedJobFields(updated) };
     } catch (error) {
       return fail(engineStatus(error), {
         message: message(error),
@@ -909,13 +994,10 @@ export const actions: Actions = {
 
       let previewCount: number | null = null;
       let previewRawCount: number | null = null;
+      let pendingCatalogCount = 0;
       let resolvedTargetUrl = targetUrl;
       if (!skipLivePreview) {
-        const preview = await engine<{
-          count: number;
-          raw_count?: number;
-          url?: string;
-        }>(
+        const preview = await engine<SourcePreviewResponse>(
           "/api/sources/preview",
           {
             method: "POST",
@@ -933,14 +1015,22 @@ export const actions: Actions = {
           typeof preview.raw_count === "number"
             ? preview.raw_count
             : preview.count;
+        const previewUntaggedCount =
+          typeof preview.untagged_count === "number" ? preview.untagged_count : 0;
+        pendingCatalogCount =
+          filters.include_genres.length > 0 ? previewUntaggedCount : 0;
 
         if (intent === "preview") {
           const messageText =
-            previewCount === 0
-              ? previewRawCount > 0
-                ? `Preview found ${previewRawCount} book${previewRawCount === 1 ? "" : "s"}, but 0 matched these filters.`
-                : "Preview found 0 recognizable books at that URL."
-              : `Preview matched ${previewCount} of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"}.`;
+            previewRawCount === 0 && pendingCatalogCount === 0
+              ? "Preview found 0 recognizable books at that URL."
+              : previewCount === 0 && pendingCatalogCount > 0
+                ? `Preview matched 0 confirmed genres across ${previewRawCount} book${previewRawCount === 1 ? "" : "s"}; ${pendingCatalogCount} untagged book${pendingCatalogCount === 1 ? "" : "s"} pending catalog verification during scanning.`
+                : previewCount > 0 && pendingCatalogCount > 0
+                  ? `Preview matched ${previewCount} of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"} (${pendingCatalogCount} untagged book${pendingCatalogCount === 1 ? "" : "s"} pending catalog verification during scanning).`
+                  : previewCount === 0
+                    ? `Preview found ${previewRawCount} book${previewRawCount === 1 ? "" : "s"}, but 0 matched these filters.`
+                    : `Preview matched ${previewCount} of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"}.`;
           return {
             message: messageText,
             sourcePreview: {
@@ -948,6 +1038,8 @@ export const actions: Actions = {
               url: resolvedTargetUrl,
               count: previewCount,
               rawCount: previewRawCount,
+              untaggedCount: previewUntaggedCount,
+              pendingCatalogCount,
               includeGenres: includeGenresRaw,
               excludeGenres: excludeGenresRaw,
             },
@@ -957,13 +1049,18 @@ export const actions: Actions = {
         const urlChanged = Boolean(
           submittedUrlRaw && (!currentUrlRaw || submittedUrlRaw !== currentUrlRaw),
         );
-        if (previewRawCount === 0 && urlChanged) {
+        if (previewRawCount === 0 && pendingCatalogCount === 0 && urlChanged) {
           return fail(400, {
             message: "No recognizable books were found at that URL.",
           });
         }
+        if (previewCount === 0 && pendingCatalogCount === 0 && urlChanged) {
+          return fail(400, {
+            message: "No books matched these filters.",
+          });
+        }
 
-        if (previewCount === 0 && !confirmZeroMatch) {
+        if (previewCount === 0 && pendingCatalogCount === 0 && !confirmZeroMatch) {
           const hasFilters = Boolean(
             filters.include_genres.length || filters.exclude_genres.length,
           );
@@ -998,28 +1095,48 @@ export const actions: Actions = {
           body: JSON.stringify(updatePayload),
         },
       );
+      const jobFields = queuedJobFields(updated);
       const scanSuffix =
         !("job_id" in updated) || Boolean(updated.job_id)
           ? "; a fresh scan is queued."
           : ".";
       if (updatePayload.url) {
+        const matchDetail =
+          previewCount === null
+            ? ""
+            : formatPreviewDetectionDetail(
+                previewCount,
+                pendingCatalogCount,
+                "matched",
+              );
         return {
           message:
             previewCount === null
               ? `Source URL and filters updated${scanSuffix}`
-              : `Source updated (${previewCount} book${previewCount === 1 ? "" : "s"} matched)${scanSuffix}`,
+              : `Source updated (${matchDetail})${scanSuffix}`,
+          ...jobFields,
         };
       }
-      if (previewCount === 0) {
+      if (previewCount === 0 && pendingCatalogCount === 0) {
         return {
           message: `Zero-match source filters confirmed and saved${scanSuffix}`,
+          ...jobFields,
         };
       }
+      const filterDetail =
+        previewCount === null
+          ? ""
+          : formatPreviewDetectionDetail(
+              previewCount,
+              pendingCatalogCount,
+              "matched",
+            );
       return {
         message:
           previewCount === null
             ? `Source filters updated${scanSuffix}`
-            : `Source filters updated (${previewCount} book${previewCount === 1 ? "" : "s"} matched)${scanSuffix}`,
+            : `Source filters updated (${filterDetail})${scanSuffix}`,
+        ...jobFields,
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1035,11 +1152,17 @@ export const actions: Actions = {
     const id = idSchema.safeParse((await request.formData()).get("id"));
     if (!id.success) return fail(400, { message: "Invalid source." });
     try {
-      await engine(`/api/sources/${id.data}/refresh`, {
-        method: "POST",
-        body: "{}",
-      });
-      return { message: "Source refresh queued." };
+      const refreshed = await engine<{ job_id?: string | number | null }>(
+        `/api/sources/${id.data}/refresh`,
+        {
+          method: "POST",
+          body: "{}",
+        },
+      );
+      return {
+        message: "Source refresh queued.",
+        ...queuedJobFields(refreshed),
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1059,7 +1182,10 @@ export const actions: Actions = {
         !("job_id" in updated) || Boolean(updated.job_id)
           ? "; a fresh scan is queued."
           : ".";
-      return { message: `Source changed to a permanent feed${scanSuffix}` };
+      return {
+        message: `Source changed to a permanent feed${scanSuffix}`,
+        ...queuedJobFields(updated),
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1068,11 +1194,20 @@ export const actions: Actions = {
     const id = idSchema.safeParse((await request.formData()).get("id"));
     if (!id.success) return fail(400, { message: "Invalid source." });
     try {
-      await engine(`/api/sources/${id.data}/toggle`, {
-        method: "PUT",
-        body: "{}",
-      });
-      return { message: "Source preference updated." };
+      const toggled = await engine<{ job_id?: string | number | null }>(
+        `/api/sources/${id.data}/toggle`,
+        {
+          method: "PUT",
+          body: "{}",
+        },
+      );
+      const jobFields = queuedJobFields(toggled);
+      return {
+        message: jobFields.job_id
+          ? "Source preference updated; refresh queued."
+          : "Source preference updated.",
+        ...jobFields,
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1106,11 +1241,20 @@ export const actions: Actions = {
   },
   toggleDefault: async () => {
     try {
-      await engine("/api/sources/default/toggle", {
-        method: "PUT",
-        body: "{}",
-      });
-      return { message: "Upcoming-book source updated." };
+      const toggled = await engine<{ job_id?: string | number | null }>(
+        "/api/sources/default/toggle",
+        {
+          method: "PUT",
+          body: "{}",
+        },
+      );
+      const jobFields = queuedJobFields(toggled);
+      return {
+        message: jobFields.job_id
+          ? "Upcoming-book source updated; recommendations refreshing."
+          : "Upcoming-book source updated.",
+        ...jobFields,
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1366,7 +1510,9 @@ export const actions: Actions = {
           message: job.error || "Recommendation refresh failed.",
         });
       return {
-        message: `Refresh is still running (${result.job_id.slice(0, 8)}).`,
+        message:
+          "Source refresh is continuing in the background; views will update automatically.",
+        ...queuedJobFields(result),
       };
     } catch (error) {
       return fail(502, { message: message(error) });
