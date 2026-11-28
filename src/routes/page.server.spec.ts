@@ -2370,6 +2370,71 @@ describe("page actions", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("accepts local today in Asia/Tokyo and Pacific/Auckland across UTC day boundaries in markRead and rejects future dates", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-26T20:30:00Z"));
+    try {
+      const fetchMock = vi.fn().mockImplementation(() =>
+        Promise.resolve(
+          new Response(JSON.stringify({ status: "read", read_id: 19 }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        ),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+
+      for (const tz of ["Asia/Tokyo", "Pacific/Auckland"]) {
+        const body = new FormData();
+        body.set("id", "42");
+        body.set("read_at", "2026-11-27");
+        body.set("timezone", tz);
+        const result = await actions.markRead!({
+          request: new Request("http://afterword.test", { method: "POST", body }),
+        } as never);
+        expect(result).toEqual({
+          message: "Marked Read and added to your history.",
+        });
+        expect(fetchMock).toHaveBeenLastCalledWith(
+          "http://127.0.0.1:8000/api/recommendations/42/read",
+          expect.objectContaining({
+            method: "POST",
+            body: JSON.stringify({ read_at: "2026-11-27", timezone: tz }),
+          }),
+        );
+      }
+
+      const westOfUtcBody = new FormData();
+      westOfUtcBody.set("id", "42");
+      westOfUtcBody.set("read_at", "2026-11-27");
+      westOfUtcBody.set("timezone", "America/Los_Angeles");
+      const westResult = (await actions.markRead!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: westOfUtcBody,
+        }),
+      } as never)) as { status: number; data: { message: string } };
+      expect(westResult.status).toBe(400);
+      expect(westResult.data.message).toContain("cannot be in the future");
+
+      const tomorrowAucklandBody = new FormData();
+      tomorrowAucklandBody.set("id", "42");
+      tomorrowAucklandBody.set("read_at", "2026-11-28");
+      tomorrowAucklandBody.set("timezone", "Pacific/Auckland");
+      const tomorrowResult = (await actions.markRead!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: tomorrowAucklandBody,
+        }),
+      } as never)) as { status: number; data: { message: string } };
+      expect(tomorrowResult.status).toBe(400);
+      expect(tomorrowResult.data.message).toContain("cannot be in the future");
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("loads active catalog sweep progress, remaining rows, and retry status in Settings", async () => {
     const overview = {
       recommendations: [],

@@ -718,6 +718,9 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
         # points to a live catalog candidate that this read no longer matches.
         if not matched_by_id:
             for existing_event in existing_events:
+                event_meta = dict(metadata)
+                if _event_marked_historical(existing_event.get("metadata")):
+                    event_meta["historical"] = True
                 record_event_in_connection(
                     con,
                     event_key=str(existing_event["event_key"]),
@@ -726,7 +729,7 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
                     run_id=None,
                     value=read_value,
                     source="read_import",
-                    metadata=metadata,
+                    metadata=event_meta,
                     occurred_at=occurred_at,
                     clear_read_outcome=True,
                 )
@@ -1216,15 +1219,8 @@ def reconcile_read_outcomes_in_connection(
     if read_time is None and source_name not in HISTORICAL_READ_SOURCES:
         read_time, day_precision = _read_time(read_row.get("created_at"))
 
-    existing_outcomes = con.execute(
-        f"SELECT id,impression_id,event_id FROM recommendation_outcomes "
-        f"WHERE read_id=? AND label_kind IN ({label_placeholders})",
-        (read_id, *READ_OUTCOME_LABEL_KINDS),
-    ).fetchall()
     was_historical_triage = bool(existing_meta.get("historical") is True)
-    skip_attribution = force_historical or (
-        was_historical_triage and not read_at_updated and not existing_outcomes
-    )
+    skip_attribution = force_historical or was_historical_triage
 
     impression = None
     if read_time is not None and not skip_attribution:

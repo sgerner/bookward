@@ -1,6 +1,10 @@
 import type { SubmitFunction } from '$app/forms';
 import { tick } from 'svelte';
 import { actionResultMessage } from '#lib/action-result-message.js';
+import {
+	READ_DATE_INPUT_VALIDATION_MESSAGE,
+	resolveBrowserTimeZone
+} from '#lib/reading-history-dates.js';
 
 export type OptimisticChange = {
 	commit?: () => void;
@@ -13,9 +17,29 @@ export function createMarkReadSubmit(options: {
 	setPending: (key: string, pending: boolean) => void;
 	startOptimistic: (formData: FormData) => OptimisticChange | void;
 	onSuccess: () => void;
+	validateBeforeSubmit?: (formElement: HTMLFormElement | undefined, formData: FormData) => string | null;
 }): SubmitFunction {
 	const key = `shortlist-read-${options.bookId}`;
-	return ({ formData, submitter }) => {
+	return ({ formData, formElement, cancel, submitter }) => {
+		const dateInput = formElement?.querySelector?.('input[name="read_at"]') as
+			| HTMLInputElement
+			| null
+			| undefined;
+		if (dateInput?.validity?.badInput) {
+			options.setError(READ_DATE_INPUT_VALIDATION_MESSAGE);
+			cancel?.();
+			return;
+		}
+		const validationMessage = options.validateBeforeSubmit?.(formElement, formData) ?? null;
+		if (validationMessage) {
+			options.setError(validationMessage);
+			cancel?.();
+			return;
+		}
+		if (!String(formData.get('timezone') ?? '').trim()) {
+			const tz = resolveBrowserTimeZone();
+			if (tz) formData.set('timezone', tz);
+		}
 		options.setError('');
 		options.setPending(key, true);
 		let change: OptimisticChange | void;

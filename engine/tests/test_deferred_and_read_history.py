@@ -772,3 +772,197 @@ def test_reconciling_read_in_multi_book_slate_preserves_other_slate_events_outco
     assert [item["version"] for item in rows("SELECT version FROM schema_migrations ORDER BY version")] == [
         item[0] for item in MIGRATIONS
     ]
+
+
+def test_read_date_validation_honors_caller_timezone_across_utc_day_boundary(database, monkeypatch):
+    import json
+    from datetime import datetime as real_datetime, timezone as dt_timezone
+    import afterword_engine.main as engine_main
+
+    fixed_utc = real_datetime(2026, 11, 26, 20, 30, 0, tzinfo=dt_timezone.utc)
+
+    class FrozenDateTime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return fixed_utc.replace(tzinfo=None)
+            return fixed_utc.astimezone(tz)
+
+    monkeypatch.setattr(engine_main, "datetime", FrozenDateTime)
+
+    headers = authenticated_headers()
+    with transaction() as con:
+        tokyo_cid = _insert_accepted_candidate(con, title="Tokyo Midnight Read", author="Writer East")
+        auckland_cid = _insert_accepted_candidate(con, title="Auckland Morning Read", author="Writer South")
+        la_cid = _insert_accepted_candidate(con, title="Pacific Evening Read", author="Writer West")
+
+    client = TestClient(app, headers=headers)
+
+    tokyo_res = client.post(
+        f"/api/recommendations/{tokyo_cid}/read",
+        json={"read_at": "2026-11-27", "timezone": "Asia/Tokyo"},
+    )
+    assert tokyo_res.status_code == 200
+    tokyo_read_id = tokyo_res.json()["read_id"]
+
+    auckland_res = client.post(
+        f"/api/recommendations/{auckland_cid}/read",
+        json={"read_at": "2026-11-27", "timezone": "Pacific/Auckland"},
+    )
+    assert auckland_res.status_code == 200
+
+    # In America/Los_Angeles, 2026-11-26T20:30:00Z is still 2026-11-26 12:30 PST, so 2026-11-27 is future.
+    la_future = client.post(
+        f"/api/recommendations/{la_cid}/read",
+        json={"read_at": "2026-11-27", "timezone": "America/Los_Angeles"},
+    )
+    assert la_future.status_code == 400
+    assert "future" in la_future.json()["detail"].lower()
+
+    # PUT /api/reading-history/{id} enforces the same timezone-aware calendar boundary.
+    put_tokyo = client.put(
+        f"/api/reading-history/{tokyo_read_id}",
+        json={"read_at": "2026-11-27", "timezone": "Asia/Tokyo"},
+    )
+    assert put_tokyo.status_code == 200
+    assert put_tokyo.json()["read_at"] == "2026-11-27"
+
+    put_auckland = client.put(
+        f"/api/reading-history/{tokyo_read_id}",
+        json={"read_at": "2026-11-27", "timezone": "Pacific/Auckland"},
+    )
+    assert put_auckland.status_code == 200
+
+    put_la_future = client.put(
+        f"/api/reading-history/{tokyo_read_id}",
+        json={"read_at": "2026-11-27", "timezone": "America/Los_Angeles"},
+    )
+    assert put_la_future.status_code == 400
+
+    put_tomorrow = client.put(
+        f"/api/reading-history/{tokyo_read_id}",
+        json={"read_at": "2026-11-28", "timezone": "Pacific/Auckland"},
+    )
+    assert put_tomorrow.status_code == 400
+
+
+def test_past_read_triage_preserves_historical_flag_and_manual_history_across_date_edits(database):
+    import json
+    from afterword_engine.learning import attribute_read_outcomes
+
+    headers = authenticated_headers()
+    with transaction() as con:
+        cid = _insert_accepted_candidate(con, title="Already Read Years Ago", author="Archive Author")
+        _insert_run_and_impression(con, cid, visible_at="2025-05-10T12:00:00Z", score=89.0)
+
+    client = TestClient(app, headers=headers)
+    marked_past = client.post(
+        f"/api/recommendations/{cid}/read",
+        json={"historical": True, "rating": 5},
+    )
+    assert marked_past.status_code == 200
+    read_id = marked_past.json()["read_id"]
+    event_key = f"manual-read:{cid}:{read_id:08d}"
+
+    def _assert_historical_and_unattributed(expected_read_at):
+        stored_read = row("SELECT read_at,source FROM reads WHERE id=?", (read_id,))
+        assert stored_read["read_at"] == expected_read_at
+        assert stored_read["source"] == "manual_history"
+        stored_ev = row(
+            "SELECT run_id,metadata FROM recommendation_events WHERE event_key=?",
+            (event_key,),
+        )
+        assert stored_ev is not None
+        assert stored_ev["run_id"] is None
+        assert json.loads(stored_ev["metadata"]).get("historical") is True
+        assert (
+            row("SELECT COUNT(*) count FROM recommendation_outcomes WHERE read_id=?", (read_id,))["count"]
+            == 0
+        )
+
+    _assert_historical_and_unattributed(None)
+
+    # Setting a date after the served impression on a past-read item must NOT attribute an outcome.
+    set_date = client.put(
+        f"/api/reading-history/{read_id}",
+        json={"read_at": "2025-05-15"},
+    )
+    assert set_date.status_code == 200
+    assert set_date.json()["source"] == "manual_history"
+    _assert_historical_and_unattributed("2025-05-15")
+
+    # Updating, resaving, clearing, and re-entering dates all preserve historical=True and manual_history.
+    updated_date = client.put(
+        f"/api/reading-history/{read_id}",
+        json={"read_at": "2025-05-20"},
+    )
+    assert updated_date.status_code == 200
+    _assert_historical_and_unattributed("2025-05-20")
+
+    resaved_date = client.put(
+        f"/api/reading-history/{read_id}",
+        json={"read_at": "2025-05-20"},
+    )
+    assert resaved_date.status_code == 200
+    _assert_historical_and_unattributed("2025-05-20")
+
+    cleared_date = client.put(
+        f"/api/reading-history/{read_id}",
+        json={"read_at": None},
+    )
+    assert cleared_date.status_code == 200
+    _assert_historical_and_unattributed(None)
+
+    restored_date = client.put(
+        f"/api/reading-history/{read_id}",
+        json={"read_at": "2025-05-22"},
+    )
+    assert restored_date.status_code == 200
+    attribute_read_outcomes()
+    _assert_historical_and_unattributed("2025-05-22")
+
+
+def test_manual_read_clear_and_restore_date_transitions_source_and_unchanged_date_skips_reconcile(database):
+    headers = authenticated_headers()
+    with transaction() as con:
+        cid = _insert_accepted_candidate(con, title="Recent Manual Read", author="Fresh Author")
+        run_id = _insert_run_and_impression(con, cid, visible_at="2025-07-01T12:00:00Z", score=86.0)
+
+    client = TestClient(app, headers=headers)
+    marked = client.post(
+        f"/api/recommendations/{cid}/read",
+        json={"rating": 4, "read_at": "2025-07-03"},
+    )
+    assert marked.status_code == 200
+    read_id = marked.json()["read_id"]
+    event_key = f"manual-read:{cid}:{read_id:08d}"
+
+    # Clearing read_at transitions manual -> manual_history and drops outcome attribution.
+    cleared = client.put(f"/api/reading-history/{read_id}", json={"read_at": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["read_at"] is None
+    assert cleared.json()["source"] == "manual_history"
+    assert row("SELECT COUNT(*) count FROM recommendation_outcomes WHERE read_id=?", (read_id,))["count"] == 0
+
+    # Entering a valid read_at later restores source="manual" and re-attributes the outcome.
+    restored = client.put(f"/api/reading-history/{read_id}", json={"read_at": "2025-07-05"})
+    assert restored.status_code == 200
+    assert restored.json()["read_at"] == "2025-07-05"
+    assert restored.json()["source"] == "manual"
+    assert row("SELECT COUNT(*) count FROM recommendation_outcomes WHERE read_id=?", (read_id,))["count"] == 1
+
+    # Prune live impressions and verify resaving the exact same read_at skips reconciliation
+    # (preserving stored run_id on the event and appending no extra evidence revisions).
+    with transaction() as con:
+        con.execute("DELETE FROM recommendation_outcomes WHERE read_id=?", (read_id,))
+        con.execute("DELETE FROM recommendation_impressions WHERE candidate_id=?", (cid,))
+        con.execute("DELETE FROM jobs")
+    evidence_events_before = row("SELECT COUNT(*) count FROM recommendation_evidence_events")["count"]
+
+    unchanged = client.put(f"/api/reading-history/{read_id}", json={"read_at": "2025-07-05"})
+    assert unchanged.status_code == 200
+    assert unchanged.json()["job_id"] is None
+    stored_ev = row("SELECT run_id FROM recommendation_events WHERE event_key=?", (event_key,))
+    assert stored_ev["run_id"] == run_id
+    assert row("SELECT COUNT(*) count FROM recommendation_evidence_events")["count"] == evidence_events_before
+

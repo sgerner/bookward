@@ -81,6 +81,21 @@
     formatRecommendationStatus,
   } from "#lib/live-status.js";
   import {
+    FUTURE_READ_DATE_MESSAGE,
+    READ_DATE_INPUT_VALIDATION_MESSAGE,
+    applyDateOverrides,
+    createReadingHistoryDateController,
+    deriveRecentReads,
+    formatDateConfirmation,
+    formatHistoryDate as formatCalendarHistoryDate,
+    formatLocalIsoDate,
+    isReadDateSaveDisabled,
+    parseCalendarDateParts,
+    resolveBrowserTimeZone,
+    toDateInputValue,
+    type DateOverridePatch,
+  } from "#lib/reading-history-dates.js";
+  import {
     applyRatingOverrides,
     createReadingHistoryRatingController,
     formatRatingConfirmation,
@@ -185,8 +200,11 @@
   let markReadHistorical = $state(false);
   let markReadDate = $state("");
   let markReadError = $state("");
-  const todayIsoDate = new Date().toISOString().slice(0, 10);
+  let todayIsoDate = $state(formatLocalIsoDate());
+  let browserTimeZone = $state(resolveBrowserTimeZone());
   let readDateDrafts = $state<Record<number, string>>({});
+  let readDateBadInputs = $state<Record<number, boolean>>({});
+  let historyDateOverrides = $state<Record<number, DateOverridePatch>>({});
   let pendingReadDateIds = $state(new Set<number>());
   let discoverSearch = $state("");
   let savedSearch = $state("");
@@ -462,10 +480,31 @@
       (!book.quality_status || book.quality_status === "accepted")
     );
   }
-  function toDateInputValue(value: string | null): string {
-    if (!value) return "";
-    const match = value.trim().replace(/\//g, "-").match(/^(\d{4}-\d{2}-\d{2})/);
-    return match ? match[1] : "";
+  function refreshLocalToday(): string {
+    const nextToday = formatLocalIsoDate();
+    if (todayIsoDate !== nextToday) {
+      todayIsoDate = nextToday;
+    }
+    const nextTimeZone = resolveBrowserTimeZone();
+    if (browserTimeZone !== nextTimeZone) {
+      browserTimeZone = nextTimeZone;
+    }
+    return nextToday;
+  }
+  function handleReadDateInput(itemId: number, input: HTMLInputElement) {
+    const isBadInput = Boolean(input.validity?.badInput);
+    if (Boolean(readDateBadInputs[itemId]) !== isBadInput) {
+      const nextBad = { ...readDateBadInputs };
+      if (isBadInput) nextBad[itemId] = true;
+      else delete nextBad[itemId];
+      readDateBadInputs = nextBad;
+    }
+    if (!isBadInput) {
+      readDateDrafts = {
+        ...readDateDrafts,
+        [itemId]: input.value,
+      };
+    }
   }
   const digestSettings = $derived(data.profile.digest);
   const digestVisible = $derived(
@@ -664,10 +703,18 @@
     );
   }
   const synchronizedReadingHistory = $derived(
-    applyRatingOverrides(readingHistory, historyRatingOverrides),
+    applyDateOverrides(
+      applyRatingOverrides(readingHistory, historyRatingOverrides),
+      historyDateOverrides,
+    ),
   );
   const recentReads = $derived(
-    applyRatingOverrides(data.history, historyRatingOverrides),
+    deriveRecentReads(
+      data.history,
+      readingHistory,
+      historyDateOverrides,
+      historyRatingOverrides,
+    ),
   );
   const filteredReadingHistory = $derived.by(() => {
     const query = decisionsSearch.trim().toLowerCase();
@@ -691,7 +738,7 @@
     );
   });
   const readingHistorySources = $derived(
-    [...new Set(readingHistory.map((item) => item.source).filter(Boolean))]
+    [...new Set(synchronizedReadingHistory.map((item) => item.source).filter(Boolean))]
       .sort((left, right) => readingSourceLabel(left).localeCompare(readingSourceLabel(right))),
   );
   const visibleReadingHistory = $derived(
@@ -1052,6 +1099,8 @@
     readingHistoryScoreTask = null;
     readingHistoryScoreRefreshQueued = false;
     readingHistory = [];
+    readDateDrafts = {};
+    readDateBadInputs = {};
     readingHistoryState = "idle";
     readingHistoryError = "";
     readingHistoryScoreState = "idle";
@@ -1239,6 +1288,84 @@
     },
     afterDomUpdate: () => tick(),
   });
+  const dateController = createReadingHistoryDateController({
+    saveDate: async (id, nextReadAt) => {
+      refreshLocalToday();
+      const tz = browserTimeZone || resolveBrowserTimeZone();
+      const response = await fetch(`/api/reading-history/${id}`, {
+        method: "PUT",
+        headers: { "content-type": "application/json", ...profileHeaders },
+        body: JSON.stringify({
+          read_at: nextReadAt,
+          ...(tz && nextReadAt !== null ? { timezone: tz } : {}),
+        }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        item?: Partial<ReadingHistoryItem> & { id: number };
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Completion date could not be saved."),
+        );
+      }
+      const committed = payload.item;
+      return {
+        read_at:
+          committed && "read_at" in committed
+            ? (committed.read_at ?? null)
+            : nextReadAt,
+        ...(committed?.source ? { source: committed.source } : {}),
+      };
+    },
+    onStateChange: ({ overrides, pendingIds }) => {
+      historyDateOverrides = overrides;
+      pendingReadDateIds = pendingIds;
+    },
+    onItemDateChange: (id, patch) => {
+      readingHistory = readingHistory.map((entry) =>
+        entry.id === id
+          ? {
+              ...entry,
+              read_at: patch.read_at,
+              ...(patch.source !== undefined ? { source: patch.source } : {}),
+            }
+          : entry,
+      );
+    },
+    onCommittedSuccess: ({ id, title, read_at: committedReadAt }) => {
+      const nextDrafts = { ...readDateDrafts };
+      delete nextDrafts[id];
+      readDateDrafts = nextDrafts;
+      if (readDateBadInputs[id]) {
+        const nextBad = { ...readDateBadInputs };
+        delete nextBad[id];
+        readDateBadInputs = nextBad;
+      }
+      if (committedReadAt === null && typeof document !== "undefined") {
+        const inputEl = document.getElementById(
+          `read-date-${id}`,
+        ) as HTMLInputElement | null;
+        if (inputEl && (inputEl.value !== "" || inputEl.validity?.badInput)) {
+          inputEl.value = "";
+        }
+      }
+      announceActionSuccess(formatDateConfirmation(title, committedReadAt));
+      void refreshReadingHistoryScores();
+    },
+    onRollbackError: ({ serverMutatedBeforeFailure, error }) => {
+      if (serverMutatedBeforeFailure) {
+        void refreshReadingHistoryScores();
+      }
+      announceActionError(
+        error instanceof Error
+          ? error.message
+          : "Completion date could not be saved. Your change was reverted.",
+      );
+    },
+    afterDomUpdate: () => tick(),
+  });
   const urlNavigation = createUrlNavigationController({
     getState: () =>
       untrack(() => ({
@@ -1340,11 +1467,7 @@
     return formatReadingSourceLabel(source);
   }
   function formatHistoryDate(value: string | null) {
-    if (!value) return "Not provided";
-    const date = new Date(value);
-    return Number.isNaN(date.valueOf())
-      ? value
-      : date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+    return formatCalendarHistoryDate(value);
   }
   function go(view: View, nextDecisionFilter?: DecisionFilter) {
     urlNavigation.go(view, nextDecisionFilter);
@@ -1821,77 +1944,57 @@
     };
   }
 
-  async function saveReadHistoryDate(item: ReadingHistoryItem, explicitReadAt?: string | null) {
+  async function saveReadHistoryDate(
+    item: ReadingHistoryItem,
+    explicitReadAt?: string | null,
+    triggerElement: unknown = null,
+  ) {
     if (pendingReadDateIds.has(item.id)) return;
+    if (explicitReadAt === undefined) {
+      const liveInput =
+        typeof document !== "undefined"
+          ? (document.getElementById(
+              `read-date-${item.id}`,
+            ) as HTMLInputElement | null)
+          : null;
+      if (readDateBadInputs[item.id] || liveInput?.validity?.badInput) {
+        if (!readDateBadInputs[item.id]) {
+          readDateBadInputs = { ...readDateBadInputs, [item.id]: true };
+        }
+        announceActionError(READ_DATE_INPUT_VALIDATION_MESSAGE);
+        return;
+      }
+    }
+    const savedInput = toDateInputValue(item.read_at);
+    const hasDraft = Object.prototype.hasOwnProperty.call(
+      readDateDrafts,
+      item.id,
+    );
     const rawDraft =
       explicitReadAt !== undefined
         ? explicitReadAt
-        : (readDateDrafts[item.id] ?? toDateInputValue(item.read_at)).trim();
+        : (hasDraft ? readDateDrafts[item.id] : savedInput).trim();
+    if (explicitReadAt === undefined && rawDraft === savedInput) {
+      return;
+    }
     const nextReadAt = rawDraft === null || rawDraft === "" ? null : rawDraft;
     if (nextReadAt !== null) {
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(nextReadAt)) {
-        announceActionError("Enter a valid completion date (YYYY-MM-DD).");
+      if (!parseCalendarDateParts(nextReadAt)) {
+        announceActionError(READ_DATE_INPUT_VALIDATION_MESSAGE);
         return;
       }
-      if (nextReadAt > todayIsoDate) {
-        announceActionError("Completion date cannot be in the future.");
+      const maxToday = refreshLocalToday();
+      if (nextReadAt > maxToday) {
+        announceActionError(FUTURE_READ_DATE_MESSAGE);
         return;
       }
     }
-    const snapshot = { ...item };
-    const nextPending = new Set(pendingReadDateIds);
-    nextPending.add(item.id);
-    pendingReadDateIds = nextPending;
-    readingHistory = readingHistory.map((entry) =>
-      entry.id === item.id ? { ...entry, read_at: nextReadAt } : entry,
+    await dateController.update(
+      item,
+      nextReadAt,
+      triggerElement,
+      explicitReadAt === null,
     );
-    try {
-      const response = await fetch(`/api/reading-history/${item.id}`, {
-        method: "PUT",
-        headers: { "content-type": "application/json", ...profileHeaders },
-        body: JSON.stringify({ read_at: nextReadAt }),
-      });
-      const payload = (await response.json().catch(() => ({}))) as {
-        item?: Partial<ReadingHistoryItem> & { id: number };
-        message?: string;
-        detail?: string;
-      };
-      if (!response.ok) {
-        throw new Error(payloadErrorMessage(payload, "Completion date could not be saved."));
-      }
-      const committed = payload.item;
-      readingHistory = readingHistory.map((entry) =>
-        entry.id === item.id
-          ? {
-              ...entry,
-              read_at: committed && "read_at" in committed ? (committed.read_at ?? null) : nextReadAt,
-              ...(committed?.source ? { source: committed.source } : {}),
-            }
-          : entry,
-      );
-      const nextDrafts = { ...readDateDrafts };
-      delete nextDrafts[item.id];
-      readDateDrafts = nextDrafts;
-      announceActionSuccess(
-        nextReadAt === null
-          ? `Cleared completion date for "${item.title}".`
-          : `Updated completion date for "${item.title}" to ${nextReadAt}.`,
-      );
-      void refreshReadingHistoryScores();
-    } catch (error) {
-      readingHistory = readingHistory.map((entry) =>
-        entry.id === item.id ? snapshot : entry,
-      );
-      announceActionError(
-        error instanceof Error
-          ? error.message
-          : "Completion date could not be saved. Your change was reverted.",
-      );
-    } finally {
-      const donePending = new Set(pendingReadDateIds);
-      donePending.delete(item.id);
-      pendingReadDateIds = donePending;
-    }
   }
 
   function optimisticImport(formData: FormData) {
@@ -2577,6 +2680,7 @@
     void searchLibrarr();
   }
   function openMarkRead(book: PageBook, options: { historical?: boolean } = {}) {
+    refreshLocalToday();
     openReadMenuId = null;
     markReadBook = book;
     markReadRating = 0;
@@ -2732,7 +2836,10 @@
     const nextHistory = data.history;
     if (previousDataHistory === nextHistory) return;
     previousDataHistory = nextHistory;
-    untrack(() => ratingController.reconcileServerHistory());
+    untrack(() => {
+      ratingController.reconcileServerHistory();
+      dateController.reconcileServerHistory();
+    });
   });
 
   $effect(() => {
@@ -3055,8 +3162,19 @@
         if (menuRoot && !menuRoot.contains(target)) openReadMenuId = null;
       }
     };
+    const onWindowFocus = () => {
+      refreshLocalToday();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        refreshLocalToday();
+      }
+    };
+    refreshLocalToday();
     window.addEventListener("popstate", onPopState);
     window.addEventListener("keydown", onKeydown);
+    window.addEventListener("focus", onWindowFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     document.addEventListener("pointerdown", onPointerDown);
     const context = (
       document as Document & {
@@ -3142,6 +3260,8 @@
       telemetry.destroy();
       window.removeEventListener("popstate", onPopState);
       window.removeEventListener("keydown", onKeydown);
+      window.removeEventListener("focus", onWindowFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       document.removeEventListener("pointerdown", onPointerDown);
     };
   });
@@ -3900,17 +4020,28 @@
                           max={todayIsoDate}
                           value={readDateDrafts[item.id] ?? toDateInputValue(item.read_at)}
                           disabled={pendingReadDateIds.has(item.id)}
+                          onfocus={refreshLocalToday}
                           oninput={(event) =>
-                            (readDateDrafts = {
-                              ...readDateDrafts,
-                              [item.id]: (event.currentTarget as HTMLInputElement).value,
-                            })}
+                            handleReadDateInput(
+                              item.id,
+                              event.currentTarget as HTMLInputElement,
+                            )}
+                          onchange={(event) =>
+                            handleReadDateInput(
+                              item.id,
+                              event.currentTarget as HTMLInputElement,
+                            )}
                         />
                         <button
                           type="button"
                           class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
                           aria-label={`Save completion date for ${item.title}`}
-                          disabled={pendingReadDateIds.has(item.id)}
+                          disabled={isReadDateSaveDisabled({
+                            savedReadAt: item.read_at,
+                            draftValue: readDateDrafts[item.id],
+                            badInput: Boolean(readDateBadInputs[item.id]),
+                            pending: pendingReadDateIds.has(item.id),
+                          })}
                           onclick={() => void saveReadHistoryDate(item)}
                         >Save date</button>
                         {#if item.read_at}
@@ -3919,7 +4050,8 @@
                             class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
                             aria-label={`Clear completion date for ${item.title}`}
                             disabled={pendingReadDateIds.has(item.id)}
-                            onclick={() => void saveReadHistoryDate(item, null)}
+                            onclick={(event) =>
+                              void saveReadHistoryDate(item, null, event.currentTarget)}
                           >Clear date</button>
                         {/if}
                       </div>
@@ -5980,6 +6112,7 @@
             <input type="hidden" name="id" value={markReadBook.id} />
             <input type="hidden" name="rating" value={markReadRating || ""} />
             <input type="hidden" name="historical" value={markReadHistorical ? "1" : ""} />
+            <input type="hidden" name="timezone" value={browserTimeZone} />
 
             <div class="flex flex-wrap items-center gap-4 rounded-2xl border border-surface-200-800/80 bg-surface-950/5 p-3 sm:p-4">
               <div class="relative grid h-18 w-12 aspect-[2/3] shrink-0 place-items-center overflow-hidden rounded-xl border border-surface-200-800/80 bg-surface-900/40">
@@ -6038,6 +6171,7 @@
                   name="read_at"
                   max={todayIsoDate}
                   bind:value={markReadDate}
+                  onfocus={refreshLocalToday}
                   class="input min-h-10 w-auto min-w-[11rem] preset-tonal-surface"
                 />
                 {#if markReadDate}

@@ -1,5 +1,9 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { EngineError } from "#lib/server/engine.js";
+import {
+  CdpBrowserSession,
+  compileSvelteClientBundle,
+} from "../../lib/components/svelte-dom-test-harness";
 
 const { engineMock } = vi.hoisted(() => ({ engineMock: vi.fn() }));
 
@@ -277,5 +281,610 @@ describe("reading-history endpoints", () => {
     }
 
     expect(engineMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("validates PUT read_at against caller IANA timezone across UTC midnight", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-26T20:30:00Z"));
+    try {
+      engineMock.mockImplementation(async (_path: string, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          read_at: string | null;
+        };
+        return {
+          id: 15,
+          title: "Station Eleven",
+          author: "Emily St. John Mandel",
+          rating: 4,
+          read_at: parsed.read_at,
+          source: "manual",
+          created_at: "2026-11-26T20:30:00Z",
+          job_id: "job-tz",
+        };
+      });
+
+      for (const tz of ["Asia/Tokyo", "Pacific/Auckland"]) {
+        const okRes = await PUT({
+          params: { id: "15" },
+          request: new Request("http://bookward.test/api/reading-history/15", {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ read_at: "2026-11-27", timezone: tz }),
+          }),
+        } as never);
+        expect(okRes.status).toBe(200);
+        expect(engineMock).toHaveBeenLastCalledWith("/api/reading-history/15", {
+          method: "PUT",
+          body: JSON.stringify({ read_at: "2026-11-27", timezone: tz }),
+        });
+      }
+
+      const laFutureRes = await PUT({
+        params: { id: "15" },
+        request: new Request("http://bookward.test/api/reading-history/15", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            read_at: "2026-11-27",
+            timezone: "America/Los_Angeles",
+          }),
+        }),
+      } as never);
+      expect(laFutureRes.status).toBe(400);
+
+      const tomorrowRes = await PUT({
+        params: { id: "15" },
+        request: new Request("http://bookward.test/api/reading-history/15", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            read_at: "2026-11-28",
+            timezone: "Pacific/Auckland",
+          }),
+        }),
+      } as never);
+      expect(tomorrowRes.status).toBe(400);
+      expect(engineMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("+page.svelte reading history dates & recent reads integration (Chromium CDP)", () => {
+  let session: CdpBrowserSession;
+
+  beforeAll(async () => {
+    const bundle = await compileSvelteClientBundle({
+      entryFile: "virtual-page-dates-entry.ts",
+      files: {
+        "virtual-page-dates-entry.ts": `
+          import { mount, flushSync } from 'svelte';
+          import ReaderPage from './src/routes/+page.svelte';
+
+          const RealDate = Date;
+          let fakeNowMs = RealDate.parse('2026-11-27T07:55:00Z'); // 2026-11-26 23:55 PST
+          class MockDate extends RealDate {
+            constructor(...args) {
+              if (args.length === 0) {
+                super(fakeNowMs);
+              } else {
+                // @ts-ignore
+                super(...args);
+              }
+            }
+            static now() {
+              return fakeNowMs;
+            }
+          }
+          // @ts-ignore
+          window.Date = MockDate;
+          // @ts-ignore
+          window.__setFakeNow = (iso) => {
+            fakeNowMs = RealDate.parse(iso);
+          };
+
+          const discoverBooks = [
+            {
+              id: 101,
+              title: 'The Left Hand of Darkness',
+              author: 'Ursula K. Le Guin',
+              synopsis: 'An envoy visits Winter.',
+              cover_url: '',
+              source_url: '',
+              published_on: '1969-03-01',
+              published_kind: 'published',
+              genres: ['Science Fiction'],
+              score: 91,
+              metadata_confidence: 0.95,
+              reason: 'Speculative anthropology.',
+              status: 'recommended',
+              source: 'Bookward Curated',
+              recommendation_run_id: 'run-1',
+            },
+          ];
+
+          const readingItems = [
+            {
+              id: 301,
+              title: 'Station Eleven',
+              author: 'Emily St. John Mandel',
+              rating: 4,
+              read_at: '2026-10-01',
+              source: 'manual',
+              created_at: '2026-10-01T12:00:00Z',
+              rank_score: 92,
+              algorithm_score: 88.5,
+              algorithm_explanation: ['Initial affinity'],
+              metadata_confidence: 0.95,
+            },
+            {
+              id: 302,
+              title: 'Piranesi',
+              author: 'Susanna Clarke',
+              rating: 5,
+              read_at: '2026-05-10',
+              source: 'manual',
+              created_at: '2026-05-10T12:00:00Z',
+              rank_score: 85,
+              algorithm_score: 84.0,
+              algorithm_explanation: ['Atmospheric mystery'],
+              metadata_confidence: 0.9,
+            },
+          ];
+
+          // @ts-ignore
+          window.__putCalls = [];
+          // @ts-ignore
+          window.__nextPutMode = 'immediate';
+          // @ts-ignore
+          window.__rejectPendingPut = null;
+
+          window.fetch = async (input, init) => {
+            const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+            const parsed = new URL(rawUrl, 'http://bookward.test');
+            const method = (init?.method ?? 'GET').toUpperCase();
+
+            if (parsed.pathname === '/api/reading-history' && method === 'GET') {
+              return new Response(JSON.stringify({ items: readingItems }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              });
+            }
+            if (parsed.pathname === '/api/reading-history/scores') {
+              return new Response(
+                JSON.stringify({
+                  scores: [
+                    {
+                      id: 301,
+                      algorithm_score: 96.2,
+                      algorithm_explanation: ['Refreshed background score'],
+                    },
+                    {
+                      id: 302,
+                      algorithm_score: 84.0,
+                      algorithm_explanation: ['Atmospheric mystery'],
+                    },
+                  ],
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            }
+            if (parsed.pathname.startsWith('/api/reading-history/') && method === 'PUT') {
+              const id = Number(parsed.pathname.split('/').pop());
+              const body = JSON.parse(String(init?.body ?? '{}'));
+              // @ts-ignore
+              window.__putCalls.push({ id, body });
+
+              if ('rating' in body) {
+                const target = readingItems.find((entry) => entry.id === id);
+                return new Response(
+                  JSON.stringify({
+                    item: { ...target, rating: body.rating },
+                    job_id: null,
+                  }),
+                  { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+              }
+
+              // @ts-ignore
+              if (window.__nextPutMode === 'deferred-fail') {
+                return await new Promise((resolve) => {
+                  // @ts-ignore
+                  window.__rejectPendingPut = () => {
+                    resolve(
+                      new Response(JSON.stringify({ message: 'Simulated save failure' }), {
+                        status: 500,
+                        headers: { 'content-type': 'application/json' },
+                      }),
+                    );
+                  };
+                });
+              }
+
+              const target = readingItems.find((entry) => entry.id === id);
+              const nextSource = body.read_at === null ? 'manual_history' : 'manual';
+              return new Response(
+                JSON.stringify({
+                  item: {
+                    ...target,
+                    read_at: body.read_at,
+                    source: nextSource,
+                  },
+                  job_id: null,
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            }
+            return new Response(JSON.stringify({ items: discoverBooks, has_more: false }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          };
+
+          const data = {
+            user: {
+              id: 1,
+              username: 'reader',
+              display_name: 'Reader',
+              role: 'admin',
+              profile_id: 'legacy',
+              must_change_password: false,
+              auth_methods: ['password'],
+            },
+            recommendation_run_id: 'run-1',
+            books: discoverBooks,
+            recommendations_has_more: false,
+            recommendation_genres: ['Science Fiction'],
+            decisions: [],
+            decisions_has_more: false,
+            decision_genres: [],
+            history: readingItems.map((r) => ({
+              id: r.id,
+              title: r.title,
+              author: r.author,
+              rating: r.rating,
+              read_at: r.read_at,
+              source: r.source,
+              created_at: r.created_at,
+            })),
+            readCount: readingItems.length,
+            backupStatus: {
+              enabled: false,
+              interval_hours: 0,
+              retention_count: 0,
+              last_success_at: null,
+              last_error: null,
+              next_backup_at: null,
+              backups: [],
+            },
+            digestReview: { requested: false, ids: [], books: [] },
+            sources: [],
+            profile: {
+              goodreads_url: '',
+              goodreads_rss_last_sync_at: '',
+              goodreads_rss_last_status: '',
+              goodreads_rss_last_attempt_at: '',
+              goodreads_rss_last_error: '',
+              default_source_enabled: 1,
+              librar_url: '',
+              librar_connected: 0,
+              embedding_backend: 'local',
+              embedding_model: 'hashing-768',
+              embedding_url: '',
+              embedding_api_key_set: false,
+              librarr_url: '',
+              librarr_api_key_set: false,
+              librarr_media_type: 'ebook',
+              source_sync_interval_hours: 24,
+              digest: {
+                enabled: false,
+                channels: [],
+                day: 1,
+                time: '08:00',
+                timezone: 'UTC',
+                minimum_score: 75,
+                maximum_books: 5,
+                only_new: true,
+                app_url: 'http://bookward.test',
+                discord_webhook_set: false,
+                email_to: '',
+                email_from: '',
+                smtp_host: '',
+                smtp_port: 587,
+                smtp_security: 'starttls',
+                smtp_username_set: false,
+                smtp_password_set: false,
+                last_period: '',
+                last_delivery: null,
+              },
+              api_tokens: [],
+            },
+          };
+
+          mount(ReaderPage, {
+            target: document.getElementById('app')!,
+            props: { data, form: null },
+          });
+          // @ts-ignore
+          window.__flush = flushSync;
+        `,
+      },
+    });
+    session = await CdpBrowserSession.launch({ width: 1280, height: 900 });
+    await session.send("Emulation.setTimezoneOverride", {
+      timezoneId: "America/Los_Angeles",
+    });
+    await session.loadBundle(bundle);
+  }, 45_000);
+
+  afterAll(async () => {
+    await session?.close();
+  });
+
+  it("verifies calendar day rendering across timezones, Save date disabled/badInput states, midnight max refresh, Recent reads ordering, and field-scoped rollback", async () => {
+    // Navigate to History -> Read
+    await session.evaluate(`
+      (async () => {
+        const navBtn = [...document.querySelectorAll('header nav button')].find((b) =>
+          (b.textContent ?? '').includes('History'),
+        );
+        navBtn.click();
+        window.__flush();
+        const readTabBtn = [...document.querySelectorAll('section[aria-label="History filters"] button')].find((b) =>
+          (b.textContent ?? '').includes('Read'),
+        );
+        readTabBtn.click();
+        window.__flush();
+        await new Promise((r) => setTimeout(r, 50));
+        window.__flush();
+      })()
+    `);
+
+    // 1. Save date stays disabled when draft equals saved date and badInput is false.
+    const initialState = await session.evaluate<{
+      value: string;
+      max: string;
+      saveDisabled: boolean;
+    }>(`
+      (() => {
+        const input = document.getElementById('read-date-301');
+        input.focus();
+        window.__flush();
+        const saveBtn = document.querySelector('button[aria-label="Save completion date for Station Eleven"]');
+        return {
+          value: input.value,
+          max: input.max,
+          saveDisabled: saveBtn.disabled,
+        };
+      })()
+    `);
+    expect(initialState).toEqual({
+      value: "2026-10-01",
+      max: "2026-11-26",
+      saveDisabled: true,
+    });
+
+    // 2. Incomplete date input with validity.badInput === true enables Save date, announces validation error, and sends zero PUT requests.
+    await session.evaluate(`
+      (() => {
+        const input = document.getElementById('read-date-301');
+        input.focus();
+      })()
+    `);
+    // Clear the first date segment in Blink's <input type="date"> so validity.badInput becomes true
+    await session.send("Input.dispatchKeyEvent", {
+      type: "keyDown",
+      key: "Backspace",
+      code: "Backspace",
+      windowsVirtualKeyCode: 8,
+    });
+    await session.send("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      key: "Backspace",
+      code: "Backspace",
+      windowsVirtualKeyCode: 8,
+    });
+
+    const badInputResult = await session.evaluate<{
+      badInput: boolean;
+      saveDisabledBeforeClick: boolean;
+      putCount: number;
+      alertText: string;
+    }>(`
+      (() => {
+        window.__flush();
+        const input = document.getElementById('read-date-301');
+        const saveBtn = document.querySelector('button[aria-label="Save completion date for Station Eleven"]');
+        const saveDisabledBeforeClick = saveBtn.disabled;
+        saveBtn.click();
+        window.__flush();
+        const alertEl = document.querySelector('[role="alert"]');
+        return {
+          badInput: input.validity.badInput,
+          saveDisabledBeforeClick,
+          putCount: window.__putCalls.length,
+          alertText: (alertEl?.textContent ?? '').trim(),
+        };
+      })()
+    `);
+    expect(badInputResult.badInput).toBe(true);
+    expect(badInputResult.saveDisabledBeforeClick).toBe(false);
+    expect(badInputResult.putCount).toBe(0);
+    expect(badInputResult.alertText).toContain(
+      "Enter a valid completion date (YYYY-MM-DD).",
+    );
+
+    // 3. Saving 2026-11-26 renders "Nov 26, 2026" in Reading details under America/Los_Angeles, America/New_York, and UTC.
+    await session.evaluate(`
+      (async () => {
+        const input = document.getElementById('read-date-302');
+        input.value = '2026-11-26';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        window.__flush();
+        const saveBtn = document.querySelector('button[aria-label="Save completion date for Piranesi"]');
+        saveBtn.click();
+        await new Promise((r) => setTimeout(r, 50));
+        window.__flush();
+      })()
+    `);
+
+    for (const tz of ["America/Los_Angeles", "America/New_York", "UTC"]) {
+      await session.send("Emulation.setTimezoneOverride", { timezoneId: tz });
+      const renderedReadDate = await session.evaluate<string>(`
+        (() => {
+          // Toggle Reading details closed and open in the active timezone so formatHistoryDate runs under tz
+          const summary = document.querySelector('summary[aria-label="Reading details for Piranesi by Susanna Clarke"]');
+          const details = summary.closest('details');
+          if (details.open) {
+            summary.click();
+            window.__flush();
+          }
+          summary.click();
+          window.__flush();
+          const rows = [...details.querySelectorAll('dl > div')];
+          const readDateRow = rows.find((row) =>
+            (row.querySelector('dt')?.textContent ?? '').trim() === 'Read date',
+          );
+          return (readDateRow?.querySelector('dd')?.textContent ?? '').trim();
+        })()
+      `);
+      expect(renderedReadDate).toBe("Nov 26, 2026");
+    }
+
+    // Restore America/Los_Angeles and verify Recent reads in Settings reordered Piranesi (2026-11-26) ahead of Station Eleven (2026-10-01).
+    await session.send("Emulation.setTimezoneOverride", {
+      timezoneId: "America/Los_Angeles",
+    });
+    const recentTitlesAfterSave = await session.evaluate<string[]>(`
+      (() => {
+        const settingsBtn = [...document.querySelectorAll('header nav button')].find((b) =>
+          (b.textContent ?? '').includes('Settings'),
+        );
+        settingsBtn.click();
+        window.__flush();
+        const recentHeading = [...document.querySelectorAll('h2')].find((h) =>
+          (h.textContent ?? '').trim() === 'Recent reads',
+        );
+        const section = recentHeading.closest('section');
+        return [...section.querySelectorAll('span.font-medium')].map((el) =>
+          (el.textContent ?? '').trim(),
+        );
+      })()
+    `);
+    expect(recentTitlesAfterSave.slice(0, 2)).toEqual([
+      "Piranesi",
+      "Station Eleven",
+    ]);
+
+    // 4. Advance clock past local midnight in America/Los_Angeles (2026-11-27 00:10 PST = 2026-11-27T08:10:00Z)
+    // and verify focusing #read-date-301 and opening Mark Read update input.max to 2026-11-27.
+    const maxAfterMidnight = await session.evaluate<{
+      historyInputMax: string;
+      markReadInputMax: string;
+    }>(`
+      (() => {
+        window.__setFakeNow('2026-11-27T08:10:00Z');
+        const viewHistoryBtn = [...document.querySelectorAll('button')].find((b) =>
+          (b.textContent ?? '').includes('View full history'),
+        );
+        viewHistoryBtn.click();
+        window.__flush();
+        const historyInput = document.getElementById('read-date-302');
+        historyInput.dispatchEvent(new FocusEvent('focus'));
+        window.__flush();
+        const historyInputMax = historyInput.max;
+
+        const discoverBtn = [...document.querySelectorAll('header nav button')].find((b) =>
+          (b.textContent ?? '').includes('Discover'),
+        );
+        discoverBtn.click();
+        window.__flush();
+        const menuTrigger = document.querySelector('[data-read-menu-trigger="101"]');
+        menuTrigger.click();
+        window.__flush();
+        const markReadBtn = document.querySelector(
+          'button[aria-label="Mark Read: The Left Hand of Darkness by Ursula K. Le Guin"]',
+        );
+        markReadBtn.click();
+        window.__flush();
+        const markReadInput = document.getElementById('mark-read-date');
+        const markReadInputMax = markReadInput.max;
+        return { historyInputMax, markReadInputMax };
+      })()
+    `);
+    expect(maxAfterMidnight).toEqual({
+      historyInputMax: "2026-11-27",
+      markReadInputMax: "2026-11-27",
+    });
+
+    // 5. Failed date save rolls back only read_at/source while preserving concurrent rating and algorithm_score updates.
+    const rollbackState = await session.evaluate<{
+      readDateText: string;
+      scoreText: string;
+      fiveStarChecked: string | null;
+    }>(`
+      (async () => {
+        // Close Mark Read if open and navigate back to Read history
+        const cancelBtn = [...document.querySelectorAll('button')].find((b) =>
+          (b.textContent ?? '').trim() === 'Cancel',
+        );
+        if (cancelBtn) {
+          cancelBtn.click();
+          window.__flush();
+        }
+        const navBtn = [...document.querySelectorAll('header nav button')].find((b) =>
+          (b.textContent ?? '').includes('History'),
+        );
+        navBtn.click();
+        window.__flush();
+        const readTabBtn = [...document.querySelectorAll('section[aria-label="History filters"] button')].find((b) =>
+          (b.textContent ?? '').includes('Read'),
+        );
+        readTabBtn.click();
+        window.__flush();
+
+        // Start a deferred failing date save on Station Eleven (301)
+        window.__nextPutMode = 'deferred-fail';
+        const input = document.getElementById('read-date-301');
+        input.value = '2026-11-20';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        window.__flush();
+        const saveBtn = document.querySelector('button[aria-label="Save completion date for Station Eleven"]');
+        saveBtn.click();
+        window.__flush();
+
+        // Concurrently update rating to 5 stars while date PUT is in flight
+        const rate5Btn = document.querySelector('[data-rating-star="history-301-5"]');
+        rate5Btn.click();
+        await new Promise((r) => setTimeout(r, 30));
+        window.__flush();
+
+        // Fail the in-flight date PUT
+        window.__rejectPendingPut();
+        await new Promise((r) => setTimeout(r, 50));
+        window.__flush();
+
+        const summary = document.querySelector('summary[aria-label="Reading details for Station Eleven by Emily St. John Mandel"]');
+        const details = summary.closest('details');
+        if (!details.open) {
+          summary.click();
+          window.__flush();
+        }
+        const rows = [...details.querySelectorAll('dl > div')];
+        const readDateRow = rows.find((row) =>
+          (row.querySelector('dt')?.textContent ?? '').trim() === 'Read date',
+        );
+        const updatedRate5 = document.querySelector('[data-rating-star="history-301-5"]');
+        return {
+          readDateText: (readDateRow?.querySelector('dd')?.textContent ?? '').trim(),
+          scoreText: details.textContent ?? '',
+          fiveStarChecked: updatedRate5?.getAttribute('aria-checked') ?? null,
+        };
+      })()
+    `);
+    expect(rollbackState.readDateText).toBe("Oct 1, 2026");
+    expect(rollbackState.fiveStarChecked).toBe("true");
+    expect(rollbackState.scoreText).toContain("96.2 / 100");
   });
 });

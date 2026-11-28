@@ -1,6 +1,10 @@
 import { error as httpError, fail as kitFail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 import {
+  normalizeIanaTimeZone,
+  parseOptionalReadAtInput,
+} from "#lib/reading-history-dates.js";
+import {
   GOODREADS_CSV_LIMIT_MESSAGE,
   GOODREADS_CSV_MAX_BYTES,
   engine,
@@ -381,28 +385,9 @@ const optionalFormText = (data: FormData, key: string) => {
 };
 const parseReadAtDateInput = (
   raw: string,
-): { ok: true; value: string | undefined } | { ok: false; message: string } => {
-  const cleaned = raw.trim();
-  if (!cleaned) return { ok: true, value: undefined };
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleaned)) {
-    return { ok: false, message: "Enter a valid completion date (YYYY-MM-DD)." };
-  }
-  const [year, month, day] = cleaned.split("-").map(Number);
-  const parsed = new Date(Date.UTC(year, month - 1, day));
-  if (
-    Number.isNaN(parsed.valueOf()) ||
-    parsed.getUTCFullYear() !== year ||
-    parsed.getUTCMonth() + 1 !== month ||
-    parsed.getUTCDate() !== day
-  ) {
-    return { ok: false, message: "Enter a valid completion date (YYYY-MM-DD)." };
-  }
-  const todayUtc = new Date().toISOString().slice(0, 10);
-  if (cleaned > todayUtc) {
-    return { ok: false, message: "Completion date cannot be in the future." };
-  }
-  return { ok: true, value: cleaned };
-};
+  timeZone?: string,
+): { ok: true; value: string | undefined } | { ok: false; message: string } =>
+  parseOptionalReadAtInput(raw, timeZone);
 const updateSourceLifecycle = async (
   rawId: FormDataEntryValue | null,
   rawLifecycle: FormDataEntryValue | null,
@@ -679,7 +664,11 @@ export const actions: Actions = {
     const historical = ["1", "true", "on"].includes(
       formText(data, "historical").toLowerCase(),
     );
-    const parsedReadAt = parseReadAtDateInput(formText(data, "read_at"));
+    const callerTimezone = normalizeIanaTimeZone(formText(data, "timezone"));
+    const parsedReadAt = parseReadAtDateInput(
+      formText(data, "read_at"),
+      callerTimezone,
+    );
     if (
       !id.success ||
       (rating !== undefined && (!Number.isInteger(rating) || rating < 1 || rating > 5))
@@ -695,7 +684,12 @@ export const actions: Actions = {
         body: JSON.stringify({
           ...(rating === undefined ? {} : { rating }),
           ...(historical ? { historical: true } : {}),
-          ...(parsedReadAt.value === undefined ? {} : { read_at: parsedReadAt.value }),
+          ...(parsedReadAt.value === undefined
+            ? {}
+            : {
+                read_at: parsedReadAt.value,
+                ...(callerTimezone ? { timezone: callerTimezone } : {}),
+              }),
         }),
       });
       if (historical) {

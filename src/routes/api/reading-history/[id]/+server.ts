@@ -1,5 +1,9 @@
 import type { RequestHandler } from "./$types";
 import {
+  normalizeIanaTimeZone,
+  parseReadAtUpdatePayload,
+} from "#lib/reading-history-dates.js";
+import {
   RATING_VALIDATION_MESSAGE,
   parseReadingHistoryId,
   parseWholeStarRating,
@@ -16,40 +20,6 @@ type ReadingHistoryRatingResponse = {
   created_at: string;
   job_id: string | null;
 };
-
-const READ_DATE_VALIDATION_MESSAGE =
-  "Enter a valid completion date (YYYY-MM-DD), or null to clear.";
-
-function parseReadAtUpdate(raw: unknown): { ok: true; value: string | null } | { ok: false; message: string } {
-  if (raw === null) {
-    return { ok: true, value: null };
-  }
-  if (typeof raw !== "string") {
-    return { ok: false, message: READ_DATE_VALIDATION_MESSAGE };
-  }
-  const cleaned = raw.trim();
-  if (!cleaned) {
-    return { ok: false, message: READ_DATE_VALIDATION_MESSAGE };
-  }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleaned)) {
-    return { ok: false, message: READ_DATE_VALIDATION_MESSAGE };
-  }
-  const [year, month, day] = cleaned.split("-").map(Number);
-  const parsed = new Date(Date.UTC(year, month - 1, day));
-  if (
-    Number.isNaN(parsed.valueOf()) ||
-    parsed.getUTCFullYear() !== year ||
-    parsed.getUTCMonth() + 1 !== month ||
-    parsed.getUTCDate() !== day
-  ) {
-    return { ok: false, message: READ_DATE_VALIDATION_MESSAGE };
-  }
-  const todayUtc = new Date().toISOString().slice(0, 10);
-  if (cleaned > todayUtc) {
-    return { ok: false, message: "Completion date cannot be in the future." };
-  }
-  return { ok: true, value: cleaned };
-}
 
 const updateErrorMessage = (error: unknown) =>
   error instanceof Error ? error.message : "Reading history could not be saved.";
@@ -77,7 +47,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     return Response.json({ message: RATING_VALIDATION_MESSAGE }, { status: 400 });
   }
 
-  const payload: { rating?: number | null; read_at?: string | null } = {};
+  const payload: { rating?: number | null; read_at?: string | null; timezone?: string } = {};
   if (hasRating) {
     const parsedRating = parseWholeStarRating(record.rating);
     if (!parsedRating.ok) {
@@ -86,11 +56,15 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     payload.rating = parsedRating.value;
   }
   if (hasReadAt) {
-    const parsedReadAt = parseReadAtUpdate(record.read_at);
+    const callerTimezone = normalizeIanaTimeZone(record.timezone);
+    const parsedReadAt = parseReadAtUpdatePayload(record.read_at, callerTimezone);
     if (!parsedReadAt.ok) {
       return Response.json({ message: parsedReadAt.message }, { status: 400 });
     }
     payload.read_at = parsedReadAt.value;
+    if (callerTimezone && parsedReadAt.value !== null) {
+      payload.timezone = callerTimezone;
+    }
   }
 
   try {

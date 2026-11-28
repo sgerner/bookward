@@ -13,9 +13,10 @@ import uuid
 import weakref
 from collections import OrderedDict
 from collections.abc import Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from contextlib import asynccontextmanager
 import httpx
 import numpy as np
@@ -2274,6 +2275,7 @@ class MarkReadIn(BaseModel):
     rating: int | None = Field(default=None, ge=1, le=5)
     historical: bool = False
     read_at: str | None = Field(default=None, max_length=64)
+    timezone: str | None = Field(default=None, max_length=64)
     session_id: str | None = Field(
         default=None,
         min_length=8,
@@ -2285,6 +2287,7 @@ class MarkReadIn(BaseModel):
 class ReadingHistoryRatingIn(BaseModel):
     rating: int | None = None
     read_at: str | None = Field(default=None, max_length=64)
+    timezone: str | None = Field(default=None, max_length=64)
 
     @field_validator("rating", mode="before")
     @classmethod
@@ -3010,7 +3013,37 @@ READS_RECENT_ORDER_SQL = (
 )
 
 
-def _normalize_read_at_input(raw_value: str | None) -> str | None:
+_IANA_TIMEZONE_RE = re.compile(r"^[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)*$")
+_MAX_LOCAL_DATE_TZ = timezone(timedelta(hours=14))
+
+
+def _max_allowed_read_day(
+    timezone_name: str | None = None,
+    *,
+    now_utc: datetime | None = None,
+) -> date:
+    current_utc = now_utc or datetime.now(timezone.utc)
+    if timezone_name:
+        cleaned_tz = timezone_name.strip()
+        if (
+            cleaned_tz
+            and len(cleaned_tz) <= 64
+            and ".." not in cleaned_tz
+            and _IANA_TIMEZONE_RE.match(cleaned_tz)
+        ):
+            try:
+                return current_utc.astimezone(ZoneInfo(cleaned_tz)).date()
+            except (ZoneInfoNotFoundError, ValueError, OSError):
+                pass
+    return current_utc.astimezone(_MAX_LOCAL_DATE_TZ).date()
+
+
+def _normalize_read_at_input(
+    raw_value: str | None,
+    timezone_name: str | None = None,
+    *,
+    now_utc: datetime | None = None,
+) -> str | None:
     if raw_value is None:
         return None
     cleaned = raw_value.strip()
@@ -3019,12 +3052,13 @@ def _normalize_read_at_input(raw_value: str | None) -> str | None:
     parsed_day = read_day(cleaned)
     if parsed_day is None:
         raise HTTPException(400, "Enter a valid completion date (YYYY-MM-DD)")
-    now_utc = datetime.now(timezone.utc)
-    if parsed_day > now_utc.date():
+    current_utc = now_utc or datetime.now(timezone.utc)
+    max_day = _max_allowed_read_day(timezone_name, now_utc=current_utc)
+    if parsed_day > max_day:
         raise HTTPException(400, "Completion date cannot be in the future")
     parsed_dt, day_precision = _read_time(cleaned)
     if parsed_dt is not None and not day_precision:
-        if parsed_dt > now_utc + timedelta(minutes=5):
+        if parsed_dt > current_utc + timedelta(minutes=5):
             raise HTTPException(400, "Completion date cannot be in the future")
         return parsed_dt.isoformat()
     return parsed_day.isoformat()
@@ -3219,6 +3253,22 @@ def reading_history():
     return items
 
 
+def _has_non_historical_manual_read_event(con, read_id: int) -> bool:
+    rows = con.execute(
+        "SELECT metadata FROM recommendation_events "
+        "WHERE event_type='read' AND event_key GLOB ? "
+        "ORDER BY id ASC",
+        (f"manual-read:[0-9]*:{int(read_id):08d}",),
+    ).fetchall()
+    if not rows:
+        return False
+    try:
+        meta = json.loads(rows[0]["metadata"] or "{}")
+    except (TypeError, ValueError):
+        meta = {}
+    return not (isinstance(meta, dict) and meta.get("historical") is True)
+
+
 @app.put("/api/reading-history/{read_id}")
 def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn):
     """Set, change, or clear rating and/or completion date on an existing read entry."""
@@ -3227,7 +3277,9 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
     rating_updated = "rating" in payload.model_fields_set
     read_at_updated = "read_at" in payload.model_fields_set
     normalized_read_at = (
-        _normalize_read_at_input(payload.read_at) if read_at_updated else None
+        _normalize_read_at_input(payload.read_at, payload.timezone)
+        if read_at_updated
+        else None
     )
     with transaction() as con:
         existing = con.execute(
@@ -3238,28 +3290,42 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             raise HTTPException(404, "Read entry not found")
         new_rating = payload.rating if rating_updated else existing["rating"]
         new_read_at = normalized_read_at if read_at_updated else existing["read_at"]
-        new_source = str(existing["source"] or "manual")
-        if read_at_updated and new_read_at is None and new_source == "manual":
+        read_at_changed = read_at_updated and new_read_at != existing["read_at"]
+        existing_source = str(existing["source"] or "manual")
+        new_source = existing_source
+        if read_at_changed and new_read_at is None and new_source == "manual":
             new_source = "manual_history"
-        con.execute(
-            "UPDATE reads SET rating=?, read_at=?, source=? WHERE id=?",
-            (new_rating, new_read_at, new_source, read_id),
-        )
-        updated = dict(
+        elif (
+            read_at_updated
+            and new_read_at is not None
+            and new_source == "manual_history"
+            and _has_non_historical_manual_read_event(con, read_id)
+        ):
+            new_source = "manual"
+        source_changed = new_source != existing_source
+        did_mutate = rating_updated or read_at_changed or source_changed
+        if did_mutate:
             con.execute(
-                "SELECT * FROM reads WHERE id=?",
-                (read_id,),
-            ).fetchone()
-        )
-        try:
-            reconcile_read_outcomes_in_connection(
-                con,
-                updated,
-                read_at_updated=read_at_updated,
+                "UPDATE reads SET rating=?, read_at=?, source=? WHERE id=?",
+                (new_rating, new_read_at, new_source, read_id),
             )
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-    job_id = enqueue_followup_job("score")
+            updated = dict(
+                con.execute(
+                    "SELECT * FROM reads WHERE id=?",
+                    (read_id,),
+                ).fetchone()
+            )
+            try:
+                reconcile_read_outcomes_in_connection(
+                    con,
+                    updated,
+                    read_at_updated=read_at_changed or source_changed,
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        else:
+            updated = dict(existing)
+    job_id = enqueue_followup_job("score") if did_mutate else None
     raw_rating = updated.get("rating")
     normalized_rating = (
         int(raw_rating)
@@ -3844,6 +3910,14 @@ def _mark_candidate_read_in_connection(
         target_source = str(existing["source"] or "manual")
         if read_at_provided and target_read_at is None and target_source == "manual":
             target_source = "manual_history"
+        elif (
+            read_at_provided
+            and target_read_at is not None
+            and not historical
+            and target_source == "manual_history"
+            and _has_non_historical_manual_read_event(con, int(existing["id"]))
+        ):
+            target_source = "manual"
         target_isbn = existing["isbn"] or (isbn13 or None)
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, isbn=?, source=? WHERE id=?",
@@ -4169,7 +4243,7 @@ def undo_feedback(candidate_id: int, payload: UndoFeedbackIn):
 @app.post("/api/recommendations/{candidate_id}/read")
 def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
     normalized_read_at = (
-        _normalize_read_at_input(payload.read_at)
+        _normalize_read_at_input(payload.read_at, payload.timezone)
         if "read_at" in payload.model_fields_set
         else None
     )
