@@ -1,8 +1,7 @@
 import numpy as np
 import pytest
 
-from afterword_engine.ranking import _read_day, rank_candidates
-from afterword_engine.scoring import _normalized_vectors
+from afterword_engine.ranking import _read_day, normalized_vector_matrix, rank_candidates
 from afterword_engine.embeddings import cosine
 
 
@@ -64,15 +63,15 @@ def test_large_finite_vectors_keep_direction_during_normalization():
         [[1e300, 0]],
     )
     assert ranked[0]["score"] == 97.0
-    np.testing.assert_allclose(_normalized_vectors([[1e300, 0]]), [[1, 0]])
+    np.testing.assert_allclose(normalized_vector_matrix([[1e300, 0]]), [[1, 0]])
     assert cosine([1e300, 0], [1e300, 0]) == 1.0
 
 
 def test_scoring_normalization_rejects_nonfinite_and_ragged_vectors():
     with pytest.raises(ValueError, match="finite"):
-        _normalized_vectors([[np.inf, 0]])
+        normalized_vector_matrix([[np.inf, 0]])
     with pytest.raises(ValueError, match="numeric rows"):
-        _normalized_vectors([[1, 0], [1]])
+        normalized_vector_matrix([[1, 0], [1]])
 
 
 def test_formula_parity_no_negative_neighbors_and_zero_vectors_stay_finite():
