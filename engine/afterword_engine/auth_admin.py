@@ -1,12 +1,28 @@
-"""Operator commands for identity-registry disaster recovery."""
+"""Operator commands for identity-registry and restore-journal disaster recovery."""
 
 import argparse
-from .backups import AUTH_BACKUP_ID, auth_backup_directory, restore_auth_backup
-from .profiles import auth_path, unlock_all_accounts, unlock_username
+import logging
+from .backups import (
+    AUTH_BACKUP_ID,
+    auth_backup_directory,
+    clear_interrupted_restore_journal,
+    restore_auth_backup,
+)
+from .profiles import (
+    auth_path,
+    profile_ids,
+    profiles_journal_summary,
+    unlock_all_accounts,
+    unlock_username,
+)
+from .database import is_profile_tombstoned
+from .tenancy import ProfileDeletedError, profile_scope
+
+LOGGER = logging.getLogger(__name__)
 
 
 def main(argv: list[str] | None = None):
-    parser = argparse.ArgumentParser(description="Bookward account-registry recovery")
+    parser = argparse.ArgumentParser(description="Bookward account-registry and restore-journal recovery")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list", help="List identity-registry snapshots")
     unlock = commands.add_parser(
@@ -33,6 +49,31 @@ def main(argv: list[str] | None = None):
     restore = commands.add_parser("restore", help="Restore a snapshot and revoke every session and API token")
     restore.add_argument("snapshot_id")
     restore.add_argument("--confirm", action="store_true", help="Confirm this operator recovery")
+    fenced = commands.add_parser(
+        "fenced",
+        aliases=["journals", "list-fenced"],
+        help="List profiles fenced by an interrupted restore journal",
+    )
+    fenced.add_argument(
+        "--all",
+        action="store_true",
+        dest="show_all",
+        help="Show restore-journal status for all profiles, including unfenced ones",
+    )
+    clear_journal = commands.add_parser(
+        "clear-journal",
+        aliases=["clear-restore-journal"],
+        help="Clear a profile restore journal without rolling back the database",
+    )
+    clear_journal.add_argument(
+        "profile_id",
+        help="Profile ID to unfence (for example 'legacy' or a user profile ID)",
+    )
+    clear_journal.add_argument(
+        "--confirm",
+        action="store_true",
+        help="Confirm clearing the restore journal without automatic rollback",
+    )
     args = parser.parse_args(argv)
     if args.command == "list":
         directory = auth_backup_directory()
@@ -63,6 +104,53 @@ def main(argv: list[str] | None = None):
             f"Unlocked account {result['username']}{scope_note} "
             f"(cleared {result['cleared_attempts']} failed sign-in attempts)."
         )
+        return
+    if args.command in {"fenced", "journals", "list-fenced"}:
+        entries = profiles_journal_summary()
+        visible = entries if args.show_all else [item for item in entries if item["has_restore_journal"]]
+        if not visible:
+            print("No fenced profiles.")
+            return
+        for item in visible:
+            owner = item["username"] or "-"
+            journal_state = "fenced" if item["has_restore_journal"] else "clear"
+            print(
+                f"{item['profile_id']}\tstatus={item['profile_status']}\taccount={owner}\t{journal_state}"
+            )
+        return
+    if args.command in {"clear-journal", "clear-restore-journal"}:
+        target_profile = args.profile_id.strip()
+        known_profiles = {"legacy"}
+        if auth_path().is_file():
+            known_profiles.update(profile_ids(active_only=False))
+        if target_profile not in known_profiles:
+            if target_profile != "legacy" and is_profile_tombstoned(target_profile):
+                parser.error("Account deletion is incomplete; retry deleting this account")
+            parser.error(f"Profile not found: {target_profile}")
+        if not args.confirm:
+            parser.error(
+                "Clearing a restore journal skips automatic rollback and leaves the current profile database in place; pass --confirm to proceed"
+            )
+        try:
+            with profile_scope(target_profile):
+                cleared = clear_interrupted_restore_journal()
+        except ProfileDeletedError as exc:
+            parser.error(str(exc))
+        except ValueError as exc:
+            parser.error(str(exc))
+        safe_profile = target_profile.replace("\r", "").replace("\n", "")
+        LOGGER.warning(
+            "Operator cleared restore journal without automatic rollback actor=cli profile_id=%s cleared=%s",
+            safe_profile,
+            cleared,
+        )
+        if cleared:
+            print(
+                f"Cleared restore journal for profile {target_profile}. "
+                "Warning: automatic rollback was skipped and current database files remain in place."
+            )
+        else:
+            print(f"No restore journal found for profile {target_profile}.")
         return
     if not args.confirm:
         parser.error("Restoring replaces the account registry; pass --confirm after stopping the engine")

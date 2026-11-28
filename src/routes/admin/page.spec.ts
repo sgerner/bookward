@@ -80,4 +80,67 @@ describe('admin page SSR', () => {
 		expect(body).toContain('Type Casey SSO to confirm.');
 		expect(body).toContain('Type oidc:legacy-reader to confirm.');
 	});
+
+	it('renders Restore fenced warning badges and confirmed Clear restore journal controls for fenced accounts and unattached profiles', () => {
+		const { body } = render(AdminPage, {
+			props: {
+				data: {
+					theme: DEFAULT_THEME,
+					mode: DEFAULT_MODE,
+					themeCss: null,
+					themeColor: getThemeColor(DEFAULT_THEME, 'dark'),
+					user: {
+						id: 'admin-2',
+						profile_id: 'profile-admin-2',
+						username: 'second-admin',
+						has_local_username: true,
+						display_name: 'Second Admin',
+						role: 'admin',
+						must_change_password: false
+					},
+					current_user_id: 'admin-2',
+					accounts: [
+						{
+							id: 'admin-2',
+							profile_id: 'profile-admin-2',
+							username: 'second-admin',
+							has_local_username: true,
+							display_name: 'Second Admin',
+							role: 'admin',
+							status: 'active',
+							has_restore_journal: false
+						},
+						{
+							id: 'fenced-user',
+							profile_id: 'profile-fenced',
+							username: 'fenced-reader',
+							has_local_username: true,
+							display_name: 'Fenced Reader',
+							role: 'user',
+							status: 'disabled',
+							has_restore_journal: true
+						}
+					],
+					unattached_fenced_profiles: [
+						{
+							profile_id: 'legacy',
+							profile_status: 'disabled',
+							has_restore_journal: true
+						}
+					],
+					identityBackup: null,
+					password_enabled: true
+				},
+				form: null
+			}
+		});
+
+		expect(body).toContain('Restore fenced');
+		expect(body).toContain('aria-label="Clear restore journal for Fenced Reader"');
+		expect(body).toContain('aria-label="Clear restore journal for profile legacy"');
+		expect(body).toContain('action="?/clearRestoreJournal"');
+		expect(body).toContain('Type CLEAR to confirm.');
+		expect(body).toContain('skips automatic rollback');
+		expect(body).not.toContain('aria-label="Clear restore journal for Second Admin"');
+	});
 });

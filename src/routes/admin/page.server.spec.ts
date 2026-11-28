@@ -512,4 +512,96 @@ describe('admin page load and actions', () => {
 			message: 'Unlocked SSO Reader (3 failed sign-in attempts cleared).'
 		});
 	});
+
+	it('loads restore journal flags and validates confirmation before clearing a profile restore journal', async () => {
+		engine
+			.mockResolvedValueOnce({
+				accounts: [
+					{
+						id: 'admin-1',
+						profile_id: 'legacy',
+						username: 'owner',
+						has_restore_journal: false
+					},
+					{
+						id: 'reader-2',
+						profile_id: 'prof-2',
+						username: 'reader',
+						has_restore_journal: true
+					}
+				],
+				unattached_fenced_profiles: [
+					{
+						profile_id: 'legacy',
+						profile_status: 'disabled',
+						has_restore_journal: true
+					}
+				]
+			})
+			.mockResolvedValueOnce(null)
+			.mockResolvedValueOnce({ password_enabled: true });
+
+		const loaded = await load({
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } }
+		} as never);
+		expect(loaded).toMatchObject({
+			accounts: [
+				{ id: 'admin-1', has_restore_journal: false },
+				{ id: 'reader-2', has_restore_journal: true }
+			],
+			unattached_fenced_profiles: [
+				{
+					profile_id: 'legacy',
+					profile_status: 'disabled',
+					has_restore_journal: true
+				}
+			]
+		});
+
+		engine.mockReset();
+
+		// Missing CLEAR confirmation fails closed with row-scoped fieldErrors.
+		const unconfirmed = new FormData();
+		unconfirmed.set('account_id', 'reader-2');
+		unconfirmed.set('profile_id', 'prof-2');
+		unconfirmed.set('confirm', 'wrong');
+		const failedConfirm = await actions.clearRestoreJournal!({
+			request: new Request('https://bookward.test/admin?/clearRestoreJournal', {
+				method: 'POST',
+				body: unconfirmed
+			})
+		} as never);
+		expect(failedConfirm).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'clearRestoreJournal-reader-2',
+				error: true,
+				fieldErrors: {
+					confirm: 'Type CLEAR to confirm clearing the restore journal.'
+				}
+			}
+		});
+		expect(engine).not.toHaveBeenCalled();
+
+		// Valid CLEAR confirmation deletes the profile restore journal.
+		engine.mockResolvedValueOnce({ cleared: true, profile_id: 'prof-2' });
+		const confirmed = new FormData();
+		confirmed.set('account_id', 'reader-2');
+		confirmed.set('profile_id', 'prof-2');
+		confirmed.set('confirm', 'CLEAR');
+		const cleared = await actions.clearRestoreJournal!({
+			request: new Request('https://bookward.test/admin?/clearRestoreJournal', {
+				method: 'POST',
+				body: confirmed
+			})
+		} as never);
+		expect(engine).toHaveBeenCalledWith('/admin/profiles/prof-2/restore-journal', {
+			method: 'DELETE'
+		});
+		expect(cleared).toEqual({
+			formId: 'clearRestoreJournal-reader-2',
+			message:
+				'Restore journal cleared. Automatic rollback was skipped and current database files remain in place.'
+		});
+	});
 });

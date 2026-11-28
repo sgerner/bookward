@@ -139,4 +139,90 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain("Your shortlist.");
     expect(body).toContain('aria-label="Search shortlist"');
   });
+
+  it("forces Settings recovery mode on /, disables library views and non-recovery actions, and renders available snapshots", () => {
+    const fenceDetail =
+      "Profile database is unavailable because an interrupted restore has not been recovered. Restore a valid backup or ask an administrator to clear the restore journal.";
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+
+    const fencedData = {
+      ...createPageData(),
+      restoreFenced: true,
+      restoreFenceDetail: fenceDetail,
+      backupStatus: {
+        ...createPageData().backupStatus,
+        last_error: "That backup is no longer available.",
+        backups: [
+          {
+            id: "bookward-20261128T120000Z-a1b2c3d4",
+            created_at: "2026-11-28T12:00:00Z",
+            size_bytes: 65536,
+          },
+        ],
+      },
+    };
+
+    const { body } = render(Page, {
+      props: {
+        data: fencedData as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain('data-view="settings"');
+    expect(body).toContain("Recovery mode");
+    expect(body).toContain(fenceDetail);
+    expect(body).toContain("That backup is no longer available.");
+    expect(body).toContain("Restore selected backup");
+    expect(body).toContain('value="bookward-20261128T120000Z-a1b2c3d4"');
+    expect(body).toContain('data-recovery-locked="true"');
+    expect(body).not.toContain("Find your next favorite.");
+    expect(body).not.toContain('aria-label="Refresh recommendations"');
+    // Library nav buttons have disabled="" while Settings has aria-current="page" and no disabled="".
+    const primaryNavMatch = body.match(
+      /<nav[^>]*aria-label="Primary navigation"[^>]*>([\s\S]*?)<\/nav>/,
+    );
+    expect(primaryNavMatch).not.toBeNull();
+    const navButtons = primaryNavMatch![1]!.split("<button").slice(1);
+    expect(navButtons).toHaveLength(5);
+    const settingsBtn = navButtons.find((chunk) => chunk.includes("<span>Settings</span>"));
+    const discoverBtn = navButtons.find((chunk) => chunk.includes("<span>Discover</span>"));
+    const shortlistBtn = navButtons.find((chunk) => chunk.includes("<span>Shortlist</span>"));
+    expect(discoverBtn).toContain('disabled=""');
+    expect(shortlistBtn).toContain('disabled=""');
+    expect(settingsBtn).toContain('aria-current="page"');
+    expect(settingsBtn).not.toContain('disabled=""');
+  });
+
+  it("explains the interrupted restore and directs readers to an administrator when zero valid snapshots exist", () => {
+    const fenceDetail =
+      "Profile database is unavailable because an interrupted restore has not been recovered. Restore a valid backup or ask an administrator to clear the restore journal.";
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const fencedEmptyData = {
+      ...createPageData(),
+      restoreFenced: true,
+      restoreFenceDetail: fenceDetail,
+      backupStatus: {
+        ...createPageData().backupStatus,
+        last_error: fenceDetail,
+        backups: [],
+      },
+    };
+
+    const { body } = render(Page, {
+      props: {
+        data: fencedEmptyData as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain(fenceDetail);
+    expect(body).toContain(
+      "No valid backup snapshots are available after the interrupted restore. Ask an administrator to clear the restore journal",
+    );
+    expect(body).not.toContain("Create a backup before using restore.");
+  });
 });

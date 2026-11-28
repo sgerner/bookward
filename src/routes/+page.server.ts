@@ -1,12 +1,17 @@
 import { error as httpError, fail as kitFail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 import {
+  EngineError,
   GOODREADS_CSV_LIMIT_MESSAGE,
   GOODREADS_CSV_MAX_BYTES,
   engine,
   engineStatus,
   isPayloadTooLarge,
 } from "#lib/server/engine.js";
+import {
+  RESTORE_FENCE_DETAIL,
+  isRestoreFenceMessage,
+} from "#lib/restore-fence.js";
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
 
@@ -247,7 +252,90 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   let overview: Overview;
   try {
     overview = await overviewRequest;
-  } catch {
+  } catch (error) {
+    if (
+      error instanceof EngineError &&
+      error.status === 503 &&
+      isRestoreFenceMessage(error.message)
+    ) {
+      const [backupStatus] = await Promise.all([
+        backupStatusRequest,
+        catalogQualityRequest,
+        digestReviewRequest,
+      ]);
+      const defaultDigest: DigestSettings = {
+        enabled: false,
+        channels: [],
+        day: 1,
+        time: "09:00",
+        timezone: "UTC",
+        minimum_score: 70,
+        maximum_books: 5,
+        only_new: true,
+        app_url: url.origin,
+        discord_webhook_set: false,
+        email_to: "",
+        email_from: "",
+        smtp_host: "",
+        smtp_port: 587,
+        smtp_security: "starttls",
+        smtp_username_set: false,
+        smtp_password_set: false,
+        last_period: "",
+        last_delivery: null,
+      };
+      return {
+        user: locals.user,
+        restoreFenced: true,
+        restoreFenceDetail: RESTORE_FENCE_DETAIL,
+        recommendation_run_id: "",
+        books: [],
+        recommendations_has_more: false,
+        recommendation_genres: [],
+        decisions: [],
+        decisions_has_more: false,
+        decision_genres: [],
+        history: [],
+        readCount: 0,
+        backupStatus,
+        catalogQuality: normalizeCatalogQuality(null),
+        digestReview: {
+          requested: false,
+          ids: [],
+          books: [],
+        },
+        sources: [],
+        profile: {
+          goodreads_url: "",
+          goodreads_rss_last_sync_at: "",
+          goodreads_rss_last_status: "",
+          goodreads_rss_last_attempt_at: "",
+          goodreads_rss_last_error: "",
+          default_source_enabled: 1,
+          librar_url: "",
+          librar_connected: 0,
+          embedding_backend: "local",
+          embedding_model: "",
+          embedding_url: "",
+          embedding_api_key_set: false,
+          librarr_url: "",
+          librarr_api_key_set: false,
+          nyt_api_key_set: false,
+          librarr_media_type: "audiobook" as const,
+          google_books_api_key_set: false,
+          source_sync_interval_hours: 24,
+          digest: defaultDigest,
+          llm_rerank: {
+            enabled: false,
+            provider: "",
+            api_url: "",
+            model: "",
+            api_key_set: false,
+          },
+          api_tokens: [],
+        },
+      };
+    }
     throw httpError(503, "Bookward's recommendation engine is unavailable.");
   }
   const [backupStatus, rawCatalogQuality] = await Promise.all([
@@ -298,6 +386,8 @@ export const load: PageServerLoad = async ({ url, locals }) => {
     : distinctGenres(decisions);
   return {
     user: locals.user,
+    restoreFenced: false,
+    restoreFenceDetail: "",
     recommendation_run_id: runId,
     books,
     recommendations_has_more: overview.recommendations_has_more === true,
@@ -544,11 +634,21 @@ export const actions: Actions = {
     if (formText(data, "confirm") !== "RESTORE")
       return fail(400, { message: 'Type RESTORE to confirm replacing the current database.' });
     try {
-      await engine(`/api/backups/${encodeURIComponent(id.data)}/restore`, {
+      const result = await engine<{
+        restored_backup?: string;
+        safety_backup?: { id?: string } | null;
+      }>(`/api/backups/${encodeURIComponent(id.data)}/restore`, {
         method: "POST",
         body: "{}",
       }, 10 * 60_000);
-      return { message: "Database restored. A safety backup of the previous database was created first." };
+      const recoveredWithoutSafetySnapshot =
+        Boolean(result?.restored_backup) &&
+        result?.safety_backup?.id === result?.restored_backup;
+      return {
+        message: recoveredWithoutSafetySnapshot
+          ? "Database restored from snapshot and recovery mode cleared."
+          : "Database restored. A safety backup of the previous database was created first.",
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }

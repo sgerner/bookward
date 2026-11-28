@@ -822,6 +822,15 @@ def _retry_after_from_attempt(tenth_attempt_raw: str, now_dt: datetime) -> tuple
     return retry_after, iso(unlock_at)
 
 
+def _safe_has_restore_journal(profile_id: str) -> bool:
+    from . import backups
+
+    try:
+        return backups.has_restore_journal(profile_id)
+    except ValueError:
+        return False
+
+
 def accounts_list():
     now_dt = utc_now()
     cutoff = iso(now_dt - LOGIN_LOCKOUT_WINDOW)
@@ -855,6 +864,7 @@ def accounts_list():
         item["recent_failed_attempts"] = total_recent
         item["locked_bucket_count"] = locked_count
         item["lockout_retry_after_seconds"] = max_retry_after
+        item["has_restore_journal"] = _safe_has_restore_journal(str(item["profile_id"]))
         result.append(item)
     return result
 
@@ -1840,3 +1850,57 @@ def profile_ids(active_only: bool = True) -> list[str]:
     with auth_connect() as con:
         where = "WHERE status='active'" if active_only else ""
         return [row[0] for row in con.execute(f"SELECT id FROM profiles {where} ORDER BY created_at,id")]
+
+
+def profiles_journal_summary() -> list[dict]:
+    from .database import is_profile_tombstoned
+
+    rows: list[dict] = []
+    seen_ids: set[str] = set()
+    if auth_path().is_file():
+        with auth_connect() as con:
+            query_rows = con.execute(
+                "SELECT p.id AS profile_id, p.display_name AS profile_display_name, p.status AS profile_status, "
+                "a.id AS account_id, a.username AS username, a.display_name AS account_display_name, a.status AS account_status "
+                "FROM profiles p LEFT JOIN accounts a ON a.profile_id = p.id "
+                "ORDER BY CASE WHEN p.id='legacy' THEN 0 ELSE 1 END, p.created_at, p.id"
+            ).fetchall()
+        for row in query_rows:
+            pid = str(row["profile_id"])
+            if pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+            if row["profile_status"] == "deleted":
+                continue
+            try:
+                if pid != "legacy" and is_profile_tombstoned(pid):
+                    continue
+            except ValueError:
+                pass
+            rows.append(
+                {
+                    "profile_id": pid,
+                    "profile_display_name": str(row["profile_display_name"] or ""),
+                    "profile_status": str(row["profile_status"] or "active"),
+                    "account_id": str(row["account_id"]) if row["account_id"] else None,
+                    "username": str(row["username"]) if row["username"] else None,
+                    "account_display_name": str(row["account_display_name"]) if row["account_display_name"] else None,
+                    "account_status": str(row["account_status"]) if row["account_status"] else None,
+                    "has_restore_journal": _safe_has_restore_journal(pid),
+                }
+            )
+    if "legacy" not in seen_ids:
+        rows.insert(
+            0,
+            {
+                "profile_id": "legacy",
+                "profile_display_name": "My profile",
+                "profile_status": "active",
+                "account_id": None,
+                "username": None,
+                "account_display_name": None,
+                "account_status": None,
+                "has_restore_journal": _safe_has_restore_journal("legacy"),
+            },
+        )
+    return rows

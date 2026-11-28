@@ -21,14 +21,19 @@
 
 	const accountsSectionError = $derived.by(() => {
 		if (!form?.error || !form.formId || form.formId === 'create') return undefined;
-		const renderedInRow = data.accounts.some(
-			(account) =>
-				form.formId === `setStatus-${account.id}` ||
-				form.formId === `unlock-${account.id}` ||
-				(account.id !== data.current_user_id &&
-					(form.formId === `resetPassword-${account.id}` ||
-						form.formId === `deleteAccount-${account.id}`))
-		);
+		const renderedInRow =
+			data.accounts.some(
+				(account) =>
+					form.formId === `setStatus-${account.id}` ||
+					form.formId === `unlock-${account.id}` ||
+					form.formId === `clearRestoreJournal-${account.id}` ||
+					(account.id !== data.current_user_id &&
+						(form.formId === `resetPassword-${account.id}` ||
+							form.formId === `deleteAccount-${account.id}`))
+			) ||
+			(data.unattached_fenced_profiles ?? []).some(
+				(profile) => form.formId === `clearRestoreJournal-profile-${profile.profile_id}`
+			);
 		if (renderedInRow) return undefined;
 		return typeof form.message === 'string' && form.message.trim() ? form.message.trim() : undefined;
 	});
@@ -143,6 +148,10 @@
 			{@const failedCount = account.recent_failed_attempts ?? 0}
 			{@const statusFormId = `setStatus-${account.id}`}
 			{@const unlockFormId = `unlock-${account.id}`}
+			{@const clearJournalFormId = `clearRestoreJournal-${account.id}`}
+			{@const clearJournalHasError = Boolean(
+				fieldError(form, clearJournalFormId, 'confirm') || formErrorBanner(form, clearJournalFormId)
+			)}
 			{@const resetFormId = `resetPassword-${account.id}`}
 			{@const deleteFormId = `deleteAccount-${account.id}`}
 			{@const deleteHasError = Boolean(
@@ -158,6 +167,9 @@
 					<div>
 						<div class="flex flex-wrap items-center gap-2">
 							<h3 class="font-semibold">{headingLabel}</h3>
+							{#if account.has_restore_journal}
+								<span class="badge preset-tonal-warning">Restore fenced</span>
+							{/if}
 							{#if lockedCount > 0}
 								<span class="badge preset-tonal-warning">
 									Rate-limited ({lockedCount} {lockedCount === 1 ? 'source' : 'sources'} <span aria-hidden="true">·</span> {formatWaitDuration(account.lockout_retry_after_seconds)} left)
@@ -180,6 +192,34 @@
 								Unlock
 							</button>
 						</form>
+						{#if (account.has_restore_journal || clearJournalHasError) && account.profile_id}
+							<details open={clearJournalHasError} class="max-w-full">
+								<summary class="btn btn-sm btn-reflow cursor-pointer preset-tonal-warning" aria-label={`Clear restore journal for ${headingLabel}`}>Clear restore journal</summary>
+								<form method="POST" action="?/clearRestoreJournal" use:enhance={enhanceForm} class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-warning-500/40 bg-surface-50-900 p-3">
+									<ProfileField profileId={data.user?.profile_id} />
+									<input type="hidden" name="account_id" value={account.id} />
+									<input type="hidden" name="profile_id" value={account.profile_id} />
+									<p class="text-xs text-surface-700-300">Clearing the restore journal skips automatic rollback and exposes the current profile database files as-is. Prefer restoring a valid snapshot in Settings when one exists.</p>
+									<FormField
+										id={`clear-journal-confirm-${account.id}`}
+										label="Confirm clear"
+										srLabel={`for ${headingLabel}`}
+										hint="Type CLEAR to confirm."
+										error={fieldError(form, clearJournalFormId, 'confirm')}
+										class="grid min-w-0 gap-1"
+										labelClass="block text-xs font-medium text-surface-800-200"
+									>
+										{#snippet children(field)}
+											<input {...field} class="input min-w-0 text-sm" name="confirm" autocomplete="off" required />
+										{/snippet}
+									</FormField>
+									{#if formErrorBanner(form, clearJournalFormId) && !fieldError(form, clearJournalFormId, 'confirm')}
+										<p class="rounded-xl p-2 text-xs preset-tonal-error" role="alert">{formErrorBanner(form, clearJournalFormId)}</p>
+									{/if}
+									<button class="btn btn-sm btn-reflow preset-filled-warning-500 justify-self-start" type="submit" aria-label={`Confirm clearing restore journal for ${headingLabel}`}>Confirm clear journal</button>
+								</form>
+							</details>
+						{/if}
 						{#if account.id !== data.current_user_id}
 							{@const confirmTarget = hasLocalUsername ? account.username : account.display_name.trim() || 'DELETE'}
 							<form method="POST" action="?/setStatus" use:enhance={enhanceForm}>
@@ -236,6 +276,9 @@
 				{/if}
 				{#if formErrorBanner(form, unlockFormId)}
 					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, unlockFormId)}</p>
+				{/if}
+				{#if formSuccessBanner(form, clearJournalFormId)}
+					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, clearJournalFormId)}</p>
 				{/if}
 				{#if formSuccessBanner(form, statusFormId)}
 					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, statusFormId)}</p>
@@ -296,6 +339,53 @@
 							{/if}
 						</div>
 					{/if}
+				{/if}
+			</article>
+		{/each}
+		{#each data.unattached_fenced_profiles ?? [] as profile}
+			{@const profileJournalFormId = `clearRestoreJournal-profile-${profile.profile_id}`}
+			{@const profileJournalHasError = Boolean(
+				fieldError(form, profileJournalFormId, 'confirm') || formErrorBanner(form, profileJournalFormId)
+			)}
+			<article class="rounded-2xl border border-warning-500/40 p-5">
+				<div class="flex flex-wrap items-start justify-between gap-4">
+					<div>
+						<div class="flex flex-wrap items-center gap-2">
+							<h3 class="font-semibold">Profile {profile.profile_id}</h3>
+							<span class="badge preset-tonal-warning">Restore fenced</span>
+						</div>
+						<p class="text-sm text-surface-700-300">
+							Unattached profile <span aria-hidden="true">·</span> {profile.profile_status || 'disabled'}
+						</p>
+					</div>
+					<details open={profileJournalHasError} class="max-w-full">
+						<summary class="btn btn-sm btn-reflow cursor-pointer preset-tonal-warning" aria-label={`Clear restore journal for profile ${profile.profile_id}`}>Clear restore journal</summary>
+						<form method="POST" action="?/clearRestoreJournal" use:enhance={enhanceForm} class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-warning-500/40 bg-surface-50-900 p-3">
+							<ProfileField profileId={data.user?.profile_id} />
+							<input type="hidden" name="profile_id" value={profile.profile_id} />
+							<p class="text-xs text-surface-700-300">Clearing the restore journal skips automatic rollback and exposes the current profile database files as-is.</p>
+							<FormField
+								id={`clear-journal-confirm-profile-${profile.profile_id}`}
+								label="Confirm clear"
+								srLabel={`for profile ${profile.profile_id}`}
+								hint="Type CLEAR to confirm."
+								error={fieldError(form, profileJournalFormId, 'confirm')}
+								class="grid min-w-0 gap-1"
+								labelClass="block text-xs font-medium text-surface-800-200"
+							>
+								{#snippet children(field)}
+									<input {...field} class="input min-w-0 text-sm" name="confirm" autocomplete="off" required />
+								{/snippet}
+							</FormField>
+							{#if formErrorBanner(form, profileJournalFormId) && !fieldError(form, profileJournalFormId, 'confirm')}
+								<p class="rounded-xl p-2 text-xs preset-tonal-error" role="alert">{formErrorBanner(form, profileJournalFormId)}</p>
+							{/if}
+							<button class="btn btn-sm btn-reflow preset-filled-warning-500 justify-self-start" type="submit" aria-label={`Confirm clearing restore journal for profile ${profile.profile_id}`}>Confirm clear journal</button>
+						</form>
+					</details>
+				</div>
+				{#if formSuccessBanner(form, profileJournalFormId)}
+					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, profileJournalFormId)}</p>
 				{/if}
 			</article>
 		{/each}

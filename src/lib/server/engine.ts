@@ -1,4 +1,5 @@
 const env = process.env;
+import { RESTORE_FENCE_DETAIL } from '#lib/restore-fence.js';
 import { currentClientIp, currentSessionToken } from '#lib/server/request-context.js';
 
 const base = (env.ENGINE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
@@ -81,7 +82,7 @@ export function isEngineUnavailable(error: unknown): boolean {
 }
 
 const SAFE_EXACT_5XX_MESSAGES = new Set([
-  'Profile database is unavailable because an interrupted restore has not been recovered. Restore a valid backup or ask an administrator to clear the restore journal.',
+  RESTORE_FENCE_DETAIL,
   'API token verification is busy. Try again shortly.',
   'Your Bookward profile is temporarily unavailable. Please try again.',
   'The account was created but its profile could not be initialized',

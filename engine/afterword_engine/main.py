@@ -1732,7 +1732,19 @@ def auth_delete_account(
 @app.get("/admin/accounts")
 def admin_accounts(request: Request):
     _require_admin(request)
-    return {"accounts": identity_store.accounts_list()}
+    accounts = identity_store.accounts_list()
+    profiles_summary = identity_store.profiles_journal_summary()
+    fenced_profiles = [
+        item for item in profiles_summary if item["has_restore_journal"]
+    ]
+    unattached_fenced_profiles = [
+        item for item in fenced_profiles if not item["account_id"]
+    ]
+    return {
+        "accounts": accounts,
+        "fenced_profiles": fenced_profiles,
+        "unattached_fenced_profiles": unattached_fenced_profiles,
+    }
 
 
 @app.post("/admin/accounts")
@@ -1874,7 +1886,7 @@ def admin_delete_account(
 
 @app.delete("/admin/profiles/{profile_id}/restore-journal")
 def admin_delete_restore_journal(profile_id: str, request: Request):
-    _require_admin(request)
+    admin = _require_admin(request)
     if (
         profile_id != "legacy"
         and profile_id not in identity_store.profile_ids(active_only=False)
@@ -1887,6 +1899,12 @@ def admin_delete_restore_journal(profile_id: str, request: Request):
         raise HTTPException(
             400, "Account deletion is incomplete; retry deleting this account"
         ) from exc
+    LOGGER.warning(
+        "Admin cleared restore journal without automatic rollback admin_id=%s profile_id=%s cleared=%s",
+        str(admin["id"]).replace("\r", "").replace("\n", ""),
+        str(profile_id).replace("\r", "").replace("\n", ""),
+        cleared,
+    )
     return {"cleared": cleared, "profile_id": profile_id}
 
 

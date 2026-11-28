@@ -2915,4 +2915,162 @@ describe("page actions", () => {
       "http://127.0.0.1:8000/api/sources/default/toggle",
     );
   });
+
+  it("renders degraded recovery mode on / and /?view=settings when fenced while keeping HTTP 503 for real engine outages", async () => {
+    const fenceDetail =
+      "Profile database is unavailable because an interrupted restore has not been recovered. Restore a valid backup or ask an administrator to clear the restore journal.";
+    const snapshots = [
+      {
+        id: "bookward-20261128T120000Z-a1b2c3d4",
+        created_at: "2026-11-28T12:00:00Z",
+        size_bytes: 65536,
+      },
+    ];
+    const fencedFetch = vi.fn().mockImplementation((input: string) => {
+      if (input.includes("/api/overview")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ detail: fenceDetail }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
+      if (input.includes("/api/backups")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              enabled: true,
+              interval_hours: 24,
+              retention_count: 14,
+              last_success_at: "2026-11-28T12:00:00Z",
+              last_error: "That backup is no longer available.",
+              next_backup_at: null,
+              backups: snapshots,
+            }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ detail: fenceDetail }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fencedFetch);
+
+    for (const targetUrl of [
+      "http://afterword.test/",
+      "http://afterword.test/?view=settings",
+    ]) {
+      const recoveredLoad = (await load({
+        url: new URL(targetUrl),
+        locals: {
+          user: {
+            id: "u-1",
+            profile_id: "profile-1",
+            username: "reader",
+            display_name: "Reader",
+            role: "user",
+          },
+        },
+      } as never)) as {
+        restoreFenced: boolean;
+        restoreFenceDetail: string;
+        books: unknown[];
+        backupStatus: { backups: typeof snapshots; last_error: string | null };
+      };
+      expect(recoveredLoad.restoreFenced).toBe(true);
+      expect(recoveredLoad.restoreFenceDetail).toBe(fenceDetail);
+      expect(recoveredLoad.books).toEqual([]);
+      expect(recoveredLoad.backupStatus.backups).toEqual(snapshots);
+      expect(recoveredLoad.backupStatus.last_error).toBe(
+        "That backup is no longer available.",
+      );
+    }
+
+    // Real engine outages must still throw HTTP 503 instead of entering recovery mode.
+    const outageFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ detail: "Upstream gateway timeout" }), {
+        status: 503,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", outageFetch);
+    let thrown: unknown = null;
+    try {
+      await load({
+        url: new URL("http://afterword.test/"),
+        locals: { user: null },
+      } as never);
+    } catch (err) {
+      thrown = err;
+    }
+    expect(isHttpError(thrown, 503)).toBe(true);
+  });
+
+  it("reports recovery completion when restoreBackup clears an unrecovered restore journal", async () => {
+    const backupId = "bookward-20261128T120000Z-a1b2c3d4";
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            restored: true,
+            restored_backup: backupId,
+            safety_backup: { id: backupId },
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            restored: true,
+            restored_backup: backupId,
+            safety_backup: { id: "bookward-20261128T120500Z-99887766" },
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const makeRestoreForm = () => {
+      const form = new FormData();
+      form.set("backupId", backupId);
+      form.set("confirm", "RESTORE");
+      return form;
+    };
+
+    const fencedResult = await actions.restoreBackup!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: makeRestoreForm(),
+      }),
+    } as never);
+    expect(fencedResult).toEqual({
+      message: "Database restored from snapshot and recovery mode cleared.",
+    });
+
+    const healthyResult = await actions.restoreBackup!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: makeRestoreForm(),
+      }),
+    } as never);
+    expect(healthyResult).toEqual({
+      message:
+        "Database restored. A safety backup of the previous database was created first.",
+    });
+  });
 });

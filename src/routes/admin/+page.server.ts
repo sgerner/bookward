@@ -20,6 +20,13 @@ type Account = {
 	recent_failed_attempts?: number;
 	locked_bucket_count?: number;
 	lockout_retry_after_seconds?: number;
+	has_restore_journal?: boolean;
+};
+type UnattachedFencedProfile = {
+	profile_id: string;
+	profile_display_name?: string;
+	profile_status?: string;
+	has_restore_journal: boolean;
 };
 type IdentityBackupStatus = {
 	enabled: boolean;
@@ -53,12 +60,18 @@ export const load: PageServerLoad = async ({ locals }) => {
 	}
 	if (!locals.user) throw redirect(303, '/login');
 	if (locals.user.role !== 'admin') throw redirect(303, '/');
-	let result: { accounts: Account[] };
+	let result: {
+		accounts: Account[];
+		unattached_fenced_profiles?: UnattachedFencedProfile[];
+	};
 	let identityBackup: IdentityBackupStatus | null;
 	let methods: { password_enabled: boolean };
 	try {
 		[result, identityBackup, methods] = await Promise.all([
-			engine<{ accounts: Account[] }>('/admin/accounts'),
+			engine<{
+				accounts: Account[];
+				unattached_fenced_profiles?: UnattachedFencedProfile[];
+			}>('/admin/accounts'),
 			engine<IdentityBackupStatus>('/admin/auth-backups').catch(() => null),
 			engine<{ password_enabled: boolean }>('/auth/identities').catch(() => ({
 				password_enabled: true
@@ -80,8 +93,14 @@ export const load: PageServerLoad = async ({ locals }) => {
 			has_local_username: hasLocal
 		};
 	});
+	const unattached_fenced_profiles = Array.isArray(result.unattached_fenced_profiles)
+		? result.unattached_fenced_profiles.filter((item) =>
+				Boolean(item?.profile_id && item.has_restore_journal)
+			)
+		: [];
 	return {
 		accounts,
+		...(unattached_fenced_profiles.length > 0 ? { unattached_fenced_profiles } : {}),
 		current_user_id: locals.user.id,
 		identityBackup,
 		password_enabled: methods.password_enabled
@@ -314,6 +333,48 @@ export const actions: Actions = {
 					? { confirm_username: msg }
 					: {};
 			return failure(formId, error, mappedFieldErrors);
+		}
+	},
+	clearRestoreJournal: async ({ request }) => {
+		const form = await request.formData();
+		const profile_id = String(form.get('profile_id') || '').trim();
+		const account_id = String(form.get('account_id') || '').trim();
+		const confirm = String(form.get('confirm') || '').trim();
+		const formId = account_id
+			? `clearRestoreJournal-${account_id}`
+			: profile_id
+				? `clearRestoreJournal-profile-${profile_id}`
+				: 'clearRestoreJournal';
+		if (!profile_id || hasControlCharacters(profile_id)) {
+			return fail(400, {
+				formId,
+				message: 'Choose a valid profile.',
+				error: true as const,
+				fieldErrors: {}
+			});
+		}
+		if (confirm !== 'CLEAR') {
+			const msg = 'Type CLEAR to confirm clearing the restore journal.';
+			return fail(400, {
+				formId,
+				message: msg,
+				error: true as const,
+				fieldErrors: { confirm: msg }
+			});
+		}
+		try {
+			const result = await engine<{ cleared: boolean; profile_id: string }>(
+				`/admin/profiles/${encodeURIComponent(profile_id)}/restore-journal`,
+				{ method: 'DELETE' }
+			);
+			return {
+				formId,
+				message: result.cleared
+					? 'Restore journal cleared. Automatic rollback was skipped and current database files remain in place.'
+					: 'No restore journal was found for this profile.'
+			};
+		} catch (error) {
+			return failure(formId, error);
 		}
 	}
 };
