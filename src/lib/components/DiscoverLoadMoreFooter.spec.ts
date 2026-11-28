@@ -153,4 +153,69 @@ describe('DiscoverLoadMoreFooter and discoverSentinel', () => {
 
 		action.destroy();
 	});
+
+	it('passes scrollable <main> as IntersectionObserver root on mobile and reconnects when switching to window scroll', () => {
+		const observers: Array<{
+			options?: IntersectionObserverInit;
+			observe: ReturnType<typeof vi.fn>;
+			disconnect: ReturnType<typeof vi.fn>;
+		}> = [];
+		const resizeListeners = new Set<() => void>();
+
+		vi.stubGlobal(
+			'IntersectionObserver',
+			class {
+				observe = vi.fn();
+				disconnect = vi.fn();
+				constructor(_cb: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+					observers.push({ options, observe: this.observe, disconnect: this.disconnect });
+				}
+			}
+		);
+
+		let mainOverflowY = 'auto';
+		const mainEl = { style: {} } as unknown as HTMLElement;
+		vi.stubGlobal('getComputedStyle', (el: unknown) => ({
+			overflowY: el === mainEl ? mainOverflowY : 'visible'
+		}));
+		vi.stubGlobal('window', {
+			addEventListener: (type: string, fn: () => void) => {
+				if (type === 'resize') resizeListeners.add(fn);
+			},
+			removeEventListener: (type: string, fn: () => void) => {
+				if (type === 'resize') resizeListeners.delete(fn);
+			}
+		});
+
+		const node = {
+			closest: (selector: string) => (selector === 'main' ? mainEl : null)
+		} as unknown as HTMLElement;
+
+		const onIntersect = vi.fn();
+		const action = discoverSentinel(node, {
+			enabled: true,
+			loading: false,
+			error: '',
+			onIntersect
+		});
+
+		expect(observers).toHaveLength(1);
+		expect(observers[0]?.options).toEqual({
+			root: mainEl,
+			rootMargin: '240px 0px'
+		});
+
+		// Crossing >= 48rem or <= 20rem height switches <main> to overflow-y: visible (viewport root)
+		mainOverflowY = 'visible';
+		for (const listener of resizeListeners) listener();
+
+		expect(observers[0]?.disconnect).toHaveBeenCalledTimes(1);
+		expect(observers).toHaveLength(2);
+		expect(observers[1]?.options).toEqual({
+			rootMargin: '240px 0px'
+		});
+
+		action.destroy();
+		expect(resizeListeners.size).toBe(0);
+	});
 });

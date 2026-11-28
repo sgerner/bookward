@@ -43,6 +43,38 @@ html:has([data-sticky-shell]) {
 	}
 }
 
+@media (width < 48rem) and (height > 20rem) {
+	[data-sticky-shell]:not([data-shell-reflow]) {
+		height: 100dvh;
+		max-height: 100dvh;
+		min-height: 0;
+		overflow: clip;
+	}
+
+	[data-sticky-shell]:not([data-shell-reflow]) > #main-content {
+		min-height: 0;
+		overflow-y: auto;
+		overscroll-behavior-y: contain;
+		scroll-padding-top: 1rem;
+		scroll-padding-bottom: 1rem;
+	}
+
+	[data-sticky-shell]:not([data-shell-reflow]) > nav {
+		position: static;
+	}
+}
+
+[data-sticky-shell][data-shell-reflow] > #main-content {
+	overflow-y: visible;
+	scroll-padding-top: 0;
+	scroll-padding-bottom: 0;
+}
+
+[data-sticky-shell][data-shell-reflow] > header.sticky,
+[data-sticky-shell][data-shell-reflow] > nav.sticky {
+	position: static;
+}
+
 [data-sticky-shell] [role='switch'] {
 	scroll-margin-block: 4rem;
 }
@@ -63,6 +95,18 @@ html:has([data-sticky-shell]) {
 
 @media (max-height: 20rem) {
 	html:has([data-sticky-shell]) {
+		scroll-padding-top: 0;
+		scroll-padding-bottom: 0;
+	}
+
+	[data-sticky-shell] {
+		height: auto;
+		max-height: none;
+		overflow-y: visible;
+	}
+
+	[data-sticky-shell] > #main-content {
+		overflow-y: visible;
 		scroll-padding-top: 0;
 		scroll-padding-bottom: 0;
 	}

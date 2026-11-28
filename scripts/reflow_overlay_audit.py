@@ -337,24 +337,6 @@ def main(argv: list[str] | None = None) -> None:
                 ov = eng_req("GET", "/api/overview?recommendation_limit=24&decision_limit=24")
                 recs = ov["recommendations"]
                 assert len(recs) >= 2, f"Expected seeded recommendations, got {len(recs)}"
-                eng_req("POST", f"/api/recommendations/{recs[0]['id']}/feedback", {"action": "save"})
-                eng_req("POST", f"/api/recommendations/{recs[1]['id']}/feedback", {"action": "save"})
-                if len(recs) >= 3:
-                    eng_req("POST", f"/api/recommendations/{recs[2]['id']}/read", {"rating": 5})
-                eng_req(
-                    "PUT",
-                    "/api/settings",
-                    {
-                        "embedding_backend": "local",
-                        "embedding_model": "hashing-768",
-                        "embedding_url": "http://ollama:11434",
-                        "embedding_api_key": "",
-                        "librarr_url": f"http://127.0.0.1:{librarr_port}",
-                        "librarr_api_key": "test-librarr-key",
-                        "librarr_media_type": "ebook",
-                    },
-                )
-                eng_req("POST", "/api/settings/api-tokens", {"name": "Reflow Audit Token"})
 
                 auth_cookie = [
                     {
@@ -368,6 +350,236 @@ def main(argv: list[str] | None = None) -> None:
                 results: dict[str, object] = {}
                 with sync_playwright() as p:
                     browser = _launch_chromium(p)
+
+                    # --- Context 0: 390x844 Bounded Mobile Scrollport, Nav Targets, Read Menu & Undo Clearance ---
+                    mobile_ctx = browser.new_context(viewport={"width": 390, "height": 844})
+                    mobile_ctx.add_cookies(auth_cookie)
+                    mpage = mobile_ctx.new_page()
+                    mpage.goto(f"{origin}/", wait_until="domcontentloaded")
+                    mpage.wait_for_timeout(250)
+
+                    # 1. Bounded #main-content scrollport above mobile <nav> and >= 24x24 <nav> touch targets
+                    mobile_scrollport = mpage.evaluate(
+                        """() => {
+                          const shell = document.querySelector('[data-sticky-shell]');
+                          const header = shell.querySelector('header');
+                          const main = document.getElementById('main-content');
+                          const nav = document.querySelector('nav[aria-label="Mobile navigation"]');
+                          const hr = header.getBoundingClientRect();
+                          const mr = main.getBoundingClientRect();
+                          const nr = nav.getBoundingClientRect();
+
+                          const navBtns = Array.from(nav.querySelectorAll('button'));
+                          const navTargetsValid = navBtns.length === 5 && navBtns.every((btn) => {
+                            const r = btn.getBoundingClientRect();
+                            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                            return (
+                              r.width >= 24 &&
+                              r.height >= 24 &&
+                              Boolean(hit && (hit === btn || btn.contains(hit)))
+                            );
+                          });
+
+                          main.scrollTop = main.scrollHeight;
+                          const articles = main.querySelectorAll('article');
+                          const lastArticle = articles[articles.length - 1];
+                          const lastBtns = Array.from(
+                            lastArticle.querySelectorAll(
+                              'button[aria-label^="Shortlist:"], button[aria-label^="Pass on "], button[aria-label^="Maybe later on "], button[aria-controls^="read-menu-panel-"]'
+                            )
+                          );
+                          const bottomControlsClearNav = lastBtns.length === 4 && lastBtns.every((b) => {
+                            const r = b.getBoundingClientRect();
+                            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                            return (
+                              r.bottom <= nr.top + 0.5 &&
+                              r.width >= 24 &&
+                              r.height >= 24 &&
+                              Boolean(hit && (hit === b || b.contains(hit)))
+                            );
+                          });
+
+                          return {
+                            shellHeight: Math.round(shell.getBoundingClientRect().height),
+                            mainOverflowY: getComputedStyle(main).overflowY,
+                            headerBottom: Math.round(hr.bottom * 10) / 10,
+                            mainTop: Math.round(mr.top * 10) / 10,
+                            mainBottom: Math.round(mr.bottom * 10) / 10,
+                            navTop: Math.round(nr.top * 10) / 10,
+                            navTargetsValid,
+                            bottomControlsClearNav
+                          };
+                        }"""
+                    )
+                    _maybe_screenshot(mpage, args.screenshots_dir, "discover-mobile-scrollport-390x844.png")
+
+                    # 2. Discover read menu PopoverDialog topLayer flips below <header>, opens Mark Read, restores trigger focus
+                    read_panel_id = mpage.evaluate(
+                        """() => {
+                          const main = document.getElementById('main-content');
+                          main.scrollTop = 0;
+                          const header = document.querySelector('[data-sticky-shell] > header');
+                          const trigger = main.querySelector('article button[aria-controls^="read-menu-panel-"]');
+                          const hr = header.getBoundingClientRect();
+                          const tr = trigger.getBoundingClientRect();
+                          main.scrollTop += Math.max(0, tr.top - (hr.bottom + 12));
+                          return trigger.getAttribute('aria-controls');
+                        }"""
+                    )
+                    mpage.wait_for_timeout(80)
+                    mpage.locator(f'button[aria-controls="{read_panel_id}"]').click()
+                    mpage.wait_for_selector(f"#{read_panel_id}:not([hidden])")
+                    mpage.wait_for_timeout(100)
+                    _maybe_screenshot(mpage, args.screenshots_dir, "discover-read-menu-390x844.png")
+
+                    mobile_read_menu = mpage.evaluate(
+                        """(panelId) => {
+                          const header = document.querySelector('[data-sticky-shell] > header');
+                          const trigger = document.querySelector(`button[aria-controls="${panelId}"]`);
+                          const article = trigger.closest('article');
+                          const articleStyle = getComputedStyle(article);
+                          const panel = document.getElementById(panelId);
+                          const pr = panel.getBoundingClientRect();
+                          const hr = header.getBoundingClientRect();
+                          const markBtn = panel.querySelector('button[aria-label^="Mark Read:"]');
+                          const mr = markBtn.getBoundingClientRect();
+                          const hit = document.elementFromPoint(mr.left + mr.width / 2, mr.top + mr.height / 2);
+                          return {
+                            articleOverflowX: articleStyle.overflowX,
+                            articleOverflowY: articleStyle.overflowY,
+                            isPopoverOpen: panel.matches(':popover-open'),
+                            panelTop: Math.round(pr.top * 10) / 10,
+                            headerBottom: Math.round(hr.bottom * 10) / 10,
+                            markReadHit: Boolean(hit && (hit === markBtn || markBtn.contains(hit)))
+                          };
+                        }""",
+                        read_panel_id,
+                    )
+                    mpage.locator(f'#{read_panel_id} button[aria-label^="Mark Read:"]').click()
+                    mpage.wait_for_selector('dialog[open][aria-labelledby="mark-read-title"]')
+                    mpage.wait_for_timeout(100)
+                    mobile_read_menu["historicalModeSelected"] = mpage.evaluate(
+                        """() => {
+                          const dlg = document.querySelector('dialog[open][aria-labelledby="mark-read-title"]');
+                          const pastBtn = Array.from(dlg.querySelectorAll('button')).find(
+                            (b) => b.textContent.includes('Read in the past')
+                          );
+                          return Boolean(pastBtn && pastBtn.getAttribute('aria-pressed') === 'true');
+                        }"""
+                    )
+                    mpage.keyboard.press("Escape")
+                    mpage.wait_for_timeout(120)
+                    mobile_read_menu["focusRestoredToTrigger"] = mpage.evaluate(
+                        """(panelId) => {
+                          const trigger = document.querySelector(`button[aria-controls="${panelId}"]`);
+                          return document.activeElement === trigger;
+                        }""",
+                        read_panel_id,
+                    )
+
+                    # 3. Active undoBanner clearance on Shift+Tab and goToLibrarrSettings (#librarr-settings)
+                    eng_req("POST", f"/api/recommendations/{recs[0]['id']}/feedback", {"action": "save"})
+                    eng_req("POST", f"/api/recommendations/{recs[1]['id']}/feedback", {"action": "save"})
+                    if len(recs) >= 3:
+                        eng_req("POST", f"/api/recommendations/{recs[2]['id']}/read", {"rating": 5})
+                    mpage.goto(f"{origin}/", wait_until="domcontentloaded")
+                    mpage.wait_for_timeout(200)
+                    mpage.locator('#main-content article button[aria-label^="Shortlist:"]').first.click()
+                    mpage.wait_for_selector('[aria-label="Decision undo notification"]')
+                    mpage.wait_for_timeout(320)
+
+                    mpage.locator('nav[aria-label="Mobile navigation"] button:has-text("Settings")').click()
+                    mpage.wait_for_timeout(80)
+                    mpage.evaluate("document.getElementById('main-content').scrollTop = 320")
+                    mpage.locator('nav[aria-label="Mobile navigation"] button:has-text("Saved")').click()
+                    mpage.wait_for_timeout(120)
+                    saved_scroll_reset = mpage.evaluate("document.getElementById('main-content').scrollTop === 0")
+
+                    mpage.evaluate(
+                        """() => {
+                          const main = document.getElementById('main-content');
+                          main.scrollTop = 520;
+                          const articles = main.querySelectorAll('article');
+                          const target = articles[articles.length - 1].querySelector('summary, button');
+                          if (target) target.focus({ preventScroll: true });
+                        }"""
+                    )
+                    shift_tab_clear = True
+                    shift_tab_checked = 0
+                    for _ in range(6):
+                        mpage.keyboard.press("Shift+Tab")
+                        mpage.wait_for_timeout(50)
+                        step_info = mpage.evaluate(
+                            """() => {
+                              const main = document.getElementById('main-content');
+                              const active = document.activeElement;
+                              const banner = document.querySelector('[aria-label="Decision undo notification"]');
+                              if (!active || !main.contains(active) || !banner) return null;
+                              return {
+                                activeTop: Math.round(active.getBoundingClientRect().top * 10) / 10,
+                                bannerBottom: Math.round(banner.getBoundingClientRect().bottom * 10) / 10
+                              };
+                            }"""
+                        )
+                        if step_info is not None:
+                            shift_tab_checked += 1
+                            if step_info["activeTop"] < step_info["bannerBottom"] - 0.5:
+                                shift_tab_clear = False
+
+                    mpage.locator('#main-content button:has-text("Set up Librarr")').first.click()
+                    mpage.wait_for_function(
+                        """() => {
+                          if (document.querySelector('[data-view="recommendations"]')) return false;
+                          const heading = document.querySelector('#librarr-settings h2');
+                          const banner = document.querySelector('[aria-label="Decision undo notification"]');
+                          if (!heading || !banner) return false;
+                          const hTop = heading.getBoundingClientRect().top;
+                          const bBottom = banner.getBoundingClientRect().bottom;
+                          return hTop >= bBottom && hTop <= bBottom + 120;
+                        }""",
+                        timeout=4000,
+                    )
+                    mpage.wait_for_timeout(200)
+                    _maybe_screenshot(mpage, args.screenshots_dir, "settings-librarr-undo-clearance-390x844.png")
+                    librarr_clearance = mpage.evaluate(
+                        """() => {
+                          const heading = document.querySelector('#librarr-settings h2');
+                          const banner = document.querySelector('[aria-label="Decision undo notification"]');
+                          return {
+                            headingTop: Math.round(heading.getBoundingClientRect().top * 10) / 10,
+                            bannerBottom: Math.round(banner.getBoundingClientRect().bottom * 10) / 10,
+                            scrollPaddingTop: parseFloat(
+                              getComputedStyle(document.getElementById('main-content')).scrollPaddingTop
+                            )
+                          };
+                        }"""
+                    )
+                    mpage.locator('[aria-label="Decision undo notification"] button[type="submit"]').click()
+                    mpage.wait_for_timeout(200)
+                    results["mobile_390x844"] = {
+                        "scrollport": mobile_scrollport,
+                        "readMenu": mobile_read_menu,
+                        "shiftTabChecked": shift_tab_checked,
+                        "shiftTabClear": shift_tab_clear,
+                        "savedScrollReset": saved_scroll_reset,
+                        "librarrClearance": librarr_clearance,
+                    }
+                    mobile_ctx.close()
+
+                    eng_req(
+                        "PUT",
+                        "/api/settings",
+                        {
+                            "embedding_backend": "local",
+                            "embedding_model": "hashing-768",
+                            "embedding_url": "http://ollama:11434",
+                            "embedding_api_key": "",
+                            "librarr_url": f"http://127.0.0.1:{librarr_port}",
+                            "librarr_api_key": "test-librarr-key",
+                            "librarr_media_type": "ebook",
+                        },
+                    )
+                    eng_req("POST", "/api/settings/api-tokens", {"name": "Reflow Audit Token"})
 
                     # --- Context 1: 320x256 WCAG 1.4.10 Reflow + Native Top-Layer ---
                     context = browser.new_context(viewport={"width": 320, "height": 256})
@@ -769,6 +981,30 @@ def main(argv: list[str] | None = None) -> None:
                         "nestedPopover": fallback_nested,
                         "afterFirstEscape": fallback_after_esc,
                     }
+                    # Also verify Discover read-menu PopoverDialog topLayer fallback portals out of overflow-hidden <article>
+                    fpage.goto(f"{origin}/?view=discover", wait_until="domcontentloaded")
+                    fpage.wait_for_timeout(200)
+                    fb_read_trigger = fpage.locator('button[aria-controls^="read-menu-panel-"]').first
+                    fb_read_panel_id = fb_read_trigger.get_attribute("aria-controls")
+                    fb_read_trigger.scroll_into_view_if_needed()
+                    fb_read_trigger.click()
+                    fpage.wait_for_selector(f"#{fb_read_panel_id}[data-popover-fallback]:not([hidden])")
+                    fpage.wait_for_timeout(100)
+                    results["legacy_fallbacks"]["discoverReadMenu"] = fpage.evaluate(
+                        """(panelId) => {
+                          const panel = document.getElementById(panelId);
+                          const style = getComputedStyle(panel);
+                          const markBtn = panel.querySelector('button[aria-label^="Mark Read:"]');
+                          const r = markBtn.getBoundingClientRect();
+                          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                          return {
+                            portaledToBody: panel.parentElement === document.body,
+                            position: style.position,
+                            markReadHit: Boolean(hit && (hit === markBtn || markBtn.contains(hit)))
+                          };
+                        }""",
+                        fb_read_panel_id,
+                    )
                     fallback_ctx.close()
                     browser.close()
 
@@ -867,6 +1103,35 @@ def main(argv: list[str] | None = None) -> None:
                     "appearanceRestoredAndHidden": True,
                     "profileStillOpen": True,
                 }, fb["afterFirstEscape"]
+                assert fb["discoverReadMenu"] == {
+                    "portaledToBody": True,
+                    "position": "fixed",
+                    "markReadHit": True,
+                }, fb["discoverReadMenu"]
+
+                mob = results["mobile_390x844"]
+                msp = mob["scrollport"]
+                assert msp["shellHeight"] == 844, msp
+                assert msp["mainOverflowY"] == "auto", msp
+                assert msp["mainTop"] >= msp["headerBottom"] - 0.5, msp
+                assert msp["mainBottom"] <= msp["navTop"] + 0.5, msp
+                assert msp["navTargetsValid"], msp
+                assert msp["bottomControlsClearNav"], msp
+
+                mrm = mob["readMenu"]
+                assert mrm["articleOverflowX"] == "hidden", mrm
+                assert mrm["articleOverflowY"] == "hidden", mrm
+                assert mrm["isPopoverOpen"], mrm
+                assert mrm["panelTop"] >= mrm["headerBottom"] + 7.5, mrm
+                assert mrm["markReadHit"], mrm
+                assert mrm["historicalModeSelected"], mrm
+                assert mrm["focusRestoredToTrigger"], mrm
+
+                assert mob["shiftTabChecked"] >= 3, mob
+                assert mob["shiftTabClear"], mob
+                assert mob["savedScrollReset"], mob
+                mlc = mob["librarrClearance"]
+                assert mlc["headingTop"] >= mlc["bannerBottom"], mlc
 
                 print("ALL REFLOW, TOP-LAYER OVERLAY, AND FALLBACK ASSERTIONS PASSED!")
             finally:
