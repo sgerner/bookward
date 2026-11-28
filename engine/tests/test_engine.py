@@ -1900,6 +1900,139 @@ def test_settings_reject_private_librarr_host_even_with_a_key(database):
     assert private.get("librarr_api_key", "") == ""
 
 
+def test_settings_clear_flags_wipe_keys_and_preserve_on_failed_health_check(
+    database, monkeypatch
+):
+    import afterword_engine.main as main_module
+    from afterword_engine.librarr import _service
+
+    health_calls: list[tuple[str, str, str, str]] = []
+    reject_keyless = False
+
+    class FakeEmbedder:
+        def __init__(self, backend: str, model: str, url: str, key: str):
+            self.backend = backend
+            self.model = model
+            self.url = url
+            self.key = key
+
+        async def health(self):
+            health_calls.append((self.backend, self.model, self.url, self.key))
+            if reject_keyless and not self.key:
+                return {"ok": False, "error": "401 Unauthorized"}
+            return {"ok": True, "backend": self.backend, "model": self.model, "dimensions": 2}
+
+    monkeypatch.setattr(
+        main_module,
+        "get_embedder",
+        lambda backend, model, url, key: FakeEmbedder(backend, model, url, key),
+    )
+
+    headers = authenticated_headers()
+    with TestClient(app, headers=headers) as client:
+        initial = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "openai-compatible",
+                "embedding_model": "bge-m3",
+                "embedding_url": "https://embed.example.org/v1",
+                "embedding_api_key": "k-emb1",
+                "librarr_url": "http://librarr:5050",
+                "librarr_api_key": "k-lib1",
+                "librarr_media_type": "ebook",
+            },
+        )
+        assert initial.status_code == 200
+        assert health_calls[-1] == (
+            "openai-compatible",
+            "bge-m3",
+            "https://embed.example.org/v1",
+            "k-emb1",
+        )
+
+        # Clear flags default to False: blank keys still preserve stored values.
+        preserved = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "openai-compatible",
+                "embedding_model": "bge-m3",
+                "embedding_url": "https://embed.example.org/v1",
+                "embedding_api_key": "",
+                "clear_embedding_api_key": False,
+                "librarr_url": "http://librarr:5050",
+                "librarr_api_key": "",
+                "clear_librarr_api_key": False,
+                "librarr_media_type": "ebook",
+            },
+        )
+        assert preserved.status_code == 200
+        assert preserved.json()["embedding"]["checked"] is False
+        assert main_module.private_settings()["embedding_api_key"] == "k-emb1"
+        assert main_module.private_settings()["librarr_api_key"] == "k-lib1"
+
+        # Failed keyless health check on authenticated host returns 400 without wiping stored key.
+        reject_keyless = True
+        failed_clear = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "openai-compatible",
+                "embedding_model": "bge-m3",
+                "embedding_url": "https://embed.example.org/v1",
+                "embedding_api_key": "",
+                "clear_embedding_api_key": True,
+            },
+        )
+        assert failed_clear.status_code == 400
+        assert "401 Unauthorized" in failed_clear.json()["detail"]
+        assert health_calls[-1][-1] == ""
+        assert main_module.private_settings()["embedding_api_key"] == "k-emb1"
+
+        # Successful clear wipes embedding_api_key and triggers health check with empty key.
+        reject_keyless = False
+        cleared_emb = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "openai-compatible",
+                "embedding_model": "bge-m3",
+                "embedding_url": "https://embed.example.org/v1",
+                "embedding_api_key": "",
+                "clear_embedding_api_key": True,
+            },
+        )
+        assert cleared_emb.status_code == 200
+        assert cleared_emb.json()["embedding"]["ok"] is True
+        assert main_module.private_settings()["embedding_api_key"] == ""
+        assert main_module.safe_settings()["embedding_api_key_set"] is False
+
+        # Disconnecting Librarr clears URL and API key; stale Librarr calls are rejected.
+        disconnected = client.put(
+            "/api/settings",
+            json={
+                "librarr_url": "",
+                "librarr_api_key": "",
+                "clear_librarr_api_key": True,
+            },
+        )
+        assert disconnected.status_code == 200
+        assert main_module.private_settings()["librarr_url"] == ""
+        assert main_module.private_settings()["librarr_api_key"] == ""
+        assert main_module.safe_settings()["librarr_api_key_set"] is False
+        with pytest.raises(ValueError, match="Connect Librarr first"):
+            _service(main_module.private_settings())
+
+        candidate_id = row("SELECT id FROM candidates LIMIT 1")["id"]
+        assert (
+            client.post(
+                f"/api/recommendations/{candidate_id}/feedback",
+                json={"action": "save"},
+            ).status_code
+            == 200
+        )
+        stale_import = client.post(f"/api/recommendations/{candidate_id}/import", json={})
+        assert stale_import.status_code == 409
+        assert stale_import.json()["detail"] == "Connect Librarr first"
+
+
 def test_toggle_default_source_is_atomic_and_returns_404_when_absent(database):
     default_source = row("SELECT id, enabled FROM sources WHERE is_default=1")
     assert default_source["enabled"] == 1

@@ -2387,8 +2387,10 @@ class EngineSettings(BaseModel):
     embedding_model: str = "hashing-768"
     embedding_url: str = ""
     embedding_api_key: str = ""
+    clear_embedding_api_key: bool = False
     librarr_url: str = ""
     librarr_api_key: str = ""
+    clear_librarr_api_key: bool = False
     librarr_media_type: str = "audiobook"
 
     def validate_values(
@@ -5836,10 +5838,21 @@ async def update_settings(payload: EngineSettings):
     librarr_fields = (
         "librarr_url", "librarr_api_key", "librarr_media_type"
     )
-    updates = payload.model_dump(exclude_unset=True)
+    updates = payload.model_dump(
+        exclude_unset=True,
+        exclude={"clear_embedding_api_key", "clear_librarr_api_key"},
+    )
     for key in ("embedding_api_key", "librarr_api_key"):
         if key in updates:
             updates[key] = updates[key].strip()
+    if payload.clear_embedding_api_key:
+        updates["embedding_api_key"] = ""
+    if payload.clear_librarr_api_key:
+        updates["librarr_api_key"] = ""
+    clear_flags = {
+        "embedding_api_key": payload.clear_embedding_api_key,
+        "librarr_api_key": payload.clear_librarr_api_key,
+    }
 
     def _merge_settings(stored: dict) -> tuple[dict, dict]:
         base = {
@@ -5853,30 +5866,36 @@ async def update_settings(payload: EngineSettings):
         }
         merged = {**base, **updates}
         for key in ("embedding_api_key", "librarr_api_key"):
-            if not merged[key]:
+            if not merged[key] and not clear_flags[key]:
                 merged[key] = stored.get(key, "")
         return base, merged
 
     current = private_settings()
     current_values, values = _merge_settings(current)
-    has_embedding_fields = any(key in payload.model_fields_set for key in embedding_fields)
-    has_librarr_fields = any(key in payload.model_fields_set for key in librarr_fields)
+    effective_fields_set = set(payload.model_fields_set)
+    if payload.clear_embedding_api_key:
+        effective_fields_set.add("embedding_api_key")
+    if payload.clear_librarr_api_key:
+        effective_fields_set.add("librarr_api_key")
+    has_embedding_fields = any(key in effective_fields_set for key in embedding_fields)
+    has_librarr_fields = any(key in effective_fields_set for key in librarr_fields)
     try:
         EngineSettings(**values).validate_values(
-            validate_embedding=has_embedding_fields or not payload.model_fields_set,
-            validate_librarr=has_librarr_fields or not payload.model_fields_set,
-            check_librarr_host="librarr_url" in payload.model_fields_set,
+            validate_embedding=has_embedding_fields or not effective_fields_set,
+            validate_librarr=has_librarr_fields or not effective_fields_set,
+            check_librarr_host="librarr_url" in effective_fields_set,
         )
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc))
     if (
-        "librarr_url" in payload.model_fields_set
+        not payload.clear_librarr_api_key
+        and "librarr_url" in effective_fields_set
         and values["librarr_url"].strip()
         and not values["librarr_api_key"].strip()
     ):
         raise HTTPException(400, "Enter a Librarr API key for the first connection.")
     embedding_changed = any(
-        key in payload.model_fields_set and values[key] != current_values[key]
+        key in effective_fields_set and values[key] != current_values[key]
         for key in embedding_fields
     )
     if embedding_changed:
@@ -5900,7 +5919,8 @@ async def update_settings(payload: EngineSettings):
     with transaction() as con:
         _, final_values = _merge_settings(private_settings(con))
         if (
-            "librarr_url" in payload.model_fields_set
+            not payload.clear_librarr_api_key
+            and "librarr_url" in effective_fields_set
             and final_values["librarr_url"].strip()
             and not final_values["librarr_api_key"].strip()
         ):

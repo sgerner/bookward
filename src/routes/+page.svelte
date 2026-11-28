@@ -169,7 +169,14 @@
     commit?: () => void;
     rollback?: () => void;
   };
-  type OptimisticFactory = (formData: FormData) => OptimisticChange | void;
+  type OptimisticContext = {
+    action: URL;
+    submitter: HTMLElement | null;
+  };
+  type OptimisticFactory = (
+    formData: FormData,
+    context?: OptimisticContext,
+  ) => OptimisticChange | void;
 
   let { data, form } = $props();
   type PageBook = (typeof data.books)[number];
@@ -1463,14 +1470,14 @@
     key: string,
     optimistic?: OptimisticFactory,
   ): SubmitFunction {
-    return ({ formData, submitter }) => {
+    return ({ formData, submitter, action, formElement }) => {
       if (submitter instanceof HTMLButtonElement && submitter.name && !formData.has(submitter.name)) {
         formData.set(submitter.name, submitter.value);
       }
       withPending(key, true);
       let change: OptimisticChange | void;
       try {
-        change = optimistic?.(formData);
+        change = optimistic?.(formData, { action, submitter });
       } catch {
         change = undefined;
       }
@@ -1491,7 +1498,14 @@
             announceActionError(actionResultMessage(result));
             return;
           }
-          await update({ navigate: false });
+          const preserveFields = key === "librarr" || key === "embeddings";
+          await update({ reset: !preserveFields, navigate: false });
+          if (succeeded && preserveFields) {
+            const apiKeyInput = formElement.querySelector<HTMLInputElement>('input[name="apiKey"]');
+            if (apiKeyInput) apiKeyInput.value = "";
+            const clearCheckbox = formElement.querySelector<HTMLInputElement>('input[name="clearApiKey"]');
+            if (clearCheckbox) clearCheckbox.checked = false;
+          }
           if (succeeded && key === "sync") {
             resetClientPagination();
           }
@@ -1968,7 +1982,43 @@
     };
   }
 
-  function optimisticLibrarr(formData: FormData) {
+  const DEFAULT_EMBEDDING_MODELS: Record<string, string> = {
+    local: "hashing-768",
+    fastembed: "BAAI/bge-small-en-v1.5",
+    ollama: "qwen3-embedding:0.6b",
+    "openai-compatible": "",
+  };
+
+  function handleEmbeddingBackendChange(event: Event) {
+    const nextBackend = (event.currentTarget as HTMLSelectElement).value;
+    if (nextBackend === data.profile.embedding_backend) {
+      embeddingBackendOverride = null;
+      embeddingModelOverride = null;
+      return;
+    }
+    embeddingBackendOverride = nextBackend;
+    embeddingModelOverride = DEFAULT_EMBEDDING_MODELS[nextBackend] ?? "";
+  }
+
+  function optimisticLibrarr(formData: FormData, context?: OptimisticContext) {
+    const isDisconnect =
+      context?.action.search.includes("/disconnectLibrar") ||
+      context?.submitter?.getAttribute("formaction")?.includes("disconnectLibrar");
+    if (isDisconnect) {
+      librarrUrlOverride = "";
+      librarrConnectedOverride = false;
+      return {
+        commit: () => {
+          if (librarrUrlOverride === "") librarrUrlOverride = null;
+          librarrConnectedOverride = null;
+        },
+        rollback: () => {
+          librarrUrlOverride = null;
+          librarrConnectedOverride = null;
+          librarrMediaTypeOverride = null;
+        },
+      };
+    }
     const nextUrl = String(formData.get("url") ?? "").trim();
     const nextMediaType = String(formData.get("mediaType")) as MediaType;
     librarrUrlOverride = nextUrl;
@@ -4988,6 +5038,15 @@
                       class="animate-spin"
                     />{:else}<Library size={16} />{/if} Save Librarr connection</button
                 >
+                {#if librarrConnected}
+                  <button
+                    class="btn btn-reflow mt-2 min-h-10 w-full preset-tonal-surface"
+                    type="submit"
+                    formaction="?/disconnectLibrar"
+                    formnovalidate
+                    disabled={isPending("librarr")}
+                  >Disconnect Librarr</button>
+                {/if}
               </form>
               <section
                 in:fly={{
@@ -5022,7 +5081,10 @@
                 >
                   <ProfileField profileId={data.user?.profile_id} />
                   <label class="block text-sm font-medium text-surface-800-200"
-                    >Provider<select class="select mt-2" name="backend"
+                    >Provider<select
+                      class="select mt-2"
+                      name="backend"
+                      onchange={handleEmbeddingBackendChange}
                       ><option
                         value="local"
                         selected={embeddingBackend === "local"}
@@ -5046,6 +5108,10 @@
                       class="input mt-2"
                       name="model"
                       value={embeddingModel}
+                      oninput={(event) =>
+                        (embeddingModelOverride = (
+                          event.currentTarget as HTMLInputElement
+                        ).value)}
                       placeholder="qwen3-embedding:0.6b"
                       required
                     /></label
@@ -5063,10 +5129,16 @@
                       name="apiKey"
                       type="password"
                       placeholder={data.profile.embedding_api_key_set
-                        ? "Already configured"
+                        ? "Already configured · leave blank to keep"
                         : "Optional"}
                     /></label
-                  ><button
+                  >{#if data.profile.embedding_api_key_set}
+                    <label
+                      class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"
+                      ><input class="checkbox size-6 shrink-0" type="checkbox" name="clearApiKey" />
+                      Clear saved embedding API key</label
+                    >
+                  {/if}<button
                     class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
                     type="submit"
                     disabled={isPending("embeddings")}
