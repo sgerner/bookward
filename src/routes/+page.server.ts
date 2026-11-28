@@ -733,15 +733,23 @@ export const actions: Actions = {
       return fail(400, { message: "Add a valid name and public URL." });
     const name = label.data ?? new URL(url.data).hostname.replace(/^www\./i, "");
     try {
-      const preview = await engine<{ count: number; url?: string }>("/api/sources/preview", {
+      const preview = await engine<{
+        count: number;
+        raw_count?: number;
+        deferred_genre_count?: number;
+        url?: string;
+      }>("/api/sources/preview", {
         method: "POST",
         body: JSON.stringify({ url: url.data, filters }),
       });
       if (preview.count === 0)
         return fail(400, {
-          message: filters.include_genres.length || filters.exclude_genres.length
-            ? "No books matched these filters."
-            : "No recognizable books were found at that URL.",
+          message:
+            typeof preview.raw_count === "number" && preview.raw_count === 0
+              ? "No recognizable books were found at that URL."
+              : filters.include_genres.length || filters.exclude_genres.length
+                ? "No books matched these filters."
+                : "No recognizable books were found at that URL.",
         });
       const resolvedUrl =
         typeof preview.url === "string" && preview.url.trim()
@@ -756,8 +764,18 @@ export const actions: Actions = {
           filters,
         }),
       });
+      const deferredGenreCount =
+        filters.include_genres.length > 0 &&
+        typeof preview.deferred_genre_count === "number" &&
+        preview.deferred_genre_count > 0
+          ? preview.deferred_genre_count
+          : 0;
+      const deferredGenreNote =
+        deferredGenreCount > 0
+          ? ` The queued scan will verify include genres on ${deferredGenreCount} untagged book${deferredGenreCount === 1 ? "" : "s"}.`
+          : "";
       return {
-        message: `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${preview.count} book${preview.count === 1 ? "" : "s"} detected).`,
+        message: `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${preview.count} book${preview.count === 1 ? "" : "s"} detected).${deferredGenreNote}`,
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });

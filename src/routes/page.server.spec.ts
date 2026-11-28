@@ -551,6 +551,116 @@ describe("page actions", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("rejects a custom source when tagged feed entries do not match genre filters", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          count: 0,
+          raw_count: 4,
+          deferred_genre_count: 0,
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.set("label", "Tagged Romance Feed");
+    body.set("url", "https://books.example/romance.xml");
+    body.set("includeGenres", "science fiction");
+    const result = (await actions.source!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never)) as { status: number; data: { message: string; error: boolean } };
+    expect(result).toMatchObject({
+      status: 400,
+      data: {
+        message: "No books matched these filters.",
+        error: true,
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("accepts untagged sources with include_genres and notes deferred scan verification", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 3,
+            raw_count: 4,
+            deferred_genre_count: 2,
+            url: "https://books.example/upcoming.xml",
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 21, job_id: 8 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 1,
+            raw_count: 1,
+            deferred_genre_count: 1,
+            url: "https://books.example/editorial-list",
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 22, job_id: 9 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const permanentBody = new FormData();
+    permanentBody.set("label", "Upcoming Mixed Feed");
+    permanentBody.set("url", "https://books.example/upcoming.xml");
+    permanentBody.set("includeGenres", "Science fiction, Fantasy");
+    permanentBody.set("excludeGenres", "Romance");
+    const permanentResult = await actions.source!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: permanentBody,
+      }),
+    } as never);
+    expect(permanentResult).toEqual({
+      message:
+        "Permanent source added; its first scan is queued (3 books detected). The queued scan will verify include genres on 2 untagged books.",
+    });
+
+    const oneTimeBody = new FormData();
+    oneTimeBody.set("label", "Editorial List");
+    oneTimeBody.set("url", "https://books.example/editorial-list");
+    oneTimeBody.set("lifecycle", "one_time");
+    oneTimeBody.set("includeGenres", "Literary fiction");
+    const oneTimeResult = await actions.source!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: oneTimeBody,
+      }),
+    } as never);
+    expect(oneTimeResult).toEqual({
+      message:
+        "One-time import added; its first scan is queued (1 book detected). The queued scan will verify include genres on 1 untagged book.",
+    });
+  });
+
   it("persists the resolved feed URL from preview while keeping the website hostname as default name", async () => {
     const fetchMock = vi
       .fn()

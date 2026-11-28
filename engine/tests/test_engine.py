@@ -35,6 +35,7 @@ from afterword_engine.ingestion import (
     enrich_goodreads_blog_items,
     fetch_bytes,
     filter_source_items,
+    filter_unenriched_source_items,
     import_csv,
     import_goodreads_csv,
     import_goodreads_rss,
@@ -1011,6 +1012,235 @@ def test_source_filters_match_genres_and_keep_untagged_books():
         [{"title": "Generic fiction", "genres": ["Fiction"]}],
         {"include_genres": ["Science fiction"]},
     ) == []
+    possible, deferred = filter_unenriched_source_items(items, filters)
+    assert [item["title"] for item in possible] == ["Fantasy book", "Untagged book"]
+    assert deferred == 1
+    exclude_only, exclude_deferred = filter_unenriched_source_items(
+        items, {"exclude_genres": ["romance"]}
+    )
+    assert [item["title"] for item in exclude_only] == ["Fantasy book", "Untagged book"]
+    assert exclude_deferred == 0
+
+
+def test_parse_book_items_extracts_rss_and_atom_categories_and_strips_noise():
+    rss = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <title>Publisher Dispatches</title>
+        <item>
+          <title>A Memory Called Empire</title>
+          <author>Arkady Martine</author>
+          <link>https://books.example.test/memory-called-empire</link>
+          <category>Science Fiction</category>
+          <category domain="https://books.example.test/topics">Space Opera</category>
+          <category>science-fiction</category>
+        </item>
+        <item>
+          <title>Editorial Weekly Pick</title>
+          <author>A Critic</author>
+          <link>https://books.example.test/weekly-pick</link>
+          <category>Staff Picks</category>
+          <category>813.54</category>
+          <category>12345</category>
+        </item>
+      </channel>
+    </rss>"""
+    rss_items = parse_book_items(
+        rss, "application/rss+xml", "https://books.example.test/feed.xml"
+    )
+    assert len(rss_items) == 2
+    assert rss_items[0]["genres"] == ["Science Fiction", "Space Opera"]
+    assert rss_items[1]["genres"] == []
+
+    atom = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <title>Speculative Releases</title>
+      <entry>
+        <title>The Spear Cuts Through Water</title>
+        <author><name>Simon Jimenez</name></author>
+        <link href="https://books.example.test/spear" />
+        <category term="science-fiction" label="Science Fiction" />
+        <category term="sff" label="Speculative Fiction" />
+        <category term="Epic Fantasy" />
+      </entry>
+    </feed>"""
+    atom_items = parse_book_items(
+        atom, "application/atom+xml", "https://books.example.test/atom.xml"
+    )
+    assert len(atom_items) == 1
+    assert atom_items[0]["genres"] == [
+        "Science Fiction",
+        "Speculative Fiction",
+        "sff",
+        "Epic Fantasy",
+    ]
+
+
+@respx.mock
+def test_preview_source_filters_tagged_feeds_and_defers_untagged_include_genres(
+    database, monkeypatch
+):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    respx.get("https://93.184.216.34/mixed.rss").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0">
+              <channel>
+                <title>Mixed Book Feed</title>
+                <item>
+                  <title>Children of Time</title>
+                  <author>Adrian Tchaikovsky</author>
+                  <category>Science Fiction</category>
+                </item>
+                <item>
+                  <title>Romantic Sci-Fi</title>
+                  <author>A Writer</author>
+                  <category>Science Fiction</category>
+                  <category>Romance</category>
+                </item>
+                <item>
+                  <title>Pure Fantasy</title>
+                  <author>B Writer</author>
+                  <category>Fantasy</category>
+                </item>
+                <item>
+                  <title>Untagged Essay Collection</title>
+                  <author>C Writer</author>
+                </item>
+                <item>
+                  <title>Bookseller Spotlight</title>
+                  <author>D Writer</author>
+                  <category>Staff Picks</category>
+                  <category>99102</category>
+                </item>
+              </channel>
+            </rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+    respx.get("https://93.184.216.34/tagged.atom").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Tagged Atom Feed</title>
+              <entry>
+                <title>Book Lovers</title>
+                <author><name>Emily Henry</name></author>
+                <category term="romance" label="Contemporary Romance" />
+              </entry>
+              <entry>
+                <title>Salt, Fat, Acid, Heat</title>
+                <author><name>Samin Nosrat</name></author>
+                <category term="cooking" label="Cooking" />
+              </entry>
+            </feed>""",
+            headers={"content-type": "application/atom+xml"},
+        )
+    )
+    respx.get("https://93.184.216.34/untagged-list").mock(
+        return_value=httpx.Response(
+            200,
+            text="""
+            <html><head>
+              <script type="application/ld+json">
+                [
+                  {"@type": "Book", "name": "Untagged Book One", "author": "Author One"},
+                  {"@type": "Book", "name": "Untagged Book Two", "author": "Author Two"}
+                ]
+              </script>
+            </head><body></body></html>
+            """,
+            headers={"content-type": "text/html"},
+        )
+    )
+
+    mixed_preview = asyncio.run(
+        preview_source(
+            "https://books.example.test/mixed.rss",
+            {"include_genres": ["science fiction"], "exclude_genres": ["romance"]},
+        )
+    )
+    assert mixed_preview["raw_count"] == 5
+    assert mixed_preview["count"] == 3
+    assert mixed_preview["deferred_genre_count"] == 2
+    assert [item["title"] for item in mixed_preview["sample"]] == [
+        "Children of Time",
+        "Untagged Essay Collection",
+        "Bookseller Spotlight",
+    ]
+
+    exclude_preview = asyncio.run(
+        preview_source(
+            "https://books.example.test/mixed.rss",
+            {"exclude_genres": ["romance"]},
+        )
+    )
+    assert exclude_preview["raw_count"] == 5
+    assert exclude_preview["count"] == 4
+    assert exclude_preview["deferred_genre_count"] == 0
+    assert [item["title"] for item in exclude_preview["sample"]] == [
+        "Children of Time",
+        "Pure Fantasy",
+        "Untagged Essay Collection",
+        "Bookseller Spotlight",
+    ]
+
+    zero_match_atom = asyncio.run(
+        preview_source(
+            "https://books.example.test/tagged.atom",
+            {"include_genres": ["science fiction"]},
+        )
+    )
+    assert zero_match_atom["raw_count"] == 2
+    assert zero_match_atom["count"] == 0
+    assert zero_match_atom["deferred_genre_count"] == 0
+    assert zero_match_atom["sample"] == []
+
+    atom_label_match = asyncio.run(
+        preview_source(
+            "https://books.example.test/tagged.atom",
+            {"include_genres": ["contemporary romance"]},
+        )
+    )
+    assert atom_label_match["count"] == 1
+    assert atom_label_match["deferred_genre_count"] == 0
+    assert atom_label_match["sample"][0]["title"] == "Book Lovers"
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        api_preview = client.post(
+            "/api/sources/preview",
+            json={
+                "url": "https://books.example.test/untagged-list",
+                "filters": {"include_genres": ["fantasy"]},
+            },
+        )
+        assert api_preview.status_code == 200
+        assert api_preview.json()["count"] == 2
+        assert api_preview.json()["raw_count"] == 2
+        assert api_preview.json()["deferred_genre_count"] == 2
+
+        token = client.post(
+            "/api/settings/api-tokens", json={"name": "Preview v1 test"}
+        ).json()["token"]
+        v1_preview = client.post(
+            "/api/v1/sources/preview",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "url": "https://books.example.test/untagged-list",
+                "filters": {"include_genres": ["fantasy"]},
+            },
+        )
+        assert v1_preview.status_code == 200
+        assert v1_preview.json()["count"] == 2
+        assert v1_preview.json()["deferred_genre_count"] == 2
 
 
 def test_scan_source_applies_filters_and_removes_stale_unmatched_candidates(database, monkeypatch):

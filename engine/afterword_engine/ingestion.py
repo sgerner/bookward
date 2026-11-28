@@ -210,6 +210,40 @@ def filter_source_items(items, filters):
     return filtered
 
 
+def filter_unenriched_source_items(items, filters):
+    """Filter parsed source items before catalog enrichment.
+
+    Tagged items are checked against include and exclude genre filters
+    immediately. When ``include_genres`` is set, untagged items remain
+    eligible until catalog enrichment can verify their subjects, and their
+    count is returned as ``deferred_genre_count``.
+    """
+
+    configured = normalize_source_filters(filters)
+    cleaned = _clean_parsed_subjects(items)
+    if not configured["include_genres"]:
+        return filter_source_items(cleaned, configured), 0
+    possible = []
+    deferred_genre_count = 0
+    for item in cleaned:
+        genres = item.get("genres") or []
+        if not genres:
+            possible.append(item)
+            deferred_genre_count += 1
+            continue
+        if any(
+            _genre_matches(wanted, genre)
+            for wanted in configured["include_genres"]
+            for genre in genres
+        ) and not any(
+            _genre_matches(blocked, genre)
+            for blocked in configured["exclude_genres"]
+            for genre in genres
+        ):
+            possible.append(item)
+    return possible, deferred_genre_count
+
+
 def _clean_text(value, limit=4000):
     text = BeautifulSoup(html.unescape(str(value or "")), "html.parser").get_text(" ", strip=True)
     return re.sub(r"\s+", " ", text).strip()[:limit]
@@ -3156,6 +3190,28 @@ def discover_feed_urls(content: bytes, page_url: str, original_url: str = "") ->
     return ordered
 
 
+def _feed_entry_genres(entry):
+    if not isinstance(entry, dict):
+        return []
+    raw_genres = []
+    for field in ("tags", "category"):
+        value = entry.get(field)
+        if not value:
+            continue
+        values = value if isinstance(value, (list, tuple)) else [value]
+        for item in values:
+            if isinstance(item, dict):
+                attrs = item.get("attributes")
+                attrs = attrs if isinstance(attrs, dict) else {}
+                for key in ("label", "term"):
+                    candidate = item.get(key) or attrs.get(key)
+                    if isinstance(candidate, str) and candidate.strip():
+                        raw_genres.append(candidate)
+            elif isinstance(item, str) and item.strip():
+                raw_genres.append(item)
+    return normalize_subjects(raw_genres, limit=METADATA_GENRE_LIMIT)
+
+
 def parse_book_items(content: bytes, content_type: str, source_url: str):
     lowered_type = str(content_type or "").lower()
     if (
@@ -3177,6 +3233,7 @@ def parse_book_items(content: bytes, content_type: str, source_url: str):
                         urljoin(source_url, str(e.get("link"))) if e.get("link") else "",
                         source_url,
                     ),
+                    "genres": _feed_entry_genres(e),
                 },
                 [e.get(key) for key in ("isbn13", "isbn10", "isbn")],
             )
@@ -4297,12 +4354,13 @@ async def preview_source(url, filters=None):
     else:
         content_type, items = await _fetch_and_parse_source(url)
         resolved_url = url
-    filtered = filter_source_items(items, filters)
+    filtered, deferred_genre_count = filter_unenriched_source_items(items, filters)
     return {
         "url": resolved_url,
         "content_type": content_type,
         "count": len(filtered),
         "raw_count": len(items),
+        "deferred_genre_count": deferred_genre_count,
         "sample": filtered[:5],
     }
 
@@ -4412,29 +4470,7 @@ async def scan_source(source):
     _, items = await _fetch_and_parse_source(source["url"])
     raw_count = len(items)
     configured_filters = normalize_source_filters(source.get("filters"))
-    cleaned = _clean_parsed_subjects(items)
-    if configured_filters["include_genres"]:
-        # Keep untagged rows in the candidate pool until the catalog has had a
-        # chance to supply subjects. Known non-matches can still be removed
-        # before the expensive provider pass.
-        possible = [
-            item for item in cleaned
-            if not item.get("genres")
-            or (
-                any(
-                    _genre_matches(wanted, genre)
-                    for wanted in configured_filters["include_genres"]
-                    for genre in item.get("genres", [])
-                )
-                and not any(
-                    _genre_matches(blocked, genre)
-                    for blocked in configured_filters["exclude_genres"]
-                    for genre in item.get("genres", [])
-                )
-            )
-        ]
-    else:
-        possible = filter_source_items(cleaned, configured_filters)
+    possible, _ = filter_unenriched_source_items(items, configured_filters)
 
     # A prior scan or quality pass may already know identifiers and catalog
     # fields that the current feed omits. Hydrate stored metadata first and
