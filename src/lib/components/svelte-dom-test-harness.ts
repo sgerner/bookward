@@ -1,26 +1,49 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { build, type Plugin, type Rollup } from 'vite';
 
-const CHROME_CANDIDATES = [
-	process.env.CHROME_BIN,
-	'/usr/bin/google-chrome',
-	'/usr/bin/google-chrome-stable',
-	'/usr/bin/chromium',
-	'/usr/bin/chromium-browser',
-	'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-].filter((entry): entry is string => Boolean(entry));
+export function findChromeBinary(): string | null {
+	const pwRoot = join(homedir(), '.cache/ms-playwright');
+	const pwCandidates = existsSync(pwRoot)
+		? [
+				...readdirSync(pwRoot)
+					.filter((name) => name.startsWith('chromium-'))
+					.sort()
+					.reverse()
+					.map((name) => join(pwRoot, name, 'chrome-linux64/chrome')),
+				...readdirSync(pwRoot)
+					.filter((name) => name.startsWith('chromium_headless_shell-'))
+					.sort()
+					.reverse()
+					.map((name) =>
+						join(pwRoot, name, 'chrome-headless-shell-linux64/chrome-headless-shell'),
+					),
+			]
+		: [];
+	const candidates = [
+		process.env.CHROME_BIN,
+		'/usr/bin/google-chrome',
+		'/usr/bin/google-chrome-stable',
+		'/usr/bin/chromium',
+		'/usr/bin/chromium-browser',
+		'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+		...pwCandidates,
+	].filter((entry): entry is string => Boolean(entry));
 
-export function resolveChromeBinary(): string {
-	for (const candidate of CHROME_CANDIDATES) {
+	for (const candidate of candidates) {
 		if (existsSync(candidate)) return candidate;
 	}
-	throw new Error(
-		`No Chrome/Chromium binary found for Svelte DOM tests (checked: ${CHROME_CANDIDATES.join(', ')})`,
-	);
+	return null;
+}
+
+export function resolveChromeBinary(): string {
+	const found = findChromeBinary();
+	if (found) return found;
+	throw new Error('No Chrome/Chromium binary found for Svelte DOM tests');
 }
 
 type VirtualFiles = Record<string, string>;
@@ -221,11 +244,13 @@ export class CdpBrowserSession {
 		const proc = spawn(
 			chromeBin,
 			[
-				'--headless',
+				...(chromeBin.includes('chrome-headless-shell') ? [] : ['--headless']),
 				'--no-sandbox',
 				'--disable-gpu',
 				'--disable-dev-shm-usage',
 				'--disable-background-networking',
+				'--no-first-run',
+				'--no-default-browser-check',
 				'--force-prefers-reduced-motion',
 				'--remote-debugging-pipe',
 				'about:blank',
@@ -237,8 +262,13 @@ export class CdpBrowserSession {
 		const pipeWrite = proc.stdio[3] as Writable;
 		const pipeRead = proc.stdio[4] as Readable;
 		const session = new CdpBrowserSession(proc, pipeWrite, pipeRead);
-		await session.init(viewport);
-		return session;
+		try {
+			await session.init(viewport);
+			return session;
+		} catch (err) {
+			await session.close();
+			throw err;
+		}
 	}
 
 	private handleMessage(msg: CdpMessage) {
@@ -270,18 +300,21 @@ export class CdpBrowserSession {
 		this.listeners.get(method)!.add(handler);
 	}
 
-	async send(
+	async send<T = Record<string, unknown>>(
 		method: string,
 		params: Record<string, unknown> = {},
 		useSession = true,
-	): Promise<Record<string, unknown>> {
+	): Promise<T> {
 		const id = this.nextId++;
 		const payload: Record<string, unknown> = { id, method, params };
 		if (useSession && this.sessionId) {
 			payload.sessionId = this.sessionId;
 		}
 		return new Promise((resolve, reject) => {
-			this.pending.set(id, { resolve, reject });
+			this.pending.set(id, {
+				resolve: resolve as (value: Record<string, unknown>) => void,
+				reject,
+			});
 			this.pipeWrite.write(`${JSON.stringify(payload)}\0`);
 		});
 	}
@@ -379,6 +412,10 @@ export class CdpBrowserSession {
 		return resultObj.value as T;
 	}
 
+	eval<T = unknown>(expression: string): Promise<T> {
+		return this.evaluate<T>(expression);
+	}
+
 	async mouseClickAt(x: number, y: number) {
 		await this.send('Input.dispatchMouseEvent', {
 			type: 'mousePressed',
@@ -435,6 +472,10 @@ export class CdpBrowserSession {
 	}
 
 	async close() {
+		for (const waiter of this.pending.values()) {
+			waiter.reject(new Error('CDP session closed'));
+		}
+		this.pending.clear();
 		if (this.proc.exitCode === null && !this.proc.killed) {
 			this.proc.kill('SIGTERM');
 			await new Promise<void>((resolve) => {

@@ -1,8 +1,5 @@
-import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import http from "node:http";
-import net from "node:net";
-import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
@@ -10,6 +7,7 @@ import tailwindcss from "@tailwindcss/vite";
 import { parse } from "svelte/compiler";
 import { build, type Plugin } from "vite";
 import { describe, expect, it } from "vitest";
+import { CdpBrowserSession, findChromeBinary } from "./components/svelte-dom-test-harness";
 
 const LIB_DIR = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(LIB_DIR, "../..");
@@ -75,119 +73,6 @@ function collectElements(node: unknown): ElementMatch[] {
     }
   }
   return found;
-}
-
-function findChromeBinary(): string | null {
-  const pwRoot = join(homedir(), ".cache/ms-playwright");
-  const pwHeadlessShell = existsSync(pwRoot)
-    ? readdirSync(pwRoot)
-        .filter((name) => name.startsWith("chromium_headless_shell-"))
-        .sort()
-        .reverse()
-        .map((name) =>
-          join(pwRoot, name, "chrome-headless-shell-linux64/chrome-headless-shell"),
-        )
-    : [];
-  const pwCandidates = existsSync(pwRoot)
-    ? readdirSync(pwRoot)
-        .filter((name) => name.startsWith("chromium-"))
-        .sort()
-        .reverse()
-        .map((name) => join(pwRoot, name, "chrome-linux64/chrome"))
-    : [];
-  const candidates = [
-    process.env.CHROME_BIN,
-    ...pwHeadlessShell,
-    ...pwCandidates,
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ];
-  for (const candidate of candidates) {
-    if (candidate && existsSync(candidate)) return candidate;
-  }
-  return null;
-}
-
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = net.createServer();
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      const port = typeof address === "object" && address ? address.port : 0;
-      server.close((err) => (err ? reject(err) : resolvePort(port)));
-    });
-    server.on("error", reject);
-  });
-}
-
-class CdpClient {
-  private ws: WebSocket | null = null;
-  private nextId = 1;
-  private pending = new Map<
-    number,
-    { resolve: (value: unknown) => void; reject: (err: Error) => void }
-  >();
-
-  constructor(private readonly wsUrl: string) {}
-
-  async connect(): Promise<void> {
-    const ws = new WebSocket(this.wsUrl);
-    this.ws = ws;
-    await new Promise<void>((resolveOpen, rejectOpen) => {
-      ws.addEventListener("open", () => resolveOpen(), { once: true });
-      ws.addEventListener("error", () => rejectOpen(new Error("CDP WebSocket error")), {
-        once: true,
-      });
-    });
-    ws.addEventListener("message", (event) => {
-      const payload = JSON.parse(String(event.data)) as {
-        id?: number;
-        result?: unknown;
-        error?: unknown;
-      };
-      if (!payload.id) return;
-      const waiter = this.pending.get(payload.id);
-      if (!waiter) return;
-      this.pending.delete(payload.id);
-      if (payload.error) waiter.reject(new Error(JSON.stringify(payload.error)));
-      else waiter.resolve(payload.result);
-    });
-  }
-
-  send<T = Record<string, unknown>>(
-    method: string,
-    params: Record<string, unknown> = {},
-  ): Promise<T> {
-    const id = this.nextId++;
-    return new Promise<T>((resolveSend, rejectSend) => {
-      this.pending.set(id, {
-        resolve: resolveSend as (value: unknown) => void,
-        reject: rejectSend,
-      });
-      this.ws?.send(JSON.stringify({ id, method, params }));
-    });
-  }
-
-  async eval<T>(expression: string): Promise<T> {
-    const response = await this.send<{
-      result?: { value?: T };
-      exceptionDetails?: unknown;
-    }>("Runtime.evaluate", {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    if (response.exceptionDetails) {
-      throw new Error(`CDP eval error: ${JSON.stringify(response.exceptionDetails)}`);
-    }
-    return response.result?.value as T;
-  }
-
-  close(): void {
-    this.ws?.close();
-  }
 }
 
 async function buildReaderShellHarness() {
@@ -618,52 +503,10 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
         server.on("error", rejectListen);
       });
       const baseUrl = `http://127.0.0.1:${port}`;
-      const binary = findChromeBinary()!;
-      const tempDir = mkdtempSync(join(tmpdir(), "bookward-sticky-shell-spec-"));
-      const debugPort = await getFreePort();
-      let proc: ChildProcess | null = null;
-      let cdp: CdpClient | null = null;
+      let cdp: CdpBrowserSession | null = null;
 
       try {
-        proc = spawn(
-          binary,
-          [
-            ...(binary.includes("chrome-headless-shell") ? [] : ["--headless=new"]),
-            "--no-sandbox",
-            "--disable-gpu",
-            "--disable-dev-shm-usage",
-            "--force-prefers-reduced-motion",
-            `--remote-debugging-port=${debugPort}`,
-            `--user-data-dir=${tempDir}`,
-            "about:blank",
-          ],
-          { stdio: "ignore" },
-        );
-
-        let wsUrl = "";
-        for (let attempt = 0; attempt < 80; attempt++) {
-          try {
-            const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
-            if (res.ok) {
-              const targets = (await res.json()) as Array<{
-                type: string;
-                webSocketDebuggerUrl?: string;
-              }>;
-              const page = targets.find((t) => t.type === "page");
-              if (page?.webSocketDebuggerUrl) {
-                wsUrl = page.webSocketDebuggerUrl;
-                break;
-              }
-            }
-          } catch {}
-          await new Promise((r) => setTimeout(r, 50));
-        }
-        expect(wsUrl).not.toBe("");
-
-        cdp = new CdpClient(wsUrl);
-        await cdp.connect();
-        await cdp.send("Page.enable");
-        await cdp.send("Runtime.enable");
+        cdp = await CdpBrowserSession.launch({ width: 390, height: 844 });
         await cdp.send("Emulation.setDeviceMetricsOverride", {
           width: 390,
           height: 844,
@@ -672,13 +515,15 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
         });
         await cdp.send("Page.navigate", { url: baseUrl });
 
-        for (let attempt = 0; attempt < 80; attempt++) {
-          const ready = await cdp.eval<boolean>(
+        let harnessReady = false;
+        for (let attempt = 0; attempt < 300; attempt++) {
+          harnessReady = await cdp.eval<boolean>(
             "typeof window.__shellHarness?.mountHome === 'function'",
           );
-          if (ready) break;
+          if (harnessReady) break;
           await new Promise((r) => setTimeout(r, 50));
         }
+        expect(harnessReady).toBe(true);
 
         const undoForm = {
           message: 'Shortlisted "Wayfarers Chronicle Book 1".',
@@ -986,13 +831,10 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
           await cdp.eval<string>("getComputedStyle(document.getElementById('main-content')).overflowY"),
         ).toBe("visible");
       } finally {
-        cdp?.close();
-        proc?.kill("SIGTERM");
-        await new Promise((r) => setTimeout(r, 100));
-        rmSync(tempDir, { recursive: true, force: true });
+        await cdp?.close();
         await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
       }
     },
-    45_000,
+    90_000,
   );
 });

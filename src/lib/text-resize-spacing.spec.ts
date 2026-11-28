@@ -1,8 +1,5 @@
-import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import http from "node:http";
-import net from "node:net";
-import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
@@ -11,6 +8,7 @@ import tailwindcss from "@tailwindcss/vite";
 import { render } from "svelte/server";
 import { build, type Plugin } from "vite";
 import { describe, expect, it } from "vitest";
+import { CdpBrowserSession, findChromeBinary } from "./components/svelte-dom-test-harness";
 import ThemePicker from "./components/ThemePicker.svelte";
 
 const LIB_DIR = dirname(fileURLToPath(import.meta.url));
@@ -19,119 +17,6 @@ const ROUTES_DIR = join(LIB_DIR, "../routes");
 
 function readSource(relativePath: string): string {
   return readFileSync(fileURLToPath(new URL(relativePath, import.meta.url)), "utf8");
-}
-
-function findChromeBinary(): string | null {
-  const pwRoot = join(homedir(), ".cache/ms-playwright");
-  const pwHeadlessShell = existsSync(pwRoot)
-    ? readdirSync(pwRoot)
-        .filter((name) => name.startsWith("chromium_headless_shell-"))
-        .sort()
-        .reverse()
-        .map((name) =>
-          join(pwRoot, name, "chrome-headless-shell-linux64/chrome-headless-shell"),
-        )
-    : [];
-  const pwCandidates = existsSync(pwRoot)
-    ? readdirSync(pwRoot)
-        .filter((name) => name.startsWith("chromium-"))
-        .sort()
-        .reverse()
-        .map((name) => join(pwRoot, name, "chrome-linux64/chrome"))
-    : [];
-  const candidates = [
-    process.env.CHROME_BIN,
-    ...pwHeadlessShell,
-    ...pwCandidates,
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ];
-  for (const candidate of candidates) {
-    if (candidate && existsSync(candidate)) return candidate;
-  }
-  return null;
-}
-
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = net.createServer();
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      const port = typeof address === "object" && address ? address.port : 0;
-      server.close((err) => (err ? reject(err) : resolvePort(port)));
-    });
-    server.on("error", reject);
-  });
-}
-
-class CdpClient {
-  private ws: WebSocket | null = null;
-  private nextId = 1;
-  private pending = new Map<
-    number,
-    { resolve: (value: unknown) => void; reject: (err: Error) => void }
-  >();
-
-  constructor(private readonly wsUrl: string) {}
-
-  async connect(): Promise<void> {
-    const ws = new WebSocket(this.wsUrl);
-    this.ws = ws;
-    await new Promise<void>((resolveOpen, rejectOpen) => {
-      ws.addEventListener("open", () => resolveOpen(), { once: true });
-      ws.addEventListener("error", () => rejectOpen(new Error("CDP WebSocket error")), {
-        once: true,
-      });
-    });
-    ws.addEventListener("message", (event) => {
-      const payload = JSON.parse(String(event.data)) as {
-        id?: number;
-        result?: unknown;
-        error?: unknown;
-      };
-      if (!payload.id) return;
-      const waiter = this.pending.get(payload.id);
-      if (!waiter) return;
-      this.pending.delete(payload.id);
-      if (payload.error) waiter.reject(new Error(JSON.stringify(payload.error)));
-      else waiter.resolve(payload.result);
-    });
-  }
-
-  send<T = Record<string, unknown>>(
-    method: string,
-    params: Record<string, unknown> = {},
-  ): Promise<T> {
-    const id = this.nextId++;
-    return new Promise<T>((resolveSend, rejectSend) => {
-      this.pending.set(id, {
-        resolve: resolveSend as (value: unknown) => void,
-        reject: rejectSend,
-      });
-      this.ws?.send(JSON.stringify({ id, method, params }));
-    });
-  }
-
-  async eval<T>(expression: string): Promise<T> {
-    const response = await this.send<{
-      result?: { value?: T };
-      exceptionDetails?: unknown;
-    }>("Runtime.evaluate", {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    if (response.exceptionDetails) {
-      throw new Error(`CDP eval error: ${JSON.stringify(response.exceptionDetails)}`);
-    }
-    return response.result?.value as T;
-  }
-
-  close(): void {
-    this.ws?.close();
-  }
 }
 
 type HarnessAssets = {
@@ -443,62 +328,12 @@ async function withHarnessServer<T>(
   }
 }
 
-async function withHeadlessChrome<T>(fn: (cdp: CdpClient) => Promise<T>): Promise<T> {
-  const binary = findChromeBinary();
-  if (!binary) {
-    throw new Error("Chrome binary unavailable");
-  }
-  const tempDir = mkdtempSync(join(tmpdir(), "bookward-reflow-spec-"));
-  const debugPort = await getFreePort();
-  let proc: ChildProcess | null = null;
-  let cdp: CdpClient | null = null;
-
+async function withHeadlessChrome<T>(fn: (cdp: CdpBrowserSession) => Promise<T>): Promise<T> {
+  const cdp = await CdpBrowserSession.launch({ width: 1280, height: 800 });
   try {
-    proc = spawn(
-      binary,
-      [
-        ...(binary.includes("chrome-headless-shell") ? [] : ["--headless=new"]),
-        "--no-sandbox",
-        "--disable-gpu",
-        "--disable-dev-shm-usage",
-        "--enable-features=NetworkService,NetworkServiceInProcess",
-        `--remote-debugging-port=${debugPort}`,
-        `--user-data-dir=${tempDir}`,
-        "about:blank",
-      ],
-      { stdio: "ignore" },
-    );
-
-    let wsUrl = "";
-    for (let attempt = 0; attempt < 80; attempt++) {
-      try {
-        const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
-        if (res.ok) {
-          const targets = (await res.json()) as Array<{
-            type: string;
-            webSocketDebuggerUrl?: string;
-          }>;
-          const page = targets.find((target) => target.type === "page");
-          if (page?.webSocketDebuggerUrl) {
-            wsUrl = page.webSocketDebuggerUrl;
-            break;
-          }
-        }
-      } catch {}
-      await new Promise((r) => setTimeout(r, 50));
-    }
-    if (!wsUrl) throw new Error("Timed out connecting to headless Chrome");
-
-    cdp = new CdpClient(wsUrl);
-    await cdp.connect();
-    await cdp.send("Page.enable");
-    await cdp.send("Runtime.enable");
     return await fn(cdp);
   } finally {
-    cdp?.close();
-    proc?.kill("SIGTERM");
-    await new Promise((r) => setTimeout(r, 100));
-    rmSync(tempDir, { recursive: true, force: true });
+    await cdp.close();
   }
 }
 
@@ -747,13 +582,15 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
           await cdp.send("Page.navigate", { url: baseUrl });
 
           // Wait for the real Vite client bundle to register window.__harness
-          for (let attempt = 0; attempt < 80; attempt++) {
-            const ready = await cdp.eval<boolean>(
+          let harnessReady = false;
+          for (let attempt = 0; attempt < 300; attempt++) {
+            harnessReady = await cdp.eval<boolean>(
               "typeof window.__harness?.mountRoute === 'function'",
             );
-            if (ready) break;
+            if (harnessReady) break;
             await new Promise((r) => setTimeout(r, 50));
           }
+          expect(harnessReady).toBe(true);
 
           // 1. Verify Tailwind utility cascade wins on plain .btn AND .btn-reflow above 24rem
           const cascadeMetrics = await cdp.eval<{
@@ -1110,7 +947,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             findBtn.click();
           })()`);
 
-          for (let attempt = 0; attempt < 60; attempt++) {
+          for (let attempt = 0; attempt < 200; attempt++) {
             const count = await cdp.eval<number>(
               "document.querySelectorAll('dialog[open][aria-labelledby=\"librarr-search-title\"] article').length",
             );
@@ -1248,6 +1085,6 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
         });
       });
     },
-    45_000,
+    90_000,
   );
 });
