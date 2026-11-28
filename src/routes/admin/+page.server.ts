@@ -1,13 +1,7 @@
 import { error as httpError, fail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import { EngineError, engine } from '#lib/server/engine.js';
-import { formatWaitDuration } from '#lib/lockout-ui.js';
-import {
-	currentClientIp,
-	currentSessionToken,
-	resolveClientAddress,
-	withRequestContext
-} from '#lib/server/request-context.js';
+import { runPasswordConfirmedAction } from '#lib/server/password-reauth.js';
 
 type Account = {
 	id: string;
@@ -230,12 +224,10 @@ export const actions: Actions = {
 		}
 	},
 	deleteAccount: async (event) => {
-		const { request, locals, setHeaders } = event;
+		const { request, locals } = event;
 		const form = await request.formData();
 		const account_id = String(form.get('account_id') || '').trim();
 		const confirm_username = String(form.get('confirm_username') || '').trim();
-		const hasCurrentPassword = form.has('current_password');
-		const current_password = String(form.get('current_password') || '');
 		const formId = account_id ? `deleteAccount-${account_id}` : 'deleteAccount';
 		if (!account_id) {
 			return fail(400, {
@@ -245,75 +237,52 @@ export const actions: Actions = {
 				fieldErrors: {}
 			});
 		}
+		const isOtherAccount = account_id !== locals?.user?.id;
 		const fieldErrors: Record<string, string> = {};
-		if (account_id !== locals.user?.id && !confirm_username) {
+		if (isOtherAccount && !confirm_username) {
 			fieldErrors.confirm_username = 'Type the username to confirm deleting this account.';
 		}
-		if (account_id !== locals.user?.id && hasCurrentPassword && !current_password) {
-			fieldErrors.current_password = 'Enter your current password.';
-		}
-		if (Object.keys(fieldErrors).length > 0) {
-			return fail(400, {
-				formId,
-				message: fieldErrors.confirm_username ?? fieldErrors.current_password!,
-				error: true as const,
-				fieldErrors
-			});
-		}
-		const clientIp = currentClientIp() ?? resolveClientAddress(event);
-		try {
-			const deleted = await withRequestContext(
-				{ sessionToken: currentSessionToken(), clientIp },
-				() =>
-					engine<{
-						username?: string;
-						has_local_username?: boolean;
-						display_name?: string;
-					}>(
-						`/admin/accounts/${encodeURIComponent(account_id)}`,
-						{
-							method: 'DELETE',
-							body: JSON.stringify({
-								confirm_username: confirm_username || undefined,
-								current_password
-							})
-						},
-						10 * 60_000
-					)
-			);
-			const deletedHasLocal =
-				typeof deleted.has_local_username === 'boolean'
-					? deleted.has_local_username
-					: Boolean(deleted.username?.trim()) &&
-						!deleted.username!.trim().toLowerCase().startsWith('oidc:');
-			const deletedLabel = deletedHasLocal
-				? deleted.username || confirm_username
-				: deleted.display_name?.trim() || 'SSO-only account';
-			return {
-				formId: 'deleteAccount',
-				message: `Account ${deletedLabel} deleted.`
-			};
-		} catch (error) {
-			if (error instanceof EngineError && error.status === 429) {
-				const retryAfterSeconds = error.retryAfterSeconds ?? 900;
-				setHeaders?.({ 'retry-after': String(retryAfterSeconds) });
-				return fail(429, {
-					formId,
-					message: `Too many password attempts. Wait ${formatWaitDuration(retryAfterSeconds)} before trying again.`,
-					error: true as const,
-					fieldErrors: {},
-					rateLimited: true as const,
-					retryAfterSeconds
-				});
-			}
-			const status = error instanceof EngineError ? error.status : 503;
-			const msg = error instanceof Error ? error.message : 'Account operation failed.';
-			const mappedFieldErrors: Record<string, string> = /current password/i.test(msg)
-				? { current_password: msg }
-				: status === 400 && /confirm deleting this account/i.test(msg)
-					? { confirm_username: msg }
-					: {};
-			return failure(formId, error, mappedFieldErrors);
-		}
+		const outcome = await runPasswordConfirmedAction({
+			event,
+			form,
+			formId,
+			requireCurrentPassword: isOtherAccount,
+			fieldErrors,
+			validationMessage: (errors) => errors.confirm_username ?? errors.current_password!,
+			fallbackMessage: 'Account operation failed.',
+			errorMatchers: [
+				{ status: 400, pattern: /confirm deleting this account/i, field: 'confirm_username' }
+			],
+			execute: (current_password) =>
+				engine<{
+					username?: string;
+					has_local_username?: boolean;
+					display_name?: string;
+				}>(
+					`/admin/accounts/${encodeURIComponent(account_id)}`,
+					{
+						method: 'DELETE',
+						body: JSON.stringify({
+							confirm_username: confirm_username || undefined,
+							current_password
+						})
+					},
+					10 * 60_000
+				)
+		});
+		if (!outcome.ok) return outcome.failure;
+		const deleted = outcome.data;
+		const deletedHasLocal =
+			typeof deleted.has_local_username === 'boolean'
+				? deleted.has_local_username
+				: Boolean(deleted.username?.trim()) &&
+					!deleted.username!.trim().toLowerCase().startsWith('oidc:');
+		const deletedLabel = deletedHasLocal
+			? deleted.username || confirm_username
+			: deleted.display_name?.trim() || 'SSO-only account';
+		return {
+			formId: 'deleteAccount',
+			message: `Account ${deletedLabel} deleted.`
+		};
 	}
 };

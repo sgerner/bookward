@@ -6,14 +6,11 @@ import {
 	sessionCookieOptions
 } from '#lib/server/cookies.js';
 import { EngineError, engine } from '#lib/server/engine.js';
-import { formatWaitDuration } from '#lib/lockout-ui.js';
 import {
-	currentClientIp,
-	currentSessionToken,
-	resolveClientAddress,
-	setCurrentSessionToken,
-	withRequestContext
-} from '#lib/server/request-context.js';
+	runPasswordConfirmedAction,
+	validateCurrentPassword
+} from '#lib/server/password-reauth.js';
+import { setCurrentSessionToken } from '#lib/server/request-context.js';
 
 type IdentityInfo = { id: number; issuer: string; email: string; created_at: string };
 type AuthMethods = {
@@ -85,12 +82,10 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 
 export const actions: Actions = {
 	changePassword: async (event) => {
-		const { request, cookies, locals, url, setHeaders } = event;
+		const { request, cookies, locals, url } = event;
 		const form = await request.formData();
 		const hasUsernameField = form.has('username');
 		const username = String(form.get('username') || '').trim();
-		const hasCurrentPassword = form.has('current_password');
-		const current_password = String(form.get('current_password') || '');
 		const new_password = String(form.get('new_password') || '');
 		const hasLocalUsername = locals?.user
 			? ownsLocalUsername(locals.user.username, locals.user.has_local_username)
@@ -110,28 +105,26 @@ export const actions: Actions = {
 		) {
 			fieldErrors.username = 'Username cannot be changed once set.';
 		}
-		if (hasLocalUsername && hasCurrentPassword && !current_password) {
-			fieldErrors.current_password = 'Enter your current password.';
-		}
+		validateCurrentPassword(form, fieldErrors, hasLocalUsername);
 		if (!new_password) {
 			fieldErrors.new_password = 'Enter a new password.';
 		} else if (new_password.length < 12 || new_password.length > 1024) {
 			fieldErrors.new_password = 'Use a password between 12 and 1024 characters.';
 		}
-		if (Object.keys(fieldErrors).length > 0) {
-			return fail(400, {
-				formId: 'changePassword',
-				message: Object.values(fieldErrors)[0]!,
-				fieldErrors,
-				...(!hasLocalUsername ? { values: { username } } : {})
-			});
-		}
-		const clientIp = currentClientIp() ?? resolveClientAddress(event);
-		try {
-			const payload = !hasLocalUsername
-				? { username, current_password, new_password }
-				: { current_password, new_password };
-			const result = await withRequestContext({ sessionToken: currentSessionToken(), clientIp }, () =>
+		const outcome = await runPasswordConfirmedAction({
+			event,
+			form,
+			formId: 'changePassword',
+			requireCurrentPassword: hasLocalUsername,
+			fieldErrors,
+			values: !hasLocalUsername ? { username } : undefined,
+			fallbackMessage: 'Password could not be updated.',
+			errorMatchers: [
+				{ status: 409, field: 'username' },
+				{ status: 400, pattern: /username/i, field: 'username' },
+				{ status: 400, pattern: /password/i, field: 'new_password' }
+			],
+			execute: (current_password) =>
 				engine<{
 					session_token: string;
 					max_age: number;
@@ -139,50 +132,28 @@ export const actions: Actions = {
 					has_local_username?: boolean;
 				}>('/auth/password/change', {
 					method: 'POST',
-					body: JSON.stringify(payload)
+					body: JSON.stringify(
+						!hasLocalUsername
+							? { username, current_password, new_password }
+							: { current_password, new_password }
+					)
 				})
-			);
-			cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
-			setCurrentSessionToken(result.session_token);
-			if (locals?.user) {
-				locals.user = {
-					...locals.user,
-					must_change_password: false,
-					...(typeof result.username === 'string' ? { username: result.username } : {}),
-					...(typeof result.has_local_username === 'boolean'
-						? { has_local_username: result.has_local_username }
-						: {})
-				};
-			}
-			return { formId: 'changePassword', message: 'Password updated.' };
-		} catch (error) {
-			if (error instanceof EngineError && error.status === 429) {
-				const retryAfterSeconds = error.retryAfterSeconds ?? 900;
-				setHeaders?.({ 'retry-after': String(retryAfterSeconds) });
-				return fail(429, {
-					formId: 'changePassword',
-					message: `Too many password attempts. Wait ${formatWaitDuration(retryAfterSeconds)} before trying again.`,
-					rateLimited: true as const,
-					retryAfterSeconds,
-					...(!hasLocalUsername ? { values: { username } } : {})
-				});
-			}
-			const status = error instanceof EngineError ? error.status : 503;
-			const msg = error instanceof Error ? error.message : 'Password could not be updated.';
-			const mappedFieldErrors: Record<string, string> = /current password/i.test(msg)
-				? { current_password: msg }
-				: status === 409 || (status === 400 && /username/i.test(msg))
-					? { username: msg }
-					: status === 400 && /password/i.test(msg)
-						? { new_password: msg }
-						: {};
-			return fail(status, {
-				formId: 'changePassword',
-				message: msg,
-				fieldErrors: mappedFieldErrors,
-				...(!hasLocalUsername ? { values: { username } } : {})
-			});
+		});
+		if (!outcome.ok) return outcome.failure;
+		const result = outcome.data;
+		cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
+		setCurrentSessionToken(result.session_token);
+		if (locals?.user) {
+			locals.user = {
+				...locals.user,
+				must_change_password: false,
+				...(typeof result.username === 'string' ? { username: result.username } : {}),
+				...(typeof result.has_local_username === 'boolean'
+					? { has_local_username: result.has_local_username }
+					: {})
+			};
 		}
+		return { formId: 'changePassword', message: 'Password updated.' };
 	},
 	unlink: async ({ request }) => {
 		const form = await request.formData();
@@ -201,120 +172,62 @@ export const actions: Actions = {
 		}
 	},
 	resetHistory: async (event) => {
-		const { request, setHeaders } = event;
-		const form = await request.formData();
-		const hasCurrentPassword = form.has('current_password');
-		const current_password = String(form.get('current_password') || '');
+		const form = await event.request.formData();
 		const confirm = String(form.get('confirm') || '').trim();
 		const fieldErrors: Record<string, string> = {};
-		if (hasCurrentPassword && !current_password) {
-			fieldErrors.current_password = 'Enter your current password.';
-		}
 		if (confirm !== 'RESET') {
 			fieldErrors.confirm = 'Type RESET to confirm resetting your reading history.';
 		}
-		if (Object.keys(fieldErrors).length > 0) {
-			return fail(400, {
-				formId: 'resetHistory',
-				message: fieldErrors.confirm ?? fieldErrors.current_password!,
-				fieldErrors
-			});
-		}
-		const clientIp = currentClientIp() ?? resolveClientAddress(event);
-		try {
-			await withRequestContext({ sessionToken: currentSessionToken(), clientIp }, () =>
+		const outcome = await runPasswordConfirmedAction({
+			event,
+			form,
+			formId: 'resetHistory',
+			fieldErrors,
+			validationMessage: (errors) => errors.confirm ?? errors.current_password!,
+			fallbackMessage: 'Reading history could not be reset.',
+			errorMatchers: [{ status: 400, pattern: /confirm resetting/i, field: 'confirm' }],
+			execute: (current_password) =>
 				engine(
 					'/auth/account/reset-history',
 					{ method: 'POST', body: JSON.stringify({ current_password, confirm }) },
 					10 * 60_000
 				)
-			);
-			return {
-				formId: 'resetHistory',
-				message: 'Reading history and recommendation evidence were reset.'
-			};
-		} catch (error) {
-			if (error instanceof EngineError && error.status === 429) {
-				const retryAfterSeconds = error.retryAfterSeconds ?? 900;
-				setHeaders?.({ 'retry-after': String(retryAfterSeconds) });
-				return fail(429, {
-					formId: 'resetHistory',
-					message: `Too many password attempts. Wait ${formatWaitDuration(retryAfterSeconds)} before trying again.`,
-					rateLimited: true as const,
-					retryAfterSeconds
-				});
-			}
-			const status = error instanceof EngineError ? error.status : 503;
-			const msg =
-				error instanceof Error ? error.message : 'Reading history could not be reset.';
-			const mappedFieldErrors: Record<string, string> = /current password/i.test(msg)
-				? { current_password: msg }
-				: status === 400 && /confirm resetting/i.test(msg)
-					? { confirm: msg }
-					: {};
-			return fail(status, {
-				formId: 'resetHistory',
-				message: msg,
-				fieldErrors: mappedFieldErrors
-			});
-		}
+		});
+		if (!outcome.ok) return outcome.failure;
+		return {
+			formId: 'resetHistory',
+			message: 'Reading history and recommendation evidence were reset.'
+		};
 	},
 	deleteAccount: async (event) => {
-		const { request, cookies, url, setHeaders } = event;
+		const { request, cookies, url } = event;
 		const form = await request.formData();
-		const hasCurrentPassword = form.has('current_password');
-		const current_password = String(form.get('current_password') || '');
 		const confirm = String(form.get('confirm') || '').trim();
 		const fieldErrors: Record<string, string> = {};
-		if (hasCurrentPassword && !current_password) {
-			fieldErrors.current_password = 'Enter your current password.';
-		}
 		if (confirm !== 'DELETE') {
 			fieldErrors.confirm = 'Type DELETE to confirm deleting your account.';
 		}
-		if (Object.keys(fieldErrors).length > 0) {
-			return fail(400, {
-				formId: 'deleteAccount',
-				message: fieldErrors.confirm ?? fieldErrors.current_password!,
-				fieldErrors
-			});
-		}
-		const clientIp = currentClientIp() ?? resolveClientAddress(event);
-		try {
-			await withRequestContext({ sessionToken: currentSessionToken(), clientIp }, () =>
+		const outcome = await runPasswordConfirmedAction({
+			event,
+			form,
+			formId: 'deleteAccount',
+			fieldErrors,
+			validationMessage: (errors) => errors.confirm ?? errors.current_password!,
+			fallbackMessage: 'Account could not be deleted.',
+			errorMatchers: [{ status: 400, pattern: /confirm deleting/i, field: 'confirm' }],
+			onError: (error) => {
+				if (error instanceof EngineError && error.status === 503) {
+					cookies.delete(SESSION_COOKIE, sessionCookieDeleteOptions(url));
+				}
+			},
+			execute: (current_password) =>
 				engine(
 					'/auth/account',
 					{ method: 'DELETE', body: JSON.stringify({ current_password, confirm }) },
 					10 * 60_000
 				)
-			);
-		} catch (error) {
-			if (error instanceof EngineError && error.status === 429) {
-				const retryAfterSeconds = error.retryAfterSeconds ?? 900;
-				setHeaders?.({ 'retry-after': String(retryAfterSeconds) });
-				return fail(429, {
-					formId: 'deleteAccount',
-					message: `Too many password attempts. Wait ${formatWaitDuration(retryAfterSeconds)} before trying again.`,
-					rateLimited: true as const,
-					retryAfterSeconds
-				});
-			}
-			const status = error instanceof EngineError ? error.status : 503;
-			if (error instanceof EngineError && error.status === 503) {
-				cookies.delete(SESSION_COOKIE, sessionCookieDeleteOptions(url));
-			}
-			const msg = error instanceof Error ? error.message : 'Account could not be deleted.';
-			const mappedFieldErrors: Record<string, string> = /current password/i.test(msg)
-				? { current_password: msg }
-				: status === 400 && /confirm deleting/i.test(msg)
-					? { confirm: msg }
-					: {};
-			return fail(status, {
-				formId: 'deleteAccount',
-				message: msg,
-				fieldErrors: mappedFieldErrors
-			});
-		}
+		});
+		if (!outcome.ok) return outcome.failure;
 		cookies.delete(SESSION_COOKIE, sessionCookieDeleteOptions(url));
 		throw redirect(303, '/login?manual=1');
 	}

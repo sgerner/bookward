@@ -14,6 +14,11 @@ vi.mock('#lib/server/engine.js', async (importOriginal) => {
 });
 
 import { EngineError } from '#lib/server/engine.js';
+import {
+	currentClientIp,
+	currentSessionToken,
+	withSessionToken
+} from '#lib/server/request-context.js';
 import { actions, load } from './+page.server';
 
 describe('admin page loader', () => {
@@ -302,6 +307,28 @@ describe('admin page load and actions', () => {
 		assertNoPasswordEcho(missingUsername, adminCandidate);
 		expect(engine).not.toHaveBeenCalled();
 
+		const bothBlank = await actions.deleteAccount!({
+			request: makeRequest({
+				account_id: 'reader-2',
+				confirm_username: '',
+				current_password: ''
+			}),
+			locals
+		} as never);
+		expect(bothBlank).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'deleteAccount-reader-2',
+				error: true,
+				message: 'Type the username to confirm deleting this account.',
+				fieldErrors: {
+					confirm_username: 'Type the username to confirm deleting this account.',
+					current_password: 'Enter your current password.'
+				}
+			}
+		});
+		expect(engine).not.toHaveBeenCalled();
+
 		engine.mockRejectedValueOnce(new EngineError('Current password is incorrect', 401));
 		const wrongPassword = await actions.deleteAccount!({
 			request: makeRequest({
@@ -324,15 +351,53 @@ describe('admin page load and actions', () => {
 		});
 		assertNoPasswordEcho(wrongPassword, wrongCandidate);
 
-		engine.mockResolvedValueOnce({ deleted: true, username: 'alice' });
-		const deleted = await actions.deleteAccount!({
+		const lockoutHeaders = vi.fn();
+		const lockoutCandidate = makeLongInput();
+		engine.mockRejectedValueOnce(new EngineError('Too many failed attempts.', 429, 840));
+		const lockedOut = await actions.deleteAccount!({
 			request: makeRequest({
 				account_id: 'reader-2',
 				confirm_username: 'alice',
-				current_password: adminCandidate
+				current_password: lockoutCandidate
 			}),
-			locals
+			locals,
+			setHeaders: lockoutHeaders,
+			getClientAddress: () => '198.51.100.91'
 		} as never);
+		expect(lockoutHeaders).toHaveBeenCalledWith({ 'retry-after': '840' });
+		expect(lockedOut).toEqual({
+			status: 429,
+			data: {
+				formId: 'deleteAccount-reader-2',
+				error: true,
+				rateLimited: true,
+				retryAfterSeconds: 840,
+				fieldErrors: {},
+				message: 'Too many password attempts. Wait 14 minutes before trying again.'
+			}
+		});
+		assertNoPasswordEcho(lockedOut, lockoutCandidate);
+
+		let seenAdminIp: string | undefined;
+		let seenAdminSession: string | undefined;
+		engine.mockImplementationOnce(async () => {
+			seenAdminIp = currentClientIp();
+			seenAdminSession = currentSessionToken();
+			return { deleted: true, username: 'alice' };
+		});
+		const deleted = await withSessionToken('admin-session-token', () =>
+			actions.deleteAccount!({
+				request: makeRequest({
+					account_id: 'reader-2',
+					confirm_username: 'alice',
+					current_password: adminCandidate
+				}),
+				locals,
+				getClientAddress: () => '198.51.100.91'
+			} as never)
+		);
+		expect(seenAdminIp).toBe('198.51.100.91');
+		expect(seenAdminSession).toBe('admin-session-token');
 		expect(engine).toHaveBeenLastCalledWith(
 			'/admin/accounts/reader-2',
 			{
@@ -394,6 +459,27 @@ describe('admin page load and actions', () => {
 			}
 		});
 		assertNoPasswordEcho(selfDelete, adminCandidate);
+
+		engine.mockRejectedValueOnce(
+			new EngineError('Use Account settings to delete your own account', 400)
+		);
+		const blankSelfDelete = await actions.deleteAccount!({
+			request: makeRequest({
+				account_id: 'admin-1',
+				confirm_username: '',
+				current_password: ''
+			}),
+			locals
+		} as never);
+		expect(blankSelfDelete).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'deleteAccount-admin-1',
+				error: true,
+				message: 'Use Account settings to delete your own account',
+				fieldErrors: {}
+			}
+		});
 	});
 
 	it('maps a 404 unlock target through failure() with per-row formId, error=true, and exact status', async () => {
