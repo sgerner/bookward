@@ -3239,7 +3239,9 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         new_rating = payload.rating if rating_updated else existing["rating"]
         new_read_at = normalized_read_at if read_at_updated else existing["read_at"]
         new_source = str(existing["source"] or "manual")
-        if read_at_updated and new_read_at is None and new_source == "manual":
+        if new_source == "demo":
+            new_source = "manual_history"
+        elif read_at_updated and new_read_at is None and new_source == "manual":
             new_source = "manual_history"
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, source=? WHERE id=?",

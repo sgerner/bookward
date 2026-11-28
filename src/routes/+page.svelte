@@ -98,6 +98,8 @@
   } from "#lib/librarr-stream.js";
   import {
     applyReadingHistoryScores,
+    countActiveCycleReadingHistoryScores,
+    createScoreJobFenceController,
     createUrlNavigationController,
     READING_HISTORY_SCORE_BATCH_SIZE,
     readUrlViewState,
@@ -245,7 +247,7 @@
   let readingHistoryScoreOffset = 0;
   let readingHistoryScoreTask: Promise<void> | null = null;
   let readingHistoryGeneration = 0;
-  let readingHistoryScoreRefreshQueued = false;
+  let readingHistoryScoreCycle = 0;
   let bufferedReadingHistoryScores = $state(new Map<number, ReadingHistoryScorePatch>());
   let readingHistoryVisibleCount = $state(30);
   let readingHistoryRatingFilter = $state<"all" | "rated" | "unrated">("all");
@@ -684,10 +686,16 @@
         matchesRating(item) &&
         (readingHistorySourceFilter === "all" || item.source === readingHistorySourceFilter),
     );
+    const scoresPending = readingHistoryScoreState !== "ready";
+    const activeScoredIds =
+      scoresPending && bufferedReadingHistoryScores.size > 0
+        ? new Set(bufferedReadingHistoryScores.keys())
+        : null;
     return sortReadingHistory(
       matching,
       readingHistorySort,
-      readingHistoryScoreState === "idle" || readingHistoryScoreState === "loading",
+      scoresPending,
+      activeScoredIds,
     );
   });
   const readingHistorySources = $derived(
@@ -698,9 +706,10 @@
     filteredReadingHistory.slice(0, readingHistoryVisibleCount),
   );
   const scoredReadingHistoryCount = $derived(
-    readingHistory.filter(
-      (item) => item.algorithm_score !== null || bufferedReadingHistoryScores.has(item.id),
-    ).length,
+    countActiveCycleReadingHistoryScores(
+      readingHistory,
+      bufferedReadingHistoryScores,
+    ),
   );
   const selectedDigestCount = $derived(selectedDigestIds.size);
   const selectedDigestRunId = $derived.by(() => {
@@ -1049,8 +1058,8 @@
   }
   function resetReadingHistory() {
     readingHistoryGeneration += 1;
+    readingHistoryScoreCycle += 1;
     readingHistoryScoreTask = null;
-    readingHistoryScoreRefreshQueued = false;
     readingHistory = [];
     readingHistoryState = "idle";
     readingHistoryError = "";
@@ -1063,6 +1072,7 @@
   async function loadReadingHistory() {
     if (readingHistoryState === "loading" || readingHistoryState === "ready") return;
     const generation = ++readingHistoryGeneration;
+    readingHistoryScoreCycle += 1;
     readingHistoryScoreTask = null;
     readingHistoryState = "loading";
     readingHistoryImmediate = true;
@@ -1096,14 +1106,16 @@
   }
   function loadReadingHistoryScores(total: number, generation = readingHistoryGeneration) {
     if (readingHistoryScoreTask) return readingHistoryScoreTask;
+    const cycle = readingHistoryScoreCycle;
     const batchSize = READING_HISTORY_SCORE_BATCH_SIZE;
     if (total === 0 || readingHistoryScoreOffset >= total) {
-      if (bufferedReadingHistoryScores.size > 0) {
+      if (total === 0) {
+        bufferedReadingHistoryScores = new Map();
+      } else if (bufferedReadingHistoryScores.size > 0) {
         readingHistory = applyReadingHistoryScores(
           readingHistory,
           bufferedReadingHistoryScores,
         );
-        bufferedReadingHistoryScores = new Map();
       }
       readingHistoryScoreState = "ready";
       return Promise.resolve();
@@ -1119,7 +1131,9 @@
           startOffset: readingHistoryScoreOffset,
           initialBuffer: bufferedReadingHistoryScores,
           batchSize,
-          isCurrent: () => generation === readingHistoryGeneration,
+          isCurrent: () =>
+            generation === readingHistoryGeneration &&
+            cycle === readingHistoryScoreCycle,
           fetchBatch: async (offset, limit) => {
             const response = await fetch(
               `/api/reading-history/scores?offset=${offset}&limit=${limit}`,
@@ -1139,7 +1153,9 @@
                 : payloadErrorMessage(payload, "Reading history scores could not be loaded."),
             };
           },
-          onBatch: ({ nextOffset, buffered }) => {
+          onBatch: ({ nextOffset, batch, buffered }) => {
+            const batchMap = new Map(batch.map((patch) => [patch.id, patch]));
+            readingHistory = applyReadingHistoryScores(readingHistory, batchMap);
             bufferedReadingHistoryScores = buffered;
             readingHistoryScoreOffset = nextOffset;
           },
@@ -1153,14 +1169,15 @@
           return;
         }
         readingHistoryScoreOffset = outcome.nextOffset;
-        readingHistory = applyReadingHistoryScores(
-          readingHistory,
-          outcome.buffered,
-        );
-        bufferedReadingHistoryScores = new Map();
+        bufferedReadingHistoryScores = outcome.buffered;
         readingHistoryScoreState = "ready";
       } catch (error) {
-        if (generation !== readingHistoryGeneration) return;
+        if (
+          generation !== readingHistoryGeneration ||
+          cycle !== readingHistoryScoreCycle
+        ) {
+          return;
+        }
         readingHistoryScoreError = error instanceof Error
           ? error.message
           : "Reading history scores could not be loaded.";
@@ -1181,38 +1198,108 @@
   async function refreshReadingHistoryScores() {
     if (readingHistoryState !== "ready") return;
     const generation = readingHistoryGeneration;
-    if (readingHistoryScoreTask) {
-      if (readingHistoryScoreRefreshQueued) return;
-      readingHistoryScoreRefreshQueued = true;
-      try {
-        await readingHistoryScoreTask;
-      } finally {
-        readingHistoryScoreRefreshQueued = false;
-      }
-      if (generation !== readingHistoryGeneration || readingHistoryState !== "ready") return;
-    }
+    readingHistoryScoreCycle += 1;
+    readingHistoryScoreTask = null;
     readingHistoryScoreOffset = 0;
     bufferedReadingHistoryScores = new Map();
     await loadReadingHistoryScores(readingHistory.length, generation);
   }
-  const ratingController = createReadingHistoryRatingController({
-    saveRating: async (id, nextRating) => {
-      const response = await fetch(`/api/reading-history/${id}`, {
-        method: "PUT",
-        headers: { "content-type": "application/json", ...profileHeaders },
-        body: JSON.stringify({ rating: nextRating }),
+
+  async function refreshDiscoverAfterScoreJob() {
+    if (discoverFilterDebounceTimer) {
+      clearTimeout(discoverFilterDebounceTimer);
+      discoverFilterDebounceTimer = null;
+    }
+    discoverFilterAbortController?.abort();
+    discoverFilterAbortController = null;
+    additionalDiscoverBooks = [];
+    discoverVisibleCount = DISCOVER_PAGE_SIZE;
+    filteredDiscoverBooks = [];
+    filteredDiscoverOffset = 0;
+    filteredDiscoverHasMore = false;
+    filteredDiscoverLoadedKey = "";
+    filteredDiscoverPending = false;
+    discoverLoadError = "";
+    recommendationsImmediate = true;
+    await invalidateAll();
+    if (hasActiveDiscoverFilter) {
+      filteredDiscoverPending = true;
+      await fetchInitialFilteredDiscover(
+        activeDiscoverFilterKey,
+        discoverSearch.trim(),
+        discoverGenre.trim(),
+      );
+    }
+  }
+
+  const scoreJobFence = createScoreJobFenceController({
+    fetchJob: async (jobId, signal) => {
+      const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
+        headers: profileHeaders,
+        signal,
       });
       const payload = (await response.json().catch(() => ({}))) as {
-        item?: { rating?: number | null };
+        id?: string;
+        kind?: string;
+        status?: string;
+        error?: string | null;
         message?: string;
         detail?: string;
       };
-      if (!response.ok) {
-        throw new Error(
-          payloadErrorMessage(payload, "Rating could not be saved. Your change was reverted."),
-        );
+      return {
+        ok: response.ok,
+        status: response.status,
+        job:
+          response.ok && typeof payload.status === "string"
+            ? {
+                id: payload.id ?? jobId,
+                kind: payload.kind,
+                status: payload.status,
+                error: payload.error ?? null,
+              }
+            : undefined,
+        message: response.ok
+          ? undefined
+          : payloadErrorMessage(payload, "Job status could not be loaded."),
+      };
+    },
+    refreshDiscover: refreshDiscoverAfterScoreJob,
+  });
+
+  const ratingController = createReadingHistoryRatingController({
+    saveRating: async (id, nextRating) => {
+      const mutation = scoreJobFence.beginMutation();
+      try {
+        const response = await fetch(`/api/reading-history/${id}`, {
+          method: "PUT",
+          headers: { "content-type": "application/json", ...profileHeaders },
+          body: JSON.stringify({ rating: nextRating }),
+        });
+        const payload = (await response.json().catch(() => ({}))) as {
+          item?: { rating?: number | null; source?: string };
+          job_id?: string | null;
+          message?: string;
+          detail?: string;
+        };
+        if (!response.ok) {
+          throw new Error(
+            payloadErrorMessage(payload, "Rating could not be saved. Your change was reverted."),
+          );
+        }
+        const savedRating =
+          payload.item && "rating" in payload.item ? (payload.item.rating ?? null) : nextRating;
+        const savedSource = payload.item?.source;
+        const jobId = payload.job_id ?? null;
+        mutation.commit(jobId);
+        return {
+          rating: savedRating,
+          ...(savedSource ? { source: savedSource } : {}),
+          job_id: jobId,
+        };
+      } catch (error) {
+        mutation.cancel();
+        throw error;
       }
-      return payload.item && "rating" in payload.item ? (payload.item.rating ?? null) : nextRating;
     },
     onStateChange: ({ overrides, pendingIds }) => {
       historyRatingOverrides = overrides;
@@ -1223,12 +1310,22 @@
         entry.id === id ? { ...entry, rating } : entry,
       );
     },
-    onCommittedSuccess: ({ title, rating }) => {
+    onCommittedSuccess: ({ id, title, rating, source }) => {
+      if (source) {
+        readingHistory = readingHistory.map((entry) =>
+          entry.id === id ? { ...entry, source } : entry,
+        );
+      }
       announceActionSuccess(formatRatingConfirmation(title, rating));
       void refreshReadingHistoryScores();
     },
-    onRollbackError: ({ serverMutatedBeforeFailure, error }) => {
+    onRollbackError: ({ id, serverMutatedBeforeFailure, committedSource, error }) => {
       if (serverMutatedBeforeFailure) {
+        if (committedSource) {
+          readingHistory = readingHistory.map((entry) =>
+            entry.id === id ? { ...entry, source: committedSource } : entry,
+          );
+        }
         void refreshReadingHistoryScores();
       }
       announceActionError(
@@ -1845,6 +1942,7 @@
     readingHistory = readingHistory.map((entry) =>
       entry.id === item.id ? { ...entry, read_at: nextReadAt } : entry,
     );
+    const mutation = scoreJobFence.beginMutation();
     try {
       const response = await fetch(`/api/reading-history/${item.id}`, {
         method: "PUT",
@@ -1853,6 +1951,7 @@
       });
       const payload = (await response.json().catch(() => ({}))) as {
         item?: Partial<ReadingHistoryItem> & { id: number };
+        job_id?: string | null;
         message?: string;
         detail?: string;
       };
@@ -1872,6 +1971,7 @@
       const nextDrafts = { ...readDateDrafts };
       delete nextDrafts[item.id];
       readDateDrafts = nextDrafts;
+      mutation.commit(payload.job_id ?? null);
       announceActionSuccess(
         nextReadAt === null
           ? `Cleared completion date for "${item.title}".`
@@ -1879,6 +1979,7 @@
       );
       void refreshReadingHistoryScores();
     } catch (error) {
+      mutation.cancel();
       readingHistory = readingHistory.map((entry) =>
         entry.id === item.id ? snapshot : entry,
       );
@@ -2224,6 +2325,16 @@
 
   async function loadMoreDiscover() {
     if (discoverLoading || filteredDiscoverPending || digestRequested) return;
+    if (scoreJobFence.needsDiscoverRefresh()) {
+      discoverLoading = true;
+      discoverLoadError = "";
+      try {
+        await scoreJobFence.flushDiscoverRefresh();
+      } finally {
+        discoverLoading = false;
+      }
+      return;
+    }
     if (discoverVisibleCount < discoverViewBooks.length) {
       recommendationsImmediate = true;
       discoverVisibleCount = Math.min(
@@ -2663,6 +2774,7 @@
     const nextProfileId = data.user?.profile_id;
     if (previousProfileId === nextProfileId) return;
     previousProfileId = nextProfileId;
+    scoreJobFence.reset();
     resetClientPagination();
     resetReadingHistory();
   });
@@ -3133,6 +3245,7 @@
     }
     return () => {
       lifecycle.abort();
+      scoreJobFence.reset();
       notifications.destroy();
       if (discoverFilterDebounceTimer) clearTimeout(discoverFilterDebounceTimer);
       if (decisionQueryDebounceTimer) clearTimeout(decisionQueryDebounceTimer);
