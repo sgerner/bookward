@@ -264,6 +264,11 @@ def _registry_file_identity(path: Path | None = None) -> tuple[str, int, int] | 
     return (os.path.abspath(target), st.st_dev, st.st_ino)
 
 
+def registry_file_identity(path: Path | None = None) -> tuple[str, int, int] | None:
+    """Return the (abspath, st_dev, st_ino) identity of the active auth registry file."""
+    return _registry_file_identity(path)
+
+
 def _sync_cache_registry_identity_unlocked() -> None:
     global _CACHE_REGISTRY_IDENTITY
     identity = _registry_file_identity()
@@ -1546,15 +1551,31 @@ def unlink_oidc_identity(account_id: str, identity_id: int):
         con.execute("DELETE FROM oidc_identities WHERE id=? AND account_id=?", (identity_id, account_id))
 
 
-def account_for_oidc_identity(issuer: str, subject: str):
+@dataclass(frozen=True)
+class OidcIdentityResolution:
+    status: str  # "active" | "disabled" | "unlinked"
+    account: dict | None = None
+
+
+def resolve_oidc_identity(issuer: str, subject: str) -> OidcIdentityResolution:
     with auth_connect() as con:
         found = con.execute(
-            "SELECT a.* FROM oidc_identities i JOIN accounts a ON a.id=i.account_id "
-            "JOIN profiles p ON p.id=a.profile_id WHERE i.issuer=? AND i.subject=? "
-            "AND a.status='active' AND p.status='active'",
+            "SELECT a.*, p.status AS profile_status FROM oidc_identities i "
+            "JOIN accounts a ON a.id=i.account_id "
+            "JOIN profiles p ON p.id=a.profile_id "
+            "WHERE i.issuer=? AND i.subject=?",
             (issuer, subject),
         ).fetchone()
-        return _account(found) if found else None
+        if not found:
+            return OidcIdentityResolution(status="unlinked", account=None)
+        if found["status"] != "active" or found["profile_status"] != "active":
+            return OidcIdentityResolution(status="disabled", account=None)
+        return OidcIdentityResolution(status="active", account=_account(found))
+
+
+def account_for_oidc_identity(issuer: str, subject: str):
+    resolution = resolve_oidc_identity(issuer, subject)
+    return resolution.account if resolution.status == "active" else None
 
 
 def create_oidc_account(issuer: str, subject: str, email: str = "", display_name: str = ""):

@@ -56,15 +56,25 @@ function parseRetryAfter(headers: Headers): number | undefined {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
+const SAFE_ENGINE_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/;
+
+export function sanitizeEngineCode(code: unknown): string | undefined {
+  if (typeof code !== 'string') return undefined;
+  const trimmed = code.trim();
+  return SAFE_ENGINE_CODE_RE.test(trimmed) ? trimmed : undefined;
+}
+
 export class EngineError extends Error {
   readonly retryAfterSeconds?: number;
   readonly unavailable: boolean;
+  readonly code?: string;
 
   constructor(
     message: string,
     readonly status: number,
     retryAfterOrUnavailable?: number | boolean,
-    unavailable?: boolean
+    unavailable?: boolean,
+    code?: string
   ) {
     super(message);
     if (typeof retryAfterOrUnavailable === 'number') {
@@ -72,6 +82,10 @@ export class EngineError extends Error {
       this.unavailable = unavailable ?? status >= 500;
     } else {
       this.unavailable = retryAfterOrUnavailable ?? unavailable ?? status >= 500;
+    }
+    const cleanCode = sanitizeEngineCode(code);
+    if (cleanCode) {
+      this.code = cleanCode;
     }
   }
 }
@@ -204,11 +218,16 @@ export async function engine<T>(path: string, init?: RequestInit, timeoutMs = 30
     throw new EngineError(ENGINE_UNAVAILABLE_MESSAGE, 503, true);
   }
   if (!response.ok) {
-    const payload = await response.json().catch(() => ({})) as { detail?: string };
+    const payload = (await response.json().catch(() => ({}))) as {
+      detail?: unknown;
+      code?: unknown;
+    };
     throw new EngineError(
       sanitizeEngineMessage(payload.detail, response.status),
       response.status,
-      parseRetryAfter(response.headers)
+      parseRetryAfter(response.headers),
+      undefined,
+      sanitizeEngineCode(payload.code)
     );
   }
   try {
@@ -234,11 +253,16 @@ export async function engineStream(path: string, init?: RequestInit): Promise<Re
     throw new EngineError(ENGINE_UNAVAILABLE_MESSAGE, 503, true);
   }
   if (!response.ok) {
-    const payload = await response.json().catch(() => ({})) as { detail?: string };
+    const payload = (await response.json().catch(() => ({}))) as {
+      detail?: unknown;
+      code?: unknown;
+    };
     throw new EngineError(
       sanitizeEngineMessage(payload.detail, response.status),
       response.status,
-      parseRetryAfter(response.headers)
+      parseRetryAfter(response.headers),
+      undefined,
+      sanitizeEngineCode(payload.code)
     );
   }
   if (!response.headers.get('content-type')?.toLowerCase().startsWith('text/event-stream')) {

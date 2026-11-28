@@ -177,6 +177,13 @@ from .identity import (
 )
 from .isbn import isbn_parts
 from . import profiles as identity_store
+from .oidc import (
+    CodedHTTPException,
+    build_authorization_url,
+    oidc_client,
+    resolve_oidc_config,
+    valid_oidc_url,
+)
 from .tenancy import ProfileDeletedError, current_profile_id, profile_database_path, profile_scope
 import jwt
 
@@ -1330,6 +1337,15 @@ async def handle_restore_epoch_error(_request: Request, _exc: RestoreEpochError)
     )
 
 
+@app.exception_handler(CodedHTTPException)
+async def handle_coded_http_exception(_request: Request, exc: CodedHTTPException):
+    return JSONResponse(
+        {"detail": exc.detail, "code": exc.code},
+        status_code=exc.status_code,
+        headers=exc.headers,
+    )
+
+
 app.add_middleware(
     CORSMiddleware,
     # The web app's public proxy owns cross-origin access. Keep the engine's
@@ -1505,6 +1521,11 @@ async def authenticate_engine_request(request: Request, call_next):
         identity_store.resolve_session, request.headers.get("x-bookward-session")
     )
     if not account:
+        if path == "/auth/oidc/start":
+            return JSONResponse(
+                {"detail": "Authentication required", "code": "session_required"},
+                status_code=401,
+            )
         return JSONResponse({"detail": "Authentication required"}, status_code=401)
     request.state.account = account
     is_restore_route = (
@@ -1891,77 +1912,52 @@ def admin_delete_restore_journal(profile_id: str, request: Request):
 
 
 def _valid_oidc_url(value: str, *, allow_local_http: bool = False) -> bool:
-    if any(character.isspace() for character in value):
-        return False
-    try:
-        parsed = urlparse(value)
-        hostname = parsed.hostname
-        parsed.port
-    except ValueError:
-        return False
-    secure = parsed.scheme == "https" or (
-        allow_local_http and parsed.scheme == "http" and hostname in {"localhost", "127.0.0.1"}
-    )
-    return bool(
-        parsed.netloc and hostname and secure and parsed.username is None
-        and parsed.password is None and "#" not in value
-    )
+    return valid_oidc_url(value, allow_local_http=allow_local_http)
 
 
 def _oidc_config():
-    if not (settings.oidc_issuer and settings.oidc_client_id and settings.oidc_client_secret):
-        raise HTTPException(404, "Single sign-on is not configured")
-    issuer = settings.oidc_issuer
-    if not _valid_oidc_url(issuer, allow_local_http=True):
-        raise HTTPException(500, "The configured SSO issuer must use HTTPS")
-    parsed_issuer = urlparse(issuer)
-    if "?" in issuer:
-        raise HTTPException(500, "The configured SSO issuer must use HTTPS")
-    allow_local_http = (
-        parsed_issuer.scheme == "http"
-        and parsed_issuer.hostname in {"localhost", "127.0.0.1"}
-    )
-    discovery_url = f"{issuer.rstrip('/')}/.well-known/openid-configuration"
-    redirect_uri = settings.oidc_redirect_uri or f"{settings.public_url.rstrip('/')}/auth/oidc/callback"
-    if not _valid_oidc_url(redirect_uri, allow_local_http=True):
-        raise HTTPException(500, "The SSO callback URL must use HTTPS")
-    return issuer, discovery_url, redirect_uri, allow_local_http
+    config = resolve_oidc_config()
+    return config.issuer, config.discovery_url, config.redirect_uri, config.allow_local_http
 
 
 async def _oidc_metadata():
-    issuer, discovery_url, redirect_uri, allow_local_http = _oidc_config()
-    try:
-        async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
-            response = await client.get(discovery_url)
-            response.raise_for_status()
-            metadata = response.json()
-    except Exception as exc:
-        raise HTTPException(502, "The SSO provider could not be reached") from exc
-    if not isinstance(metadata, dict) or metadata.get("issuer") != issuer or not all(
-        isinstance(metadata.get(field), str) and metadata[field]
-        for field in ("authorization_endpoint", "token_endpoint", "jwks_uri")
-    ):
-        raise HTTPException(502, "The SSO provider returned invalid discovery metadata")
-    for field in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
-        if not _valid_oidc_url(metadata[field], allow_local_http=allow_local_http):
-            raise HTTPException(502, "The SSO provider returned an insecure endpoint")
-    return issuer, redirect_uri, metadata
+    config, metadata = await oidc_client.get_discovery_metadata()
+    return config.issuer, config.redirect_uri, metadata
 
 
 @app.get("/auth/oidc/start")
 async def oidc_start(request: Request, intent: Literal["login", "link", "enroll"] = "login"):
     account = getattr(request.state, "account", None)
     if intent == "link" and not account:
-        raise HTTPException(401, "Sign in before linking an SSO identity")
+        raise CodedHTTPException(
+            401,
+            "Sign in before linking an SSO identity",
+            code="session_required",
+        )
     if intent == "enroll" and not account:
-        raise HTTPException(401, "Sign in before confirming single sign-on")
+        raise CodedHTTPException(
+            401,
+            "Sign in before confirming single sign-on",
+            code="session_required",
+        )
     if intent == "link":
-        _require_recent_authentication(account)
+        try:
+            _require_recent_authentication(account)
+        except HTTPException as exc:
+            raise CodedHTTPException(
+                exc.status_code,
+                str(exc.detail),
+                code="reauth_required",
+            ) from exc
     if intent == "enroll":
         methods = identity_store.auth_methods(account["id"])
         if not methods["oidc_identities"]:
-            raise HTTPException(400, "Link a single sign-on identity before confirming with SSO")
-    issuer, redirect_uri, metadata = await _oidc_metadata()
+            raise CodedHTTPException(
+                400,
+                "Link a single sign-on identity before confirming with SSO",
+                code="no_linked_identity",
+            )
+    config, metadata = await oidc_client.get_discovery_metadata()
     state = secrets.token_urlsafe(32)
     csrf = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
@@ -1975,25 +1971,19 @@ async def oidc_start(request: Request, intent: Literal["login", "link", "enroll"
             session_token=request.headers.get("x-bookward-session") if session_bound else None,
         )
     except RuntimeError as exc:
-        raise HTTPException(429, "Too many pending SSO sign-ins. Try again shortly.") from exc
-    query_values = {
-        "client_id": settings.oidc_client_id,
-        "response_type": "code",
-        "scope": "openid profile email",
-        "redirect_uri": redirect_uri,
-        "state": state,
-        "nonce": nonce,
-        "code_challenge": challenge,
-        "code_challenge_method": "S256",
-    }
-    if intent == "enroll":
-        query_values["prompt"] = "login"
-        query_values["max_age"] = str(identity_store.ENROLLMENT_VERIFICATION_MINUTES * 60)
-    authorization_endpoint = urlparse(metadata["authorization_endpoint"])
-    query = urlencode(
-        {**dict(parse_qsl(authorization_endpoint.query, keep_blank_values=True)), **query_values}
+        raise CodedHTTPException(
+            429,
+            "Too many pending SSO sign-ins. Try again shortly.",
+            code="rate_limited",
+        ) from exc
+    authorization_url = build_authorization_url(
+        metadata["authorization_endpoint"],
+        redirect_uri=config.redirect_uri,
+        state=state,
+        nonce=nonce,
+        code_challenge=challenge,
+        intent=intent,
     )
-    authorization_url = urlunparse(authorization_endpoint._replace(query=query))
     return {"authorization_url": authorization_url, "csrf": csrf}
 
 
@@ -2005,76 +1995,18 @@ async def oidc_callback(request: Request, code: str = Query(min_length=1, max_le
         state, x_oidc_state or "", request.headers.get("x-bookward-session")
     )
     if not transaction_record:
-        raise HTTPException(400, "The SSO sign-in expired or could not be verified. Please try again.")
-    issuer, redirect_uri, metadata = await _oidc_metadata()
-    auth_methods = metadata.get("token_endpoint_auth_methods_supported", ["client_secret_basic"])
-    if not isinstance(auth_methods, list) or not all(isinstance(method, str) for method in auth_methods):
-        raise HTTPException(502, "The SSO provider returned invalid token authentication metadata")
-    if "client_secret_basic" in auth_methods:
-        token_auth = (settings.oidc_client_id, settings.oidc_client_secret)
-        token_client_fields = {}
-    elif "client_secret_post" in auth_methods:
-        token_auth = None
-        token_client_fields = {
-            "client_id": settings.oidc_client_id,
-            "client_secret": settings.oidc_client_secret,
-        }
-    else:
-        raise HTTPException(502, "The SSO provider does not support a configured client authentication method")
-    try:
-        async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
-            token_response = await client.post(
-                metadata["token_endpoint"],
-                data={
-                    "grant_type": "authorization_code", "code": code,
-                    "redirect_uri": redirect_uri,
-                    "code_verifier": transaction_record["code_verifier"],
-                    **token_client_fields,
-                },
-                auth=token_auth,
-            )
-            token_response.raise_for_status()
-            tokens = token_response.json()
-            id_token = tokens.get("id_token", "")
-            header = jwt.get_unverified_header(id_token)
-            keys_response = await client.get(metadata["jwks_uri"])
-            keys_response.raise_for_status()
-            jwks = keys_response.json().get("keys", [])
-        jwk = next((key for key in jwks if key.get("kid") == header.get("kid")), None)
-        if not jwk:
-            raise ValueError("Unknown signing key")
-        signing_key = jwt.PyJWK.from_dict(jwk).key
-        claims = jwt.decode(
-            id_token, signing_key, algorithms=["RS256", "ES256", "PS256", "EdDSA"],
-            audience=settings.oidc_client_id, issuer=issuer, leeway=60,
-            options={"require": ["exp", "iat", "iss", "sub", "aud", "nonce"]},
+        raise CodedHTTPException(
+            400,
+            "The SSO sign-in expired or could not be verified. Please try again.",
+            code="invalid_state",
         )
-        if not hmac.compare_digest(str(claims.get("nonce", "")), transaction_record["nonce"]):
-            raise ValueError("Invalid nonce")
-        audience = claims.get("aud")
-        authorized_party = claims.get("azp")
-        if authorized_party is not None and authorized_party != settings.oidc_client_id:
-            raise ValueError("Invalid authorized party")
-        if isinstance(audience, list) and len(audience) > 1 and authorized_party != settings.oidc_client_id:
-            raise ValueError("Invalid authorized party")
-        subject = claims.get("sub")
-        if not isinstance(subject, str) or not subject or len(subject) > 255:
-            raise ValueError("Invalid subject")
-        if transaction_record["purpose"] == "enroll":
-            auth_time = claims.get("auth_time")
-            now_epoch = time.time()
-            max_age_seconds = identity_store.ENROLLMENT_VERIFICATION_MINUTES * 60 + 60
-            if (
-                auth_time is None
-                or isinstance(auth_time, bool)
-                or not isinstance(auth_time, (int, float))
-                or not (now_epoch - max_age_seconds <= auth_time <= now_epoch + 60)
-            ):
-                raise ValueError("Missing or stale authentication time")
-    except Exception as exc:
-        LOGGER.info("Rejected OIDC callback: %s", type(exc).__name__)
-        raise HTTPException(401, "The SSO provider could not verify this sign-in") from exc
-
+    issuer, claims = await oidc_client.exchange_code_and_verify(
+        code=code,
+        code_verifier=transaction_record["code_verifier"],
+        expected_nonce=transaction_record["nonce"],
+        purpose=transaction_record["purpose"],
+    )
+    subject = claims["sub"]
     email_claim = claims.get("email")
     email = email_claim[:320] if isinstance(email_claim, str) else ""
     name_claim = claims.get("name") or claims.get("preferred_username")
@@ -2082,36 +2014,75 @@ async def oidc_callback(request: Request, code: str = Query(min_length=1, max_le
     if transaction_record["purpose"] == "link":
         current = getattr(request.state, "account", None)
         if not current or current["id"] != transaction_record["account_id"]:
-            raise HTTPException(401, "Sign in again before linking this identity")
+            raise CodedHTTPException(
+                401,
+                "Sign in again before linking this identity",
+                code="session_required",
+            )
         try:
             identity_store.link_oidc_identity(current["id"], issuer, subject, email)
         except PermissionError as exc:
-            raise HTTPException(409, str(exc)) from exc
+            raise CodedHTTPException(409, str(exc), code="identity_conflict") from exc
         return {"linked": True, "account": current}
     if transaction_record["purpose"] == "enroll":
         current = getattr(request.state, "account", None)
         if not current or current["id"] != transaction_record["account_id"]:
-            raise HTTPException(401, "Sign in again before confirming single sign-on")
-        matched = identity_store.account_for_oidc_identity(issuer, subject)
-        if not matched or matched["id"] != current["id"]:
-            raise HTTPException(403, "Sign in with an SSO identity already linked to this account")
+            raise CodedHTTPException(
+                401,
+                "Sign in again before confirming single sign-on",
+                code="session_required",
+            )
+        resolution = identity_store.resolve_oidc_identity(issuer, subject)
+        if (
+            resolution.status != "active"
+            or not resolution.account
+            or resolution.account["id"] != current["id"]
+        ):
+            raise CodedHTTPException(
+                403,
+                "Sign in with an SSO identity already linked to this account",
+                code="identity_mismatch",
+            )
         if not identity_store.mark_session_enrollment_verified(request.headers.get("x-bookward-session")):
-            raise HTTPException(401, "Sign in again before confirming single sign-on")
+            raise CodedHTTPException(
+                401,
+                "Sign in again before confirming single sign-on",
+                code="session_required",
+            )
         return {"enroll_verified": True, "account": current}
 
-    account = identity_store.account_for_oidc_identity(issuer, subject)
+    resolution = identity_store.resolve_oidc_identity(issuer, subject)
+    if resolution.status == "disabled":
+        raise CodedHTTPException(
+            403,
+            "This SSO account is disabled",
+            code="account_disabled",
+        )
+    account = resolution.account
     if not account and settings.oidc_auto_provision:
         try:
             account = identity_store.create_oidc_account(issuer, subject, email, name)
         except PermissionError as exc:
-            raise HTTPException(403, "This SSO account is disabled") from exc
+            raise CodedHTTPException(
+                403,
+                "This SSO account is disabled",
+                code="account_disabled",
+            ) from exc
     if not account:
-        raise HTTPException(403, "This SSO identity is not linked to a Bookward account")
+        raise CodedHTTPException(
+            403,
+            "This SSO identity is not linked to a Bookward account",
+            code="identity_unlinked",
+        )
     try:
         _ensure_profile_database(account["profile_id"])
     except Exception as exc:
         LOGGER.exception("Could not initialize OIDC profile %s", account["profile_id"])
-        raise HTTPException(503, "Your Bookward profile is temporarily unavailable. Please try again.") from exc
+        raise CodedHTTPException(
+            503,
+            "Your Bookward profile is temporarily unavailable. Please try again.",
+            code="profile_unavailable",
+        ) from exc
     raw, account = identity_store.create_session(account["id"])
     return {"session_token": raw, "max_age": identity_store.SESSION_IDLE_HOURS * 3600, "account": account}
 

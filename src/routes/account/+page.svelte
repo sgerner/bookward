@@ -2,6 +2,7 @@
 	import { enhance, type SubmitFunction } from '$app/forms';
 	import { tick } from 'svelte';
 	import FormField from '#lib/components/FormField.svelte';
+	import InlineAlert from '#lib/components/InlineAlert.svelte';
 	import ProfileField from '#lib/components/ProfileField.svelte';
 	import {
 		fieldError,
@@ -30,6 +31,97 @@
 	const localLoginReady = $derived(Boolean(data.methods.password_enabled && hasLocalUsername));
 	const enrollmentVerified = $derived(Boolean(data.enrollmentVerified ?? data.methods.enrollment_verified));
 	const canUnlinkSso = $derived(localLoginReady || data.methods.oidc_identities.length > 1);
+
+	function resolveLinkAlert(
+		reason: PageData['linkError'] | boolean | undefined
+	): { message: string; tone: 'error' | 'warning' } | null {
+		if (!reason) return null;
+		switch (reason) {
+			case 'conflict':
+				return {
+					tone: 'error',
+					message:
+						'This single sign-on identity is already linked to another Bookward account. Sign in with a different provider account.'
+				};
+			case 'expired':
+				return {
+					tone: 'error',
+					message:
+						'The single sign-on link attempt expired or could not be verified. Select Link SSO identity to try again.'
+				};
+			case 'rate_limited':
+				return {
+					tone: 'warning',
+					message:
+						'Too many single sign-on attempts are in progress. Wait a moment before linking again.'
+				};
+			case 'unavailable':
+				return {
+					tone: 'error',
+					message:
+						'Single sign-on is temporarily unavailable because the provider could not be reached or returned an invalid response. Try linking again shortly.'
+				};
+			default:
+				return {
+					tone: 'error',
+					message:
+						'Single sign-on could not verify that identity for linking. Try again from this page.'
+				};
+		}
+	}
+
+	function resolveEnrollAlert(
+		reason: PageData['enrollError'] | boolean | undefined
+	): { message: string; tone: 'error' | 'warning' } | null {
+		if (!reason) return null;
+		switch (reason) {
+			case 'mismatch':
+				return {
+					tone: 'error',
+					message:
+						'That single sign-on identity is not linked to this account. Confirm using an SSO identity already connected below.'
+				};
+			case 'no_identity':
+				return {
+					tone: 'error',
+					message:
+						'Link a single sign-on identity to this account before confirming enrollment with SSO.'
+				};
+			case 'stale_auth':
+				return {
+					tone: 'error',
+					message:
+						'The SSO provider did not confirm a fresh sign-in (missing or older authentication time). Sign in again at your provider when prompted.'
+				};
+			case 'expired':
+				return {
+					tone: 'error',
+					message:
+						'The single sign-on confirmation expired or could not be verified. Select Confirm with SSO to try again.'
+				};
+			case 'rate_limited':
+				return {
+					tone: 'warning',
+					message:
+						'Too many single sign-on attempts are in progress. Wait a moment before confirming again.'
+				};
+			case 'unavailable':
+				return {
+					tone: 'error',
+					message:
+						'Single sign-on confirmation is temporarily unavailable because the provider could not be reached or returned an invalid response. Try again shortly.'
+				};
+			default:
+				return {
+					tone: 'error',
+					message:
+						'Single sign-on could not be confirmed. Complete a fresh sign-in with your connected SSO account and try again.'
+				};
+		}
+	}
+
+	const linkAlert = $derived(resolveLinkAlert(data.linkError));
+	const enrollAlert = $derived(resolveEnrollAlert(data.enrollError));
 
 	const enhanceForm: SubmitFunction = ({ formElement }) => {
 		return async ({ result, update }) => {
@@ -66,17 +158,17 @@
 	<a href="/" class="inline-flex min-h-11 items-center text-primary-600-400">← Bookward</a>
 	<h1 class="mt-6 text-3xl font-semibold">Account</h1>
 	<p class="mt-2 text-surface-700-300">Signed in as <strong>{activeDisplayName}</strong>. Your recommendations and reading lists are private to this profile.</p>
-	{#if data.forcePasswordChange}<p class="mt-5 rounded-xl p-4 preset-tonal-warning" role="alert">Set a personal password before continuing. Your administrator supplied a temporary password for this first sign-in.</p>{/if}
+	{#if data.forcePasswordChange}<InlineAlert tone="warning" class="mt-5" message="Set a personal password before continuing. Your administrator supplied a temporary password for this first sign-in." />{/if}
 	{#if data.reauthenticationRequired}
-		<p class="mt-5 rounded-xl p-4 preset-tonal-warning" role="alert">For security, sign out and sign back in before linking single sign-on.</p>
-	{:else if data.linkError}
-		<p class="mt-5 rounded-xl p-4 preset-tonal-error" role="alert">The identity could not be linked. Check that the provider identity is not already linked to another account, then try again.</p>
-	{:else if data.enrollError}
-		<p class="mt-5 rounded-xl p-4 preset-tonal-error" role="alert">Single sign-on could not be confirmed. Sign in with an identity already linked to this profile, then try again.</p>
+		<InlineAlert tone="warning" class="mt-5" message="For security, sign out and sign back in before linking single sign-on." />
+	{:else if linkAlert}
+		<InlineAlert tone={linkAlert.tone} class="mt-5" message={linkAlert.message} />
+	{:else if enrollAlert}
+		<InlineAlert tone={enrollAlert.tone} class="mt-5" message={enrollAlert.message} />
 	{:else if data.identityLinked}
-		<p class="mt-5 rounded-xl p-4 preset-tonal-success" role="status">Single sign-on is linked to this profile.</p>
+		<p class="mt-5 rounded-xl p-4 text-sm preset-tonal-success" role="status">Single sign-on is linked to this profile.</p>
 	{:else if data.enrollConfirmed && !localLoginReady}
-		<p class="mt-5 rounded-xl p-4 preset-tonal-success" role="status">Single sign-on confirmed. Choose your local credentials within 10 minutes.</p>
+		<p class="mt-5 rounded-xl p-4 text-sm preset-tonal-success" role="status">Single sign-on confirmed. Choose your local credentials within 10 minutes.</p>
 	{/if}
 	<section class="mt-8 rounded-2xl border border-surface-300-700 p-6">
 		<h2 class="text-xl font-semibold">Password</h2>

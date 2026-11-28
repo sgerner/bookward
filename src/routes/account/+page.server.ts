@@ -23,6 +23,42 @@ type AuthMethods = {
 	oidc_identities: IdentityInfo[];
 };
 type AuthConfig = { oidc_enabled: boolean };
+export type LinkErrorCode = '1' | 'conflict' | 'expired' | 'rate_limited' | 'unavailable';
+export type EnrollErrorCode =
+	| '1'
+	| 'no_identity'
+	| 'mismatch'
+	| 'stale_auth'
+	| 'expired'
+	| 'rate_limited'
+	| 'unavailable';
+
+const LINK_ERROR_CODES = new Set<LinkErrorCode>([
+	'1',
+	'conflict',
+	'expired',
+	'rate_limited',
+	'unavailable'
+]);
+const ENROLL_ERROR_CODES = new Set<EnrollErrorCode>([
+	'1',
+	'no_identity',
+	'mismatch',
+	'stale_auth',
+	'expired',
+	'rate_limited',
+	'unavailable'
+]);
+
+function parseLinkError(raw: string | null): LinkErrorCode | false {
+	if (!raw) return false;
+	return LINK_ERROR_CODES.has(raw as LinkErrorCode) ? (raw as LinkErrorCode) : '1';
+}
+
+function parseEnrollError(raw: string | null): EnrollErrorCode | false {
+	if (!raw) return false;
+	return ENROLL_ERROR_CODES.has(raw as EnrollErrorCode) ? (raw as EnrollErrorCode) : '1';
+}
 const hasControlCharacters = (value: string) =>
 	[...value].some((character) => character.charCodeAt(0) < 32);
 
@@ -77,9 +113,9 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		forcePasswordChange: url.searchParams.get('force_password_change') === '1',
 		reauthenticationRequired: url.searchParams.get('reauth') === '1',
 		identityLinked: url.searchParams.get('linked') === '1',
-		linkError: url.searchParams.get('link_error') === '1',
+		linkError: parseLinkError(url.searchParams.get('link_error')),
 		enrollConfirmed: url.searchParams.get('enroll') === '1',
-		enrollError: url.searchParams.get('enroll_error') === '1'
+		enrollError: parseEnrollError(url.searchParams.get('enroll_error'))
 	};
 };
 

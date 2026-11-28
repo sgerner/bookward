@@ -371,6 +371,60 @@ describe('account page server', () => {
 			enrollConfirmed: true,
 			enrollError: false
 		});
+
+		engine
+			.mockResolvedValueOnce({
+				password_enabled: true,
+				has_local_username: true,
+				enrollment_verified: false,
+				oidc_identities: []
+			})
+			.mockResolvedValueOnce({ oidc_enabled: true });
+		const conflictLoaded = await load({
+			locals: {
+				user: {
+					id: 'local-1',
+					profile_id: 'local-profile',
+					username: 'reader',
+					has_local_username: true,
+					display_name: 'Reader',
+					role: 'user',
+					must_change_password: false
+				}
+			},
+			url: new URL('https://bookward.test/account?link_error=conflict&enroll_error=stale_auth')
+		} as never);
+		expect(conflictLoaded).toMatchObject({
+			linkError: 'conflict',
+			enrollError: 'stale_auth'
+		});
+
+		engine
+			.mockResolvedValueOnce({
+				password_enabled: true,
+				has_local_username: true,
+				enrollment_verified: false,
+				oidc_identities: []
+			})
+			.mockResolvedValueOnce({ oidc_enabled: true });
+		const fallbackLoaded = await load({
+			locals: {
+				user: {
+					id: 'local-1',
+					profile_id: 'local-profile',
+					username: 'reader',
+					has_local_username: true,
+					display_name: 'Reader',
+					role: 'user',
+					must_change_password: false
+				}
+			},
+			url: new URL('https://bookward.test/account?link_error=unexpected&enroll_error=unknown')
+		} as never);
+		expect(fallbackLoaded).toMatchObject({
+			linkError: '1',
+			enrollError: '1'
+		});
 	});
 
 	it('preserves legacy oidc:-prefixed local accounts when has_local_username is true', async () => {

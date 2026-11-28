@@ -22,10 +22,17 @@ export const load: PageServerLoad = async ({ url, locals }) => {
 	}
 	const next = safeNext(url.searchParams.get('next'));
 	const errorCode = url.searchParams.get('error');
-	const error = errorCode === 'unlinked' ? 'This SSO identity is not linked yet. Sign in with your local account and link it from Account settings.' : errorCode === 'sso' ? 'Single sign-on could not be completed. Try again or use your username and password.' : '';
+	const error =
+		errorCode === 'disabled'
+			? 'This account is disabled. Contact an administrator to restore access.'
+			: errorCode === 'unlinked'
+				? 'This SSO identity is not linked yet. Sign in with your local account and link it from Account settings.'
+				: errorCode === 'sso'
+					? 'Single sign-on could not be completed. Try again or use your username and password.'
+					: '';
 	const autoSso = env.OIDC_AUTO_LOGIN?.trim().toLowerCase() === 'true' && config.oidc_enabled;
 	const manualLogin = url.searchParams.get('manual') === '1';
-	const ssoFailed = errorCode === 'sso' || errorCode === 'unlinked';
+	const ssoFailed = errorCode === 'sso' || errorCode === 'unlinked' || errorCode === 'disabled';
 	if (autoSso && !config.setup_required && !manualLogin && !ssoFailed) {
 		throw redirect(303, `/auth/oidc/start?intent=login&next=${encodeURIComponent(next)}`);
 	}

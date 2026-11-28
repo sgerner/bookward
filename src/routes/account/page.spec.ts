@@ -151,4 +151,64 @@ describe('account page SSR', () => {
 		expect(body).not.toContain('name="username"');
 		expect(body).toContain('action="?/unlink"');
 	});
+
+	it('renders distinct cause-specific recovery alerts for link and enrollment SSO errors', () => {
+		const baseData = {
+			...layoutThemeData,
+			user: {
+				id: 'sso-1',
+				profile_id: 'sso-profile',
+				username: '',
+				has_local_username: false,
+				display_name: 'SSO Reader',
+				role: 'user' as const,
+				must_change_password: false
+			},
+			methods: {
+				password_enabled: false,
+				has_local_username: false,
+				enrollment_verified: false,
+				oidc_identities: [
+					{
+						id: 7,
+						issuer: 'https://idp.example',
+						email: 'sso@example.test',
+						created_at: '2026-10-01T00:00:00Z'
+					}
+				]
+			},
+			oidcEnabled: true,
+			enrollmentVerified: false,
+			forcePasswordChange: false,
+			reauthenticationRequired: false,
+			identityLinked: false,
+			linkError: false as const,
+			enrollConfirmed: false,
+			enrollError: false as const
+		};
+
+		const renderMessages = [
+			render(AccountPage, { props: { data: { ...baseData, linkError: 'conflict' }, form: null } }).body,
+			render(AccountPage, { props: { data: { ...baseData, linkError: 'expired' }, form: null } }).body,
+			render(AccountPage, { props: { data: { ...baseData, linkError: 'rate_limited' }, form: null } }).body,
+			render(AccountPage, { props: { data: { ...baseData, linkError: 'unavailable' }, form: null } }).body,
+			render(AccountPage, { props: { data: { ...baseData, enrollError: 'mismatch' }, form: null } }).body,
+			render(AccountPage, { props: { data: { ...baseData, enrollError: 'no_identity' }, form: null } }).body,
+			render(AccountPage, { props: { data: { ...baseData, enrollError: 'stale_auth' }, form: null } }).body,
+			render(AccountPage, { props: { data: { ...baseData, enrollError: 'expired' }, form: null } }).body,
+			render(AccountPage, { props: { data: { ...baseData, enrollError: 'rate_limited' }, form: null } }).body,
+			render(AccountPage, { props: { data: { ...baseData, enrollError: 'unavailable' }, form: null } }).body
+		];
+
+		expect(renderMessages[0]).toContain('already linked to another Bookward account');
+		expect(renderMessages[1]).toContain('link attempt expired');
+		expect(renderMessages[2]).toContain('Too many single sign-on attempts');
+		expect(renderMessages[3]).toContain('Single sign-on is temporarily unavailable');
+		expect(renderMessages[4]).toContain('not linked to this account');
+		expect(renderMessages[5]).toContain('Link a single sign-on identity to this account before confirming');
+		expect(renderMessages[6]).toContain('did not confirm a fresh sign-in');
+		expect(renderMessages[7]).toContain('confirmation expired');
+		expect(renderMessages[8]).toContain('Too many single sign-on attempts');
+		expect(renderMessages[9]).toContain('Single sign-on confirmation is temporarily unavailable');
+	});
 });

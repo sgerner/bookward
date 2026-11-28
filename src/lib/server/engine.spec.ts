@@ -4,7 +4,9 @@ import {
 	EngineError,
 	engine,
 	engineStatus,
+	engineStream,
 	isEngineUnavailable,
+	sanitizeEngineCode,
 	sanitizeEngineMessage,
 	validateClientIpConfig
 } from './engine';
@@ -186,10 +188,81 @@ describe('private engine client', () => {
 			)
 		);
 
-		await expect(engine('/auth/login', { method: 'POST', body: '{}' })).rejects.toMatchObject({
+		expect(
+			 await engine('/auth/login', { method: 'POST', body: '{}' }).catch((error: unknown) => error)
+		).toMatchObject({
 			status: 429,
 			retryAfterSeconds: 840,
 			message: 'Too many failed password attempts.'
+		} satisfies Partial<EngineError>);
+	});
+
+	it('forwards allowlisted machine-readable error codes onto EngineError while scrubbing unsafe messages', async () => {
+		expect(sanitizeEngineCode('account_disabled')).toBe('account_disabled');
+		expect(sanitizeEngineCode('  stale_auth_time  ')).toBe('stale_auth_time');
+		expect(sanitizeEngineCode('UPPER_CASE')).toBeUndefined();
+		expect(sanitizeEngineCode('has-hyphen')).toBeUndefined();
+		expect(sanitizeEngineCode('123start')).toBeUndefined();
+		expect(sanitizeEngineCode('a'.repeat(65))).toBeUndefined();
+		expect(sanitizeEngineCode(42)).toBeUndefined();
+
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(
+				new Response(
+					JSON.stringify({
+						detail: 'Traceback (most recent call last):\n  File "/app/oidc.py", line 10',
+						code: 'oidc_provider_error'
+					}),
+					{
+						status: 502,
+						headers: { 'content-type': 'application/json' }
+					}
+				)
+			)
+			.mockResolvedValueOnce(
+				new Response(
+					JSON.stringify({
+						detail: 'This SSO account is disabled',
+						code: 'account_disabled'
+					}),
+					{
+						status: 403,
+						headers: { 'content-type': 'application/json' }
+					}
+				)
+			)
+			.mockResolvedValueOnce(
+				new Response(
+					JSON.stringify({
+						detail: 'Stream rate limited',
+						code: 'rate_limited'
+					}),
+					{
+						status: 429,
+						headers: { 'content-type': 'application/json', 'retry-after': '15' }
+					}
+				)
+			);
+		vi.stubGlobal('fetch', fetchMock);
+
+		await expect(engine('/auth/oidc/callback?code=x&state=y')).rejects.toMatchObject({
+			status: 502,
+			message: ENGINE_UNAVAILABLE_MESSAGE,
+			code: 'oidc_provider_error'
+		} satisfies Partial<EngineError>);
+
+		await expect(engine('/auth/oidc/callback?code=x&state=y')).rejects.toMatchObject({
+			status: 403,
+			message: 'This SSO account is disabled',
+			code: 'account_disabled'
+		} satisfies Partial<EngineError>);
+
+		await expect(engineStream('/api/librarr/search/stream')).rejects.toMatchObject({
+			status: 429,
+			retryAfterSeconds: 15,
+			message: 'Stream rate limited',
+			code: 'rate_limited'
 		} satisfies Partial<EngineError>);
 	});
 
