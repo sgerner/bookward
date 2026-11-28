@@ -3,6 +3,7 @@ import ipaddress
 import json
 import asyncio
 import logging
+import math
 import base64
 import hmac
 import re
@@ -784,7 +785,7 @@ def _finish_read_work_identities_job(result: dict[str, Any]) -> None:
 def _rated_publication_years() -> dict[int, tuple[Any, Any]]:
     from .publication_year_metadata import attach_publication_years
 
-    rated = rows("SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id")
+    rated = rows("SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id")
     with connect() as con:
         attach_publication_years(con, rated, [])
     return {
@@ -2270,8 +2271,40 @@ class UndoFeedbackIn(BaseModel):
     decision_id: int = Field(gt=0)
 
 
+QUARTER_STAR_RATING_ERROR = (
+    "Rating must be in 0.25-star increments between 0.25 and 5, or null for unrated"
+)
+
+
+def _validate_quarter_star_rating(
+    value: Any, *, blank_http_400: bool = False
+) -> int | float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(QUARTER_STAR_RATING_ERROR)
+    if isinstance(value, (int, float)):
+        numeric = float(value)
+    elif isinstance(value, str):
+        trimmed = value.strip()
+        if trimmed == "":
+            if blank_http_400:
+                raise HTTPException(400, QUARTER_STAR_RATING_ERROR)
+            raise ValueError(QUARTER_STAR_RATING_ERROR)
+        if not re.fullmatch(r"(?:0|[1-5])(?:\.\d+)?", trimmed):
+            raise ValueError(QUARTER_STAR_RATING_ERROR)
+        numeric = float(trimmed)
+    else:
+        raise ValueError(QUARTER_STAR_RATING_ERROR)
+    if not math.isfinite(numeric) or numeric < 0.25 or numeric > 5.0:
+        raise ValueError(QUARTER_STAR_RATING_ERROR)
+    if not (numeric * 4.0).is_integer():
+        raise ValueError(QUARTER_STAR_RATING_ERROR)
+    return int(numeric) if numeric.is_integer() else numeric
+
+
 class MarkReadIn(BaseModel):
-    rating: int | None = Field(default=None, ge=1, le=5)
+    rating: int | float | None = None
     historical: bool = False
     read_at: str | None = Field(default=None, max_length=64)
     session_id: str | None = Field(
@@ -2281,33 +2314,20 @@ class MarkReadIn(BaseModel):
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
     )
 
+    @field_validator("rating", mode="before")
+    @classmethod
+    def validate_quarter_star_rating(cls, value: Any) -> int | float | None:
+        return _validate_quarter_star_rating(value, blank_http_400=True)
+
 
 class ReadingHistoryRatingIn(BaseModel):
-    rating: int | None = None
+    rating: int | float | None = None
     read_at: str | None = Field(default=None, max_length=64)
 
     @field_validator("rating", mode="before")
     @classmethod
-    def validate_whole_star_rating(cls, value: Any) -> int | None:
-        if value is None:
-            return None
-        if isinstance(value, bool):
-            raise ValueError("Rating must be a whole number between 1 and 5, or null for unrated")
-        if isinstance(value, int):
-            if 1 <= value <= 5:
-                return value
-            raise ValueError("Rating must be a whole number between 1 and 5, or null for unrated")
-        if isinstance(value, str):
-            trimmed = value.strip()
-            if trimmed == "":
-                raise HTTPException(
-                    400,
-                    "Rating must be a whole number between 1 and 5, or null for unrated",
-                )
-            if trimmed in {"1", "2", "3", "4", "5"}:
-                return int(trimmed)
-            raise ValueError("Rating must be a whole number between 1 and 5, or null for unrated")
-        raise ValueError("Rating must be a whole number between 1 and 5, or null for unrated")
+    def validate_whole_star_rating(cls, value: Any) -> int | float | None:
+        return _validate_quarter_star_rating(value, blank_http_400=True)
 
     @field_validator("read_at", mode="before")
     @classmethod
@@ -3384,7 +3404,7 @@ def _load_reading_history_rater_inputs(
     rated_reads = [
         dict(item)
         for item in connection.execute(
-            "SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id"
+            "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id"
         ).fetchall()
     ]
     read_embedding_rows = [
@@ -4207,11 +4227,17 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         enqueue_job("read_metadata", dedupe=True) if read["isbn"] else None
     )
     job_id = enqueue_job("score", dedupe=True)
+    raw_rating = read["rating"]
+    normalized_rating = (
+        int(raw_rating)
+        if raw_rating is not None and float(raw_rating).is_integer()
+        else raw_rating
+    )
     return {
         "id": candidate_id,
         "read_id": int(read["id"]),
         "status": "read",
-        "rating": read["rating"],
+        "rating": normalized_rating,
         "read_at": read["read_at"],
         "source": read["source"],
         "job_id": job_id,

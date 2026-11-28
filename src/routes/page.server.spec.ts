@@ -2333,11 +2333,13 @@ describe("page actions", () => {
   });
 
   it("forwards historical undated Mark Read submissions and validates optional dates", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ status: "read", read_id: 12 }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }),
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ status: "read", read_id: 12 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
     );
     vi.stubGlobal("fetch", fetchMock);
     const body = new FormData();
@@ -2368,6 +2370,35 @@ describe("page actions", () => {
     expect(futureResult.status).toBe(400);
     expect(futureResult.data.message).toContain("cannot be in the future");
     expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const quarterBody = new FormData();
+    quarterBody.set("id", "42");
+    quarterBody.set("rating", "4.25");
+    const quarterResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: quarterBody }),
+    } as never);
+    expect(quarterResult).toEqual({
+      message: "Marked Read and added to your history with a 4.25-star rating.",
+    });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "http://127.0.0.1:8000/api/recommendations/42/read",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ rating: 4.25 }),
+      }),
+    );
+
+    for (const invalidRating of ["4.3", "3.33", "0", "-0.25", "5.25", "6"]) {
+      const invalidBody = new FormData();
+      invalidBody.set("id", "42");
+      invalidBody.set("rating", invalidRating);
+      const invalidResult = (await actions.markRead!({
+        request: new Request("http://afterword.test", { method: "POST", body: invalidBody }),
+      } as never)) as { status: number; data: { message: string } };
+      expect(invalidResult.status).toBe(400);
+      expect(invalidResult.data.message).toContain("0.25-star increments");
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("loads active catalog sweep progress, remaining rows, and retry status in Settings", async () => {

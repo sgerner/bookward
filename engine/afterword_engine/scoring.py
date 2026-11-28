@@ -204,7 +204,7 @@ def _max_cosine_similarities(vectors, references, default):
 
 @fenced_async
 async def score_all(backend=None, model=None, url=None, api_key=None, embedder=None):
-    reads = rows("SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id")
+    reads = rows("SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id")
     read_history = rows("SELECT * FROM reads ORDER BY id")
     read_metadata_rows = rows(
         "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "

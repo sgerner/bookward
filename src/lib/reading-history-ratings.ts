@@ -1,6 +1,11 @@
 export const RATING_VALIDATION_MESSAGE =
-  "Rating must be a whole number from 1 to 5, or null for unrated.";
+  "Rating must be in 0.25-star increments from 0.25 to 5, or null for unrated.";
 export const HISTORY_ID_VALIDATION_MESSAGE = "Choose a valid reading history entry.";
+
+export const QUARTER_STAR_RATINGS: readonly number[] = Array.from(
+  { length: 20 },
+  (_, index) => (index + 1) / 4,
+);
 
 export type ParsedValue<T> =
   | { ok: true; value: T }
@@ -9,7 +14,17 @@ export type ParsedValue<T> =
 const hasOwn = (record: object, key: PropertyKey): boolean =>
   Object.prototype.hasOwnProperty.call(record, key);
 
-export function parseWholeStarRating(raw: unknown): ParsedValue<number | null> {
+export function isQuarterStarRating(value: unknown, max = 5): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= 0.25 &&
+    value <= max &&
+    Number.isInteger(value * 4)
+  );
+}
+
+export function parseStarRating(raw: unknown): ParsedValue<number | null> {
   if (raw === null) {
     return { ok: true, value: null };
   }
@@ -17,20 +32,25 @@ export function parseWholeStarRating(raw: unknown): ParsedValue<number | null> {
     return { ok: false, message: RATING_VALIDATION_MESSAGE };
   }
   if (typeof raw === "number") {
-    if (Number.isInteger(raw) && raw >= 1 && raw <= 5) {
+    if (isQuarterStarRating(raw)) {
       return { ok: true, value: raw };
     }
     return { ok: false, message: RATING_VALIDATION_MESSAGE };
   }
   if (typeof raw === "string") {
     const trimmed = raw.trim();
-    if (/^[1-5]$/.test(trimmed)) {
-      return { ok: true, value: Number(trimmed) };
+    if (/^(?:0|[1-5])(?:\.\d+)?$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (isQuarterStarRating(parsed)) {
+        return { ok: true, value: parsed };
+      }
     }
     return { ok: false, message: RATING_VALIDATION_MESSAGE };
   }
   return { ok: false, message: RATING_VALIDATION_MESSAGE };
 }
+
+export const parseWholeStarRating = parseStarRating;
 
 export function parseReadingHistoryId(raw: unknown): ParsedValue<number> {
   if (typeof raw === "boolean") {

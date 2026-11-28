@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { render } from 'svelte/server';
 import StarRating from './StarRating.svelte';
@@ -18,6 +20,7 @@ describe('shared StarRating component', () => {
 		expect(body.match(/tabindex="-1"/g)).toHaveLength(4);
 		expect(body).not.toContain('Clear rating');
 		expect((body.match(/data-active="false"/g) ?? []).length).toBe(5);
+		expect(body).toMatch(/<option value="" selected(?:="")?>Unrated<\/option>/);
 	});
 
 	it('marks active star glyphs up to the selected rating, sets aria-checked on the selected radio, and shows Clear rating', () => {
@@ -30,6 +33,7 @@ describe('shared StarRating component', () => {
 		expect(body).toContain('aria-label="4 stars" aria-checked="true" tabindex="0"');
 		expect(body).toContain('aria-label="3 stars" aria-checked="false" tabindex="-1"');
 		expect(body).toContain('Clear rating');
+		expect(body).toMatch(/<option value="4" selected(?:="")?>4 stars<\/option>/);
 	});
 
 	it('renders an ARIA radiogroup with a single tabindex="0" stop on 1 star when unrated in inline history mode', () => {
@@ -74,5 +78,76 @@ describe('shared StarRating component', () => {
 		expect(body).toContain('aria-label="1 star" aria-checked="false" tabindex="-1"');
 		expect(body).toContain('data-rating-clear="recent-10"');
 		expect(body).toContain('Clear rating');
+	});
+
+	it('renders seeded Piranesi (4.5) with four full stars, a half-filled fifth star, 4.5 selected in the fine-step selector, and Clear rating', () => {
+		const { body } = render(StarRating, {
+			props: {
+				value: 4.5,
+				label: 'Rating for Piranesi',
+				groupKey: 'history-3',
+			},
+		});
+
+		expect(body.match(/data-fill="100"/g)).toHaveLength(4);
+		expect(body.match(/data-fill="50"/g)).toHaveLength(1);
+		expect(body).toContain('data-rating-star="history-3-5" data-active="false" data-partial="true" data-fill="50"');
+		expect(body).toContain('clip-path: inset(0 50% 0 0)');
+		expect(body.match(/aria-checked="true"/g)).toBeNull();
+		expect(body).toContain('data-rating-select="history-3"');
+		expect(body).toMatch(/<option value="4\.5" selected(?:="")?>4\.5 stars<\/option>/);
+		expect(body).toContain('data-rating-clear="history-3"');
+		expect(body).toContain('Clear rating');
+	});
+
+	it('renders proportional 25% and 75% partial star fills, enables Clear rating for sub-1-star ratings, and ignores invalid non-quarter decimals', () => {
+		const quarter = render(StarRating, {
+			props: { value: 0.25, label: 'Rating for Disliked Book', groupKey: 'history-12' },
+		}).body;
+		expect(quarter).toContain('data-rating-star="history-12-1" data-active="false" data-partial="true" data-fill="25"');
+		expect(quarter).toContain('clip-path: inset(0 75% 0 0)');
+		expect(quarter.match(/data-fill="0"/g)).toHaveLength(4);
+		expect(quarter).toMatch(/<option value="0\.25" selected(?:="")?>0\.25 stars<\/option>/);
+		expect(quarter).toContain('Clear rating');
+
+		const threeQuarters = render(StarRating, {
+			props: { value: 3.75, label: 'Rating for Imported Book', groupKey: 'history-13' },
+		}).body;
+		expect(threeQuarters.match(/data-fill="100"/g)).toHaveLength(3);
+		expect(threeQuarters).toContain('data-rating-star="history-13-4" data-active="false" data-partial="true" data-fill="75"');
+		expect(threeQuarters).toContain('clip-path: inset(0 25% 0 0)');
+		expect(threeQuarters.match(/data-fill="0"/g)).toHaveLength(1);
+		expect(threeQuarters).toMatch(/<option value="3\.75" selected(?:="")?>3\.75 stars<\/option>/);
+		expect(threeQuarters).toContain('Clear rating');
+
+		const invalidDecimal = render(StarRating, {
+			props: { value: 3.33, label: 'Malformed Rating', groupKey: 'history-14' },
+		}).body;
+		expect(invalidDecimal.match(/data-fill="0"/g)).toHaveLength(5);
+		expect(invalidDecimal).not.toContain('Clear rating');
+		expect(invalidDecimal).toMatch(/<option value="" selected(?:="")?>Unrated<\/option>/);
+	});
+
+	it('maintains >= 36px touch targets, pairs the quarter-star selector with a label, and preserves forced-colors and reduced-motion rules', () => {
+		const sm = render(StarRating, {
+			props: { value: 1.5, label: 'Rating for Small Card', groupKey: 'history-99' },
+		}).body;
+		expect(sm).toContain('size-9');
+		expect(sm).toContain('star-rating-select select w-auto max-w-full preset-tonal-surface disabled:cursor-not-allowed disabled:opacity-60 min-h-9');
+		expect(sm).toMatch(/<label for="([^"]+)" class="sr-only">Rating for Small Card in 0\.25-star steps<\/label>\s*<select id="\1"/);
+
+		const md = render(StarRating, {
+			props: { value: 4.25, labelledBy: 'mark-read-rating-label' },
+		}).body;
+		expect(md).toContain('size-11');
+		expect(md).toContain('min-h-11');
+
+		const source = readFileSync(
+			join(process.cwd(), 'src/lib/components/StarRating.svelte'),
+			'utf8',
+		);
+		expect(source).toContain('@media (prefers-reduced-motion: reduce)');
+		expect(source).toContain('@media (forced-colors: active)');
+		expect(source).toContain(".star-rating-btn[data-partial='true']");
 	});
 });

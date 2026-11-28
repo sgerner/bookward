@@ -1,6 +1,6 @@
 <script lang="ts">
 	import RadioGroup from './RadioGroup.svelte';
-	import { starButtonLabel } from '#lib/reading-history-ratings.js';
+	import { isQuarterStarRating, starButtonLabel } from '#lib/reading-history-ratings.js';
 
 	type Props = {
 		value?: number | null;
@@ -35,15 +35,18 @@
 	}: Props = $props();
 
 	const fallbackLabelId = $props.id();
+	const fineSelectId = $derived(`${fallbackLabelId}-fine-select`);
 	const resolvedLabelledBy = $derived(labelledBy ?? fallbackLabelId);
 	const resolvedSize = $derived(size ?? (groupKey ? 'sm' : 'md'));
 	const resolvedSelectOnMove = $derived(selectOnMove ?? onchange === undefined);
 	const ratings = $derived(Array.from({ length: max }, (_, index) => index + 1));
-	const normalizedValue = $derived(
-		typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= max
-			? value
-			: null,
+	const quarterRatings = $derived(Array.from({ length: max * 4 }, (_, index) => (index + 1) / 4));
+	const normalizedValue = $derived(isQuarterStarRating(value, max) ? value : null);
+	const wholeStarValue = $derived(
+		normalizedValue !== null && Number.isInteger(normalizedValue) ? normalizedValue : null,
 	);
+	const fineSelectValue = $derived(normalizedValue === null ? '' : String(normalizedValue));
+	const fineSelectLabel = $derived(`${label} in 0.25-star steps`);
 
 	let ratingGroup = $state<{ focusFirst: () => void } | null>(null);
 	let lastRadioTrigger: HTMLElement | null = null;
@@ -59,6 +62,17 @@
 
 	export function focusFirst() {
 		ratingGroup?.focusFirst();
+	}
+
+	function starFillPercent(starRating: number, current: number | null): 0 | 25 | 50 | 75 | 100 {
+		if (current === null) return 0;
+		const fraction = Math.min(1, Math.max(0, current - (starRating - 1)));
+		const pct = Math.round(fraction * 100);
+		if (pct <= 0) return 0;
+		if (pct <= 25) return 25;
+		if (pct <= 50) return 50;
+		if (pct <= 75) return 75;
+		return 100;
 	}
 
 	function resolveRadioTrigger(): HTMLElement | null {
@@ -87,6 +101,21 @@
 		onchange?.(null, trigger, false);
 	}
 
+	function handleFineSelectChange(event: Event & { currentTarget: HTMLSelectElement }) {
+		const raw = event.currentTarget.value;
+		if (!raw) {
+			if (normalizedValue !== null) {
+				value = clearToNull ? null : 0;
+				onchange?.(null, event.currentTarget, false);
+			}
+			return;
+		}
+		const next = Number(raw);
+		if (isQuarterStarRating(next, max)) {
+			selectRating(next, event.currentTarget);
+		}
+	}
+
 	function clearFromButton(trigger: HTMLElement) {
 		if (onchange) {
 			onchange(null, trigger, true);
@@ -109,7 +138,7 @@
 	<RadioGroup
 		bind:this={ratingGroup}
 		items={ratings}
-		value={normalizedValue}
+		value={wholeStarValue}
 		labelledBy={resolvedLabelledBy}
 		columns={1}
 		selectOnMove={resolvedSelectOnMove}
@@ -119,7 +148,9 @@
 		onClear={() => clearFromRadio(resolveRadioTrigger())}
 	>
 		{#snippet item(rating, radio)}
-			{@const active = (normalizedValue ?? 0) >= rating}
+			{@const fillPercent = starFillPercent(rating, normalizedValue)}
+			{@const active = fillPercent === 100}
+			{@const partial = fillPercent > 0 && fillPercent < 100}
 			<button
 				type="button"
 				role="radio"
@@ -129,6 +160,9 @@
 				}`}
 				data-rating-star={groupKey ? `${groupKey}-${rating}` : undefined}
 				data-active={active ? 'true' : 'false'}
+				data-partial={partial ? 'true' : undefined}
+				data-fill={String(fillPercent)}
+				style={partial ? `--star-fill: ${fillPercent}%` : undefined}
 				aria-label={starButtonLabel(rating)}
 				aria-checked={radio.checked}
 				tabindex={radio.tabIndex}
@@ -137,17 +171,63 @@
 					radio.select();
 				}}
 			>
-				<span aria-hidden="true">{active ? '★' : '☆'}</span>
+				<span class="star-glyph" aria-hidden="true">
+					<svg class="star-icon star-icon-idle" viewBox="0 0 24 24" focusable="false">
+						<path
+							d="M12 2.25l2.92 5.91 6.53.95-4.73 4.6 1.12 6.5L12 17.14l-5.84 3.07 1.12-6.5-4.73-4.6 6.53-.95L12 2.25z"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="1.9"
+							stroke-linejoin="round"
+						/>
+					</svg>
+					{#if fillPercent > 0}
+						<svg
+							class="star-icon star-icon-fill"
+							viewBox="0 0 24 24"
+							focusable="false"
+							style={`clip-path: inset(0 ${100 - fillPercent}% 0 0)`}
+						>
+							<path
+								d="M12 2.25l2.92 5.91 6.53.95-4.73 4.6 1.12 6.5L12 17.14l-5.84 3.07 1.12-6.5-4.73-4.6 6.53-.95L12 2.25z"
+								fill="currentColor"
+								stroke="currentColor"
+								stroke-width="1.9"
+								stroke-linejoin="round"
+							/>
+						</svg>
+					{/if}
+				</span>
 			</button>
 		{/snippet}
 	</RadioGroup>
+	<label for={fineSelectId} class="sr-only">{fineSelectLabel}</label>
+	<select
+		id={fineSelectId}
+		{disabled}
+		data-rating-select={groupKey}
+		value={fineSelectValue}
+		class={`star-rating-select select w-auto max-w-full preset-tonal-surface disabled:cursor-not-allowed disabled:opacity-60 ${
+			resolvedSize === 'sm'
+				? 'min-h-9 rounded-lg py-1 pl-2.5 pr-7 text-xs'
+				: 'min-h-11 rounded-xl py-1.5 pl-3 pr-8 text-sm'
+		}`}
+		onchange={handleFineSelectChange}
+	>
+		<option value="">Unrated</option>
+		{#each quarterRatings as step (step)}
+			<option value={String(step)}>
+				{starButtonLabel(step)}
+			</option>
+		{/each}
+	</select>
 	{#if normalizedValue !== null}
 		<button
 			type="button"
 			{disabled}
 			data-rating-clear={groupKey}
-			class={`star-rating-clear btn btn-sm btn-reflow ml-1 preset-tonal-surface ${
-				resolvedSize === 'sm' ? 'min-h-9 text-xs' : 'min-h-10'
+			class={`star-rating-clear btn btn-sm btn-reflow preset-tonal-surface ${
+				resolvedSize === 'sm' ? 'min-h-9 text-xs' : 'min-h-11'
 			}`}
 			onclick={(event) => clearFromButton(event.currentTarget)}
 		>
@@ -169,10 +249,46 @@
 			box-shadow 160ms ease;
 	}
 
+	.star-glyph {
+		position: relative;
+		display: inline-grid;
+		width: 1.15em;
+		height: 1.15em;
+		place-items: center;
+	}
+
+	.star-icon {
+		grid-area: 1 / 1;
+		width: 100%;
+		height: 100%;
+		display: block;
+	}
+
+	.star-icon-idle {
+		color: var(--star-idle-fg);
+	}
+
+	.star-icon-fill {
+		color: var(--star-active-fg);
+	}
+
 	.star-rating-btn:hover:not(:disabled) {
 		transform: translateY(-2px);
 		border-color: var(--star-active-border);
 		color: var(--star-active-fg);
+	}
+
+	.star-rating-btn:hover:not(:disabled) .star-icon-idle {
+		color: var(--star-active-fg);
+	}
+
+	.star-rating-btn[data-partial='true'] {
+		border: 2px solid var(--star-active-border);
+		background: linear-gradient(
+			to right,
+			var(--star-active-bg) var(--star-fill, 50%),
+			var(--star-idle-bg) var(--star-fill, 50%)
+		);
 	}
 
 	.star-rating-btn[data-active='true'] {
@@ -181,7 +297,12 @@
 		color: var(--star-active-fg);
 	}
 
+	.star-rating-btn[data-active='true'] .star-icon-idle {
+		color: var(--star-active-fg);
+	}
+
 	.star-rating-btn:focus-visible,
+	.star-rating-select:focus-visible,
 	.star-rating-clear:focus-visible {
 		outline: 2px solid var(--focus-ring-outer);
 		outline-offset: 2px;
@@ -190,12 +311,15 @@
 			0 0 0 4px var(--focus-ring-outer);
 	}
 
+	.star-rating-select,
 	.star-rating-clear {
 		border: 1px solid var(--control-border);
 	}
 
 	@media (prefers-reduced-motion: reduce) {
-		.star-rating-btn {
+		.star-rating-btn,
+		.star-rating-select,
+		.star-rating-clear {
 			transition: none;
 		}
 
@@ -206,18 +330,44 @@
 
 	@media (forced-colors: active) {
 		.star-rating-btn {
+			forced-color-adjust: none;
 			border: 1.5px solid ButtonText;
-			background-color: Canvas;
+			background: Canvas;
 			color: ButtonText;
+		}
+
+		.star-rating-btn .star-icon-idle {
+			color: ButtonText;
+		}
+
+		.star-rating-btn[data-partial='true'] {
+			border: 2px solid Highlight;
+			background: Canvas;
+		}
+
+		.star-rating-btn[data-partial='true'] .star-icon-fill {
+			color: Highlight;
 		}
 
 		.star-rating-btn[data-active='true'] {
 			border: 2px solid Highlight;
-			background-color: Highlight;
+			background: Highlight;
 			color: HighlightText;
 		}
 
+		.star-rating-btn[data-active='true'] .star-icon-idle,
+		.star-rating-btn[data-active='true'] .star-icon-fill {
+			color: HighlightText;
+		}
+
+		.star-rating-select {
+			border: 1.5px solid ButtonText;
+			background-color: Field;
+			color: FieldText;
+		}
+
 		.star-rating-btn:focus-visible,
+		.star-rating-select:focus-visible,
 		.star-rating-clear:focus-visible {
 			outline: 2px solid Highlight;
 			outline-offset: 2px;

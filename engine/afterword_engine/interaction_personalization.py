@@ -238,7 +238,7 @@ def _event_label(event: dict[str, Any]) -> tuple[float | None, float]:
             return None, 0.0
         if rating >= 4:
             return 1.0, 1.0 if rating >= 5 else 0.85
-        if rating <= 2:
+        if 0 < rating <= 2:
             return 0.0, 1.0 if rating <= 1 else 0.85
     # Three-star and unrated reads are neutral. Opens, searches, and missing
     # actions are not satisfaction labels.

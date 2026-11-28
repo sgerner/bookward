@@ -79,17 +79,27 @@ def test_inline_rating_set_change_clear_and_validation(database):
     assert clear_resp.json()["rating"] is None
     assert row("SELECT rating FROM reads WHERE id=?", (read_id,))["rating"] is None
 
+    # Set quarter-star Steps from 0.25 to 5.0 and verify exact float persistence without rounding
+    for step in [idx / 4 for idx in range(1, 21)]:
+        step_resp = client.put(f"/api/reading-history/{read_id}", json={"rating": step})
+        assert step_resp.status_code == 200
+        expected_json = int(step) if step.is_integer() else step
+        assert step_resp.json()["rating"] == expected_json
+        assert row("SELECT rating FROM reads WHERE id=?", (read_id,))["rating"] == pytest.approx(step)
+
     # Empty or whitespace-only strings are rejected with 400 (never silently clearing)
-    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 4}).status_code == 200
+    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 4.5}).status_code == 200
     for blank in ("", "   "):
         empty_resp = client.put(f"/api/reading-history/{read_id}", json={"rating": blank})
         assert empty_resp.status_code == 400
-        assert row("SELECT rating FROM reads WHERE id=?", (read_id,))["rating"] == 4
+        assert "0.25-star increments" in empty_resp.json()["detail"]
+        assert row("SELECT rating FROM reads WHERE id=?", (read_id,))["rating"] == pytest.approx(4.5)
 
-    # Reject invalid ratings and missing IDs
-    for invalid in [0, -1, 6, 3.5, 4.0, True, False, "0", "6", "4.5", "five", [], {}]:
+    # Reject non-quarter decimals, out-of-range numbers, booleans, and malformed ratings
+    for invalid in [0, -0.25, -1, 5.25, 6, 4.3, 3.33, True, False, "0", "5.25", "6", "4.3", "3.33", "five", [], {}]:
         bad = client.put(f"/api/reading-history/{read_id}", json={"rating": invalid})
         assert bad.status_code == 422, f"Expected 422 for {invalid!r}, got {bad.status_code}"
+        assert "0.25-star increments" in json.dumps(bad.json())
 
     assert client.put("/api/reading-history/999999", json={"rating": 4}).status_code == 404
     assert client.put("/api/reading-history/0", json={"rating": 4}).status_code == 404
@@ -237,13 +247,16 @@ def test_rating_edits_drive_scoring_associations_llm_prompts_and_preserve_read_e
     assert [b["title"] for b in high_payload["rated_reads_liked"]] == ["Oceanic Memory Archive"]
     assert high_payload["rated_reads_disliked"] == []
 
-    # Change rating to 1 star -> leaves association seeds, joins disliked signals
-    rate_low = client.put(f"/api/reading-history/{read_id}", json={"rating": 1})
-    assert rate_low.status_code == 200
+    # Change rating to 0.25 stars (sub-one-star dislike) -> leaves association seeds, joins negative scoring & LLM disliked signals
+    for sub_one in (0.75, 0.5, 0.25):
+        rate_sub_one = client.put(f"/api/reading-history/{read_id}", json={"rating": sub_one})
+        assert rate_sub_one.status_code == 200
+        assert rate_sub_one.json()["rating"] == sub_one
     assert select_seed_reads(rows("SELECT * FROM reads")) == []
 
     asyncio.run(score_all())
     low_match_score = row("SELECT score FROM candidates WHERE id=?", (matching_candidate_id,))["score"]
+    assert low_match_score < unrated_match_score
     assert low_match_score < high_match["score"]
 
     prompt_low = build_rerank_prompt(
@@ -253,6 +266,7 @@ def test_rating_edits_drive_scoring_associations_llm_prompts_and_preserve_read_e
     low_payload = json.loads(prompt_low[1]["content"])
     assert low_payload["rated_reads_liked"] == []
     assert [b["title"] for b in low_payload["rated_reads_disliked"]] == ["Oceanic Memory Archive"]
+    assert low_payload["rated_reads_disliked"][0]["rating"] == pytest.approx(0.25)
 
     # Clear rating back to Unrated -> stays Read and excluded from recommendations & association outputs
     clear_resp = client.put(f"/api/reading-history/{read_id}", json={"rating": None})

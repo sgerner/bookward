@@ -117,40 +117,46 @@ describe("reading-history endpoints", () => {
     });
   });
 
-  it("coerces valid digit strings and rejects invalid IDs, missing rating keys, empty strings, or out-of-range ratings with 400", async () => {
+  it("coerces valid whole and quarter-star strings and rejects invalid IDs, missing rating keys, empty strings, non-quarter decimals, or out-of-range ratings with 400", async () => {
     engineMock.mockResolvedValue({
       id: 12,
       title: "Piranesi",
       author: "Susanna Clarke",
-      rating: 4,
+      rating: 4.5,
       read_at: null,
-      source: "goodreads_csv",
+      source: "storygraph_csv",
       created_at: "2026-09-10T00:00:00Z",
       job_id: "job-score-2",
     });
 
-    const response = await PUT({
-      params: { id: "12" },
-      request: new Request("http://bookward.test/api/reading-history/12", {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ rating: "4" }),
-      }),
-    } as never);
+    for (const validInput of ["4", "4.5", 0.25, 3.75]) {
+      const response = await PUT({
+        params: { id: "12" },
+        request: new Request("http://bookward.test/api/reading-history/12", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ rating: validInput }),
+        }),
+      } as never);
 
-    expect(response.status).toBe(200);
-    expect(engineMock).toHaveBeenCalledWith("/api/reading-history/12", {
-      method: "PUT",
-      body: JSON.stringify({ rating: 4 }),
-    });
+      expect(response.status).toBe(200);
+      expect(engineMock).toHaveBeenLastCalledWith("/api/reading-history/12", {
+        method: "PUT",
+        body: JSON.stringify({ rating: Number(validInput) }),
+      });
+    }
 
     for (const badBody of [
       {},
       { rating: "" },
       { rating: "   " },
       { rating: 0 },
+      { rating: -0.25 },
+      { rating: 5.25 },
       { rating: 6 },
-      { rating: 3.5 },
+      { rating: 4.3 },
+      { rating: 3.33 },
+      { rating: "4.3" },
       { rating: true },
       { rating: "five" },
     ]) {
@@ -163,6 +169,8 @@ describe("reading-history endpoints", () => {
         }),
       } as never);
       expect(badRatingResponse.status).toBe(400);
+      const errJson = (await badRatingResponse.json()) as { message: string };
+      expect(errJson.message).toContain("0.25-star increments");
     }
 
     for (const badId of ["0", "-3", "abc"]) {
@@ -177,7 +185,7 @@ describe("reading-history endpoints", () => {
       expect(badIdResponse.status).toBe(400);
     }
 
-    expect(engineMock).toHaveBeenCalledTimes(1);
+    expect(engineMock).toHaveBeenCalledTimes(4);
   });
 
   it("forwards upstream engine errors and statuses for client rollback", async () => {

@@ -1,17 +1,18 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   HISTORY_ID_VALIDATION_MESSAGE,
+  QUARTER_STAR_RATINGS,
   RATING_VALIDATION_MESSAGE,
   applyRatingOverrides,
   createReadingHistoryRatingController,
   effectiveBookRating,
   formatRatingConfirmation,
   parseReadingHistoryId,
+  parseStarRating,
   parseWholeStarRating,
   preserveRatingFocusAfterUpdate,
   starButtonLabel,
   type FocusDocumentLike,
-  type FocusableElementLike,
 } from "./reading-history-ratings";
 
 function deferred<T>() {
@@ -25,31 +26,49 @@ function deferred<T>() {
 }
 
 describe("reading history rating helpers", () => {
-  it("accepts whole numbers 1 through 5 and explicit null for unrated", () => {
-    for (const rating of [1, 2, 3, 4, 5]) {
-      expect(parseWholeStarRating(rating)).toEqual({ ok: true, value: rating });
+  it("accepts every 0.25-star step from 0.25 to 5.0 and explicit null for unrated", () => {
+    expect(QUARTER_STAR_RATINGS).toHaveLength(20);
+    expect(QUARTER_STAR_RATINGS[0]).toBe(0.25);
+    expect(QUARTER_STAR_RATINGS[19]).toBe(5);
+    for (const rating of QUARTER_STAR_RATINGS) {
+      expect(parseStarRating(rating)).toEqual({ ok: true, value: rating });
       expect(parseWholeStarRating(String(rating))).toEqual({ ok: true, value: rating });
       expect(parseWholeStarRating(` ${rating} `)).toEqual({ ok: true, value: rating });
+      expect(parseWholeStarRating(rating.toFixed(2))).toEqual({ ok: true, value: rating });
     }
+    expect(parseWholeStarRating("4.0")).toEqual({ ok: true, value: 4 });
     expect(parseWholeStarRating(null)).toEqual({ ok: true, value: null });
   });
 
-  it("rejects missing (undefined), empty strings, out-of-range, fractional, boolean, and malformed rating values", () => {
+  it("rejects missing (undefined), empty strings, zero, negative, above-5, non-quarter decimals, boolean, and malformed rating values", () => {
     for (const invalid of [
       undefined,
       "",
       "   ",
       0,
+      -0.25,
       -1,
+      5.25,
       6,
-      3.5,
+      3.33,
+      4.3,
+      0.1,
       Number.NaN,
       Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
       true,
       false,
       "0",
+      "0.0",
+      "-0.5",
+      "5.25",
       "6",
-      "4.5",
+      "3.33",
+      "4.3",
+      "+4",
+      "1e0",
+      ".5",
+      "4.",
       "five",
       {},
       [],
@@ -100,9 +119,13 @@ describe("reading history rating helpers", () => {
     ]);
   });
 
-  it("formats accessible star button labels and confirmations", () => {
+  it("formats accessible star button labels and confirmations including fractional values", () => {
     expect(starButtonLabel(1)).toBe("1 star");
+    expect(starButtonLabel(0.25)).toBe("0.25 stars");
+    expect(starButtonLabel(4.5)).toBe("4.5 stars");
     expect(starButtonLabel(5)).toBe("5 stars");
+    expect(formatRatingConfirmation("Piranesi", 4.5)).toBe('Rated "Piranesi" 4.5 stars.');
+    expect(formatRatingConfirmation("Piranesi", 0.25)).toBe('Rated "Piranesi" 0.25 stars.');
     expect(formatRatingConfirmation("Piranesi", 5)).toBe('Rated "Piranesi" 5 stars.');
     expect(formatRatingConfirmation("Piranesi", 1)).toBe('Rated "Piranesi" 1 star.');
     expect(formatRatingConfirmation("Piranesi", null)).toBe(

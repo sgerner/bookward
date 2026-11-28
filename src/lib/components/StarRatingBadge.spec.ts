@@ -28,6 +28,16 @@ describe("StarRatingBadge", () => {
     expect(body).not.toContain("aria-label");
   });
 
+  it("renders fractional ratings and plural screen-reader announcements down to 0.25 stars", () => {
+    const piranesi = render(StarRatingBadge, { props: { rating: 4.5 } }).body;
+    expect(piranesi).toContain('<span aria-hidden="true">4.5 ★</span>');
+    expect(piranesi).toContain('<span class="sr-only">Your rating: 4.5 stars</span>');
+
+    const quarter = render(StarRatingBadge, { props: { rating: 0.25 } }).body;
+    expect(quarter).toContain('<span aria-hidden="true">0.25 ★</span>');
+    expect(quarter).toContain('<span class="sr-only">Your rating: 0.25 stars</span>');
+  });
+
   it("omits markup when rating is null or zero", () => {
     expect(render(StarRatingBadge, { props: { rating: null } }).body).not.toContain("★");
     expect(render(StarRatingBadge, { props: { rating: 0 } }).body).not.toContain("★");

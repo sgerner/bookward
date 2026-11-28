@@ -75,7 +75,7 @@ def test_100_read_profile_scores_in_single_pass_with_single_rated_read_scan_and_
             self._inner = inner
 
         def execute(self, sql: str, parameters=()):
-            if "FROM reads WHERE rating BETWEEN 1 AND 5" in sql:
+            if "FROM reads WHERE rating > 0 AND rating <= 5" in sql:
                 rated_read_queries.append(sql)
             return self._inner.execute(sql, parameters)
 
@@ -107,7 +107,7 @@ def test_100_read_profile_scores_in_single_pass_with_single_rated_read_scan_and_
         rated_reads = [
             dict(row)
             for row in con.execute(
-                "SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id"
+                "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id"
             ).fetchall()
         ]
     embedder = get_embedder("local", "local-hash-v1", "", "")
@@ -382,5 +382,31 @@ def test_reading_history_scores_db_connect_error_not_logged_as_score_calculation
         if "Could not calculate current-profile reading history scores"
         in record.getMessage()
     ]
+
+
+def test_reading_history_scores_includes_sub_one_star_ratings_in_negative_comparisons(database):
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM embeddings")
+        con.executemany(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+            [
+                ("Flooded Archive Alpha", "Clara Vance", 0.25, "2026-02-01", "storygraph_csv"),
+                ("Flooded Archive Beta", "Clara Vance", 0.5, "2026-02-02", "storygraph_csv"),
+                ("Flooded Archive Gamma", "Clara Vance", 0.75, "2026-02-03", "storygraph_csv"),
+                ("Flooded Archive Delta", "Clara Vance", None, "2026-02-04", "storygraph_csv"),
+            ],
+        )
+        title_by_id = {
+            int(row["id"]): row["title"]
+            for row in con.execute("SELECT id, title FROM reads").fetchall()
+        }
+
+    scores = {
+        title_by_id[entry["id"]]: entry["algorithm_score"]
+        for entry in asyncio.run(main.reading_history_scores(offset=0, limit=20))
+    }
+    assert scores["Flooded Archive Delta"] < 42.0
+    assert scores["Flooded Archive Alpha"] < 42.0
 
 

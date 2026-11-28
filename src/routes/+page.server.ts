@@ -7,6 +7,7 @@ import {
   engineStatus,
   isPayloadTooLarge,
 } from "#lib/server/engine.js";
+import { parseStarRating } from "#lib/reading-history-ratings.js";
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
 
@@ -675,16 +676,22 @@ export const actions: Actions = {
     const data = await request.formData();
     const id = idSchema.safeParse(data.get("id"));
     const rawRating = formText(data, "rating");
-    const rating = rawRating ? Number(rawRating) : undefined;
+    const parsedRating = rawRating
+      ? parseStarRating(rawRating)
+      : ({ ok: true, value: null } as const);
+    const rating =
+      rawRating && parsedRating.ok && parsedRating.value !== null
+        ? parsedRating.value
+        : undefined;
     const historical = ["1", "true", "on"].includes(
       formText(data, "historical").toLowerCase(),
     );
     const parsedReadAt = parseReadAtDateInput(formText(data, "read_at"));
-    if (
-      !id.success ||
-      (rating !== undefined && (!Number.isInteger(rating) || rating < 1 || rating > 5))
-    ) {
-      return fail(400, { message: "Choose a valid book and an optional rating from 1 to 5." });
+    if (!id.success || !parsedRating.ok) {
+      return fail(400, {
+        message:
+          "Choose a valid book and an optional rating in 0.25-star increments from 0.25 to 5.",
+      });
     }
     if (!parsedReadAt.ok) {
       return fail(400, { message: parsedReadAt.message });
