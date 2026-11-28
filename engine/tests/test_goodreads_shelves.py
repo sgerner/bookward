@@ -285,6 +285,117 @@ def test_goodreads_imports_delete_matching_items_from_both_shelves_using_title_a
         ("to-read", "project hail mary", "Andy Weir"),
     ]
 
+    # Cross-shelf RSS moves preserve ISBN, added_at, additional_authors, and work ID
+    # when moving from currently-reading to to-read (per-shelf delete+upsert order),
+    # and subsequent read promotion clears the moved RSS shelf item.
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "INSERT INTO goodreads_shelf_items("
+            "shelf, source, title, author, additional_authors, isbn, openlibrary_work_id, added_at"
+            ") VALUES(?, 'goodreads_rss', ?, ?, ?, ?, ?, ?)",
+            (
+                "currently-reading",
+                "Hyperion",
+                "Dan Simmons",
+                "Coauthor Keep",
+                "9780553283686",
+                "/works/OL1963268W",
+                "2026/01/05",
+            ),
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items("
+            "shelf, source, title, author, isbn, added_at"
+            ") VALUES('to-read', 'goodreads_rss', 'Neuromancer', 'William Gibson', '9780441569595', '2026/01/06')"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    moved_to_read_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Hyperion</title>
+        <author_name>Dan Simmons</author_name>
+      </item>
+    </channel></rss>"""
+    moved_reading_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Neuromancer</title>
+        <author_name>William Gibson</author_name>
+      </item>
+    </channel></rss>"""
+
+    async def fake_move_fetch_bytes(url: str, **kwargs):
+        if "shelf=to-read" in url:
+            return moved_to_read_xml, "application/rss+xml"
+        if "shelf=currently-reading" in url:
+            return moved_reading_xml, "application/rss+xml"
+        raise AssertionError(f"Unexpected url: {url}")
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_move_fetch_bytes)
+    assert asyncio.run(
+        import_goodreads_shelves("https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read")
+    ) == {"to-read": 1, "currently-reading": 1}
+
+    con = sqlite3.connect(db_path)
+    try:
+        moved_rss_rows = con.execute(
+            "SELECT shelf, title, additional_authors, isbn, openlibrary_work_id, added_at "
+            "FROM goodreads_shelf_items WHERE source='goodreads_rss' ORDER BY title"
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert moved_rss_rows == [
+        (
+            "to-read",
+            "Hyperion",
+            "Coauthor Keep",
+            "9780553283686",
+            "/works/OL1963268W",
+            "2026/01/05",
+        ),
+        ("currently-reading", "Neuromancer", "", None, None, None),
+    ]
+
+    promote_hyperion_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Hyperion</title>
+        <author_name>Dan Simmons</author_name>
+        <user_rating>5</user_rating>
+        <user_read_at>2026/03/20</user_read_at>
+      </item>
+    </channel></rss>"""
+
+    async def fake_promote_hyperion_fetch(url: str, **kwargs):
+        return promote_hyperion_xml, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_promote_hyperion_fetch)
+    assert (
+        asyncio.run(
+            import_goodreads_rss("https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read")
+        )
+        == 1
+    )
+
+    con = sqlite3.connect(db_path)
+    try:
+        after_rss_promotion = con.execute(
+            "SELECT shelf, source, title FROM goodreads_shelf_items ORDER BY source, title"
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert after_rss_promotion == [
+        ("to-read", "goodreads_csv", "Dune"),
+        ("to-read", "goodreads_csv", "project hail mary"),
+        ("currently-reading", "goodreads_rss", "Neuromancer"),
+    ]
+
 
 def test_import_goodreads_shelves_shares_client_fetches_concurrently_and_writes_in_order(
     tmp_path: Path, monkeypatch
@@ -540,6 +651,86 @@ def test_import_goodreads_csv_stores_and_updates_additional_authors_preserving_m
     assert scored[0][1] == "recommended"
     assert "On your Goodreads to-read shelf" in scored[0][2]
     assert scored[1][1] == "hidden"
+
+    # RSS read sync (which carries no additional_authors) preserves CSV co-authors
+    # and cached read_metadata when ISBN matches or is omitted, then clears
+    # openlibrary_work_id and read_metadata when a non-null ISBN changes.
+    rss_url = "https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read"
+    rss_same_isbn = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Good Omens</title>
+        <author_name>Neil Gaiman</author_name>
+        <user_rating>4</user_rating>
+        <user_read_at>2025/05/02</user_read_at>
+        <isbn13>9780060853983</isbn13>
+      </item>
+    </channel></rss>"""
+
+    async def fake_rss_same_isbn(url: str, **kwargs):
+        return rss_same_isbn, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_rss_same_isbn)
+    assert asyncio.run(import_goodreads_rss(rss_url)) == 1
+
+    con = sqlite3.connect(db_path)
+    try:
+        after_same_isbn_read = con.execute(
+            "SELECT additional_authors, rating, isbn, openlibrary_work_id FROM reads WHERE title='Good Omens'"
+        ).fetchone()
+        after_same_isbn_meta = con.execute(
+            "SELECT verified_work_id, description FROM read_metadata"
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert after_same_isbn_read == (
+        "Terry Pratchett",
+        4.0,
+        "9780060853983",
+        "/works/OL262458W",
+    )
+    assert after_same_isbn_meta == [
+        ("/works/OL262458W", "Cached synopsis that must survive additional_authors updates.")
+    ]
+
+    rss_changed_isbn = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Good Omens</title>
+        <author_name>Neil Gaiman</author_name>
+        <user_rating>5</user_rating>
+        <user_read_at>2025/05/03</user_read_at>
+        <isbn13>9780060853976</isbn13>
+      </item>
+    </channel></rss>"""
+
+    async def fake_rss_changed_isbn(url: str, **kwargs):
+        return rss_changed_isbn, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_rss_changed_isbn)
+    assert asyncio.run(import_goodreads_rss(rss_url)) == 1
+
+    con = sqlite3.connect(db_path)
+    try:
+        after_changed_isbn_read = con.execute(
+            "SELECT additional_authors, rating, isbn, openlibrary_work_id, openlibrary_lookup_attempted_at "
+            "FROM reads WHERE title='Good Omens'"
+        ).fetchone()
+        after_changed_isbn_meta = con.execute(
+            "SELECT verified_work_id, description FROM read_metadata"
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert after_changed_isbn_read == (
+        "Terry Pratchett",
+        5.0,
+        "9780060853976",
+        "",
+        None,
+    )
+    assert after_changed_isbn_meta == []
 
 
 def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_reads(
@@ -1462,4 +1653,176 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
         ("goodreads_csv", "CSV Kept Boosted"),
         ("goodreads_rss", "RSS Removed Boosted"),
     ]
+
+    # 6) Moving an RSS item across shelves (to-read -> currently-reading -> to-read)
+    #    retains its shelf presence and does NOT purge `rss_batch_3`.
+    reading_rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>RSS Removed Boosted</title>
+        <author_name>Author RSS</author_name>
+      </item>
+    </channel></rss>"""
+
+    async def rss_moved_to_reading(url: str, **kwargs):
+        if "shelf=currently-reading" in url:
+            return reading_rss_xml, "application/xml"
+        return empty_xml, "application/xml"
+
+    monkeypatch.setattr("afterword_engine.ingestion.fetch_bytes", rss_moved_to_reading)
+    assert asyncio.run(import_goodreads_shelves(rss_url)) == {
+        "to-read": 0,
+        "currently-reading": 1,
+    }
+    monkeypatch.setattr("afterword_engine.ingestion.fetch_bytes", rss_with_item)
+    assert asyncio.run(import_goodreads_shelves(rss_url)) == {
+        "to-read": 1,
+        "currently-reading": 0,
+    }
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?", (rss_batch_3,)
+            ).fetchone()
+            is not None
+        )
+
+    # 7) Promoting the RSS shelf item into `reads` deletes the shelf row and keeps
+    #    `rss_batch_3` intact across subsequent empty RSS shelf syncs for outcome attribution.
+    promoted_rss_read_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>RSS Removed Boosted</title>
+        <author_name>Author RSS</author_name>
+        <user_rating>5</user_rating>
+        <user_read_at>2026/03/25</user_read_at>
+      </item>
+    </channel></rss>"""
+
+    async def rss_promote_and_empty_shelves(url: str, **kwargs):
+        if "shelf=read" in url:
+            return promoted_rss_read_xml, "application/xml"
+        return empty_xml, "application/xml"
+
+    monkeypatch.setattr("afterword_engine.ingestion.fetch_bytes", rss_promote_and_empty_shelves)
+    assert asyncio.run(import_goodreads_rss(rss_url)) == 1
+    assert asyncio.run(import_goodreads_shelves(rss_url)) == {
+        "to-read": 0,
+        "currently-reading": 0,
+    }
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?", (rss_batch_3,)
+            ).fetchone()
+            is not None
+        )
+        final_shelves = [
+            tuple(row)
+            for row in con.execute(
+                "SELECT source, title FROM goodreads_shelf_items ORDER BY source, title"
+            ).fetchall()
+        ]
+    assert final_shelves == [("goodreads_csv", "CSV Kept Boosted")]
+
+
+def test_shelf_and_history_helpers_short_circuit_empty_filters_and_preserve_demo_on_zero_reads(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import afterword_engine.learning as learning_module
+    from afterword_engine.database import connect, transaction
+
+    db_path = tmp_path / "helper_edge_cases.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=True)
+
+    with connect() as con:
+        executed_sql: list[str] = []
+        con.set_trace_callback(executed_sql.append)
+        try:
+            assert ingestion._snapshot_goodreads_shelf_items(con, sources=()) == []
+            assert (
+                ingestion._snapshot_goodreads_shelf_items(
+                    con, sources=("goodreads_rss",), shelves=()
+                )
+                == []
+            )
+            assert ingestion.clear_goodreads_shelf_items(con, sources=()) == []
+            assert (
+                ingestion.clear_goodreads_shelf_items(
+                    con, sources=("goodreads_rss",), shelves=()
+                )
+                == []
+            )
+        finally:
+            con.set_trace_callback(None)
+        assert executed_sql == []
+
+    with transaction() as con:
+        ingestion._upsert_goodreads_shelf_items(
+            con,
+            [
+                (
+                    "to-read",
+                    "Shared Shelf Book",
+                    "Primary Author",
+                    "Coauthor One",
+                    "9780140449136",
+                    "2026/01/10",
+                )
+            ],
+            source="goodreads_csv",
+        )
+        ingestion._upsert_goodreads_shelf_items(
+            con,
+            [("currently-reading", "Shared Shelf Book", "Primary Author", None, None)],
+            source="goodreads_csv",
+        )
+        merged_shelf = tuple(
+            con.execute(
+                "SELECT shelf, additional_authors, isbn, added_at "
+                "FROM goodreads_shelf_items WHERE source='goodreads_csv' AND title='Shared Shelf Book'"
+            ).fetchone()
+        )
+    assert merged_shelf == (
+        "currently-reading",
+        "Coauthor One",
+        "9780140449136",
+        "2026/01/10",
+    )
+
+    attribution_calls = 0
+    original_attribute = learning_module.attribute_read_outcomes
+
+    def counting_attribute(con=None):
+        nonlocal attribution_calls
+        attribution_calls += 1
+        return original_attribute(con)
+
+    monkeypatch.setattr(learning_module, "attribute_read_outcomes", counting_attribute)
+
+    shelf_only_csv = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "Queue Only,Queue Author,0,,2026/02/01,to-read,\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(shelf_only_csv) == 0
+
+    empty_rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>"""
+
+    async def fake_empty_rss(url: str, **kwargs):
+        return empty_rss_xml, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_empty_rss)
+    assert (
+        asyncio.run(
+            import_goodreads_rss("https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read")
+        )
+        == 0
+    )
+    assert attribution_calls == 2
+    with connect() as con:
+        demo_count = con.execute(
+            "SELECT COUNT(*) FROM reads WHERE source='demo'"
+        ).fetchone()[0]
+    assert demo_count > 0
 

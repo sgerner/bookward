@@ -4655,15 +4655,9 @@ def update_goodreads_rss_settings(payload: GoodreadsRSSSettingsIn):
             (seal(url) if url else "",),
         )
         if not url or (previous_url and previous_url != url):
-            previous_rss_shelves = [
-                dict(row)
-                for row in con.execute(
-                    "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
-                    "FROM goodreads_shelf_items WHERE source='goodreads_rss'"
-                ).fetchall()
-            ]
-            con.execute(
-                "DELETE FROM goodreads_shelf_items WHERE source='goodreads_rss'"
+            previous_rss_shelves = ingestion.clear_goodreads_shelf_items(
+                con,
+                sources=("goodreads_rss",),
             )
             ingestion.purge_deleted_shelf_evidence(con, previous_rss_shelves)
             if not url:
