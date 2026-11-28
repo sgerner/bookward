@@ -1,4 +1,40 @@
 export type SourceScanTone = "healthy" | "warning" | "error" | "idle";
+export type SourceScanOptions = boolean | { scanning?: boolean };
+
+function isSourceScanActive(options?: SourceScanOptions): boolean {
+  if (typeof options === "boolean") return options;
+  return Boolean(options?.scanning);
+}
+
+export function sanitizeSourceErrorDetail(detail: string): string {
+  const cleaned = detail
+    .trim()
+    .replace(/\bbkw_[A-Za-z0-9_-]+/g, "[redacted]")
+    .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(/(https?:\/\/)[^\s/@]+@/gi, "$1[redacted]@");
+  if (!cleaned) return "";
+
+  const hasStackTrace =
+    cleaned.includes("Traceback (most recent call last)") ||
+    /\n\s*File "[^"]+", line \d+/.test(cleaned) ||
+    /\n\s+at\s+\S+/.test(cleaned);
+  const hasInternalException =
+    /\b(?:sqlite3\.|OperationalError|IntegrityError|DatabaseError|PermissionError|FileNotFoundError|IsADirectoryError|KeyError|AttributeError)\b/i.test(
+      cleaned,
+    ) || /\[Errno\s+-?\d+\]/i.test(cleaned);
+  const hasLocalPath =
+    /(?<![:\w])\/(?:app|data|etc|home|opt|proc|root|run|srv|tmp|usr|var|Users|Volumes)\/\S+/.test(
+      cleaned,
+    ) ||
+    /(?<![:\w])\/\S*\.(?:db|sqlite|sqlite3|py|pyc|ts|js|key|pem|env|crt|log|sock|toml|lock)(?:-(?:wal|shm|journal))?\b/i.test(
+      cleaned,
+    ) ||
+    /\b[A-Za-z]:\\[^\s"']+/i.test(cleaned);
+  if (hasStackTrace || hasInternalException || hasLocalPath) {
+    return "The request could not be completed.";
+  }
+  return cleaned.replace(/\s+/g, " ");
+}
 
 export function formatScanDateLabel(value: string | null | undefined): string | null {
   if (!value) return null;
@@ -11,7 +47,9 @@ export function formatScanDateLabel(value: string | null | undefined): string | 
 export function sourceScanTone(
   value: string | null | undefined,
   status: string | null | undefined,
+  options?: SourceScanOptions,
 ): SourceScanTone {
+  if (isSourceScanActive(options)) return "idle";
   if (status?.startsWith("error:")) return "error";
   if (status === "empty:0" || status === "filtered:0") return "warning";
   if (value) return "healthy";
@@ -21,10 +59,12 @@ export function sourceScanTone(
 export function formatSourceScanStatus(
   value: string | null | undefined,
   status: string | null | undefined,
+  options?: SourceScanOptions,
 ): string {
+  if (isSourceScanActive(options)) return "Scanning…";
   const goodDate = formatScanDateLabel(value);
   if (status?.startsWith("error:")) {
-    const detail = status.slice("error:".length).trim().replace(/\s+/g, " ");
+    const detail = sanitizeSourceErrorDetail(status.slice("error:".length));
     const clipped = detail.length > 140 ? `${detail.slice(0, 139)}…` : detail;
     const errorLabel = clipped ? `Needs attention: ${clipped}` : "Needs attention";
     return goodDate ? `Last good scan ${goodDate} · ${errorLabel}` : errorLabel;

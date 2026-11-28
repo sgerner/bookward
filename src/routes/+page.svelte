@@ -75,6 +75,12 @@
     type UndoBanner,
   } from "#lib/notification-channels.js";
   import {
+    createJobTracker,
+    extractQueuedJobIds,
+    isUuidJobId,
+    type JobTrackerSnapshot,
+  } from "#lib/job-tracker.js";
+  import {
     formatLibrarrSearchStatus,
     formatLlmCatalogStatus,
     formatReadingHistoryStatus,
@@ -123,6 +129,10 @@
   type FormState = {
     message?: string;
     error?: boolean;
+    pending?: boolean;
+    job_id?: string;
+    job_ids?: string[];
+    source_id?: number;
     token?: string;
     id?: number;
     undo_id?: number;
@@ -326,9 +336,22 @@
   let revealedApiToken = $state<string | null>(null);
   let transientNotice = $state<TransientNotice | null>(null);
   let undoBanner = $state<UndoBanner | null>(null);
-  const notifications = createNotificationChannels((snapshot) => {
-    transientNotice = snapshot.transientNotice;
-    undoBanner = snapshot.undoBanner;
+  const notifications = createNotificationChannels(
+    (snapshot) => {
+      transientNotice = snapshot.transientNotice;
+      undoBanner = snapshot.undoBanner;
+    },
+    { autoDismiss: typeof window !== "undefined" },
+  );
+  if (typeof window === "undefined") {
+    notifications.applyForm(untrack(() => form as FormState));
+  }
+  let jobTrackerState = $state<JobTrackerSnapshot>({
+    activeCount: 0,
+    syncRunning: false,
+    rebuildEmbeddingsRunning: false,
+    syncScanningSources: false,
+    scanningSourceIds: new Set(),
   });
   let defaultSourceEnabledOverride = $state<boolean | null>(null);
   let sourceEnabledOverrides = $state<Record<number, boolean>>({});
@@ -1006,6 +1029,9 @@
   ]);
   const formState = $derived((form ?? null) as FormState);
   const formIsError = $derived(Boolean(transientNotice?.error));
+  const formIsPending = $derived(
+    Boolean(transientNotice?.pending && !transientNotice?.error),
+  );
 
   function onNotificationFocusOut(event: FocusEvent) {
     const container = event.currentTarget as HTMLElement;
@@ -1204,6 +1230,7 @@
       });
       const payload = (await response.json().catch(() => ({}))) as {
         item?: { rating?: number | null };
+        job_id?: string | null;
         message?: string;
         detail?: string;
       };
@@ -1212,6 +1239,7 @@
           payloadErrorMessage(payload, "Rating could not be saved. Your change was reverted."),
         );
       }
+      trackActionJobs("history-rating", payload);
       return payload.item && "rating" in payload.item ? (payload.item.rating ?? null) : nextRating;
     },
     onStateChange: ({ overrides, pendingIds }) => {
@@ -1436,6 +1464,124 @@
     };
   }
 
+  const jobTracker = createJobTracker({
+    enabled: () => typeof window !== "undefined",
+    getHeaders: () => profileHeaders,
+    onStateChange: (next) => {
+      jobTrackerState = next;
+    },
+    onSettled: async ({ completed }) => {
+      await invalidateAll();
+      if (completed.length === 0) return;
+
+      const resetsPagination = completed.some(
+        (job) =>
+          job.kind === "sync" ||
+          job.actionKey === "sync" ||
+          job.kind === "rebuild_embeddings" ||
+          job.actionKey === "rebuild-embeddings",
+      );
+      if (resetsPagination) {
+        resetClientPagination();
+      }
+
+      const refreshesRecommendations = completed.some(
+        (job) =>
+          job.kind === "sync" ||
+          job.actionKey === "sync" ||
+          job.kind === "rebuild_embeddings" ||
+          job.actionKey === "rebuild-embeddings" ||
+          job.kind === "score" ||
+          job.kind === "metadata" ||
+          job.kind === "candidate_quality" ||
+          job.kind === "candidate_quality_recovery" ||
+          job.kind === "goodreads_rss" ||
+          job.kind.startsWith("source:") ||
+          job.kind.startsWith("association:"),
+      );
+      if (refreshesRecommendations) {
+        if (hasActiveDiscoverFilter) reloadFilteredDiscover();
+        if (isQueriedDecisionMode) reloadQueriedDecisions();
+      }
+
+      const reloadsHistoryItems = completed.some(
+        (job) =>
+          job.kind === "read_metadata" ||
+          job.kind === "read_work_identities" ||
+          job.kind === "goodreads_rss",
+      );
+      if (reloadsHistoryItems) {
+        const wasHistoryReady = readingHistoryState === "ready";
+        resetReadingHistory();
+        if (wasHistoryReady && activeView === "decisions" && decisionFilter === "read") {
+          void loadReadingHistory();
+        }
+      } else if (
+        readingHistoryState === "ready" &&
+        completed.some(
+          (job) =>
+            job.kind === "score" ||
+            job.kind === "rebuild_embeddings" ||
+            job.kind === "sync" ||
+            job.kind.startsWith("source:"),
+        )
+      ) {
+        void refreshReadingHistoryScores();
+      }
+    },
+    onCompletionNotice: (notice) => {
+      announceActionSuccess(notice);
+    },
+    onFailureNotice: (notice) => {
+      announceActionError(notice);
+    },
+  });
+
+  function actionSourceIdFromKey(key: string): number | null {
+    for (const prefix of [
+      "source-lifecycle-",
+      "source-filters-",
+      "refresh-source-",
+      "toggle-source-",
+      "edit-source-",
+    ]) {
+      if (key.startsWith(prefix)) {
+        const parsed = Number(key.slice(prefix.length));
+        if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+      }
+    }
+    return null;
+  }
+
+  function trackActionJobs(
+    actionKey: string,
+    payload: unknown,
+    fallbackSourceId: number | null = null,
+  ): boolean {
+    const jobIds = extractQueuedJobIds(payload);
+    if (!jobIds.length) return false;
+    const record =
+      payload && typeof payload === "object"
+        ? (payload as Record<string, unknown>)
+        : {};
+    const payloadSourceId =
+      typeof record.source_id === "number" &&
+      Number.isSafeInteger(record.source_id) &&
+      record.source_id > 0
+        ? record.source_id
+        : null;
+    const sourceId =
+      payloadSourceId ?? fallbackSourceId ?? actionSourceIdFromKey(actionKey);
+    const pending = Boolean(record.pending);
+    jobTracker.track({
+      jobIds,
+      actionKey,
+      sourceId,
+      announceCompletion: pending,
+    });
+    return jobIds.some((id) => isUuidJobId(id));
+  }
+
   function submitMarkRead(bookId: number): SubmitFunction {
     return createMarkReadSubmit({
       bookId,
@@ -1447,6 +1593,9 @@
       onSuccess: () => {
         resetReadingHistory();
         notifications.clearUndoForBook(bookId);
+      },
+      onSuccessResult: (resultData) => {
+        trackActionJobs(`shortlist-read-${bookId}`, resultData);
       },
     });
   }
@@ -1467,6 +1616,15 @@
       if (submitter instanceof HTMLButtonElement && submitter.name && !formData.has(submitter.name)) {
         formData.set(submitter.name, submitter.value);
       }
+      const rawFormId = Number(formData.get("id"));
+      const formSourceId =
+        (key.startsWith("source-") ||
+          key.startsWith("refresh-source-") ||
+          key.startsWith("toggle-source-")) &&
+        Number.isSafeInteger(rawFormId) &&
+        rawFormId > 0
+          ? rawFormId
+          : null;
       withPending(key, true);
       let change: OptimisticChange | void;
       try {
@@ -1491,8 +1649,15 @@
             announceActionError(actionResultMessage(result));
             return;
           }
+          const resultData =
+            result.type === "success"
+              ? (result.data as Record<string, unknown> | undefined)
+              : undefined;
+          const trackedJobs = succeeded
+            ? trackActionJobs(key, resultData, formSourceId)
+            : false;
           await update({ navigate: false });
-          if (succeeded && key === "sync") {
+          if (succeeded && key === "sync" && !trackedJobs) {
             resetClientPagination();
           }
           if (
@@ -1508,10 +1673,14 @@
           if (succeeded) change?.commit?.();
           if (
             succeeded &&
+            !trackedJobs &&
             (key === "sync" ||
               key === "rebuild-embeddings" ||
               key === "goodreads-rss" ||
+              key === "csv-import" ||
               key === "goodreads-csv" ||
+              key === "toggle-default" ||
+              key.startsWith("toggle-source-") ||
               key === "source" ||
               key.startsWith("source-") ||
               key.startsWith("refresh-source-"))
@@ -1538,7 +1707,28 @@
   }
 
   function isPending(key: string) {
-    return pendingActions.has(key);
+    if (pendingActions.has(key)) return true;
+    if (key === "sync") {
+      return (
+        jobTrackerState.syncRunning ||
+        Boolean(
+          typeof window === "undefined" &&
+            formState?.pending &&
+            formState?.message?.startsWith("Refresh is still running"),
+        )
+      );
+    }
+    if (key === "rebuild-embeddings") {
+      return (
+        jobTrackerState.rebuildEmbeddingsRunning ||
+        Boolean(
+          typeof window === "undefined" &&
+            formState?.pending &&
+            formState?.message?.startsWith("Embedding rebuild is still running"),
+        )
+      );
+    }
+    return false;
   }
 
   function setSourceEditOpen(id: number, isOpen: boolean) {
@@ -1592,14 +1782,23 @@
             announceActionError(actionResultMessage(result));
             return;
           }
+          const resultData =
+            result.type === "success"
+              ? (result.data as Record<string, unknown> | undefined)
+              : undefined;
+          const trackedJobs = succeeded
+            ? trackActionJobs(key, resultData, sourceId)
+            : false;
           await update({ reset: false, navigate: false });
           if (succeeded) {
             const nextDrafts = { ...sourceEditDrafts };
             delete nextDrafts[sourceId];
             sourceEditDrafts = nextDrafts;
             setSourceEditOpen(sourceId, false);
-            if (hasActiveDiscoverFilter) reloadFilteredDiscover();
-            if (isQueriedDecisionMode) reloadQueriedDecisions();
+            if (!trackedJobs) {
+              if (hasActiveDiscoverFilter) reloadFilteredDiscover();
+              if (isQueriedDecisionMode) reloadQueriedDecisions();
+            }
           }
         } catch (error) {
           announceActionError(
@@ -1853,12 +2052,14 @@
       });
       const payload = (await response.json().catch(() => ({}))) as {
         item?: Partial<ReadingHistoryItem> & { id: number };
+        job_id?: string | null;
         message?: string;
         detail?: string;
       };
       if (!response.ok) {
         throw new Error(payloadErrorMessage(payload, "Completion date could not be saved."));
       }
+      trackActionJobs("history-date", payload);
       const committed = payload.item;
       readingHistory = readingHistory.map((entry) =>
         entry.id === item.id
@@ -2467,8 +2668,30 @@
     }
   }
 
-  function formatSourceScan(value: string | null, status: string | null) {
-    return formatSourceScanStatus(value, status);
+  function isSourceScanning(source: (typeof data.sources)[number]): boolean {
+    if (jobTrackerState.scanningSourceIds.has(source.id)) return true;
+    if (!jobTrackerState.syncScanningSources) return false;
+    if (source.kind !== "web" || !sourceEnabled(source)) return false;
+    if (source.lifecycle !== "one_time") return true;
+    return (
+      !source.last_scanned_at &&
+      !(
+        source.last_attempted_at &&
+        (source.last_status === "empty:0" || source.last_status === "filtered:0")
+      )
+    );
+  }
+
+  function formatSourceScan(source: (typeof data.sources)[number]) {
+    return formatSourceScanStatus(source.last_scanned_at, source.last_status, {
+      scanning: isSourceScanning(source),
+    });
+  }
+
+  function sourceCardScanTone(source: (typeof data.sources)[number]) {
+    return sourceScanTone(source.last_scanned_at, source.last_status, {
+      scanning: isSourceScanning(source),
+    });
   }
 
   function formatDeliveryDate(value: string | null | undefined) {
@@ -2663,6 +2886,7 @@
     const nextProfileId = data.user?.profile_id;
     if (previousProfileId === nextProfileId) return;
     previousProfileId = nextProfileId;
+    jobTracker.reset();
     resetClientPagination();
     resetReadingHistory();
   });
@@ -3133,6 +3357,7 @@
     }
     return () => {
       lifecycle.abort();
+      jobTracker.destroy();
       notifications.destroy();
       if (discoverFilterDebounceTimer) clearTimeout(discoverFilterDebounceTimer);
       if (decisionQueryDebounceTimer) clearTimeout(decisionQueryDebounceTimer);
@@ -3206,6 +3431,7 @@
             <button
               class="btn btn-icon min-h-11 min-w-11 preset-tonal-primary"
               type="submit"
+              disabled={isPending("sync")}
               aria-label="Refresh recommendations"
               aria-busy={isPending("sync")}
               ><RefreshCw
@@ -3335,7 +3561,11 @@
             <div
               class="pointer-events-auto w-full max-w-md"
               role="group"
-              aria-label={formIsError ? "Action error notification" : "Action success notification"}
+              aria-label={formIsError
+                ? "Action error notification"
+                : formIsPending
+                  ? "Action in progress notification"
+                  : "Action success notification"}
               onpointerenter={() => notifications.setPointerInside(true)}
               onpointerleave={() => notifications.setPointerInside(false)}
               onfocusin={() => notifications.setFocusInside(true)}
@@ -3345,24 +3575,24 @@
                 <div
                   in:fly={{ x: 24, y: -8, duration: motionDuration(240) }}
                   out:fly={{ x: 16, duration: motionDuration(170) }}
-                  class={`relative w-full overflow-hidden rounded-2xl border bg-surface-50-950/90 p-4 text-sm shadow-2xl shadow-primary-500/10 backdrop-blur-xl ${formIsError ? "border-error-500/25" : "border-success-500/25"}`}
+                  class={`relative w-full overflow-hidden rounded-2xl border bg-surface-50-950/90 p-4 text-sm shadow-2xl shadow-primary-500/10 backdrop-blur-xl ${formIsError ? "border-error-500/25" : formIsPending ? "border-secondary-500/25" : "border-success-500/25"}`}
                 >
                   <span
                     aria-hidden="true"
-                    class={`absolute inset-y-0 left-0 w-1 ${formIsError ? "bg-error-500" : "bg-success-500"}`}
+                    class={`absolute inset-y-0 left-0 w-1 ${formIsError ? "bg-error-500" : formIsPending ? "bg-secondary-500" : "bg-success-500"}`}
                   ></span>
                   <div class="flex items-start gap-3 pl-1">
                     <span
-                      class={`mt-0.5 grid size-9 shrink-0 place-items-center rounded-xl ${formIsError ? "preset-tonal-error" : "preset-tonal-success"}`}
+                      class={`mt-0.5 grid size-9 shrink-0 place-items-center rounded-xl ${formIsError ? "preset-tonal-error" : formIsPending ? "preset-tonal-secondary" : "preset-tonal-success"}`}
                       aria-hidden="true"
                     >
-                      {#if formIsError}<CircleHelp size={18} />{:else}<Check size={18} />{/if}
+                      {#if formIsError}<CircleHelp size={18} />{:else if formIsPending}<RefreshCw size={18} class="animate-spin" />{:else}<Check size={18} />{/if}
                     </span>
                     <div class="min-w-0 flex-1">
                       <p
-                        class={`mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] ${formIsError ? "text-error-600-400" : "text-success-600-400"}`}
+                        class={`mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] ${formIsError ? "text-error-600-400" : formIsPending ? "text-secondary-600-400" : "text-success-600-400"}`}
                       >
-                        {formIsError ? "Action needs attention" : "All set"}
+                        {transientNotice.heading}
                       </p>
                       <p class="leading-relaxed text-surface-900-100">
                         {transientNotice.message}
@@ -4199,12 +4429,12 @@
                                 {/if}
                                 <span aria-hidden="true"> · </span>
                                 <span
-                                  class={sourceScanTone(source.last_scanned_at, source.last_status) === "error"
+                                  class={sourceCardScanTone(source) === "error"
                                     ? "font-medium text-error-600-400"
-                                    : sourceScanTone(source.last_scanned_at, source.last_status) === "warning"
+                                    : sourceCardScanTone(source) === "warning"
                                       ? "font-medium text-warning-700-300"
                                       : ""}
-                                >{formatSourceScan(source.last_scanned_at, source.last_status)}</span>
+                                >{formatSourceScan(source)}</span>
                               {:else}
                                 Permanent feed
                                 {#if source.kind !== "association" && source.kind !== "builtin"}
@@ -4228,12 +4458,12 @@
                                 {/if}
                                 <span aria-hidden="true"> · </span>
                                 <span
-                                  class={sourceScanTone(source.last_scanned_at, source.last_status) === "error"
+                                  class={sourceCardScanTone(source) === "error"
                                     ? "font-medium text-error-600-400"
-                                    : sourceScanTone(source.last_scanned_at, source.last_status) === "warning"
+                                    : sourceCardScanTone(source) === "warning"
                                       ? "font-medium text-warning-700-300"
                                       : ""}
-                                >{formatSourceScan(source.last_scanned_at, source.last_status)}</span>
+                                >{formatSourceScan(source)}</span>
                               {/if}
                             </span>
                             <div class="mt-2 flex flex-col gap-1">
@@ -4412,12 +4642,12 @@
                                   class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-secondary"
                                   aria-label={`Refresh ${source.label}`}
                                   title={`Refresh ${source.label}`}
-                                  disabled={isPending(`refresh-source-${source.id}`)}
-                                  aria-busy={isPending(`refresh-source-${source.id}`)}
+                                  disabled={isPending(`refresh-source-${source.id}`) || isSourceScanning(source)}
+                                  aria-busy={isPending(`refresh-source-${source.id}`) || isSourceScanning(source)}
                                 >
                                   <RefreshCw
                                     size={15}
-                                    class={isPending(`refresh-source-${source.id}`) ? "animate-spin" : ""}
+                                    class={isPending(`refresh-source-${source.id}`) || isSourceScanning(source) ? "animate-spin" : ""}
                                   />
                                 </button>
                               </form>

@@ -139,4 +139,27 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain("Your shortlist.");
     expect(body).toContain('aria-label="Search shortlist"');
   });
+
+  it("renders an In progress notice and keeps the header refresh button disabled when a sync form action is still running", () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+
+    const { body } = render(Page, {
+      props: {
+        data: createPageData() as never,
+        form: {
+          message: "Refresh is still running (550e8400).",
+          job_id: "550e8400-e29b-41d4-a716-446655440000",
+          pending: true,
+        } as never,
+      },
+    });
+
+    expect(body).toContain("In progress");
+    expect(body).toContain("Refresh is still running (550e8400).");
+    expect(body).not.toContain("All set");
+    expect(body).toMatch(
+      /<button[^>]*disabled=""[^>]*aria-label="Refresh recommendations"[^>]*aria-busy="true"/,
+    );
+  });
 });

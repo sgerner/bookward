@@ -13,6 +13,7 @@ export function createMarkReadSubmit(options: {
 	setPending: (key: string, pending: boolean) => void;
 	startOptimistic: (formData: FormData) => OptimisticChange | void;
 	onSuccess: () => void;
+	onSuccessResult?: (data: Record<string, unknown> | undefined) => void;
 }): SubmitFunction {
 	const key = `shortlist-read-${options.bookId}`;
 	return ({ formData, submitter }) => {
@@ -42,6 +43,11 @@ export function createMarkReadSubmit(options: {
 				}
 				await update({ reset: false, navigate: false });
 				options.onSuccess();
+				options.onSuccessResult?.(
+					result.type === 'success'
+						? (result.data as Record<string, unknown> | undefined)
+						: undefined
+				);
 				change?.commit?.();
 			} catch (error) {
 				failed = true;

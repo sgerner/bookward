@@ -6,6 +6,7 @@ import {
   engine,
   engineStatus,
   isPayloadTooLarge,
+  sanitizeJobError,
 } from "#lib/server/engine.js";
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
@@ -318,6 +319,9 @@ export const load: PageServerLoad = async ({ url, locals }) => {
       .filter((source) => !source.is_default)
       .map((source) => ({
         ...source,
+        last_status: source.last_status?.startsWith("error:")
+          ? `error:${sanitizeJobError(source.last_status.slice("error:".length)) ?? ""}`
+          : source.last_status,
         label: source.name,
         is_custom: source.is_custom ?? source.kind === "web",
       })),
@@ -346,6 +350,31 @@ const idSchema = z.coerce.number().int().positive();
 const urlSchema = z.url();
 const fail = <T extends { message: string }>(statusCode: number, data: T) =>
   kitFail(statusCode, { ...data, error: true as const });
+const normalizeQueuedJobId = (value: unknown): string | null => {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed ? trimmed : null;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return String(value);
+  }
+  return null;
+};
+const collectQueuedJobIds = (...values: unknown[]): string[] => {
+  const ids: string[] = [];
+  for (const value of values) {
+    const normalized = normalizeQueuedJobId(value);
+    if (normalized && !ids.includes(normalized)) ids.push(normalized);
+  }
+  return ids;
+};
+const withQueuedJobId = <T extends Record<string, unknown>>(
+  payload: T,
+  rawJobId: unknown,
+) => {
+  const jobId = normalizeQueuedJobId(rawJobId);
+  return jobId ? { ...payload, job_id: jobId } : payload;
+};
 const comparableSourceUrl = (value: string) => {
   try {
     return new URL(value).href;
@@ -412,16 +441,24 @@ const updateSourceLifecycle = async (
   if (!id.success || !lifecycle.success)
     return fail(400, { message: "Invalid source." });
   try {
-    await engine(`/api/sources/${id.data}`, {
-      method: "PUT",
-      body: JSON.stringify({ lifecycle: lifecycle.data }),
-    });
-    return {
-      message:
-        lifecycle.data === "one_time"
-          ? "Source changed to a one-time import."
-          : "Source restored to a permanent feed.",
-    };
+    const updated = await engine<{ job_id?: string | number | null }>(
+      `/api/sources/${id.data}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ lifecycle: lifecycle.data }),
+      },
+    );
+    const jobId = normalizeQueuedJobId(updated?.job_id);
+    const scanSuffix = jobId ? "; a fresh scan is queued." : ".";
+    return withQueuedJobId(
+      {
+        message:
+          lifecycle.data === "one_time"
+            ? `Source changed to a one-time import${scanSuffix}`
+            : `Source restored to a permanent feed${scanSuffix}`,
+      },
+      jobId,
+    );
   } catch (error) {
     return fail(engineStatus(error), { message: message(error) });
   }
@@ -444,14 +481,21 @@ async function handleCsvImport(request: Request) {
   const body = new FormData();
   body.set("file", file, file.name);
   try {
-    const result = await engine<{ imported: number; source?: string }>(
+    const result = await engine<{
+      imported: number;
+      source?: string;
+      job_id?: string | number | null;
+    }>(
       "/api/import/csv",
       { method: "POST", body },
     );
     const provider =
       result.source === "storygraph_csv" ? "The StoryGraph" : "Goodreads";
     const noun = result.imported === 1 ? "book" : "books";
-    return { message: `Imported ${result.imported} ${noun} from ${provider}.` };
+    return withQueuedJobId(
+      { message: `Imported ${result.imported} ${noun} from ${provider}.` },
+      result.job_id,
+    );
   } catch (error) {
     return fail(engineStatus(error), { message: message(error) });
   }
@@ -690,7 +734,11 @@ export const actions: Actions = {
       return fail(400, { message: parsedReadAt.message });
     }
     try {
-      await engine(`/api/recommendations/${id.data}/read`, {
+      const saved = await engine<{
+        job_id?: string | number | null;
+        read_work_identities_job_id?: string | number | null;
+        read_metadata_job_id?: string | number | null;
+      }>(`/api/recommendations/${id.data}/read`, {
         method: "POST",
         body: JSON.stringify({
           ...(rating === undefined ? {} : { rating }),
@@ -698,17 +746,23 @@ export const actions: Actions = {
           ...(parsedReadAt.value === undefined ? {} : { read_at: parsedReadAt.value }),
         }),
       });
-      if (historical) {
-        return {
-          message: rating === undefined
-            ? "Added past read to your reading history."
-            : `Added past read to your reading history with a ${rating}-star rating.`,
-        };
-      }
-      return {
-        message: rating === undefined
+      const primaryJobId = normalizeQueuedJobId(saved?.job_id);
+      const allJobIds = collectQueuedJobIds(
+        saved?.job_id,
+        saved?.read_work_identities_job_id,
+        saved?.read_metadata_job_id,
+      );
+      const messageText = historical
+        ? rating === undefined
+          ? "Added past read to your reading history."
+          : `Added past read to your reading history with a ${rating}-star rating.`
+        : rating === undefined
           ? "Marked Read and added to your history."
-          : `Marked Read and added to your history with a ${rating}-star rating.`,
+          : `Marked Read and added to your history with a ${rating}-star rating.`;
+      return {
+        message: messageText,
+        ...(primaryJobId ? { job_id: primaryJobId } : {}),
+        ...(allJobIds.length > (primaryJobId ? 1 : 0) ? { job_ids: allJobIds } : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -747,7 +801,10 @@ export const actions: Actions = {
         typeof preview.url === "string" && preview.url.trim()
           ? preview.url.trim()
           : url.data;
-      await engine("/api/sources", {
+      const created = await engine<{
+        id?: number;
+        job_id?: string | number | null;
+      }>("/api/sources", {
         method: "POST",
         body: JSON.stringify({
           name,
@@ -756,8 +813,11 @@ export const actions: Actions = {
           filters,
         }),
       });
+      const jobId = normalizeQueuedJobId(created?.job_id);
       return {
         message: `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${preview.count} book${preview.count === 1 ? "" : "s"} detected).`,
+        ...(jobId ? { job_id: jobId } : {}),
+        ...(jobId && typeof created?.id === "number" ? { source_id: created.id } : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -843,27 +903,36 @@ export const actions: Actions = {
             message: "A source with that URL already exists.",
             editSource: editState,
           });
-        await engine(`/api/sources/${id.data}`, {
-          method: "PUT",
-          body: JSON.stringify({ name: label.data, url: resolvedUrl }),
-        });
+        const updated = await engine<{ job_id?: string | number | null }>(
+          `/api/sources/${id.data}`,
+          {
+            method: "PUT",
+            body: JSON.stringify({ name: label.data, url: resolvedUrl }),
+          },
+        );
         const resolvedUrlChanged =
           resolvedComparable !== comparableSourceUrl(current.url);
         const provenanceNote = resolvedUrlChanged
           ? " Earlier books stay attributed to this source."
           : "";
-        return {
-          message:
-            current.enabled && resolvedUrlChanged
-              ? `Source updated; a fresh scan is queued (${preview.count} book${preview.count === 1 ? "" : "s"} detected).${provenanceNote}`
-              : `Source updated (${preview.count} book${preview.count === 1 ? "" : "s"} detected).${provenanceNote}`,
-        };
+        return withQueuedJobId(
+          {
+            message:
+              current.enabled && resolvedUrlChanged
+                ? `Source updated; a fresh scan is queued (${preview.count} book${preview.count === 1 ? "" : "s"} detected).${provenanceNote}`
+                : `Source updated (${preview.count} book${preview.count === 1 ? "" : "s"} detected).${provenanceNote}`,
+          },
+          updated?.job_id,
+        );
       }
-      await engine(`/api/sources/${id.data}`, {
-        method: "PUT",
-        body: JSON.stringify({ name: label.data }),
-      });
-      return { message: "Source updated." };
+      const updated = await engine<{ job_id?: string | number | null }>(
+        `/api/sources/${id.data}`,
+        {
+          method: "PUT",
+          body: JSON.stringify({ name: label.data }),
+        },
+      );
+      return withQueuedJobId({ message: "Source updated." }, updated?.job_id);
     } catch (error) {
       return fail(engineStatus(error), {
         message: message(error),
@@ -1003,24 +1072,33 @@ export const actions: Actions = {
           ? "; a fresh scan is queued."
           : ".";
       if (updatePayload.url) {
-        return {
-          message:
-            previewCount === null
-              ? `Source URL and filters updated${scanSuffix}`
-              : `Source updated (${previewCount} book${previewCount === 1 ? "" : "s"} matched)${scanSuffix}`,
-        };
+        return withQueuedJobId(
+          {
+            message:
+              previewCount === null
+                ? `Source URL and filters updated${scanSuffix}`
+                : `Source updated (${previewCount} book${previewCount === 1 ? "" : "s"} matched)${scanSuffix}`,
+          },
+          updated?.job_id,
+        );
       }
       if (previewCount === 0) {
-        return {
-          message: `Zero-match source filters confirmed and saved${scanSuffix}`,
-        };
+        return withQueuedJobId(
+          {
+            message: `Zero-match source filters confirmed and saved${scanSuffix}`,
+          },
+          updated?.job_id,
+        );
       }
-      return {
-        message:
-          previewCount === null
-            ? `Source filters updated${scanSuffix}`
-            : `Source filters updated (${previewCount} book${previewCount === 1 ? "" : "s"} matched)${scanSuffix}`,
-      };
+      return withQueuedJobId(
+        {
+          message:
+            previewCount === null
+              ? `Source filters updated${scanSuffix}`
+              : `Source filters updated (${previewCount} book${previewCount === 1 ? "" : "s"} matched)${scanSuffix}`,
+        },
+        updated?.job_id,
+      );
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1035,11 +1113,14 @@ export const actions: Actions = {
     const id = idSchema.safeParse((await request.formData()).get("id"));
     if (!id.success) return fail(400, { message: "Invalid source." });
     try {
-      await engine(`/api/sources/${id.data}/refresh`, {
-        method: "POST",
-        body: "{}",
-      });
-      return { message: "Source refresh queued." };
+      const refreshed = await engine<{ job_id?: string | number | null }>(
+        `/api/sources/${id.data}/refresh`,
+        {
+          method: "POST",
+          body: "{}",
+        },
+      );
+      return withQueuedJobId({ message: "Source refresh queued." }, refreshed?.job_id);
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1059,7 +1140,10 @@ export const actions: Actions = {
         !("job_id" in updated) || Boolean(updated.job_id)
           ? "; a fresh scan is queued."
           : ".";
-      return { message: `Source changed to a permanent feed${scanSuffix}` };
+      return withQueuedJobId(
+        { message: `Source changed to a permanent feed${scanSuffix}` },
+        updated?.job_id,
+      );
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1068,11 +1152,14 @@ export const actions: Actions = {
     const id = idSchema.safeParse((await request.formData()).get("id"));
     if (!id.success) return fail(400, { message: "Invalid source." });
     try {
-      await engine(`/api/sources/${id.data}/toggle`, {
-        method: "PUT",
-        body: "{}",
-      });
-      return { message: "Source preference updated." };
+      const toggled = await engine<{ job_id?: string | number | null }>(
+        `/api/sources/${id.data}/toggle`,
+        {
+          method: "PUT",
+          body: "{}",
+        },
+      );
+      return withQueuedJobId({ message: "Source preference updated." }, toggled?.job_id);
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1106,11 +1193,17 @@ export const actions: Actions = {
   },
   toggleDefault: async () => {
     try {
-      await engine("/api/sources/default/toggle", {
-        method: "PUT",
-        body: "{}",
-      });
-      return { message: "Upcoming-book source updated." };
+      const toggled = await engine<{ job_id?: string | number | null }>(
+        "/api/sources/default/toggle",
+        {
+          method: "PUT",
+          body: "{}",
+        },
+      );
+      return withQueuedJobId(
+        { message: "Upcoming-book source updated." },
+        toggled?.job_id,
+      );
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1144,13 +1237,19 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
     try {
-      const result = await engine<{ imported: number }>(
+      const result = await engine<{
+        imported: number;
+        job_id?: string | number | null;
+      }>(
         "/api/import/goodreads/rss",
         { method: "POST", body: JSON.stringify({ url: url.data }) },
       );
-      return {
-        message: `Saved and synced ${result.imported} books from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
-      };
+      return withQueuedJobId(
+        {
+          message: `Saved and synced ${result.imported} books from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
+        },
+        result.job_id,
+      );
     } catch (error) {
       return fail(502, {
         message: `The feed was saved for nightly sync, but this sync failed: ${message(error)}`,
@@ -1277,15 +1376,21 @@ export const actions: Actions = {
       if (!apiKey) {
         return { message: "Existing Google Books API key kept." };
       }
+      const queuedIds = collectQueuedJobIds(
+        result.job_ids?.metadata,
+        result.job_ids?.read_metadata,
+      );
       if (result.validation_status === "deferred") {
         return {
           message: result.validation_warning
             ? `${result.validation_warning} Metadata refresh queued.`
             : "Google Books API key saved (live verification deferred); metadata refresh queued.",
+          ...(queuedIds.length ? { job_ids: queuedIds } : {}),
         };
       }
       return {
         message: "Google Books API key verified and saved; metadata refresh queued.",
+        ...(queuedIds.length ? { job_ids: queuedIds } : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1334,10 +1439,12 @@ export const actions: Actions = {
         };
       if (job.status === "failed")
         return fail(502, {
-          message: job.error || "Embedding rebuild failed.",
+          message: sanitizeJobError(job.error) || "Embedding rebuild failed.",
         });
       return {
         message: `Embedding rebuild is still running (${result.job_id.slice(0, 8)}).`,
+        job_id: result.job_id,
+        pending: true,
       };
     } catch (error) {
       return fail(502, { message: message(error) });
@@ -1363,10 +1470,12 @@ export const actions: Actions = {
       }
       if (job.status === "failed")
         return fail(502, {
-          message: job.error || "Recommendation refresh failed.",
+          message: sanitizeJobError(job.error) || "Recommendation refresh failed.",
         });
       return {
         message: `Refresh is still running (${result.job_id.slice(0, 8)}).`,
+        job_id: result.job_id,
+        pending: true,
       };
     } catch (error) {
       return fail(502, { message: message(error) });
@@ -1393,7 +1502,7 @@ export const actions: Actions = {
       const job = await waitForJob(queued.job_id, 2, 250);
       if (job.status === "failed")
         return fail(502, {
-          message: job.error || `${modeLabel} failed.`,
+          message: sanitizeJobError(job.error) || `${modeLabel} failed.`,
         });
       if (job.status === "complete") {
         const remaining = parseAuditRemaining(job.result);
@@ -1411,6 +1520,8 @@ export const actions: Actions = {
           : "";
       return {
         message: `${modeLabel} queued in bounded 50-book batches${remainingSuffix}.`,
+        job_id: queued.job_id,
+        pending: true,
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1429,7 +1540,7 @@ export const actions: Actions = {
       const job = await waitForJob(queued.job_id, 2, 250);
       if (job.status === "failed")
         return fail(502, {
-          message: job.error || "Catalog audit retry failed.",
+          message: sanitizeJobError(job.error) || "Catalog audit retry failed.",
         });
       if (job.status === "complete") {
         const remaining = parseAuditRemaining(job.result);
@@ -1443,6 +1554,8 @@ export const actions: Actions = {
       }
       return {
         message: `Catalog audit retry queued (${queued.job_id.slice(0, 8)}).`,
+        job_id: queued.job_id,
+        pending: true,
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1551,11 +1664,20 @@ export const actions: Actions = {
       });
       const job = await waitForJob(queued.job_id);
       if (job.status === "failed")
-        return fail(502, { message: job.error || "Digest test failed." });
+        return fail(502, {
+          message: sanitizeJobError(job.error) || "Digest test failed.",
+        });
       const deliveryError = digestJobFailure(job.result);
-      if (deliveryError) return fail(502, { message: deliveryError });
+      if (deliveryError)
+        return fail(502, {
+          message: sanitizeJobError(deliveryError) || "Digest test failed.",
+        });
       if (job.status !== "complete")
-        return { message: `${channel.data === "discord" ? "Discord" : "Email"} test is still running (${queued.job_id.slice(0, 8)}).` };
+        return {
+          message: `${channel.data === "discord" ? "Discord" : "Email"} test is still running (${queued.job_id.slice(0, 8)}).`,
+          job_id: queued.job_id,
+          pending: true,
+        };
       return { message: `${channel.data === "discord" ? "Discord" : "Email"} test sent.` };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1569,10 +1691,23 @@ export const actions: Actions = {
       });
       const job = await waitForJob(queued.job_id);
       if (job.status === "failed")
-        return fail(502, { message: job.error || "Digest could not be delivered." });
+        return fail(502, {
+          message: sanitizeJobError(job.error) || "Digest could not be delivered.",
+        });
       const deliveryError = digestJobFailure(job.result);
-      if (deliveryError) return fail(502, { message: deliveryError });
-      return { message: digestRunMessage(job.result, queued.job_id, job.status) };
+      if (deliveryError)
+        return fail(502, {
+          message: sanitizeJobError(deliveryError) || "Digest could not be delivered.",
+        });
+      const runMessage = digestRunMessage(job.result, queued.job_id, job.status);
+      if (job.status !== "complete") {
+        return {
+          message: runMessage,
+          job_id: queued.job_id,
+          pending: true,
+        };
+      }
+      return { message: runMessage };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1587,11 +1722,20 @@ export const actions: Actions = {
       );
       const job = await waitForJob(queued.job_id);
       if (job.status === "failed")
-        return fail(502, { message: job.error || "Digest retry failed." });
+        return fail(502, {
+          message: sanitizeJobError(job.error) || "Digest retry failed.",
+        });
       const deliveryError = digestJobFailure(job.result);
-      if (deliveryError) return fail(502, { message: deliveryError });
+      if (deliveryError)
+        return fail(502, {
+          message: sanitizeJobError(deliveryError) || "Digest retry failed.",
+        });
       if (job.status !== "complete")
-        return { message: `Digest retry is still running (${queued.job_id.slice(0, 8)}).` };
+        return {
+          message: `Digest retry is still running (${queued.job_id.slice(0, 8)}).`,
+          job_id: queued.job_id,
+          pending: true,
+        };
       const parsed = parseDigestJobResult(job.result);
       if (parsed?.duplicate) return { message: "Digest delivery was already sent." };
       return { message: "Digest delivery sent." };

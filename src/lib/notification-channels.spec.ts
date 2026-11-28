@@ -202,4 +202,62 @@ describe('split notification channels', () => {
 
 		channels.destroy();
 	});
+
+	it('distinguishes In progress pending notices from All set notices and Action needs attention alerts', () => {
+		const channels = createNotificationChannels();
+
+		channels.applyForm({
+			message: 'Refresh is still running (550e8400).',
+			pending: true
+		});
+		expect(channels.getState().transientNotice).toMatchObject({
+			message: 'Refresh is still running (550e8400).',
+			error: false,
+			pending: true,
+			tone: 'pending',
+			heading: 'In progress'
+		});
+
+		channels.announceSuccess('Sources scanned and recommendations refreshed.');
+		expect(channels.getState().transientNotice).toMatchObject({
+			message: 'Sources scanned and recommendations refreshed.',
+			error: false,
+			pending: false,
+			tone: 'success',
+			heading: 'All set'
+		});
+
+		channels.announcePending('Embedding rebuild is still running (660e8400).');
+		expect(channels.getState().transientNotice).toMatchObject({
+			message: 'Embedding rebuild is still running (660e8400).',
+			error: false,
+			pending: true,
+			tone: 'pending',
+			heading: 'In progress'
+		});
+
+		channels.announceError('Recommendation refresh failed.');
+		expect(channels.getState().transientNotice).toMatchObject({
+			message: 'Recommendation refresh failed.',
+			error: true,
+			pending: false,
+			tone: 'error',
+			heading: 'Action needs attention'
+		});
+
+		channels.destroy();
+	});
+
+	it('creates zero timers when autoDismiss is disabled for SSR rendering', () => {
+		const channels = createNotificationChannels(undefined, { autoDismiss: false });
+
+		channels.applyForm({
+			message: 'Refresh is still running (550e8400).',
+			pending: true
+		});
+		expect(vi.getTimerCount()).toBe(0);
+		expect(channels.getState().transientNotice?.heading).toBe('In progress');
+
+		channels.destroy();
+	});
 });

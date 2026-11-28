@@ -1,10 +1,16 @@
 export const TRANSIENT_NOTICE_DISMISS_MS = 5000;
 export const TRANSIENT_ERROR_DISMISS_MS = TRANSIENT_NOTICE_DISMISS_MS + 1500;
 
+export type TransientNoticeTone = 'success' | 'pending' | 'error';
+export type TransientNoticeHeading = 'All set' | 'In progress' | 'Action needs attention';
+
 export type TransientNotice = {
 	id: number;
 	message: string;
 	error: boolean;
+	pending: boolean;
+	tone: TransientNoticeTone;
+	heading: TransientNoticeHeading;
 };
 
 export type UndoDecisionItem = {
@@ -29,6 +35,7 @@ export type NotificationSnapshot = {
 export type NotificationFormPayload = {
 	message?: string;
 	error?: boolean;
+	pending?: boolean;
 	id?: number;
 	undo_id?: number;
 	undo_decisions?: UndoDecisionItem[];
@@ -40,10 +47,12 @@ export function createNotificationChannels(
 	options?: {
 		dismissMs?: number;
 		errorDismissMs?: number;
+		autoDismiss?: boolean;
 	}
 ) {
 	const dismissMs = options?.dismissMs ?? TRANSIENT_NOTICE_DISMISS_MS;
 	const errorDismissMs = options?.errorDismissMs ?? TRANSIENT_ERROR_DISMISS_MS;
+	const autoDismiss = options?.autoDismiss ?? true;
 
 	let transientNotice: TransientNotice | null = null;
 	let undoBanner: UndoBanner | null = null;
@@ -79,7 +88,7 @@ export function createNotificationChannels(
 	function scheduleTransientDismiss() {
 		clearTimer();
 		const activeId = transientNotice?.id;
-		if (activeId === undefined || paused || currentDelay <= 0) return;
+		if (!autoDismiss || activeId === undefined || paused || currentDelay <= 0) return;
 		timer = setTimeout(() => {
 			if (transientNotice?.id !== activeId) return;
 			timer = null;
@@ -100,12 +109,19 @@ export function createNotificationChannels(
 		}
 	}
 
-	function showTransient(message: string, error: boolean) {
+	function showTransient(message: string, tone: TransientNoticeTone) {
 		const trimmed = message.trim();
 		if (!trimmed) return;
 		clearTimer();
 		const id = ++nextId;
-		transientNotice = { id, message: trimmed, error };
+		const error = tone === 'error';
+		const pending = tone === 'pending';
+		const heading: TransientNoticeHeading = error
+			? 'Action needs attention'
+			: pending
+				? 'In progress'
+				: 'All set';
+		transientNotice = { id, message: trimmed, error, pending, tone, heading };
 		currentDelay = error ? errorDismissMs : dismissMs;
 		scheduleTransientDismiss();
 		emit();
@@ -137,13 +153,19 @@ export function createNotificationChannels(
 					return;
 				}
 			}
-			showTransient(form.message, Boolean(form.error));
+			showTransient(
+				form.message,
+				form.error ? 'error' : form.pending ? 'pending' : 'success'
+			);
 		},
 		announceError(message: string) {
-			showTransient(message, true);
+			showTransient(message, 'error');
+		},
+		announcePending(message: string) {
+			showTransient(message, 'pending');
 		},
 		announceSuccess(message: string) {
-			showTransient(message, false);
+			showTransient(message, 'success');
 		},
 		dismissTransient() {
 			clearTimer();

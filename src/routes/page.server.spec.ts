@@ -581,6 +581,8 @@ describe("page actions", () => {
     expect(result).toEqual({
       message:
         "Permanent source added; its first scan is queued (3 books detected).",
+      job_id: "4",
+      source_id: 12,
     });
     expect(fetchMock).toHaveBeenNthCalledWith(
       1,
@@ -923,6 +925,7 @@ describe("page actions", () => {
     expect(deferred).toEqual({
       message:
         "Google Books was temporarily unreachable; key saved without live verification. Metadata refresh queued.",
+      job_ids: ["10", "11"],
     });
 
     const goodForm = new FormData();
@@ -935,6 +938,7 @@ describe("page actions", () => {
     } as never);
     expect(accepted).toEqual({
       message: "Google Books API key verified and saved; metadata refresh queued.",
+      job_ids: ["11", "12"],
     });
   });
 
@@ -1107,6 +1111,8 @@ describe("page actions", () => {
 
     expect(result).toEqual({
       message: "Embedding rebuild is still running (job-1234).",
+      job_id: "job-1234567890",
+      pending: true,
     });
     expect(fetchMock).toHaveBeenCalledTimes(21);
   });
@@ -1313,6 +1319,8 @@ describe("page actions", () => {
 
     expect(result).toEqual({
       message: "Refresh is still running (sync-123).",
+      job_id: "sync-123456",
+      pending: true,
     });
     expect(fetchMock).toHaveBeenCalledTimes(21);
   });
@@ -1863,7 +1871,10 @@ describe("page actions", () => {
           body: toOneTime,
         }),
       } as never),
-    ).resolves.toEqual({ message: "Source changed to a one-time import." });
+    ).resolves.toEqual({
+      message: "Source changed to a one-time import; a fresh scan is queued.",
+      job_id: "job-source-14",
+    });
 
     const toPermanent = new FormData();
     toPermanent.set("id", "14");
@@ -1875,7 +1886,10 @@ describe("page actions", () => {
           body: toPermanent,
         }),
       } as never),
-    ).resolves.toEqual({ message: "Source restored to a permanent feed." });
+    ).resolves.toEqual({
+      message: "Source restored to a permanent feed; a fresh scan is queued.",
+      job_id: "job-source-14",
+    });
 
     const refresh = new FormData();
     refresh.set("id", "14");
@@ -1886,7 +1900,10 @@ describe("page actions", () => {
           body: refresh,
         }),
       } as never),
-    ).resolves.toEqual({ message: "Source refresh queued." });
+    ).resolves.toEqual({
+      message: "Source refresh queued.",
+      job_id: "job-source-14",
+    });
 
     expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
       lifecycle: "one_time",
@@ -2497,6 +2514,8 @@ describe("page actions", () => {
     await vi.advanceTimersByTimeAsync(2 * 250);
     await expect(fullPending).resolves.toEqual({
       message: "Full catalog audit queued in bounded 50-book batches (120 books remaining).",
+      job_id: "12345678-audit",
+      pending: true,
     });
     expect(fetchMock.mock.calls[0][0]).toBe(
       "http://127.0.0.1:8000/api/candidates/audit",
@@ -2632,6 +2651,7 @@ describe("page actions", () => {
     } as never);
     expect(result).toEqual({
       message: "Imported 3 books from The StoryGraph.",
+      job_id: "job-sg",
     });
     expect(fetchMock.mock.calls[0][0]).toBe(
       "http://127.0.0.1:8000/api/import/csv",
@@ -2676,6 +2696,7 @@ describe("page actions", () => {
       } as never),
     ).resolves.toEqual({
       message: "Imported 1 book from Goodreads.",
+      job_id: "job-gr",
     });
 
     const invalidBody = new FormData();
@@ -2914,5 +2935,237 @@ describe("page actions", () => {
     expect(fetchMock.mock.calls[1][0]).toBe(
       "http://127.0.0.1:8000/api/sources/default/toggle",
     );
+  });
+
+  it("returns queued job IDs across all 14 background actions and omits scan suffix when switching a disabled source to one-time", async () => {
+    const u = (n: number) => `550e8400-e29b-41d4-a716-4466554400${String(n).padStart(2, "0")}`;
+
+    // Disabled source switched to one_time -> job_id is null, no scan queued suffix
+    const disabledOneTimeFetch = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ id: 9, job_id: null }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", disabledOneTimeFetch);
+    const disabledOneTimeForm = new FormData();
+    disabledOneTimeForm.set("id", "9");
+    await expect(
+      actions.switchSourceToOneTime!({
+        request: new Request("http://afterword.test", { method: "POST", body: disabledOneTimeForm }),
+      } as never),
+    ).resolves.toEqual({ message: "Source changed to a one-time import." });
+
+    // Enabled source switched via switchSourceToOneTime & switchSourceToPermanent
+    const lifecycleFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 9, job_id: u(1) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 9, job_id: u(2) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", lifecycleFetch);
+    const oneTimeForm = new FormData();
+    oneTimeForm.set("id", "9");
+    await expect(
+      actions.switchSourceToOneTime!({
+        request: new Request("http://afterword.test", { method: "POST", body: oneTimeForm }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Source changed to a one-time import; a fresh scan is queued.",
+      job_id: u(1),
+    });
+
+    const permanentForm = new FormData();
+    permanentForm.set("id", "9");
+    await expect(
+      actions.switchSourceToPermanent!({
+        request: new Request("http://afterword.test", { method: "POST", body: permanentForm }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Source changed to a permanent feed; a fresh scan is queued.",
+      job_id: u(2),
+    });
+
+    // markRead, toggleSource, toggleDefault, connectGoodreads, editSource, configureSourceFilters
+    const remainingFetch = vi
+      .fn()
+      // markRead
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 41,
+            job_id: u(3),
+            read_metadata_job_id: u(4),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // toggleSource
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 9, enabled: 1, job_id: u(5) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // toggleDefault
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 1, enabled: 1, job_id: u(6) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // connectGoodreads: PUT /api/settings/goodreads-rss, POST /api/import/goodreads/rss
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ saved: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ imported: 6, job_id: u(7) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // editSource: GET /api/sources, POST /api/sources/preview, PUT /api/sources/9
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            {
+              id: 9,
+              label: "Old Feed",
+              url: "https://old.example/rss",
+              kind: "web",
+              enabled: 1,
+              is_custom: true,
+              filters: { include_genres: [], exclude_genres: [] },
+            },
+          ]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ count: 5, url: "https://new.example/rss" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 9, job_id: u(8) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // configureSourceFilters: GET /api/overview, POST /api/sources/preview, PUT /api/sources/9
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            sources: [
+              {
+                id: 9,
+                label: "New Feed",
+                url: "https://new.example/rss",
+                kind: "web",
+                enabled: 1,
+                is_custom: true,
+                filters: { include_genres: [], exclude_genres: [] },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ count: 4, raw_count: 5 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 9, job_id: u(9) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", remainingFetch);
+
+    const markReadForm = new FormData();
+    markReadForm.set("id", "41");
+    await expect(
+      actions.markRead!({
+        request: new Request("http://afterword.test", { method: "POST", body: markReadForm }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Marked Read and added to your history.",
+      job_id: u(3),
+      job_ids: [u(3), u(4)],
+    });
+
+    const toggleSourceForm = new FormData();
+    toggleSourceForm.set("id", "9");
+    await expect(
+      actions.toggleSource!({
+        request: new Request("http://afterword.test", { method: "POST", body: toggleSourceForm }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Source preference updated.",
+      job_id: u(5),
+    });
+
+    await expect(
+      actions.toggleDefault!({
+        request: new Request("http://afterword.test", { method: "POST" }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Upcoming-book source updated.",
+      job_id: u(6),
+    });
+
+    const goodreadsForm = new FormData();
+    goodreadsForm.set("url", "https://www.goodreads.com/review/list_rss/12345");
+    await expect(
+      actions.connectGoodreads!({
+        request: new Request("http://afterword.test", { method: "POST", body: goodreadsForm }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Saved and synced 6 books from Goodreads. Automatic sync runs nightly at 02:00 UTC.",
+      job_id: u(7),
+    });
+
+    const editForm = new FormData();
+    editForm.set("id", "9");
+    editForm.set("label", "New Feed");
+    editForm.set("url", "https://new.example/rss");
+    await expect(
+      actions.editSource!({
+        request: new Request("http://afterword.test", { method: "POST", body: editForm }),
+      } as never),
+    ).resolves.toEqual({
+      message:
+        "Source updated; a fresh scan is queued (5 books detected). Earlier books stay attributed to this source.",
+      job_id: u(8),
+    });
+
+    const filterForm = new FormData();
+    filterForm.set("id", "9");
+    filterForm.set("intent", "save");
+    filterForm.set("includeGenres", "Fantasy");
+    filterForm.set("excludeGenres", "");
+    await expect(
+      actions.configureSourceFilters!({
+        request: new Request("http://afterword.test", { method: "POST", body: filterForm }),
+      } as never),
+    ).resolves.toEqual({
+      message: "Source filters updated (4 books matched); a fresh scan is queued.",
+      job_id: u(9),
+    });
   });
 });

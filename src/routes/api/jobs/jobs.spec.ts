@@ -1,0 +1,170 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SESSION_COOKIE } from '#lib/server/cookies.js';
+import { EngineError } from '#lib/server/engine.js';
+
+const { engineMock } = vi.hoisted(() => ({ engineMock: vi.fn() }));
+
+vi.mock('#lib/server/engine.js', async (importOriginal) => ({
+	...(await importOriginal<typeof import('#lib/server/engine.js')>()),
+	engine: engineMock
+}));
+
+import { GET } from './[id]/+server';
+
+afterEach(() => vi.clearAllMocks());
+
+const VALID_UUID = '550e8400-e29b-41d4-a716-446655440000';
+
+function makeCookies(token?: string) {
+	return {
+		get: (name: string) => (name === SESSION_COOKIE ? token : undefined)
+	};
+}
+
+describe('GET /api/jobs/[id]', () => {
+	it('returns 401 when no session cookie or authenticated user is present', async () => {
+		const response = await GET({
+			params: { id: VALID_UUID },
+			cookies: makeCookies(undefined),
+			request: new Request(`http://bookward.test/api/jobs/${VALID_UUID}`),
+			locals: { user: null }
+		} as never);
+
+		expect(response.status).toBe(401);
+		expect(response.headers.get('cache-control')).toBe('private, no-store');
+		expect(await response.json()).toEqual({
+			detail: 'Authentication required. Sign in again to continue.',
+			message: 'Authentication required. Sign in again to continue.'
+		});
+		expect(engineMock).not.toHaveBeenCalled();
+	});
+
+	it('returns 400 when the job ID is not a valid UUID', async () => {
+		for (const badId of ['not-a-uuid', '12345', '../sources', 'job-1234567890', '']) {
+			const response = await GET({
+				params: { id: badId },
+				cookies: makeCookies('session-secret'),
+				request: new Request(`http://bookward.test/api/jobs/${encodeURIComponent(badId)}`),
+				locals: { user: { user_id: 'u1' } }
+			} as never);
+
+			expect(response.status).toBe(400);
+			expect(await response.json()).toEqual({
+				detail: 'Invalid job ID.',
+				message: 'Invalid job ID.'
+			});
+		}
+		expect(engineMock).not.toHaveBeenCalled();
+	});
+
+	it('proxies valid UUID requests, strips worker lease_token and heartbeat_at, and normalizes progress', async () => {
+		const followupUuid = '660e8400-e29b-41d4-a716-446655440001';
+		engineMock.mockResolvedValueOnce({
+			id: VALID_UUID,
+			kind: 'source:14',
+			status: 'complete',
+			progress: 0.4,
+			result: JSON.stringify({
+				imported: 5,
+				score_job_id: followupUuid,
+				lease_token: 'worker-secret-lease',
+				nested: { lease_token: 'nested-lease', kept: true }
+			}),
+			error: null,
+			created_at: '2026-11-28T10:00:00Z',
+			started_at: '2026-11-28T10:00:01Z',
+			finished_at: '2026-11-28T10:00:03Z',
+			heartbeat_at: '2026-11-28T10:00:02Z',
+			lease_token: 'worker-lease-token-999'
+		});
+
+		const response = await GET({
+			params: { id: VALID_UUID },
+			cookies: makeCookies(undefined),
+			request: new Request(`http://bookward.test/api/jobs/${VALID_UUID}`, {
+				headers: { cookie: `${SESSION_COOKIE}=cookie-from-header` }
+			}),
+			locals: {}
+		} as never);
+
+		expect(response.status).toBe(200);
+		expect(response.headers.get('cache-control')).toBe('private, no-store');
+		expect(engineMock).toHaveBeenCalledWith(`/api/jobs/${VALID_UUID}`);
+
+		const body = await response.json();
+		expect(body).toEqual({
+			id: VALID_UUID,
+			kind: 'source:14',
+			status: 'complete',
+			progress: 1,
+			result: {
+				imported: 5,
+				score_job_id: followupUuid,
+				nested: { kept: true }
+			},
+			error: null,
+			created_at: '2026-11-28T10:00:00Z',
+			started_at: '2026-11-28T10:00:01Z',
+			finished_at: '2026-11-28T10:00:03Z'
+		});
+		expect('lease_token' in body).toBe(false);
+		expect('heartbeat_at' in body).toBe(false);
+	});
+
+	it('sanitizes engine tracebacks, filesystem paths, SQLite internals, and URL credentials in error and result fields', async () => {
+		engineMock.mockResolvedValueOnce({
+			id: VALID_UUID,
+			kind: 'sync',
+			status: 'failed',
+			progress: 0.5,
+			result: JSON.stringify({
+				status: 'failed',
+				error: 'sqlite3.OperationalError: database is locked at /var/lib/bookward/afterword.db',
+				channels: [
+					{
+						channel: 'discord',
+						status: 'failed',
+						error: 'Client error for https://user:supersecret@discord.example.test/webhook'
+					}
+				]
+			}),
+			error: 'Traceback (most recent call last):\n  File "/app/engine/main.py", line 99',
+			lease_token: 'secret-lease'
+		});
+
+		const response = await GET({
+			params: { id: VALID_UUID },
+			cookies: makeCookies('session-1'),
+			request: new Request(`http://bookward.test/api/jobs/${VALID_UUID}`),
+			locals: { user: { user_id: 'u1' } }
+		} as never);
+
+		expect(response.status).toBe(200);
+		const body = await response.json();
+		expect(body.status).toBe('failed');
+		expect(body.progress).toBe(0.5);
+		expect(body.error).toBe('The request could not be completed.');
+		expect(JSON.stringify(body)).not.toContain('Traceback');
+		expect(JSON.stringify(body)).not.toContain('/var/lib/bookward');
+		expect(JSON.stringify(body)).not.toContain('sqlite3');
+		expect(JSON.stringify(body)).not.toContain('supersecret');
+		expect(JSON.stringify(body)).not.toContain('secret-lease');
+	});
+
+	it('forwards upstream EngineError status codes cleanly', async () => {
+		engineMock.mockRejectedValueOnce(new EngineError('Job not found', 404));
+
+		const response = await GET({
+			params: { id: VALID_UUID },
+			cookies: makeCookies('session-1'),
+			request: new Request(`http://bookward.test/api/jobs/${VALID_UUID}`),
+			locals: { user: { user_id: 'u1' } }
+		} as never);
+
+		expect(response.status).toBe(404);
+		expect(await response.json()).toEqual({
+			detail: 'Job not found',
+			message: 'Job not found'
+		});
+	});
+});
