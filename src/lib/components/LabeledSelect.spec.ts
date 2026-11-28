@@ -62,6 +62,18 @@ function collectLabeledSelects(node: unknown): SelectComponentNode[] {
 	return found;
 }
 
+function extractTemplateMarkup(svelteSource: string): string {
+	const ast = parse(svelteSource, { modern: true });
+	const blocks = [ast.module, ast.instance, ast.css]
+		.filter((block): block is NonNullable<typeof block> => Boolean(block))
+		.sort((a, b) => b.start - a.start);
+	let markup = svelteSource;
+	for (const block of blocks) {
+		markup = `${markup.slice(0, block.start)}${markup.slice(block.end)}`;
+	}
+	return markup.trim();
+}
+
 describe('LabeledSelect component and +page.svelte AST contract', () => {
 	it('pairs a native <label for> containing the visible label and optional sr-only suffix without aria-label overrides', () => {
 		const { body } = render(LabeledSelect, {
@@ -105,10 +117,12 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 			fileURLToPath(new URL('../../routes/+page.svelte', import.meta.url)),
 			'utf8',
 		);
-		const historyPanelMarkup = readFileSync(
-			fileURLToPath(new URL('./reader/ReadingHistoryPanel.svelte', import.meta.url)),
-			'utf8',
-		).replace(/^\s*<script\b[^>]*>[\s\S]*?<\/script>\s*/, '');
+		const historyPanelMarkup = extractTemplateMarkup(
+			readFileSync(
+				fileURLToPath(new URL('./reader/ReadingHistoryPanel.svelte', import.meta.url)),
+				'utf8',
+			),
+		);
 		const pageSource = `${pageOnlySource}\n${historyPanelMarkup}`;
 		const selects = collectLabeledSelects(parse(pageSource, { modern: true }).fragment);
 		expect(selects).toHaveLength(5);

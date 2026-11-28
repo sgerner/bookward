@@ -26,8 +26,16 @@ const readerSubcomponents = [
   "./components/reader/LibrarrModal.svelte",
 ];
 
-function stripScriptBlock(svelteSource: string): string {
-  return svelteSource.replace(/^\s*<script\b[^>]*>[\s\S]*?<\/script>\s*/, "");
+function extractTemplateMarkup(svelteSource: string): string {
+  const ast = parse(svelteSource, { modern: true });
+  const blocks = [ast.module, ast.instance, ast.css]
+    .filter((block): block is NonNullable<typeof block> => Boolean(block))
+    .sort((a, b) => b.start - a.start);
+  let markup = svelteSource;
+  for (const block of blocks) {
+    markup = `${markup.slice(0, block.start)}${markup.slice(block.end)}`;
+  }
+  return markup.trim();
 }
 
 function readReaderSurface() {
@@ -37,7 +45,7 @@ function readReaderSurface() {
   );
   const subMarkup = readerSubcomponents
     .map((rel) =>
-      stripScriptBlock(
+      extractTemplateMarkup(
         readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8"),
       ),
     )

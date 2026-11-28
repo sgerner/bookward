@@ -1,5 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { svelte } from "@sveltejs/vite-plugin-svelte";
+import { build, type Plugin, type Rollup } from "vite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import {
@@ -202,8 +204,161 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
     expect(body).toContain('name="__profile_id" value="profile-ssr-42"');
   });
 
-  it("excludes inactive views, modals, and their helpers from the initial / static JS closure", () => {
-    const clientDir = join(process.cwd(), ".svelte-kit/output/client");
+  it("excludes inactive views, modals, and their helpers from the initial / static JS closure", async () => {
+    const rootDir = process.cwd();
+    const sveltekitShims: Record<string, string> = {
+      "$app/state":
+        "export const page = { url: new URL('http://bookward.test/'), shallow: null };",
+      "$app/navigation":
+        "export async function invalidateAll() {} export function pushState() {} export async function goto() {}",
+      "$app/forms":
+        "export function enhance() { return { destroy() {} }; } export async function applyAction() {} export function deserialize(t) { return JSON.parse(t); }",
+    };
+
+    const shimPlugin: Plugin = {
+      name: "bookward-static-closure-shims",
+      enforce: "pre",
+      resolveId(source) {
+        if (source in sveltekitShims) return `\0closure-shim:${source}`;
+        if (source.endsWith(".svg")) return "\0closure-shim:svg";
+        if (source.endsWith(".css") || source.includes(".css?")) {
+          return "\0closure-shim:css";
+        }
+        return null;
+      },
+      load(id) {
+        if (id.startsWith("\0closure-shim:$app/")) {
+          return sveltekitShims[id.slice("\0closure-shim:".length)];
+        }
+        if (id === "\0closure-shim:svg") return "export default '/mock.svg';";
+        if (id === "\0closure-shim:css") return "export default '';";
+        return null;
+      },
+    };
+
+    const buildResult = await build({
+      root: rootDir,
+      configFile: false,
+      logLevel: "silent",
+      plugins: [
+        shimPlugin,
+        ...(svelte({
+          compilerOptions: {
+            dev: false,
+            runes: ({ filename }) =>
+              filename.split(/[/\\]/).includes("node_modules") ? undefined : true,
+          },
+        }) as Plugin[]),
+      ],
+      resolve: {
+        conditions: ["browser", "import", "module", "default"],
+      },
+      build: {
+        write: false,
+        minify: false,
+        target: "esnext",
+        rollupOptions: {
+          preserveEntrySignatures: "strict",
+          input: {
+            layout: join(rootDir, "src/routes/+layout.svelte"),
+            pageLoad: join(rootDir, "src/routes/+page.ts"),
+            page: join(rootDir, "src/routes/+page.svelte"),
+          },
+          output: {
+            format: "es",
+          },
+        },
+      },
+    });
+
+    const outputs = Array.isArray(buildResult) ? buildResult : [buildResult];
+    const chunksByFile = new Map<string, Rollup.OutputChunk>();
+    for (const out of outputs) {
+      if (!("output" in out)) continue;
+      for (const item of (out as Rollup.RollupOutput).output) {
+        if (item.type === "chunk") {
+          chunksByFile.set(item.fileName, item);
+        }
+      }
+    }
+
+    const entryChunks = [...chunksByFile.values()].filter((chunk) => chunk.isEntry);
+    expect(entryChunks.map((chunk) => chunk.name).sort()).toEqual([
+      "layout",
+      "page",
+      "pageLoad",
+    ]);
+
+    const staticChunkNames = new Set<string>();
+    const walkStaticChunks = (fileName: string) => {
+      if (staticChunkNames.has(fileName)) return;
+      const chunk = chunksByFile.get(fileName);
+      if (!chunk) return;
+      staticChunkNames.add(fileName);
+      for (const imported of chunk.imports) {
+        walkStaticChunks(imported);
+      }
+    };
+    for (const entry of entryChunks) {
+      walkStaticChunks(entry.fileName);
+    }
+
+    const staticModuleIds = [...staticChunkNames].flatMap(
+      (fileName) => chunksByFile.get(fileName)?.moduleIds ?? [],
+    );
+    const dynamicModuleIds = [...chunksByFile.values()]
+      .filter((chunk) => !staticChunkNames.has(chunk.fileName))
+      .flatMap((chunk) => chunk.moduleIds);
+
+    const lazySurfacePaths = [
+      "src/lib/components/reader/SourcesView.svelte",
+      "src/lib/components/reader/SettingsView.svelte",
+      "src/lib/components/reader/ReadingHistoryPanel.svelte",
+      "src/lib/components/reader/MarkReadModal.svelte",
+      "src/lib/components/reader/LibrarrModal.svelte",
+    ];
+    for (const surface of lazySurfacePaths) {
+      expect(
+        dynamicModuleIds.some((id) => id.endsWith(surface)),
+        `${surface} should be emitted in a dynamically imported chunk`,
+      ).toBe(true);
+      expect(
+        staticModuleIds.some((id) => id.endsWith(surface)),
+        `${surface} must not be included in the initial / static closure`,
+      ).toBe(false);
+    }
+
+    const lazyHelperPaths = [
+      "src/lib/components/ModalDialog.svelte",
+      "src/lib/actions/modal-focus.ts",
+      "src/lib/librarr-stream.ts",
+      "src/lib/api-token-clipboard.ts",
+      "src/lib/digest-ui.ts",
+      "src/lib/source-health.ts",
+      "src/lib/models-catalog.ts",
+    ];
+    for (const helper of lazyHelperPaths) {
+      expect(
+        staticModuleIds.some((id) => id.endsWith(helper)),
+        `${helper} must not be included in the initial / static closure`,
+      ).toBe(false);
+    }
+
+    expect(
+      staticModuleIds.some((id) => id.endsWith("src/routes/+page.svelte")),
+    ).toBe(true);
+    const combinedInMemoryStaticJs = [...staticChunkNames]
+      .map((fileName) => chunksByFile.get(fileName)?.code ?? "")
+      .join("\n");
+    expect(combinedInMemoryStaticJs).toContain("Browse recommendations");
+    expect(combinedInMemoryStaticJs).not.toContain("Choose your sources.");
+    expect(combinedInMemoryStaticJs).not.toContain("Backup & recovery");
+    expect(combinedInMemoryStaticJs).not.toContain("mark-read-title");
+    expect(combinedInMemoryStaticJs).not.toContain("librarr-search-title");
+    expect(combinedInMemoryStaticJs).not.toContain("/api/reading-history/scores");
+    expect(combinedInMemoryStaticJs).not.toContain("Could not load models.dev catalog.");
+
+    const clientDir = join(rootDir, ".svelte-kit/output/client");
     const manifestPath = join(clientDir, ".vite/manifest.json");
     if (!existsSync(manifestPath)) return;
 
@@ -221,13 +376,7 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
     expect(node2Key).toBeDefined();
     const node2 = manifest[node2Key!];
     expect(node2.dynamicImports ?? []).toEqual(
-      expect.arrayContaining([
-        "src/lib/components/reader/SourcesView.svelte",
-        "src/lib/components/reader/SettingsView.svelte",
-        "src/lib/components/reader/ReadingHistoryPanel.svelte",
-        "src/lib/components/reader/MarkReadModal.svelte",
-        "src/lib/components/reader/LibrarrModal.svelte",
-      ]),
+      expect.arrayContaining(lazySurfacePaths),
     );
 
     const staticKeys = new Set<string>();
