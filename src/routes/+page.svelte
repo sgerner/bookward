@@ -47,6 +47,7 @@
   import MarkReadErrorAlert from "#lib/components/MarkReadErrorAlert.svelte";
   import PopoverDialog from "#lib/components/PopoverDialog.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
+  import RadioGroup from "#lib/components/RadioGroup.svelte";
   import StarRating from "#lib/components/StarRating.svelte";
   import StarRatingBadge from "#lib/components/StarRatingBadge.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
@@ -85,6 +86,13 @@
     createReadingHistoryRatingController,
     formatRatingConfirmation,
   } from "#lib/reading-history-ratings.js";
+  import {
+    formatReadRemovalConfirmation,
+    preserveFocusAfterReadDeletion,
+    shouldWarnGoodreadsFeedSync,
+    type ReadingHistoryDeleteTarget,
+    type RestoredCandidateSummary,
+  } from "#lib/reading-history-delete.js";
   import { formatReadingSourceLabel } from "#lib/reading-sources.js";
   import { createTelemetryClient } from "#lib/telemetry.js";
   import {
@@ -254,6 +262,37 @@
   let expandedReadingDetails = $state<number[]>([]);
   let historyRatingOverrides = $state<Record<number, number | null>>({});
   let pendingRatingIds = $state(new Set<number>());
+  type RemoveReadTarget = {
+    id: number;
+    title: string;
+    author: string;
+    source?: string;
+    surface: "history" | "recent";
+    nextFocusId: number | null;
+  };
+  const REMOVE_READ_OPTIONS: ReadonlyArray<{
+    value: ReadingHistoryDeleteTarget;
+    label: string;
+    description: string;
+  }> = [
+    {
+      value: "discover",
+      label: "Return to Discover",
+      description:
+        "Allow Bookward to score and recommend this book again in Discover and weekly digests.",
+    },
+    {
+      value: "shortlist",
+      label: "Move to Shortlist",
+      description:
+        "Place matching catalog books back on your Shortlist and keep a positive save signal.",
+    },
+  ];
+  let removeReadItem = $state<RemoveReadTarget | null>(null);
+  let removeReadTargetStatus = $state<ReadingHistoryDeleteTarget>("discover");
+  let removeReadPending = $state(false);
+  let removeReadError = $state("");
+  let deletedReadIds = $state(new Set<number>());
   // Keep identity sentinels outside `$state` to avoid proxying server arrays
   // and retriggering synchronization effects unnecessarily.
   let previousDataBooks: PageBook[] | null = untrack(() => data.books);
@@ -265,6 +304,7 @@
     Boolean(data.decisions_has_more),
   );
   let previousDataHistory: (typeof data.history) | null = null;
+  let previousDataReadCount: number | null = untrack(() => data.readCount);
   let previousProfileId: string | undefined = untrack(
     () => data.user?.profile_id,
   );
@@ -666,8 +706,17 @@
   const synchronizedReadingHistory = $derived(
     applyRatingOverrides(readingHistory, historyRatingOverrides),
   );
+  const effectiveReadCount = $derived(
+    Math.max(0, data.readCount - deletedReadIds.size),
+  );
+  const hasActiveGoodreadsFeedSync = $derived(
+    shouldWarnGoodreadsFeedSync(data.profile.goodreads_url),
+  );
   const recentReads = $derived(
-    applyRatingOverrides(data.history, historyRatingOverrides),
+    applyRatingOverrides(
+      data.history.filter((item) => !deletedReadIds.has(item.id)),
+      historyRatingOverrides,
+    ),
   );
   const filteredReadingHistory = $derived.by(() => {
     const query = decisionsSearch.trim().toLowerCase();
@@ -1058,6 +1107,10 @@
     readingHistoryScoreError = "";
     readingHistoryScoreOffset = 0;
     bufferedReadingHistoryScores = new Map();
+    deletedReadIds = new Set();
+    removeReadItem = null;
+    removeReadError = "";
+    removeReadPending = false;
   }
 
   async function loadReadingHistory() {
@@ -1891,6 +1944,140 @@
       const donePending = new Set(pendingReadDateIds);
       donePending.delete(item.id);
       pendingReadDateIds = donePending;
+    }
+  }
+
+  function openRemoveRead(
+    item: { id: number; title: string; author: string; source?: string },
+    surface: "history" | "recent",
+  ) {
+    const list = surface === "history" ? visibleReadingHistory : recentReads;
+    const index = list.findIndex((entry) => entry.id === item.id);
+    const nextFocusId =
+      index >= 0
+        ? (list[index + 1]?.id ?? list[index - 1]?.id ?? null)
+        : null;
+    removeReadItem = {
+      id: item.id,
+      title: item.title,
+      author: item.author,
+      source: item.source,
+      surface,
+      nextFocusId,
+    };
+    removeReadTargetStatus = "discover";
+    removeReadError = "";
+    removeReadPending = false;
+  }
+
+  function closeRemoveRead() {
+    if (removeReadPending) return;
+    removeReadItem = null;
+    removeReadError = "";
+  }
+
+  async function confirmRemoveRead() {
+    if (!removeReadItem || removeReadPending) return;
+    const target = removeReadItem;
+    const chosenStatus = removeReadTargetStatus;
+    removeReadPending = true;
+    removeReadError = "";
+    try {
+      const response = await fetch(`/api/reading-history/${target.id}`, {
+        method: "DELETE",
+        headers: { "content-type": "application/json", ...profileHeaders },
+        body: JSON.stringify({ target_status: chosenStatus }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        deleted_id?: number;
+        id?: number;
+        target_status?: ReadingHistoryDeleteTarget;
+        updated_candidate_ids?: number[];
+        restored_candidates?: RestoredCandidateSummary[];
+        still_suppressed_by_other_read?: boolean;
+        job_id?: string | null;
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Read entry could not be removed."),
+        );
+      }
+
+      const nextDeletedIds = new Set(deletedReadIds);
+      nextDeletedIds.add(target.id);
+      deletedReadIds = nextDeletedIds;
+
+      if (readingHistory.some((entry) => entry.id === target.id)) {
+        readingHistory = readingHistory.filter((entry) => entry.id !== target.id);
+      }
+      if (expandedReadingDetails.includes(target.id)) {
+        expandedReadingDetails = expandedReadingDetails.filter(
+          (entryId) => entryId !== target.id,
+        );
+      }
+      if (target.id in readDateDrafts) {
+        const nextDrafts = { ...readDateDrafts };
+        delete nextDrafts[target.id];
+        readDateDrafts = nextDrafts;
+      }
+      if (target.id in historyRatingOverrides) {
+        const nextOverrides = { ...historyRatingOverrides };
+        delete nextOverrides[target.id];
+        historyRatingOverrides = nextOverrides;
+      }
+      if (bufferedReadingHistoryScores.has(target.id)) {
+        const nextBuffered = new Map(bufferedReadingHistoryScores);
+        nextBuffered.delete(target.id);
+        bufferedReadingHistoryScores = nextBuffered;
+      }
+
+      const restoredCandidates = Array.isArray(payload.restored_candidates)
+        ? payload.restored_candidates
+        : [];
+      for (const candidate of restoredCandidates) {
+        if (candidate.id in bookStatusOverrides) {
+          const nextBookOverrides = { ...bookStatusOverrides };
+          delete nextBookOverrides[candidate.id];
+          bookStatusOverrides = nextBookOverrides;
+        }
+      }
+
+      readingHistoryImmediate = true;
+      removeReadPending = false;
+      removeReadItem = null;
+      removeReadError = "";
+
+      await tick();
+      preserveFocusAfterReadDeletion({
+        surface: target.surface,
+        nextFocusId: target.nextFocusId,
+      });
+
+      announceActionSuccess(
+        formatReadRemovalConfirmation({
+          title: target.title,
+          targetStatus: payload.target_status ?? chosenStatus,
+          restoredCandidates,
+          stillSuppressedByOtherRead: Boolean(payload.still_suppressed_by_other_read),
+        }),
+      );
+
+      void refreshReadingHistoryScores();
+      await invalidateAll();
+      if (hasActiveDiscoverFilter) {
+        reloadFilteredDiscover();
+      }
+      if (isQueriedDecisionMode) {
+        reloadQueriedDecisions();
+      }
+    } catch (error) {
+      removeReadPending = false;
+      removeReadError =
+        error instanceof Error
+          ? error.message
+          : "Read entry could not be removed.";
     }
   }
 
@@ -2730,9 +2917,18 @@
 
   $effect(() => {
     const nextHistory = data.history;
-    if (previousDataHistory === nextHistory) return;
+    const nextReadCount = data.readCount;
+    if (previousDataHistory === nextHistory && previousDataReadCount === nextReadCount) {
+      return;
+    }
     previousDataHistory = nextHistory;
-    untrack(() => ratingController.reconcileServerHistory());
+    previousDataReadCount = nextReadCount;
+    untrack(() => {
+      if (deletedReadIds.size > 0) {
+        deletedReadIds = new Set();
+      }
+      ratingController.reconcileServerHistory();
+    });
   });
 
   $effect(() => {
@@ -3264,7 +3460,7 @@
       />
       {#if undoBanner || transientNotice}
         <div
-          inert={Boolean(markReadBook || librarrSearchOpen)}
+          inert={Boolean(markReadBook || librarrSearchOpen || removeReadItem)}
           class="pointer-events-none fixed inset-x-0 top-[calc(env(safe-area-inset-top)+4.75rem)] z-50 flex flex-col items-end gap-3 px-4 sm:inset-x-auto sm:right-5 sm:w-[min(26rem,calc(100vw-2.5rem))] sm:px-0"
         >
           {#if undoBanner}
@@ -3479,7 +3675,7 @@
               <button type="button" class={`btn btn-sm min-h-10 ${decisionFilter === "all" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "all"} onclick={() => selectDecisionFilter("all")}>All</button>
               <button type="button" class={`btn btn-sm btn-reflow min-h-10 ${decisionFilter === "maybe_later" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "maybe_later"} onclick={() => selectDecisionFilter("maybe_later")}>Maybe later</button>
               <button type="button" class={`btn btn-sm min-h-10 ${decisionFilter === "rejected" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "rejected"} onclick={() => selectDecisionFilter("rejected")}>Passed</button>
-              <button type="button" class={`btn btn-sm btn-reflow min-h-10 ${decisionFilter === "read" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "read"} onclick={() => selectDecisionFilter("read")}>Read ({data.readCount})</button>
+              <button type="button" class={`btn btn-sm btn-reflow min-h-10 ${decisionFilter === "read" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "read"} onclick={() => selectDecisionFilter("read")}>Read ({effectiveReadCount})</button>
             </div>
             {#if decisionFilter === "maybe_later" || decisionFilter === "all"}
               <p class="mt-2.5 text-xs leading-5 text-surface-700-300">
@@ -3922,6 +4118,15 @@
                             onclick={() => void saveReadHistoryDate(item, null)}
                           >Clear date</button>
                         {/if}
+                      </div>
+                      <div class="flex flex-wrap items-center justify-end">
+                        <button
+                          type="button"
+                          class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                          data-remove-read-trigger={`history-${item.id}`}
+                          aria-label={`Remove from read: ${item.title} by ${item.author}`}
+                          onclick={() => openRemoveRead(item, "history")}
+                        ><Trash2 size={13} aria-hidden="true" /> Remove from read</button>
                       </div>
                       {#if item.source === "goodreads_rss"}
                         <p class="text-[11px] leading-4 text-surface-600-400">
@@ -5897,7 +6102,7 @@
                             rating={item.rating}
                             class="shrink-0 text-xs font-semibold text-primary-600-400"
                           />{/if}
-                        <div class="min-w-0 basis-full">
+                        <div class="flex min-w-0 basis-full flex-wrap items-center justify-between gap-2">
                           <StarRating
                             value={item.rating}
                             label={`Rating for ${item.title}`}
@@ -5906,6 +6111,13 @@
                             onchange={(nextRating, trigger, clearedViaButton) =>
                               void ratingController.update(item, nextRating, "recent", trigger, clearedViaButton)}
                           />
+                          <button
+                            type="button"
+                            class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                            data-remove-read-trigger={`recent-${item.id}`}
+                            aria-label={`Remove from read: ${item.title} by ${item.author}`}
+                            onclick={() => openRemoveRead(item, "recent")}
+                          ><Trash2 size={13} aria-hidden="true" /> Remove from read</button>
                         </div>
                       </div>{/each}
                   </div>{:else}<p
@@ -6282,6 +6494,143 @@
             </div>
           {/if}
         </div>
+    </ModalDialog>
+  {/if}
+  {#if removeReadItem}
+    <ModalDialog
+      open={Boolean(removeReadItem)}
+      ariaLabelledby="remove-read-title"
+      ariaDescribedby={hasActiveGoodreadsFeedSync
+        ? "remove-read-description remove-read-goodreads-warning"
+        : "remove-read-description"}
+      closeOnBackdrop={!removeReadPending}
+      onClose={closeRemoveRead}
+      class="relative isolate max-h-[min(42rem,calc(100dvh-2rem))] w-[min(36rem,calc(100vw-2rem))] overflow-y-auto rounded-[2rem] border border-primary-500/25 preset-filled-surface-50-950 shadow-2xl shadow-surface-950/60"
+    >
+      <div class="pointer-events-none absolute inset-0 -z-10 overflow-hidden" aria-hidden="true">
+        <div class="absolute -right-20 -top-28 size-72 rounded-full bg-primary-500/15 blur-3xl"></div>
+        <div class="absolute -bottom-28 -left-20 size-72 rounded-full bg-secondary-500/10 blur-3xl"></div>
+      </div>
+      <div class="flex items-start justify-between gap-4 border-b border-surface-200-800/70 p-4 sm:gap-5 sm:p-7">
+        <div class="flex min-w-0 flex-1 flex-wrap items-center gap-3 sm:gap-4">
+          <span class="grid size-12 shrink-0 place-items-center rounded-2xl border border-error-500/25 bg-error-500/10 text-error-600-400 shadow-inner shadow-error-500/10">
+            <Trash2 size={20} aria-hidden="true" />
+          </span>
+          <div class="min-w-0 flex-1 basis-[4.5rem]">
+            <p class="text-[0.68rem] font-semibold uppercase tracking-[0.22em] text-primary-600-400">Reading history</p>
+            <h2 id="remove-read-title" class="text-reflow mt-1 text-2xl font-semibold tracking-tight text-surface-950-50 sm:text-3xl">Remove from read: {removeReadItem.title}</h2>
+          </div>
+        </div>
+        <button
+          type="button"
+          class="btn btn-icon btn-sm min-h-9 min-w-9 shrink-0 rounded-full preset-tonal-surface"
+          aria-label="Close Remove from read dialog"
+          data-modal-initial-focus
+          disabled={removeReadPending}
+          onclick={closeRemoveRead}
+        ><X size={17} /></button>
+      </div>
+
+      <form
+        onsubmit={(event) => {
+          event.preventDefault();
+          void confirmRemoveRead();
+        }}
+      >
+        <div class="min-w-0 p-4 sm:p-7">
+          <div class="flex flex-wrap items-center gap-3 rounded-2xl border border-surface-200-800/80 bg-surface-950/5 p-3 sm:p-4">
+            <span class="grid size-10 shrink-0 place-items-center rounded-xl preset-tonal-primary" aria-hidden="true">
+              <BookOpen size={18} />
+            </span>
+            <div class="min-w-0 flex-1 basis-[8rem]">
+              <p class="text-reflow text-base font-semibold leading-snug text-surface-950-50">{removeReadItem.title}</p>
+              <p class="text-reflow mt-0.5 text-sm text-surface-700-300">{removeReadItem.author}</p>
+            </div>
+          </div>
+
+          <p id="remove-read-description" class="mt-4 text-sm leading-6 text-surface-700-300">
+            This removes only this read entry, its rating, and its derived learning history, then refreshes your profile scores.
+          </p>
+
+          {#if hasActiveGoodreadsFeedSync}
+            <div
+              id="remove-read-goodreads-warning"
+              class="mt-4 flex items-start gap-2.5 rounded-xl border border-warning-500/35 preset-tonal-warning p-3 text-xs leading-5"
+            >
+              <TriangleAlert size={16} class="mt-0.5 shrink-0" aria-hidden="true" />
+              <p class="min-w-0">
+                <strong class="font-semibold">Goodreads RSS sync is active.</strong>
+                If this book remains on your Goodreads <code>read</code> shelf, the next automatic or manual feed sync can import it again unless you also remove or move it on Goodreads.
+              </p>
+            </div>
+          {/if}
+
+          <div class="mt-5">
+            <p id="remove-read-status-label" class="text-sm font-semibold text-surface-950-50">Where should matching books go?</p>
+            <RadioGroup
+              items={REMOVE_READ_OPTIONS}
+              value={removeReadTargetStatus}
+              getValue={(option) => option.value}
+              labelledBy="remove-read-status-label"
+              selectOnMove
+              class="mt-2.5 grid gap-2.5"
+              onSelect={(option) => {
+                if (!removeReadPending) removeReadTargetStatus = option.value;
+              }}
+            >
+              {#snippet item(option, state)}
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={state.checked}
+                  tabindex={state.tabIndex}
+                  disabled={removeReadPending}
+                  onclick={state.select}
+                  class={`btn-reflow flex min-h-12 w-full items-start gap-3 rounded-2xl border p-3.5 text-left ${
+                    state.checked
+                      ? "border-primary-500 preset-tonal-primary shadow-sm"
+                      : "border-surface-200-800/80 preset-tonal-surface hover:border-primary-500/40"
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    class={`mt-0.5 grid size-5 shrink-0 place-items-center rounded-full border ${
+                      state.checked
+                        ? "border-primary-500 bg-primary-500 text-surface-50"
+                        : "border-surface-400-600"
+                    }`}
+                  >
+                    {#if state.checked}<Check size={12} />{/if}
+                  </span>
+                  <span class="min-w-0 flex-1">
+                    <span class="text-reflow block text-sm font-semibold text-surface-950-50">{option.label}</span>
+                    <span class="text-reflow mt-0.5 block text-xs leading-5 text-surface-700-300">{option.description}</span>
+                  </span>
+                </button>
+              {/snippet}
+            </RadioGroup>
+          </div>
+
+          <InlineAlert message={removeReadError} size="sm" class="mt-4" />
+        </div>
+
+        <div class="flex flex-col-reverse gap-2 border-t border-surface-200-800/70 bg-surface-950/5 p-5 sm:flex-row sm:justify-end sm:p-6">
+          <button
+            type="button"
+            class="btn btn-reflow min-h-11 preset-tonal-surface"
+            disabled={removeReadPending}
+            onclick={closeRemoveRead}
+          >Cancel</button>
+          <button
+            type="submit"
+            class="btn btn-reflow min-h-11 preset-filled-error-500"
+            disabled={removeReadPending}
+            aria-busy={removeReadPending}
+          >
+            {#if removeReadPending}<RefreshCw size={16} class="animate-spin" /> Removing…{:else}<Trash2 size={16} aria-hidden="true" /> Remove from read{/if}
+          </button>
+        </div>
+      </form>
     </ModalDialog>
   {/if}
 </div>

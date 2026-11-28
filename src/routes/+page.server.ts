@@ -102,6 +102,7 @@ type Overview = {
     author: string;
     rating: number | null;
     read_at: string | null;
+    source?: string;
   }>;
   sources: Array<{
     id: number;

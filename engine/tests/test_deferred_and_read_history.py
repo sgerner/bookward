@@ -470,6 +470,7 @@ def test_put_reading_history_updates_and_clears_fields_reconciles_outcomes_and_v
     assert root_endpoints["mark_read"] == "POST /api/v1/recommendations/{id}/read"
     assert root_endpoints["reading_history"] == "GET /api/v1/reading-history"
     assert root_endpoints["reading_history_rating"] == "PUT /api/v1/reading-history/{id}"
+    assert root_endpoints["reading_history_delete"] == "DELETE /api/v1/reading-history/{id}"
 
     marked = client.post(
         f"/api/v1/recommendations/{cid}/read",
@@ -487,10 +488,28 @@ def test_put_reading_history_updates_and_clears_fields_reconciles_outcomes_and_v
     assert remarked.status_code == 200
     assert remarked.json()["already_present"] is True
 
-    # PATCH and DELETE are not exposed on reading-history entries.
+    # PATCH is not exposed on reading-history entries; DELETE validates IDs and target_status.
     assert client.patch(f"/api/reading-history/{read_id}", json={"rating": 3}).status_code == 405
-    assert client.delete(f"/api/reading-history/{read_id}").status_code == 405
-    assert client.delete(f"/api/v1/reading-history/{read_id}", headers=v1_headers).status_code == 405
+    assert client.delete("/api/reading-history/0").status_code == 404
+    assert client.delete("/api/reading-history/-1").status_code == 404
+    assert client.delete("/api/reading-history/999999").status_code == 404
+    assert client.delete("/api/v1/reading-history/999999", headers=v1_headers).status_code == 404
+    assert (
+        client.request(
+            "DELETE",
+            f"/api/reading-history/{read_id}?target_status=discover",
+            json={"target_status": "shortlist"},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.request(
+            "DELETE",
+            f"/api/reading-history/{read_id}",
+            json={"target_status": "invalid"},
+        ).status_code
+        == 422
+    )
 
     # Payload and ID validation (including rejecting empty strings with 400 so "" never silently clears).
     assert client.put(f"/api/reading-history/{read_id}", json={}).status_code == 422
@@ -772,3 +791,404 @@ def test_reconciling_read_in_multi_book_slate_preserves_other_slate_events_outco
     assert [item["version"] for item in rows("SELECT version FROM schema_migrations ORDER BY version")] == [
         item[0] for item in MIGRATIONS
     ]
+
+
+def test_delete_reading_history_purges_per_read_evidence_outcomes_metadata_and_restores_discover(database):
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+
+    with transaction() as con:
+        con.execute("UPDATE settings SET value='local' WHERE key='embedding_backend'")
+        con.execute("UPDATE settings SET value='hashing-768' WHERE key='embedding_model'")
+        disabled_source_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,enabled,kind,is_default) "
+                "VALUES('Disabled Source','https://example.test/disabled',0,'web',0)"
+            ).lastrowid
+        )
+        accepted_cid = _insert_accepted_candidate(
+            con,
+            title="Accidental CSV Import",
+            author="Unique Deleted Author",
+            score=82.5,
+            status="recommended",
+            quality_status="accepted",
+        )
+        quarantined_cid = _insert_accepted_candidate(
+            con,
+            title="Accidental CSV Import (Paperback Edition)",
+            author="Unique Deleted Author",
+            score=64.0,
+            status="read",
+            source_id=disabled_source_id,
+            quality_status="quarantine",
+            explanation=["Old explanation"],
+        )
+        con.execute(
+            "UPDATE candidate_quality SET work_id='/works/OL90001W', provider='openlibrary' WHERE candidate_id IN (?,?)",
+            (accepted_cid, quarantined_cid),
+        )
+        other_author_cid = _insert_accepted_candidate(
+            con,
+            title="Second Book By Deleted Author",
+            author="Unique Deleted Author",
+            score=77.0,
+            status="recommended",
+            explanation=[
+                "You rated a book by this author highly",
+                "Closest highly rated title: Accidental CSV Import",
+                "From Default",
+            ],
+        )
+        sibling_cid = _insert_accepted_candidate(
+            con,
+            title="Kept Beloved Book",
+            author="Kept Favorite Author",
+            score=91.0,
+            status="recommended",
+        )
+        fresh_discover_cid = _insert_accepted_candidate(
+            con,
+            title="Fresh Space Opera",
+            author="Kept Favorite Author",
+            score=79.0,
+            status="recommended",
+        )
+        target_run_id = _insert_run_and_impression(
+            con,
+            accepted_cid,
+            visible_at="2026-02-01T10:00:00+00:00",
+            score=82.5,
+        )
+        sibling_run_id = _insert_run_and_impression(
+            con,
+            sibling_cid,
+            visible_at="2026-02-02T10:00:00+00:00",
+            score=91.0,
+        )
+
+    marked_target = client.post(
+        f"/api/recommendations/{accepted_cid}/read",
+        json={"rating": 5, "read_at": "2026-02-05"},
+    )
+    assert marked_target.status_code == 200
+    target_read_id = int(marked_target.json()["read_id"])
+
+    marked_sibling = client.post(
+        f"/api/recommendations/{sibling_cid}/read",
+        json={"rating": 5, "read_at": "2026-02-06"},
+    )
+    assert marked_sibling.status_code == 200
+    sibling_read_id = int(marked_sibling.json()["read_id"])
+
+    # Run scoring so real scoring_batches, scoring_batch_reads, and read embeddings are persisted.
+    asyncio.run(score_all(backend="local", model="hashing-768"))
+
+    with transaction() as con:
+        # Attach per-read metadata, provenance, and association_evidence on both reads.
+        for rid, work_id in ((target_read_id, "/works/OL90001W"), (sibling_read_id, "/works/OL90002W")):
+            con.execute(
+                "INSERT OR REPLACE INTO read_metadata"
+                "(read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash,description) "
+                "VALUES(?,?,'openlibrary',?,'hash-1','Enriched summary')",
+                (rid, work_id, work_id),
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO metadata_field_provenance"
+                "(entity_type,entity_id,field,provider,provider_id,confidence) "
+                "VALUES('read',?,'description','openlibrary',?,0.95)",
+                (rid, work_id),
+            )
+        assoc_run_id = "assoc-run-1"
+        con.execute(
+            "INSERT INTO association_runs(id,provider,status,seed_count) VALUES(?,'openlibrary_lists','complete',2)",
+            (assoc_run_id,),
+        )
+        con.execute(
+            "INSERT INTO association_evidence"
+            "(provider,seed_read_id,candidate_id,external_id,run_id) "
+            "VALUES('openlibrary_lists',?,?,'ext-target',?)",
+            (target_read_id, fresh_discover_cid, assoc_run_id),
+        )
+        con.execute(
+            "INSERT INTO association_evidence"
+            "(provider,seed_read_id,candidate_id,external_id,run_id) "
+            "VALUES('openlibrary_lists',?,?,'ext-sibling',?)",
+            (sibling_read_id, fresh_discover_cid, assoc_run_id),
+        )
+        # Re-set custom stale explanation bullets on other_author_cid to verify immediate explanation scrubbing.
+        con.execute(
+            "UPDATE candidates SET explanation=? WHERE id=?",
+            (
+                json.dumps(
+                    [
+                        "You rated a book by this author highly",
+                        "Closest highly rated title: Accidental CSV Import",
+                        "From Default",
+                    ]
+                ),
+                other_author_cid,
+            ),
+        )
+        con.execute("DELETE FROM jobs")
+
+    assert row("SELECT COUNT(*) count FROM scoring_batch_reads WHERE read_id=?", (target_read_id,))["count"] >= 1
+    assert row("SELECT COUNT(*) count FROM embeddings WHERE entity_type='read' AND entity_id=?", (target_read_id,))["count"] >= 1
+    assert row("SELECT COUNT(*) count FROM recommendation_outcomes WHERE read_id=?", (target_read_id,))["count"] == 1
+
+    # Before deletion, accepted_cid is suppressed from Discover and digest_preview.
+    pre_recs = client.get("/api/recommendations?status=recommended").json()
+    assert accepted_cid not in {item["id"] for item in pre_recs}
+    pre_digest_ids = {item["id"] for item in digest_preview()["items"]}
+    assert accepted_cid not in pre_digest_ids
+
+    deleted = client.delete(f"/api/reading-history/{target_read_id}")
+    assert deleted.status_code == 200
+    payload = deleted.json()
+    assert payload["deleted_id"] == target_read_id
+    assert payload["id"] == target_read_id
+    assert payload["target_status"] == "discover"
+    assert set(payload["updated_candidate_ids"]) == {accepted_cid, quarantined_cid}
+    assert {item["id"]: item["status"] for item in payload["restored_candidates"]} == {
+        accepted_cid: "recommended",
+        quarantined_cid: "new",
+    }
+    assert payload["still_suppressed_by_other_read"] is False
+    assert payload["job_id"]
+
+    # Target read and ALL derived artifacts are completely erased without leaving NULL read_id outcomes.
+    assert row("SELECT * FROM reads WHERE id=?", (target_read_id,)) is None
+    assert row("SELECT COUNT(*) count FROM scoring_batch_reads WHERE read_id=?", (target_read_id,))["count"] == 0
+    assert row("SELECT COUNT(*) count FROM recommendation_outcomes WHERE read_id=?", (target_read_id,))["count"] == 0
+    assert row("SELECT COUNT(*) count FROM recommendation_outcomes WHERE read_id IS NULL AND label_kind != 'explicit_feedback'")["count"] == 0
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_events WHERE event_key LIKE ?",
+            (f"%{target_read_id:08d}%",),
+        )["count"]
+        == 0
+    )
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_evidence_outcomes WHERE event_key LIKE ?",
+            (f"%{target_read_id:08d}%",),
+        )["count"]
+        == 0
+    )
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_evidence_events WHERE event_key LIKE ?",
+            (f"%{target_read_id:08d}%",),
+        )["count"]
+        == 0
+    )
+    assert row("SELECT COUNT(*) count FROM read_metadata WHERE read_id=?", (target_read_id,))["count"] == 0
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM metadata_field_provenance WHERE entity_type='read' AND entity_id=?",
+            (target_read_id,),
+        )["count"]
+        == 0
+    )
+    assert row("SELECT COUNT(*) count FROM association_evidence WHERE seed_read_id=?", (target_read_id,))["count"] == 0
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM embeddings WHERE entity_type='read' AND entity_id=?",
+            (target_read_id,),
+        )["count"]
+        == 0
+    )
+    assert row("SELECT COUNT(*) count FROM recommendation_runs WHERE id=?", (target_run_id,))["count"] == 0
+
+    # Stale explanation strings citing only the deleted read/author are scrubbed immediately.
+    scrubbed_expl = json.loads(
+        row("SELECT explanation FROM candidates WHERE id=?", (other_author_cid,))["explanation"]
+    )
+    assert scrubbed_expl == ["From Default"]
+
+    # Quarantined/disabled candidate resets to 'new' with zero score and empty explanation.
+    quarantined_after = row("SELECT status,score,explanation,score_batch_id FROM candidates WHERE id=?", (quarantined_cid,))
+    assert quarantined_after["status"] == "new"
+    assert quarantined_after["score"] == 0
+    assert quarantined_after["explanation"] == "[]"
+    assert quarantined_after["score_batch_id"] is None
+
+    # Sibling read entry and its metadata/provenance/outcomes/associations remain intact.
+    assert row("SELECT id FROM reads WHERE id=?", (sibling_read_id,)) is not None
+    assert row("SELECT COUNT(*) count FROM read_metadata WHERE read_id=?", (sibling_read_id,))["count"] == 1
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM metadata_field_provenance WHERE entity_type='read' AND entity_id=?",
+            (sibling_read_id,),
+        )["count"]
+        == 1
+    )
+    assert row("SELECT COUNT(*) count FROM association_evidence WHERE seed_read_id=?", (sibling_read_id,))["count"] == 1
+    assert row("SELECT COUNT(*) count FROM recommendation_outcomes WHERE read_id=?", (sibling_read_id,))["count"] == 1
+    assert row("SELECT COUNT(*) count FROM recommendation_runs WHERE id=?", (sibling_run_id,))["count"] == 1
+
+    # ReadIdentityIndex suppression is lifted across recommendations, scoring, and digest_preview.
+    asyncio.run(score_all(backend="local", model="hashing-768"))
+    with transaction() as con:
+        con.execute("UPDATE candidates SET score=95.0 WHERE id=?", (accepted_cid,))
+        con.execute("UPDATE settings SET value='50' WHERE key='digest_minimum_score'")
+        con.execute("UPDATE settings SET value='10' WHERE key='digest_maximum_books'")
+        con.execute("UPDATE settings SET value='0' WHERE key='digest_only_new'")
+
+    post_recs = client.get("/api/recommendations?status=recommended").json()
+    assert accepted_cid in {item["id"] for item in post_recs}
+    post_digest_ids = {item["id"] for item in digest_preview()["items"]}
+    assert accepted_cid in post_digest_ids
+
+    # Queued score job is deduplicated across back-to-back deletes.
+    with transaction() as con:
+        extra_r1 = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,source) VALUES('Extra One','Writer X',4,'goodreads_csv')"
+            ).lastrowid
+        )
+        extra_r2 = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,source) VALUES('Extra Two','Writer Y',3,'goodreads_csv')"
+            ).lastrowid
+        )
+    d1 = client.delete(f"/api/reading-history/{extra_r1}")
+    d2 = client.delete(f"/api/reading-history/{extra_r2}")
+    assert d1.status_code == 200 and d2.status_code == 200
+    assert d1.json()["job_id"] == d2.json()["job_id"]
+    assert row("SELECT COUNT(*) count FROM jobs WHERE kind='score' AND status='queued'")["count"] == 1
+
+
+def test_delete_reading_history_move_to_shortlist_multi_edition_suppression_and_v1_isolation(database):
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+    token_res = client.post("/api/settings/api-tokens", json={"name": "delete-history-script"})
+    assert token_res.status_code == 200
+    v1_headers = {"authorization": f"Bearer {token_res.json()['token']}"}
+
+    # Unauthenticated v1 DELETE is rejected.
+    unauth_client = TestClient(app)
+    assert unauth_client.delete("/api/v1/reading-history/1").status_code == 401
+
+    with transaction() as con:
+        saved_cid = _insert_accepted_candidate(
+            con,
+            title="Mistakenly Marked Read",
+            author="Shortlist Author",
+            score=89.0,
+            status="saved",
+        )
+        imported_cid = _insert_accepted_candidate(
+            con,
+            title="Librarr Imported Book",
+            author="Librarr Author",
+            score=92.0,
+            status="imported",
+        )
+        con.execute(
+            "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id) "
+            "VALUES(?,'librarr-import-test-1','complete','remote-1')",
+            (imported_cid,),
+        )
+        multi_ed_cid = _insert_accepted_candidate(
+            con,
+            title="The Left Hand of Darkness",
+            author="Ursula K. Le Guin",
+            score=94.0,
+            status="recommended",
+        )
+        con.execute(
+            "UPDATE candidates SET isbn13='9780441478125' WHERE id=?",
+            (multi_ed_cid,),
+        )
+        con.execute("UPDATE candidate_quality SET work_id='/works/OL59864W', provider='openlibrary' WHERE candidate_id=?", (multi_ed_cid,))
+
+    saved_read = client.post(f"/api/recommendations/{saved_cid}/read", json={"rating": 4}).json()
+    imported_read = client.post(f"/api/recommendations/{imported_cid}/read", json={"rating": 5}).json()
+
+    # 1. Move to Shortlist via v1 JSON body restores status='saved' and records save feedback + explicit outcome.
+    res_saved = unauth_client.request(
+        "DELETE",
+        f"/api/v1/reading-history/{saved_read['read_id']}",
+        headers=v1_headers,
+        json={"target_status": "shortlist"},
+    )
+    assert res_saved.status_code == 200
+    body_saved = res_saved.json()
+    assert body_saved["target_status"] == "shortlist"
+    assert body_saved["updated_candidate_ids"] == [saved_cid]
+    assert body_saved["restored_candidates"] == [{"id": saved_cid, "status": "saved"}]
+    assert row("SELECT status FROM candidates WHERE id=?", (saved_cid,))["status"] == "saved"
+    fb_saved = row(
+        "SELECT id,action,previous_status FROM feedback WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+        (saved_cid,),
+    )
+    assert fb_saved["action"] == "save"
+    assert fb_saved["previous_status"] == "read"
+    save_event = row(
+        "SELECT event_type,source FROM recommendation_events WHERE event_key=?",
+        (f"feedback:{fb_saved['id']}",),
+    )
+    assert save_event is not None
+    assert save_event["event_type"] == "save"
+
+    # 2. Move to Shortlist via v1 query param restores Librarr book to status='imported'.
+    res_imported = unauth_client.delete(
+        f"/api/v1/reading-history/{imported_read['read_id']}?target_status=shortlist",
+        headers=v1_headers,
+    )
+    assert res_imported.status_code == 200
+    assert res_imported.json()["restored_candidates"] == [{"id": imported_cid, "status": "imported"}]
+    assert row("SELECT status FROM candidates WHERE id=?", (imported_cid,))["status"] == "imported"
+
+    # 3. Multi-edition suppression: two read rows matching the same work keep candidate suppressed until both are deleted.
+    marked_ed1 = client.post(
+        f"/api/recommendations/{multi_ed_cid}/read",
+        json={"rating": 5},
+    ).json()
+    ed1_read_id = int(marked_ed1["read_id"])
+    with transaction() as con:
+        con.execute(
+            "UPDATE reads SET isbn='9780441478125', openlibrary_work_id='/works/OL59864W' WHERE id=?",
+            (ed1_read_id,),
+        )
+        ed2_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,isbn,openlibrary_work_id,rating,source) "
+                "VALUES('The Left Hand of Darkness (50th Anniversary Edition)','Ursula K. Le Guin','9780441007318','/works/OL59864W',4,'goodreads_csv')"
+            ).lastrowid
+        )
+
+    del_ed1 = client.delete(f"/api/reading-history/{ed1_read_id}")
+    assert del_ed1.status_code == 200
+    assert del_ed1.json()["updated_candidate_ids"] == []
+    assert del_ed1.json()["still_suppressed_by_other_read"] is True
+    assert row("SELECT status FROM candidates WHERE id=?", (multi_ed_cid,))["status"] == "read"
+    assert multi_ed_cid not in {item["id"] for item in client.get("/api/recommendations?status=recommended").json()}
+
+    # Deleting the second edition lifts suppression and restores the candidate to Discover!
+    del_ed2 = client.delete(f"/api/reading-history/{ed2_read_id}")
+    assert del_ed2.status_code == 200
+    assert del_ed2.json()["updated_candidate_ids"] == [multi_ed_cid]
+    assert del_ed2.json()["still_suppressed_by_other_read"] is False
+    assert row("SELECT status FROM candidates WHERE id=?", (multi_ed_cid,))["status"] == "recommended"
+    assert multi_ed_cid in {item["id"] for item in client.get("/api/recommendations?status=recommended").json()}
+
+    # 4. Tenant isolation on DELETE (both browser session and v1 bearer token).
+    with transaction() as con:
+        owner_secret_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,source) VALUES('Owner Private Read','Private Writer',5,'manual')"
+            ).lastrowid
+        )
+    bob = profiles.create_account("bob-reader", "bob-password-with-enough-length")
+    with profile_scope(bob["profile_id"]):
+        initialize(seed_demo=False)
+    bob_session, _ = profiles.create_session(bob["id"])
+    bob_client = TestClient(app, headers={"x-bookward-session": bob_session})
+    bob_token = bob_client.post("/api/settings/api-tokens", json={"name": "bob-script"}).json()["token"]
+    bob_v1_headers = {"authorization": f"Bearer {bob_token}"}
+
+    assert bob_client.delete(f"/api/reading-history/{owner_secret_read_id}").status_code == 404
+    assert unauth_client.delete(f"/api/v1/reading-history/{owner_secret_read_id}", headers=bob_v1_headers).status_code == 404
+    assert row("SELECT title FROM reads WHERE id=?", (owner_secret_read_id,))["title"] == "Owner Private Read"

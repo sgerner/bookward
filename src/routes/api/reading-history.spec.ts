@@ -9,7 +9,7 @@ vi.mock("#lib/server/engine.js", async (importOriginal) => ({
 }));
 
 import * as collectionRoute from "./reading-history/+server";
-import { PUT } from "./reading-history/[id]/+server";
+import { DELETE, PUT } from "./reading-history/[id]/+server";
 
 afterEach(() => vi.clearAllMocks());
 
@@ -277,5 +277,164 @@ describe("reading-history endpoints", () => {
     }
 
     expect(engineMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("deletes a single read entry via DELETE on /api/reading-history/[id] with default, body, or query target_status", async () => {
+    expect("DELETE" in collectionRoute).toBe(false);
+
+    engineMock.mockResolvedValueOnce({
+      deleted_id: 21,
+      id: 21,
+      target_status: "discover",
+      updated_candidate_ids: [101],
+      restored_candidates: [{ id: 101, status: "recommended" }],
+      still_suppressed_by_other_read: false,
+      job_id: "job-score-del-1",
+    });
+
+    const defaultDelete = await DELETE({
+      params: { id: "21" },
+      request: new Request("http://bookward.test/api/reading-history/21", {
+        method: "DELETE",
+      }),
+      url: new URL("http://bookward.test/api/reading-history/21"),
+    } as never);
+
+    expect(defaultDelete.status).toBe(200);
+    expect(engineMock).toHaveBeenLastCalledWith("/api/reading-history/21", {
+      method: "DELETE",
+      body: JSON.stringify({ target_status: "discover" }),
+    });
+    expect(await defaultDelete.json()).toEqual({
+      deleted_id: 21,
+      id: 21,
+      target_status: "discover",
+      updated_candidate_ids: [101],
+      restored_candidates: [{ id: 101, status: "recommended" }],
+      still_suppressed_by_other_read: false,
+      job_id: "job-score-del-1",
+    });
+
+    engineMock.mockResolvedValueOnce({
+      deleted_id: 22,
+      id: 22,
+      target_status: "shortlist",
+      updated_candidate_ids: [102],
+      restored_candidates: [{ id: 102, status: "saved" }],
+      still_suppressed_by_other_read: false,
+      job_id: "job-score-del-2",
+    });
+
+    const shortlistDelete = await DELETE({
+      params: { id: "22" },
+      request: new Request("http://bookward.test/api/reading-history/22", {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ target_status: "shortlist" }),
+      }),
+      url: new URL("http://bookward.test/api/reading-history/22"),
+    } as never);
+
+    expect(shortlistDelete.status).toBe(200);
+    expect(engineMock).toHaveBeenLastCalledWith("/api/reading-history/22", {
+      method: "DELETE",
+      body: JSON.stringify({ target_status: "shortlist" }),
+    });
+    expect(await shortlistDelete.json()).toEqual(
+      expect.objectContaining({
+        deleted_id: 22,
+        target_status: "shortlist",
+        restored_candidates: [{ id: 102, status: "saved" }],
+      }),
+    );
+
+    engineMock.mockResolvedValueOnce({
+      deleted_id: 23,
+      id: 23,
+      target_status: "shortlist",
+      updated_candidate_ids: [],
+      restored_candidates: [],
+      still_suppressed_by_other_read: true,
+      job_id: "job-score-del-3",
+    });
+
+    const queryDelete = await DELETE({
+      params: { id: "23" },
+      request: new Request(
+        "http://bookward.test/api/reading-history/23?target_status=shortlist",
+        { method: "DELETE" },
+      ),
+      url: new URL(
+        "http://bookward.test/api/reading-history/23?target_status=shortlist",
+      ),
+    } as never);
+
+    expect(queryDelete.status).toBe(200);
+    expect(await queryDelete.json()).toEqual(
+      expect.objectContaining({
+        deleted_id: 23,
+        still_suppressed_by_other_read: true,
+      }),
+    );
+  });
+
+  it("validates DELETE IDs, target_status inputs, and 404 upstream errors on /api/reading-history/[id]", async () => {
+    for (const badId of ["0", "-7", "abc", "4.5"]) {
+      const res = await DELETE({
+        params: { id: badId },
+        request: new Request(`http://bookward.test/api/reading-history/${badId}`, {
+          method: "DELETE",
+        }),
+        url: new URL(`http://bookward.test/api/reading-history/${badId}`),
+      } as never);
+      expect(res.status).toBe(400);
+    }
+
+    for (const badBody of [
+      "not-json",
+      JSON.stringify(["discover"]),
+      JSON.stringify({ target_status: "read" }),
+      JSON.stringify({ target_status: "" }),
+      JSON.stringify({ target_status: null }),
+    ]) {
+      const res = await DELETE({
+        params: { id: "10" },
+        request: new Request("http://bookward.test/api/reading-history/10", {
+          method: "DELETE",
+          headers: { "content-type": "application/json" },
+          body: badBody,
+        }),
+        url: new URL("http://bookward.test/api/reading-history/10"),
+      } as never);
+      expect(res.status).toBe(400);
+    }
+
+    const conflictRes = await DELETE({
+      params: { id: "10" },
+      request: new Request(
+        "http://bookward.test/api/reading-history/10?target_status=discover",
+        {
+          method: "DELETE",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ target_status: "shortlist" }),
+        },
+      ),
+      url: new URL(
+        "http://bookward.test/api/reading-history/10?target_status=discover",
+      ),
+    } as never);
+    expect(conflictRes.status).toBe(400);
+    expect(engineMock).not.toHaveBeenCalled();
+
+    engineMock.mockRejectedValueOnce(new EngineError("Read entry not found", 404));
+    const missingRes = await DELETE({
+      params: { id: "404" },
+      request: new Request("http://bookward.test/api/reading-history/404", {
+        method: "DELETE",
+      }),
+      url: new URL("http://bookward.test/api/reading-history/404"),
+    } as never);
+    expect(missingRes.status).toBe(404);
+    expect(await missingRes.json()).toEqual({ message: "Read entry not found" });
   });
 });

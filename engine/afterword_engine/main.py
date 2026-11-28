@@ -115,7 +115,10 @@ from .digest import (
     send_digest,
     validate_digest_config,
 )
-from .decision_evidence import retract_recommendation_outcome_evidence
+from .decision_evidence import (
+    purge_recommendation_evidence,
+    retract_recommendation_outcome_evidence,
+)
 from .learning import (
     EVENT_TYPES,
     HISTORICAL_READ_SOURCES,
@@ -170,6 +173,7 @@ from .llm_reranker import (
 rerank_with_llm_sync = _default_rerank_with_llm_sync
 from .identity import (
     ReadIdentityIndex,
+    book_author_identity_key,
     book_identity,
     book_identity_match_index,
     book_openlibrary_work_id,
@@ -2332,6 +2336,12 @@ class ReadingHistoryRatingIn(BaseModel):
 
 UpdateReadIn = ReadingHistoryRatingIn
 
+ReadingHistoryDeleteTarget = Literal["discover", "shortlist"]
+
+
+class ReadingHistoryDeleteIn(BaseModel):
+    target_status: ReadingHistoryDeleteTarget = "discover"
+
 
 class TelemetryEventIn(BaseModel):
     event_key: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
@@ -3274,6 +3284,431 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         "read_at": updated.get("read_at"),
         "source": updated.get("source") or "",
         "created_at": updated.get("created_at"),
+        "job_id": job_id,
+    }
+
+
+def _evict_profile_rated_read_vector_cache() -> None:
+    try:
+        tenant_key = (
+            current_profile_id() or "legacy",
+            str(profile_database_path().resolve()),
+        )
+    except Exception:
+        return
+    stale_keys = [
+        key
+        for key in _RATED_READ_VECTOR_CACHE
+        if isinstance(key, tuple) and len(key) >= 1 and key[0] == tenant_key
+    ]
+    for key in stale_keys:
+        _RATED_READ_VECTOR_CACHE.pop(key, None)
+
+
+_AUTHOR_HISTORY_REASONS = frozenset(
+    {
+        "You rated a book by this author highly",
+        "This author has mixed ratings in your reading history",
+        "Reduced: you rated a book by this author poorly",
+        "Reduced: you rated books by this author poorly",
+    }
+)
+
+
+def _scrub_deleted_read_explanations_in_connection(
+    con,
+    deleted_read: dict[str, Any],
+    remaining_reads: Sequence[dict[str, Any]],
+) -> None:
+    deleted_title = str(deleted_read.get("title") or "").strip()
+    deleted_author_key = book_author_identity_key(str(deleted_read.get("author") or ""))
+    remaining_rated = [
+        item
+        for item in remaining_reads
+        if item.get("rating") is not None and 1 <= float(item["rating"]) <= 5
+    ]
+
+    stale_exact_reasons: set[str] = set()
+    if deleted_title:
+        has_same_positive_title = any(
+            str(item.get("title") or "").strip() == deleted_title
+            and float(item["rating"]) >= 4
+            for item in remaining_rated
+        )
+        has_same_negative_title = any(
+            str(item.get("title") or "").strip() == deleted_title
+            and float(item["rating"]) <= 2
+            for item in remaining_rated
+        )
+        if not has_same_positive_title:
+            stale_exact_reasons.add(f"Closest highly rated title: {deleted_title}")
+        if not has_same_negative_title:
+            stale_exact_reasons.add(f"Reduced: similar to a 1–2★ book — {deleted_title}")
+
+    scrub_author = bool(deleted_author_key) and not any(
+        book_author_identity_key(str(item.get("author") or "")) == deleted_author_key
+        for item in remaining_rated
+    )
+
+    if stale_exact_reasons and deleted_title:
+        for crow in con.execute(
+            "SELECT id, explanation FROM candidates WHERE explanation LIKE ?",
+            (f"%{deleted_title}%",),
+        ).fetchall():
+            try:
+                parsed = json.loads(crow["explanation"] or "[]")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(parsed, list):
+                continue
+            filtered = [item for item in parsed if item not in stale_exact_reasons]
+            if filtered != parsed:
+                con.execute(
+                    "UPDATE candidates SET explanation=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (json.dumps(filtered), int(crow["id"])),
+                )
+
+    if scrub_author:
+        for crow in con.execute(
+            "SELECT id, author, explanation FROM candidates "
+            "WHERE explanation != '[]' AND explanation LIKE '%author%'"
+        ).fetchall():
+            if book_author_identity_key(str(crow["author"] or "")) != deleted_author_key:
+                continue
+            try:
+                parsed = json.loads(crow["explanation"] or "[]")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(parsed, list):
+                continue
+            filtered = [item for item in parsed if item not in _AUTHOR_HISTORY_REASONS]
+            if filtered != parsed:
+                con.execute(
+                    "UPDATE candidates SET explanation=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (json.dumps(filtered), int(crow["id"])),
+                )
+
+
+@app.delete("/api/reading-history/{read_id}")
+def delete_reading_history_entry(
+    read_id: int,
+    payload: Annotated[ReadingHistoryDeleteIn | None, Body()] = None,
+    target_status: Annotated[ReadingHistoryDeleteTarget | None, Query()] = None,
+):
+    """Delete one read entry, purge its per-read evidence/outcomes, and restore unmatched candidates."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    has_payload = isinstance(payload, ReadingHistoryDeleteIn)
+    payload_has_target = has_payload and "target_status" in payload.model_fields_set
+    if (
+        target_status is not None
+        and payload_has_target
+        and payload.target_status != target_status
+    ):
+        raise HTTPException(
+            400,
+            "Conflicting target_status values in query and request body",
+        )
+    effective_target: ReadingHistoryDeleteTarget = (
+        target_status
+        if target_status is not None
+        else (payload.target_status if has_payload else "discover")
+    )
+
+    updated_candidate_ids: list[int] = []
+    restored_candidates: list[dict[str, Any]] = []
+    still_suppressed_by_other_read = False
+
+    with transaction() as con:
+        existing_row = con.execute(
+            "SELECT * FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing_row:
+            raise HTTPException(404, "Read entry not found")
+        deleted_read = dict(existing_row)
+
+        target_meta_rows = con.execute(
+            "SELECT read_id, verified_work_id, identity_provider, identity_provider_id "
+            "FROM read_metadata WHERE read_id=? AND verified_work_id != ''",
+            (read_id,),
+        ).fetchall()
+        target_verified = {
+            int(item["read_id"]): (
+                str(item["verified_work_id"]),
+                str(item["identity_provider"] or ""),
+                str(item["identity_provider_id"] or ""),
+            )
+            for item in target_meta_rows
+        }
+        deleted_index = ReadIdentityIndex.from_reads(
+            read_identity_rows_with_current_verified_work_ids(
+                [deleted_read],
+                target_verified,
+            )
+        )
+
+        remaining_reads = [
+            dict(item)
+            for item in con.execute(
+                "SELECT * FROM reads WHERE id != ?",
+                (read_id,),
+            ).fetchall()
+        ]
+        remaining_meta_rows = con.execute(
+            "SELECT read_id, verified_work_id, identity_provider, identity_provider_id "
+            "FROM read_metadata WHERE read_id != ? AND verified_work_id != ''",
+            (read_id,),
+        ).fetchall()
+        remaining_verified = {
+            int(item["read_id"]): (
+                str(item["verified_work_id"]),
+                str(item["identity_provider"] or ""),
+                str(item["identity_provider_id"] or ""),
+            )
+            for item in remaining_meta_rows
+        }
+        remaining_index = ReadIdentityIndex.from_reads(
+            read_identity_rows_with_current_verified_work_ids(
+                remaining_reads,
+                remaining_verified,
+            )
+        )
+
+        exact_key = f"read:{read_id:08d}"
+        prefix_key = f"read:{read_id:08d}:%"
+        manual_suffix = f"%:{read_id:08d}"
+        attr_prefix = f"attribution:read:{read_id:08d}:%"
+
+        deleted_event_ids: set[int] = set()
+        deleted_event_keys: set[str] = set()
+        deleted_linked_candidate_ids: set[int] = set()
+
+        for erow in con.execute(
+            "SELECT id, event_key, candidate_id FROM recommendation_events "
+            "WHERE event_key=? OR event_key LIKE ? "
+            "OR (event_key LIKE 'manual-read:%' AND event_key LIKE ?) "
+            "OR event_key LIKE ? "
+            "OR id IN (SELECT event_id FROM recommendation_outcomes WHERE read_id=? AND event_id IS NOT NULL)",
+            (exact_key, prefix_key, manual_suffix, attr_prefix, read_id),
+        ).fetchall():
+            deleted_event_ids.add(int(erow["id"]))
+            if erow["event_key"]:
+                deleted_event_keys.add(str(erow["event_key"]))
+            if erow["candidate_id"] is not None:
+                deleted_linked_candidate_ids.add(int(erow["candidate_id"]))
+
+        for arow in con.execute(
+            "SELECT DISTINCT event_key FROM recommendation_evidence_events "
+            "WHERE event_key=? OR event_key LIKE ? "
+            "OR (event_key LIKE 'manual-read:%' AND event_key LIKE ?) "
+            "OR event_key LIKE ? "
+            "UNION "
+            "SELECT DISTINCT event_key FROM recommendation_evidence_outcomes "
+            "WHERE event_key=? OR event_key LIKE ? "
+            "OR (event_key LIKE 'manual-read:%' AND event_key LIKE ?) "
+            "OR event_key LIKE ?",
+            (
+                exact_key,
+                prefix_key,
+                manual_suffix,
+                attr_prefix,
+                exact_key,
+                prefix_key,
+                manual_suffix,
+                attr_prefix,
+            ),
+        ).fetchall():
+            if arow["event_key"]:
+                deleted_event_keys.add(str(arow["event_key"]))
+
+        remaining_linked_candidate_ids = {
+            int(erow["candidate_id"])
+            for erow in con.execute(
+                "SELECT id, candidate_id FROM recommendation_events WHERE event_type='read'"
+            ).fetchall()
+            if int(erow["id"]) not in deleted_event_ids
+            and erow["candidate_id"] is not None
+        }
+
+        read_candidates = [
+            dict(item)
+            for item in con.execute(
+                "SELECT c.*, q.work_id quality_work_id, q.provider quality_provider, "
+                "q.provider_id AS quality_provider_id, "
+                "q.isbn13 quality_isbn13, q.isbn10 quality_isbn10, "
+                "COALESCE(q.quality_status, 'pending') AS quality_status, "
+                "COALESCE(s.enabled, 0) AS source_enabled "
+                "FROM candidates c "
+                "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+                "LEFT JOIN sources s ON s.id=c.source_id "
+                "WHERE c.status='read' "
+                "ORDER BY c.id"
+            ).fetchall()
+        ]
+        unmatched_candidates: list[dict[str, Any]] = []
+        for cand in read_candidates:
+            cid = int(cand["id"])
+            matched_deleted = cid in deleted_linked_candidate_ids or deleted_index.matches(cand)
+            if not matched_deleted:
+                continue
+            matched_remaining = cid in remaining_linked_candidate_ids or remaining_index.matches(cand)
+            if matched_remaining:
+                still_suppressed_by_other_read = True
+            else:
+                unmatched_candidates.append(cand)
+
+        if effective_target == "shortlist" and not unmatched_candidates:
+            catalog_candidates = [
+                dict(item)
+                for item in con.execute(
+                    "SELECT c.*, q.work_id quality_work_id, q.provider quality_provider, "
+                    "q.provider_id AS quality_provider_id, "
+                    "q.isbn13 quality_isbn13, q.isbn10 quality_isbn10, "
+                    "COALESCE(q.quality_status, 'pending') AS quality_status, "
+                    "COALESCE(s.enabled, 0) AS source_enabled "
+                    "FROM candidates c "
+                    "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+                    "LEFT JOIN sources s ON s.id=c.source_id "
+                    "WHERE c.status IN ('saved', 'imported', 'recommended', 'new') "
+                    "ORDER BY CASE c.status "
+                    "WHEN 'saved' THEN 0 WHEN 'imported' THEN 0 "
+                    "WHEN 'recommended' THEN 1 ELSE 2 END, c.score DESC, c.id DESC"
+                ).fetchall()
+            ]
+            already_shortlisted = False
+            best_promotable: dict[str, Any] | None = None
+            for cand in catalog_candidates:
+                cid = int(cand["id"])
+                if not (cid in deleted_linked_candidate_ids or deleted_index.matches(cand)):
+                    continue
+                if cid in remaining_linked_candidate_ids or remaining_index.matches(cand):
+                    still_suppressed_by_other_read = True
+                    continue
+                if cand["status"] in {"saved", "imported"}:
+                    already_shortlisted = True
+                    break
+                if (
+                    best_promotable is None
+                    and int(cand["source_enabled"])
+                    and str(cand["quality_status"]) == "accepted"
+                ):
+                    best_promotable = cand
+            if not already_shortlisted and best_promotable is not None:
+                unmatched_candidates.append(best_promotable)
+
+        if not still_suppressed_by_other_read and any(
+            remaining_index.matches(rem) for rem in [deleted_read]
+        ):
+            still_suppressed_by_other_read = True
+
+        imported_candidate_ids: set[int] = set()
+        if effective_target == "shortlist" and unmatched_candidates:
+            target_cids = [int(item["id"]) for item in unmatched_candidates]
+            cid_marks = ",".join("?" for _ in target_cids)
+            imported_candidate_ids = {
+                int(item["candidate_id"])
+                for item in con.execute(
+                    f"SELECT candidate_id FROM librarr_imports "
+                    f"WHERE candidate_id IN ({cid_marks}) AND status='complete' "
+                    f"UNION "
+                    f"SELECT candidate_id FROM recommendation_events "
+                    f"WHERE candidate_id IN ({cid_marks}) AND event_type='librarr_import' "
+                    f"UNION "
+                    f"SELECT candidate_id FROM recommendation_evidence_events "
+                    f"WHERE candidate_id IN ({cid_marks}) AND event_type='librarr_import'",
+                    (*target_cids, *target_cids, *target_cids),
+                ).fetchall()
+                if item["candidate_id"] is not None
+            }
+
+        # Purge per-read scoring batches, run evidence, and outcomes BEFORE deleting from reads
+        # so scoring_batch_reads rows are deleted via scoring_batches cascade without UPDATEs.
+        purge_recommendation_evidence(con, read_ids=[read_id])
+
+        con.execute("DELETE FROM recommendation_outcomes WHERE read_id=?", (read_id,))
+        if deleted_event_ids:
+            ordered_eids = sorted(deleted_event_ids)
+            eid_marks = ",".join("?" for _ in ordered_eids)
+            con.execute(
+                f"DELETE FROM recommendation_outcomes WHERE event_id IN ({eid_marks})",
+                ordered_eids,
+            )
+            con.execute(
+                f"DELETE FROM recommendation_events WHERE id IN ({eid_marks})",
+                ordered_eids,
+            )
+        if deleted_event_keys:
+            ordered_keys = sorted(deleted_event_keys)
+            key_marks = ",".join("?" for _ in ordered_keys)
+            con.execute(
+                f"DELETE FROM recommendation_evidence_outcomes WHERE event_key IN ({key_marks})",
+                ordered_keys,
+            )
+            con.execute(
+                f"DELETE FROM recommendation_evidence_events WHERE event_key IN ({key_marks})",
+                ordered_keys,
+            )
+
+        _scrub_deleted_read_explanations_in_connection(con, deleted_read, remaining_reads)
+
+        # ON DELETE CASCADE and AFTER DELETE triggers clean association_evidence,
+        # read_metadata, metadata_field_provenance, and read embeddings.
+        con.execute("DELETE FROM reads WHERE id=?", (read_id,))
+
+        for cand in unmatched_candidates:
+            cid = int(cand["id"])
+            previous_status = str(cand["status"])
+            if effective_target == "shortlist":
+                next_status = "imported" if cid in imported_candidate_ids else "saved"
+                con.execute(
+                    "UPDATE candidates SET status=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (next_status, cid),
+                )
+                feedback_id = int(
+                    con.execute(
+                        "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
+                        (cid, "save", previous_status),
+                    ).lastrowid
+                )
+                record_event_in_connection(
+                    con,
+                    event_key=f"feedback:{feedback_id}",
+                    candidate_id=cid,
+                    event_type="save",
+                    source="ui",
+                    label=1.0,
+                    label_kind="explicit_feedback",
+                    confidence=0.5,
+                )
+            else:
+                if int(cand["source_enabled"]) and str(cand["quality_status"]) == "accepted":
+                    next_status = "recommended"
+                    con.execute(
+                        "UPDATE candidates SET status='recommended', score_batch_id=NULL, "
+                        "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (cid,),
+                    )
+                else:
+                    next_status = "new"
+                    con.execute(
+                        "UPDATE candidates SET status='new', score=0, explanation='[]', "
+                        "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (cid,),
+                    )
+            updated_candidate_ids.append(cid)
+            restored_candidates.append({"id": cid, "status": next_status})
+
+    _evict_profile_rated_read_vector_cache()
+    clear_llm_rerank_cache(current_profile_id() or "legacy")
+    job_id = enqueue_followup_job("score")
+    return {
+        "deleted_id": read_id,
+        "id": read_id,
+        "target_status": effective_target,
+        "updated_candidate_ids": updated_candidate_ids,
+        "restored_candidates": restored_candidates,
+        "still_suppressed_by_other_read": still_suppressed_by_other_read,
         "job_id": job_id,
     }
 
@@ -5967,6 +6402,7 @@ def api_root():
             "overview": "GET /api/v1/overview",
             "reading_history": "GET /api/v1/reading-history",
             "reading_history_rating": "PUT /api/v1/reading-history/{id}",
+            "reading_history_delete": "DELETE /api/v1/reading-history/{id}",
             "recommendations": "GET /api/v1/recommendations",
             "feedback": "POST /api/v1/recommendations/{id}/feedback",
             "undo": "POST /api/v1/recommendations/{id}/undo",
@@ -6001,6 +6437,19 @@ def api_reading_history():
 @api_v1.put("/reading-history/{read_id}")
 def api_update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn):
     return update_reading_history_rating(read_id, payload)
+
+
+@api_v1.delete("/reading-history/{read_id}")
+def api_delete_reading_history_entry(
+    read_id: int,
+    payload: Annotated[ReadingHistoryDeleteIn | None, Body()] = None,
+    target_status: Annotated[ReadingHistoryDeleteTarget | None, Query()] = None,
+):
+    return delete_reading_history_entry(
+        read_id,
+        payload=payload,
+        target_status=target_status,
+    )
 
 
 @api_v1.get("/settings")
