@@ -3,14 +3,20 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tomllib
 
+from packaging.specifiers import SpecifierSet
+from packaging.version import Version
 import pytest
 import yaml
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+AGENTS_DOC_PATH = REPO_ROOT / "AGENTS.md"
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 PUBLISH_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "publish.yml"
+ENGINE_DOCKERFILE_PATH = REPO_ROOT / "engine" / "Dockerfile"
+ENGINE_PYPROJECT_PATH = REPO_ROOT / "engine" / "pyproject.toml"
 
 
 def _load_workflow(path: Path) -> dict:
@@ -147,6 +153,93 @@ def test_ci_workflow_runs_engine_pytest_and_protects_main_and_tag_refs():
         if "pytest" in step.get("run", "")
     ]
     assert any("engine/tests" in cmd for cmd in pytest_commands)
+
+
+def test_ci_setup_uv_steps_match_dockerfile_pin_and_pyproject_bounds():
+    ci = _load_workflow(CI_WORKFLOW_PATH)
+
+    dockerfile_lines = [
+        line.strip()
+        for line in ENGINE_DOCKERFILE_PATH.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert dockerfile_lines, "engine/Dockerfile must not be empty"
+    export_from_match = re.fullmatch(
+        r"FROM\s+ghcr\.io/astral-sh/uv:(\d+\.\d+\.\d+)-python3\.12-[^\s@]+@sha256:[0-9a-f]{64}\s+AS\s+export",
+        dockerfile_lines[0],
+    )
+    assert export_from_match is not None, (
+        "Expected digest-pinned ghcr.io/astral-sh/uv export stage on line 1, "
+        f"got: {dockerfile_lines[0]!r}"
+    )
+    dockerfile_uv_version = export_from_match.group(1)
+    pinned_version = Version(dockerfile_uv_version)
+
+    pyproject = tomllib.loads(ENGINE_PYPROJECT_PATH.read_text(encoding="utf-8"))
+    required_version_raw = pyproject.get("tool", {}).get("uv", {}).get("required-version")
+    assert isinstance(required_version_raw, str) and required_version_raw.strip(), (
+        "engine/pyproject.toml must define [tool.uv].required-version"
+    )
+    assert required_version_raw == f"~={pinned_version.major}.{pinned_version.minor}.0"
+
+    required_spec = SpecifierSet(required_version_raw)
+    assert pinned_version in required_spec
+    assert Version(f"{pinned_version.major}.{pinned_version.minor}.0") in required_spec
+    assert Version(f"{pinned_version.major}.{pinned_version.minor + 1}.0") not in required_spec
+
+    setup_uv_jobs: dict[str, list[dict]] = {}
+    uv_cli_jobs: set[str] = set()
+    for job_id, job in ci["jobs"].items():
+        steps = job.get("steps", [])
+        matches = [
+            step
+            for step in steps
+            if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
+        ]
+        if matches:
+            setup_uv_jobs[job_id] = matches
+        if any(re.search(r"(?:^|\s)uv\s+", step.get("run", "")) for step in steps):
+            uv_cli_jobs.add(job_id)
+
+    assert set(setup_uv_jobs) == {"engine", "smoke"}
+    assert uv_cli_jobs == set(setup_uv_jobs)
+
+    for job_id, steps in setup_uv_jobs.items():
+        assert len(steps) == 1
+        step = steps[0]
+        assert re.fullmatch(r"astral-sh/setup-uv@[0-9a-f]{40}", step["uses"]), (
+            f"jobs.{job_id} setup-uv action must be pinned to a full commit SHA: {step['uses']!r}"
+        )
+
+        step_with = step.get("with")
+        assert isinstance(step_with, dict), f"jobs.{job_id} setup-uv step missing 'with' inputs"
+        assert step_with.get("version") == dockerfile_uv_version
+        assert step_with.get("working-directory") == "engine"
+        assert step_with.get("require-checksums") is True
+        assert step_with.get("enable-cache") is True
+        assert step_with.get("prune-cache") is True
+
+        working_dir = REPO_ROOT / step_with["working-directory"]
+        assert (working_dir / "pyproject.toml").is_file()
+
+        cache_glob = step_with.get("cache-dependency-glob")
+        assert cache_glob == "uv.lock"
+        resolved_lockfiles = sorted(working_dir.glob(cache_glob))
+        assert resolved_lockfiles == [REPO_ROOT / "engine" / "uv.lock"]
+
+    agents_doc = AGENTS_DOC_PATH.read_text(encoding="utf-8")
+    section_match = re.search(
+        r"^## Engine dependencies and lockfiles\n(.*?)(?=^## |\Z)",
+        agents_doc,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert section_match is not None, "AGENTS.md missing '## Engine dependencies and lockfiles' section"
+    lockfile_section = section_match.group(1)
+    assert "required-version" in lockfile_section
+    assert required_version_raw in lockfile_section
+    assert dockerfile_uv_version in lockfile_section
+    assert ".github/workflows/ci.yml" in lockfile_section
+    assert "engine/Dockerfile" in lockfile_section
 
 
 def test_publish_workflow_serializes_duplicate_tag_runs_and_ghcr_pushes():
