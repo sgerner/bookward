@@ -2915,4 +2915,252 @@ describe("page actions", () => {
       "http://127.0.0.1:8000/api/sources/default/toggle",
     );
   });
+
+  it("accepts untagged include_genres previews and supports zero-match confirmation on source creation", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ count: 4, raw_count: 4, untagged_count: 4 }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 22, job_id: "job-22" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ count: 0, raw_count: 8, untagged_count: 0 }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ count: 0, raw_count: 8, untagged_count: 0 }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 23, job_id: "job-23" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const untaggedForm = new FormData();
+    untaggedForm.set("label", "Publisher List");
+    untaggedForm.set("url", "https://publisher.example/upcoming");
+    untaggedForm.set("includeGenres", "Science Fiction");
+    const untaggedAdded = await actions.source!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: untaggedForm,
+      }),
+    } as never);
+    expect(untaggedAdded).toEqual({
+      message:
+        "Permanent source added; its first scan is queued (4 books detected).",
+    });
+
+    const zeroMatchForm = new FormData();
+    zeroMatchForm.set("label", "Tagged Feed");
+    zeroMatchForm.set("url", "https://tagged.example/feed.xml");
+    zeroMatchForm.set("lifecycle", "one_time");
+    zeroMatchForm.set("includeGenres", "Cyberpunk");
+    const unconfirmed = (await actions.source!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: zeroMatchForm,
+      }),
+    } as never)) as {
+      status: number;
+      data: {
+        message: string;
+        sourceZeroMatchConfirm?: {
+          label: string;
+          url: string;
+          lifecycle: string;
+          includeGenres: string;
+          rawCount: number;
+        };
+      };
+    };
+    expect(unconfirmed.status).toBe(400);
+    expect(unconfirmed.data.message).toContain("0 of 8 books");
+    expect(unconfirmed.data.sourceZeroMatchConfirm).toMatchObject({
+      label: "Tagged Feed",
+      url: "https://tagged.example/feed.xml",
+      lifecycle: "one_time",
+      includeGenres: "Cyberpunk",
+      rawCount: 8,
+    });
+
+    const confirmedForm = new FormData();
+    confirmedForm.set("label", "Tagged Feed");
+    confirmedForm.set("url", "https://tagged.example/feed.xml");
+    confirmedForm.set("lifecycle", "one_time");
+    confirmedForm.set("includeGenres", "Cyberpunk");
+    confirmedForm.set("confirmZeroMatch", "1");
+    const confirmed = await actions.source!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: confirmedForm,
+      }),
+    } as never);
+    expect(confirmed).toEqual({
+      message:
+        "Zero-match one-time import confirmed and added; its first scan is queued (0 of 8 books matched).",
+    });
+  });
+
+  it("accepts untagged include_genres previews and supports zero-match confirmation when editing a custom source URL", async () => {
+    const existingSources = [
+      {
+        id: 14,
+        name: "Custom Shelf",
+        url: "https://books.example/old.xml",
+        enabled: 1,
+        kind: "web",
+        is_default: 0,
+        is_custom: true,
+        lifecycle: "permanent",
+        filters: { include_genres: ["Science Fiction"], exclude_genres: [] },
+        last_status: "ok:3",
+        last_scanned_at: "2026-04-01T00:00:00Z",
+      },
+    ];
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(existingSources), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ count: 5, raw_count: 5, untagged_count: 5 }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 14,
+            name: "Custom Shelf",
+            url: "https://books.example/untagged-list",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(existingSources), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ count: 0, raw_count: 9, untagged_count: 0 }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(existingSources), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ count: 0, raw_count: 9, untagged_count: 0 }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 14,
+            name: "Custom Shelf",
+            url: "https://books.example/tagged-romance.xml",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const untaggedEdit = new FormData();
+    untaggedEdit.set("id", "14");
+    untaggedEdit.set("label", "Custom Shelf");
+    untaggedEdit.set("url", "https://books.example/untagged-list");
+    const untaggedSaved = await actions.editSource!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: untaggedEdit,
+      }),
+    } as never);
+    expect(untaggedSaved).toEqual({
+      message:
+        "Source updated; a fresh scan is queued (5 books detected). Earlier books stay attributed to this source.",
+    });
+
+    const zeroMatchEdit = new FormData();
+    zeroMatchEdit.set("id", "14");
+    zeroMatchEdit.set("label", "Custom Shelf");
+    zeroMatchEdit.set("url", "https://books.example/tagged-romance.xml");
+    const warning = (await actions.editSource!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: zeroMatchEdit,
+      }),
+    } as never)) as {
+      status: number;
+      data: {
+        message: string;
+        editSource?: { id: number; label: string; url: string };
+        editZeroMatchConfirm?: { id: number; rawCount: number };
+      };
+    };
+    expect(warning.status).toBe(400);
+    expect(warning.data.message).toContain("0 of 9 books");
+    expect(warning.data.editZeroMatchConfirm).toEqual({ id: 14, rawCount: 9 });
+
+    const confirmedEdit = new FormData();
+    confirmedEdit.set("id", "14");
+    confirmedEdit.set("label", "Custom Shelf");
+    confirmedEdit.set("url", "https://books.example/tagged-romance.xml");
+    confirmedEdit.set("confirmZeroMatch", "1");
+    const confirmedSaved = await actions.editSource!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: confirmedEdit,
+      }),
+    } as never);
+    expect(confirmedSaved).toEqual({
+      message:
+        "Zero-match source update confirmed and saved; a fresh scan is queued (0 of 9 books matched). Earlier books stay attributed to this source.",
+    });
+  });
 });

@@ -716,6 +716,7 @@ export const actions: Actions = {
   },
   source: async ({ request }) => {
     const data = await request.formData();
+    const rawLabel = String(data.get("label") ?? "");
     const url = urlSchema.safeParse(data.get("url"));
     const label = z.preprocess(
       (value) =>
@@ -729,20 +730,53 @@ export const actions: Actions = {
       .catch("permanent")
       .parse(data.get("lifecycle"));
     const filters = sourceFiltersFromForm(data);
+    const includeGenresRaw = formText(data, "includeGenres");
+    const excludeGenresRaw = formText(data, "excludeGenres");
+    const confirmZeroMatch = ["1", "true"].includes(
+      formText(data, "confirmZeroMatch").toLowerCase(),
+    );
     if (!url.success || !label.success)
       return fail(400, { message: "Add a valid name and public URL." });
     const name = label.data ?? new URL(url.data).hostname.replace(/^www\./i, "");
     try {
-      const preview = await engine<{ count: number; url?: string }>("/api/sources/preview", {
+      const preview = await engine<{
+        count: number;
+        raw_count?: number;
+        untagged_count?: number;
+        url?: string;
+      }>("/api/sources/preview", {
         method: "POST",
         body: JSON.stringify({ url: url.data, filters }),
       });
-      if (preview.count === 0)
-        return fail(400, {
-          message: filters.include_genres.length || filters.exclude_genres.length
-            ? "No books matched these filters."
-            : "No recognizable books were found at that URL.",
-        });
+      const rawCount =
+        typeof preview.raw_count === "number" ? preview.raw_count : preview.count;
+      const hasFilters = Boolean(
+        filters.include_genres.length || filters.exclude_genres.length,
+      );
+      if (preview.count === 0) {
+        if (hasFilters && rawCount > 0) {
+          if (!confirmZeroMatch) {
+            return fail(400, {
+              message: `0 of ${rawCount} book${rawCount === 1 ? "" : "s"} in this feed matched these filters. Confirm to save anyway.`,
+              sourceZeroMatchConfirm: {
+                label: rawLabel,
+                url: url.data,
+                lifecycle,
+                includeGenres: includeGenresRaw,
+                excludeGenres: excludeGenresRaw,
+                rawCount,
+              },
+            });
+          }
+        } else {
+          return fail(400, {
+            message:
+              hasFilters && typeof preview.raw_count !== "number"
+                ? "No books matched these filters."
+                : "No recognizable books were found at that URL.",
+          });
+        }
+      }
       const resolvedUrl =
         typeof preview.url === "string" && preview.url.trim()
           ? preview.url.trim()
@@ -756,6 +790,11 @@ export const actions: Actions = {
           filters,
         }),
       });
+      if (preview.count === 0) {
+        return {
+          message: `Zero-match ${lifecycle === "one_time" ? "one-time import" : "permanent source"} confirmed and added; its first scan is queued (0 of ${rawCount} book${rawCount === 1 ? "" : "s"} matched).`,
+        };
+      }
       return {
         message: `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${preview.count} book${preview.count === 1 ? "" : "s"} detected).`,
       };
@@ -768,6 +807,14 @@ export const actions: Actions = {
     const id = idSchema.safeParse(data.get("id"));
     const rawLabel = String(data.get("label") ?? "");
     const rawUrl = String(data.get("url") ?? "");
+    const hasFilterFields =
+      data.has("includeGenres") || data.has("excludeGenres");
+    const submittedFilters = hasFilterFields
+      ? sourceFiltersFromForm(data)
+      : null;
+    const confirmZeroMatch = ["1", "true"].includes(
+      formText(data, "confirmZeroMatch").toLowerCase(),
+    );
     if (!id.success) return fail(400, { message: "Invalid source." });
     const editState = { id: id.data, label: rawLabel, url: rawUrl };
     const label = z.string().trim().min(2).max(100).safeParse(rawLabel);
@@ -808,25 +855,53 @@ export const actions: Actions = {
             message: "A source with that URL already exists.",
             editSource: editState,
           });
-        const filters = current.filters ?? {
-          include_genres: [],
-          exclude_genres: [],
-        };
-        const preview = await engine<{ count: number; url?: string }>(
+        const filters =
+          submittedFilters ??
+          current.filters ?? {
+            include_genres: [],
+            exclude_genres: [],
+          };
+        const preview = await engine<{
+          count: number;
+          raw_count?: number;
+          untagged_count?: number;
+          url?: string;
+        }>(
           "/api/sources/preview",
           {
             method: "POST",
             body: JSON.stringify({ url: url.data, filters }),
           },
         );
-        if (preview.count === 0)
-          return fail(400, {
-            message:
-              filters.include_genres.length || filters.exclude_genres.length
-                ? "No books matched these filters."
-                : "No recognizable books were found at that URL.",
-            editSource: editState,
-          });
+        const rawCount =
+          typeof preview.raw_count === "number"
+            ? preview.raw_count
+            : preview.count;
+        const hasFilters = Boolean(
+          filters.include_genres.length || filters.exclude_genres.length,
+        );
+        if (preview.count === 0) {
+          if (hasFilters && rawCount > 0) {
+            if (!confirmZeroMatch) {
+              return fail(400, {
+                message: `0 of ${rawCount} book${rawCount === 1 ? "" : "s"} in this feed matched these filters. Confirm to save anyway (existing candidates will be kept).`,
+                editSource: editState,
+                editZeroMatchConfirm: {
+                  id: id.data,
+                  rawCount,
+                },
+              });
+            }
+          } else {
+            return fail(400, {
+              message:
+                hasFilters && typeof preview.raw_count !== "number"
+                  ? "No books matched these filters."
+                  : "No recognizable books were found at that URL.",
+              editSource: editState,
+            });
+          }
+        }
         const resolvedUrl =
           typeof preview.url === "string" && preview.url.trim()
             ? preview.url.trim()
@@ -843,15 +918,31 @@ export const actions: Actions = {
             message: "A source with that URL already exists.",
             editSource: editState,
           });
+        const updatePayload: {
+          name: string;
+          url: string;
+          filters?: SourceFilters;
+        } = { name: label.data, url: resolvedUrl };
+        if (submittedFilters) {
+          updatePayload.filters = submittedFilters;
+        }
         await engine(`/api/sources/${id.data}`, {
           method: "PUT",
-          body: JSON.stringify({ name: label.data, url: resolvedUrl }),
+          body: JSON.stringify(updatePayload),
         });
         const resolvedUrlChanged =
           resolvedComparable !== comparableSourceUrl(current.url);
         const provenanceNote = resolvedUrlChanged
           ? " Earlier books stay attributed to this source."
           : "";
+        if (preview.count === 0) {
+          return {
+            message:
+              current.enabled && resolvedUrlChanged
+                ? `Zero-match source update confirmed and saved; a fresh scan is queued (0 of ${rawCount} book${rawCount === 1 ? "" : "s"} matched).${provenanceNote}`
+                : `Zero-match source update confirmed and saved (0 of ${rawCount} book${rawCount === 1 ? "" : "s"} matched).${provenanceNote}`,
+          };
+        }
         return {
           message:
             current.enabled && resolvedUrlChanged
@@ -859,9 +950,15 @@ export const actions: Actions = {
               : `Source updated (${preview.count} book${preview.count === 1 ? "" : "s"} detected).${provenanceNote}`,
         };
       }
+      const nameOnlyPayload: { name: string; filters?: SourceFilters } = {
+        name: label.data,
+      };
+      if (submittedFilters) {
+        nameOnlyPayload.filters = submittedFilters;
+      }
       await engine(`/api/sources/${id.data}`, {
         method: "PUT",
-        body: JSON.stringify({ name: label.data }),
+        body: JSON.stringify(nameOnlyPayload),
       });
       return { message: "Source updated." };
     } catch (error) {
@@ -881,7 +978,9 @@ export const actions: Actions = {
     const submittedUrlRaw = formText(data, "url");
     const currentUrlRaw = formText(data, "currentUrl");
     const intent = formText(data, "intent") || "save";
-    const confirmZeroMatch = formText(data, "confirmZeroMatch") === "1";
+    const confirmZeroMatch = ["1", "true"].includes(
+      formText(data, "confirmZeroMatch").toLowerCase(),
+    );
 
     let targetUrl = "";
     let skipLivePreview = false;
