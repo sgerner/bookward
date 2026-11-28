@@ -26,8 +26,33 @@ class Embedder:
 class LocalHashingEmbedder(Embedder):
     name = "local"
     model = "hashing-768"
-    def __init__(self): self.vectorizer = HashingVectorizer(n_features=768, alternate_sign=False, norm="l2", ngram_range=(1, 2), stop_words="english")
-    async def embed(self, texts): return self.vectorizer.transform(texts).toarray().astype("float32").tolist()
+
+    def __init__(self):
+        self.vectorizer = HashingVectorizer(
+            n_features=768,
+            alternate_sign=False,
+            norm="l2",
+            ngram_range=(1, 2),
+            stop_words="english",
+        )
+
+    def _embed_sync(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), 32):
+            if start:
+                time.sleep(0)
+            batch = (
+                self.vectorizer.transform(texts[start : start + 32])
+                .toarray()
+                .astype("float32")
+            )
+            vectors.extend(row.tolist() for row in batch)
+        return vectors
+
+    async def embed(self, texts):
+        return await asyncio.to_thread(self._embed_sync, list(texts))
 
 class FastEmbedder(Embedder):
     name = "fastembed"

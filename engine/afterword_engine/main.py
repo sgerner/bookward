@@ -8,6 +8,7 @@ import hmac
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
 import weakref
@@ -3283,6 +3284,39 @@ _RATED_READ_VECTOR_CACHE_MAX_ENTRIES = 8
 # Bounded by entry count (8 LRU profiles/states); individual entries are not
 # size-capped and hold one frozen float64 vector per rated read in that profile.
 _RATED_READ_VECTOR_CACHE: OrderedDict[tuple[object, ...], tuple[np.ndarray, ...]] = OrderedDict()
+_RATED_READ_VECTOR_CACHE_LOCK = threading.Lock()
+_RATED_READ_VECTOR_INFLIGHT_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[object, ...], list[Any]]
+] = weakref.WeakKeyDictionary()
+
+
+@asynccontextmanager
+async def _rated_read_vector_inflight_guard(key: tuple[object, ...]):
+    loop = asyncio.get_running_loop()
+    with _RATED_READ_VECTOR_CACHE_LOCK:
+        per_loop = _RATED_READ_VECTOR_INFLIGHT_LOCKS.get(loop)
+        if per_loop is None:
+            per_loop = {}
+            _RATED_READ_VECTOR_INFLIGHT_LOCKS[loop] = per_loop
+        entry = per_loop.get(key)
+        if entry is None:
+            lock = asyncio.Lock()
+            per_loop[key] = [lock, 1]
+        else:
+            lock = entry[0]
+            entry[1] += 1
+    try:
+        async with lock:
+            yield
+    finally:
+        with _RATED_READ_VECTOR_CACHE_LOCK:
+            per_loop = _RATED_READ_VECTOR_INFLIGHT_LOCKS.get(loop)
+            if per_loop is not None:
+                entry = per_loop.get(key)
+                if entry is not None:
+                    entry[1] -= 1
+                    if entry[1] <= 0:
+                        per_loop.pop(key, None)
 
 
 def _rated_read_state_digest(rated_reads: Sequence[dict[str, Any]]) -> str:
@@ -3331,16 +3365,45 @@ def _read_embedding_cache_digest(connection, backend: str, model: str) -> str:
     return _format_read_embedding_digest(entries)
 
 
+def _compute_rated_read_cache_keys(
+    rated_reads: Sequence[dict[str, Any]],
+) -> tuple[tuple[str, str], str]:
+    tenant_key = (
+        current_profile_id() or "legacy",
+        str(profile_database_path().resolve()),
+    )
+    reads_state_key = _rated_read_state_digest(rated_reads)
+    return tenant_key, reads_state_key
+
+
+def _freeze_and_digest_rated_read_vectors(
+    computed: Sequence[Sequence[float]],
+    backend: str,
+    model: str,
+) -> tuple[tuple[np.ndarray, ...], str]:
+    frozen: list[np.ndarray] = []
+    for vector in computed:
+        arr = np.asarray(vector, dtype=np.float64).copy()
+        arr.setflags(write=False)
+        frozen.append(arr)
+    post_digest = _read_embedding_cache_digest(None, backend, model)
+    return tuple(frozen), post_digest
+
+
 async def _cached_rated_read_vectors(
     embedder,
     config: dict[str, Any],
     rated_reads: list[dict[str, Any]],
     embedding_cache_digest: str,
+    *,
+    precomputed_keys: tuple[tuple[str, str], str] | None = None,
 ) -> Sequence[Sequence[float]]:
-    tenant_key = (
-        current_profile_id() or "legacy",
-        str(profile_database_path().resolve()),
-    )
+    if precomputed_keys is None:
+        tenant_key, reads_state_key = await asyncio.to_thread(
+            _compute_rated_read_cache_keys, rated_reads
+        )
+    else:
+        tenant_key, reads_state_key = precomputed_keys
     embedder_base_key = (
         type(embedder).__qualname__,
         str(embedder.name),
@@ -3349,29 +3412,52 @@ async def _cached_rated_read_vectors(
         str(config.get("embedding_model") or ""),
         str(getattr(embedder, "url", None) or config.get("embedding_url") or ""),
     )
-    reads_state_key = _rated_read_state_digest(rated_reads)
     lookup_key = (tenant_key, (*embedder_base_key, embedding_cache_digest), reads_state_key)
-    cached = _RATED_READ_VECTOR_CACHE.get(lookup_key)
-    if cached is not None:
-        _RATED_READ_VECTOR_CACHE.move_to_end(lookup_key)
-        return cached
+    with _RATED_READ_VECTOR_CACHE_LOCK:
+        cached = _RATED_READ_VECTOR_CACHE.get(lookup_key)
+        if cached is not None:
+            _RATED_READ_VECTOR_CACHE.move_to_end(lookup_key)
+            return cached
 
-    computed = await cached_vectors(embedder, "read", rated_reads)
-    frozen: list[np.ndarray] = []
-    for vector in computed:
-        arr = np.asarray(vector, dtype=np.float64).copy()
-        arr.setflags(write=False)
-        frozen.append(arr)
-    stored = tuple(frozen)
-    post_digest = await asyncio.to_thread(
-        _read_embedding_cache_digest, None, embedder.name, embedder.model
-    )
-    store_key = (tenant_key, (*embedder_base_key, post_digest), reads_state_key)
-    _RATED_READ_VECTOR_CACHE[store_key] = stored
-    _RATED_READ_VECTOR_CACHE.move_to_end(store_key)
-    while len(_RATED_READ_VECTOR_CACHE) > _RATED_READ_VECTOR_CACHE_MAX_ENTRIES:
-        _RATED_READ_VECTOR_CACHE.popitem(last=False)
-    return stored
+    async with _rated_read_vector_inflight_guard((tenant_key, embedder_base_key, reads_state_key)):
+        with _RATED_READ_VECTOR_CACHE_LOCK:
+            cached = _RATED_READ_VECTOR_CACHE.get(lookup_key)
+            if cached is not None:
+                _RATED_READ_VECTOR_CACHE.move_to_end(lookup_key)
+                return cached
+            has_tenant_entry = any(
+                existing_key and existing_key[0] == tenant_key
+                for existing_key in _RATED_READ_VECTOR_CACHE
+            )
+        if has_tenant_entry:
+            refreshed_digest = await asyncio.to_thread(
+                _read_embedding_cache_digest, None, embedder.name, embedder.model
+            )
+            refreshed_key = (
+                tenant_key,
+                (*embedder_base_key, refreshed_digest),
+                reads_state_key,
+            )
+            with _RATED_READ_VECTOR_CACHE_LOCK:
+                cached = _RATED_READ_VECTOR_CACHE.get(refreshed_key)
+                if cached is not None:
+                    _RATED_READ_VECTOR_CACHE.move_to_end(refreshed_key)
+                    return cached
+
+        computed = await cached_vectors(embedder, "read", rated_reads)
+        stored, post_digest = await asyncio.to_thread(
+            _freeze_and_digest_rated_read_vectors,
+            computed,
+            embedder.name,
+            embedder.model,
+        )
+        store_key = (tenant_key, (*embedder_base_key, post_digest), reads_state_key)
+        with _RATED_READ_VECTOR_CACHE_LOCK:
+            _RATED_READ_VECTOR_CACHE[store_key] = stored
+            _RATED_READ_VECTOR_CACHE.move_to_end(store_key)
+            while len(_RATED_READ_VECTOR_CACHE) > _RATED_READ_VECTOR_CACHE_MAX_ENTRIES:
+                _RATED_READ_VECTOR_CACHE.popitem(last=False)
+        return stored
 
 
 def _load_reading_history_rater_inputs(
@@ -3437,32 +3523,26 @@ def _load_reading_history_score_inputs(
     return items, existing_candidates, config, rated_reads, read_embedding_rows
 
 
-@app.get("/api/reading-history/scores")
-async def reading_history_scores(
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(
-        default=READING_HISTORY_SCORE_MAX_LIMIT,
-        ge=1,
-        le=READING_HISTORY_SCORE_MAX_LIMIT,
-    ),
+def _prepare_reading_history_scoring_context(
+    items: list[dict[str, Any]],
+    existing_candidates: list[dict[str, Any]],
+    config: dict[str, Any],
+    rated_reads: list[dict[str, Any]],
+    read_embedding_rows: list[dict[str, Any]],
 ):
-    """Rank a bounded slice of read books against the current reading profile."""
-    (
-        items,
-        existing_candidates,
-        config,
-        rated_reads,
-        read_embedding_rows,
-    ) = await asyncio.to_thread(_load_reading_history_score_inputs, offset, limit)
-    if not items:
-        return []
     candidates_by_identity = {}
     for candidate in existing_candidates:
-        key = (str(candidate["title"]).strip().casefold(), str(candidate["author"]).strip().casefold())
+        key = (
+            str(candidate["title"]).strip().casefold(),
+            str(candidate["author"]).strip().casefold(),
+        )
         candidates_by_identity.setdefault(key, candidate)
     virtual_candidates = []
     for item in items:
-        key = (str(item["title"]).strip().casefold(), str(item["author"]).strip().casefold())
+        key = (
+            str(item["title"]).strip().casefold(),
+            str(item["author"]).strip().casefold(),
+        )
         matched = candidates_by_identity.get(key)
         virtual = {
             "id": -int(item["id"]),
@@ -3482,48 +3562,110 @@ async def reading_history_scores(
             virtual["source_name"] = matched.get("source_name") or ""
         virtual_candidates.append(virtual)
 
+    embedder = get_embedder(
+        config.get("embedding_backend"),
+        config.get("embedding_model"),
+        config.get("embedding_url"),
+        config.get("embedding_api_key"),
+    )
+    embedding_cache_digest = _format_read_embedding_digest(
+        [
+            entry
+            for entry in read_embedding_rows
+            if entry["backend"] == embedder.name and entry["model"] == embedder.model
+        ]
+    )
+    precomputed_keys = _compute_rated_read_cache_keys(rated_reads)
+    return virtual_candidates, embedder, embedding_cache_digest, precomputed_keys
+
+
+def _rank_and_format_reading_history_scores(
+    items: list[dict[str, Any]],
+    rated_reads: list[dict[str, Any]],
+    read_vectors: Sequence[Sequence[float]],
+    virtual_candidates: list[dict[str, Any]],
+    candidate_vectors: Sequence[Sequence[float]],
+) -> list[dict[str, Any]]:
+    ranked = rank_candidates(
+        rated_reads,
+        read_vectors,
+        virtual_candidates,
+        candidate_vectors,
+        exclude_candidate_identity=True,
+    )
+    ranked_by_id = {int(item["id"]): item for item in ranked}
+    return [
+        {
+            "id": int(item["id"]),
+            "algorithm_score": ranked_by_id.get(-int(item["id"]), {}).get("score", 50.0),
+            "algorithm_explanation": ranked_by_id.get(-int(item["id"]), {}).get(
+                "explanation", []
+            ),
+            "metadata_confidence": ranked_by_id.get(-int(item["id"]), {}).get(
+                "metadata_confidence", 1.0
+            ),
+        }
+        for item in items
+    ]
+
+
+@app.get("/api/reading-history/scores")
+async def reading_history_scores(
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(
+        default=READING_HISTORY_SCORE_MAX_LIMIT,
+        ge=1,
+        le=READING_HISTORY_SCORE_MAX_LIMIT,
+    ),
+):
+    """Rank a bounded slice of read books against the current reading profile."""
+    (
+        items,
+        existing_candidates,
+        config,
+        rated_reads,
+        read_embedding_rows,
+    ) = await asyncio.to_thread(_load_reading_history_score_inputs, offset, limit)
+    if not items:
+        return []
+
     try:
-        embedder = get_embedder(
-            config.get("embedding_backend"),
-            config.get("embedding_model"),
-            config.get("embedding_url"),
-            config.get("embedding_api_key"),
-        )
-        embedding_cache_digest = _format_read_embedding_digest(
-            [
-                entry
-                for entry in read_embedding_rows
-                if entry["backend"] == embedder.name and entry["model"] == embedder.model
-            ]
+        (
+            virtual_candidates,
+            embedder,
+            embedding_cache_digest,
+            precomputed_keys,
+        ) = await asyncio.to_thread(
+            _prepare_reading_history_scoring_context,
+            items,
+            existing_candidates,
+            config,
+            rated_reads,
+            read_embedding_rows,
         )
         read_vectors = await _cached_rated_read_vectors(
-            embedder, config, rated_reads, embedding_cache_digest
+            embedder,
+            config,
+            rated_reads,
+            embedding_cache_digest,
+            precomputed_keys=precomputed_keys,
         )
+        expected_dimensions = await asyncio.to_thread(_vector_dimensions, read_vectors)
         candidate_vectors = await cached_vectors(
             embedder,
             "read_candidate",
             virtual_candidates,
             persist=False,
-            expected_dimensions=_vector_dimensions(read_vectors),
+            expected_dimensions=expected_dimensions,
         )
-        ranked = await asyncio.to_thread(
-            rank_candidates,
+        return await asyncio.to_thread(
+            _rank_and_format_reading_history_scores,
+            items,
             rated_reads,
             read_vectors,
             virtual_candidates,
             candidate_vectors,
-            exclude_candidate_identity=True,
         )
-        ranked_by_id = {int(item["id"]): item for item in ranked}
-        return [
-            {
-                "id": int(item["id"]),
-                "algorithm_score": ranked_by_id.get(-int(item["id"]), {}).get("score", 50.0),
-                "algorithm_explanation": ranked_by_id.get(-int(item["id"]), {}).get("explanation", []),
-                "metadata_confidence": ranked_by_id.get(-int(item["id"]), {}).get("metadata_confidence", 1.0),
-            }
-            for item in items
-        ]
     except RestoreEpochError:
         raise
     except Exception:

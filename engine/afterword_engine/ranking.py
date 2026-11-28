@@ -1,6 +1,8 @@
 """Pure, bounded recommendation ranking from read and candidate embeddings."""
 
 import re
+import threading
+import time
 from collections.abc import Sequence
 from typing import Any
 
@@ -165,7 +167,27 @@ def normalized_vector_matrix(vectors: Sequence[Sequence[float]], dimensions: int
         return np.empty((0, dimensions or 0), dtype=np.float32)
     try:
         with np.errstate(over="ignore", invalid="ignore"):
-            matrix = np.asarray(vectors, dtype=np.float64)
+            if isinstance(vectors, np.ndarray) or len(vectors) <= 128:
+                matrix = np.asarray(vectors, dtype=np.float64)
+            else:
+                chunks = []
+                expected_cols: int | None = None
+                in_worker = threading.current_thread() is not threading.main_thread()
+                for start in range(0, len(vectors), 128):
+                    if in_worker and start:
+                        time.sleep(0)
+                    chunk = np.asarray(vectors[start : start + 128], dtype=np.float64)
+                    if chunk.ndim != 2 or not chunk.shape[1]:
+                        chunks = []
+                        matrix = np.empty((0, 0), dtype=np.float64)
+                        break
+                    if expected_cols is None:
+                        expected_cols = int(chunk.shape[1])
+                    elif chunk.shape[1] != expected_cols:
+                        raise ValueError("embedding vectors must contain numeric rows")
+                    chunks.append(chunk)
+                if chunks:
+                    matrix = np.vstack(chunks)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("embedding vectors must contain numeric rows") from exc
     if matrix.ndim != 2 or not matrix.shape[1]:
@@ -217,6 +239,68 @@ def _metadata_confidence(candidate: dict[str, Any]) -> float:
     )
 
 
+_UNSET = object()
+
+
+def _deduplicated_rated_history(
+    reads: Sequence[dict[str, Any]],
+    read_matrix: np.ndarray,
+) -> list[tuple[dict[str, Any], np.ndarray]]:
+    unique: dict[str, tuple[dict[str, Any], np.ndarray]] = {}
+    for read, vector in zip(reads, read_matrix):
+        if not 1 <= float(read.get("rating") or 0) <= 5:
+            continue
+        identity = book_identity(read.get("title", ""), read.get("author", ""))
+        read_id = read.get("id", 0)
+        previous = unique.get(identity)
+        if previous is None or read_id < previous[0].get("id", 0):
+            unique[identity] = (read, vector)
+    # Ignore unrated/out-of-range values and resolve similarity ties by read id.
+    return sorted(unique.values(), key=lambda pair: pair[0].get("id", 0))
+
+
+def calibrate_publication_era(
+    reads: Sequence[dict[str, Any]],
+    read_vectors: Sequence[Sequence[float]],
+    candidates: Sequence[dict[str, Any]],
+    *,
+    exclude_candidate_identity: bool = False,
+    publication_era: bool = True,
+):
+    """Fit the optional publication-era signal for a candidate ranking pass."""
+    if len(reads) != len(read_vectors):
+        raise ValueError("items and embedding vectors must have equal lengths")
+    if (
+        not candidates
+        or not publication_era
+        or exclude_candidate_identity
+        or not any(item.get("first_publication_year") is not None for item in candidates)
+    ):
+        return None
+    read_matrix = normalized_vector_matrix(read_vectors)
+    history = _deduplicated_rated_history(reads, read_matrix)
+    from .publication_era_signal import fit_publication_era_signal
+
+    def baseline_score(history_rows, history_vectors, query_rows, query_vectors):
+        return [
+            item["score"]
+            for item in rank_candidates(
+                history_rows,
+                history_vectors,
+                query_rows,
+                query_vectors,
+                exclude_candidate_identity=True,
+                publication_era=False,
+            )
+        ]
+
+    return fit_publication_era_signal(
+        [item for item, _ in history],
+        [vector for _, vector in history],
+        baseline_score,
+    )
+
+
 def rank_candidates(
     reads: Sequence[dict[str, Any]],
     read_vectors: Sequence[Sequence[float]],
@@ -225,6 +309,7 @@ def rank_candidates(
     *,
     exclude_candidate_identity: bool = False,
     publication_era: bool = True,
+    era_fit: Any = _UNSET,
 ) -> list[dict[str, Any]]:
     """Rank candidates using positive/negative neighborhoods and author affinity.
 
@@ -241,17 +326,7 @@ def rank_candidates(
     read_matrix = normalized_vector_matrix(read_vectors)
     dimensions = read_matrix.shape[1]
     candidate_matrix = normalized_vector_matrix(candidate_vectors, dimensions or None)
-    unique: dict[str, tuple[dict[str, Any], np.ndarray]] = {}
-    for read, vector in zip(reads, read_matrix):
-        if not 1 <= float(read.get("rating") or 0) <= 5:
-            continue
-        identity = book_identity(read.get("title", ""), read.get("author", ""))
-        read_id = read.get("id", 0)
-        previous = unique.get(identity)
-        if previous is None or read_id < previous[0].get("id", 0):
-            unique[identity] = (read, vector)
-    # Ignore unrated/out-of-range values and resolve similarity ties by read id.
-    history = sorted(unique.values(), key=lambda pair: pair[0].get("id", 0))
+    history = _deduplicated_rated_history(reads, read_matrix)
     positives = [(item, vector) for item, vector in history if float(item.get("rating") or 0) >= 4]
     negatives = [(item, vector) for item, vector in history if 0 < float(item.get("rating") or 0) <= 2]
     all_ratings = history
@@ -287,26 +362,28 @@ def rank_candidates(
         author_history_indices.setdefault(
             book_identity("", item.get("author", "")), []
         ).append(index)
-    era_fit = None
     # History diagnostics deliberately omit this fitted feature: fitting its
     # gates with the target's own rating would leak the leave-one-out label.
     # Prediction validation inside the era model also uses the baseline only.
-    if publication_era and not exclude_candidate_identity and any(
-        item.get("first_publication_year") is not None for item in candidates
-    ):
-        from .publication_era_signal import fit_publication_era_signal
+    if era_fit is _UNSET:
+        if publication_era and not exclude_candidate_identity and any(
+            item.get("first_publication_year") is not None for item in candidates
+        ):
+            from .publication_era_signal import fit_publication_era_signal
 
-        def baseline_score(history_rows, history_vectors, query_rows, query_vectors):
-            return [item["score"] for item in rank_candidates(
-                history_rows, history_vectors, query_rows, query_vectors,
-                exclude_candidate_identity=True, publication_era=False,
-            )]
+            def baseline_score(history_rows, history_vectors, query_rows, query_vectors):
+                return [item["score"] for item in rank_candidates(
+                    history_rows, history_vectors, query_rows, query_vectors,
+                    exclude_candidate_identity=True, publication_era=False,
+                )]
 
-        era_fit = fit_publication_era_signal(
-            [item for item, _ in history],
-            [vector for _, vector in history],
-            baseline_score,
-        )
+            era_fit = fit_publication_era_signal(
+                [item for item, _ in history],
+                [vector for _, vector in history],
+                baseline_score,
+            )
+        else:
+            era_fit = None
     results: list[dict[str, Any]] = []
     for start in range(0, len(candidates), _BATCH_SIZE):
         batch = candidates[start : start + _BATCH_SIZE]

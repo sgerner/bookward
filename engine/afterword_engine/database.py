@@ -2335,6 +2335,65 @@ def bind_request_restore_epoch(path: str | Path | None = None):
         yield binding
 
 
+def verify_restore_fence(
+    path: str | Path | None = None, *, for_write: bool = False
+) -> None:
+    resolved_path = Path(path) if path is not None else profile_database_path()
+    if database_lock(resolved_path).is_deleted:
+        raise ProfileDeletedError("Profile has been deleted")
+    binding = active_restore_epoch_binding(resolved_path)
+    if binding is None:
+        return
+    if (
+        (for_write or binding.epoch is not None)
+        and binding.generation is not None
+        and profile_restore_generation(resolved_path) != binding.generation
+    ):
+        actual_epoch = recorded_restore_epoch(resolved_path)
+        raise RestoreEpochError(
+            f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
+        )
+    if binding.epoch is not None:
+        recorded = recorded_restore_epoch(resolved_path)
+        if recorded > binding.epoch:
+            raise RestoreEpochError(
+                f"Profile restore epoch changed ({binding.epoch} -> {recorded})"
+            )
+
+
+def verify_connection_restore_fence(
+    con: sqlite3.Connection,
+    path: str | Path | None = None,
+    *,
+    for_write: bool = False,
+) -> None:
+    resolved_path = Path(path) if path is not None else profile_database_path()
+    if database_lock(resolved_path).is_deleted:
+        raise ProfileDeletedError("Profile has been deleted")
+    binding = active_restore_epoch_binding(resolved_path)
+    if binding is None:
+        return
+    actual_epoch = read_restore_epoch(con)
+    if (
+        (for_write or binding.epoch is not None)
+        and binding.generation is not None
+        and profile_restore_generation(resolved_path) != binding.generation
+    ):
+        raise RestoreEpochError(
+            f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
+        )
+    if binding.epoch is not None and actual_epoch != binding.epoch:
+        raise RestoreEpochError(
+            f"Profile restore epoch changed ({binding.epoch} -> {actual_epoch})"
+        )
+    if (
+        for_write
+        or binding.generation is None
+        or profile_restore_generation(resolved_path) == binding.generation
+    ):
+        binding.epoch = actual_epoch
+
+
 def fenced_async(fn):
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
