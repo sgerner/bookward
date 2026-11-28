@@ -7,7 +7,7 @@ the Settings screen when a user needs to identify a token later.
 
 import hashlib
 import secrets
-from .secrets import auth_registry_key
+from .secrets import auth_registry_key, fallback_auth_registry_keys
 
 
 TOKEN_PREFIX = "bkw_"
@@ -22,15 +22,25 @@ def generate_api_token() -> str:
     return TOKEN_PREFIX + secrets.token_urlsafe(32)
 
 
-def hash_api_token(token: str) -> str:
+def hash_api_token(token: str, *, key: bytes | None = None) -> str:
     """Derive a slow, installation-bound digest without retaining the token."""
 
+    signing_key = auth_registry_key() if key is None else key
     return hashlib.pbkdf2_hmac(
         "sha256",
         token.encode("utf-8"),
-        TOKEN_HASH_SALT + auth_registry_key(),
+        TOKEN_HASH_SALT + signing_key,
         TOKEN_HASH_ITERATIONS,
     ).hex()
+
+
+def fallback_api_token_hashes(token: str) -> tuple[str, ...]:
+    """Derive compatibility PBKDF2 digests from pre-isolation installation keys."""
+
+    return tuple(
+        hash_api_token(token, key=candidate_key)
+        for candidate_key in fallback_auth_registry_keys()
+    )
 
 
 def legacy_hash_api_token(token: str) -> str:

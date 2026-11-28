@@ -29,13 +29,14 @@ from cryptography.hazmat.primitives.hmac import HMAC
 from .api_tokens import (
     TOKEN_MAX_LENGTH,
     TOKEN_PREFIX,
+    fallback_api_token_hashes,
     generate_api_token,
     hash_api_token,
     legacy_hash_api_token,
     token_prefix,
 )
 from .config import settings
-from .secrets import auth_registry_key
+from .secrets import auth_registry_key, fallback_auth_registry_keys
 
 LOGGER = logging.getLogger(__name__)
 SESSION_IDLE_HOURS = 24
@@ -1709,12 +1710,24 @@ def authenticate_api_token(token: str):
                 )
             invalidate_auth_caches(cache_key=cache_key)
             legacy_candidate = legacy_hash_api_token(token)
-            if con.execute(_ACTIVE_TOKEN_QUERY, (legacy_candidate,)).fetchone() is None:
+            has_legacy = (
+                con.execute(_ACTIVE_TOKEN_QUERY, (legacy_candidate,)).fetchone()
+                is not None
+            )
+            has_prefix_for_fallback = bool(fallback_auth_registry_keys()) and (
+                con.execute(
+                    "SELECT 1 FROM api_tokens WHERE token_prefix=? AND revoked_at IS NULL LIMIT 1",
+                    (token_prefix(token),),
+                ).fetchone()
+                is not None
+            )
+            if not has_legacy and not has_prefix_for_fallback:
                 return None
             current_hash = None
 
     current_hash = hash_api_token(token)
     legacy_hash = legacy_hash_api_token(token)
+    should_check_fallback = False
 
     with auth_connect() as con:
         found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
@@ -1728,6 +1741,42 @@ def authenticate_api_token(token: str):
             else:
                 # A concurrent legacy upgrade may have committed between the two
                 # lookups, so look for the upgraded hash once more before failing.
+                found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
+                if found is None:
+                    should_check_fallback = bool(fallback_auth_registry_keys()) and (
+                        con.execute(
+                            "SELECT 1 FROM api_tokens WHERE token_prefix=? AND revoked_at IS NULL LIMIT 1",
+                            (token_prefix(token),),
+                        ).fetchone()
+                        is not None
+                    )
+                    if not should_check_fallback:
+                        return None
+        if found is not None:
+            return _complete_api_token_auth(
+                con,
+                found=found,
+                cache_key=cache_key,
+                resolved_hash=current_hash,
+                expected_hash=expected_hash,
+                needs_upgrade=needs_upgrade,
+            )
+
+    fallback_hashes = fallback_api_token_hashes(token)
+    if not fallback_hashes:
+        return None
+    with auth_connect() as con:
+        found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
+        expected_hash = current_hash
+        needs_upgrade = False
+        if found is None:
+            for candidate_hash in fallback_hashes:
+                found = con.execute(_ACTIVE_TOKEN_QUERY, (candidate_hash,)).fetchone()
+                if found is not None:
+                    expected_hash = candidate_hash
+                    needs_upgrade = candidate_hash != current_hash
+                    break
+            if found is None:
                 found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
                 if found is None:
                     return None

@@ -52,6 +52,7 @@ from .backups import (
     backup_status,
     clear_interrupted_restore_journal,
     compact_database,
+    create_auth_backup,
     create_backup,
     has_pending_auth_backup_scrubs,
     has_restore_journal,
@@ -93,7 +94,7 @@ from .security import safe_error_message, validate_public_url, validate_service_
 from .jobs import enqueue_job, worker_loop
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, _vector_dimensions
 from .ranking import normalize_explanation_items, rank_candidates
-from .secrets import auth_registry_key, installation_key_path, seal, unseal
+from .secrets import auth_registry_key, auth_registry_key_path, installation_key_path, seal, unseal
 from .librarr import (
     StreamingUnsupportedError,
     download as librarr_download,
@@ -1253,8 +1254,6 @@ async def lifespan(app):
         identity_store.recover_incomplete_account_erasures()
     except Exception:
         LOGGER.warning("Could not complete interrupted account erasures during startup")
-    if not has_restore_journal("legacy") or installation_key_path().is_file():
-        auth_registry_key()
     ready_profiles: set[str] = set()
     legacy_active = "legacy" in identity_store.profile_ids()
     if has_pending_auth_backup_scrubs():
@@ -1268,10 +1267,17 @@ async def lifespan(app):
                 recover_interrupted_restore()
                 initialize(seed_demo=True)
                 legacy_tokens = rows("SELECT id,name,token_prefix,token_hash,created_at,last_used_at,revoked_at FROM api_tokens")
+            auth_registry_key()
             identity_store.migrate_legacy_api_tokens(legacy_tokens)
             ready_profiles.add("legacy")
         except Exception:
             LOGGER.exception("Could not initialize profile legacy during startup")
+    if (
+        not has_restore_journal("legacy")
+        or auth_registry_key_path().is_file()
+        or installation_key_path().is_file()
+    ):
+        auth_registry_key()
     for profile_id in identity_store.profile_ids():
         if profile_id != "legacy":
             try:
@@ -2125,6 +2131,16 @@ def get_backup_status():
 def get_identity_backup_status(request: Request):
     _require_admin(request)
     return identity_backup_status()
+
+
+@app.post("/admin/auth-backups/create")
+def make_identity_backup(request: Request):
+    _require_admin(request)
+    try:
+        created = create_auth_backup()
+    except BackupError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"backup": created, "status": identity_backup_status()}
 
 
 @app.post("/api/backups/create")

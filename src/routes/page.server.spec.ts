@@ -2915,4 +2915,53 @@ describe("page actions", () => {
       "http://127.0.0.1:8000/api/sources/default/toggle",
     );
   });
+
+  it("formats createBackup timestamps for humans and notes registry preservation on restoreBackup", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            backup: {
+              id: "bookward-20261128T201500Z-1234abcd",
+              created_at: "2026-11-28T20:15:00+00:00",
+              size_bytes: 524288,
+              trigger: "manual",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            restored_backup: "bookward-20261128T201500Z-1234abcd",
+            safety_backup: {
+              id: "bookward-20261128T201600Z-5678ef01",
+              trigger: "safety",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const created = (await actions.createBackup!({} as never)) as {
+      message: string;
+    };
+    expect(created.message).toBe("Backup created (Nov 28, 2026, 8:15 PM UTC).");
+    expect(created.message).not.toContain("2026-11-28T20:15:00");
+
+    const restoreBody = new FormData();
+    restoreBody.set("backupId", "bookward-20261128T201500Z-1234abcd");
+    restoreBody.set("confirm", "RESTORE");
+    const restored = (await actions.restoreBackup!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: restoreBody,
+      }),
+    } as never)) as { message: string };
+    expect(restored.message).toContain("safety snapshot");
+    expect(restored.message).toContain("accounts, sessions, and API tokens");
+  });
 });

@@ -15,6 +15,16 @@ type SourceFilters = {
   exclude_genres: string[];
 };
 
+type BackupSnapshot = {
+  id: string;
+  created_at: string;
+  size_bytes: number;
+  trigger?: "scheduled" | "manual" | "safety" | "unknown" | string | null;
+  reads_count?: number | null;
+  shortlist_count?: number | null;
+  sources_count?: number | null;
+};
+
 type BackupStatus = {
   enabled: boolean;
   interval_hours: number;
@@ -22,7 +32,7 @@ type BackupStatus = {
   last_success_at: string | null;
   last_error: string | null;
   next_backup_at: string | null;
-  backups: Array<{ id: string; created_at: string; size_bytes: number }>;
+  backups: Array<BackupSnapshot>;
   retention_enabled?: boolean;
   evidence_rotation_enabled?: boolean;
   database_size_bytes?: number;
@@ -456,6 +466,18 @@ async function handleCsvImport(request: Request) {
     return fail(engineStatus(error), { message: message(error) });
   }
 }
+const backupNoticeFormatter = new Intl.DateTimeFormat("en", {
+  dateStyle: "medium",
+  timeStyle: "short",
+  timeZone: "UTC",
+});
+
+function formatBackupNoticeTimestamp(value: string): string {
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.valueOf())) return "just now";
+  return `${backupNoticeFormatter.format(parsed)} UTC`;
+}
+
 export const actions: Actions = {
   createBackup: async () => {
     try {
@@ -464,7 +486,9 @@ export const actions: Actions = {
         { method: "POST", body: "{}" },
         10 * 60_000,
       );
-      return { message: `Backup created at ${result.backup.created_at}.` };
+      return {
+        message: `Backup created (${formatBackupNoticeTimestamp(result.backup.created_at)}).`,
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -548,7 +572,10 @@ export const actions: Actions = {
         method: "POST",
         body: "{}",
       }, 10 * 60_000);
-      return { message: "Database restored. A safety backup of the previous database was created first." };
+      return {
+        message:
+          "Database restored. A pre-restore safety snapshot was saved separately; accounts, sessions, and API tokens remain active.",
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }

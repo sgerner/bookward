@@ -512,4 +512,44 @@ describe('admin page load and actions', () => {
 			message: 'Unlocked SSO Reader (3 failed sign-in attempts cleared).'
 		});
 	});
+
+	it('creates manual account-registry backups and scopes failures to createAuthBackup', async () => {
+		engine.mockResolvedValueOnce({
+			backup: {
+				id: 'bookward-auth-20261128T220000Z-a1b2c3d4',
+				created_at: '2026-11-28T22:00:00+00:00',
+				size_bytes: 32768
+			},
+			status: {
+				enabled: true,
+				interval_hours: 24,
+				backups: []
+			}
+		});
+
+		const created = await actions.createAuthBackup!({} as never);
+		expect(engine).toHaveBeenCalledWith(
+			'/admin/auth-backups/create',
+			{ method: 'POST', body: '{}' },
+			10 * 60_000
+		);
+		expect(created).toEqual({
+			formId: 'createAuthBackup',
+			backupId: 'bookward-auth-20261128T220000Z-a1b2c3d4',
+			message: 'Account registry snapshot bookward-auth-20261128T220000Z-a1b2c3d4 created.'
+		});
+
+		engine.mockRejectedValueOnce(
+			new EngineError('Account registry backup is waiting for a pending erasure scrub.', 400)
+		);
+		const failed = await actions.createAuthBackup!({} as never);
+		expect(failed).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'createAuthBackup',
+				error: true,
+				message: 'Account registry backup is waiting for a pending erasure scrub.'
+			}
+		});
+	});
 });

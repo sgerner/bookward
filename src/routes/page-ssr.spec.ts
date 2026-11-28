@@ -139,4 +139,112 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain("Your shortlist.");
     expect(body).toContain('aria-label="Search shortlist"');
   });
+
+  it("renders Settings backup origin badges, manifest item counts, human timestamps, registry-scope note, and preserves all 10 Settings cards in order", () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const data = createPageData();
+    data.backupStatus = {
+      enabled: true,
+      interval_hours: 24,
+      retention_count: 7,
+      last_success_at: "2026-11-28T15:45:00+00:00",
+      last_error: null,
+      next_backup_at: "2026-11-29T15:45:00+00:00",
+      backups: [
+        {
+          id: "bookward-20261128T160000Z-aaaa1111",
+          created_at: "2026-11-28T16:00:00+00:00",
+          size_bytes: 524288,
+          trigger: "safety",
+          reads_count: 14,
+          shortlist_count: 5,
+          sources_count: 3,
+        },
+        {
+          id: "bookward-20261128T154500Z-bbbb2222",
+          created_at: "2026-11-28T15:45:00+00:00",
+          size_bytes: 512000,
+          trigger: "manual",
+          reads_count: 12,
+          shortlist_count: 4,
+          sources_count: 1,
+        },
+        {
+          id: "bookward-20261127T154500Z-cccc3333",
+          created_at: "2026-11-27T15:45:00+00:00",
+          size_bytes: 491520,
+          trigger: "scheduled",
+          reads_count: 1,
+          shortlist_count: 0,
+          sources_count: 2,
+        },
+        {
+          id: "bookward-20251201T000000Z-dddd4444",
+          created_at: "2025-12-01T00:00:00+00:00",
+          size_bytes: 409600,
+          trigger: "unknown",
+          reads_count: null,
+          shortlist_count: null,
+          sources_count: null,
+        },
+      ],
+    } as never;
+
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain("Nov 28, 2026, 3:45 PM UTC");
+    expect(body).toContain("Nov 28, 2026, 4:00 PM UTC");
+    expect(body).toContain("Pre-restore safety");
+    expect(body).toContain("Manual");
+    expect(body).toContain("Scheduled");
+    expect(body).toContain("Saved snapshot");
+    expect(body).toContain("14 reads · 5 shortlisted · 3 sources");
+    expect(body).toContain("12 reads · 4 shortlisted · 1 source");
+    expect(body).toContain("1 read · 0 shortlisted · 2 sources");
+    expect(body).toContain("central account registry");
+    expect(body).toContain("bkw_");
+
+    const expectedHeadings = [
+      "Backup &amp; recovery",
+      "Goodreads RSS",
+      "CSV library export",
+      "Librarr",
+      "Embedding provider",
+      "Google Books API",
+      "Catalog audit",
+      "LLM reranker",
+      "API access",
+      "Weekly digest",
+    ];
+    let previousIndex = -1;
+    for (const heading of expectedHeadings) {
+      const idx = body.indexOf(heading);
+      expect(idx).toBeGreaterThan(previousIndex);
+      previousIndex = idx;
+    }
+  });
+
+  it("resets readingHistory, readingHistoryState, score state, and paged lists after a restore-backup action", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const source = readFileSync(resolve(process.cwd(), "src/routes/+page.svelte"), "utf8");
+
+    expect(source).toContain('use:enhance={setPending("restore-backup")}');
+    expect(source).toMatch(
+      /if\s*\(\s*succeeded\s*&&\s*\(key\s*===\s*"sync"\s*\|\|\s*key\s*===\s*"restore-backup"\)\s*\)\s*\{\s*resetClientPagination\(\);/s,
+    );
+    expect(source).toMatch(
+      /key\s*===\s*"restore-backup"\)\s*\)\s*\{\s*resetReadingHistory\(\);/s,
+    );
+    expect(source).toMatch(
+      /function resetReadingHistory\(\)\s*\{[\s\S]*?readingHistory\s*=\s*\[\];[\s\S]*?readingHistoryState\s*=\s*"idle";[\s\S]*?readingHistoryScoreState\s*=\s*"idle";/,
+    );
+  });
 });
