@@ -223,6 +223,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 			const origin = event.request.headers.get('origin');
 			const fetchSite = event.request.headers.get('sec-fetch-site');
 			if ((origin && origin !== event.url.origin) || (!origin && fetchSite !== 'same-origin')) {
+				if (oidcIntent === 'link') throw redirect(303, '/account?link_error=1');
 				return withSecurityHeaders(new Response(ORIGIN_ERROR_DETAIL, { status: 403 }));
 			}
 		}
@@ -273,6 +274,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 				return jsonError(503, ENGINE_UNAVAILABLE_MESSAGE);
 			}
 			if (sessionBoundOidcStart) {
+				if (oidcIntent === 'link') throw redirect(303, '/account?link_error=1');
 				return withSecurityHeaders(new Response(ENGINE_UNAVAILABLE_MESSAGE, { status: 503, headers: { 'cache-control': 'no-store' } }));
 			}
 			event.locals.engineUnavailable = true;
@@ -296,6 +298,9 @@ export const handle: Handle = async ({ event, resolve }) => {
 				throw cause;
 			}
 			if (!expected || expected !== user.profile_id) {
+				if (oidcIntent === 'link') {
+					throw redirect(303, '/account?stale_profile=1');
+				}
 				if (mutation && isUnhydratedFormPost(event.request, path)) {
 					return htmlError(409, 'Profile changed', STALE_PROFILE_DETAIL, 'Reload Bookward', '/');
 				}

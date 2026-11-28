@@ -9,6 +9,7 @@ vi.mock('#lib/server/engine.js', () => ({
 	engine,
 }));
 
+import { EngineError } from '#lib/server/engine.js';
 import { GET } from './+server';
 
 describe('OIDC login start route', () => {
@@ -71,5 +72,44 @@ describe('OIDC login start route', () => {
 			url: new URL('https://bookward.test/auth/oidc/start?intent=login&next=%2Faccount'),
 			cookies: { set: vi.fn(), delete: vi.fn() },
 		} as never)).rejects.toMatchObject({ status: 303, location: '/login?error=sso&next=%2Faccount' });
+	});
+
+	it('redirects intent=link 401 to /account?reauth=1 and non-401 or invalid URLs to /account?link_error=1', async () => {
+		const cookies = { set: vi.fn(), delete: vi.fn() };
+
+		engine.mockRejectedValueOnce(
+			Object.assign(new EngineError('Fresh sign-in required', 401), { status: 401 })
+		);
+		await expect(
+			GET({
+				url: new URL('https://bookward.test/auth/oidc/start?intent=link'),
+				cookies,
+			} as never)
+		).rejects.toMatchObject({ status: 303, location: '/account?reauth=1' });
+
+		for (const upstreamError of [
+			Object.assign(new EngineError('Engine unavailable', 503), { status: 503 }),
+			new EngineError('Provider metadata error', 500),
+			new Error('Unexpected failure'),
+		]) {
+			engine.mockRejectedValueOnce(upstreamError);
+			await expect(
+				GET({
+					url: new URL('https://bookward.test/auth/oidc/start?intent=link'),
+					cookies,
+				} as never)
+			).rejects.toMatchObject({ status: 303, location: '/account?link_error=1' });
+		}
+
+		for (const badUrl of ['http://auth.example/authorize', 'not-a-valid-url']) {
+			engine.mockResolvedValueOnce({ authorization_url: badUrl, csrf: 'csrf-value' });
+			await expect(
+				GET({
+					url: new URL('https://bookward.test/auth/oidc/start?intent=link'),
+					cookies,
+				} as never)
+			).rejects.toMatchObject({ status: 303, location: '/account?link_error=1' });
+		}
+		expect(cookies.set).not.toHaveBeenCalled();
 	});
 });

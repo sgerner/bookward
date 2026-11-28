@@ -14,6 +14,8 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
 	const rawIntent = url.searchParams.get('intent');
 	const intent = rawIntent === 'link' || rawIntent === 'enroll' ? rawIntent : 'login';
 	const next = intent === 'login' ? safeNext(url.searchParams.get('next')) : '/';
+	const accountErrorLocation =
+		intent === 'enroll' ? '/account?enroll_error=1' : '/account?link_error=1';
 	let result: { authorization_url: string; csrf: string };
 	try {
 		result = await engine<{ authorization_url: string; csrf: string }>(`/auth/oidc/start?intent=${intent}`);
@@ -24,11 +26,8 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
 		if (intent === 'enroll' && error instanceof EngineError && error.status === 401) {
 			throw redirect(303, '/login?next=%2Faccount');
 		}
-		if (intent === 'enroll' && error instanceof EngineError && error.status === 400) {
-			throw redirect(303, '/account?enroll_error=1');
-		}
 		if (intent === 'login') throw redirect(303, loginErrorLocation(next));
-		throw error;
+		throw redirect(303, accountErrorLocation);
 	}
 	let destination: URL;
 	try {
@@ -37,8 +36,7 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
 			throw new Error('The SSO provider returned an insecure authorization URL.');
 		}
 	} catch {
-		if (intent === 'login') throw redirect(303, loginErrorLocation(next));
-		throw new Error('The SSO provider returned an invalid authorization URL.');
+		throw redirect(303, intent === 'login' ? loginErrorLocation(next) : accountErrorLocation);
 	}
 	const cookieOptions = oidcCookieOptions(url);
 	cookies.set('oidc_state', result.csrf, cookieOptions);

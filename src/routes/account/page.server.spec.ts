@@ -56,6 +56,43 @@ describe('account page loader', () => {
 			} as never)
 		).rejects.toMatchObject({ status: 503 });
 	});
+
+	it('throws HTTP 503 on /account?link_error=1 during outages and reads stale_profile=1 when healthy', async () => {
+		await expect(
+			load({
+				locals: { engineUnavailable: true },
+				url: new URL('https://bookward.test/account?link_error=1')
+			} as never)
+		).rejects.toMatchObject({ status: 503 });
+
+		engine
+			.mockResolvedValueOnce({
+				password_enabled: true,
+				has_local_username: true,
+				enrollment_verified: false,
+				oidc_identities: []
+			})
+			.mockResolvedValueOnce({ oidc_enabled: true });
+
+		const loaded = await load({
+			locals: {
+				user: {
+					id: 'alice',
+					profile_id: 'alice-profile',
+					username: 'alice',
+					display_name: 'Alice',
+					role: 'user',
+					must_change_password: false
+				}
+			},
+			url: new URL('https://bookward.test/account?stale_profile=1')
+		} as never);
+
+		expect(loaded).toMatchObject({
+			staleProfile: true,
+			linkError: false
+		});
+	});
 });
 
 const makeLongInput = () => randomUUID();

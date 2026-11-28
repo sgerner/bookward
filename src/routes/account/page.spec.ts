@@ -151,4 +151,44 @@ describe('account page SSR', () => {
 		expect(body).not.toContain('name="username"');
 		expect(body).toContain('action="?/unlink"');
 	});
+
+	it('renders reload guidance and the active profile OIDC link when staleProfile is true', () => {
+		const { body } = render(AccountPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					user: {
+						id: 'alice-1',
+						profile_id: 'active-alice-profile',
+						username: 'alice',
+						has_local_username: true,
+						display_name: 'Alice Active',
+						role: 'user',
+						must_change_password: false
+					},
+					methods: {
+						password_enabled: true,
+						has_local_username: true,
+						enrollment_verified: false,
+						oidc_identities: []
+					},
+					oidcEnabled: true,
+					enrollmentVerified: false,
+					forcePasswordChange: false,
+					reauthenticationRequired: false,
+					identityLinked: false,
+					linkError: false,
+					enrollConfirmed: false,
+					enrollError: false,
+					staleProfile: true
+				},
+				form: null
+			}
+		});
+
+		expect(body).toContain('role="alert"');
+		expect(body).toContain('different profile');
+		expect(body).toContain('Reload');
+		expect(body).toContain('/auth/oidc/start?intent=link&amp;profile_id=active-alice-profile');
+	});
 });

@@ -79,7 +79,10 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		identityLinked: url.searchParams.get('linked') === '1',
 		linkError: url.searchParams.get('link_error') === '1',
 		enrollConfirmed: url.searchParams.get('enroll') === '1',
-		enrollError: url.searchParams.get('enroll_error') === '1'
+		enrollError: url.searchParams.get('enroll_error') === '1',
+		...({ staleProfile: url.searchParams.get('stale_profile') === '1' } as {
+			staleProfile?: boolean;
+		})
 	};
 };
 

@@ -1,39 +1,40 @@
 <script lang="ts">
 	import { enhance, type SubmitFunction } from '$app/forms';
-	import { tick } from 'svelte';
 	import type { ActionData, PageData } from './$types';
 	import { ArrowRight, BookOpen, Check, KeyRound, RefreshCw, Sparkles } from '@lucide/svelte';
 	import FormField from '#lib/components/FormField.svelte';
 	import {
+		createGuardedFormEnhance,
 		fieldError,
-		focusFirstInvalidControl,
 		formErrorBanner,
 		formValue,
-		isCredentialError
+		isCredentialError,
+		type StructuredFormState
 	} from '#lib/form-errors.js';
 	import bookwardMark from '#lib/assets/bookward-mark.svg';
 
 	let { data, form }: { data: PageData; form: ActionData } = $props();
 	let submitting = $state(false);
-	const loginBanner = $derived(formErrorBanner(form, 'login'));
-	const loginCredentialError = $derived(Boolean(isCredentialError(form, 'login') && loginBanner));
+	let hookForm = $state<{ base: ActionData; state: NonNullable<StructuredFormState> } | null>(null);
+	const activeForm = $derived(hookForm && hookForm.base === form ? hookForm.state : form);
+	const loginBanner = $derived(formErrorBanner(activeForm, 'login'));
+	const loginCredentialError = $derived(Boolean(isCredentialError(activeForm, 'login') && loginBanner));
 	const loginRateLimited = $derived(
-		Boolean(form && form.formId === 'login' && 'rateLimited' in form && form.rateLimited)
+		Boolean(
+			activeForm &&
+				activeForm.formId === 'login' &&
+				'rateLimited' in activeForm &&
+				activeForm.rateLimited
+		)
 	);
-	const trackSubmission: SubmitFunction = ({ formElement }) => {
-		submitting = true;
-		return async ({ result, update }) => {
-			try {
-				await update({ reset: result.type === 'success' });
-				if (result.type === 'failure') {
-					await tick();
-					focusFirstInvalidControl(formElement);
-				}
-			} finally {
-				submitting = false;
-			}
-		};
-	};
+	const trackSubmission: SubmitFunction = createGuardedFormEnhance({
+		setFormError: (next) => {
+			hookForm = next ? { base: form, state: next } : null;
+		},
+		setPending: (pending) => {
+			submitting = pending;
+		}
+	});
 </script>
 
 <svelte:head>
@@ -113,7 +114,7 @@
 							id="setup-username"
 							label="Username"
 							labelClass="block text-sm font-semibold text-surface-800-200"
-							error={fieldError(form, 'setup', 'username')}
+							error={fieldError(activeForm, 'setup', 'username')}
 						>
 							{#snippet children(field)}
 								<input
@@ -135,7 +136,7 @@
 							labelClass="block text-sm font-semibold text-surface-800-200"
 							hintClass="text-sm font-normal leading-6 text-surface-700-300"
 							hint="Use at least 12 characters."
-							error={fieldError(form, 'setup', 'password')}
+							error={fieldError(activeForm, 'setup', 'password')}
 						>
 							{#snippet children(field)}
 								<input
@@ -149,7 +150,7 @@
 								/>
 							{/snippet}
 						</FormField>
-						{#if formErrorBanner(form, 'setup')}<p class="rounded-xl border border-error-500/30 p-3 text-sm leading-6 preset-tonal-error" role="alert">{formErrorBanner(form, 'setup')}</p>{/if}
+						{#if formErrorBanner(activeForm, 'setup')}<p class="rounded-xl border border-error-500/30 p-3 text-sm leading-6 preset-tonal-error" role="alert">{formErrorBanner(activeForm, 'setup')}</p>{/if}
 						<button class="login-submit btn btn-reflow group min-h-12 w-full justify-between text-left" type="submit" disabled={submitting} aria-busy={submitting}>
 							<span class="min-w-0">{submitting ? 'Creating administrator…' : 'Create administrator'}</span>{#if submitting}<RefreshCw size={17} class="shrink-0 animate-spin" />{:else}<ArrowRight size={17} class="shrink-0 transition-transform group-hover:translate-x-0.5" />{/if}
 						</button>
@@ -189,7 +190,7 @@
 							id="login-username"
 							label="Username"
 							labelClass="block text-sm font-semibold text-surface-800-200"
-							error={fieldError(form, 'login', 'username')}
+							error={fieldError(activeForm, 'login', 'username')}
 							invalid={loginCredentialError}
 							describedBy={loginCredentialError ? 'login-error-summary' : undefined}
 						>
@@ -211,7 +212,7 @@
 							id="login-password"
 							label="Password"
 							labelClass="block text-sm font-semibold text-surface-800-200"
-							error={fieldError(form, 'login', 'password')}
+							error={fieldError(activeForm, 'login', 'password')}
 							invalid={loginCredentialError}
 							describedBy={loginCredentialError ? 'login-error-summary' : undefined}
 						>

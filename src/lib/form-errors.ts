@@ -1,13 +1,31 @@
+import type { SubmitFunction } from '$app/forms';
+import { tick } from 'svelte';
+import { actionResultMessage } from '#lib/action-result-message.js';
+
+type SubmitCallbackArg = Parameters<
+	Extract<ReturnType<SubmitFunction>, (...args: never[]) => unknown>
+>[0];
+export type GuardedActionResult = SubmitCallbackArg['result'];
+
 export type FieldErrorMap = Record<string, string>;
 
 export type StructuredFormState = {
 	formId?: string;
 	error?: boolean;
 	credentialError?: boolean;
+	rateLimited?: boolean;
 	message?: string;
 	fieldErrors?: FieldErrorMap;
 	values?: Record<string, string>;
 } | null | undefined;
+
+export type FormIdContext = {
+	action?: URL | null;
+	formData?: FormData | null;
+	formElement?: HTMLFormElement | null;
+};
+
+export type FormIdResolver = string | ((context: FormIdContext) => string);
 
 export function fieldError(
 	form: StructuredFormState,
@@ -70,25 +88,98 @@ export function conciseFieldErrorToast(form: StructuredFormState): string {
 		: 'Fix the highlighted field and try again.';
 }
 
+function openAncestorDetails(element: Element | null | undefined): void {
+	let details = element?.closest('details') ?? null;
+	while (details) {
+		details.open = true;
+		details = details.parentElement?.closest('details') ?? null;
+	}
+}
+
 export function focusFirstInvalidControl(formElement: HTMLFormElement | null | undefined): boolean {
 	if (!formElement) return false;
 	const invalid = formElement.querySelector<HTMLElement>('[aria-invalid="true"]:not(:disabled)');
 	if (invalid) {
-		let details = invalid.closest('details');
-		while (details) {
-			details.open = true;
-			details = details.parentElement?.closest('details') ?? null;
-		}
+		openAncestorDetails(invalid);
 		invalid.focus();
 		return true;
 	}
 	const alert = formElement.querySelector<HTMLElement>('[role="alert"]');
-	if (alert) {
-		let details = alert.closest('details');
-		while (details) {
-			details.open = true;
-			details = details.parentElement?.closest('details') ?? null;
+	openAncestorDetails(alert ?? formElement);
+	return false;
+}
+
+export function actionFormId(
+	action?: URL | null,
+	formElement?: HTMLFormElement | null
+): string {
+	if (action) {
+		for (const key of action.searchParams.keys()) {
+			if (key.startsWith('/') && key.length > 1) return key.slice(1);
 		}
 	}
-	return false;
+	const rawAction = formElement?.getAttribute('action') ?? '';
+	const slashIndex = rawAction.indexOf('?/');
+	if (slashIndex !== -1) {
+		return rawAction.slice(slashIndex + 2).split('&')[0] ?? '';
+	}
+	return '';
+}
+
+export function adminFormId(context: FormIdContext): string {
+	const base = actionFormId(context.action, context.formElement);
+	if (!base || base === 'create') return base || 'create';
+	const accountId = String(context.formData?.get('account_id') || '').trim();
+	return accountId ? `${base}-${accountId}` : base;
+}
+
+export function createGuardedFormEnhance(options: {
+	formId?: FormIdResolver;
+	setFormError: (state: NonNullable<StructuredFormState> | null) => void;
+	setPending?: (pending: boolean) => void;
+	onResult?: (result: GuardedActionResult) => void;
+}): SubmitFunction {
+	return ({ action, formData, formElement }) => {
+		options.setPending?.(true);
+		const resolvedFormId =
+			typeof options.formId === 'function'
+				? options.formId({ action, formData, formElement })
+				: options.formId || actionFormId(action, formElement);
+		return async ({ result, update }) => {
+			try {
+				options.onResult?.(result);
+				if (result.type === 'error') {
+					options.setFormError({
+						formId: resolvedFormId,
+						error: true,
+						message: actionResultMessage(result),
+						fieldErrors: {}
+					});
+					await tick();
+					focusFirstInvalidControl(formElement);
+					return;
+				}
+				options.setFormError(null);
+				await update({ reset: result.type === 'success' });
+				if (result.type === 'failure') {
+					await tick();
+					focusFirstInvalidControl(formElement);
+				}
+			} catch (error) {
+				options.setFormError({
+					formId: resolvedFormId,
+					error: true,
+					message:
+						error instanceof Error && error.message.trim()
+							? error.message
+							: actionResultMessage({ type: 'error', error }),
+					fieldErrors: {}
+				});
+				await tick();
+				focusFirstInvalidControl(formElement);
+			} finally {
+				options.setPending?.(false);
+			}
+		};
+	};
 }
