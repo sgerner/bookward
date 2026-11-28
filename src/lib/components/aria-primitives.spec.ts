@@ -176,6 +176,10 @@ describe('SwitchControl real Svelte 5 client DOM interactions', () => {
 						let derivedOverride = $state<boolean | null>(null);
 						const derivedChecked = $derived(derivedOverride ?? false);
 						let disabledChecked = $state(false);
+						let busyChecked = $state(true);
+						let busyPending = $state(false);
+						let submitBusy = $state(false);
+						let submitCount = $state(0);
 						let toggleEvents = $state<boolean[]>([]);
 					</script>
 
@@ -218,6 +222,34 @@ describe('SwitchControl real Svelte 5 client DOM interactions', () => {
 							onToggle={(next) => toggleEvents.push(next)}
 						/>
 						<output id="disabled-state">{String(disabledChecked)}</output>
+					</div>
+
+					<div id="busy-row">
+						<SwitchControl
+							id="busy-button-switch"
+							ariaLabel="Busy toggle switch"
+							busy={busyPending}
+							bind:checked={busyChecked}
+						/>
+						<form
+							id="busy-submit-form"
+							onsubmit={(event) => {
+								event.preventDefault();
+								submitCount += 1;
+								submitBusy = true;
+							}}
+						>
+							<SwitchControl
+								id="busy-submit-switch"
+								type="submit"
+								tone="primary"
+								checked={true}
+								busy={submitBusy}
+								ariaLabel="Toggle Bookward demo books"
+							/>
+						</form>
+						<button id="set-busy-btn" type="button" onclick={() => (busyPending = !busyPending)}>Toggle busy</button>
+						<output id="busy-state">{String(busyChecked)}:{submitCount}:{String(submitBusy)}</output>
 					</div>
 				`,
 				'src/lib/components/__virtual_switch_entry.ts': `
@@ -340,6 +372,71 @@ describe('SwitchControl real Svelte 5 client DOM interactions', () => {
 			ariaChecked: 'false',
 			stateText: 'false',
 			toggleLog: 'false:true,false',
+		});
+
+		// Verify busy={true} preserves keyboard focus, exposes aria-busy + aria-disabled without native disabled, and blocks duplicate clicks/submits
+		const busyResult = await session.evaluate<{
+			busyButtonFocused: boolean;
+			busyButtonDisabled: boolean;
+			busyButtonAriaDisabled: string | null;
+			busyButtonAriaBusy: string | null;
+			busyCheckedAfterWhileBusy: string | null;
+			submitSwitchFocusedAfterFirstSubmit: boolean;
+			submitSwitchDisabled: boolean;
+			submitSwitchAriaDisabled: string | null;
+			submitSwitchAriaBusy: string | null;
+			busyStateOutput: string;
+		}>(`
+			(() => {
+				const busyBtn = document.getElementById('busy-button-switch');
+				const setBusyBtn = document.getElementById('set-busy-btn');
+				setBusyBtn.click();
+				window.__flush();
+				busyBtn.focus();
+				busyBtn.click();
+				window.__flush();
+				const busyButtonFocused = document.activeElement === busyBtn;
+				const busyButtonDisabled = busyBtn.disabled;
+				const busyButtonAriaDisabled = busyBtn.getAttribute('aria-disabled');
+				const busyButtonAriaBusy = busyBtn.getAttribute('aria-busy');
+				const busyCheckedAfterWhileBusy = busyBtn.getAttribute('aria-checked');
+
+				const submitSwitch = document.getElementById('busy-submit-switch');
+				submitSwitch.focus();
+				submitSwitch.click();
+				window.__flush();
+				const submitSwitchFocusedAfterFirstSubmit = document.activeElement === submitSwitch;
+				const submitSwitchDisabled = submitSwitch.disabled;
+				const submitSwitchAriaDisabled = submitSwitch.getAttribute('aria-disabled');
+				const submitSwitchAriaBusy = submitSwitch.getAttribute('aria-busy');
+				// Attempt duplicate click while submitBusy is true
+				submitSwitch.click();
+				window.__flush();
+				return {
+					busyButtonFocused,
+					busyButtonDisabled,
+					busyButtonAriaDisabled,
+					busyButtonAriaBusy,
+					busyCheckedAfterWhileBusy,
+					submitSwitchFocusedAfterFirstSubmit,
+					submitSwitchDisabled,
+					submitSwitchAriaDisabled,
+					submitSwitchAriaBusy,
+					busyStateOutput: document.getElementById('busy-state').textContent ?? '',
+				};
+			})()
+		`);
+		expect(busyResult).toEqual({
+			busyButtonFocused: true,
+			busyButtonDisabled: false,
+			busyButtonAriaDisabled: 'true',
+			busyButtonAriaBusy: 'true',
+			busyCheckedAfterWhileBusy: 'true',
+			submitSwitchFocusedAfterFirstSubmit: true,
+			submitSwitchDisabled: false,
+			submitSwitchAriaDisabled: 'true',
+			submitSwitchAriaBusy: 'true',
+			busyStateOutput: 'true:1:true',
 		});
 	});
 });

@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	conciseFieldErrorToast,
 	fieldError,
+	focusFirstInvalidControl,
 	formErrorBanner,
 	formSuccessBanner,
 	formValue,
@@ -73,4 +74,66 @@ describe('form-errors utilities', () => {
 		expect(formValue(single, 'login', 'username')).toBe('reader');
 		expect(formValue(single, 'setup', 'username')).toBeUndefined();
 	});
+
+	it('focuses first aria-invalid control on field errors and preserves submitter focus on banner-only errors', () => {
+		const focusSpy = vi.fn();
+		const ancestorDetails = {
+			open: false,
+			parentElement: null
+		};
+		const invalidInput = {
+			closest: vi.fn(() => ancestorDetails),
+			focus: focusSpy
+		} as unknown as HTMLElement;
+
+		const formWithInvalid = {
+			querySelector: vi.fn((selector: string) =>
+				selector.includes('aria-invalid="true"') ? invalidInput : null
+			)
+		} as unknown as HTMLFormElement;
+
+		expect(focusFirstInvalidControl(formWithInvalid)).toBe(true);
+		expect(ancestorDetails.open).toBe(true);
+		expect(focusSpy).toHaveBeenCalledTimes(1);
+
+		// Banner-only error (e.g. HTTP 429 rate-limit lockout): no [aria-invalid="true"], keep/restore submitter focus
+		const alertDetails = { open: false, parentElement: null };
+		const alertBanner = {
+			closest: vi.fn(() => alertDetails)
+		} as unknown as HTMLElement;
+		const submitFocus = vi.fn();
+		const submitter = {
+			isConnected: true,
+			hasAttribute: vi.fn(() => false),
+			focus: submitFocus
+		} as unknown as HTMLElement;
+		const fakeBody = {} as HTMLElement;
+		const bannerDoc = {
+			body: fakeBody,
+			documentElement: {} as HTMLElement,
+			activeElement: fakeBody as Element | null
+		};
+		const formWithBanner = {
+			ownerDocument: bannerDoc,
+			querySelector: vi.fn((selector: string) => {
+				if (selector === '[role="alert"]') return alertBanner;
+				return null;
+			})
+		} as unknown as HTMLFormElement;
+
+		expect(focusFirstInvalidControl(formWithBanner, submitter)).toBe(false);
+		expect(alertDetails.open).toBe(true);
+		expect(submitFocus).toHaveBeenCalledWith({ preventScroll: true });
+
+		// Respect user-initiated focus move to another connected control while request was in flight
+		submitFocus.mockClear();
+		const otherControl = {
+			isConnected: true,
+			hasAttribute: vi.fn(() => false)
+		} as unknown as Element;
+		bannerDoc.activeElement = otherControl;
+		expect(focusFirstInvalidControl(formWithBanner, submitter)).toBe(false);
+		expect(submitFocus).not.toHaveBeenCalled();
+	});
 });
+

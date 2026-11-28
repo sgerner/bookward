@@ -230,6 +230,26 @@ describe("modalFocus", () => {
     expect(trigger.focus).toHaveBeenCalledWith({ preventScroll: true });
     expect(fakeDocument.activeElement).toBe(trigger);
   });
+
+  it("contains focus inside the active modal on focusout when a focused control becomes disabled or disconnected", () => {
+    const { dialog, initial, secondary } = createDialogWithControls();
+    const handle = modalFocus(dialog as unknown as HTMLElement);
+
+    secondary.focus();
+    expect(fakeDocument.activeElement).toBe(secondary);
+
+    // Simulate secondary button becoming disabled and blurring focus to null/body
+    secondary.setAttribute("disabled", "");
+    fakeDocument.activeElement = null;
+    for (const listener of dialog.listeners.get("focusout") ?? []) {
+      listener({ target: secondary, relatedTarget: null } as unknown as Event);
+    }
+
+    expect(fakeDocument.activeElement).toBe(initial);
+
+    handle.destroy();
+    expect(dialog.listeners.get("focusout")?.size ?? 0).toBe(0);
+  });
 });
 
 describe("modalFocus SSR safety", () => {
@@ -727,5 +747,62 @@ describe.skipIf(!chromeBinary)("modalFocus in real headless Chromium DOM", () =>
     })()`);
     expect(afterInertOutro.activeId).toBe("next-action");
     expect(afterInertOutro.overflow).toBe("auto");
+  });
+
+  it("contains focus inside ModalDialog when a focused descendant becomes disabled, hidden, or removed from DOM", async () => {
+    await browser.setHtml(
+      `<!doctype html>
+      <html>
+        <body>
+          <button id="opener">Open Librarr</button>
+          <dialog id="librarr-dialog">
+            <button id="dialog-close" data-modal-initial-focus>Close</button>
+            <button id="bulk-add-btn">Add high-confidence matches</button>
+            <button id="single-add-btn">Add Book</button>
+          </dialog>
+        </body>
+      </html>`,
+      bundleScript,
+    );
+
+    const containment = await browser.evaluate<
+      Promise<{
+        afterDisableActive: string;
+        afterHideActive: string;
+        afterRemoveActive: string;
+      }>
+    >(`(async () => {
+      const opener = document.getElementById("opener");
+      const dialog = document.getElementById("librarr-dialog");
+      opener.focus();
+      dialog.showModal();
+      const handle = window.__modalFocusTest.modalFocus(dialog);
+
+      const singleAdd = document.getElementById("single-add-btn");
+      singleAdd.focus();
+      singleAdd.disabled = true;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const afterDisableActive = document.activeElement?.id ?? "";
+
+      singleAdd.disabled = false;
+      singleAdd.focus();
+      singleAdd.hidden = true;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const afterHideActive = document.activeElement?.id ?? "";
+
+      const bulkAdd = document.getElementById("bulk-add-btn");
+      bulkAdd.focus();
+      bulkAdd.remove();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const afterRemoveActive = document.activeElement?.id ?? "";
+
+      dialog.close();
+      handle.destroy();
+      return { afterDisableActive, afterHideActive, afterRemoveActive };
+    })()`);
+
+    expect(containment.afterDisableActive).toBe("dialog-close");
+    expect(containment.afterHideActive).toBe("dialog-close");
+    expect(containment.afterRemoveActive).toBe("dialog-close");
   });
 });

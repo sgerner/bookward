@@ -192,12 +192,17 @@ export function modalFocus(
 
   if (!node.hasAttribute("tabindex")) node.setAttribute("tabindex", "-1");
   firstFocusable().focus({ preventScroll: true });
+  let lastFocusedInside: HTMLElement | null =
+    isHtmlElement(doc.activeElement) && node.contains(doc.activeElement as Node)
+      ? doc.activeElement
+      : null;
 
   const releaseModal = () => {
     if (released) return;
     released = true;
     observer?.disconnect();
     node.removeEventListener("keydown", onKeydown);
+    node.removeEventListener("focusout", onFocusOut);
     doc.removeEventListener("keydown", onDocumentKeydown);
     doc.removeEventListener("focusin", onFocusIn);
     if (lockedBody) {
@@ -276,13 +281,66 @@ export function modalFocus(
     if (!insideModal) onKeydown(event);
   };
 
+  const containUnavailableModalFocus = (blurredTarget?: unknown) => {
+    if (!isModalActive()) {
+      releaseModal();
+      return;
+    }
+    if (!isTopmostModal()) return;
+    const active = doc.activeElement;
+    if (
+      active &&
+      active !== doc.body &&
+      active !== doc.documentElement &&
+      node.contains(active as Node) &&
+      (!isHtmlElement(active) || active === node || isAvailable(active))
+    ) {
+      return;
+    }
+    const candidate = isHtmlElement(blurredTarget) ? blurredTarget : lastFocusedInside;
+    if (!candidate) return;
+    const becameUnavailable =
+      !node.contains(candidate as Node) ||
+      (candidate !== node && !isAvailable(candidate));
+    if (!becameUnavailable) return;
+    firstFocusable().focus({ preventScroll: true });
+    lastFocusedInside =
+      isHtmlElement(doc.activeElement) && node.contains(doc.activeElement as Node)
+        ? doc.activeElement
+        : null;
+  };
+
   const onFocusIn = (event: FocusEvent) => {
     if (!isModalActive()) {
       releaseModal();
       return;
     }
     if (!isTopmostModal()) return;
-    if (!node.contains(event.target as Node)) firstFocusable().focus();
+    if (!node.contains(event.target as Node)) {
+      firstFocusable().focus();
+    }
+    if (isHtmlElement(doc.activeElement) && node.contains(doc.activeElement as Node)) {
+      lastFocusedInside = doc.activeElement;
+    }
+  };
+
+  const onFocusOut = (event: FocusEvent) => {
+    if (!isModalActive()) {
+      releaseModal();
+      return;
+    }
+    if (!isTopmostModal()) return;
+    const next = event.relatedTarget;
+    if (
+      next &&
+      (typeof Node === "undefined" || next instanceof Node) &&
+      node.contains(next as Node) &&
+      (!isHtmlElement(next) || next === node || isAvailable(next))
+    ) {
+      return;
+    }
+    containUnavailableModalFocus(event.target);
+    queueMicrotask(() => containUnavailableModalFocus(event.target));
   };
 
   const observer =
@@ -292,15 +350,24 @@ export function modalFocus(
       ? new MutationObserver(() => {
           if (!isModalActive()) {
             releaseModal();
+            return;
           }
+          containUnavailableModalFocus(lastFocusedInside);
         })
       : null;
 
   node.addEventListener("keydown", onKeydown);
+  node.addEventListener("focusout", onFocusOut);
   doc.addEventListener("keydown", onDocumentKeydown);
   doc.addEventListener("focusin", onFocusIn);
   if (observer) {
-    for (let cursor: Element | null = node; cursor; cursor = cursor.parentElement) {
+    observer.observe(node, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["disabled", "inert", "hidden", "aria-hidden", "style"],
+    });
+    for (let cursor: Element | null = node.parentElement; cursor; cursor = cursor.parentElement) {
       if (cursor instanceof Node) {
         observer.observe(cursor, {
           attributes: true,

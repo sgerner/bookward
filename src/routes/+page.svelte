@@ -58,6 +58,12 @@
   } from "#lib/api-token-clipboard.js";
   import { actionResultMessage } from "#lib/action-result-message.js";
   import {
+    captureReadHistoryDateFocus,
+    reconcilePendingFocusAfterUpdate,
+    reconcileReadHistoryDateFocus,
+    type PendingFocusFallback,
+  } from "#lib/pending-focus.js";
+  import {
     createLogoutSubmit,
     createMarkReadSubmit,
   } from "#lib/reader-form-actions.js";
@@ -1459,11 +1465,52 @@
     announceError: announceActionError,
   });
 
+  function isBlockedByPendingAction(key: string): boolean {
+    if (isPending(key)) return true;
+    if (
+      (key === "catalog-audit-incremental" || key === "catalog-audit-full") &&
+      (isPending("catalog-audit-incremental") || isPending("catalog-audit-full"))
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function defaultPendingFocusFallback(
+    key: string,
+    formElement: HTMLFormElement,
+  ): PendingFocusFallback {
+    if (key.startsWith("catalog-audit-")) {
+      return [
+        "#catalog-audit-settings button:not(:disabled)",
+        "#catalog-audit-settings",
+      ];
+    }
+    if (key.startsWith("source-lifecycle-")) {
+      const id = key.slice("source-lifecycle-".length);
+      return [`[data-source-lifecycle="${id}"]`, `#source-tab-${sourceFilter}`];
+    }
+    if (key === "goodreads-rss") {
+      return () => formElement.querySelector<HTMLElement>('button[type="submit"]:not(:disabled)');
+    }
+    return undefined;
+  }
+
   function setPending(
     key: string,
     optimistic?: OptimisticFactory,
+    focusFallback?: PendingFocusFallback,
   ): SubmitFunction {
-    return ({ formData, submitter }) => {
+    return ({ formElement, formData, submitter, cancel }) => {
+      if (
+        isBlockedByPendingAction(key) ||
+        submitter?.getAttribute("aria-disabled") === "true"
+      ) {
+        cancel();
+        return;
+      }
+      const doc = formElement.ownerDocument;
+      const hadFocus = Boolean(submitter && doc?.activeElement === submitter);
       if (submitter instanceof HTMLButtonElement && submitter.name && !formData.has(submitter.name)) {
         formData.set(submitter.name, submitter.value);
       }
@@ -1528,6 +1575,15 @@
           );
         } finally {
           withPending(key, false);
+          if (hadFocus) {
+            await tick();
+            reconcilePendingFocusAfterUpdate({
+              doc,
+              submitter,
+              hadFocus,
+              fallback: focusFallback ?? defaultPendingFocusFallback(key, formElement),
+            });
+          }
         }
       };
     };
@@ -1576,7 +1632,14 @@
 
   function enhanceSourceEdit(sourceId: number): SubmitFunction {
     const key = `edit-source-${sourceId}`;
-    return ({ formData }) => {
+    return ({ formElement, formData, submitter, cancel }) => {
+      if (isPending(key) || submitter?.getAttribute("aria-disabled") === "true") {
+        cancel();
+        return;
+      }
+      const doc = formElement.ownerDocument;
+      const hadFocus = Boolean(submitter && doc?.activeElement === submitter);
+      const detailsElement = formElement.closest("details");
       withPending(key, true);
       const submittedLabel = String(formData.get("label") ?? "");
       const submittedUrl = String(formData.get("url") ?? "");
@@ -1609,6 +1672,15 @@
           );
         } finally {
           withPending(key, false);
+          if (hadFocus) {
+            await tick();
+            reconcilePendingFocusAfterUpdate({
+              doc,
+              submitter,
+              hadFocus,
+              fallback: () => detailsElement?.querySelector("summary") ?? null,
+            });
+          }
         }
       };
     };
@@ -1821,6 +1893,13 @@
     };
   }
 
+  function ensureReadHistoryItemVisible(itemId: number) {
+    const sortedIndex = filteredReadingHistory.findIndex((entry) => entry.id === itemId);
+    if (sortedIndex >= readingHistoryVisibleCount) {
+      readingHistoryVisibleCount = sortedIndex + 1;
+    }
+  }
+
   async function saveReadHistoryDate(item: ReadingHistoryItem, explicitReadAt?: string | null) {
     if (pendingReadDateIds.has(item.id)) return;
     const rawDraft =
@@ -1838,6 +1917,8 @@
         return;
       }
     }
+    const doc = typeof document !== "undefined" ? document : null;
+    const focusTargetKind = captureReadHistoryDateFocus(doc, item.id);
     const snapshot = { ...item };
     const nextPending = new Set(pendingReadDateIds);
     nextPending.add(item.id);
@@ -1845,6 +1926,16 @@
     readingHistory = readingHistory.map((entry) =>
       entry.id === item.id ? { ...entry, read_at: nextReadAt } : entry,
     );
+    if (focusTargetKind) {
+      ensureReadHistoryItemVisible(item.id);
+      void tick().then(() => {
+        reconcileReadHistoryDateFocus({
+          doc,
+          itemId: item.id,
+          targetKind: focusTargetKind,
+        });
+      });
+    }
     try {
       const response = await fetch(`/api/reading-history/${item.id}`, {
         method: "PUT",
@@ -1891,6 +1982,15 @@
       const donePending = new Set(pendingReadDateIds);
       donePending.delete(item.id);
       pendingReadDateIds = donePending;
+      if (focusTargetKind) {
+        ensureReadHistoryItemVisible(item.id);
+        await tick();
+        reconcileReadHistoryDateFocus({
+          doc,
+          itemId: item.id,
+          targetKind: focusTargetKind,
+        });
+      }
     }
   }
 
@@ -2965,7 +3065,13 @@
   }
   async function addLibrarrResult(result: LibrarrResult, index: number, closeAfter = true) {
     const identity = resultIdentity(result);
-    if (librarrAdded.has(identity)) return;
+    if (
+      librarrAddingKey !== null ||
+      (closeAfter && librarrBulkAdding) ||
+      librarrAdded.has(identity)
+    ) {
+      return false;
+    }
     librarrAddingKey = identity;
     librarrAdded = new Set([...librarrAdded, identity]);
     librarrSearchError = "";
@@ -3207,6 +3313,7 @@
               class="btn btn-icon min-h-11 min-w-11 preset-tonal-primary"
               type="submit"
               aria-label="Refresh recommendations"
+              aria-disabled={isPending("sync")}
               aria-busy={isPending("sync")}
               ><RefreshCw
                 size={17}
@@ -3770,7 +3877,7 @@
                 {#if view === "saved" && shortlistTotalCount === 0}<button in:fly={{ y: 8, duration: motionDuration(220) }} type="button" class="btn btn-reflow preset-filled-primary-500" onclick={() => go("discover")}>Browse recommendations <ArrowRight size={16} /></button>{/if}
                 {#if view === "discover" && !viewHasFilter && !digestVisible && !effectiveDiscoverHasMore && !discoverLoadError}<form method="POST" action="?/runSync" use:enhance={setPending("sync")}>
                   <ProfileField profileId={data.user?.profile_id} />
-                  <button type="submit" class="btn btn-reflow preset-filled-primary-500" disabled={isPending("sync")} aria-busy={isPending("sync")}>
+                  <button type="submit" class="btn btn-reflow preset-filled-primary-500" aria-disabled={isPending("sync")} aria-busy={isPending("sync")}>
                     {#if isPending("sync")}<RefreshCw size={15} class="animate-spin" />{:else}<RefreshCw size={15} />{/if} Refresh recommendations
                   </button>
                 </form>{/if}
@@ -3786,7 +3893,7 @@
           {/if}
           {#if view === "decisions" && decisionFilter !== "read" && decisionsHasMore}<div class="col-span-full flex flex-col items-center gap-2 pt-1">
               <InlineAlert message={decisionsLoadError} />
-              <button type="button" class="btn btn-sm btn-reflow preset-tonal-secondary" onclick={loadMoreDecisions} disabled={decisionsLoading} aria-busy={decisionsLoading}>
+              <button type="button" class="btn btn-sm btn-reflow preset-tonal-secondary" onclick={(event) => { if (decisionsLoading) { event.preventDefault(); return; } void loadMoreDecisions(); }} aria-disabled={decisionsLoading} aria-busy={decisionsLoading}>
                 {#if decisionsLoading}<RefreshCw size={14} class="animate-spin" />{:else if decisionsLoadError}<RefreshCw size={14} />{:else}<ArrowRight size={14} />{/if} {decisionsLoadError ? "Try again" : "Load more decisions"}
               </button>
             </div>{/if}
@@ -3899,19 +4006,30 @@
                           type="date"
                           max={todayIsoDate}
                           value={readDateDrafts[item.id] ?? toDateInputValue(item.read_at)}
-                          disabled={pendingReadDateIds.has(item.id)}
-                          oninput={(event) =>
-                            (readDateDrafts = {
+                          readonly={pendingReadDateIds.has(item.id)}
+                          aria-busy={pendingReadDateIds.has(item.id)}
+                          oninput={(event) => {
+                            if (pendingReadDateIds.has(item.id)) return;
+                            readDateDrafts = {
                               ...readDateDrafts,
                               [item.id]: (event.currentTarget as HTMLInputElement).value,
-                            })}
+                            };
+                          }}
                         />
                         <button
                           type="button"
                           class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
+                          data-save-read-date={item.id}
                           aria-label={`Save completion date for ${item.title}`}
-                          disabled={pendingReadDateIds.has(item.id)}
-                          onclick={() => void saveReadHistoryDate(item)}
+                          aria-disabled={pendingReadDateIds.has(item.id)}
+                          aria-busy={pendingReadDateIds.has(item.id)}
+                          onclick={(event) => {
+                            if (pendingReadDateIds.has(item.id)) {
+                              event.preventDefault();
+                              return;
+                            }
+                            void saveReadHistoryDate(item);
+                          }}
                         >Save date</button>
                         {#if item.read_at}
                           <button
@@ -4130,7 +4248,6 @@
                           tone="primary"
                           checked={defaultSourceEnabled}
                           ariaLabel="Toggle Bookward demo books"
-                          disabled={isPending("toggle-default")}
                           busy={isPending("toggle-default")}
                         />
                       </form>
@@ -4190,9 +4307,11 @@
                                     <input type="hidden" name="id" value={source.id} />
                                     <input type="hidden" name="lifecycle" value="permanent" />
                                     <button
-                                      class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-500-300 disabled:opacity-50"
+                                      class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-500-300"
                                       type="submit"
-                                      disabled={isPending(`source-lifecycle-${source.id}`)}
+                                      data-pending-trigger
+                                      data-source-lifecycle={source.id}
+                                      aria-disabled={isPending(`source-lifecycle-${source.id}`)}
                                       aria-busy={isPending(`source-lifecycle-${source.id}`)}
                                     >Switch to Permanent Feed</button>
                                   </form>
@@ -4219,9 +4338,11 @@
                                     <input type="hidden" name="id" value={source.id} />
                                     <input type="hidden" name="lifecycle" value="one_time" />
                                     <button
-                                      class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-500-300 disabled:opacity-50"
+                                      class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-500-300"
                                       type="submit"
-                                      disabled={isPending(`source-lifecycle-${source.id}`)}
+                                      data-pending-trigger
+                                      data-source-lifecycle={source.id}
+                                      aria-disabled={isPending(`source-lifecycle-${source.id}`)}
                                       aria-busy={isPending(`source-lifecycle-${source.id}`)}
                                     >Switch to One-Time Import</button>
                                   </form>
@@ -4291,7 +4412,7 @@
                                     <button
                                       class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
                                       type="submit"
-                                      disabled={isPending(`edit-source-${source.id}`)}
+                                      aria-disabled={isPending(`edit-source-${source.id}`)}
                                       aria-busy={isPending(`edit-source-${source.id}`)}
                                     >{#if isPending(`edit-source-${source.id}`)}<RefreshCw size={14} class="animate-spin" />{:else}<Check size={14} />{/if} Save source</button>
                                   </form>
@@ -4370,7 +4491,7 @@
                                           type="submit"
                                           name="confirmZeroMatch"
                                           value="1"
-                                          disabled={isPending(`source-filters-${source.id}`)}
+                                          aria-disabled={isPending(`source-filters-${source.id}`)}
                                           aria-busy={isPending(`source-filters-${source.id}`)}
                                         ><TriangleAlert size={14} /> Confirm & save zero-match filters</button>
                                       </div>
@@ -4381,7 +4502,7 @@
                                         type="submit"
                                         name="intent"
                                         value="preview"
-                                        disabled={isPending(`source-filters-${source.id}`)}
+                                        aria-disabled={isPending(`source-filters-${source.id}`)}
                                         aria-busy={isPending(`source-filters-${source.id}`)}
                                       ><Search size={14} /> Preview matches</button>
                                       <button
@@ -4389,7 +4510,7 @@
                                         type="submit"
                                         name="intent"
                                         value="save"
-                                        disabled={isPending(`source-filters-${source.id}`)}
+                                        aria-disabled={isPending(`source-filters-${source.id}`)}
                                         aria-busy={isPending(`source-filters-${source.id}`)}
                                       >{#if isPending(`source-filters-${source.id}`)}<RefreshCw size={14} class="animate-spin" />{:else}<Check size={14} />{/if} Save filters</button>
                                     </div>
@@ -4412,7 +4533,7 @@
                                   class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-secondary"
                                   aria-label={`Refresh ${source.label}`}
                                   title={`Refresh ${source.label}`}
-                                  disabled={isPending(`refresh-source-${source.id}`)}
+                                  aria-disabled={isPending(`refresh-source-${source.id}`)}
                                   aria-busy={isPending(`refresh-source-${source.id}`)}
                                 >
                                   <RefreshCw
@@ -4438,7 +4559,6 @@
                                 tone="primary"
                                 checked={sourceEnabled(source)}
                                 ariaLabel={`Toggle ${source.label}`}
-                                disabled={isPending(`toggle-source-${source.id}`)}
                                 busy={isPending(`toggle-source-${source.id}`)}
                               />
                             </form>
@@ -4501,7 +4621,7 @@
                   <button
                     class="btn btn-reflow mt-4 min-h-11 w-full preset-filled-secondary-500"
                     type="submit"
-                    disabled={isPending("source-schedule")}
+                    aria-disabled={isPending("source-schedule")}
                     aria-busy={isPending("source-schedule")}
                     >{#if isPending("source-schedule")}<RefreshCw
                         size={16}
@@ -4581,7 +4701,7 @@
                   ><button
                     class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-tertiary-500"
                     type="submit"
-                    disabled={isPending("source")}
+                    aria-disabled={isPending("source")}
                     aria-busy={isPending("source")}
                     >{#if isPending("source")}<RefreshCw
                         size={16}
@@ -4701,7 +4821,7 @@
                     <form method="POST" action="?/setEvidenceRotation" use:enhance={setPending("toggle-evidence-rotation")}>
                       <ProfileField profileId={data.user?.profile_id} />
                       <input type="hidden" name="enabled" value={data.backupStatus.evidence_rotation_enabled ? "0" : "1"} />
-                      <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={isPending("toggle-evidence-rotation")} aria-busy={isPending("toggle-evidence-rotation")}>
+                      <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" aria-disabled={isPending("toggle-evidence-rotation")} aria-busy={isPending("toggle-evidence-rotation")}>
                         {data.backupStatus.evidence_rotation_enabled ? "Pause evidence rotation" : "Enable evidence rotation"}
                       </button>
                     </form>
@@ -4722,14 +4842,14 @@
                     <div class="grid min-w-0 gap-2">
                       <form method="POST" action="?/compactStorage" use:enhance={setPending("compact-storage")}>
                         <ProfileField profileId={data.user?.profile_id} />
-                        <button class="btn btn-reflow min-h-11 w-full preset-tonal-primary" type="submit" disabled={isPending("compact-storage")} aria-busy={isPending("compact-storage")}>
+                        <button class="btn btn-reflow min-h-11 w-full preset-tonal-primary" type="submit" aria-disabled={isPending("compact-storage")} aria-busy={isPending("compact-storage")}>
                           <RefreshCw size={16} class={isPending("compact-storage") ? "animate-spin" : ""} /> Compact storage
                         </button>
                       </form>
                       <form method="POST" action="?/setStorageRetention" use:enhance={setPending("toggle-retention")}>
                         <ProfileField profileId={data.user?.profile_id} />
                         <input type="hidden" name="enabled" value={data.backupStatus.retention_enabled ? "0" : "1"} />
-                        <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={isPending("toggle-retention")} aria-busy={isPending("toggle-retention")}>
+                        <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" aria-disabled={isPending("toggle-retention")} aria-busy={isPending("toggle-retention")}>
                           {data.backupStatus.retention_enabled ? "Pause automatic retention" : "Enable automatic retention"}
                         </button>
                       </form>
@@ -4741,7 +4861,7 @@
                   <div class="min-w-0">
                     <form method="POST" action="?/createBackup" use:enhance={setPending("create-backup")}>
                       <ProfileField profileId={data.user?.profile_id} />
-                      <button class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500" type="submit" disabled={isPending("create-backup")} aria-busy={isPending("create-backup")}>
+                      <button class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500" type="submit" aria-disabled={isPending("create-backup")} aria-busy={isPending("create-backup")}>
                         {#if isPending("create-backup")}<RefreshCw size={16} class="animate-spin" />{:else}<Check size={16} />{/if} Create backup now
                       </button>
                     </form>
@@ -4771,7 +4891,7 @@
                           {/each}
                         </select></label>
                         <label class="block min-w-0 text-sm font-medium text-surface-800-200">Type RESTORE to confirm<input class="input mt-2 w-full" name="confirm" autocomplete="off" required pattern="RESTORE" /></label>
-                        <button class="btn btn-reflow min-h-11 w-full preset-filled-warning-500" type="submit" disabled={isPending("restore-backup")} aria-busy={isPending("restore-backup")}>
+                        <button class="btn btn-reflow min-h-11 w-full preset-filled-warning-500" type="submit" aria-disabled={isPending("restore-backup")} aria-busy={isPending("restore-backup")}>
                           {#if isPending("restore-backup")}<RefreshCw size={16} class="animate-spin" />{:else}<RefreshCw size={16} />{/if} Restore selected backup
                         </button>
                       </form>
@@ -4837,7 +4957,7 @@
                 ><button
                   class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-secondary-500"
                   type="submit"
-                  disabled={isPending("goodreads-rss")}
+                  aria-disabled={isPending("goodreads-rss")}
                   aria-busy={isPending("goodreads-rss")}
                   >{#if isPending("goodreads-rss")}<RefreshCw
                       size={16}
@@ -4850,7 +4970,8 @@
                     type="submit"
                     formaction="?/disconnectGoodreads"
                     formnovalidate
-                    disabled={isPending("goodreads-rss")}
+                    aria-disabled={isPending("goodreads-rss")}
+                    aria-busy={isPending("goodreads-rss")}
                   >Remove saved feed</button>
                 {/if}
               </form>
@@ -4898,7 +5019,7 @@
                 ><button
                   class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-tertiary-500"
                   type="submit"
-                  disabled={isPending("csv-import")}
+                  aria-disabled={isPending("csv-import")}
                   aria-busy={isPending("csv-import")}
                   >{#if isPending("csv-import")}<RefreshCw
                       size={16}
@@ -4981,7 +5102,7 @@
                 ><button
                   class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-secondary-500"
                   type="submit"
-                  disabled={isPending("librarr")}
+                  aria-disabled={isPending("librarr")}
                   aria-busy={isPending("librarr")}
                   >{#if isPending("librarr")}<RefreshCw
                       size={16}
@@ -5069,7 +5190,7 @@
                   ><button
                     class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
                     type="submit"
-                    disabled={isPending("embeddings")}
+                    aria-disabled={isPending("embeddings")}
                     aria-busy={isPending("embeddings")}
                     >{#if isPending("embeddings")}<RefreshCw
                         size={16}
@@ -5108,7 +5229,7 @@
                     <button
                       class="btn btn-reflow min-h-11 w-full preset-filled-warning-500"
                       type="submit"
-                      disabled={isPending("rebuild-embeddings")}
+                      aria-disabled={isPending("rebuild-embeddings")}
                       aria-busy={isPending("rebuild-embeddings")}
                       >{#if isPending("rebuild-embeddings")}<RefreshCw
                           size={16}
@@ -5182,7 +5303,7 @@
                   <button
                     class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
                     type="submit"
-                    disabled={isPending("google-books")}
+                    aria-disabled={isPending("google-books")}
                     aria-busy={isPending("google-books")}
                     >{#if isPending("google-books")}<RefreshCw
                         size={16}
@@ -5193,6 +5314,7 @@
               </section>
               <section
                 id="catalog-audit-settings"
+                tabindex="-1"
                 in:fly={{
                   y: 12,
                   duration: motionDuration(300),
@@ -5315,7 +5437,8 @@
                       <button
                         class="btn btn-sm min-h-9 preset-tonal-secondary"
                         type="submit"
-                        disabled={isPending("catalog-audit-retry") || catalogAudit.active}
+                        disabled={catalogAudit.active}
+                        aria-disabled={catalogAudit.active || isPending("catalog-audit-retry")}
                         aria-busy={isPending("catalog-audit-retry")}
                       >
                         {#if isPending("catalog-audit-retry")}<RefreshCw
@@ -5338,7 +5461,8 @@
                     <button
                       class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
                       type="submit"
-                      disabled={catalogAudit.active || isPending("catalog-audit-incremental") || isPending("catalog-audit-full")}
+                      disabled={catalogAudit.active}
+                      aria-disabled={catalogAudit.active || isPending("catalog-audit-incremental") || isPending("catalog-audit-full")}
                       aria-busy={isPending("catalog-audit-incremental")}
                     >
                       {#if isPending("catalog-audit-incremental") || (catalogAudit.active && catalogAudit.mode === "incremental")}<RefreshCw
@@ -5357,7 +5481,8 @@
                     <button
                       class="btn btn-reflow min-h-11 w-full preset-tonal-secondary"
                       type="submit"
-                      disabled={(catalogAudit.active && catalogAudit.mode === "full") || isPending("catalog-audit-full") || isPending("catalog-audit-incremental")}
+                      disabled={catalogAudit.active && catalogAudit.mode === "full"}
+                      aria-disabled={(catalogAudit.active && catalogAudit.mode === "full") || isPending("catalog-audit-full") || isPending("catalog-audit-incremental")}
                       aria-busy={isPending("catalog-audit-full")}
                     >
                       {#if isPending("catalog-audit-full") || (catalogAudit.active && catalogAudit.mode === "full")}<RefreshCw
@@ -5412,8 +5537,14 @@
                     <button
                       type="button"
                       class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
-                      onclick={() => void loadLlmCatalog()}
-                      disabled={llmCatalogLoading}
+                      onclick={(event) => {
+                        if (llmCatalogLoading) {
+                          event.preventDefault();
+                          return;
+                        }
+                        void loadLlmCatalog();
+                      }}
+                      aria-disabled={llmCatalogLoading}
                       aria-busy={llmCatalogLoading}
                     >
                       {#if llmCatalogLoading}<RefreshCw
@@ -5566,7 +5697,7 @@
                   <button
                     class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
                     type="submit"
-                    disabled={isPending("llm-rerank")}
+                    aria-disabled={isPending("llm-rerank")}
                     aria-busy={isPending("llm-rerank")}
                     >{#if isPending("llm-rerank")}<RefreshCw
                         size={16}
@@ -5638,7 +5769,7 @@
                     Token name
                     <input class="input mt-2" name="name" maxlength="100" placeholder="Home Assistant" required />
                   </label>
-                  <button class="btn btn-reflow min-h-11 preset-filled-primary-500" type="submit" disabled={isPending("create-api-token")} aria-busy={isPending("create-api-token")}>
+                  <button class="btn btn-reflow min-h-11 preset-filled-primary-500" type="submit" aria-disabled={isPending("create-api-token")} aria-busy={isPending("create-api-token")}>
                     {#if isPending("create-api-token")}<RefreshCw size={16} class="animate-spin" />{:else}<KeyRound size={16} />{/if} Generate token
                   </button>
                 </form>
@@ -5663,7 +5794,7 @@
                                 <ProfileField profileId={data.user?.profile_id} />
                                 <input type="hidden" name="id" value={token.id} />
                                 <p class="text-xs text-surface-700-300">Apps using this token will lose access to Bookward.</p>
-                                <button class="btn btn-sm btn-reflow min-h-9 preset-filled-error-500" type="submit" aria-label={`Confirm revoke: ${token.name}`} disabled={isPending(`revoke-api-token-${token.id}`)} aria-busy={isPending(`revoke-api-token-${token.id}`)}>Confirm revoke</button>
+                                <button class="btn btn-sm btn-reflow min-h-9 preset-filled-error-500" type="submit" aria-label={`Confirm revoke: ${token.name}`} aria-disabled={isPending(`revoke-api-token-${token.id}`)} aria-busy={isPending(`revoke-api-token-${token.id}`)}>Confirm revoke</button>
                               </form>
                             </details>
                           {/if}
@@ -5822,7 +5953,7 @@
                     {:else}
                       <p in:fade={{ duration: motionDuration(180) }} class="text-sm text-surface-700-300">Weekly schedule is off. Save a channel below to test delivery before turning on automatic digests.</p>
                     {/if}
-                    <button class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500 sm:w-auto" type="submit" disabled={isPending("digest-settings")} aria-busy={isPending("digest-settings")}>{#if isPending("digest-settings")}<RefreshCw size={16} class="animate-spin" />{:else}<Check size={16} />{/if} Save digest settings</button>
+                    <button class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500 sm:w-auto" type="submit" aria-disabled={isPending("digest-settings")} aria-busy={isPending("digest-settings")}>{#if isPending("digest-settings")}<RefreshCw size={16} class="animate-spin" />{:else}<Check size={16} />{/if} Save digest settings</button>
                   </div>
                 </form>
                 <div class="mt-5 flex flex-wrap items-center gap-2 border-t border-surface-300-700/40 pt-5">
@@ -5830,12 +5961,12 @@
                     {#if shouldShowDigestTestButton(digestSettings, digestDraft, channel)}<form method="POST" action="?/sendDigestTest" use:enhance={setPending(`digest-test-${channel}`)}>
                       <ProfileField profileId={data.user?.profile_id} />
                       <input type="hidden" name="channel" value={channel} />
-                      <button class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" type="submit" disabled={!canTestDigestChannel(digestSettings, digestDraft, channel) || isPending(`digest-test-${channel}`)} aria-busy={isPending(`digest-test-${channel}`)}>{#if channel === "discord"}<MessageCircle size={15} />{:else}<Mail size={15} />{/if}{#if isPending(`digest-test-${channel}`)}<RefreshCw size={15} class="animate-spin" />{:else}Send {channel} test{/if}</button>
+                      <button class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" type="submit" disabled={!canTestDigestChannel(digestSettings, digestDraft, channel)} aria-disabled={!canTestDigestChannel(digestSettings, digestDraft, channel) || isPending(`digest-test-${channel}`)} aria-busy={isPending(`digest-test-${channel}`)}>{#if channel === "discord"}<MessageCircle size={15} />{:else}<Mail size={15} />{/if}{#if isPending(`digest-test-${channel}`)}<RefreshCw size={15} class="animate-spin" />{:else}Send {channel} test{/if}</button>
                     </form>{/if}
                   {/each}
                   <form method="POST" action="?/runDigest" use:enhance={setPending("digest-run")} class="ml-auto">
                     <ProfileField profileId={data.user?.profile_id} />
-                    <button class="btn btn-sm btn-reflow min-h-10 preset-filled-tertiary-500" type="submit" disabled={!canRunDigestNow(digestSettings, digestDraft) || isPending("digest-run")} aria-busy={isPending("digest-run")}><Send size={15} /> Run digest now</button>
+                    <button class="btn btn-sm btn-reflow min-h-10 preset-filled-tertiary-500" type="submit" disabled={!canRunDigestNow(digestSettings, digestDraft)} aria-disabled={!canRunDigestNow(digestSettings, digestDraft) || isPending("digest-run")} aria-busy={isPending("digest-run")}><Send size={15} /> Run digest now</button>
                   </form>
                 </div>
                 <StatusRegion
@@ -5851,7 +5982,7 @@
                     {#if delivery.status === "sent"}<Check size={16} class="shrink-0" />{:else if delivery.status === "failed"}<TriangleAlert size={16} class="shrink-0" />{:else}<RefreshCw size={16} class="shrink-0 animate-spin" />{/if}
                     <span class="min-w-0 flex-1">Last {delivery.channel} delivery: <strong>{delivery.status}</strong>{#if delivery.sent_at} · {formatDeliveryDate(delivery.sent_at)}{:else if delivery.updated_at} · {formatDeliveryDate(delivery.updated_at)}{/if}{#if delivery.error}<span class="mt-1 block text-xs">{delivery.error}</span>{/if}</span>
                     {#if delivery.status === "failed"}<form method="POST" action="?/retryDigest" use:enhance={setPending("digest-retry")}>
-                      <ProfileField profileId={data.user?.profile_id} /><input type="hidden" name="id" value={delivery.id} /><button class="btn btn-sm min-h-9 preset-tonal-secondary" type="submit" disabled={isPending("digest-retry")} aria-busy={isPending("digest-retry")}><RefreshCw size={14} /> Retry</button></form>{/if}
+                      <ProfileField profileId={data.user?.profile_id} /><input type="hidden" name="id" value={delivery.id} /><button class="btn btn-sm min-h-9 preset-tonal-secondary" type="submit" aria-disabled={isPending("digest-retry")} aria-busy={isPending("digest-retry")}><RefreshCw size={14} /> Retry</button></form>{/if}
                   </div>
                 {/if}
               </section>
@@ -6211,7 +6342,7 @@
             </div>
           {/if}
           {#if librarrResults.length}
-            {#if highConfidenceLibrarrResults.length > 1}<div class="mt-5 flex flex-wrap items-center justify-between gap-3 border border-primary-500/30 preset-tonal-primary p-3 text-sm"><span><strong>{highConfidenceLibrarrResults.length} high-confidence matches</strong><span class="ml-1 text-surface-700-300">(Librarr score ≥ 90)</span></span><button type="button" class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500" onclick={() => void addHighConfidenceLibrarrResults()} disabled={librarrAddingKey !== null || librarrBulkAdding} aria-busy={librarrBulkAdding}>{#if librarrBulkAdding}<RefreshCw size={14} class="animate-spin" /> Adding…{:else}<Library size={14} /> Add high-confidence matches{/if}</button></div>{/if}
+            {#if highConfidenceLibrarrResults.length > 1}<div class="mt-5 flex flex-wrap items-center justify-between gap-3 border border-primary-500/30 preset-tonal-primary p-3 text-sm"><span><strong>{highConfidenceLibrarrResults.length} high-confidence matches</strong><span class="ml-1 text-surface-700-300">(Librarr score ≥ 90)</span></span><button type="button" class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500" onclick={(event) => { if (librarrAddingKey !== null || librarrBulkAdding) { event.preventDefault(); return; } void addHighConfidenceLibrarrResults(); }} aria-disabled={librarrAddingKey !== null || librarrBulkAdding} aria-busy={librarrBulkAdding}>{#if librarrBulkAdding}<RefreshCw size={14} class="animate-spin" /> Adding…{:else}<Library size={14} /> Add high-confidence matches{/if}</button></div>{/if}
             <div class="mt-5 space-y-3">
               {#each librarrResults as result, index (resultKey(result, index))}
                 {@const cover = resultCover(result)}
@@ -6263,10 +6394,20 @@
                     type="button"
                     class="btn btn-sm ml-auto min-h-11 min-w-11 shrink-0 preset-tonal-secondary"
                     aria-label={`${librarrAdded.has(resultIdentity(result)) ? "Added" : "Add"} ${resultTitle(result)} to Librarr`}
-                    disabled={librarrAddingKey !== null || librarrBulkAdding ||
+                    aria-disabled={librarrAddingKey !== null || librarrBulkAdding ||
                       librarrAdded.has(resultIdentity(result))}
                     aria-busy={librarrAddingKey === resultIdentity(result)}
-                    onclick={() => void addLibrarrResult(result, index)}
+                    onclick={(event) => {
+                      if (
+                        librarrAddingKey !== null ||
+                        librarrBulkAdding ||
+                        librarrAdded.has(resultIdentity(result))
+                      ) {
+                        event.preventDefault();
+                        return;
+                      }
+                      void addLibrarrResult(result, index);
+                    }}
                     >{#if librarrAddingKey === resultIdentity(result)}<RefreshCw
                         size={15}
                         class="animate-spin"

@@ -70,7 +70,10 @@ export function conciseFieldErrorToast(form: StructuredFormState): string {
 		: 'Fix the highlighted field and try again.';
 }
 
-export function focusFirstInvalidControl(formElement: HTMLFormElement | null | undefined): boolean {
+export function focusFirstInvalidControl(
+	formElement: HTMLFormElement | null | undefined,
+	fallbackSubmitter?: HTMLElement | null
+): boolean {
 	if (!formElement) return false;
 	const invalid = formElement.querySelector<HTMLElement>('[aria-invalid="true"]:not(:disabled)');
 	if (invalid) {
@@ -89,6 +92,32 @@ export function focusFirstInvalidControl(formElement: HTMLFormElement | null | u
 			details.open = true;
 			details = details.parentElement?.closest('details') ?? null;
 		}
+	}
+	const doc = formElement.ownerDocument;
+	const active = doc?.activeElement ?? null;
+	const lostFocus =
+		!active ||
+		active === doc?.body ||
+		active === doc?.documentElement ||
+		(typeof active === 'object' && 'isConnected' in active && active.isConnected === false) ||
+		(typeof active === 'object' &&
+			'hasAttribute' in active &&
+			typeof (active as HTMLElement).hasAttribute === 'function' &&
+			(active as HTMLElement).hasAttribute('disabled'));
+	const submitter =
+		fallbackSubmitter ??
+		(lostFocus
+			? formElement.querySelector<HTMLElement>(
+					'button[type="submit"]:not(:disabled), input[type="submit"]:not(:disabled)'
+				)
+			: null);
+	if (
+		submitter &&
+		submitter.isConnected !== false &&
+		!submitter.hasAttribute?.('disabled') &&
+		(lostFocus || active === submitter)
+	) {
+		submitter.focus({ preventScroll: true });
 	}
 	return false;
 }

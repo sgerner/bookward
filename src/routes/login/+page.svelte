@@ -20,17 +20,23 @@
 	const loginRateLimited = $derived(
 		Boolean(form && form.formId === 'login' && 'rateLimited' in form && form.rateLimited)
 	);
-	const trackSubmission: SubmitFunction = ({ formElement }) => {
+	const trackSubmission: SubmitFunction = ({ formElement, submitter, cancel }) => {
+		if (submitting) {
+			cancel();
+			return;
+		}
+		const doc = formElement.ownerDocument;
+		const hadSubmitterFocus = Boolean(submitter && doc?.activeElement === submitter);
 		submitting = true;
 		return async ({ result, update }) => {
 			try {
 				await update({ reset: result.type === 'success' });
-				if (result.type === 'failure') {
-					await tick();
-					focusFirstInvalidControl(formElement);
-				}
 			} finally {
 				submitting = false;
+			}
+			if (result.type === 'failure' || result.type === 'error') {
+				await tick();
+				focusFirstInvalidControl(formElement, hadSubmitterFocus ? submitter : null);
 			}
 		};
 	};
@@ -150,7 +156,7 @@
 							{/snippet}
 						</FormField>
 						{#if formErrorBanner(form, 'setup')}<p class="rounded-xl border border-error-500/30 p-3 text-sm leading-6 preset-tonal-error" role="alert">{formErrorBanner(form, 'setup')}</p>{/if}
-						<button class="login-submit btn btn-reflow group min-h-12 w-full justify-between text-left" type="submit" disabled={submitting} aria-busy={submitting}>
+						<button class="login-submit btn btn-reflow group min-h-12 w-full justify-between text-left" type="submit" aria-disabled={submitting} aria-busy={submitting}>
 							<span class="min-w-0">{submitting ? 'Creating administrator…' : 'Create administrator'}</span>{#if submitting}<RefreshCw size={17} class="shrink-0 animate-spin" />{:else}<ArrowRight size={17} class="shrink-0 transition-transform group-hover:translate-x-0.5" />{/if}
 						</button>
 					</form>
@@ -226,7 +232,7 @@
 								/>
 							{/snippet}
 						</FormField>
-						<button class="login-submit btn btn-reflow group min-h-12 w-full justify-between text-left" type="submit" disabled={submitting} aria-busy={submitting}>
+						<button class="login-submit btn btn-reflow group min-h-12 w-full justify-between text-left" type="submit" aria-disabled={submitting} aria-busy={submitting}>
 							<span class="min-w-0">{submitting ? 'Signing in…' : 'Sign in'}</span>{#if submitting}<RefreshCw size={17} class="shrink-0 animate-spin" />{:else}<ArrowRight size={17} class="shrink-0 transition-transform group-hover:translate-x-0.5" />{/if}
 						</button>
 					</form>
@@ -273,13 +279,33 @@
 		transition: filter 160ms ease, box-shadow 160ms ease, transform 160ms ease;
 	}
 
-	.login-submit:hover {
+	.login-submit:not([aria-disabled='true']):hover {
 		filter: brightness(1.08);
 		box-shadow: 0 14px 34px color-mix(in oklab, var(--color-primary-500) 38%, transparent);
 	}
 
-	.login-submit:active {
+	.login-submit:not([aria-disabled='true']):active {
 		transform: translateY(1px);
+	}
+
+	.login-submit[aria-disabled='true'] {
+		cursor: not-allowed;
+		opacity: 0.65;
+	}
+
+	.login-submit:not(:disabled):focus-visible {
+		outline: 2px solid var(--focus-ring-outer);
+		outline-offset: 2px;
+		box-shadow:
+			0 0 0 2px var(--focus-ring-inner),
+			0 0 0 4px var(--focus-ring-outer);
+	}
+
+	@media (forced-colors: active) {
+		.login-submit:not(:disabled):focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
 	}
 
 	@media (prefers-reduced-motion: reduce) {
