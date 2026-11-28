@@ -19,7 +19,12 @@ import httpx
 
 from .config import settings
 from .http_bounds import read_bounded_json_sync
-from .identity import ReadIdentityIndex, book_identity, book_row_identity_match_keys
+from .identity import (
+    ReadIdentityIndex,
+    WorkIdentityIndex,
+    book_identity,
+    book_row_exact_and_prefix_match_keys,
+)
 from .security import safe_error_message, validate_public_url
 from .tenancy import current_profile_id, profile_database_path
 
@@ -113,16 +118,16 @@ def _with_work_identity_fields(item: Mapping[str, Any]) -> dict[str, Any]:
     return projected
 
 
-def _work_match_keys(item: Mapping[str, Any], *, cid: int | None = None) -> set[tuple[str, ...]]:
+def _work_match_keys(item: Mapping[str, Any], *, cid: int | None = None) -> WorkIdentityIndex:
     projected = _with_work_identity_fields(item)
-    keys = set(book_row_identity_match_keys(projected))
-    if not keys:
+    exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected)
+    if not exact_keys and not prefix_keys:
         ident = book_identity(item.get("title", ""), item.get("author", ""))
         if ident != "\x1f":
-            keys.add(("identity", ident))
+            exact_keys.add(("identity", ident))
     if cid is not None and cid > 0:
-        keys.add(("candidate_id", str(cid)))
-    return keys
+        exact_keys.add(("candidate_id", str(cid)))
+    return WorkIdentityIndex(exact_keys=exact_keys, prefix_keys=prefix_keys)
 
 
 def _parse_genres(raw_genres: object, *, limit: int = 4) -> list[str]:
@@ -195,9 +200,11 @@ def _resolve_active_discovery_decisions(
             continue
 
         matching_indices = [
-            idx for idx, existing in enumerate(work_records) if existing["keys"] & keys
+            idx
+            for idx, existing in enumerate(work_records)
+            if existing["keys"].matches_index(keys)
         ]
-        merged_keys = set(keys)
+        merged_keys = keys.copy()
         merged_title = title
         merged_author = author
         merged_genres = _parse_genres(event.get("genres"))
@@ -303,7 +310,7 @@ def _build_rerank_prompt_data(
         reverse=True,
     )
 
-    seen_read_keys: set[tuple[str, ...]] = set()
+    seen_reads = WorkIdentityIndex()
     liked: list[dict[str, Any]] = []
     disliked: list[dict[str, Any]] = []
     for _recency, r in ordered_reads:
@@ -313,9 +320,9 @@ def _build_rerank_prompt_data(
         if _is_on_slate(r):
             continue
         r_keys = _work_match_keys(r)
-        if r_keys & seen_read_keys:
+        if seen_reads.matches_index(r_keys):
             continue
-        seen_read_keys.update(r_keys)
+        seen_reads.update(r_keys)
         rating = _safe_float(r.get("rating"))
         if rating is None:
             continue
@@ -343,8 +350,8 @@ def _build_rerank_prompt_data(
             continue
         if event_type == "read":
             rating = decision["value"]
-            if rating is not None and not (decision["keys"] & seen_read_keys):
-                seen_read_keys.update(decision["keys"])
+            if rating is not None and not seen_reads.matches_index(decision["keys"]):
+                seen_reads.update(decision["keys"])
                 read_entry = {"title": title, "author": author, "rating": rating}
                 if rating >= 4.0 and len(liked) < cap_items:
                     liked.append(read_entry)

@@ -27,7 +27,13 @@ from afterword_engine.main import recommendation_list
 from afterword_engine.discovery_slate import diversify_discovery_slate, empty_diagnostics
 from afterword_engine.embeddings import content_hash
 from afterword_engine.exploration import epsilon_tail_explore
-from afterword_engine.identity import book_identity, book_identity_match_index, book_row_identity_match_keys
+from afterword_engine.identity import (
+    ReadIdentityIndex,
+    book_identity,
+    book_identity_match_index,
+    book_row_identity_match_keys,
+)
+from afterword_engine.quality import active_decision_identity_index
 from afterword_engine.interaction_personalization import (
     load_cached_candidate_vectors,
     load_interaction_events,
@@ -385,12 +391,16 @@ def _score_eligible_candidates(connection: sqlite3.Connection) -> list[dict[str,
           AND q.quality_status='accepted'
           AND s.enabled=1
     """
-    read_keys = book_identity_match_index(
+    read_index = ReadIdentityIndex.from_reads(
         [dict(item) for item in connection.execute("SELECT * FROM reads").fetchall()]
     )
+    decision_index = active_decision_identity_index(connection)
     return [
-        dict(item) for item in connection.execute(query).fetchall()
-        if not book_row_identity_match_keys(dict(item)) & read_keys
+        row_dict
+        for item in connection.execute(query).fetchall()
+        if (row_dict := dict(item))
+        and not read_index.matches(row_dict)
+        and not decision_index.matches(row_dict)
     ]
 
 

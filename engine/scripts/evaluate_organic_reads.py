@@ -21,7 +21,7 @@ import sys
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from afterword_engine.identity import book_row_identity_match_keys
+from afterword_engine.identity import book_row_exact_and_prefix_match_keys
 from afterword_engine.ingestion import read_identity_rows_with_current_verified_work_ids
 from afterword_engine.learning import HISTORICAL_READ_SOURCES
 from afterword_engine.read_dates import read_day
@@ -199,12 +199,16 @@ def evaluate_organic_reads(db_path: Path, *, since: str = DEFAULT_SINCE) -> dict
             "WHERE s.enabled = 1 AND q.quality_status = 'accepted'"
         ).fetchall()
         cand_created_by_id: dict[int, datetime | None] = {}
-        by_key: dict[tuple[str, ...], list[sqlite3.Row]] = collections.defaultdict(list)
+        by_exact_key: dict[tuple[str, ...], list[sqlite3.Row]] = collections.defaultdict(list)
+        by_prefix_key: dict[tuple[str, ...], list[sqlite3.Row]] = collections.defaultdict(list)
         for cand in candidates:
             cand_id = int(cand["id"])
             cand_created_by_id[cand_id] = _parse_utc_timestamp(cand["created_at"])[0]
-            for key in book_row_identity_match_keys(cand):
-                by_key[key].append(cand)
+            cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(cand)
+            for key in cand_exact:
+                by_exact_key[key].append(cand)
+            for key in cand_prefix:
+                by_prefix_key[key].append(cand)
 
         details: list[dict[str, Any]] = []
         in_pool = 0
@@ -219,12 +223,18 @@ def evaluate_organic_reads(db_path: Path, *, since: str = DEFAULT_SINCE) -> dict
             assert read_cutoff is not None
 
             matched_by_id: dict[int, sqlite3.Row] = {}
-            for key in book_row_identity_match_keys(read):
-                for cand in by_key.get(key, ()):
-                    cand_id = int(cand["id"])
-                    cand_created = cand_created_by_id.get(cand_id)
-                    if cand_created is not None and cand_created < read_cutoff:
-                        matched_by_id[cand_id] = cand
+            read_exact, read_prefix = book_row_exact_and_prefix_match_keys(read)
+            matched_cands: list[sqlite3.Row] = []
+            for key in read_exact:
+                matched_cands.extend(by_exact_key.get(key, ()))
+                matched_cands.extend(by_prefix_key.get(key, ()))
+            for key in read_prefix:
+                matched_cands.extend(by_exact_key.get(key, ()))
+            for cand in matched_cands:
+                cand_id = int(cand["id"])
+                cand_created = cand_created_by_id.get(cand_id)
+                if cand_created is not None and cand_created < read_cutoff:
+                    matched_by_id[cand_id] = cand
 
             best_rank: int | None = None
             best_score: float | None = None

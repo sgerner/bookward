@@ -170,11 +170,13 @@ from .llm_reranker import (
 rerank_with_llm_sync = _default_rerank_with_llm_sync
 from .identity import (
     ReadIdentityIndex,
+    WorkIdentityIndex,
     book_identity,
     book_identity_match_index,
     book_openlibrary_work_id,
     book_row_identity_match_keys,
 )
+from .quality import active_decision_identity_index
 from .isbn import isbn_parts
 from . import profiles as identity_store
 from .tenancy import ProfileDeletedError, current_profile_id, profile_database_path, profile_scope
@@ -3557,8 +3559,9 @@ def _recommendation_identity_context(connection=None):
         "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
         "WHERE c.status IN ('saved','imported')"
     )
-    shortlisted_keys = book_identity_match_index(shortlist_rows)
-    return read_identity_index, shortlisted_keys
+    shortlisted_index = book_identity_match_index(shortlist_rows)
+    decision_index = active_decision_identity_index(connection)
+    return read_identity_index, shortlisted_index, decision_index
 
 
 def _recommendation_rows(
@@ -3637,28 +3640,34 @@ def _recommendation_rows(
     )
     if identity_context is None:
         identity_context = _recommendation_identity_context(connection)
-    read_identity_index, shortlisted_keys = identity_context
+    if len(identity_context) == 3:
+        read_identity_index, shortlisted_index, decision_index = identity_context
+    else:
+        read_identity_index, shortlisted_index = identity_context
+        decision_index = active_decision_identity_index(connection)
     has_filters = bool((search and search.strip()) or (genre and genre.strip()))
     visible = []
-    seen_recommendation_keys = set()
+    seen_recommendations = WorkIdentityIndex()
     for item in result:
         item.pop("active_decision_at", None)
         item.pop("active_decision_id", None)
         if item["status"] == "saved":
             visible.append(item)
             continue
-        keys = book_row_identity_match_keys(item)
         if item["status"] == "imported":
             if not include_imported:
                 continue
             visible.append(item)
             continue
-        if read_identity_index.matches(item) or keys & shortlisted_keys:
+        keys = book_row_identity_match_keys(item)
+        if read_identity_index.matches(item) or bool(keys & shortlisted_index):
             continue
-        if item["status"] == "recommended" and keys & seen_recommendation_keys:
+        if not is_decision_archive and bool(keys & decision_index):
+            continue
+        if item["status"] == "recommended" and seen_recommendations.matches_index(keys):
             continue
         if item["status"] == "recommended":
-            seen_recommendation_keys.update(keys)
+            seen_recommendations.update(keys)
         visible.append(item)
     if has_filters:
         visible = [
@@ -5409,18 +5418,23 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
                     ids,
                 ).fetchall()
             }
-            read_identity_index, shortlisted_keys = _recommendation_identity_context(
-                connection
+            read_identity_index, shortlisted_index, decision_index = (
+                _recommendation_identity_context(connection)
             )
-            seen_keys = set()
+            seen_candidates = WorkIdentityIndex()
             for candidate_id in ids:
                 candidate = candidate_rows.get(candidate_id)
                 if not candidate:
                     continue
                 keys = book_row_identity_match_keys(candidate)
-                if read_identity_index.matches(candidate) or keys & shortlisted_keys or keys & seen_keys:
+                if (
+                    read_identity_index.matches(candidate)
+                    or bool(keys & shortlisted_index)
+                    or bool(keys & decision_index)
+                    or seen_candidates.matches_index(keys)
+                ):
                     continue
-                seen_keys.update(keys)
+                seen_candidates.update(keys)
                 items.append(_format_recommendation_item(candidate))
     return {"period": period, "ids": ids, "found": True, "items": items}
 

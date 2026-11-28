@@ -210,12 +210,17 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
         "FROM read_metadata WHERE verified_work_id!=''"
     )
+    from .identity import WorkIdentityIndex, book_row_identity_match_keys
     from .ingestion import read_identity_rows_with_current_verified_work_ids
+    from .quality import active_decision_identity_index, recover_stale_hidden_candidates
 
     read_identity_history = read_identity_rows_with_current_verified_work_ids(
         read_history, read_metadata_rows
     )
     read_identity_index = ReadIdentityIndex.from_reads(read_identity_history)
+    with transaction() as con:
+        recover_stale_hidden_candidates(con)
+    decision_index = active_decision_identity_index()
     candidates = rows(
         "SELECT c.*, s.name source_name, s.weight source_weight, "
         "q.work_id quality_work_id,q.provider quality_provider,"
@@ -229,8 +234,10 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         "AND s.enabled=1"
     )
     candidates = [
-        item for item in candidates
+        item
+        for item in candidates
         if not read_identity_index.matches(item)
+        and not (item.get("status") != "maybe_later" and decision_index.matches(item))
     ]
     with transaction() as con:
         con.execute(
@@ -279,16 +286,19 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         for item, vector in zip(candidate_items, all_candidate_vectors)
     }
     candidate_vectors = [vectors_by_id[int(item["id"])] for item in candidates]
-    from .identity import book_row_identity_match_keys
     with connect() as con:
         shelf_rows = con.execute(
             "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id FROM goodreads_shelf_items"
         ).fetchall()
-    to_read_keys: set[tuple[str, ...]] = set()
-    currently_reading_keys: set[tuple[str, ...]] = set()
+    to_read_index = WorkIdentityIndex()
+    currently_reading_index = WorkIdentityIndex()
     for srow in shelf_rows:
-        target = currently_reading_keys if srow["shelf"] == "currently-reading" else to_read_keys
-        target.update(book_row_identity_match_keys(dict(srow)))
+        target = (
+            currently_reading_index
+            if srow["shelf"] == "currently-reading"
+            else to_read_index
+        )
+        target.add(dict(srow))
 
     ranked = rank_candidates(reads, read_vectors, candidates, candidate_vectors)
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
@@ -298,8 +308,8 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         written = []
         to_read_written_ids: list[int] = []
         for candidate in ranked:
-            cand_keys = set(book_row_identity_match_keys(candidate))
-            if cand_keys & currently_reading_keys and candidate.get("status") in {"new", "recommended"}:
+            cand_keys = book_row_identity_match_keys(candidate)
+            if currently_reading_index.matches_index(cand_keys) and candidate.get("status") in {"new", "recommended"}:
                 con.execute(
                     "UPDATE candidates SET status='hidden', score=0, explanation='[]', score_batch_id=NULL, "
                     "updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('new', 'recommended')",
@@ -307,7 +317,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                 )
                 continue
             base_score = float(candidate["score"])
-            on_to_read = bool(cand_keys & to_read_keys)
+            on_to_read = to_read_index.matches_index(cand_keys)
             if on_to_read:
                 candidate["score"] = round(min(100.0, base_score + 10.0), 1)
                 explanation = list(candidate.get("explanation") or [])

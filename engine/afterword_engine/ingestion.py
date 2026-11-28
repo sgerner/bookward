@@ -41,6 +41,7 @@ from .database import (
     upsert_candidate_source,
 )
 from .identity import (
+    WorkIdentityIndex,
     book_author_identity_key,
     book_author_identity_keys,
     book_catalog_title_identity_key,
@@ -1151,7 +1152,7 @@ def _select_read_work_identity_batch(
         "AND q.quality_status='accepted' AND s.enabled=1"
     )
 
-    candidates_by_author: dict[str, list[tuple[dict, set]]] = {}
+    candidates_by_author: dict[str, list[tuple[dict, WorkIdentityIndex]]] = {}
     for candidate in candidates:
         if not book_openlibrary_work_id(candidate):
             continue
@@ -1187,7 +1188,7 @@ def _select_read_work_identity_batch(
         if not read_author_keys:
             continue
         seen_candidate_ids: set[int] = set()
-        author_candidates: list[tuple[dict, set]] = []
+        author_candidates: list[tuple[dict, WorkIdentityIndex]] = []
         for author_key in read_author_keys:
             for candidate, candidate_keys in candidates_by_author.get(author_key, ()):
                 candidate_id = int(candidate["id"])
@@ -1200,7 +1201,7 @@ def _select_read_work_identity_batch(
         unmatched = [
             candidate
             for candidate, candidate_keys in author_candidates
-            if not (read_keys & candidate_keys)
+            if not read_keys.matches_index(candidate_keys)
         ]
         if not unmatched:
             continue
@@ -2419,24 +2420,26 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
     """Purge recommendation evidence for removed shelf rows not remaining on any shelf or in reads."""
     if not previous_rows:
         return
-    remaining_keys: set[tuple[str, ...]] = set()
-    for row in con.execute(
-        "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
-        "FROM goodreads_shelf_items"
-    ).fetchall():
-        remaining_keys.update(book_row_identity_match_keys(dict(row)))
+    remaining_index = WorkIdentityIndex.from_items(
+        dict(row)
+        for row in con.execute(
+            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
+            "FROM goodreads_shelf_items"
+        ).fetchall()
+    )
     removed_rows = [
         row
         for row in previous_rows
-        if not set(book_row_identity_match_keys(row)).issubset(remaining_keys)
+        if not remaining_index.covers(row)
     ]
     if not removed_rows:
         return
-    read_keys: set[tuple[str, ...]] = set()
-    for row in con.execute(
-        "SELECT title, author, additional_authors, isbn, openlibrary_work_id FROM reads"
-    ).fetchall():
-        read_keys.update(book_row_identity_match_keys(dict(row)))
+    read_index = WorkIdentityIndex.from_items(
+        dict(row)
+        for row in con.execute(
+            "SELECT title, author, additional_authors, isbn, openlibrary_work_id FROM reads"
+        ).fetchall()
+    )
     # Intentional: books promoted from shelves into `reads` remain part
     # of the user's library and retain prior batches/runs so read-outcome
     # attribution and score provenance stay intact (erased via `read_ids`
@@ -2444,7 +2447,7 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
     deleted_shelf_rows = [
         row
         for row in removed_rows
-        if not (set(book_row_identity_match_keys(row)) & read_keys)
+        if not read_index.matches(row)
     ]
     if deleted_shelf_rows:
         from .decision_evidence import purge_recommendation_evidence

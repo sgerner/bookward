@@ -2399,18 +2399,18 @@ def purge_recommendation_evidence(
 
     scoring_batch_ids: set[str] = set()
     if shelf_rows and not clear_all_evidence:
-        from .identity import book_row_identity_match_keys
+        from .identity import WorkIdentityIndex
 
         matched_shelf_candidate_ids: set[int] = set()
         shelf_identity_hashes: set[str] = set()
-        shelf_match_keys: set[tuple[str, ...]] = set()
+        shelf_match_index = WorkIdentityIndex()
         for srow in shelf_rows:
-            shelf_match_keys.update(book_row_identity_match_keys(srow))
+            shelf_match_index.add(srow)
             if srow.get("title") or srow.get("author"):
                 shelf_identity_hashes.add(
                     _identity_hash(srow.get("title"), srow.get("author"))
                 )
-        if shelf_match_keys:
+        if shelf_match_index:
             for crow in connection.execute(
                 "SELECT c.id, c.title, c.author, c.source_url, c.score_batch_id, "
                 "q.work_id AS quality_work_id, q.provider AS quality_provider, "
@@ -2419,7 +2419,7 @@ def purge_recommendation_evidence(
                 "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id"
             ).fetchall():
                 cdict = dict(crow)
-                if set(book_row_identity_match_keys(cdict)) & shelf_match_keys:
+                if shelf_match_index.matches(cdict):
                     matched_shelf_candidate_ids.add(int(cdict["id"]))
                     if cdict.get("score_batch_id"):
                         scoring_batch_ids.add(str(cdict["score_batch_id"]))
@@ -2438,9 +2438,7 @@ def purge_recommendation_evidence(
                     continue
                 matched_in_batch = False
                 for cinput in bpayload.get("candidate_inputs") or ():
-                    if isinstance(cinput, Mapping) and (
-                        set(book_row_identity_match_keys(cinput)) & shelf_match_keys
-                    ):
+                    if isinstance(cinput, Mapping) and shelf_match_index.matches(cinput):
                         matched_in_batch = True
                         if cinput.get("id") is not None and not isinstance(cinput.get("id"), bool):
                             matched_shelf_candidate_ids.add(int(cinput["id"]))
@@ -2523,9 +2521,9 @@ def purge_recommendation_evidence(
                 ).fetchall()
             )
         if not clear_all_evidence:
-            from .identity import book_row_identity_match_keys
+            from .identity import WorkIdentityIndex
 
-            purged_read_keys: set[tuple[str, ...]] = set()
+            purged_read_index = WorkIdentityIndex()
             for start in range(0, len(reads), 400):
                 batch = reads[start : start + 400]
                 read_marks = ",".join("?" for _ in batch)
@@ -2537,8 +2535,8 @@ def purge_recommendation_evidence(
                     f"WHERE r.id IN ({read_marks})",
                     batch,
                 ).fetchall():
-                    purged_read_keys.update(book_row_identity_match_keys(dict(rrow)))
-            if purged_read_keys:
+                    purged_read_index.add(dict(rrow))
+            if purged_read_index:
                 for brow in connection.execute(
                     "SELECT id, payload_encoding, payload FROM scoring_batches "
                     "WHERE capture_status='complete'"
@@ -2565,7 +2563,7 @@ def purge_recommendation_evidence(
                             and cinput.get("id") is not None
                             and not isinstance(cinput.get("id"), bool)
                             and int(cinput["id"]) in boosted_ids
-                            and (set(book_row_identity_match_keys(cinput)) & purged_read_keys)
+                            and purged_read_index.matches(cinput)
                         ):
                             scoring_batch_ids.add(bid)
                             break

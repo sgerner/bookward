@@ -26,8 +26,14 @@ import httpx
 from .config import settings
 from .database import RestoreEpochError, fenced_async, row, rows, transaction
 from .http_bounds import stream_bytes_async
-from .identity import ReadIdentityIndex, book_row_identity_match_keys
+from .identity import (
+    ReadIdentityIndex,
+    WorkIdentityIndex,
+    book_identity_match_index,
+    book_row_identity_match_keys,
+)
 from .ingestion import read_identity_rows_with_current_verified_work_ids
+from .quality import active_decision_identity_index
 from .security import BLOCKED_HOSTS, safe_error_message, validate_public_url
 
 
@@ -359,7 +365,7 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
     read_index = ReadIdentityIndex.from_reads(
         read_identity_rows_with_current_verified_work_ids(read_rows, read_metadata)
     )
-    shortlist_index = ReadIdentityIndex.from_reads(
+    shortlist_index = book_identity_match_index(
         rows(
             "SELECT c.*,q.work_id quality_work_id,q.provider quality_provider,"
             "q.provider_id AS quality_provider_id,"
@@ -368,14 +374,20 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
             "WHERE c.status IN ('saved','imported')"
         )
     )
+    decision_index = active_decision_identity_index()
     selected = []
-    seen_keys = set()
+    seen_candidates = WorkIdentityIndex()
     for item in result:
         keys = book_row_identity_match_keys(item)
-        if read_index.matches(item) or shortlist_index.matches(item) or keys & seen_keys:
+        if (
+            read_index.matches(item)
+            or shortlist_index.matches_index(keys)
+            or decision_index.matches_index(keys)
+            or seen_candidates.matches_index(keys)
+        ):
             continue
         selected.append(item)
-        seen_keys.update(keys)
+        seen_candidates.update(keys)
         if len(selected) >= config["maximum_books"]:
             break
     result = selected

@@ -17,6 +17,7 @@ from difflib import SequenceMatcher
 import json
 import logging
 import re
+import sqlite3
 import threading
 import time
 import unicodedata
@@ -52,12 +53,14 @@ from .database import connect, persist_metadata_field_provenance, private_settin
 from .http_bounds import JSON_CONTENT_TYPES, stream_response_async
 from .identity import (
     ReadIdentityIndex,
+    WorkIdentityIndex,
     _AUTHOR_SUFFIXES,
     _title_without_format_suffix,
     book_author_identity_key,
     book_identity,
     book_identity_match_index,
     book_row_identity_match_keys,
+    book_rows_match_identity,
     canonical_part,
 )
 from .isbn import canonical_isbn, isbn_parts, isbn_parts_from_source
@@ -72,6 +75,23 @@ _POLLUTION_FLAGS = frozenset(
         "catalog_homonym_author",
         "catalog_derivative_edition",
         "catalog_foreign_language",
+    }
+)
+_DISQUALIFYING_DECISION_FLAGS = frozenset(
+    {
+        "missing_title",
+        "noise_title",
+        "missing_author",
+        "unknown_author",
+        "title_equals_author",
+        "title_contains_url",
+        "empty_title_tokens",
+        "invalid_source_url",
+        "corrupt_isbn",
+        "identifier_mismatch",
+        "catalog_unmatched",
+        "catalog_match_ambiguous",
+        *_POLLUTION_FLAGS,
     }
 )
 APPLE_BOOKS_SEARCH = "https://itunes.apple.com/search"
@@ -3083,10 +3103,192 @@ def _store_result(
     return any_candidate_change
 
 
+def _parse_quality_flags(raw_flags: object) -> set[str]:
+    if isinstance(raw_flags, str):
+        try:
+            parsed = json.loads(raw_flags)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return set()
+        if isinstance(parsed, list):
+            return {str(item) for item in parsed if item}
+        return set()
+    if isinstance(raw_flags, (list, tuple, set, frozenset)):
+        return {str(item) for item in raw_flags if item}
+    return set()
+
+
+def is_eligible_decision_row(item: Mapping[str, Any]) -> bool:
+    """Return whether a passed or deferred row can suppress alternate editions."""
+
+    quality_status = str(item.get("quality_status") or "").strip().casefold()
+    if quality_status in {"rejected", "quarantine"}:
+        return False
+    if _parse_quality_flags(item.get("flags_json")) & _DISQUALIFYING_DECISION_FLAGS:
+        return False
+    if local_flags(dict(item)):
+        return False
+    derivatives, foreign_languages = catalog_edition_markers(item.get("title"))
+    if derivatives or foreign_languages:
+        return False
+    if _non_latin_scripts(item.get("title")) or _non_latin_scripts(item.get("author")):
+        return False
+    return True
+
+
+def _projected_verified_identity_row(item: Mapping[str, Any]) -> dict[str, Any]:
+    projected = dict(item)
+    quality_status = str(projected.get("quality_status") or "").strip().casefold()
+    if quality_status != "accepted":
+        for key in (
+            "quality_work_id",
+            "quality_provider",
+            "quality_provider_id",
+            "quality_isbn13",
+            "quality_isbn10",
+        ):
+            projected.pop(key, None)
+    return projected
+
+
+def active_decision_identity_index(connection=None) -> WorkIdentityIndex:
+    """Build a two-tier work index of active passed and deferred reader decisions."""
+
+    fetch = (
+        (lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()])
+        if connection is not None
+        else rows
+    )
+    select_prefix = (
+        "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.status,"
+        "q.quality_status,"
+        "q.work_id AS quality_work_id,q.provider AS quality_provider,"
+        "q.provider_id AS quality_provider_id,"
+        "q.isbn13 AS quality_isbn13,q.isbn10 AS quality_isbn10,"
+        "COALESCE((SELECT f.id FROM feedback f "
+        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
+        "ORDER BY f.id DESC LIMIT 1), 0) AS latest_feedback_id"
+    )
+    where_decisions = (
+        " FROM candidates c "
+        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+        "WHERE c.status='maybe_later' "
+        "OR (c.status='rejected' AND ("
+        "SELECT f.action FROM feedback f "
+        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
+        "ORDER BY f.id DESC LIMIT 1"
+        ")='reject')"
+    )
+    try:
+        decision_rows = fetch(f"{select_prefix},q.flags_json{where_decisions}")
+    except sqlite3.OperationalError as exc:
+        if "no such column: q.flags_json" not in str(exc).casefold():
+            raise
+        decision_rows = fetch(f"{select_prefix}{where_decisions}")
+
+    if not decision_rows:
+        return WorkIdentityIndex()
+
+    restored_rows = fetch(
+        f"{select_prefix}"
+        " FROM candidates c "
+        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+        "WHERE c.status='recommended' AND ("
+        "SELECT f.action FROM feedback f "
+        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
+        "ORDER BY f.id DESC LIMIT 1"
+        ")='restore'"
+    )
+    projected_restores = [
+        (int(rrow.get("latest_feedback_id") or 0), _projected_verified_identity_row(rrow))
+        for rrow in restored_rows
+        if int(rrow.get("latest_feedback_id") or 0) > 0
+    ]
+
+    index = WorkIdentityIndex()
+    for drow in decision_rows:
+        if not is_eligible_decision_row(drow):
+            continue
+        projected = _projected_verified_identity_row(drow)
+        decision_feedback_id = int(drow.get("latest_feedback_id") or 0)
+        if projected_restores and any(
+            restore_fid > decision_feedback_id
+            and book_rows_match_identity(projected, restore_item)
+            for restore_fid, restore_item in projected_restores
+        ):
+            continue
+        index.add(projected)
+    return index
+
+
+def recover_stale_hidden_candidates(
+    con,
+    *,
+    currently_reading_index: WorkIdentityIndex | None = None,
+) -> int:
+    """Reset stale currently-reading hidden rows that carry no active user rejection."""
+
+    if currently_reading_index is None:
+        try:
+            shelf_rows = con.execute(
+                "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
+                "FROM goodreads_shelf_items WHERE shelf='currently-reading'"
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table: goodreads_shelf_items" not in str(exc).casefold():
+                raise
+            return 0
+        currently_reading_index = WorkIdentityIndex.from_items(
+            dict(srow) for srow in shelf_rows
+        )
+
+    hidden_rows = con.execute(
+        """SELECT c.id, c.title, c.author, c.source_url, c.isbn13, c.isbn10,
+        q.work_id AS quality_work_id, q.provider AS quality_provider,
+        q.provider_id AS quality_provider_id,
+        q.isbn13 AS quality_isbn13, q.isbn10 AS quality_isbn10
+        FROM candidates c
+        LEFT JOIN candidate_quality q ON q.candidate_id = c.id
+        WHERE c.status = 'hidden'
+          AND NOT EXISTS (
+              SELECT 1 FROM feedback f
+              WHERE f.candidate_id = c.id
+                AND f.undone_at IS NULL
+                AND f.action IN ('reject', 'maybe_later')
+                AND f.id = (
+                    SELECT MAX(f2.id) FROM feedback f2
+                    WHERE f2.candidate_id = c.id
+                      AND f2.undone_at IS NULL
+                )
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM recommendation_events e
+              WHERE e.candidate_id = c.id
+                AND e.event_type IN ('reject', 'maybe_later')
+                AND e.id = (
+                    SELECT MAX(e2.id) FROM recommendation_events e2
+                    WHERE e2.candidate_id = c.id
+                )
+          )"""
+    ).fetchall()
+    recoverable_ids = [
+        int(hrow["id"])
+        for hrow in hidden_rows
+        if not currently_reading_index.matches(dict(hrow))
+    ]
+    if not recoverable_ids:
+        return 0
+    con.executemany(
+        "UPDATE candidates SET status='new', score=0, explanation='[]', score_batch_id=NULL, "
+        "updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='hidden'",
+        ((cid,) for cid in recoverable_ids),
+    )
+    return len(recoverable_ids)
+
+
 def _dedupe_and_hide(con) -> int:
     """Reject read overlaps and active duplicates of saved/imported books."""
 
-    changed = 0
+    changed = recover_stale_hidden_candidates(con)
 
     def reject_candidates(candidate_ids, flag):
         nonlocal changed
@@ -3117,13 +3319,18 @@ def _dedupe_and_hide(con) -> int:
     from .ingestion import read_identity_rows_with_current_verified_work_ids
 
     read_rows = [dict(item) for item in con.execute("SELECT * FROM reads").fetchall()]
-    read_metadata_rows = [
-        dict(item)
-        for item in con.execute(
-            "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
-            "FROM read_metadata WHERE verified_work_id!=''"
-        ).fetchall()
-    ]
+    try:
+        read_metadata_rows = [
+            dict(item)
+            for item in con.execute(
+                "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
+                "FROM read_metadata WHERE verified_work_id!=''"
+            ).fetchall()
+        ]
+    except sqlite3.OperationalError as exc:
+        if "no such table: read_metadata" not in str(exc).casefold():
+            raise
+        read_metadata_rows = []
     read_index = ReadIdentityIndex.from_reads(
         read_identity_rows_with_current_verified_work_ids(
             read_rows, read_metadata_rows
@@ -3133,7 +3340,7 @@ def _dedupe_and_hide(con) -> int:
     reject_candidates((item["id"] for item in overlap), "read_overlap")
     overlap_ids = {item["id"] for item in overlap}
 
-    shortlisted_keys = book_identity_match_index(
+    shortlisted_index = book_identity_match_index(
         con.execute(
             """SELECT c.title,c.author,c.isbn13,c.isbn10,
             q.work_id AS quality_work_id,q.provider AS quality_provider,
@@ -3145,26 +3352,79 @@ def _dedupe_and_hide(con) -> int:
         ).fetchall()
     )
     shortlisted_overlap = [
-        item for item in active
-        if item["id"] not in overlap_ids
-        and book_row_identity_match_keys(item) & shortlisted_keys
+        item
+        for item in active
+        if item["id"] not in overlap_ids and shortlisted_index.matches(item)
     ]
     reject_candidates((item["id"] for item in shortlisted_overlap), "shortlisted_overlap")
 
-    accepted = con.execute(
-        """SELECT c.id,c.title,c.author,c.description,c.cover_url,c.score,
+    recoverable_rejected = con.execute(
+        """SELECT c.id,c.title,c.author,c.description,c.cover_url,c.score,c.source_url,
         c.isbn13,c.isbn10,
         CASE WHEN s.enabled=1 THEN 1 ELSE 0 END AS source_enabled,
-        q.quality_score,q.work_id AS quality_work_id,
+        q.quality_score,q.flags_json,q.work_id AS quality_work_id,
         q.provider AS quality_provider,q.provider_id AS quality_provider_id,
         q.isbn13 AS quality_isbn13,q.isbn10 AS quality_isbn10
         FROM candidates c
         JOIN candidate_quality q ON q.candidate_id=c.id
         JOIN sources s ON s.id=c.source_id
-        WHERE c.status IN ('new','recommended') AND q.quality_status='accepted'"""
+        WHERE c.status='rejected'
+          AND q.quality_status='rejected'
+          AND q.flags_json IN ('["duplicate_identity"]','["shortlisted_overlap"]')
+          AND NOT EXISTS (
+              SELECT 1 FROM feedback f
+              WHERE f.candidate_id = c.id
+                AND f.undone_at IS NULL
+                AND f.id = (
+                    SELECT MAX(f2.id) FROM feedback f2
+                    WHERE f2.candidate_id = c.id
+                      AND f2.undone_at IS NULL
+                )
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM recommendation_events e
+              WHERE e.candidate_id = c.id
+                AND e.event_type IN ('reject', 'maybe_later')
+                AND e.id = (
+                    SELECT MAX(e2.id) FROM recommendation_events e2
+                    WHERE e2.candidate_id = c.id
+                )
+          )"""
     ).fetchall()
+    eligible_recoverable: list[dict[str, Any]] = []
+    for item in recoverable_rejected:
+        item_dict = dict(item)
+        if local_flags(item_dict):
+            continue
+        derivatives, foreign_languages = catalog_edition_markers(item_dict.get("title"))
+        if derivatives or foreign_languages:
+            continue
+        if _non_latin_scripts(item_dict.get("title")) or _non_latin_scripts(
+            item_dict.get("author")
+        ):
+            continue
+        if read_index.matches(item_dict) or shortlisted_index.matches(item_dict):
+            continue
+        eligible_recoverable.append(item_dict)
+    recoverable_by_id = {int(item["id"]): item for item in eligible_recoverable}
+
+    accepted = [
+        dict(item)
+        for item in con.execute(
+            """SELECT c.id,c.title,c.author,c.description,c.cover_url,c.score,
+            c.isbn13,c.isbn10,
+            CASE WHEN s.enabled=1 THEN 1 ELSE 0 END AS source_enabled,
+            q.quality_score,q.work_id AS quality_work_id,
+            q.provider AS quality_provider,q.provider_id AS quality_provider_id,
+            q.isbn13 AS quality_isbn13,q.isbn10 AS quality_isbn10
+            FROM candidates c
+            JOIN candidate_quality q ON q.candidate_id=c.id
+            JOIN sources s ON s.id=c.source_id
+            WHERE c.status IN ('new','recommended') AND q.quality_status='accepted'"""
+        ).fetchall()
+    ]
     ordered = sorted(
-        accepted,
+        [*accepted, *eligible_recoverable],
         key=lambda item: (
             -int(item["source_enabled"] or 0),
             -float(item["quality_score"] or 0),
@@ -3174,15 +3434,45 @@ def _dedupe_and_hide(con) -> int:
             int(item["id"]),
         ),
     )
-    seen_keys = set()
-    duplicate_ids = []
+    seen_index = WorkIdentityIndex()
+    duplicate_ids: list[int] = []
+    recovered_rows: list[tuple[str, int]] = []
+    relabeled_duplicate_ids: list[int] = []
     for item in ordered:
-        keys = book_row_identity_match_keys(item)
-        if keys & seen_keys:
-            duplicate_ids.append(int(item["id"]))
+        cid = int(item["id"])
+        if seen_index.matches(item):
+            if cid in recoverable_by_id:
+                if str(item.get("flags_json") or "") != '["duplicate_identity"]':
+                    relabeled_duplicate_ids.append(cid)
+            else:
+                duplicate_ids.append(cid)
             continue
-        seen_keys.update(keys)
+        seen_index.add(item)
+        if cid in recoverable_by_id:
+            restored_status = (
+                "recommended" if float(item.get("score") or 0) > 0 else "new"
+            )
+            recovered_rows.append((restored_status, cid))
     reject_candidates(duplicate_ids, "duplicate_identity")
+    if relabeled_duplicate_ids:
+        encoded_dup_flag = json.dumps(["duplicate_identity"])
+        con.executemany(
+            "UPDATE candidate_quality SET flags_json=?,updated_at=CURRENT_TIMESTAMP "
+            "WHERE candidate_id=?",
+            ((encoded_dup_flag, cid) for cid in relabeled_duplicate_ids),
+        )
+        changed += len(relabeled_duplicate_ids)
+    if recovered_rows:
+        con.executemany(
+            "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            recovered_rows,
+        )
+        con.executemany(
+            "UPDATE candidate_quality SET quality_status='accepted',flags_json='[]',"
+            "updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
+            ((cid,) for _status, cid in recovered_rows),
+        )
+        changed += len(recovered_rows)
     return changed
 
 
