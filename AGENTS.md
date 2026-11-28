@@ -15,7 +15,7 @@ Guidelines for coding agents working in the Bookward repository.
 Run the same local checks enforced by `.github/workflows/ci.yml` before opening a pull request:
 
 ~~~bash
-# Frontend
+# Frontend (npm test requires headless Chrome or Chromium; set CHROME_BIN=/path/to/chrome to override)
 npm ci
 npm run check
 npm test

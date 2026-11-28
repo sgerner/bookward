@@ -35,6 +35,9 @@ jobs:
         run: npm run check
 
       - name: Unit tests
+        env:
+          DBUS_SESSION_BUS_ADDRESS: /dev/null
+          DBUS_SYSTEM_BUS_ADDRESS: /dev/null
         run: npm test
 
       - name: Production build

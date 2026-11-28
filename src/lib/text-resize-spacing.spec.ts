@@ -1,8 +1,6 @@
-import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
-import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
@@ -12,6 +10,7 @@ import { render } from "svelte/server";
 import { build, type Plugin } from "vite";
 import { describe, expect, it } from "vitest";
 import ThemePicker from "./components/ThemePicker.svelte";
+import { resolveChromeBinary, spawnIsolatedChrome } from "./test-chrome";
 
 const LIB_DIR = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(LIB_DIR, "../..");
@@ -19,39 +18,6 @@ const ROUTES_DIR = join(LIB_DIR, "../routes");
 
 function readSource(relativePath: string): string {
   return readFileSync(fileURLToPath(new URL(relativePath, import.meta.url)), "utf8");
-}
-
-function findChromeBinary(): string | null {
-  const pwRoot = join(homedir(), ".cache/ms-playwright");
-  const pwHeadlessShell = existsSync(pwRoot)
-    ? readdirSync(pwRoot)
-        .filter((name) => name.startsWith("chromium_headless_shell-"))
-        .sort()
-        .reverse()
-        .map((name) =>
-          join(pwRoot, name, "chrome-headless-shell-linux64/chrome-headless-shell"),
-        )
-    : [];
-  const pwCandidates = existsSync(pwRoot)
-    ? readdirSync(pwRoot)
-        .filter((name) => name.startsWith("chromium-"))
-        .sort()
-        .reverse()
-        .map((name) => join(pwRoot, name, "chrome-linux64/chrome"))
-    : [];
-  const candidates = [
-    process.env.CHROME_BIN,
-    ...pwHeadlessShell,
-    ...pwCandidates,
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ];
-  for (const candidate of candidates) {
-    if (candidate && existsSync(candidate)) return candidate;
-  }
-  return null;
 }
 
 function getFreePort(): Promise<number> {
@@ -73,8 +39,17 @@ class CdpClient {
     number,
     { resolve: (value: unknown) => void; reject: (err: Error) => void }
   >();
+  private terminalError: Error | null = null;
 
   constructor(private readonly wsUrl: string) {}
+
+  failPending(err: Error): void {
+    this.terminalError ??= err;
+    for (const waiter of this.pending.values()) {
+      waiter.reject(this.terminalError);
+    }
+    this.pending.clear();
+  }
 
   async connect(): Promise<void> {
     const ws = new WebSocket(this.wsUrl);
@@ -84,6 +59,17 @@ class CdpClient {
       ws.addEventListener("error", () => rejectOpen(new Error("CDP WebSocket error")), {
         once: true,
       });
+      ws.addEventListener(
+        "close",
+        () => rejectOpen(new Error("CDP WebSocket closed during handshake")),
+        { once: true },
+      );
+    });
+    ws.addEventListener("close", () => {
+      this.failPending(new Error("CDP WebSocket closed unexpectedly"));
+    });
+    ws.addEventListener("error", () => {
+      this.failPending(new Error("CDP WebSocket error"));
     });
     ws.addEventListener("message", (event) => {
       const payload = JSON.parse(String(event.data)) as {
@@ -104,6 +90,12 @@ class CdpClient {
     method: string,
     params: Record<string, unknown> = {},
   ): Promise<T> {
+    if (this.terminalError) {
+      return Promise.reject(this.terminalError);
+    }
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error("CDP WebSocket is not open"));
+    }
     const id = this.nextId++;
     return new Promise<T>((resolveSend, rejectSend) => {
       this.pending.set(id, {
@@ -130,6 +122,7 @@ class CdpClient {
   }
 
   close(): void {
+    this.failPending(new Error("CDP client closed"));
     this.ws?.close();
   }
 }
@@ -443,36 +436,56 @@ async function withHarnessServer<T>(
   }
 }
 
-async function withHeadlessChrome<T>(fn: (cdp: CdpClient) => Promise<T>): Promise<T> {
-  const binary = findChromeBinary();
-  if (!binary) {
-    throw new Error("Chrome binary unavailable");
-  }
-  const tempDir = mkdtempSync(join(tmpdir(), "bookward-reflow-spec-"));
+async function withHeadlessChrome<T>(
+  binary: string,
+  fn: (cdp: CdpClient) => Promise<T>,
+): Promise<T> {
   const debugPort = await getFreePort();
-  let proc: ChildProcess | null = null;
+  const { proc, close } = spawnIsolatedChrome({
+    binary,
+    profilePrefix: "bookward-reflow-spec-",
+    args: [
+      ...(binary.includes("chrome-headless-shell") ? [] : ["--headless=new"]),
+      "--enable-features=NetworkService,NetworkServiceInProcess",
+      `--remote-debugging-port=${debugPort}`,
+      "about:blank",
+    ],
+    stdio: "ignore",
+  });
+
   let cdp: CdpClient | null = null;
+  let closing = false;
+  let crashError: Error | null = null;
+  let rejectCrash: ((err: Error) => void) | null = null;
+  const crashPromise = new Promise<never>((_, reject) => {
+    rejectCrash = reject;
+  });
+  crashPromise.catch(() => {});
+
+  const onProcessFailure = (err: Error) => {
+    if (closing) return;
+    crashError ??= err;
+    cdp?.failPending(crashError);
+    rejectCrash?.(crashError);
+  };
+  proc.on("error", (err) => {
+    onProcessFailure(new Error(`Chrome process error: ${err.message}`));
+  });
+  proc.on("exit", () => {
+    onProcessFailure(new Error("Chrome process exited unexpectedly"));
+  });
 
   try {
-    proc = spawn(
-      binary,
-      [
-        ...(binary.includes("chrome-headless-shell") ? [] : ["--headless=new"]),
-        "--no-sandbox",
-        "--disable-gpu",
-        "--disable-dev-shm-usage",
-        "--enable-features=NetworkService,NetworkServiceInProcess",
-        `--remote-debugging-port=${debugPort}`,
-        `--user-data-dir=${tempDir}`,
-        "about:blank",
-      ],
-      { stdio: "ignore" },
-    );
-
     let wsUrl = "";
     for (let attempt = 0; attempt < 80; attempt++) {
+      if (crashError) throw crashError;
       try {
-        const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
+        const res = await Promise.race([
+          fetch(`http://127.0.0.1:${debugPort}/json/list`, {
+            signal: AbortSignal.timeout(500),
+          }),
+          crashPromise,
+        ]);
         if (res.ok) {
           const targets = (await res.json()) as Array<{
             type: string;
@@ -484,21 +497,29 @@ async function withHeadlessChrome<T>(fn: (cdp: CdpClient) => Promise<T>): Promis
             break;
           }
         }
-      } catch {}
-      await new Promise((r) => setTimeout(r, 50));
+      } catch (err) {
+        if (crashError) throw crashError;
+        if (err instanceof Error && err.message.startsWith("Chrome process ")) {
+          throw err;
+        }
+      }
+      await Promise.race([
+        new Promise<void>((r) => setTimeout(r, 50)),
+        crashPromise,
+      ]);
     }
+    if (crashError) throw crashError;
     if (!wsUrl) throw new Error("Timed out connecting to headless Chrome");
 
     cdp = new CdpClient(wsUrl);
-    await cdp.connect();
+    await Promise.race([cdp.connect(), crashPromise]);
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
     return await fn(cdp);
   } finally {
+    closing = true;
     cdp?.close();
-    proc?.kill("SIGTERM");
-    await new Promise((r) => setTimeout(r, 100));
-    rmSync(tempDir, { recursive: true, force: true });
+    await close();
   }
 }
 
@@ -719,11 +740,10 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
     expect(standaloneRender.body).not.toContain("max-h-[min(22rem,45vh)]");
   });
 
-  const chromeIt = findChromeBinary() ? it : it.skip;
-
-  chromeIt(
+  it(
     "mounts the real Svelte route and ModalDialog/PopoverDialog components in Chromium to verify compact ThemePicker anchoring, 320px sticky nav flow, single-scroll ModalDialog trapping, and .btn reflow across routes",
     async () => {
+      const chromeBinary = resolveChromeBinary();
       const assets = await buildRealComponentHarness();
       const homeData = createHomeFixtureData();
       const homeForm = {
@@ -737,7 +757,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
       };
 
       await withHarnessServer(assets, async (baseUrl) => {
-        await withHeadlessChrome(async (cdp) => {
+        await withHeadlessChrome(chromeBinary, async (cdp) => {
           await cdp.send("Emulation.setDeviceMetricsOverride", {
             width: 1280,
             height: 800,
