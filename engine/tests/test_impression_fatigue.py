@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 import sqlite3
 import sys
@@ -129,7 +129,7 @@ def test_load_unacted_visible_impression_counts_excludes_acted_and_old(tmp_path:
         counts = load_unacted_visible_impression_counts(
             con,
             window_days=21,
-            now=datetime(2026, 11, 15, tzinfo=timezone.utc),
+            now=datetime(2026, 11, 15, tzinfo=UTC),
         )
         assert counts == {10: 2}
     finally:

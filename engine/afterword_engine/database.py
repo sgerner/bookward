@@ -11,7 +11,7 @@ import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from .config import settings
 from .covers import (
     METADATA_NORMALIZATION_VERSION,
@@ -1709,7 +1709,7 @@ def _write_tombstone_marker(db_path: Path, **fields) -> None:
     payload = {
         **existing,
         "deleted_at": existing.get("deleted_at")
-        or datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        or datetime.now(UTC).isoformat(timespec="seconds"),
         "scrub_pending": existing.get("scrub_pending", True),
         **fields,
     }
@@ -2420,7 +2420,7 @@ def persist_metadata_field_provenance(
         sources = [{"provider": default_provider, "provider_id": default_provider_id}]
 
     payloads = provenance.get("source_payloads", []) if isinstance(provenance, dict) else []
-    now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    now = datetime.now(UTC).isoformat(timespec="microseconds")
     written = 0
     seen = set()
     for source in sources:

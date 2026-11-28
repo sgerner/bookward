@@ -7,7 +7,7 @@ import re
 import shutil
 import sqlite3
 from collections import namedtuple
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -158,7 +158,7 @@ def _build_complete_run(rec_id: int, idx: int) -> str:
             request_context={"status": "recommended", "limit": 20, "offset": 0},
         )
         ev["captured_at"] = (
-            datetime(2026, 10, 1, tzinfo=timezone.utc) + timedelta(minutes=idx)
+            datetime(2026, 10, 1, tzinfo=UTC) + timedelta(minutes=idx)
         ).isoformat()
     return create_recommendation_run(
         [cand], decision_evidence=ev, status="recommended", limit=20
@@ -247,7 +247,7 @@ def test_non_ranking_recommendation_statuses_skip_run_creation_and_preserve_attr
 
 
 def test_impression_fatigue_query_uses_partial_visible_index(database):
-    now = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
     with transaction() as con:
         _source_id, candidate_ids = _seed_source_and_candidates(con)
         rec_id = candidate_ids[0]
@@ -443,7 +443,7 @@ def test_telemetry_pruning_removes_aged_unattributed_rows_and_preserves_outcomes
     database, monkeypatch
 ):
     monkeypatch.setattr(settings, "retention_enabled", True)
-    now = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
     old_ts = (now - timedelta(days=TELEMETRY_RETENTION_DAYS + 30)).isoformat()
     recent_ts = (now - timedelta(days=TELEMETRY_RETENTION_DAYS - 15)).isoformat()
 
@@ -728,7 +728,7 @@ def test_operational_maintenance_honors_exact_retention_windows_and_protects_lea
     assert DELIVERIES_RETENTION_DAYS == 180
     assert DELIVERIES_KEEP_PER_CHANNEL == 2
 
-    now = datetime(2026, 11, 21, 15, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 21, 15, 0, tzinfo=UTC)
     today_sql = now.strftime("%Y-%m-%d %H:%M:%S")
     within_30d_sql = (now - timedelta(days=20)).strftime("%Y-%m-%d %H:%M:%S")
     beyond_30d_sql = (now - timedelta(days=45)).strftime("%Y-%m-%d %H:%M:%S")
@@ -862,7 +862,7 @@ def test_bounded_multi_transaction_maintenance_resumes_across_passes(
     database, monkeypatch
 ):
     monkeypatch.setattr(settings, "retention_enabled", True)
-    now = datetime(2026, 11, 21, 18, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 21, 18, 0, tzinfo=UTC)
     old_iso = (now - timedelta(days=120)).isoformat()
     old_sql = (now - timedelta(days=60)).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -976,7 +976,7 @@ def test_migration_28_has_no_startup_deletes_and_maintenance_batches_orphan_clea
 def test_link_table_cleanup_preserves_attributed_runs_without_complete_capture(
     database, monkeypatch
 ):
-    now = datetime(2026, 11, 21, 16, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 21, 16, 0, tzinfo=UTC)
     old_ts = (now - timedelta(days=TELEMETRY_RETENTION_DAYS + 20)).isoformat()
 
     with transaction() as con:
@@ -1195,7 +1195,7 @@ def test_conservative_defaults_and_decoupled_rotation_and_retention_controls(
     assert is_storage_retention_enabled() is False
     assert is_evidence_rotation_enabled() is False
 
-    now = datetime(2026, 11, 21, 19, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 21, 19, 0, tzinfo=UTC)
     old_sql = (now - timedelta(days=60)).strftime("%Y-%m-%d %H:%M:%S")
     with transaction() as con:
         _source_id, candidate_ids = _seed_source_and_candidates(con)

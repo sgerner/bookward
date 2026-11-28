@@ -1,7 +1,7 @@
 import asyncio
 import json
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -240,7 +240,7 @@ def test_bounded_quality_recovery_selects_due_rows_and_skips_curated(database):
     fresh_accepted_outage = add_candidate("Fresh Accepted Outage", "A Writer")
     pending = add_candidate("Pending Without ISBN", "A Writer")
     legacy_pending = add_candidate("Legacy Pending Without ISBN", "A Writer")
-    reference_time = datetime(2026, 10, 2, tzinfo=timezone.utc)
+    reference_time = datetime(2026, 10, 2, tzinfo=UTC)
 
     with transaction() as con:
         for candidate_id, status, version in (
@@ -2196,7 +2196,7 @@ def test_quarantined_false_negative_recovers_after_cooldown_or_manual_retry(data
     early_ids = {
         int(item["id"])
         for item in candidate_quality_audit_candidates(
-            now=datetime(2026, 10, 8, tzinfo=timezone.utc)
+            now=datetime(2026, 10, 8, tzinfo=UTC)
         )
     }
     assert v6_quarantined not in early_ids
@@ -2206,7 +2206,7 @@ def test_quarantined_false_negative_recovers_after_cooldown_or_manual_retry(data
     due_after_cooldown_ids = {
         int(item["id"])
         for item in candidate_quality_audit_candidates(
-            now=datetime(2026, 10, 16, tzinfo=timezone.utc)
+            now=datetime(2026, 10, 16, tzinfo=UTC)
         )
     }
     assert {v6_quarantined, v4_no_isbn_quarantined} <= due_after_cooldown_ids

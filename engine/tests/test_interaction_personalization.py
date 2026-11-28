@@ -2,7 +2,7 @@ import json
 import sqlite3
 import statistics
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import afterword_engine.interaction_personalization as ip
 from afterword_engine.interaction_personalization import (
@@ -12,7 +12,7 @@ from afterword_engine.interaction_personalization import (
 )
 
 
-NOW = datetime(2026, 9, 24, 12, tzinfo=timezone.utc)
+NOW = datetime(2026, 9, 24, 12, tzinfo=UTC)
 
 
 def interaction(number, event_type, subject, *, value=None, days_ago=0):

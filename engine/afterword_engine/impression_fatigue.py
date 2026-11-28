@@ -9,7 +9,7 @@ impressions into negative training labels.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .database import connect
@@ -24,7 +24,7 @@ def load_unacted_visible_impression_counts(
     """Return distinct visible impression days in the window per unacted candidate."""
     if window_days <= 0:
         return {}
-    reference = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    reference = (now or datetime.now(UTC)).astimezone(UTC)
     cutoff = (reference - timedelta(days=int(window_days))).isoformat()
     query = """
         SELECT i.candidate_id, COUNT(DISTINCT substr(i.visible_at, 1, 10)) AS visible_days

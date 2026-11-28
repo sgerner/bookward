@@ -1,6 +1,6 @@
 """Date parsing shared by reading-history signals."""
 
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from email.utils import parsedate_to_datetime
 
 
@@ -25,8 +25,8 @@ def read_day(value: object) -> date | None:
     else:
         return None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
     try:
-        return parsed.astimezone(timezone.utc).date()
+        return parsed.astimezone(UTC).date()
     except OverflowError:
         return None
