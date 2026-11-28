@@ -12,28 +12,28 @@
     Bookmark,
     Check,
     ChevronDown,
-    Clock,
-    CircleHelp,
+    CircleQuestionMark,
     CircleUserRound,
+    Clock,
     Compass,
     Copy,
     Database,
     EllipsisVertical,
     ExternalLink,
-    History,
     KeyRound,
     Library,
     Link2,
     Mail,
     MessageCircle,
     RefreshCw,
+    RotateCcwClock,
     Search,
     Send,
     Settings2,
     Sparkles,
     ThumbsDown,
+    Trash,
     TriangleAlert,
-    Trash2,
     Upload,
     X,
   } from "@lucide/svelte";
@@ -378,7 +378,7 @@
       id: "decisions",
       label: "History",
       shortLabel: "History",
-      icon: History,
+      icon: RotateCcwClock,
     },
     { id: "sources", label: "Sources", shortLabel: "Sources", icon: Link2 },
     {
@@ -3314,7 +3314,7 @@
                         aria-busy={isPending(undoBanner.key)}
                         aria-label={`Undo ${undoBanner.undo_label ?? "this decision"}`}
                       >
-                        {#if isPending(undoBanner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<History size={14} />{/if}
+                        {#if isPending(undoBanner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} />{/if}
                         Undo
                       </button>
                     </form>
@@ -3356,7 +3356,7 @@
                       class={`mt-0.5 grid size-9 shrink-0 place-items-center rounded-xl ${formIsError ? "preset-tonal-error" : "preset-tonal-success"}`}
                       aria-hidden="true"
                     >
-                      {#if formIsError}<CircleHelp size={18} />{:else}<Check size={18} />{/if}
+                      {#if formIsError}<CircleQuestionMark size={18} />{:else}<Check size={18} />{/if}
                     </span>
                     <div class="min-w-0 flex-1">
                       <p
@@ -5658,7 +5658,7 @@
                             <span class="badge preset-tonal-error">Revoked</span>
                           {:else}
                             <details>
-                              <summary class="btn btn-sm btn-reflow min-h-9 cursor-pointer preset-tonal-error" aria-label={`Revoke API token ${token.name}`}><Trash2 size={14} /> Revoke</summary>
+                              <summary class="btn btn-sm btn-reflow min-h-9 cursor-pointer preset-tonal-error" aria-label={`Revoke API token ${token.name}`}><Trash size={14} /> Revoke</summary>
                               <form method="POST" action="?/revokeApiToken" use:enhance={setPending(`revoke-api-token-${token.id}`, optimisticRevokeToken)} class="mt-2 grid max-w-xs justify-items-start gap-2">
                                 <ProfileField profileId={data.user?.profile_id} />
                                 <input type="hidden" name="id" value={token.id} />
@@ -6169,7 +6169,7 @@
               role="alert"
             >
               <div class="flex min-w-0 flex-1 items-start gap-2">
-                <CircleHelp size={16} class="mt-0.5 shrink-0" />
+                <CircleQuestionMark size={16} class="mt-0.5 shrink-0" />
                 <span>{librarrSearchError}</span>
               </div>
               {#if canRetryLibrarrSearch(librarrSearchState, librarrQuery)}
