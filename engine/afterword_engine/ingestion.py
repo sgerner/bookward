@@ -1,5 +1,6 @@
 import asyncio
 import csv
+import functools
 import hashlib
 import html
 import inspect
@@ -8,7 +9,9 @@ import ipaddress
 import json
 import re
 import math
+import ssl
 import unicodedata
+import weakref
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -1011,11 +1014,17 @@ def import_csv(content: bytes) -> dict[str, int | str]:
 def import_goodreads_csv(content: bytes):
     return int(import_csv(content)["imported"])
 
+@functools.lru_cache(maxsize=1)
+def _default_ssl_context() -> ssl.SSLContext:
+    return ssl.create_default_context()
+
+
 def _source_client():
     return httpx.AsyncClient(
         timeout=settings.source_timeout_seconds,
         follow_redirects=False,
         trust_env=False,
+        verify=_default_ssl_context(),
         headers={
             "User-Agent": "Bookward/0.1 (+self-hosted book recommender)",
             "Accept-Encoding": "identity",
@@ -1282,15 +1291,8 @@ async def refresh_read_work_identities(
     }
 
 
-def read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
-    """Project fresh, provider-consistent verified work IDs onto read rows.
-
-    Read metadata is a cache, not an authority over the live read row. Its
-    identity hash must still match the current read, and the persisted Open
-    Library work ID must agree with the provider identity that was verified.
-    If the read already carries a different Open Library work ID, its metadata
-    row is ignored so the projection cannot replace a raw identity key.
-    """
+def iter_read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
+    """Yield read rows projected with fresh, provider-consistent verified work IDs."""
 
     metadata_by_read_id = {}
     for metadata in metadata_rows:
@@ -1299,7 +1301,6 @@ def read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
 
-    projected = []
     for read in reads:
         item = dict(read)
         try:
@@ -1307,14 +1308,14 @@ def read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
         except (KeyError, TypeError, ValueError, OverflowError):
             metadata = None
         if metadata is None:
-            projected.append(item)
+            yield item
             continue
 
         if str(metadata.get("identity_hash") or "") != read_metadata_identity_hash(item):
-            projected.append(item)
+            yield item
             continue
         if str(metadata.get("identity_provider") or "").strip().casefold() != "openlibrary":
-            projected.append(item)
+            yield item
             continue
 
         work_id = book_openlibrary_work_id(
@@ -1324,12 +1325,12 @@ def read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
             {"openlibrary_work_id": metadata.get("identity_provider_id") or ""}
         )
         if not work_id or work_id != provider_work_id:
-            projected.append(item)
+            yield item
             continue
 
         current_work_id = book_openlibrary_work_id(item)
         if current_work_id and current_work_id != work_id:
-            projected.append(item)
+            yield item
             continue
 
         item.update(
@@ -1340,8 +1341,22 @@ def read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
             read_metadata_identity_provider_id=provider_work_id,
             read_metadata_identity_hash=str(metadata["identity_hash"]),
         )
-        projected.append(item)
-    return projected
+        yield item
+
+
+def read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
+    """Project fresh, provider-consistent verified work IDs onto read rows.
+
+    Read metadata is a cache, not an authority over the live read row. Its
+    identity hash must still match the current read, and the persisted Open
+    Library work ID must agree with the provider identity that was verified.
+    If the read already carries a different Open Library work ID, its metadata
+    row is ignored so the projection cannot replace a raw identity key.
+    """
+
+    return list(
+        iter_read_identity_rows_with_current_verified_work_ids(reads, metadata_rows)
+    )
 
 
 def _returned_identifiers_match_read(returned, wanted13, wanted10):
@@ -2352,6 +2367,18 @@ DEFAULT_GOODREADS_SHELVES: tuple[str, ...] = ("to-read", "currently-reading")
 GoodreadsShelfRow = tuple[str, str, str, str | None, str | None]
 _PRIVATE_GOODREADS_SHELF = "private_shelf"
 GoodreadsShelfFetchResult = list[GoodreadsShelfRow] | str | None
+_GOODREADS_PARSE_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, asyncio.Lock
+] = weakref.WeakKeyDictionary()
+
+
+def _goodreads_parse_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _GOODREADS_PARSE_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _GOODREADS_PARSE_LOCKS[loop] = lock
+    return lock
 
 
 def _parse_goodreads_shelf_rows(shelf: str, content: bytes) -> list[GoodreadsShelfRow]:
@@ -2393,7 +2420,8 @@ async def _fetch_goodreads_shelf(
         return None
     except Exception:
         return None
-    return _parse_goodreads_shelf_rows(shelf, content)
+    async with _goodreads_parse_lock():
+        return await asyncio.to_thread(_parse_goodreads_shelf_rows, shelf, content)
 
 
 async def _fetch_goodreads_shelves(
@@ -2511,27 +2539,39 @@ async def import_goodreads_shelves(
         shelves=shelves,
         client=client,
     )
-    return _apply_goodreads_shelves(fetched_shelves, shelves=shelves)
+    return await asyncio.to_thread(_apply_goodreads_shelves, fetched_shelves, shelves)
 
 
-async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None):
-    url = validate_goodreads_rss_url(url)
-    content, _ = await fetch_bytes(url, allow_goodreads_http=True, client=client)
+def _parse_and_persist_goodreads_rss(content: bytes) -> int:
     feed = feedparser.parse(content)
     count = 0
     read_rows = []
     from .learning import attribute_read_outcomes
+
     with transaction() as con:
         for entry in feed.entries[:500]:
             title = str(entry.get("title", "")).strip()[:500]
-            author = str(entry.get("author_name") or entry.get("book_author_name") or "Unknown author").strip()[:300]
-            if not title: continue
+            author = str(
+                entry.get("author_name")
+                or entry.get("book_author_name")
+                or "Unknown author"
+            ).strip()[:300]
+            if not title:
+                continue
             raw_rating = entry.get("user_rating")
-            try: rating = float(raw_rating) if raw_rating else None
-            except ValueError: rating = None
-            if rating is not None and (not math.isfinite(rating) or not 0 <= rating <= 5): rating = None
+            try:
+                rating = float(raw_rating) if raw_rating else None
+            except ValueError:
+                rating = None
+            if rating is not None and (
+                not math.isfinite(rating) or not 0 <= rating <= 5
+            ):
+                rating = None
             read_at = _read_date_value(entry.get("user_read_at"))
-            isbn = str(entry.get("isbn13") or entry.get("isbn") or "").strip('="')[:32] or None
+            isbn = (
+                str(entry.get("isbn13") or entry.get("isbn") or "").strip('="')[:32]
+                or None
+            )
             read_rows.append((title, author, rating, read_at, isbn))
             count += 1
         if count > 0:
@@ -2559,6 +2599,13 @@ async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None
         )
         attribute_read_outcomes(con)
     return count
+
+
+async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None):
+    url = validate_goodreads_rss_url(url)
+    content, _ = await fetch_bytes(url, allow_goodreads_http=True, client=client)
+    async with _goodreads_parse_lock():
+        return await asyncio.to_thread(_parse_and_persist_goodreads_rss, content)
 
 
 def _schema_type_matches(value, *wanted):

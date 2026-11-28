@@ -4834,3 +4834,304 @@ def test_admin_password_reset_blocks_sso_only_accounts_and_rejects_reserved_user
 
     reloaded = profiles.account_by_id(sso_reader["id"])
     assert reloaded["must_change_password"] is False
+
+
+def test_large_csv_and_goodreads_rss_imports_keep_event_loop_and_health_responsive(
+    identity_store, monkeypatch
+):
+    import httpx
+    import afterword_engine.ingestion as ingestion_mod
+    import afterword_engine.main as main_mod
+
+    alice = profiles.create_account("import-alice", "import-alice-password-with-length")
+    bob = profiles.create_account("import-bob", "import-bob-password-with-length")
+    alice_session, _ = profiles.create_session(alice["id"])
+    bob_session, _ = profiles.create_session(bob["id"])
+
+    rss_url = "https://www.goodreads.com/review/list_rss/99999?key=secret&shelf=read"
+    for account in (alice, bob):
+        with profile_scope(account["profile_id"]):
+            initialize(seed_demo=False)
+    with profile_scope(bob["profile_id"]), transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES('Bob Steady Read','Bob Author',5,'manual')"
+        )
+    with profile_scope(alice["profile_id"]), transaction() as con:
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('goodreads_rss_url',?,1) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=1",
+            (main_mod.seal(rss_url),),
+        )
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        csv_cand_id = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Imported Book 42','Imported Author 42',93,'recommended',?,'imported-book-42')",
+            (source_id,),
+        ).lastrowid
+        rss_cand_id = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('RSS Read Title 7','RSS Read Author 7',91,'recommended',?,'rss-read-title-7')",
+            (source_id,),
+        ).lastrowid
+    with profile_scope(alice["profile_id"]):
+        run_id = main_mod.create_recommendation_run(
+            [{"id": csv_cand_id, "score": 93}, {"id": rss_cand_id, "score": 91}]
+        )
+        with transaction() as con:
+            con.execute(
+                "UPDATE recommendation_impressions SET presented_at='2025-01-01T12:00:00Z' WHERE run_id=?",
+                (run_id,),
+            )
+
+    csv_lines = [
+        "Title,Author,My Rating,Date Read,Exclusive Shelf,ISBN13"
+    ] + [
+        f'"Imported Book {idx}","Imported Author {idx % 500}",{(idx % 5) + 1},2025/06/{(idx % 28) + 1:02d},read,="9780000{idx:06d}"'
+        for idx in range(20_000)
+    ]
+    large_csv_bytes = ("\n".join(csv_lines) + "\n").encode("utf-8")
+    assert len(large_csv_bytes) < 10_000_000
+
+    def _build_rss_xml(prefix: str, include_read_at: bool) -> bytes:
+        items = []
+        for idx in range(500):
+            read_tag = (
+                "<user_read_at>Wed, 10 Jun 2026 00:00:00 +0000</user_read_at>"
+                if include_read_at
+                else ""
+            )
+            items.append(
+                f"<item><title>{prefix} Title {idx}</title>"
+                f"<author_name>{prefix} Author {idx % 100}</author_name>"
+                f"<user_rating>{(idx % 5) + 1}</user_rating>"
+                f"<user_date_added>Tue, 09 Jun 2026 00:00:00 +0000</user_date_added>"
+                f"{read_tag}<isbn>{9781000000000 + idx}</isbn></item>"
+            )
+        return (
+            "<?xml version='1.0' encoding='UTF-8'?><rss version='2.0'><channel>"
+            + "".join(items)
+            + "</channel></rss>"
+        ).encode("utf-8")
+
+    rss_payloads = {
+        "read": _build_rss_xml("RSS Read", include_read_at=True),
+        "to-read": _build_rss_xml("RSS ToRead", include_read_at=False),
+        "currently-reading": _build_rss_xml("RSS Current", include_read_at=False),
+    }
+
+    async def fake_fetch_bytes(url: str, allow_goodreads_http=False, client=None, *, return_url=False):
+        await asyncio.sleep(0.005)
+        parsed = httpx.URL(url)
+        shelf = parsed.params.get("shelf", "read")
+        body = rss_payloads[shelf]
+        if return_url:
+            return body, "application/rss+xml", url
+        return body, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion_mod, "fetch_bytes", fake_fetch_bytes)
+
+    async def run_scenario():
+        import gc
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver", timeout=5.0
+        ) as client:
+            # Warm event loop, profile overview path, and reclaim prior test garbage before measuring tick gaps.
+            warm = await client.get("/api/health")
+            assert warm.status_code == 200
+            warm_bob = await client.get(
+                "/api/overview",
+                headers={"x-bookward-session": bob_session},
+            )
+            assert warm_bob.status_code == 200
+            gc.collect()
+
+            stop_probes = asyncio.Event()
+            max_loop_stall = 0.0
+            health_statuses: list[int] = []
+            bob_statuses: list[int] = []
+
+            async def monitor_ticks():
+                nonlocal max_loop_stall
+                interval = 0.005
+                last = time.monotonic()
+                while not stop_probes.is_set():
+                    await asyncio.sleep(interval)
+                    now_mono = time.monotonic()
+                    # Measure excess delay above the scheduled sleep interval (and raw gap).
+                    max_loop_stall = max(max_loop_stall, now_mono - last)
+                    last = now_mono
+
+            async def probe_health_and_bob():
+                while not stop_probes.is_set():
+                    health_resp, bob_resp = await asyncio.gather(
+                        client.get("/api/health"),
+                        client.get(
+                            "/api/overview",
+                            headers={"x-bookward-session": bob_session},
+                        ),
+                    )
+                    health_statuses.append(health_resp.status_code)
+                    bob_statuses.append(bob_resp.status_code)
+                    await asyncio.sleep(0.02)
+
+            monitor_task = asyncio.create_task(monitor_ticks())
+            probe_task = asyncio.create_task(probe_health_and_bob())
+            try:
+                csv_resp = await client.post(
+                    "/api/import/csv",
+                    headers={"x-bookward-session": alice_session},
+                    files={"file": ("goodreads_library_export.csv", large_csv_bytes, "text/csv")},
+                )
+                assert csv_resp.status_code == 200
+                csv_body = csv_resp.json()
+                assert csv_body["imported"] == 20_000
+                assert csv_body["source"] == "goodreads_csv"
+                assert csv_body["job_id"]
+
+                rss_resp = await client.post(
+                    "/api/import/goodreads/rss",
+                    headers={"x-bookward-session": alice_session},
+                    json={"url": rss_url},
+                )
+                assert rss_resp.status_code == 200
+                rss_body = rss_resp.json()
+                assert rss_body["imported"] == 500
+                assert rss_body["shelves"] == {
+                    "to-read": 500,
+                    "currently-reading": 500,
+                }
+                assert rss_body["job_id"]
+
+                # Scheduled worker path (`handle_job("goodreads_rss")`) also stays off the event loop.
+                with profile_scope(alice["profile_id"]):
+                    scheduled_result = await main_mod.handle_job("goodreads_rss")
+                assert scheduled_result["imported"] == 500
+                assert scheduled_result["job_id"]
+
+                # Atomic invalid-rating rollback still reports row number + title and commits nothing.
+                bad_csv = (
+                    "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+                    '"Valid Row","Author One",4,2026/01/02,read\n'
+                    '"Broken Rating Book","Author Two",9,2026/01/03,read\n'
+                ).encode("utf-8")
+                bad_resp = await client.post(
+                    "/api/import/csv",
+                    headers={"x-bookward-session": alice_session},
+                    files={"file": ("bad.csv", bad_csv, "text/csv")},
+                )
+                assert bad_resp.status_code == 400
+                assert "row 3" in bad_resp.json()["detail"].lower()
+                assert "Broken Rating Book" in bad_resp.json()["detail"]
+            finally:
+                stop_probes.set()
+                await asyncio.gather(monitor_task, probe_task)
+
+            assert health_statuses and all(code == 200 for code in health_statuses)
+            assert bob_statuses and all(code == 200 for code in bob_statuses)
+            assert max_loop_stall < 0.100, f"Event-loop tick gap {max_loop_stall * 1000:.1f} ms >= 100 ms"
+
+    asyncio.run(run_scenario())
+
+    with profile_scope(alice["profile_id"]), connect() as con:
+        broken_count = con.execute(
+            "SELECT COUNT(*) FROM reads WHERE title IN ('Valid Row', 'Broken Rating Book')"
+        ).fetchone()[0]
+        attributed_candidates = {
+            item["candidate_id"]
+            for item in con.execute(
+                "SELECT e.candidate_id FROM recommendation_outcomes o "
+                "JOIN recommendation_events e ON e.id = o.event_id"
+            ).fetchall()
+        }
+        queued_kinds = {
+            item["kind"]
+            for item in con.execute(
+                "SELECT kind FROM jobs WHERE status='queued'"
+            ).fetchall()
+        }
+    assert broken_count == 0
+    assert {csv_cand_id, rss_cand_id} <= attributed_candidates
+    assert {"score", "read_work_identities"} <= queued_kinds
+
+
+def test_offloaded_csv_and_rss_imports_preserve_restore_epoch_fence(
+    identity_store, monkeypatch
+):
+    import httpx
+    import afterword_engine.ingestion as ingestion_mod
+
+    alice = profiles.create_account("fence-alice", "fence-alice-password-with-length")
+    alice_session, _ = profiles.create_session(alice["id"])
+    rss_url = "https://www.goodreads.com/review/list_rss/77777?shelf=read"
+
+    with profile_scope(alice["profile_id"]):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO reads(title,author,source) VALUES('Restored Baseline','Alice','manual')"
+            )
+        snapshot = backups.create_backup()
+        with transaction() as con:
+            con.execute("DELETE FROM reads")
+
+    async def restore_during_rss_fetch(url: str, allow_goodreads_http=False, client=None, *, return_url=False):
+        if "shelf=read" in url:
+            with profile_scope(alice["profile_id"]):
+                await asyncio.to_thread(backups.restore_backup, snapshot["id"])
+        body = (
+            b"<?xml version='1.0'?><rss version='2.0'><channel>"
+            b"<item><title>Stale RSS Book</title><author_name>Author</author_name></item>"
+            b"</channel></rss>"
+        )
+        if return_url:
+            return body, "application/rss+xml", url
+        return body, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion_mod, "fetch_bytes", restore_during_rss_fetch)
+
+    real_import_csv = ingestion_mod.import_csv
+
+    def restore_before_csv_write(payload: bytes):
+        with profile_scope(alice["profile_id"]):
+            backups.restore_backup(snapshot["id"])
+        return real_import_csv(payload)
+
+    async def run_fence_checks():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver", timeout=5.0
+        ) as client:
+            rss_conflict = await client.post(
+                "/api/import/goodreads/rss",
+                headers={"x-bookward-session": alice_session},
+                json={"url": rss_url},
+            )
+            assert rss_conflict.status_code == 409
+
+            monkeypatch.setattr(main_mod := __import__("afterword_engine.main", fromlist=["import_csv"]), "import_csv", restore_before_csv_write)
+            csv_conflict = await client.post(
+                "/api/import/csv",
+                headers={"x-bookward-session": alice_session},
+                files={
+                    "file": (
+                        "stale.csv",
+                        b'Title,Author,My Rating,Date Read,Exclusive Shelf\n"Stale CSV Book","Author",5,2026/01/02,read\n',
+                        "text/csv",
+                    )
+                },
+            )
+            assert csv_conflict.status_code == 409
+
+    asyncio.run(run_fence_checks())
+
+    with profile_scope(alice["profile_id"]), connect() as con:
+        titles = {item[0] for item in con.execute("SELECT title FROM reads").fetchall()}
+        failed_status = con.execute(
+            "SELECT value FROM settings WHERE key='goodreads_rss_last_status'"
+        ).fetchone()
+    assert titles == {"Restored Baseline"}
+    assert failed_status is None

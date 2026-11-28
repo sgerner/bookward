@@ -57,6 +57,30 @@ CREATE INDEX IF NOT EXISTS idx_candidates_status_score ON candidates(status, sco
 CREATE INDEX IF NOT EXISTS idx_candidates_source ON candidates(source_id);
 CREATE INDEX IF NOT EXISTS idx_reads_rating ON reads(rating);
 """
+
+
+def sql_impression_timestamp_us(column_expr: str) -> str:
+    """Build a deterministic SQLite UTC-microsecond expression matching ``_read_time``."""
+    normalized = f"upper(replace(trim({column_expr}), '/', '-'))"
+    rest = f"substr({normalized}, 21)"
+    tz = f"ltrim({rest}, '0123456789')"
+    frac = f"substr({rest}, 1, length({rest}) - length({tz}))"
+    whole = (
+        f"CASE WHEN substr({normalized}, 20, 1) = '.' "
+        f"THEN substr({normalized}, 1, 19) || {tz} ELSE {normalized} END"
+    )
+    micros = (
+        f"CASE WHEN substr({normalized}, 20, 1) = '.' AND length({frac}) > 0 "
+        f"THEN CAST(substr({frac} || '000000', 1, 6) AS INTEGER) ELSE 0 END"
+    )
+    return f"(unixepoch({whole}) * 1000000 + {micros})"
+
+
+IMPRESSION_EFFECTIVE_US_SQL = sql_impression_timestamp_us(
+    "COALESCE(NULLIF(trim(visible_at), ''), presented_at)"
+)
+IMPRESSION_PRESENTED_US_SQL = sql_impression_timestamp_us("presented_at")
+
 MIGRATIONS = [
     (1, SCHEMA),
     (
@@ -1611,6 +1635,17 @@ MIGRATIONS = [
                     WHERE e2.candidate_id = candidates.id
                 )
           );
+        """,
+    ),
+    (
+        33,
+        f"""
+        CREATE INDEX IF NOT EXISTS idx_recommendation_impressions_effective_time
+            ON recommendation_impressions(
+                candidate_id,
+                {IMPRESSION_EFFECTIVE_US_SQL} DESC,
+                id DESC
+            );
         """,
     ),
 ]

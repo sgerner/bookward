@@ -1381,7 +1381,7 @@ def test_read_attribution_preserves_exposed_dune_with_duplicate_and_credits_late
 
     monkeypatch.setattr(learning_mod, "transaction", traced_transaction)
 
-    # Impressions are fetched in a single batched query, exact-identity 'Dune'
+    # Impressions are fetched via bounded LIMIT 1 indexed lookups, exact-identity 'Dune'
     # beats subtitle variants while remaining unaffected by unexposed 'Dune (Unabridged)',
     # equal-tier subtitle variants ('Piranesi') tie-break by latest prior exposure,
     # and 'The Dark Tower: The Gunslinger' does not falsely attribute to 'The Drawing of the Three'.
@@ -1396,10 +1396,11 @@ def test_read_attribution_preserves_exposed_dune_with_duplicate_and_credits_late
     per_candidate_queries = [
         stmt
         for stmt in sql_statements
-        if "FROM recommendation_impressions WHERE candidate_id=?" in stmt
+        if "FROM recommendation_impressions WHERE candidate_id=" in stmt
     ]
-    assert len(batch_impression_queries) == 1
-    assert per_candidate_queries == []
+    assert batch_impression_queries == []
+    assert len(per_candidate_queries) == 6
+    assert all("LIMIT 1" in stmt for stmt in per_candidate_queries)
 
     dune_event = row(
         "SELECT id,run_id,candidate_id,value FROM recommendation_events WHERE event_key=?",
@@ -2444,3 +2445,300 @@ def test_storygraph_csv_import_attributes_dated_fractional_rating_outcomes(datab
     assert event["occurred_at"] == "2099/01/10"
     assert outcome["label"] == 1.0
     assert outcome["label_kind"] == "rating_positive"
+
+
+def test_latest_preceding_impression_uses_composite_expression_index_and_bounds_300k_rows(
+    database, monkeypatch
+):
+    import tracemalloc
+    from contextlib import contextmanager
+    import afterword_engine.learning as learning_mod
+    from afterword_engine.database import (
+        IMPRESSION_EFFECTIVE_US_SQL,
+        IMPRESSION_PRESENTED_US_SQL,
+        connect,
+    )
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM reads")
+        primary_id = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Scale Target','Scale Author',94,'recommended',?,'scale-target-primary')",
+            (source_id,),
+        ).lastrowid
+        secondary_id = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Scale Target: Deluxe Edition','Scale Author',95,'recommended',?,'scale-target-deluxe')",
+            (source_id,),
+        ).lastrowid
+
+        plan_preceding = [
+            " ".join(str(part) for part in item)
+            for item in con.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
+                "FROM recommendation_impressions "
+                f"WHERE candidate_id=?1 AND {IMPRESSION_EFFECTIVE_US_SQL} < ?2 "
+                f"AND {IMPRESSION_PRESENTED_US_SQL} < ?2 "
+                f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1",
+                (primary_id, 1_800_000_000_000_000),
+            ).fetchall()
+        ]
+        plan_latest = [
+            " ".join(str(part) for part in item)
+            for item in con.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
+                "FROM recommendation_impressions WHERE candidate_id=?1 "
+                f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1",
+                (primary_id,),
+            ).fetchall()
+        ]
+        assert any(
+            "idx_recommendation_impressions_effective_time" in line
+            for line in plan_preceding
+        )
+        assert not any("TEMP B-TREE" in line for line in plan_preceding)
+        assert any(
+            "idx_recommendation_impressions_effective_time" in line
+            for line in plan_latest
+        )
+        assert not any("TEMP B-TREE" in line for line in plan_latest)
+
+        # Populate 300,000 recommendation_impressions rows across runs before, on,
+        # and after the read date using bulk SQLite CTEs so setup stays fast.
+        con.execute(
+            """
+            WITH RECURSIVE seq(n) AS (
+                SELECT 1
+                UNION ALL
+                SELECT n + 1 FROM seq WHERE n < 300000
+            )
+            INSERT INTO recommendation_runs(
+                id,
+                policy,
+                policy_version,
+                candidate_count,
+                created_at
+            )
+            SELECT
+                printf('bulk-run-%06d', n),
+                'ranked_diverse_slate',
+                '1',
+                2,
+                '2025-01-01T00:00:00Z'
+            FROM seq
+            """
+        )
+        con.execute(
+            """
+            WITH RECURSIVE seq(n) AS (
+                SELECT 1
+                UNION ALL
+                SELECT n + 1 FROM seq WHERE n < 300000
+            )
+            INSERT INTO recommendation_impressions(
+                run_id,
+                candidate_id,
+                rank,
+                score,
+                propensity,
+                presented_at,
+                visible_at
+            )
+            SELECT
+                printf('bulk-run-%06d', n),
+                CASE WHEN n % 2 = 1 THEN ?1 ELSE ?2 END,
+                1,
+                90.0,
+                1.0,
+                CASE
+                    WHEN n <= 200000 THEN strftime('%Y-%m-%dT%H:%M:%SZ', 1735689600 + n, 'unixepoch')
+                    WHEN n <= 250000 THEN '2026-03-15T12:00:00+00:00'
+                    ELSE strftime('%Y-%m-%d %H:%M:%S', 1775001600 + (n - 250000), 'unixepoch')
+                END,
+                CASE
+                    WHEN n = 199999 THEN '2026-03-14T23:59:59.750000+00:00'
+                    WHEN n = 200000 THEN '2026-03-14T23:59:59.500000Z'
+                    ELSE NULL
+                END
+            FROM seq
+            """,
+            (primary_id, secondary_id),
+        )
+
+        total_impressions = con.execute(
+            "SELECT COUNT(*) FROM recommendation_impressions"
+        ).fetchone()[0]
+        assert total_impressions >= 300_000
+
+        read_id = con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+            ("Scale Target", "Scale Author", 5.0, "2026-03-15", "goodreads_csv"),
+        ).lastrowid
+
+    sql_statements: list[str] = []
+    real_transaction = learning_mod.transaction
+
+    @contextmanager
+    def traced_transaction():
+        with real_transaction() as con:
+            con.set_trace_callback(sql_statements.append)
+            try:
+                yield con
+            finally:
+                con.set_trace_callback(None)
+
+    monkeypatch.setattr(learning_mod, "transaction", traced_transaction)
+
+    tracemalloc.start()
+    try:
+        summary = attribute_read_outcomes()
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert summary["reads_attributed"] == 1
+    assert summary["outcomes_created"] == 1
+    # Peak memory during attribution stays well below the 135.72 MiB baseline from buffering 300k rows.
+    assert peak_bytes < 10 * 1024 * 1024
+
+    batch_queries = [
+        stmt
+        for stmt in sql_statements
+        if "FROM recommendation_impressions WHERE candidate_id IN" in stmt
+    ]
+    limit_queries = [
+        stmt
+        for stmt in sql_statements
+        if "FROM recommendation_impressions WHERE candidate_id=" in stmt
+    ]
+    assert batch_queries == []
+    assert len(limit_queries) == 2
+    assert all("LIMIT 1" in stmt for stmt in limit_queries)
+
+    with connect() as con:
+        event = con.execute(
+            "SELECT id,run_id,candidate_id,value FROM recommendation_events WHERE event_key=?",
+            (f"read:{read_id:08d}",),
+        ).fetchone()
+    assert (event["run_id"], event["candidate_id"], event["value"]) == (
+        "bulk-run-199999",
+        primary_id,
+        5.0,
+    )
+
+
+def test_indexed_impression_lookup_preserves_day_strictness_microseconds_offsets_and_stale_clearing(
+    database,
+):
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM reads")
+        cand_a = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Chrono Novel: Collector Edition','Chrono Author',88,'recommended',?,'chrono-a')",
+            (source_id,),
+        ).lastrowid
+        cand_b = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Chrono Novel: Annotated Edition','Chrono Author',88,'recommended',?,'chrono-b')",
+            (source_id,),
+        ).lastrowid
+        micro_cand = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Microsecond Book','Chrono Author',91,'recommended',?,'micro-book')",
+            (source_id,),
+        ).lastrowid
+
+    # +02:00 at 01:30 local on 2026-03-10 is 2026-03-09T23:30:00Z (strictly before 2026-03-10 UTC),
+    # whereas 2026-03-10T02:00:00+02:00 is 2026-03-10T00:00:00Z (same day, strictly excluded).
+    run_prev_utc = create_recommendation_run([{"id": cand_a, "score": 88}])
+    _set_candidate_exposure_time(cand_a, run_prev_utc, "2026-03-10T01:30:00+02:00")
+    run_visible_later = create_recommendation_run([{"id": cand_b, "score": 88}])
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
+            "WHERE run_id=? AND candidate_id=?",
+            (
+                "2026-03-09 20:00:00",
+                "2026-03-09T23:45:00Z",
+                run_visible_later,
+                cand_b,
+            ),
+        )
+    run_same_day = create_recommendation_run([{"id": cand_a, "score": 88}])
+    _set_candidate_exposure_time(cand_a, run_same_day, "2026-03-10T02:00:00+02:00")
+
+    # Microsecond precision: .123455 precedes .123456 while .123456 does not.
+    run_micro_before = create_recommendation_run([{"id": micro_cand, "score": 91}])
+    _set_candidate_exposure_time(
+        micro_cand, run_micro_before, "2026-03-10T12:00:00.123455+00:00"
+    )
+    run_micro_equal = create_recommendation_run([{"id": micro_cand, "score": 91}])
+    _set_candidate_exposure_time(
+        micro_cand, run_micro_equal, "2026-03-10T12:00:00.123456Z"
+    )
+
+    with transaction() as con:
+        chrono_read_id = con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+            ("Chrono Novel", "Chrono Author", 4.0, "2026/03/10", "goodreads_csv"),
+        ).lastrowid
+        micro_read_id = con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+            (
+                "Microsecond Book",
+                "Chrono Author",
+                5.0,
+                "2026-03-10T12:00:00.123456+00:00",
+                "goodreads_rss",
+            ),
+        ).lastrowid
+
+    result = attribute_read_outcomes()
+    assert result["reads_attributed"] == 2
+
+    # cand_b wins tie-break over cand_a via later visible_at (23:45Z > 23:30Z), while same-day exposure is excluded.
+    chrono_event = row(
+        "SELECT id,event_key,run_id,candidate_id FROM recommendation_events WHERE event_key=?",
+        (f"read:{chrono_read_id:08d}",),
+    )
+    assert (chrono_event["run_id"], chrono_event["candidate_id"]) == (
+        run_visible_later,
+        cand_b,
+    )
+
+    micro_event = row(
+        "SELECT id,event_key,run_id,candidate_id FROM recommendation_events WHERE event_key=?",
+        (f"read:{micro_read_id:08d}",),
+    )
+    assert (micro_event["run_id"], micro_event["candidate_id"]) == (
+        run_micro_before,
+        micro_cand,
+    )
+
+    # Moving read_at earlier than all exposures clears stale outcomes while preserving the event row.
+    with transaction() as con:
+        con.execute(
+            "UPDATE reads SET read_at='2026-03-09' WHERE id=?",
+            (chrono_read_id,),
+        )
+    attribute_read_outcomes()
+    cleared_event = row(
+        "SELECT id,run_id FROM recommendation_events WHERE event_key=?",
+        (f"read:{chrono_read_id:08d}",),
+    )
+    assert cleared_event["run_id"] is None
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_outcomes WHERE event_id=?",
+            (cleared_event["id"],),
+        )["count"]
+        == 0
+    )
