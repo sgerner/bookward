@@ -1005,6 +1005,9 @@ def import_csv(content: bytes) -> dict[str, int | str]:
         # lazily to keep the ingestion module independent of the telemetry
         # module during application startup.
         attribute_read_outcomes(con)
+        from .quality import reconcile_hidden_candidates
+
+        reconcile_hidden_candidates(con)
     return {"imported": count, "source": source}
 
 
@@ -2497,6 +2500,9 @@ def _apply_goodreads_shelves(
             imported[shelf] = len(shelf_rows)
 
         purge_deleted_shelf_evidence(con, previous_rows)
+        from .quality import reconcile_hidden_candidates
+
+        reconcile_hidden_candidates(con)
     return imported
 
 
@@ -2558,6 +2564,9 @@ async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None
             read_rows,
         )
         attribute_read_outcomes(con)
+        from .quality import reconcile_hidden_candidates
+
+        reconcile_hidden_candidates(con)
     return count
 
 

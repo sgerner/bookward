@@ -405,9 +405,11 @@ def test_quality_dedupes_accepted_rows_by_shared_work_and_isbn(database):
         changed = _dedupe_and_hide(con)
 
     assert changed == 2
-    assert row("SELECT status FROM candidates WHERE id=?", (first,))["status"] == "rejected"
+    assert row("SELECT status FROM candidates WHERE id=?", (first,))["status"] == "hidden"
+    assert row("SELECT quality_status FROM candidate_quality WHERE candidate_id=?", (first,))["quality_status"] == "accepted"
     assert row("SELECT status FROM candidates WHERE id=?", (same_work,))["status"] == "new"
-    assert row("SELECT status FROM candidates WHERE id=?", (same_isbn,))["status"] == "rejected"
+    assert row("SELECT status FROM candidates WHERE id=?", (same_isbn,))["status"] == "hidden"
+    assert row("SELECT quality_status FROM candidate_quality WHERE candidate_id=?", (same_isbn,))["quality_status"] == "accepted"
 
 
 @respx.mock
@@ -2485,9 +2487,11 @@ def test_audit_dedupes_cross_feed_duplicates_sharing_apple_books_work_id(databas
     audio_q = row("SELECT quality_status,flags_json FROM candidate_quality WHERE candidate_id=?", (audio_feed_id,))
     assert ebook_cand["status"] == "new"
     assert ebook_q["quality_status"] == "accepted"
-    assert audio_cand["status"] == "rejected"
-    assert audio_q["quality_status"] == "rejected"
-    assert json.loads(audio_q["flags_json"]) == ["duplicate_identity"]
+    assert audio_cand["status"] == "hidden"
+    assert audio_q["quality_status"] == "accepted"
+    audio_flags = json.loads(audio_q["flags_json"])
+    assert "duplicate_identity" in audio_flags
+    assert "catalog_primary_unavailable" in audio_flags
 
     from afterword_engine.main import recommendation_list
 
@@ -3129,8 +3133,8 @@ def test_dedupe_and_hide_reject_candidates_handles_apple_work_keys_and_preserves
     ):
         cand_row = row("SELECT status FROM candidates WHERE id=?", (cid,))
         qual_row = row("SELECT quality_status,flags_json FROM candidate_quality WHERE candidate_id=?", (cid,))
-        assert cand_row["status"] == "rejected"
-        assert qual_row["quality_status"] == "rejected"
+        assert cand_row["status"] == "hidden"
+        assert qual_row["quality_status"] == "accepted"
         assert json.loads(qual_row["flags_json"]) == [expected_flag]
 
     winner_cand = row("SELECT status FROM candidates WHERE id=?", (winner_id,))
@@ -3420,3 +3424,498 @@ def test_candidate_quality_audit_remaining_matches_apple_books_retry_and_work_id
         legacy_apple_no_work,
     }
     assert candidate_quality_audit_remaining(mode="incremental") == 3
+
+
+def test_demo_purge_via_import_csv_restores_four_demo_overlap_works_when_unread(
+    tmp_path, monkeypatch
+):
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize
+    from afterword_engine.ingestion import import_csv
+    from afterword_engine.main import recommendation_list
+    from afterword_engine.quality import _dedupe_and_hide
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "demo_overlap.db"))
+    initialize(seed_demo=True)
+
+    demo_overlap_works = [
+        ("Sea of Tranquility", "Emily St. John Mandel", "/works/OL26232854W"),
+        ("The Fifth Season", "N. K. Jemisin", "/works/OL17363125W"),
+        ("Piranesi", "Susanna Clarke", "/works/OL20884355W"),
+        ("The Only Good Indians", "Stephen Graham Jones", "/works/OL20798031W"),
+    ]
+    overlap_ids: dict[str, int] = {}
+    for title, author, work_id in demo_overlap_works:
+        cid = add_candidate(title, author, status="recommended")
+        overlap_ids[title] = cid
+        with transaction() as con:
+            con.execute("UPDATE candidates SET score=88.0 WHERE id=?", (cid,))
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.92,"
+                "provider='openlibrary',work_id=?,audit_version=? WHERE candidate_id=?",
+                (work_id, QUALITY_VERSION, cid),
+            )
+
+    actually_read_cid = add_candidate(
+        "Project Hail Mary", "Andy Weir", status="recommended"
+    )
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=1 WHERE url='builtin://upcoming'")
+        con.execute("UPDATE candidates SET score=91.0 WHERE id=?", (actually_read_cid,))
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.95,"
+            "provider='openlibrary',work_id='/works/OL24162997W',audit_version=? "
+            "WHERE candidate_id=?",
+            (QUALITY_VERSION, actually_read_cid),
+        )
+        hidden_count = _dedupe_and_hide(con)
+
+    assert hidden_count >= 4
+    for cid in overlap_ids.values():
+        assert row("SELECT status FROM candidates WHERE id=?", (cid,))["status"] == "hidden"
+        q_row = row(
+            "SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=?",
+            (cid,),
+        )
+        assert q_row["quality_status"] == "accepted"
+        assert json.loads(q_row["flags_json"]) == ["read_overlap"]
+    assert row("SELECT status FROM candidates WHERE id=?", (actually_read_cid,))["status"] == "recommended"
+
+    csv_body = (
+        "Title,Author,My Rating,Exclusive Shelf,Date Read\n"
+        "Project Hail Mary,Andy Weir,5,read,2026/05/01\n"
+        "A Memory Called Empire,Arkady Martine,5,read,2026/05/02\n"
+    ).encode("utf-8")
+    imported = import_csv(csv_body)
+    assert imported["imported"] == 2
+    assert row("SELECT COUNT(*) AS count FROM reads WHERE source='demo'")["count"] == 0
+
+    recommended_ids = {item["id"] for item in recommendation_list(status="recommended", limit=None)}
+    for title, cid in overlap_ids.items():
+        cand = row("SELECT status FROM candidates WHERE id=?", (cid,))
+        qual = row(
+            "SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=?",
+            (cid,),
+        )
+        assert cand["status"] == "recommended", title
+        assert qual["quality_status"] == "accepted", title
+        assert json.loads(qual["flags_json"]) == [], title
+        assert cid in recommended_ids, title
+
+    # Project Hail Mary was present in the real CSV, so it remains hidden as read_overlap.
+    hail_mary_cand = row("SELECT status FROM candidates WHERE id=?", (actually_read_cid,))
+    hail_mary_qual = row(
+        "SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=?",
+        (actually_read_cid,),
+    )
+    assert hail_mary_cand["status"] == "hidden"
+    assert hail_mary_qual["quality_status"] == "accepted"
+    assert json.loads(hail_mary_qual["flags_json"]) == ["read_overlap"]
+    assert actually_read_cid not in recommended_ids
+
+
+def test_reversible_overlap_reconciliation_across_undo_source_toggle_and_serving(database):
+    from afterword_engine import profiles
+    from afterword_engine.database import demote_orphaned_recommended_candidates
+
+    profiles.initialize_auth()
+    from afterword_engine.main import (
+        BulkFeedbackIn,
+        BulkUndoFeedbackIn,
+        BulkUndoItemIn,
+        FeedbackIn,
+        MarkReadIn,
+        UndoFeedbackIn,
+        bulk_feedback,
+        bulk_undo_feedback,
+        feedback,
+        mark_recommendation_read,
+        overview_payload,
+        recommendation_list,
+        toggle_source,
+        undo_feedback,
+    )
+    from afterword_engine.quality import (
+        _dedupe_and_hide,
+        candidate_quality_audit_remaining,
+        full_quality_audit_candidates,
+    )
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute("UPDATE candidate_quality SET quality_status='rejected'")
+        src_a = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled) VALUES('Feed A','https://example.com/a','rss',1) RETURNING id"
+        ).fetchone()[0]
+        src_b = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled) VALUES('Feed B','https://example.com/b','rss',1) RETURNING id"
+        ).fetchone()[0]
+
+    def _make_edition(title: str, author: str, source_id: int, work_id: str, qscore: float, score: float = 80.0) -> int:
+        with transaction() as con:
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,?,?) RETURNING id",
+                (
+                    title,
+                    author,
+                    "Full verified catalog synopsis for testing.",
+                    source_id,
+                    "recommended",
+                    score,
+                    f"{title.lower()}|{author.lower()}|{source_id}",
+                ),
+            ).fetchone()[0]
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (cid, source_id, f"https://example.com/{source_id}/{cid}"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=?,"
+                "provider='openlibrary',work_id=?,audit_version=?,audited_at='2026-06-01 00:00:00' "
+                "WHERE candidate_id=?",
+                (qscore, work_id, QUALITY_VERSION, cid),
+            )
+            return int(cid)
+
+    # Work 1: two editions across Feed A (winner) and Feed B (duplicate loser).
+    w1_a = _make_edition("River of Stars", "Guy Gavriel Kay", src_a, "/works/OLW1", 0.96, score=90.0)
+    w1_b = _make_edition("River of Stars (Paperback)", "Guy Gavriel Kay", src_b, "/works/OLW1", 0.85, score=84.0)
+
+    # Work 2: shortlisted work on Feed A and duplicate on Feed B -> undo save promotes winner.
+    w2_a = _make_edition("Tigana", "Guy Gavriel Kay", src_a, "/works/OLW2", 0.90, score=88.0)
+    w2_b = _make_edition("Tigana: Anniversary Edition", "Guy Gavriel Kay", src_b, "/works/OLW2", 0.95, score=92.0)
+
+    # Work 3: passed work -> rejecting w3_a must keep w3_b hidden rather than resurfacing another edition.
+    w3_a = _make_edition("The Lions of Al-Rassan", "Guy Gavriel Kay", src_a, "/works/OLW3", 0.94, score=89.0)
+    w3_b = _make_edition("The Lions of Al-Rassan (UK)", "Guy Gavriel Kay", src_b, "/works/OLW3", 0.82, score=81.0)
+
+    # Work 4: intrinsic catalog rejection (must stay excluded from full quality sweeps).
+    intrinsic_rej = _make_edition("Study Guide: Summary & Analysis", "Notes Press", src_a, "", 0.0, score=0.0)
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected' WHERE id=?", (intrinsic_rej,))
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='rejected',flags_json='[\"study_guide\"]' WHERE candidate_id=?",
+            (intrinsic_rej,),
+        )
+        _dedupe_and_hide(con)
+
+    assert row("SELECT status FROM candidates WHERE id=?", (w1_a,))["status"] == "recommended"
+    assert row("SELECT status FROM candidates WHERE id=?", (w1_b,))["status"] == "hidden"
+
+    # Serving endpoints exclude 'hidden' across every status filter and overview payload.
+    for status_filter in ("recommended", "saved", "imported", "all", "decisions", "rejected", "maybe_later"):
+        returned_ids = {item["id"] for item in recommendation_list(status=status_filter, limit=None)}
+        assert w1_b not in returned_ids, status_filter
+    overview_ids = {item["id"] for item in overview_payload()["recommendations"]}
+    assert w1_b not in overview_ids
+
+    # Save w2_a -> w2_b becomes hidden with shortlisted_overlap; undo_feedback restores w2_b as winner!
+    save_res = feedback(w2_a, FeedbackIn(action="save"))
+    assert row("SELECT status FROM candidates WHERE id=?", (w2_a,))["status"] == "saved"
+    assert row("SELECT status FROM candidates WHERE id=?", (w2_b,))["status"] == "hidden"
+    assert json.loads(
+        row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (w2_b,))["flags_json"]
+    ) == ["shortlisted_overlap"]
+
+    undo_res = undo_feedback(w2_a, UndoFeedbackIn(decision_id=int(save_res["decision_id"])))
+    # Between w2_a (0.90) and w2_b (0.95), w2_b wins and becomes recommended while w2_a hides as duplicate_identity.
+    assert undo_res["status"] == "hidden"
+    assert row("SELECT status FROM candidates WHERE id=?", (w2_b,))["status"] == "recommended"
+    assert row("SELECT status FROM candidates WHERE id=?", (w2_a,))["status"] == "hidden"
+
+    # Save winner w2_b, disable Feed B, then undo saving w2_b -> remaining enabled edition w2_a promotes to recommended!
+    save_w2b = feedback(w2_b, FeedbackIn(action="save"))
+    assert row("SELECT status FROM candidates WHERE id=?", (w2_a,))["status"] == "hidden"
+    toggle_source(src_b)
+    undo_feedback(w2_b, UndoFeedbackIn(decision_id=int(save_w2b["decision_id"])))
+    assert row("SELECT status FROM candidates WHERE id=?", (w2_a,))["status"] == "recommended"
+    toggle_source(src_b)
+
+    # Explicit user pass (reject) on w3_a keeps w3_b hidden instead of resurfacing the rejected work.
+    feedback(w3_a, FeedbackIn(action="reject"))
+    assert row("SELECT status FROM candidates WHERE id=?", (w3_a,))["status"] == "rejected"
+    assert row("SELECT quality_status FROM candidate_quality WHERE candidate_id=?", (w3_a,))["quality_status"] == "accepted"
+    assert row("SELECT status FROM candidates WHERE id=?", (w3_b,))["status"] == "hidden"
+    assert w3_b not in {item["id"] for item in recommendation_list(status="recommended", limit=None)}
+
+    # Full quality audit sweeps skip both intrinsic catalog rejections (intrinsic_rej) AND user passes (w3_a),
+    # while still selecting hidden editions on enabled sources (w1_b, w2_a, w3_b).
+    full_sweep_ids = {int(item["id"]) for item in full_quality_audit_candidates(limit=50)}
+    assert intrinsic_rej not in full_sweep_ids
+    assert w3_a not in full_sweep_ids
+    assert {w1_a, w1_b, w2_a, w2_b, w3_b} <= full_sweep_ids
+    assert candidate_quality_audit_remaining(mode="full") == len(full_sweep_ids)
+
+    # Undoing the user pass via bulk_undo_feedback restores w3_a to recommended.
+    w3_decision_id = int(
+        row("SELECT id FROM feedback WHERE candidate_id=? ORDER BY id DESC LIMIT 1", (w3_a,))["id"]
+    )
+    bulk_undo_feedback(
+        BulkUndoFeedbackIn(decisions=[BulkUndoItemIn(id=w3_a, decision_id=w3_decision_id)])
+    )
+    assert row("SELECT status FROM candidates WHERE id=?", (w3_a,))["status"] == "recommended"
+    assert row("SELECT status FROM candidates WHERE id=?", (w3_b,))["status"] == "hidden"
+
+    # Disabling winning Feed A demotes w1_a and promotes Feed B's edition w1_b to 'recommended' (with w1_a hidden as duplicate loser).
+    toggle_source(src_a)
+    assert row("SELECT status FROM candidates WHERE id=?", (w1_a,))["status"] == "hidden"
+    assert row("SELECT status FROM candidates WHERE id=?", (w1_b,))["status"] == "recommended"
+    assert json.loads(
+        row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (w1_b,))["flags_json"]
+    ) == []
+
+    # Re-enabling Feed A and calling demote_orphaned_recommended_candidates after disabling Feed B flips back to w1_a.
+    toggle_source(src_a)
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0 WHERE id=?", (src_b,))
+        demote_orphaned_recommended_candidates(con, source_id=src_b)
+    assert row("SELECT status FROM candidates WHERE id=?", (w1_b,))["status"] == "hidden"
+    assert row("SELECT status FROM candidates WHERE id=?", (w1_a,))["status"] == "recommended"
+
+    # Marking w1_a as read hides any duplicate edition on enabled sources as read_overlap.
+    toggle_source(src_b)
+    mark_recommendation_read(w1_a, MarkReadIn(rating=5.0))
+    assert row("SELECT status FROM candidates WHERE id=?", (w1_a,))["status"] == "read"
+    assert row("SELECT status FROM candidates WHERE id=?", (w1_b,))["status"] == "hidden"
+    assert json.loads(
+        row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (w1_b,))["flags_json"]
+    ) == ["read_overlap"]
+
+    # maybe_later and bulk_feedback reject both keep duplicate editions hidden.
+    feedback(w3_a, FeedbackIn(action="maybe_later"))
+    assert row("SELECT status FROM candidates WHERE id=?", (w3_a,))["status"] == "maybe_later"
+    assert row("SELECT status FROM candidates WHERE id=?", (w3_b,))["status"] == "hidden"
+    bulk_feedback(BulkFeedbackIn(ids=[w3_a], action="reject"))
+    assert row("SELECT status FROM candidates WHERE id=?", (w3_a,))["status"] == "rejected"
+    assert row("SELECT status FROM candidates WHERE id=?", (w3_b,))["status"] == "hidden"
+
+
+def test_migration_33_recovers_prior_overlap_rejections_without_exposing_malformed_or_user_passed_rows(
+    tmp_path, monkeypatch
+):
+    from afterword_engine.config import settings
+    from afterword_engine.database import connect, initialize
+    from afterword_engine.decision_evidence import (
+        build_decision_evidence,
+        load_decision_evidence,
+        verify_decision_evidence_replay,
+    )
+    from afterword_engine.learning import create_recommendation_run
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "migration_33.db"))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        src_id = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled) VALUES('Mig Feed','https://example.com/mig','rss',1) RETURNING id"
+        ).fetchone()[0]
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES('Still Read Book','Author SR',5,'goodreads_csv')"
+        )
+
+        def _insert_legacy(
+            title: str,
+            author: str,
+            *,
+            status: str = "rejected",
+            q_status: str = "rejected",
+            q_score: float = 0.88,
+            flags: list[str],
+            provider: str = "openlibrary",
+            work_id: str = "",
+            audited_at: str | None = "2026-04-01 00:00:00",
+        ) -> int:
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,normalized_key) "
+                "VALUES(?,?,?,?,?,?) RETURNING id",
+                (title, author, "Legacy synopsis.", src_id, status, f"{title.lower()}|{author.lower()}"),
+            ).fetchone()[0]
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (cid, src_id, f"https://example.com/mig/{cid}"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status=?,quality_score=?,flags_json=?,"
+                "provider=?,work_id=?,audited_at=?,audit_version=? WHERE candidate_id=?",
+                (q_status, q_score, json.dumps(flags), provider, work_id, audited_at, QUALITY_VERSION, cid),
+            )
+            return int(cid)
+
+        recovered_demo_overlap = _insert_legacy(
+            "Recovered Unread Overlap",
+            "Author One",
+            flags=["read_overlap"],
+            work_id="/works/OLREC1",
+        )
+        still_read_overlap = _insert_legacy(
+            "Still Read Book",
+            "Author SR",
+            flags=["read_overlap"],
+            work_id="/works/OLREC2",
+        )
+        recovered_shortlist_overlap = _insert_legacy(
+            "Former Shortlist Overlap",
+            "Author Two",
+            flags=["shortlisted_overlap", "catalog_primary_unavailable"],
+            work_id="/works/OLREC3",
+        )
+        active_winner = _insert_legacy(
+            "Shared Work Winner",
+            "Author Three",
+            status="recommended",
+            q_status="accepted",
+            q_score=0.95,
+            flags=[],
+            work_id="/works/OLSHARED",
+        )
+        dup_loser = _insert_legacy(
+            "Shared Work Winner (Paperback)",
+            "Author Three",
+            q_score=0.80,
+            flags=["duplicate_identity"],
+            work_id="/works/OLSHARED",
+        )
+        unaudited_overlap = _insert_legacy(
+            "Unaudited Read Overlap",
+            "Author Four",
+            q_score=0.0,
+            flags=["read_overlap"],
+            provider="",
+            audited_at=None,
+        )
+        unmatched_overlap = _insert_legacy(
+            "Unmatched Catalog Overlap",
+            "Author Five",
+            q_score=0.0,
+            flags=["read_overlap", "unmatched_catalog"],
+            provider="",
+            audited_at="2026-04-01 00:00:00",
+        )
+        malformed_overlap = _insert_legacy(
+            "Broken Entry",
+            "Unknown author",
+            q_score=0.0,
+            flags=["missing_author", "read_overlap"],
+            provider="",
+        )
+        pollution_overlap = _insert_legacy(
+            "Workbook & Study Guide",
+            "Notes Team",
+            q_score=0.1,
+            flags=["catalog_derivative_edition", "duplicate_identity"],
+            provider="openlibrary",
+        )
+        user_rejected = _insert_legacy(
+            "Explicit User Pass",
+            "Author Six",
+            flags=["duplicate_identity"],
+            work_id="/works/OLUSERPASS",
+        )
+        fb_reject_id = con.execute(
+            "INSERT INTO feedback(candidate_id,action) VALUES(?,'reject') RETURNING id",
+            (user_rejected,),
+        ).fetchone()[0]
+        user_maybe_later = _insert_legacy(
+            "Explicit Maybe Later",
+            "Author Seven",
+            status="maybe_later",
+            flags=["shortlisted_overlap"],
+            work_id="/works/OLMAYBE",
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id,action) VALUES(?,'maybe_later')",
+            (user_maybe_later,),
+        )
+        active_cand_dict = dict(
+            con.execute(
+                "SELECT c.*, s.name AS source_name, s.weight AS source_weight, "
+                "q.quality_score, q.quality_status, q.metadata_confidence "
+                "FROM candidates c JOIN sources s ON s.id=c.source_id "
+                "JOIN candidate_quality q ON q.candidate_id=c.id WHERE c.id=?",
+                (active_winner,),
+            ).fetchone()
+        )
+        active_cand_dict["genres"] = ["Fiction"]
+        active_cand_dict["explanation"] = []
+        active_cand_dict["catalog_confidence"] = 0.95
+        evidence = build_decision_evidence(
+            con,
+            base_pool=[active_cand_dict],
+            personalized_pool=[active_cand_dict],
+            final_pool=[active_cand_dict],
+            interaction_events=[],
+            cached_vectors={},
+            ranking_metadata={"mode": "baseline", "scope": "installation", "applied": False},
+            discovery_slate_metadata={"policy_version": "discovery-slate-v1", "applied": False},
+            request_context={"status": "recommended", "limit": 24, "offset": 0},
+        )
+
+    run_id = create_recommendation_run([active_cand_dict], decision_evidence=evidence)
+    with transaction() as con:
+        con.execute("DELETE FROM schema_migrations WHERE version >= 33")
+
+    # Run Migration 33 twice to verify both correctness and idempotency.
+    initialize(seed_demo=False)
+    initialize(seed_demo=False)
+
+    assert row("SELECT status FROM candidates WHERE id=?", (recovered_demo_overlap,))["status"] == "recommended"
+    assert row(
+        "SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=?",
+        (recovered_demo_overlap,),
+    ) == {"quality_status": "accepted", "flags_json": "[]"}
+
+    assert row("SELECT status FROM candidates WHERE id=?", (still_read_overlap,))["status"] == "hidden"
+    assert row(
+        "SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=?",
+        (still_read_overlap,),
+    ) == {"quality_status": "accepted", "flags_json": '["read_overlap"]'}
+
+    assert row("SELECT status FROM candidates WHERE id=?", (recovered_shortlist_overlap,))["status"] == "recommended"
+    assert row(
+        "SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=?",
+        (recovered_shortlist_overlap,),
+    ) == {"quality_status": "accepted", "flags_json": '["catalog_primary_unavailable"]'}
+
+    assert row("SELECT status FROM candidates WHERE id=?", (active_winner,))["status"] == "recommended"
+    assert row("SELECT status FROM candidates WHERE id=?", (dup_loser,))["status"] == "hidden"
+    assert row(
+        "SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=?",
+        (dup_loser,),
+    ) == {"quality_status": "accepted", "flags_json": '["duplicate_identity"]'}
+
+    assert row("SELECT status FROM candidates WHERE id=?", (unaudited_overlap,))["status"] == "new"
+    assert row(
+        "SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=?",
+        (unaudited_overlap,),
+    ) == {"quality_status": "pending", "flags_json": "[]"}
+
+    assert row("SELECT status FROM candidates WHERE id=?", (unmatched_overlap,))["status"] == "new"
+    assert row(
+        "SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=?",
+        (unmatched_overlap,),
+    ) == {"quality_status": "quarantine", "flags_json": '["unmatched_catalog"]'}
+
+    for bad_id in (malformed_overlap, pollution_overlap):
+        assert row("SELECT status FROM candidates WHERE id=?", (bad_id,))["status"] == "rejected"
+        assert row(
+            "SELECT quality_status FROM candidate_quality WHERE candidate_id=?",
+            (bad_id,),
+        )["quality_status"] == "rejected"
+
+    assert row("SELECT status FROM candidates WHERE id=?", (user_rejected,))["status"] == "rejected"
+    assert row(
+        "SELECT quality_status FROM candidate_quality WHERE candidate_id=?",
+        (user_rejected,),
+    )["quality_status"] == "accepted"
+    assert row("SELECT id FROM feedback WHERE id=?", (fb_reject_id,)) is not None
+    with connect() as con:
+        loaded_ev = load_decision_evidence(con, run_id)
+    assert loaded_ev is not None
+    assert verify_decision_evidence_replay(loaded_ev)["matches_archived"] is True
+
+    assert row("SELECT status FROM candidates WHERE id=?", (user_maybe_later,))["status"] == "maybe_later"
+    assert row(
+        "SELECT quality_status FROM candidate_quality WHERE candidate_id=?",
+        (user_maybe_later,),
+    )["quality_status"] == "accepted"

@@ -100,6 +100,7 @@ def _fixture_connection(snapshot: Mapping[str, Any]) -> sqlite3.Connection:
         );
         CREATE TABLE reads (
             id INTEGER PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL,
+            additional_authors TEXT NOT NULL DEFAULT '',
             rating REAL, read_at TEXT, isbn TEXT, source TEXT NOT NULL DEFAULT '',
             created_at TEXT, openlibrary_work_id TEXT
         );
@@ -172,12 +173,13 @@ def _fixture_connection(snapshot: Mapping[str, Any]) -> sqlite3.Connection:
         ],
     )
     con.executemany(
-        """INSERT INTO reads(id,title,author,rating,read_at,isbn,source,created_at,openlibrary_work_id)
-        VALUES(?,?,?,?,?,?,?,?,?)""",
+        """INSERT INTO reads(id,title,author,additional_authors,rating,read_at,isbn,source,created_at,openlibrary_work_id)
+        VALUES(?,?,?,?,?,?,?,?,?,?)""",
         [
             (
                 int(item["id"]), str(item.get("title") or ""),
-                str(item.get("author") or ""), item.get("rating"), item.get("read_at"),
+                str(item.get("author") or ""), str(item.get("additional_authors") or ""),
+                item.get("rating"), item.get("read_at"),
                 item.get("isbn"), str(item.get("source") or ""), item.get("created_at"),
                 item.get("openlibrary_work_id"),
             )

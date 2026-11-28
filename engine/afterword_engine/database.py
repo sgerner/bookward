@@ -1613,6 +1613,12 @@ MIGRATIONS = [
           );
         """,
     ),
+    (
+        33,
+        """
+        -- MIGRATE_OVERLAP_REJECTIONS_V33
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -2682,6 +2688,7 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
 
     from .decision_evidence import purge_recommendation_evidence
     from .ingestion import read_identity_rows_with_current_verified_work_ids
+    from .quality import _HIDDEN_USER_DISMISSAL_GUARD_SQL, _strip_dynamic_flags, reconcile_hidden_candidates
 
     demo_ids = [int(item["id"]) for item in demo_rows]
     real_rows = [
@@ -2752,12 +2759,13 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
             "SELECT c.*, q.work_id quality_work_id, q.provider quality_provider, "
             "q.provider_id AS quality_provider_id, "
             "q.isbn13 quality_isbn13, q.isbn10 quality_isbn10, "
+            "q.flags_json AS quality_flags_json, "
             "COALESCE(q.quality_status, 'pending') AS quality_status, "
             "COALESCE(s.enabled, 0) AS source_enabled "
             "FROM candidates c "
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "LEFT JOIN sources s ON s.id=c.source_id "
-            "WHERE c.status='read'"
+            f"WHERE c.status='read' OR (c.status='hidden' AND {_HIDDEN_USER_DISMISSAL_GUARD_SQL})"
         ).fetchall()
     ]
     for cand in read_candidates:
@@ -2776,6 +2784,13 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
                     "UPDATE candidates SET status='new', score=0, explanation='[]', "
                     "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (cid,),
+                )
+            stripped_flags = _strip_dynamic_flags(cand.get("quality_flags_json"))
+            if stripped_flags != str(cand.get("quality_flags_json") or "[]"):
+                con.execute(
+                    "UPDATE candidate_quality SET flags_json=?, updated_at=CURRENT_TIMESTAMP "
+                    "WHERE candidate_id=?",
+                    (stripped_flags, cid),
                 )
 
     orphan_run_ids = sorted(
@@ -2835,7 +2850,140 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
             pass
 
     deleted = max(0, int(con.execute("DELETE FROM reads WHERE source='demo'").rowcount))
+    reconcile_hidden_candidates(con)
     return deleted or len(orphan_demo_events)
+
+
+def _migrate_overlap_rejections_v33(con: sqlite3.Connection) -> None:
+    """Recover prior overlap/duplicate rejections without exposing malformed entries or undoing user passes."""
+
+    from .quality import (
+        DYNAMIC_OVERLAP_FLAGS,
+        INTRINSIC_LOCAL_REJECT_FLAGS,
+        _POLLUTION_FLAGS,
+        _parse_flags_list,
+        _strip_dynamic_flags,
+        local_flags,
+        reconcile_hidden_candidates,
+    )
+
+    non_recoverable_flags = (
+        INTRINSIC_LOCAL_REJECT_FLAGS
+        | _POLLUTION_FLAGS
+        | {"catalog_unmatched", "catalog_match_ambiguous"}
+    )
+    candidates_to_check = [
+        dict(item)
+        for item in con.execute(
+            """
+            SELECT c.id, c.title, c.author, c.status, c.source_id, c.source_url,
+                   c.isbn13, c.isbn10,
+                   COALESCE(s.kind, '') AS source_kind,
+                   q.quality_status, q.quality_score, q.flags_json, q.provider,
+                   q.provider_id, q.work_id, q.audit_version, q.audited_at,
+                   EXISTS (
+                       SELECT 1 FROM feedback f
+                       WHERE f.candidate_id = c.id
+                         AND f.undone_at IS NULL
+                         AND f.action IN ('reject', 'maybe_later')
+                         AND f.id = (
+                             SELECT MAX(f2.id) FROM feedback f2
+                             WHERE f2.candidate_id = c.id
+                               AND f2.undone_at IS NULL
+                         )
+                   ) OR EXISTS (
+                       SELECT 1 FROM recommendation_events e
+                       WHERE e.candidate_id = c.id
+                         AND e.event_type IN ('reject', 'maybe_later')
+                         AND e.id = (
+                             SELECT MAX(e2.id) FROM recommendation_events e2
+                             WHERE e2.candidate_id = c.id
+                         )
+                   ) AS has_user_dismissal
+            FROM candidates c
+            JOIN candidate_quality q ON q.candidate_id = c.id
+            LEFT JOIN sources s ON s.id = c.source_id
+            WHERE q.quality_status = 'rejected'
+              AND (
+                  q.flags_json LIKE '%read_overlap%'
+                  OR q.flags_json LIKE '%shortlisted_overlap%'
+                  OR q.flags_json LIKE '%duplicate_identity%'
+              )
+            """
+        ).fetchall()
+    ]
+    if not candidates_to_check:
+        return
+
+    needs_reconcile = False
+    for item in candidates_to_check:
+        cid = int(item["id"])
+        stored_flags = _parse_flags_list(item.get("flags_json"))
+        if not (set(stored_flags) & DYNAMIC_OVERLAP_FLAGS):
+            continue
+        if set(stored_flags) & non_recoverable_flags:
+            continue
+
+        intrinsic_flags = local_flags(item)
+        if set(intrinsic_flags) & INTRINSIC_LOCAL_REJECT_FLAGS:
+            encoded_intrinsic = json.dumps(intrinsic_flags, separators=(",", ":"))
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='rejected', flags_json=?, "
+                "updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
+                (encoded_intrinsic, cid),
+            )
+            if str(item["status"]) in {"new", "recommended", "hidden"}:
+                con.execute(
+                    "UPDATE candidates SET status='rejected', updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (cid,),
+                )
+            continue
+
+        is_curated = (
+            str(item.get("audit_version") or "") == "builtin-curated-v1"
+            or str(item.get("source_kind") or "") == "builtin"
+        )
+        has_accepted_catalog_match = (
+            bool(str(item.get("provider") or "").strip())
+            and float(item.get("quality_score") or 0) > 0
+        )
+        if is_curated or has_accepted_catalog_match:
+            restored_quality_status = "accepted"
+        elif str(item.get("audited_at") or "").strip():
+            restored_quality_status = "quarantine"
+        else:
+            restored_quality_status = "pending"
+
+        if bool(item.get("has_user_dismissal")):
+            con.execute(
+                "UPDATE candidate_quality SET quality_status=?, flags_json=?, "
+                "updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
+                (restored_quality_status, _strip_dynamic_flags(item.get("flags_json")), cid),
+            )
+            continue
+
+        if str(item["status"]) == "rejected":
+            con.execute(
+                "UPDATE candidate_quality SET quality_status=?, updated_at=CURRENT_TIMESTAMP "
+                "WHERE candidate_id=?",
+                (restored_quality_status, cid),
+            )
+            con.execute(
+                "UPDATE candidates SET status='hidden', updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (cid,),
+            )
+            needs_reconcile = True
+        else:
+            con.execute(
+                "UPDATE candidate_quality SET quality_status=?, flags_json=?, "
+                "updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
+                (restored_quality_status, _strip_dynamic_flags(item.get("flags_json")), cid),
+            )
+            if str(item["status"]) == "hidden":
+                needs_reconcile = True
+
+    if needs_reconcile:
+        reconcile_hidden_candidates(con)
 
 
 def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
@@ -2843,6 +2991,9 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
 
     if "-- DYNAMIC_GOODREADS_SHELF_ITEMS_REBUILD" in script:
         _rebuild_goodreads_shelf_items_migration(con)
+        return
+    if "-- MIGRATE_OVERLAP_REJECTIONS_V33" in script:
+        _migrate_overlap_rejections_v33(con)
         return
     start = 0
     for index, character in enumerate(script):
@@ -3188,7 +3339,12 @@ def demote_orphaned_recommended_candidates(
     *,
     source_id: int | None = None,
 ) -> int:
-    """Reset recommended rows that lack any remaining enabled owner."""
+    """Reset recommended rows that lack any remaining enabled owner and reconcile hidden editions."""
+
+    if candidate_ids is None and source_id is None:
+        raise ValueError("Specify candidate_ids or source_id")
+
+    from .quality import reconcile_hidden_candidates
 
     no_enabled_owner = (
         "NOT EXISTS ("
@@ -3210,20 +3366,21 @@ def demote_orphaned_recommended_candidates(
                 f"WHERE id IN ({marks}) AND status='recommended' AND {no_enabled_owner}",
                 batch,
             ).rowcount
+        reconcile_hidden_candidates(con)
         return max(0, demoted)
-    if source_id is not None:
-        return max(
-            0,
-            con.execute(
-                "UPDATE candidates SET status='new', score=0, explanation='[]', "
-                "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP "
-                "WHERE status='recommended' "
-                "AND (id IN (SELECT candidate_id FROM candidate_sources WHERE source_id=?) OR source_id=?) "
-                f"AND {no_enabled_owner}",
-                (int(source_id), int(source_id)),
-            ).rowcount,
-        )
-    raise ValueError("Specify candidate_ids or source_id")
+    demoted = max(
+        0,
+        con.execute(
+            "UPDATE candidates SET status='new', score=0, explanation='[]', "
+            "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP "
+            "WHERE status='recommended' "
+            "AND (id IN (SELECT candidate_id FROM candidate_sources WHERE source_id=?) OR source_id=?) "
+            f"AND {no_enabled_owner}",
+            (int(source_id), int(source_id)),
+        ).rowcount,
+    )
+    reconcile_hidden_candidates(con)
+    return demoted
 
 
 def rows(query: str, params=()):
@@ -3397,6 +3554,7 @@ def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool
 
     from .decision_evidence import purge_recommendation_evidence
     from .llm_reranker import clear_llm_rerank_cache
+    from .quality import _strip_dynamic_flags, reconcile_hidden_candidates
 
     selected = profile_id if profile_id is not None else (current_profile_id() or "legacy")
     with profile_scope(selected):
@@ -3411,6 +3569,7 @@ def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool
                     "DELETE FROM metadata_field_provenance WHERE entity_type='read'"
                 )
                 con.execute("DELETE FROM goodreads_shelf_items")
+                con.execute("DELETE FROM feedback")
                 con.execute("DELETE FROM librarr_imports")
                 con.execute("DELETE FROM embeddings")
                 con.execute("DELETE FROM association_evidence")
@@ -3426,6 +3585,19 @@ def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool
                     "DELETE FROM jobs WHERE status='queued' "
                     "AND kind IN ('score','read_work_identities','read_metadata','goodreads_rss')"
                 )
+                for q_row in con.execute(
+                    "SELECT candidate_id, flags_json FROM candidate_quality "
+                    "WHERE flags_json LIKE '%read_overlap%' "
+                    "OR flags_json LIKE '%shortlisted_overlap%' "
+                    "OR flags_json LIKE '%duplicate_identity%'"
+                ).fetchall():
+                    stripped_flags = _strip_dynamic_flags(q_row["flags_json"])
+                    if stripped_flags != str(q_row["flags_json"] or "[]"):
+                        con.execute(
+                            "UPDATE candidate_quality SET flags_json=?, updated_at=CURRENT_TIMESTAMP "
+                            "WHERE candidate_id=?",
+                            (stripped_flags, int(q_row["candidate_id"])),
+                        )
                 candidates_reset = con.execute(
                     """UPDATE candidates
                     SET score=0,
@@ -3437,10 +3609,20 @@ def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool
                                 WHERE q.candidate_id=candidates.id
                                   AND q.quality_status='rejected'
                             ) THEN 'rejected'
+                            WHEN EXISTS (
+                                SELECT 1 FROM sources s
+                                WHERE s.id=candidates.source_id
+                                  AND s.enabled=1
+                            ) AND EXISTS (
+                                SELECT 1 FROM candidate_quality q
+                                WHERE q.candidate_id=candidates.id
+                                  AND q.quality_status='accepted'
+                            ) THEN 'recommended'
                             ELSE 'new'
                         END,
                         updated_at=CURRENT_TIMESTAMP"""
                 ).rowcount
+                reconcile_hidden_candidates(con)
                 con.execute(
                     "UPDATE recommendation_evidence_budget SET used_bytes=0 WHERE id=1"
                 )

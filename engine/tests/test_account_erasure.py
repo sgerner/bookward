@@ -1533,3 +1533,141 @@ def test_backup_file_unlink_error_and_interrupted_legacy_erasure_recover_on_star
         assert row("SELECT COUNT(*) AS count FROM reads")["count"] == 0
     assert b"owner" not in profiles.auth_path().read_bytes()
 
+
+def test_reset_reading_history_clears_feedback_unlocks_overlaps_and_populates_discover(
+    identity_store,
+):
+    from afterword_engine.interaction_personalization import load_interaction_events
+    from afterword_engine.quality import QUALITY_VERSION, _dedupe_and_hide
+
+    reader_pass = _fake_cred("reset-discover")
+    reader = profiles.create_account("resetdiscover", reader_pass, "Reset Discover")
+    seeded = _populate_profile_activity(reader["profile_id"])
+    session_token, _ = profiles.create_session(reader["id"])
+
+    with profile_scope(reader["profile_id"]):
+        with transaction() as con:
+            disabled_sid = con.execute(
+                "INSERT INTO sources(name,url,kind,enabled) VALUES('Disabled Feed','https://example.com/off','rss',0) RETURNING id"
+            ).fetchone()[0]
+
+            # Add explicit feedback rows (save, reject, maybe_later) plus overlap & intrinsic reject candidates.
+            saved_cid = seeded["candidate_id"]
+            con.execute("UPDATE candidates SET status='saved' WHERE id=?", (saved_cid,))
+            con.execute("INSERT INTO feedback(candidate_id,action) VALUES(?,'save')", (saved_cid,))
+
+            read_overlap_cid = con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES('Gideon the Ninth','Tamsyn Muir','Read overlap book.',?,'recommended',91.0,'gideon overlap') RETURNING id",
+                (seeded["source_id"],),
+            ).fetchone()[0]
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (read_overlap_cid, seeded["source_id"], "https://example.com/gideon"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.93,"
+                "provider='openlibrary',work_id='/works/OLGIDEON',audit_version=? WHERE candidate_id=?",
+                (QUALITY_VERSION, read_overlap_cid),
+            )
+
+            passed_cid = con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES('Alecto the Ninth','Tamsyn Muir','Passed book.',?,'rejected',75.0,'alecto pass') RETURNING id",
+                (seeded["source_id"],),
+            ).fetchone()[0]
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (passed_cid, seeded["source_id"], "https://example.com/alecto"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.90,"
+                "provider='openlibrary',work_id='/works/OLALECTO',audit_version=? WHERE candidate_id=?",
+                (QUALITY_VERSION, passed_cid),
+            )
+            con.execute("INSERT INTO feedback(candidate_id,action) VALUES(?,'reject')", (passed_cid,))
+
+            dup_low_cid = con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES('Nona the Ninth (Paperback)','Tamsyn Muir','Duplicate edition.',?,'recommended',70.0,'nona dup') RETURNING id",
+                (seeded["source_id"],),
+            ).fetchone()[0]
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (dup_low_cid, seeded["source_id"], "https://example.com/nona-dup"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.80,"
+                "provider='openlibrary',work_id='/works/OLNONA',audit_version=? WHERE candidate_id=?",
+                (QUALITY_VERSION, dup_low_cid),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_score=0.95,provider='openlibrary',work_id='/works/OLNONA' "
+                "WHERE candidate_id=?",
+                (saved_cid,),
+            )
+
+            intrinsic_bad_cid = con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES('Summary of Gideon','Unknown author','Spam guide.',?,'rejected',0,'bad summary') RETURNING id",
+                (seeded["source_id"],),
+            ).fetchone()[0]
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='rejected',flags_json='[\"missing_author\",\"study_guide\"]' "
+                "WHERE candidate_id=?",
+                (intrinsic_bad_cid,),
+            )
+
+            disabled_src_cid = con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES('Disabled Source Gem','Author Off','From disabled feed.',?,'new',0,'disabled gem') RETURNING id",
+                (disabled_sid,),
+            ).fetchone()[0]
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.91,"
+                "provider='openlibrary',work_id='/works/OLOFF',audit_version=? WHERE candidate_id=?",
+                (QUALITY_VERSION, disabled_src_cid),
+            )
+
+            _dedupe_and_hide(con)
+            assert len(load_interaction_events(con)) >= 2
+
+        assert row("SELECT status FROM candidates WHERE id=?", (read_overlap_cid,))["status"] == "hidden"
+        assert row("SELECT status FROM candidates WHERE id=?", (dup_low_cid,))["status"] == "hidden"
+
+    with TestClient(app) as client:
+        reset_res = client.post(
+            "/auth/account/reset-history",
+            headers={"x-bookward-session": session_token},
+            json=_confirm_payload(reader_pass, "RESET"),
+        )
+        assert reset_res.status_code == 200
+        assert reset_res.json()["reset"] is True
+
+        overview = client.get(
+            "/api/overview",
+            headers={"x-bookward-session": session_token},
+        )
+        assert overview.status_code == 200
+        overview_data = overview.json()
+
+    discover_items = overview_data["recommendations"]
+    discover_ids = {item["id"] for item in discover_items}
+    assert discover_ids == {saved_cid, read_overlap_cid, passed_cid}
+    for item in discover_items:
+        assert item["status"] == "recommended"
+        assert item["score"] == 0
+        assert item["explanation"] == []
+
+    with profile_scope(reader["profile_id"]):
+        assert row("SELECT COUNT(*) AS count FROM feedback")["count"] == 0
+        assert row("SELECT COUNT(*) AS count FROM embeddings")["count"] == 0
+        assert row("SELECT COUNT(*) AS count FROM scoring_batches")["count"] == 0
+        with connect() as con:
+            assert load_interaction_events(con) == []
+        # Lower-ranked duplicate edition stays hidden; intrinsic rejection stays rejected; disabled source stays new.
+        assert row("SELECT status FROM candidates WHERE id=?", (dup_low_cid,))["status"] == "hidden"
+        assert row("SELECT status FROM candidates WHERE id=?", (intrinsic_bad_cid,))["status"] == "rejected"
+        assert row("SELECT status FROM candidates WHERE id=?", (disabled_src_cid,))["status"] == "new"
+
+

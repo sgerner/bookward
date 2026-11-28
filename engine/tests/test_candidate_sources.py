@@ -258,15 +258,15 @@ def test_migration_backfills_candidate_sources_handles_null_and_dangling_sources
         == "2026-01-05 06:07:08"
     )
 
-    # Migration does not reopen previously rejected duplicate_identity candidates.
+    # Migration 33 recovers previously catalog-verified duplicate_identity candidates.
     assert (
         row("SELECT status FROM candidates WHERE id=?", (rejected_duplicate_cid,))["status"]
-        == "rejected"
+        == "recommended"
     )
     assert row(
         "SELECT quality_status,flags_json FROM candidate_quality WHERE candidate_id=?",
         (rejected_duplicate_cid,),
-    ) == {"quality_status": "rejected", "flags_json": '["duplicate_identity"]'}
+    ) == {"quality_status": "accepted", "flags_json": "[]"}
 
     # NULL source_id and dangling source_id backfill cases obey the strict membership invariant.
     assert rows("SELECT * FROM candidate_sources WHERE candidate_id=?", (null_unlinked_cid,)) == []
@@ -599,7 +599,13 @@ def test_dedupe_and_hide_ranks_enabled_ahead_of_disabled_and_ignores_sourceless_
         ]
         == "accepted"
     )
-    assert row("SELECT status FROM candidates WHERE id=?", (disabled_cid,))["status"] == "rejected"
+    assert row("SELECT status FROM candidates WHERE id=?", (disabled_cid,))["status"] == "hidden"
+    assert (
+        row("SELECT quality_status FROM candidate_quality WHERE candidate_id=?", (disabled_cid,))[
+            "quality_status"
+        ]
+        == "accepted"
+    )
     # Sourceless row (source_id IS NULL) is not counted as an accepted winner over sourced rows.
     assert row("SELECT status FROM candidates WHERE id=?", (disabled_other_cid,))["status"] == "new"
 

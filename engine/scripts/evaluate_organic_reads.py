@@ -151,8 +151,18 @@ def evaluate_organic_reads(db_path: Path, *, since: str = DEFAULT_SINCE) -> dict
 
     con = _connect_readonly(db_path)
     try:
+        read_columns = {
+            str(col[1]) for col in con.execute("PRAGMA table_info(reads)").fetchall()
+        }
+        additional_authors_expr = (
+            "additional_authors"
+            if "additional_authors" in read_columns
+            else "'' AS additional_authors"
+        )
         raw_reads = con.execute(
-            "SELECT id, title, author, rating, read_at, source, created_at, isbn, "
+            "SELECT id, title, author, "
+            f"{additional_authors_expr}, "
+            "rating, read_at, source, created_at, isbn, "
             "openlibrary_work_id "
             "FROM reads "
             "ORDER BY created_at, id"
@@ -192,6 +202,7 @@ def evaluate_organic_reads(db_path: Path, *, since: str = DEFAULT_SINCE) -> dict
             "SELECT c.id, c.title, c.author, c.source_id, c.source_url, c.created_at, "
             "c.isbn13, c.isbn10, "
             "q.work_id AS quality_work_id, q.provider AS quality_provider, "
+            "q.provider_id AS quality_provider_id, "
             "q.isbn13 AS quality_isbn13, q.isbn10 AS quality_isbn10 "
             "FROM candidates c "
             "JOIN sources s ON s.id = c.source_id "

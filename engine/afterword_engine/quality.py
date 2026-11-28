@@ -74,6 +74,55 @@ _POLLUTION_FLAGS = frozenset(
         "catalog_foreign_language",
     }
 )
+DYNAMIC_OVERLAP_FLAGS = frozenset(
+    {
+        "read_overlap",
+        "shortlisted_overlap",
+        "duplicate_identity",
+    }
+)
+INTRINSIC_LOCAL_REJECT_FLAGS = frozenset(
+    {
+        "missing_title",
+        "noise_title",
+        "missing_author",
+        "unknown_author",
+        "title_equals_author",
+        "title_contains_url",
+    }
+)
+
+
+def _parse_flags_list(raw_flags: object) -> list[str]:
+    if isinstance(raw_flags, str):
+        try:
+            parsed = json.loads(raw_flags)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return []
+        raw_flags = parsed
+    if not isinstance(raw_flags, list):
+        return []
+    seen: list[str] = []
+    for item in raw_flags:
+        flag = str(item or "").strip()
+        if flag and flag not in seen:
+            seen.append(flag)
+    return seen
+
+
+def _merge_dynamic_flag(raw_flags: object, dynamic_flag: str) -> str:
+    intrinsic = [
+        flag for flag in _parse_flags_list(raw_flags) if flag not in DYNAMIC_OVERLAP_FLAGS
+    ]
+    intrinsic.append(dynamic_flag)
+    return json.dumps(intrinsic, separators=(",", ":"))
+
+
+def _strip_dynamic_flags(raw_flags: object) -> str:
+    intrinsic = [
+        flag for flag in _parse_flags_list(raw_flags) if flag not in DYNAMIC_OVERLAP_FLAGS
+    ]
+    return json.dumps(intrinsic, separators=(",", ":"))
 APPLE_BOOKS_SEARCH = "https://itunes.apple.com/search"
 CATALOG_CONCURRENCY = 8
 CATALOG_LIMIT = 10
@@ -1872,7 +1921,12 @@ async def _audit_one(
             preserved_flags = [
                 item
                 for item in existing_flags
-                if item not in {"catalog_provider_unavailable", "catalog_provider_rate_limited"}
+                if item
+                not in {
+                    "catalog_provider_unavailable",
+                    "catalog_provider_rate_limited",
+                    *DYNAMIC_OVERLAP_FLAGS,
+                }
             ]
             existing_score = candidate.get("_existing_quality_score")
             if existing_score is None:
@@ -2153,7 +2207,8 @@ def _due_candidate_quality_page_rows(
         "AND mfp.provider NOT IN ('source','penguinrandomhouse')) AS has_catalog_provenance "
         "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
         "LEFT JOIN sources s ON s.id=c.source_id "
-        f"WHERE c.id>? AND c.status!='rejected' AND (s.enabled=1 OR c.status IN ('saved','imported')) AND ({predicate}) {extra_where}"
+        "WHERE c.id>? AND c.status!='rejected' AND COALESCE(q.quality_status,'')!='rejected' "
+        f"AND (s.enabled=1 OR c.status IN ('saved','imported')) AND ({predicate}) {extra_where}"
         "ORDER BY c.id LIMIT ?",
         (outage_retry_before, quarantine_cutoff, last_id, *params, *extra_params, page_size),
     )
@@ -2291,6 +2346,7 @@ def full_quality_audit_candidates(
 
     where = (
         "c.status!='rejected' "
+        "AND COALESCE(q.quality_status,'')!='rejected' "
         "AND (s.enabled=1 OR c.status IN ('saved','imported')) "
         "AND COALESCE(q.audit_version,'')!='builtin-curated-v1'"
     )
@@ -2329,6 +2385,7 @@ def candidate_quality_audit_remaining(
 
     base_where = (
         "c.status!='rejected' "
+        "AND COALESCE(q.quality_status,'')!='rejected' "
         "AND (s.enabled=1 OR c.status IN ('saved','imported')) "
         "AND COALESCE(q.audit_version,'')!='builtin-curated-v1'"
     )
@@ -2885,7 +2942,7 @@ def _store_result(
                 audited_at,
             ),
         )
-        if status == "rejected" and candidate.get("status") in {"new", "recommended"}:
+        if status == "rejected" and candidate.get("status") in {"new", "recommended", "hidden"}:
             con.execute(
                 "UPDATE candidates SET status='rejected',updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 (candidate_id,),
@@ -3083,55 +3140,99 @@ def _store_result(
     return any_candidate_change
 
 
+_HIDDEN_USER_DISMISSAL_GUARD_SQL = """
+NOT EXISTS (
+    SELECT 1 FROM feedback f
+    WHERE f.candidate_id = c.id
+      AND f.undone_at IS NULL
+      AND f.action IN ('reject', 'maybe_later')
+      AND f.id = (
+          SELECT MAX(f2.id) FROM feedback f2
+          WHERE f2.candidate_id = c.id
+            AND f2.undone_at IS NULL
+      )
+)
+AND NOT EXISTS (
+    SELECT 1 FROM recommendation_events e
+    WHERE e.candidate_id = c.id
+      AND e.event_type IN ('reject', 'maybe_later')
+      AND e.id = (
+          SELECT MAX(e2.id) FROM recommendation_events e2
+          WHERE e2.candidate_id = c.id
+      )
+)
+"""
+
+
 def _dedupe_and_hide(con) -> int:
-    """Reject read overlaps and active duplicates of saved/imported books."""
+    """Suppress read/shortlist overlaps and duplicate editions in status='hidden' and restore newly eligible rows."""
 
     changed = 0
+    candidate_status_updates: list[tuple[int]] = []
+    promoted_ids: list[int] = []
+    reset_to_new_ids: list[int] = []
+    quality_flag_updates: list[tuple[str, int]] = []
 
-    def reject_candidates(candidate_ids, flag):
+    def hide_candidate(item, flag: str) -> None:
         nonlocal changed
-        ids = sorted(set(int(candidate_id) for candidate_id in candidate_ids))
-        if not ids:
-            return
-        con.executemany(
-            "UPDATE candidates SET status='rejected',updated_at=CURRENT_TIMESTAMP WHERE id=?",
-            ((candidate_id,) for candidate_id in ids),
-        )
-        encoded_flag = json.dumps([flag])
-        con.executemany(
-            "UPDATE candidate_quality SET quality_status='rejected',flags_json=?,"
-            "updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
-            ((encoded_flag, candidate_id) for candidate_id in ids),
-        )
-        changed += len(ids)
+        cid = int(item["id"])
+        if str(item["status"]) != "hidden":
+            candidate_status_updates.append((cid,))
+            changed += 1
+        next_flags = _merge_dynamic_flag(item["flags_json"], flag)
+        if next_flags != str(item["flags_json"] or "[]"):
+            quality_flag_updates.append((next_flags, cid))
 
-    active = con.execute(
-        """SELECT c.id,c.title,c.author,c.isbn13,c.isbn10,
+    def restore_candidate(item) -> None:
+        nonlocal changed
+        cid = int(item["id"])
+        was_hidden = str(item["status"]) == "hidden"
+        if was_hidden:
+            if str(item["quality_status"]) == "accepted" and int(item["source_enabled"] or 0) == 1:
+                promoted_ids.append(cid)
+            else:
+                reset_to_new_ids.append(cid)
+            changed += 1
+        next_flags = _strip_dynamic_flags(item["flags_json"])
+        if next_flags != str(item["flags_json"] or "[]"):
+            quality_flag_updates.append((next_flags, cid))
+
+    pool = con.execute(
+        f"""SELECT c.id,c.title,c.author,c.description,c.cover_url,c.score,
+        c.status,c.source_id,c.isbn13,c.isbn10,
+        CASE WHEN s.id IS NOT NULL THEN 1 ELSE 0 END AS has_source,
+        CASE WHEN s.enabled=1 THEN 1 ELSE 0 END AS source_enabled,
+        q.quality_status,q.quality_score,q.flags_json,
         q.work_id AS quality_work_id,q.provider AS quality_provider,
         q.provider_id AS quality_provider_id,
         q.isbn13 AS quality_isbn13,q.isbn10 AS quality_isbn10
         FROM candidates c
         JOIN candidate_quality q ON q.candidate_id=c.id
-        WHERE c.status IN ('new','recommended')"""
+        LEFT JOIN sources s ON s.id=c.source_id
+        WHERE c.status IN ('new','recommended')
+           OR (c.status='hidden' AND {_HIDDEN_USER_DISMISSAL_GUARD_SQL})"""
     ).fetchall()
+    if not pool:
+        return 0
+
     from .ingestion import read_identity_rows_with_current_verified_work_ids
 
     read_rows = [dict(item) for item in con.execute("SELECT * FROM reads").fetchall()]
-    read_metadata_rows = [
-        dict(item)
-        for item in con.execute(
-            "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
-            "FROM read_metadata WHERE verified_work_id!=''"
-        ).fetchall()
-    ]
+    try:
+        read_metadata_rows = [
+            dict(item)
+            for item in con.execute(
+                "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
+                "FROM read_metadata WHERE verified_work_id!=''"
+            ).fetchall()
+        ]
+    except Exception:
+        read_metadata_rows = []
     read_index = ReadIdentityIndex.from_reads(
         read_identity_rows_with_current_verified_work_ids(
             read_rows, read_metadata_rows
         )
     )
-    overlap = [item for item in active if read_index.matches(item)]
-    reject_candidates((item["id"] for item in overlap), "read_overlap")
-    overlap_ids = {item["id"] for item in overlap}
 
     shortlisted_keys = book_identity_match_index(
         con.execute(
@@ -3144,46 +3245,115 @@ def _dedupe_and_hide(con) -> int:
             WHERE c.status IN ('saved','imported')"""
         ).fetchall()
     )
-    shortlisted_overlap = [
-        item for item in active
-        if item["id"] not in overlap_ids
-        and book_row_identity_match_keys(item) & shortlisted_keys
-    ]
-    reject_candidates((item["id"] for item in shortlisted_overlap), "shortlisted_overlap")
 
-    accepted = con.execute(
-        """SELECT c.id,c.title,c.author,c.description,c.cover_url,c.score,
-        c.isbn13,c.isbn10,
-        CASE WHEN s.enabled=1 THEN 1 ELSE 0 END AS source_enabled,
-        q.quality_score,q.work_id AS quality_work_id,
-        q.provider AS quality_provider,q.provider_id AS quality_provider_id,
-        q.isbn13 AS quality_isbn13,q.isbn10 AS quality_isbn10
-        FROM candidates c
-        JOIN candidate_quality q ON q.candidate_id=c.id
-        JOIN sources s ON s.id=c.source_id
-        WHERE c.status IN ('new','recommended') AND q.quality_status='accepted'"""
-    ).fetchall()
+    currently_reading_keys: set[tuple[str, ...]] = set()
+    try:
+        for shelf_row in con.execute(
+            "SELECT title, author, additional_authors, isbn, openlibrary_work_id "
+            "FROM goodreads_shelf_items WHERE shelf='currently-reading'"
+        ).fetchall():
+            currently_reading_keys.update(book_row_identity_match_keys(dict(shelf_row)))
+    except Exception:
+        pass
+
+    dismissed_work_keys = book_identity_match_index(
+        con.execute(
+            """SELECT c.title,c.author,c.isbn13,c.isbn10,
+            q.work_id AS quality_work_id,q.provider AS quality_provider,
+            q.provider_id AS quality_provider_id,
+            q.isbn13 AS quality_isbn13,q.isbn10 AS quality_isbn10
+            FROM candidates c
+            LEFT JOIN candidate_quality q ON q.candidate_id=c.id
+            WHERE c.status='maybe_later'
+               OR (
+                   c.status='rejected'
+                   AND EXISTS(
+                       SELECT 1 FROM feedback f
+                       WHERE f.candidate_id=c.id
+                         AND f.action='reject'
+                         AND f.undone_at IS NULL
+                   )
+               )"""
+        ).fetchall()
+    )
+
+    eligible = []
+    for item in pool:
+        keys = book_row_identity_match_keys(item)
+        if read_index.matches(item):
+            hide_candidate(item, "read_overlap")
+            continue
+        if keys & shortlisted_keys:
+            hide_candidate(item, "shortlisted_overlap")
+            continue
+        if str(item["status"]) == "hidden" and (
+            (keys & currently_reading_keys) or (keys & dismissed_work_keys)
+        ):
+            continue
+        eligible.append((item, keys))
+
+    accepted_sourced = [
+        (item, keys)
+        for item, keys in eligible
+        if str(item["quality_status"]) == "accepted" and int(item["has_source"] or 0) == 1
+    ]
+    other_eligible = [
+        item
+        for item, _keys in eligible
+        if not (str(item["quality_status"]) == "accepted" and int(item["has_source"] or 0) == 1)
+    ]
+
     ordered = sorted(
-        accepted,
-        key=lambda item: (
-            -int(item["source_enabled"] or 0),
-            -float(item["quality_score"] or 0),
-            -int(bool(item["description"])),
-            -int(bool(item["cover_url"])),
-            -float(item["score"] or 0),
-            int(item["id"]),
+        accepted_sourced,
+        key=lambda pair: (
+            -int(pair[0]["source_enabled"] or 0),
+            -float(pair[0]["quality_score"] or 0),
+            -int(bool(pair[0]["description"])),
+            -int(bool(pair[0]["cover_url"])),
+            -float(pair[0]["score"] or 0),
+            int(pair[0]["id"]),
         ),
     )
-    seen_keys = set()
-    duplicate_ids = []
-    for item in ordered:
-        keys = book_row_identity_match_keys(item)
+    seen_keys: set[tuple[str, ...]] = set()
+    for item, keys in ordered:
         if keys & seen_keys:
-            duplicate_ids.append(int(item["id"]))
+            hide_candidate(item, "duplicate_identity")
             continue
         seen_keys.update(keys)
-    reject_candidates(duplicate_ids, "duplicate_identity")
+        restore_candidate(item)
+
+    for item in other_eligible:
+        restore_candidate(item)
+
+    if candidate_status_updates:
+        con.executemany(
+            "UPDATE candidates SET status='hidden',updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            candidate_status_updates,
+        )
+    if promoted_ids:
+        con.executemany(
+            "UPDATE candidates SET status='recommended',score_batch_id=NULL,"
+            "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            ((cid,) for cid in promoted_ids),
+        )
+    if reset_to_new_ids:
+        con.executemany(
+            "UPDATE candidates SET status='new',score=0,explanation='[]',score_batch_id=NULL,"
+            "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            ((cid,) for cid in reset_to_new_ids),
+        )
+    if quality_flag_updates:
+        con.executemany(
+            "UPDATE candidate_quality SET flags_json=?,updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
+            quality_flag_updates,
+        )
     return changed
+
+
+def reconcile_hidden_candidates(con) -> int:
+    """Reconcile reversible overlap/duplicate suppression against current reader and source state."""
+
+    return _dedupe_and_hide(con)
 
 
 async def audit_candidates(

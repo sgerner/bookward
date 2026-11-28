@@ -157,6 +157,7 @@ from .quality import (
     has_candidate_quality_audit_candidates,
     prepare_candidate_quality_batch,
     quality_summary,
+    reconcile_hidden_candidates,
 )
 from . import llm_reranker
 from .llm_reranker import (
@@ -3572,13 +3573,17 @@ def _recommendation_rows(
     identity_context=None,
     include_imported: bool = False,
 ):
+    if statuses is not None:
+        statuses = tuple(status_name for status_name in statuses if status_name != "hidden")
+        if not statuses:
+            return []
     decision_statuses = {"rejected", "maybe_later"}
     is_decision_archive = bool(statuses) and set(statuses).issubset(decision_statuses)
     if is_decision_archive:
         clauses = []
     else:
         clauses = [
-            "c.status NOT IN ('rejected','maybe_later')",
+            "c.status NOT IN ('rejected','maybe_later','hidden')",
             "(c.status IN ('saved','imported') OR q.quality_status='accepted')",
             "(c.status IN ('saved','imported') OR s.enabled=1)",
         ]
@@ -4067,6 +4072,7 @@ def feedback(candidate_id: int, payload: FeedbackIn):
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+        reconcile_hidden_candidates(con)
     result = {
         "id": candidate_id,
         "status": status,
@@ -4080,7 +4086,9 @@ def feedback(candidate_id: int, payload: FeedbackIn):
     return result
 
 
-def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
+def _undo_feedback_in_connection(
+    con, candidate_id: int, decision_id: int, *, _reconcile: bool = True
+):
     decision = con.execute(
         "SELECT id,action,previous_status,undone_at FROM feedback "
         "WHERE id=? AND candidate_id=?",
@@ -4157,7 +4165,15 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return {"id": candidate_id, "status": previous_status}
+    final_status = previous_status
+    if _reconcile:
+        reconcile_hidden_candidates(con)
+        refreshed = con.execute(
+            "SELECT status FROM candidates WHERE id=?", (candidate_id,)
+        ).fetchone()
+        if refreshed is not None:
+            final_status = str(refreshed["status"])
+    return {"id": candidate_id, "status": final_status}
 
 
 @app.post("/api/recommendations/{candidate_id}/undo")
@@ -4199,6 +4215,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             "UPDATE candidates SET status='read',updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (candidate_id,),
         )
+        reconcile_hidden_candidates(con)
 
     read_work_identities_job_id = (
         enqueue_job("read_work_identities", dedupe=True) if read["isbn"] else None
@@ -4302,6 +4319,7 @@ def bulk_feedback(payload: BulkFeedbackIn):
                 and previous_status != "read"
             ):
                 decisions.append({"id": candidate_id, "decision_id": int(feedback_id)})
+        reconcile_hidden_candidates(con)
     return {
         "updated": len(found),
         "skipped": len(ids) - len(found),
@@ -4317,7 +4335,23 @@ def bulk_undo_feedback(payload: BulkUndoFeedbackIn):
     restored = []
     with transaction() as con:
         for candidate_id, decision_id in items:
-            restored.append(_undo_feedback_in_connection(con, candidate_id, decision_id))
+            restored.append(
+                _undo_feedback_in_connection(
+                    con, candidate_id, decision_id, _reconcile=False
+                )
+            )
+        if restored:
+            reconcile_hidden_candidates(con)
+            placeholders = ",".join("?" for _ in restored)
+            current_statuses = {
+                int(item["id"]): str(item["status"])
+                for item in con.execute(
+                    f"SELECT id, status FROM candidates WHERE id IN ({placeholders})",
+                    [int(item["id"]) for item in restored],
+                ).fetchall()
+            }
+            for item in restored:
+                item["status"] = current_statuses.get(int(item["id"]), item["status"])
     return {"undone": len(restored), "items": restored}
 
 
@@ -4393,6 +4427,7 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
                     )
                 current_status = "imported"
                 _record_librarr_import_in_connection(con, candidate_id, run_id=run_id)
+                reconcile_hidden_candidates(con)
         return {"id": candidate_id, "status": current_status, "remote_id": existing["remote_id"], "duplicate": True}
     if candidate["status"] != "saved": raise HTTPException(409, "Shortlist this book before importing it")
     config = private_settings()
@@ -4433,6 +4468,7 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
                 con.execute("UPDATE candidates SET status='imported',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status!='read'", (candidate_id,))
                 current_status = "imported"
                 _record_librarr_import_in_connection(con, candidate_id, run_id=run_id)
+                reconcile_hidden_candidates(con)
         return {"id": candidate_id, "status": current_status, "remote_id": remote_id}
     except (httpx.HTTPError, ValueError) as exc:
         message = safe_error_message(exc, limit=1000)
@@ -4546,6 +4582,7 @@ async def download_librarr(payload: LibrarrDownloadIn):
                     _record_librarr_import_in_connection(
                         con, int(candidate["id"]), run_id=payload.run_id
                     )
+                    reconcile_hidden_candidates(con)
             response["candidate"] = {"id": candidate["id"], "status": status}
         return response
     except (httpx.HTTPError, ResponseBoundsError) as exc:
@@ -4666,6 +4703,7 @@ def update_goodreads_rss_settings(payload: GoodreadsRSSSettingsIn):
                 "DELETE FROM goodreads_shelf_items WHERE source='goodreads_rss'"
             )
             ingestion.purge_deleted_shelf_evidence(con, previous_rss_shelves)
+            reconcile_hidden_candidates(con)
             if not url:
                 for key, value in (
                     ("goodreads_rss_last_sync_at", ""),
@@ -4748,6 +4786,8 @@ def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int]:
         demote_orphaned_recommended_candidates(con, source_id=source_id)
         if _is_builtin_demo_source(source):
             purged_demo = purge_demo_reads(con)
+    else:
+        reconcile_hidden_candidates(con)
     return became_enabled, purged_demo
 
 

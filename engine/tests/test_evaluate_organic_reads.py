@@ -480,3 +480,110 @@ def test_separates_completion_and_rating_enjoyment_cohorts(
         "hit_at_24": 2,
         "mrr": round((1.0 / 20.0 + 1.0 / 4.0) / 2.0, 4),
     }
+
+
+def test_evaluate_organic_reads_invariant_under_dedupe_and_projects_coauthor_and_apple_keys(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import transaction
+    from afterword_engine.quality import _dedupe_and_hide
+
+    db_path = _init_db(tmp_path, monkeypatch, "dedupe_invariant.db")
+
+    con = sqlite3.connect(db_path)
+    con.row_factory = sqlite3.Row
+    try:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) "
+            "VALUES(999, 'Enabled Feed', 'https://example.com/enabled', 'rss', 1)"
+        )
+        # 1. Co-authored book where candidate lists only secondary contributor; read has additional_authors.
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key, created_at) "
+            "VALUES(301, 999, 'This Is How You Lose the Time War', 'Max Gladstone', 'recommended', "
+            "'timewar|maxgladstone', '2026-09-22T00:00:00Z')"
+        )
+        _accept_candidate(con, 301, provider="openlibrary", work_id="/works/OLTIMEWAR")
+
+        # 2. Apple Books candidate with empty work_id matched via quality_provider_id + duplicate edition.
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key, created_at) "
+            "VALUES(302, 999, 'Harbor Nocturne (Paperback)', 'Nora Bell', 'recommended', "
+            "'harbor|norabell|1', '2026-09-22T00:00:00Z')"
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, "
+            "provider='apple_books', provider_id='777888999', work_id='' WHERE candidate_id=302"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key, created_at) "
+            "VALUES(303, 999, 'Harbor Nocturne (Audio Edition)', 'Nora Bell', 'recommended', "
+            "'harbor|norabell|2', '2026-09-22T00:00:00Z')"
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.80, "
+            "provider='apple_books', provider_id='777888999', work_id='' WHERE candidate_id=303"
+        )
+
+        # Pre-read impressions (including an impression on the duplicate edition 303 at rank 3).
+        con.execute(
+            "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+            "VALUES('run-pre', 'default', '1', 3, '2026-09-25T00:00:00Z')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id, candidate_id, rank, score, propensity, presented_at) "
+            "VALUES('run-pre', 301, 2, 91.0, 1.0, '2026-09-25T00:00:00Z')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id, candidate_id, rank, score, propensity, presented_at) "
+            "VALUES('run-pre', 303, 3, 89.0, 1.0, '2026-09-25T00:00:00Z')"
+        )
+
+        # Organic reads: co-author read + Apple Books duplicate-edition read.
+        con.execute(
+            "INSERT INTO reads(id, title, author, additional_authors, rating, read_at, source) "
+            "VALUES(1, 'This Is How You Lose the Time War', 'Amal El-Mohtar', 'Max Gladstone', 5, '2026-10-05', 'goodreads_rss')"
+        )
+        con.execute(
+            "INSERT INTO reads(id, title, author, rating, read_at, source) "
+            "VALUES(2, 'Harbor Nocturne', 'Nora Bell', 4, '2026-10-06', 'goodreads_rss')"
+        )
+        projected_apple = dict(
+            con.execute(
+                "SELECT c.id, c.title, c.author, c.source_id, c.source_url, c.created_at, "
+                "c.isbn13, c.isbn10, "
+                "q.work_id AS quality_work_id, q.provider AS quality_provider, "
+                "q.provider_id AS quality_provider_id, "
+                "q.isbn13 AS quality_isbn13, q.isbn10 AS quality_isbn10 "
+                "FROM candidates c JOIN candidate_quality q ON q.candidate_id = c.id "
+                "WHERE c.id = 302"
+            ).fetchone()
+        )
+        from afterword_engine.identity import book_row_identity_match_keys
+
+        assert ("work", "apple_books", "777888999") in book_row_identity_match_keys(projected_apple)
+        con.commit()
+    finally:
+        con.close()
+
+    before = evaluate_organic_reads(db_path, since="2026-09-21")
+    assert before["total_organic_reads"] == 2
+    assert before["in_pool_count"] == 2
+    assert before["in_pool_rate"] == 1.0
+    assert before["pre_read_ranked_count"] == 2
+
+    with transaction() as con:
+        deduped = _dedupe_and_hide(con)
+        statuses = dict(
+            con.execute("SELECT id, status FROM candidates WHERE id IN (301, 302, 303)").fetchall()
+        )
+    assert deduped == 3
+    assert statuses == {301: "hidden", 302: "hidden", 303: "hidden"}
+
+    # Make parent directory + file read-only on mode check via URI mode=ro inside evaluate_organic_reads.
+    after = evaluate_organic_reads(db_path, since="2026-09-21")
+    assert after["in_pool_count"] == before["in_pool_count"]
+    assert after["in_pool_rate"] == before["in_pool_rate"]
+    assert after["pre_read_ranked_count"] == before["pre_read_ranked_count"]
+    assert after["all_completed"] == before["all_completed"]
+
