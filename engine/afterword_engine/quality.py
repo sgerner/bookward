@@ -48,7 +48,15 @@ from .covers import (
     metadata_client,
     safe_cover_url,
 )
-from .database import connect, persist_metadata_field_provenance, private_setting, row, rows, transaction
+from .database import (
+    connect,
+    persist_metadata_field_provenance,
+    private_setting,
+    row,
+    rows,
+    transaction,
+    upsert_settings,
+)
 from .http_bounds import JSON_CONTENT_TYPES, stream_response_async
 from .identity import (
     ReadIdentityIndex,
@@ -3456,13 +3464,7 @@ async def audit_candidates(
 
 
 def _save_sweep_settings(con, values: dict[str, str]) -> None:
-    for key, value in values.items():
-        con.execute(
-            "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,"
-            "updated_at=CURRENT_TIMESTAMP",
-            (key, value),
-        )
+    upsert_settings(values, connection=con)
 
 
 def _load_sweep_settings(con=None) -> dict[str, str]:

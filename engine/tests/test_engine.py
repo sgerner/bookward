@@ -1717,7 +1717,7 @@ def test_overview_payload_reuses_one_database_connection(database, monkeypatch):
     connections = []
     original_connect = main_module.connect
     unsealed_values = []
-    original_unseal = main_module.unseal
+    original_unseal = engine_database.unseal
     statements = []
 
     def capture_connect():
@@ -1731,7 +1731,7 @@ def test_overview_payload_reuses_one_database_connection(database, monkeypatch):
         return original_unseal(value)
 
     monkeypatch.setattr(main_module, "connect", capture_connect)
-    monkeypatch.setattr(main_module, "unseal", count_unseal)
+    monkeypatch.setattr(engine_database, "unseal", count_unseal)
     overview = main_module.overview_payload()
 
     assert len(overview["recommendations"]) == 4
@@ -1960,6 +1960,126 @@ def test_nyt_books_key_is_encrypted_and_only_added_to_outgoing_requests(database
         "offset": ["0"],
         "api-key": ["nyt-test-key"],
     }
+
+
+def test_upsert_settings_seals_all_registered_keys_and_clears_empty_values(
+    database, monkeypatch
+):
+    import uuid
+
+    expected_keys = frozenset(
+        {
+            "association_google_books_api_key",
+            "association_librarything_api_key",
+            "digest_discord_webhook_url",
+            "digest_smtp_password",
+            "digest_smtp_username",
+            "embedding_api_key",
+            "goodreads_rss_url",
+            "librarr_api_key",
+            "llm_rerank_api_key",
+            "nyt_api_key",
+        }
+    )
+    assert engine_database.SECRET_SETTING_KEYS == expected_keys
+    assert main.private_settings is engine_database.private_settings
+
+    sample_values = {
+        key: f"val-{index}-{uuid.uuid4().hex[:8]}"
+        for index, key in enumerate(sorted(expected_keys))
+    }
+    sealed_inputs: list[str] = []
+    original_seal = engine_database.seal
+
+    def count_seal(value: str) -> str:
+        sealed_inputs.append(value)
+        return original_seal(value)
+
+    monkeypatch.setattr(engine_database, "seal", count_seal)
+    engine_database.upsert_settings(
+        {**sample_values, "source_sync_interval_hours": "12"}
+    )
+
+    assert sorted(sealed_inputs) == sorted(sample_values.values())
+    plain_row = row(
+        "SELECT value,secret FROM settings WHERE key='source_sync_interval_hours'"
+    )
+    assert plain_row == {"value": "12", "secret": 0}
+
+    decrypted_all = main.private_settings()
+    assert decrypted_all["source_sync_interval_hours"] == "12"
+    for key, expected_val in sample_values.items():
+        stored_row = row("SELECT value,secret FROM settings WHERE key=?", (key,))
+        assert stored_row["secret"] == 1
+        assert stored_row["value"].startswith("fernet:")
+        assert expected_val not in stored_row["value"]
+        assert engine_database.private_setting(key) == expected_val
+        assert decrypted_all[key] == expected_val
+
+    sealed_inputs.clear()
+    engine_database.upsert_settings({key: "" for key in expected_keys})
+    engine_database.upsert_setting("nyt_api_key", "")
+    assert sealed_inputs == []
+
+    cleared_all = engine_database.private_settings()
+    for key in expected_keys:
+        cleared_row = row("SELECT value,secret FROM settings WHERE key=?", (key,))
+        assert cleared_row == {"value": "", "secret": 1}
+        assert engine_database.private_setting(key) == ""
+        assert cleared_all[key] == ""
+
+
+def test_upsert_setting_and_settings_reuse_supplied_connection_atomically(
+    database, monkeypatch
+):
+    import uuid
+    from contextlib import contextmanager
+
+    transaction_calls = 0
+    original_transaction = engine_database.transaction
+
+    @contextmanager
+    def count_transaction():
+        nonlocal transaction_calls
+        transaction_calls += 1
+        with original_transaction() as con:
+            yield con
+
+    monkeypatch.setattr(engine_database, "transaction", count_transaction)
+
+    engine_database.upsert_settings({})
+    assert transaction_calls == 0
+
+    sample_nyt = f"val-{uuid.uuid4().hex[:8]}"
+    with engine_database.transaction() as con:
+        engine_database.upsert_setting(
+            "source_sync_interval_hours", "6", connection=con
+        )
+        engine_database.upsert_settings(
+            {"librarr_media_type": "ebook", "nyt_api_key": sample_nyt},
+            connection=con,
+        )
+        assert (
+            engine_database.private_setting("nyt_api_key", connection=con)
+            == sample_nyt
+        )
+        in_tx = engine_database.private_settings(con)
+        assert in_tx["source_sync_interval_hours"] == "6"
+        assert in_tx["librarr_media_type"] == "ebook"
+        assert in_tx["nyt_api_key"] == sample_nyt
+
+    assert transaction_calls == 1
+    assert engine_database.private_setting("source_sync_interval_hours") == "6"
+
+    with pytest.raises(RuntimeError, match="abort outer"):
+        with engine_database.transaction() as con:
+            engine_database.upsert_setting(
+                "source_sync_interval_hours", "99", connection=con
+            )
+            raise RuntimeError("abort outer")
+
+    assert transaction_calls == 2
+    assert engine_database.private_setting("source_sync_interval_hours") == "6"
 
 
 def test_nyt_import_uses_key_but_keeps_source_metadata_credential_free(database, monkeypatch):

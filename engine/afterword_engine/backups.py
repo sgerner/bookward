@@ -32,6 +32,7 @@ from .database import (
     recorded_restore_epoch,
     transaction,
     update_tombstone_marker,
+    upsert_setting,
 )
 from .decision_evidence import (
     EVIDENCE_HIGH_WATERMARK_RATIO,
@@ -336,13 +337,8 @@ def _set_last_error(message: str) -> None:
                     "Skipped persisting backup status while profile database is locked"
                 )
                 return
-            with unbind_restore_epoch(), transaction() as con:
-                con.execute(
-                    "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,"
-                    "updated_at=CURRENT_TIMESTAMP",
-                    (LAST_ERROR_KEY, message[:300]),
-                )
+            with unbind_restore_epoch():
+                upsert_setting(LAST_ERROR_KEY, message[:300])
     except ProfileDeletedError:
         return
     except Exception:
@@ -2245,19 +2241,12 @@ def _stage_restored_database(
             setting_columns = {
                 item[1] for item in con.execute("PRAGMA table_info(settings)")
             }
-            if "updated_at" in setting_columns:
-                con.execute(
-                    "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,"
-                    "updated_at=CURRENT_TIMESTAMP",
-                    (RESTORE_EPOCH_KEY, str(next_epoch)),
-                )
-            else:
-                con.execute(
-                    "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0",
-                    (RESTORE_EPOCH_KEY, str(next_epoch)),
-                )
+            upsert_setting(
+                RESTORE_EPOCH_KEY,
+                str(next_epoch),
+                connection=con,
+                include_updated_at="updated_at" in setting_columns,
+            )
             con.commit()
             mode = con.execute("PRAGMA journal_mode").fetchone()
             if mode and str(mode[0]).lower() == "wal":

@@ -37,6 +37,7 @@ from .database import (
     initialize,
     normalize_key,
     private_setting,
+    private_settings,
     purge_demo_reads,
     recompute_candidate_sources,
     reset_profile_history,
@@ -44,6 +45,8 @@ from .database import (
     rows,
     scheduler_fenced,
     transaction,
+    upsert_setting,
+    upsert_settings,
 )
 from .backups import (
     BackupError,
@@ -93,7 +96,7 @@ from .security import safe_error_message, validate_public_url, validate_service_
 from .jobs import enqueue_job, worker_loop
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, _vector_dimensions
 from .ranking import normalize_explanation_items, rank_candidates
-from .secrets import auth_registry_key, installation_key_path, seal, unseal
+from .secrets import auth_registry_key, installation_key_path
 from .librarr import (
     StreamingUnsupportedError,
     download as librarr_download,
@@ -499,15 +502,7 @@ def _get_quality_recovery_setting_float(key: str) -> float | None:
 
 
 def _set_quality_recovery_settings(**values: str) -> None:
-    if not values:
-        return
-    with transaction() as con:
-        for key, value in values.items():
-            con.execute(
-                "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
-                (key, value),
-            )
+    upsert_settings(values)
 
 
 def _is_quality_recovery_deferred(now: float | None = None) -> bool:
@@ -724,11 +719,7 @@ def queue_goodreads_rss_if_due(current_time=None):
             "INSERT INTO jobs(id,kind,status) VALUES(?,'goodreads_rss','queued')",
             (job_id,),
         )
-        con.execute(
-            "INSERT INTO settings(key,value,secret) VALUES('goodreads_rss_last_scheduled_date',?,0) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
-            (sync_date,),
-        )
+        upsert_setting("goodreads_rss_last_scheduled_date", sync_date, connection=con)
         return job_id
 
 
@@ -4599,31 +4590,23 @@ async def _sync_goodreads_rss(url: str):
     except Exception as exc:
         attempted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         message = safe_error_message(exc, limit=300)
-        with transaction() as con:
-            for key, value in (
-                ("goodreads_rss_last_status", "failed"),
-                ("goodreads_rss_last_attempt_at", attempted_at),
-                ("goodreads_rss_last_error", message),
-            ):
-                con.execute(
-                    "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
-                    (key, value),
-                )
+        upsert_settings(
+            {
+                "goodreads_rss_last_status": "failed",
+                "goodreads_rss_last_attempt_at": attempted_at,
+                "goodreads_rss_last_error": message,
+            }
+        )
         raise
     synced_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    with transaction() as con:
-        for key, value in (
-            ("goodreads_rss_last_sync_at", synced_at),
-            ("goodreads_rss_last_status", "succeeded"),
-            ("goodreads_rss_last_attempt_at", synced_at),
-            ("goodreads_rss_last_error", ""),
-        ):
-            con.execute(
-                "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
-                (key, value),
-            )
+    upsert_settings(
+        {
+            "goodreads_rss_last_sync_at": synced_at,
+            "goodreads_rss_last_status": "succeeded",
+            "goodreads_rss_last_attempt_at": synced_at,
+            "goodreads_rss_last_error": "",
+        }
+    )
     return {"imported": count, "shelves": shelves, "synced_at": synced_at}
 
 
@@ -4636,24 +4619,13 @@ def update_goodreads_rss_settings(payload: GoodreadsRSSSettingsIn):
         except ValueError as exc:
             raise HTTPException(400, safe_error_message(exc)) from exc
     with transaction() as con:
-        existing_row = con.execute(
-            "SELECT value,secret FROM settings WHERE key='goodreads_rss_url'"
-        ).fetchone()
-        previous_url = ""
-        if existing_row and existing_row["value"]:
-            try:
-                previous_url = (
-                    unseal(existing_row["value"])
-                    if existing_row["secret"]
-                    else str(existing_row["value"])
-                ).strip()
-            except Exception:
-                previous_url = ""
-        con.execute(
-            "INSERT INTO settings(key,value,secret) VALUES('goodreads_rss_url',?,1) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=1,updated_at=CURRENT_TIMESTAMP",
-            (seal(url) if url else "",),
-        )
+        try:
+            previous_url = str(
+                private_setting("goodreads_rss_url", "", connection=con) or ""
+            ).strip()
+        except Exception:
+            previous_url = ""
+        upsert_setting("goodreads_rss_url", url, connection=con)
         if not url or (previous_url and previous_url != url):
             previous_rss_shelves = [
                 dict(row)
@@ -4667,22 +4639,19 @@ def update_goodreads_rss_settings(payload: GoodreadsRSSSettingsIn):
             )
             ingestion.purge_deleted_shelf_evidence(con, previous_rss_shelves)
             if not url:
-                for key, value in (
-                    ("goodreads_rss_last_sync_at", ""),
-                    ("goodreads_rss_last_status", ""),
-                    ("goodreads_rss_last_attempt_at", ""),
-                    ("goodreads_rss_last_error", ""),
-                    ("goodreads_rss_last_scheduled_date", ""),
-                ):
-                    con.execute(
-                        "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
-                        (key, value),
-                    )
+                upsert_settings(
+                    {
+                        "goodreads_rss_last_sync_at": "",
+                        "goodreads_rss_last_status": "",
+                        "goodreads_rss_last_attempt_at": "",
+                        "goodreads_rss_last_error": "",
+                        "goodreads_rss_last_scheduled_date": "",
+                    },
+                    connection=con,
+                )
             else:
-                con.execute(
-                    "INSERT INTO settings(key,value,secret) VALUES('goodreads_rss_last_scheduled_date','',0) "
-                    "ON CONFLICT(key) DO UPDATE SET value='',secret=0,updated_at=CURRENT_TIMESTAMP"
+                upsert_setting(
+                    "goodreads_rss_last_scheduled_date", "", connection=con
                 )
     return {"saved": True, "configured": bool(url)}
 
@@ -4793,12 +4762,7 @@ def toggle_source(source_id:int):
 
 @app.put("/api/sources/schedule")
 def update_source_schedule(payload: SourceScheduleIn):
-    with transaction() as con:
-        con.execute(
-            "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
-            ("source_sync_interval_hours", str(payload.interval_hours)),
-        )
+    upsert_setting("source_sync_interval_hours", str(payload.interval_hours))
     return {"saved": True, "interval_hours": payload.interval_hours}
 
 
@@ -4811,14 +4775,7 @@ def nyt_settings():
 def update_nyt_settings(payload: NYTApiKeyIn):
     current = private_settings().get("nyt_api_key", "")
     api_key = current if payload.api_key is None else payload.api_key.strip()
-    stored = seal(api_key) if api_key else ""
-    with transaction() as con:
-        con.execute(
-            "INSERT INTO settings(key,value,secret) VALUES('nyt_api_key',?,1) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=1,"
-            "updated_at=CURRENT_TIMESTAMP",
-            (stored,),
-        )
+    upsert_setting("nyt_api_key", api_key)
     return {"saved": True, "api_key_set": bool(api_key)}
 
 
@@ -4930,15 +4887,9 @@ async def update_google_books_settings(payload: GoogleBooksKeyIn):
             validation = await validate_google_books_api_key(api_key)
         except ValueError as exc:
             raise HTTPException(400, safe_error_message(exc)) from exc
-    stored = seal(api_key) if api_key else ""
     requeued_quality = False
     with transaction() as con:
-        con.execute(
-            "INSERT INTO settings(key,value,secret) VALUES('association_google_books_api_key',?,1) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=1,"
-            "updated_at=CURRENT_TIMESTAMP",
-            (stored,),
-        )
+        upsert_setting("association_google_books_api_key", api_key, connection=con)
         if submitted_new_key:
             requeued_quality = _clear_google_books_metadata_lockouts(con)
     job_ids = (
@@ -5001,15 +4952,7 @@ def update_llm_rerank_settings(payload: LLMRerankSettingsIn):
         "llm_rerank_model": payload.model.strip(),
         "llm_rerank_api_key": profile_api_key,
     }
-    with transaction() as con:
-        for key, value in values.items():
-            secret = key == "llm_rerank_api_key"
-            stored = seal(value) if secret and value else value
-            con.execute(
-                "INSERT INTO settings(key,value,secret) VALUES(?,?,?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret,updated_at=CURRENT_TIMESTAMP",
-                (key, stored, 1 if secret else 0),
-            )
+    upsert_settings(values)
     clear_llm_rerank_cache(current_profile_id() or "legacy")
     return {"saved": True, "llm_rerank": safe_llm_rerank_settings()}
 
@@ -5319,16 +5262,7 @@ def _save_digest_settings(updates: dict):
         "digest_smtp_username": merged["smtp_username"],
         "digest_smtp_password": merged["smtp_password"],
     }
-    secret_keys = {"digest_discord_webhook_url", "digest_smtp_username", "digest_smtp_password"}
-    with transaction() as con:
-        for key, value in storage.items():
-            is_secret = key in secret_keys
-            stored = seal(value) if is_secret and value else value
-            con.execute(
-                "INSERT INTO settings(key,value,secret) VALUES(?,?,?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret,updated_at=CURRENT_TIMESTAMP",
-                (key, stored, 1 if is_secret else 0),
-            )
+    upsert_settings(storage)
     return safe_digest_settings(private_settings())
 
 
@@ -5604,14 +5538,7 @@ async def update_association_settings(payload: AssociationSettingsIn):
             raise HTTPException(400, safe_error_message(exc)) from exc
     requeued_quality = False
     with transaction() as con:
-        for key, value in values.items():
-            secret = key.endswith("api_key")
-            stored = seal(value) if secret and value else value
-            con.execute(
-                "INSERT INTO settings(key,value,secret) VALUES(?,?,?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret,updated_at=CURRENT_TIMESTAMP",
-                (key, stored, 1 if secret else 0),
-            )
+        upsert_settings(values, connection=con)
         if submitted_new_google_key:
             requeued_quality = _clear_google_books_metadata_lockouts(con)
     if submitted_new_google_key:
@@ -5699,14 +5626,6 @@ def association_runs(limit: int = Query(default=20, ge=1, le=100)):
             ("librarything_multirecommendations",),
         )[0]["count"],
     }
-
-def private_settings(connection=None):
-    items = connection.execute("SELECT key,value,secret FROM settings").fetchall() if connection is not None else rows("SELECT key,value,secret FROM settings")
-    return {
-        item["key"]: unseal(item["value"]) if item["secret"] else item["value"]
-        for item in items
-    }
-
 
 def safe_association_settings(connection=None, private=None):
     if private is None:
@@ -5905,10 +5824,7 @@ async def update_settings(payload: EngineSettings):
             and not final_values["librarr_api_key"].strip()
         ):
             raise HTTPException(400, "Enter a Librarr API key for the first connection.")
-        for key, value in final_values.items():
-            secret = key.endswith("api_key")
-            stored = seal(value) if secret and value else value
-            con.execute("INSERT INTO settings(key,value,secret) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret,updated_at=CURRENT_TIMESTAMP",(key,stored,1 if secret else 0))
+        upsert_settings(final_values, connection=con)
     return {"saved":True,"embedding":health}
 
 

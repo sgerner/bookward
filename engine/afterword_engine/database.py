@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import weakref
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +22,7 @@ from .covers import (
 )
 from .identity import ReadIdentityIndex, book_identity, book_identity_matches, normalize_key
 from .isbn import isbn_parts_from_amazon_url
-from .secrets import installation_key_path, unseal
+from .secrets import installation_key_path, seal, unseal
 from .tenancy import (
     ProfileDeletedError,
     active_restore_epoch_binding,
@@ -39,6 +40,20 @@ METADATA_PROVENANCE_MAX_BYTES = 8192
 SEEDED_DEFAULT_SOURCES_KEY = "seeded_default_source_urls"
 RESTORE_EPOCH_KEY = "restore_epoch"
 RESTORE_QUIESCENCE_TIMEOUT_SECONDS = 5.0
+SECRET_SETTING_KEYS: frozenset[str] = frozenset(
+    {
+        "association_google_books_api_key",
+        "association_librarything_api_key",
+        "digest_discord_webhook_url",
+        "digest_smtp_password",
+        "digest_smtp_username",
+        "embedding_api_key",
+        "goodreads_rss_url",
+        "librarr_api_key",
+        "llm_rerank_api_key",
+        "nyt_api_key",
+    }
+)
 
 
 class RestoreEpochError(RuntimeError):
@@ -2916,11 +2931,7 @@ def initialize(*, seed_demo: bool = True):
                 if key == "digest_app_url"
                 else default_value
             )
-            secret = 1 if key in {
-                "digest_discord_webhook_url",
-                "digest_smtp_username",
-                "digest_smtp_password",
-            } else 0
+            secret = 1 if key in SECRET_SETTING_KEYS else 0
             con.execute(
                 "INSERT OR IGNORE INTO settings(key,value,secret) VALUES(?,?,?)",
                 (key, value, secret),
@@ -2999,13 +3010,10 @@ def initialize(*, seed_demo: bool = True):
             seeded_urls.add(url)
             seeded_changed = True
         if seeded_changed:
-            con.execute(
-                "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
-                (
-                    SEEDED_DEFAULT_SOURCES_KEY,
-                    json.dumps(sorted(seeded_urls), separators=(",", ":")),
-                ),
+            upsert_setting(
+                SEEDED_DEFAULT_SOURCES_KEY,
+                json.dumps(sorted(seeded_urls), separators=(",", ":")),
+                connection=con,
             )
         seed = Path(__file__).with_name("seed.json")
         seed_items = json.loads(seed.read_text()) if seed_demo else []
@@ -3231,13 +3239,99 @@ def rows(query: str, params=()):
         return [dict(row) for row in con.execute(query, params).fetchall()]
 
 
-def private_setting(key: str, default: str = "") -> str:
+def private_setting(key: str, default: str = "", connection=None) -> str:
     """Read one setting, decrypting it when the database marks it secret."""
 
+    if connection is not None:
+        found = connection.execute(
+            "SELECT value,secret FROM settings WHERE key=?", (key,)
+        ).fetchone()
+        if not found:
+            return default
+        if isinstance(found, Mapping):
+            value, secret = found["value"], found["secret"]
+        else:
+            value, secret = found[0], found[1]
+        return unseal(value) if secret else value
     found = row("SELECT value,secret FROM settings WHERE key=?", (key,))
     if not found:
         return default
     return unseal(found["value"]) if found["secret"] else found["value"]
+
+
+def private_settings(connection=None) -> dict[str, str]:
+    """Read all settings, decrypting rows that the database marks secret."""
+
+    if connection is not None:
+        items = connection.execute("SELECT key,value,secret FROM settings").fetchall()
+        result: dict[str, str] = {}
+        for item in items:
+            if isinstance(item, Mapping):
+                key, value, secret = item["key"], item["value"], item["secret"]
+            else:
+                key, value, secret = item[0], item[1], item[2]
+            result[key] = unseal(value) if secret else value
+        return result
+    return {
+        item["key"]: unseal(item["value"]) if item["secret"] else item["value"]
+        for item in rows("SELECT key,value,secret FROM settings")
+    }
+
+
+def _upsert_settings_on_connection(
+    con,
+    values: Mapping[str, str],
+    *,
+    include_updated_at: bool = True,
+) -> None:
+    statement = (
+        "INSERT INTO settings(key,value,secret) VALUES(?,?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret,updated_at=CURRENT_TIMESTAMP"
+        if include_updated_at
+        else "INSERT INTO settings(key,value,secret) VALUES(?,?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret"
+    )
+    for key, value in values.items():
+        is_secret = key in SECRET_SETTING_KEYS
+        stored = seal(value) if is_secret and value else value
+        con.execute(statement, (key, stored, 1 if is_secret else 0))
+
+
+def upsert_setting(
+    key: str,
+    value: str,
+    connection=None,
+    *,
+    include_updated_at: bool = True,
+) -> None:
+    """Insert or update one setting, sealing non-empty values for secret keys."""
+
+    upsert_settings(
+        {key: value},
+        connection=connection,
+        include_updated_at=include_updated_at,
+    )
+
+
+def upsert_settings(
+    values: Mapping[str, str],
+    connection=None,
+    *,
+    include_updated_at: bool = True,
+) -> None:
+    """Insert or update multiple settings atomically, sealing secret keys."""
+
+    if not values:
+        return
+    if connection is not None:
+        _upsert_settings_on_connection(
+            connection, values, include_updated_at=include_updated_at
+        )
+        return
+    with transaction() as con:
+        _upsert_settings_on_connection(
+            con, values, include_updated_at=include_updated_at
+        )
 
 def row(query: str, params=()):
     with connect() as con:
