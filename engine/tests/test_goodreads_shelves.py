@@ -1463,3 +1463,119 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
         ("goodreads_rss", "RSS Removed Boosted"),
     ]
 
+
+def test_unrated_rss_and_csv_syncs_normalize_zero_and_preserve_existing_and_fractional_ratings(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect
+    from afterword_engine.ingestion import import_csv, import_goodreads_csv, import_goodreads_rss
+
+    db_path = tmp_path / "preserve_ratings.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    storygraph_initial = (
+        "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
+        "Piranesi,Susanna Clarke,9781635575637,read,2025/08/12,4.75\n"
+        "Quarter Star Trial,Experimental Writer,,read,2025/08/15,0.25\n"
+    ).encode("utf-8")
+    assert import_csv(storygraph_initial) == {"imported": 2, "source": "storygraph_csv"}
+
+    rss_unrated = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Piranesi</title>
+        <author_name>Susanna Clarke</author_name>
+        <user_rating>0</user_rating>
+        <user_read_at>2025/08/12</user_read_at>
+        <isbn13>9781635575637</isbn13>
+      </item>
+      <item>
+        <title>Quarter Star Trial</title>
+        <author_name>Experimental Writer</author_name>
+        <user_rating>0</user_rating>
+        <user_read_at>2025/08/15</user_read_at>
+        <isbn13>9780306406157</isbn13>
+      </item>
+      <item>
+        <title>Fresh Unrated RSS Read</title>
+        <author_name>Reader Author</author_name>
+        <user_rating>0</user_rating>
+        <user_read_at>2025/09/01</user_read_at>
+      </item>
+      <item>
+        <title>Negative RSS Read</title>
+        <author_name>Reader Author</author_name>
+        <user_rating>-1</user_rating>
+        <user_read_at>2025/09/02</user_read_at>
+      </item>
+    </channel></rss>"""
+
+    current_xml = rss_unrated
+
+    async def fake_fetch_bytes(url: str, **kwargs):
+        return current_xml, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_fetch_bytes)
+    assert (
+        asyncio.run(
+            import_goodreads_rss("https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read")
+        )
+        == 4
+    )
+
+    with connect() as con:
+        rows_after_rss = {
+            r["title"]: (r["rating"], r["isbn"])
+            for r in con.execute("SELECT title, rating, isbn FROM reads").fetchall()
+        }
+    assert rows_after_rss == {
+        "Piranesi": (4.75, "9781635575637"),
+        "Quarter Star Trial": (0.25, "9780306406157"),
+        "Fresh Unrated RSS Read": (None, None),
+        "Negative RSS Read": (None, None),
+    }
+
+    unrated_goodreads_csv = (
+        "Title,Author,Additional Authors,My Rating,Date Read,Exclusive Shelf,ISBN13\n"
+        "Piranesi,Susanna Clarke, Foreword Writer,0,2025/08/12,read,=\"9781635575637\"\n"
+        "Quarter Star Trial,Experimental Writer,,0,2025/08/15,read,=\"9780306406157\"\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(unrated_goodreads_csv) == 2
+
+    unrated_storygraph_csv = (
+        "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
+        "Piranesi,Susanna Clarke,9781635575637,read,2025/08/12,\n"
+    ).encode("utf-8")
+    assert import_csv(unrated_storygraph_csv) == {"imported": 1, "source": "storygraph_csv"}
+
+    with connect() as con:
+        rows_after_csv = {
+            r["title"]: (r["rating"], r["additional_authors"])
+            for r in con.execute("SELECT title, rating, additional_authors FROM reads").fetchall()
+        }
+    assert rows_after_csv["Piranesi"] == (4.75, "Foreword Writer")
+    assert rows_after_csv["Quarter Star Trial"] == (0.25, "")
+
+    current_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Fresh Unrated RSS Read</title>
+        <author_name>Reader Author</author_name>
+        <user_rating>5</user_rating>
+        <user_read_at>2025/09/01</user_read_at>
+      </item>
+    </channel></rss>"""
+    assert (
+        asyncio.run(
+            import_goodreads_rss("https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read")
+        )
+        == 1
+    )
+    with connect() as con:
+        updated_rating = con.execute(
+            "SELECT rating FROM reads WHERE title='Fresh Unrated RSS Read'"
+        ).fetchone()["rating"]
+    assert updated_rating == 5.0
+
+

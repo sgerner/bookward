@@ -989,7 +989,8 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                 "ON CONFLICT(title,author) DO UPDATE SET "
                 "additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), "
                 "reads.additional_authors),"
-                "rating=excluded.rating,read_at=COALESCE(excluded.read_at,reads.read_at),"
+                "rating=COALESCE(excluded.rating,reads.rating),"
+                "read_at=COALESCE(excluded.read_at,reads.read_at),"
                 "openlibrary_work_id=CASE WHEN excluded.isbn IS NOT NULL "
                 "AND excluded.isbn IS NOT reads.isbn THEN '' ELSE reads.openlibrary_work_id END,"
                 "openlibrary_lookup_attempted_at=CASE WHEN excluded.isbn IS NOT NULL "
@@ -2527,9 +2528,16 @@ async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None
             author = str(entry.get("author_name") or entry.get("book_author_name") or "Unknown author").strip()[:300]
             if not title: continue
             raw_rating = entry.get("user_rating")
-            try: rating = float(raw_rating) if raw_rating else None
-            except ValueError: rating = None
-            if rating is not None and (not math.isfinite(rating) or not 0 <= rating <= 5): rating = None
+            try:
+                rating = (
+                    float(raw_rating)
+                    if raw_rating is not None and str(raw_rating).strip() != ""
+                    else None
+                )
+            except (TypeError, ValueError):
+                rating = None
+            if rating is not None and (not math.isfinite(rating) or not 0 < rating <= 5):
+                rating = None
             read_at = _read_date_value(entry.get("user_read_at"))
             isbn = str(entry.get("isbn13") or entry.get("isbn") or "").strip('="')[:32] or None
             read_rows.append((title, author, rating, read_at, isbn))
@@ -2548,7 +2556,8 @@ async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None
             "INSERT INTO reads(title,author,rating,read_at,isbn,source) "
             "VALUES(?,?,?,?,?,'goodreads_rss') "
             "ON CONFLICT(title,author) DO UPDATE SET "
-            "rating=excluded.rating,read_at=COALESCE(excluded.read_at,reads.read_at),"
+            "rating=COALESCE(excluded.rating,reads.rating),"
+            "read_at=COALESCE(excluded.read_at,reads.read_at),"
             "openlibrary_work_id=CASE WHEN excluded.isbn IS NOT NULL "
             "AND excluded.isbn IS NOT reads.isbn THEN '' ELSE reads.openlibrary_work_id END,"
             "openlibrary_lookup_attempted_at=CASE WHEN excluded.isbn IS NOT NULL "
