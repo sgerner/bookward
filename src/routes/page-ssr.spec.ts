@@ -5,6 +5,8 @@ const { mockPage } = vi.hoisted(() => ({
   mockPage: {
     url: new URL("http://bookward.test/?view=decisions&filter=read"),
     shallow: null as { url: URL } | null,
+    status: 200,
+    error: null as { message?: string } | null,
   },
 }));
 
@@ -22,6 +24,7 @@ vi.mock("$app/forms", () => ({
 }));
 
 import Page from "./+page.svelte";
+import ErrorPage from "./+error.svelte";
 
 const createPageData = () => ({
   user: {
@@ -104,6 +107,7 @@ const createPageData = () => ({
       api_key_set: false,
       model: "",
     },
+    unreadable_secrets: [] as string[],
     api_tokens: [],
   },
 });
@@ -138,5 +142,74 @@ describe("+page.svelte URL state & Read history initial render", () => {
 
     expect(body).toContain("Your shortlist.");
     expect(body).toContain('aria-label="Search shortlist"');
+  });
+
+  it("renders contextual recovery notices in Settings cards when unreadable_secrets is populated without leaking secrets", () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+    const data = createPageData();
+    data.profile.unreadable_secrets = [
+      "goodreads_rss_url",
+      "librarr_api_key",
+      "embedding_api_key",
+      "association_google_books_api_key",
+      "llm_rerank_api_key",
+      "digest_discord_webhook_url",
+      "digest_smtp_password",
+      "nyt_api_key",
+      "association_librarything_api_key",
+    ];
+
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain(
+      "Saved Goodreads RSS feed link could not be decrypted with the active key.",
+    );
+    expect(body).toContain(
+      "Saved Librarr API key could not be decrypted with the active key.",
+    );
+    expect(body).toContain(
+      "Saved embedding API key could not be decrypted with the active key.",
+    );
+    expect(body).toContain(
+      "Saved Google Books API key could not be decrypted with the active key.",
+    );
+    expect(body).toContain(
+      "Saved LLM reranker API key could not be decrypted with the active key.",
+    );
+    expect(body).toContain(
+      "Saved Discord webhook and SMTP credentials could not be decrypted with the active key.",
+    );
+    expect(body).toContain(
+      "Saved NYT Books API key could not be decrypted with the active key.",
+    );
+    expect(body).toContain(
+      "Saved LibraryThing API key could not be decrypted with the active key.",
+    );
+    expect(body).not.toContain("fernet:");
+    expect(body).not.toContain(".secret.key");
+  });
+
+  it("preserves upstream HTTP 500 messages and shows Open Settings link on +error.svelte", () => {
+    mockPage.status = 500;
+    mockPage.error = {
+      message: "Stored integration secret could not be decrypted with the active key.",
+    };
+
+    const { body } = render(ErrorPage);
+    expect(body).toContain("Something went wrong");
+    expect(body).toContain(
+      "Stored integration secret could not be decrypted with the active key.",
+    );
+    expect(body).toContain('href="/?view=settings"');
+    expect(body).toContain("Open Settings");
+
+    mockPage.status = 200;
+    mockPage.error = null;
   });
 });

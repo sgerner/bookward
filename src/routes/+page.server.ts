@@ -1,6 +1,8 @@
 import { error as httpError, fail as kitFail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 import {
+  ENGINE_UNAVAILABLE_MESSAGE,
+  EngineError,
   GOODREADS_CSV_LIMIT_MESSAGE,
   GOODREADS_CSV_MAX_BYTES,
   engine,
@@ -141,6 +143,14 @@ type Overview = {
       model: string;
       api_key_set: boolean;
     };
+    associations?: {
+      openlibrary_enabled: boolean;
+      openlibrary_contact: string;
+      librarything_enabled: boolean;
+      librarything_api_key_set: boolean;
+      google_books_api_key_set: boolean;
+    };
+    unreadable_secrets?: string[];
     api_tokens: Array<{
       id: number;
       name: string;
@@ -247,8 +257,11 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   let overview: Overview;
   try {
     overview = await overviewRequest;
-  } catch {
-    throw httpError(503, "Bookward's recommendation engine is unavailable.");
+  } catch (error) {
+    if (error instanceof EngineError) {
+      throw httpError(error.status, error.message);
+    }
+    throw httpError(503, ENGINE_UNAVAILABLE_MESSAGE);
   }
   const [backupStatus, rawCatalogQuality] = await Promise.all([
     backupStatusRequest,
@@ -337,6 +350,9 @@ export const load: PageServerLoad = async ({ url, locals }) => {
       // restarted onto the API-token migration.
       api_tokens: Array.isArray(overview.settings.api_tokens)
         ? overview.settings.api_tokens
+        : [],
+      unreadable_secrets: Array.isArray(overview.settings.unreadable_secrets)
+        ? overview.settings.unreadable_secrets
         : [],
     },
   };
@@ -1176,6 +1192,33 @@ export const actions: Actions = {
   },
   configureLibrar: async ({ request }) => {
     const data = await request.formData();
+    const clearApiKey = data.get("clearApiKey") === "on";
+    const mediaType = z
+      .enum(["ebook", "audiobook"])
+      .safeParse(data.get("mediaType"));
+    if (clearApiKey) {
+      const rawUrl = String(data.get("url") || "").trim();
+      const parsedUrl = rawUrl
+        ? urlSchema.safeParse(rawUrl)
+        : { success: true as const, data: "" };
+      if (!parsedUrl.success || !mediaType.success)
+        return fail(400, {
+          message: "Enter a valid Librarr URL and media type.",
+        });
+      try {
+        await engine("/api/settings", {
+          method: "PUT",
+          body: JSON.stringify({
+            ...(rawUrl ? { librarr_url: parsedUrl.data } : {}),
+            librarr_media_type: mediaType.data,
+            clear_librarr_api_key: true,
+          }),
+        });
+        return { message: "Librarr API key cleared." };
+      } catch (error) {
+        return fail(engineStatus(error), { message: message(error) });
+      }
+    }
     const url = urlSchema.safeParse(data.get("url"));
     const key = z
       .string()
@@ -1183,9 +1226,6 @@ export const actions: Actions = {
       .min(4)
       .or(z.literal(""))
       .safeParse(data.get("apiKey"));
-    const mediaType = z
-      .enum(["ebook", "audiobook"])
-      .safeParse(data.get("mediaType"));
     if (!url.success || !key.success || !mediaType.success)
       return fail(400, {
         message: "Enter a valid Librarr URL, API key, and media type.",
@@ -1229,6 +1269,8 @@ export const actions: Actions = {
   },
   configureEmbeddings: async ({ request }) => {
     const data = await request.formData();
+    const clearApiKey = data.get("clearApiKey") === "on";
+    const apiKey = String(data.get("apiKey") || "");
     const backend = z
       .enum(["local", "fastembed", "ollama", "openai-compatible"])
       .safeParse(data.get("backend"));
@@ -1242,10 +1284,63 @@ export const actions: Actions = {
           embedding_backend: backend.data,
           embedding_model: model.data,
           embedding_url: String(data.get("url") || ""),
-          embedding_api_key: String(data.get("apiKey") || ""),
+          embedding_api_key: clearApiKey ? "" : apiKey,
+          ...(clearApiKey ? { clear_embedding_api_key: true } : {}),
         }),
       });
-      return { message: "Embedding provider saved and checked." };
+      return {
+        message:
+          clearApiKey && !apiKey.trim()
+            ? "Embedding API key cleared."
+            : "Embedding provider saved and checked.",
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  configureNyt: async ({ request }) => {
+    const data = await request.formData();
+    const apiKey = String(data.get("apiKey") || "").trim();
+    const clear = data.get("clear") === "on";
+    if (!clear && !apiKey) {
+      return fail(400, { message: "Enter a NYT Books API key or clear the saved key." });
+    }
+    try {
+      await engine("/api/settings/nyt", {
+        method: "PUT",
+        body: JSON.stringify({ api_key: clear ? "" : apiKey }),
+      });
+      return {
+        message: clear ? "NYT Books API key cleared." : "NYT Books API key saved.",
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  configureLibraryThing: async ({ request }) => {
+    const data = await request.formData();
+    const apiKey = String(data.get("apiKey") || "").trim();
+    const clear = data.get("clear") === "on";
+    const openlibraryEnabled = data.get("openlibraryEnabled") === "1";
+    const openlibraryContact = String(data.get("openlibraryContact") || "");
+    const librarythingEnabled = clear ? false : data.get("librarythingEnabled") === "1";
+    if (!clear && !apiKey) {
+      return fail(400, { message: "Enter a LibraryThing API key or clear the saved key." });
+    }
+    try {
+      await engine("/api/associations/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          openlibrary_enabled: openlibraryEnabled,
+          openlibrary_contact: openlibraryContact,
+          librarything_enabled: librarythingEnabled,
+          librarything_api_key: clear ? "" : apiKey,
+          google_books_api_key: null,
+        }),
+      });
+      return {
+        message: clear ? "LibraryThing API key cleared." : "LibraryThing API key saved.",
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }

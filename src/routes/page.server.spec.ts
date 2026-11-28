@@ -2915,4 +2915,157 @@ describe("page actions", () => {
       "http://127.0.0.1:8000/api/sources/default/toggle",
     );
   });
+
+  it("preserves upstream HTTP 500 status and sanitized message when overview returns 500", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            detail: "Stored integration secret could not be decrypted with the active key.",
+          }),
+          {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      ),
+    );
+
+    let caught: unknown;
+    try {
+      await load({
+        url: new URL("http://afterword.test/"),
+        locals: { user: undefined },
+      } as never);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(isHttpError(caught, 500)).toBe(true);
+    if (isHttpError(caught, 500)) {
+      expect(caught.body.message).toBe(
+        "Stored integration secret could not be decrypted with the active key.",
+      );
+    }
+  });
+
+  it("exposes unreadable_secrets on profile and clears unreadable secrets via form actions", async () => {
+    const overviewPayload = {
+      counts: { reads: 0, candidates: 0, sources: 1 },
+      recommendations: [],
+      decisions: [],
+      sources: [
+        {
+          id: 1,
+          name: "Built-in",
+          url: "builtin://upcoming",
+          enabled: 1,
+          kind: "builtin",
+          is_default: 1,
+          lifecycle: "permanent",
+          filters: { include_genres: [], exclude_genres: [] },
+          last_status: null,
+          last_scanned_at: null,
+        },
+      ],
+      history: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        source_sync_interval_hours: 24,
+        digest: {
+          enabled: false,
+          channels: [],
+          day: 1,
+          time: "08:00",
+          timezone: "UTC",
+          minimum_score: 60,
+          maximum_books: 5,
+          only_new: true,
+          app_url: "",
+          discord_webhook_set: false,
+          email_to: "",
+          email_from: "",
+          smtp_host: "",
+          smtp_port: 587,
+          smtp_security: "starttls",
+          smtp_username_set: false,
+          smtp_password_set: false,
+          last_period: "",
+          last_delivery: null,
+        },
+        unreadable_secrets: ["librarr_api_key", "nyt_api_key"],
+        api_tokens: [],
+      },
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(overviewPayload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ backups: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ statuses: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ saved: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ saved: true, api_key_set: false }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const loaded = (await load({
+      url: new URL("http://afterword.test/?view=settings"),
+      locals: { user: null },
+    } as never)) as { profile: { unreadable_secrets: string[] } };
+    expect(loaded.profile.unreadable_secrets).toEqual([
+      "librarr_api_key",
+      "nyt_api_key",
+    ]);
+
+    const librarrForm = new FormData();
+    librarrForm.set("mediaType", "audiobook");
+    librarrForm.set("clearApiKey", "on");
+    const librarrCleared = await actions.configureLibrar!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: librarrForm,
+      }),
+    } as never);
+    expect(librarrCleared).toEqual({ message: "Librarr API key cleared." });
+
+    const nytForm = new FormData();
+    nytForm.set("clear", "on");
+    const nytCleared = await actions.configureNyt!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: nytForm,
+      }),
+    } as never);
+    expect(nytCleared).toEqual({ message: "NYT Books API key cleared." });
+  });
 });

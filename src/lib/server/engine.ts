@@ -86,7 +86,9 @@ const SAFE_EXACT_5XX_MESSAGES = new Set([
   'Your Bookward profile is temporarily unavailable. Please try again.',
   'The account was created but its profile could not be initialized',
   'The configured SSO issuer must use HTTPS',
-  'The SSO callback URL must use HTTPS'
+  'The SSO callback URL must use HTTPS',
+  "AFTERWORD_SECRET_KEY must be a valid URL-safe base64-encoded 32-byte Fernet key. Generate one with: openssl rand -base64 32 | tr '+/' '-_'",
+  'Stored integration secret could not be decrypted with the active key.'
 ]);
 
 const SAFE_INTEGRATION_502_PREFIX =

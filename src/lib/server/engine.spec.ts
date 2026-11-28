@@ -123,6 +123,15 @@ describe('private engine client', () => {
 		expect(
 			sanitizeEngineMessage('API token verification is busy. Try again shortly.', 503)
 		).toBe('API token verification is busy. Try again shortly.');
+		expect(
+			sanitizeEngineMessage(
+				"AFTERWORD_SECRET_KEY must be a valid URL-safe base64-encoded 32-byte Fernet key. Generate one with: openssl rand -base64 32 | tr '+/' '-_'",
+				503
+			)
+		).toContain('URL-safe base64-encoded 32-byte Fernet key');
+		expect(
+			sanitizeEngineMessage('Stored integration secret could not be decrypted with the active key.', 500)
+		).toBe('Stored integration secret could not be decrypted with the active key.');
 		expect(sanitizeEngineMessage('Librarr search failed: HTTP 401 Unauthorized', 502)).toBe(
 			'Librarr search failed: HTTP 401 Unauthorized'
 		);

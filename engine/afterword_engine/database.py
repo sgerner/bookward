@@ -21,6 +21,7 @@ from .covers import (
 )
 from .identity import ReadIdentityIndex, book_identity, book_identity_matches, normalize_key
 from .isbn import isbn_parts_from_amazon_url
+from cryptography.fernet import InvalidToken
 from .secrets import installation_key_path, unseal
 from .tenancy import (
     ProfileDeletedError,
@@ -3237,7 +3238,15 @@ def private_setting(key: str, default: str = "") -> str:
     found = row("SELECT value,secret FROM settings WHERE key=?", (key,))
     if not found:
         return default
-    return unseal(found["value"]) if found["secret"] else found["value"]
+    raw_value = found["value"]
+    if found["secret"] or (
+        key == "goodreads_rss_url" and str(raw_value).startswith("fernet:")
+    ):
+        try:
+            return unseal(raw_value)
+        except InvalidToken:
+            return default
+    return raw_value
 
 def row(query: str, params=()):
     with connect() as con:

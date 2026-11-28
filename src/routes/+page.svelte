@@ -750,6 +750,15 @@
   const llmProvider = $derived(llmProviderOverride ?? llmRerank.provider);
   const llmApiUrl = $derived(llmApiUrlOverride ?? llmRerank.api_url);
   const llmModel = $derived(llmModelOverride ?? llmRerank.model);
+  const unreadableSecretSet = $derived(
+    new Set(data.profile.unreadable_secrets ?? []),
+  );
+  const hasUnreadableSecret = (key: string) => unreadableSecretSet.has(key);
+  const hasUnreadableDigestSecret = $derived(
+    unreadableSecretSet.has("digest_discord_webhook_url") ||
+      unreadableSecretSet.has("digest_smtp_username") ||
+      unreadableSecretSet.has("digest_smtp_password"),
+  );
   const catalogQuality = $derived(
     data.catalogQuality ?? {
       statuses: [],
@@ -1971,9 +1980,12 @@
   function optimisticLibrarr(formData: FormData) {
     const nextUrl = String(formData.get("url") ?? "").trim();
     const nextMediaType = String(formData.get("mediaType")) as MediaType;
-    librarrUrlOverride = nextUrl;
+    const clearing = formData.get("clearApiKey") === "on";
+    if (nextUrl) librarrUrlOverride = nextUrl;
     librarrMediaTypeOverride = nextMediaType;
-    librarrConnectedOverride = Boolean(String(formData.get("apiKey") ?? "").trim()) || librarrConnected;
+    librarrConnectedOverride = clearing
+      ? false
+      : Boolean(String(formData.get("apiKey") ?? "").trim()) || librarrConnected;
     return {
       commit: () => {
         if (librarrUrlOverride === nextUrl) librarrUrlOverride = null;
@@ -4818,6 +4830,11 @@
                     Last successful sync (UTC): {data.profile.goodreads_rss_last_sync_at}
                   </p>
                 {/if}
+                {#if hasUnreadableSecret("goodreads_rss_url")}
+                  <p class="mt-3 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
+                    Saved Goodreads RSS feed link could not be decrypted with the active key. Enter your public shelf RSS URL to replace it, or remove the unreadable value below.
+                  </p>
+                {/if}
                 {#if data.profile.goodreads_rss_last_status === "failed"}
                   <p class="mt-3 border-l-2 border-error-500 preset-tonal-error p-3 text-sm leading-6" role="alert">
                     Goodreads RSS sync failed{#if data.profile.goodreads_rss_last_attempt_at} on <time datetime={data.profile.goodreads_rss_last_attempt_at}>{data.profile.goodreads_rss_last_attempt_at}</time> UTC{/if}.
@@ -4844,7 +4861,7 @@
                       class="animate-spin"
                     />{:else}<RefreshCw size={16} />{/if} Save &amp; sync now</button
                 >
-                {#if data.profile.goodreads_url}
+                {#if data.profile.goodreads_url || hasUnreadableSecret("goodreads_rss_url")}
                   <button
                     class="btn btn-reflow mt-2 min-h-10 w-full preset-tonal-surface"
                     type="submit"
@@ -4933,16 +4950,23 @@
                     </h2>
                   </div>
                   <span
-                    class={`badge shrink-0 ${librarrConnected ? "preset-tonal-success" : "preset-tonal-surface"}`}
-                    >{librarrConnected
-                      ? "Configured"
-                      : "Not configured"}</span
+                    class={`badge shrink-0 ${hasUnreadableSecret("librarr_api_key") ? "preset-tonal-warning" : librarrConnected ? "preset-tonal-success" : "preset-tonal-surface"}`}
+                    >{hasUnreadableSecret("librarr_api_key")
+                      ? "Needs key"
+                      : librarrConnected
+                        ? "Configured"
+                        : "Not configured"}</span
                   >
                 </div>
                 <p class="mt-1 text-sm leading-6 text-surface-700-300">
                   Choose a default format for the waitlist, or search Librarr
                   and add a result immediately.
                 </p>
+                {#if hasUnreadableSecret("librarr_api_key")}
+                  <p class="mt-3 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
+                    Saved Librarr API key could not be decrypted with the active key. Enter a new API key to replace it, or clear the saved API key below.
+                  </p>
+                {/if}
                 <label
                   class="mt-5 block text-sm font-medium text-surface-800-200"
                   >Server URL<input
@@ -4959,9 +4983,11 @@
                     class="input mt-2"
                     name="apiKey"
                     type="password"
-                    placeholder={librarrConnected
-                      ? "Leave blank to keep current key"
-                      : "Your Librarr API key"}
+                    placeholder={hasUnreadableSecret("librarr_api_key")
+                      ? "Enter replacement Librarr API key"
+                      : librarrConnected
+                        ? "Leave blank to keep current key"
+                        : "Your Librarr API key"}
                   /></label
                 ><label
                   class="mt-4 block text-sm font-medium text-surface-800-200"
@@ -4988,6 +5014,16 @@
                       class="animate-spin"
                     />{:else}<Library size={16} />{/if} Save Librarr connection</button
                 >
+                {#if librarrConnected || hasUnreadableSecret("librarr_api_key")}
+                  <button
+                    class="btn btn-reflow mt-2 min-h-10 w-full preset-tonal-surface"
+                    type="submit"
+                    name="clearApiKey"
+                    value="on"
+                    formnovalidate
+                    disabled={isPending("librarr")}
+                  >Clear saved API key</button>
+                {/if}
               </form>
               <section
                 in:fly={{
@@ -5009,10 +5045,18 @@
                       Embedding provider
                     </h2>
                   </div>
-                  <span class="badge shrink-0 preset-tonal-surface"
-                    >{embeddingBackend}</span
+                  <span
+                    class={`badge shrink-0 ${hasUnreadableSecret("embedding_api_key") ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+                    >{hasUnreadableSecret("embedding_api_key")
+                      ? "Needs key"
+                      : embeddingBackend}</span
                   >
                 </div>
+                {#if hasUnreadableSecret("embedding_api_key")}
+                  <p class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
+                    Saved embedding API key could not be decrypted with the active key. Enter a new API key to replace it, or clear the saved API key below.
+                  </p>
+                {/if}
                 <form
                   id="embedding-settings"
                   class="space-y-4"
@@ -5062,9 +5106,11 @@
                       class="input mt-2"
                       name="apiKey"
                       type="password"
-                      placeholder={data.profile.embedding_api_key_set
-                        ? "Already configured"
-                        : "Optional"}
+                      placeholder={hasUnreadableSecret("embedding_api_key")
+                        ? "Enter replacement API key"
+                        : data.profile.embedding_api_key_set
+                          ? "Already configured"
+                          : "Optional"}
                     /></label
                   ><button
                     class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
@@ -5076,6 +5122,16 @@
                         class="animate-spin"
                       />{:else}<Check size={16} />{/if} Save and test provider</button
                   >
+                  {#if data.profile.embedding_api_key_set || hasUnreadableSecret("embedding_api_key")}
+                    <button
+                      class="btn btn-reflow min-h-10 w-full preset-tonal-surface"
+                      type="submit"
+                      name="clearApiKey"
+                      value="on"
+                      formnovalidate
+                      disabled={isPending("embeddings")}
+                    >Clear saved API key</button>
+                  {/if}
                 </form>
                 <div
                   in:fly={{ y: 8, duration: motionDuration(220) }}
@@ -5139,10 +5195,12 @@
                     </h2>
                   </div>
                   <span
-                    class={`badge shrink-0 ${data.profile.google_books_api_key_set ? "preset-tonal-success" : "preset-tonal-surface"}`}
-                    >{data.profile.google_books_api_key_set
-                      ? "Configured"
-                      : "Optional"}</span
+                    class={`badge shrink-0 ${hasUnreadableSecret("association_google_books_api_key") ? "preset-tonal-warning" : data.profile.google_books_api_key_set ? "preset-tonal-success" : "preset-tonal-surface"}`}
+                    >{hasUnreadableSecret("association_google_books_api_key")
+                      ? "Needs key"
+                      : data.profile.google_books_api_key_set
+                        ? "Configured"
+                        : "Optional"}</span
                   >
                 </div>
                 <p class="text-sm leading-6 text-surface-700-300">
@@ -5155,6 +5213,11 @@
                     >How to create a key <ExternalLink size={13} /></a
                   >
                 </p>
+                {#if hasUnreadableSecret("association_google_books_api_key")}
+                  <p class="mt-3 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
+                    Saved Google Books API key could not be decrypted with the active key. Enter a new API key to replace it, or clear the saved API key below.
+                  </p>
+                {/if}
                 <form
                   class="mt-4 space-y-4"
                   method="POST"
@@ -5167,12 +5230,14 @@
                       class="input mt-2"
                       name="apiKey"
                       type="password"
-                      placeholder={data.profile.google_books_api_key_set
-                        ? "Already configured · leave blank to keep"
-                        : "AIza…"}
+                      placeholder={hasUnreadableSecret("association_google_books_api_key")
+                        ? "Enter replacement Google Books API key"
+                        : data.profile.google_books_api_key_set
+                          ? "Already configured · leave blank to keep"
+                          : "AIza…"}
                     /></label
                   >
-                  {#if data.profile.google_books_api_key_set}
+                  {#if data.profile.google_books_api_key_set || hasUnreadableSecret("association_google_books_api_key")}
                     <label
                       class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"
                       ><input class="checkbox size-6 shrink-0" type="checkbox" name="clear" />
@@ -5389,8 +5454,12 @@
                     </h2>
                   </div>
                   <span
-                    class={`badge shrink-0 ${llmEnabled ? "preset-tonal-success" : "preset-tonal-surface"}`}
-                    >{llmEnabled ? "Enabled" : "Disabled"}</span
+                    class={`badge shrink-0 ${hasUnreadableSecret("llm_rerank_api_key") ? "preset-tonal-warning" : llmEnabled ? "preset-tonal-success" : "preset-tonal-surface"}`}
+                    >{hasUnreadableSecret("llm_rerank_api_key")
+                      ? "Needs key"
+                      : llmEnabled
+                        ? "Enabled"
+                        : "Disabled"}</span
                   >
                 </div>
                 <p class="text-sm leading-6 text-surface-700-300">
@@ -5404,6 +5473,11 @@
                   >
                   or enter an endpoint directly.
                 </p>
+                {#if hasUnreadableSecret("llm_rerank_api_key")}
+                  <p class="mt-3 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
+                    Saved LLM reranker API key could not be decrypted with the active key. Enter a new API key to replace it, or clear the saved API key below.
+                  </p>
+                {/if}
                 <div class="mt-4 min-w-0 space-y-3 border border-surface-300-700/50 p-3">
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <span class="text-xs font-semibold uppercase tracking-wide text-surface-600-400"
@@ -5551,12 +5625,14 @@
                       class="input mt-2"
                       name="apiKey"
                       type="password"
-                      placeholder={llmRerank.api_key_set
-                        ? "Already configured · leave blank to keep"
-                        : "sk-…"}
+                      placeholder={hasUnreadableSecret("llm_rerank_api_key")
+                        ? "Enter replacement LLM API key"
+                        : llmRerank.api_key_set
+                          ? "Already configured · leave blank to keep"
+                          : "sk-…"}
                     /></label
                   >
-                  {#if llmRerank.api_key_set}
+                  {#if llmRerank.api_key_set || hasUnreadableSecret("llm_rerank_api_key")}
                     <label
                       class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"
                       ><input class="checkbox size-6 shrink-0" type="checkbox" name="clearApiKey" />
@@ -5575,6 +5651,123 @@
                   >
                 </form>
               </section>
+              {#if hasUnreadableSecret("nyt_api_key")}
+                <section
+                  in:fly={{
+                    y: 12,
+                    duration: motionDuration(300),
+                    delay: motionDelay(4),
+                  }}
+                  class="card preset-tonal-surface p-5 sm:p-6"
+                >
+                  <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex min-w-0 flex-wrap items-center gap-3">
+                      <span class="grid size-10 shrink-0 place-items-center preset-tonal-warning"
+                        ><KeyRound size={19} /></span
+                      >
+                      <h2 class="text-reflow text-lg font-semibold text-surface-950-50">
+                        NYT Books API
+                      </h2>
+                    </div>
+                    <span class="badge shrink-0 preset-tonal-warning">Needs key</span>
+                  </div>
+                  <p class="border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
+                    Saved NYT Books API key could not be decrypted with the active key. Enter a new API key to replace it, or clear the saved API key below.
+                  </p>
+                  <form
+                    class="mt-4 space-y-4"
+                    method="POST"
+                    action="?/configureNyt"
+                    use:enhance={setPending("nyt-key")}
+                  >
+                    <ProfileField profileId={data.user?.profile_id} />
+                    <label class="block text-sm font-medium text-surface-800-200"
+                      >API key<input
+                        class="input mt-2"
+                        name="apiKey"
+                        type="password"
+                        placeholder="Enter replacement NYT Books API key"
+                        required
+                      /></label
+                    >
+                    <button
+                      class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
+                      type="submit"
+                      disabled={isPending("nyt-key")}
+                      aria-busy={isPending("nyt-key")}
+                      >{#if isPending("nyt-key")}<RefreshCw size={16} class="animate-spin" />{:else}<Check size={16} />{/if} Save NYT Books key</button
+                    >
+                    <button
+                      class="btn btn-reflow min-h-10 w-full preset-tonal-surface"
+                      type="submit"
+                      name="clear"
+                      value="on"
+                      formnovalidate
+                      disabled={isPending("nyt-key")}
+                    >Clear saved NYT API key</button>
+                  </form>
+                </section>
+              {/if}
+              {#if hasUnreadableSecret("association_librarything_api_key")}
+                <section
+                  in:fly={{
+                    y: 12,
+                    duration: motionDuration(300),
+                    delay: motionDelay(4),
+                  }}
+                  class="card preset-tonal-surface p-5 sm:p-6"
+                >
+                  <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex min-w-0 flex-wrap items-center gap-3">
+                      <span class="grid size-10 shrink-0 place-items-center preset-tonal-warning"
+                        ><KeyRound size={19} /></span
+                      >
+                      <h2 class="text-reflow text-lg font-semibold text-surface-950-50">
+                        LibraryThing API
+                      </h2>
+                    </div>
+                    <span class="badge shrink-0 preset-tonal-warning">Needs key</span>
+                  </div>
+                  <p class="border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
+                    Saved LibraryThing API key could not be decrypted with the active key. Enter a new API key to replace it, or clear the saved API key below.
+                  </p>
+                  <form
+                    class="mt-4 space-y-4"
+                    method="POST"
+                    action="?/configureLibraryThing"
+                    use:enhance={setPending("librarything-key")}
+                  >
+                    <ProfileField profileId={data.user?.profile_id} />
+                    <input type="hidden" name="openlibraryEnabled" value={data.profile.associations?.openlibrary_enabled ? "1" : "0"} />
+                    <input type="hidden" name="openlibraryContact" value={data.profile.associations?.openlibrary_contact ?? ""} />
+                    <input type="hidden" name="librarythingEnabled" value={data.profile.associations?.librarything_enabled ? "1" : "0"} />
+                    <label class="block text-sm font-medium text-surface-800-200"
+                      >API key<input
+                        class="input mt-2"
+                        name="apiKey"
+                        type="password"
+                        placeholder="Enter replacement LibraryThing API key"
+                        required
+                      /></label
+                    >
+                    <button
+                      class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
+                      type="submit"
+                      disabled={isPending("librarything-key")}
+                      aria-busy={isPending("librarything-key")}
+                      >{#if isPending("librarything-key")}<RefreshCw size={16} class="animate-spin" />{:else}<Check size={16} />{/if} Save LibraryThing key</button
+                    >
+                    <button
+                      class="btn btn-reflow min-h-10 w-full preset-tonal-surface"
+                      type="submit"
+                      name="clear"
+                      value="on"
+                      formnovalidate
+                      disabled={isPending("librarything-key")}
+                    >Clear saved LibraryThing API key</button>
+                  </form>
+                </section>
+              {/if}
               <section
                 in:fly={{
                   y: 12,
@@ -5703,6 +5896,17 @@
                       bind:checked={() => digestEnabled, (next) => (digestEnabledOverride = next)}
                     />
                   </div>
+                  {#if hasUnreadableDigestSecret}
+                    <p class="mt-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
+                      {#if hasUnreadableSecret("digest_discord_webhook_url") && (hasUnreadableSecret("digest_smtp_username") || hasUnreadableSecret("digest_smtp_password"))}
+                        Saved Discord webhook and SMTP credentials could not be decrypted with the active key. Enter replacement credentials or clear them below.
+                      {:else if hasUnreadableSecret("digest_discord_webhook_url")}
+                        Saved Discord webhook URL could not be decrypted with the active key. Enter a replacement webhook URL or clear the saved webhook below.
+                      {:else}
+                        Saved SMTP credentials could not be decrypted with the active key. Enter replacement SMTP credentials or clear the saved credentials below.
+                      {/if}
+                    </p>
+                  {/if}
 
                   <div class="mt-6 min-w-0">
                     <div class="grid min-w-0 gap-5 lg:grid-cols-[0.95fr_1.05fr]">
@@ -5769,9 +5973,9 @@
                               />
                             </div>
                             {#if digestDiscord}<div in:slide={{ duration: motionDuration(200) }} out:fade={{ duration: motionDuration(140) }} class="mt-4 min-w-0 space-y-3">
-                              <label class="block min-w-0 text-sm font-medium text-surface-800-200">Webhook URL<input class="input mt-2" name="discordWebhook" type="url" value={digestDiscordWebhook} oninput={(event) => (digestDiscordWebhook = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.discord_webhook_set ? "Already configured · leave blank to keep" : "https://discord.com/api/webhooks/…"} /></label>
-                              {#if digestSettings.discord_webhook_set}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearDiscord" checked={digestClearDiscord} onchange={(event) => (digestClearDiscord = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved webhook</label>{/if}
-                            </div>{:else}<input type="hidden" name="discordWebhook" value="" />{/if}
+                              <label class="block min-w-0 text-sm font-medium text-surface-800-200">Webhook URL<input class="input mt-2" name="discordWebhook" type="url" value={digestDiscordWebhook} oninput={(event) => (digestDiscordWebhook = (event.currentTarget as HTMLInputElement).value)} placeholder={hasUnreadableSecret("digest_discord_webhook_url") ? "Enter replacement Discord webhook URL" : digestSettings.discord_webhook_set ? "Already configured · leave blank to keep" : "https://discord.com/api/webhooks/…"} /></label>
+                              {#if digestSettings.discord_webhook_set || hasUnreadableSecret("digest_discord_webhook_url")}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearDiscord" checked={digestClearDiscord} onchange={(event) => (digestClearDiscord = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved webhook</label>{/if}
+                            </div>{:else}<input type="hidden" name="discordWebhook" value="" />{#if hasUnreadableSecret("digest_discord_webhook_url")}<button class="btn btn-reflow relative z-20 mt-3 min-h-10 w-full preset-tonal-surface text-xs" type="submit" name="clearDiscord" value="on" formnovalidate disabled={isPending("digest-settings")}>Clear unreadable Discord webhook</button>{/if}{/if}
                           </div>
 
                           <div class="relative min-w-0 border border-surface-300-700/50 p-4">
@@ -5799,11 +6003,11 @@
                                 <label class="block min-w-0 text-sm font-medium text-surface-800-200 sm:col-span-2">SMTP host<input class="input mt-2" name="smtpHost" value={digestSmtpHost} oninput={(event) => (digestSmtpHostOverride = (event.currentTarget as HTMLInputElement).value)} placeholder="smtp.example.com" /></label>
                                 <label class="block min-w-0 text-sm font-medium text-surface-800-200">Port<input class="input mt-2" name="smtpPort" type="number" min="1" max="65535" value={digestSmtpPort} oninput={(event) => (digestSmtpPortOverride = (event.currentTarget as HTMLInputElement).value)} /></label>
                                 <label class="block min-w-0 text-sm font-medium text-surface-800-200">Security<select class="select mt-2" name="smtpSecurity" value={digestSmtpSecurity} onchange={(event) => (digestSmtpSecurityOverride = (event.currentTarget as HTMLSelectElement).value as "none" | "starttls" | "ssl")}><option value="starttls" selected={digestSmtpSecurity === "starttls"}>STARTTLS</option><option value="ssl" selected={digestSmtpSecurity === "ssl"}>SSL / TLS</option><option value="none" selected={digestSmtpSecurity === "none"}>None</option></select></label>
-                                <label class="block min-w-0 text-sm font-medium text-surface-800-200">Username<input class="input mt-2" name="smtpUsername" value={digestSmtpUsername} oninput={(event) => (digestSmtpUsername = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.smtp_username_set ? "Already configured · leave blank" : "Optional"} /></label>
-                                <label class="block min-w-0 text-sm font-medium text-surface-800-200">Password<input class="input mt-2" name="smtpPassword" type="password" value={digestSmtpPassword} oninput={(event) => (digestSmtpPassword = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.smtp_password_set ? "Already configured · leave blank" : "Optional"} /></label>
+                                <label class="block min-w-0 text-sm font-medium text-surface-800-200">Username<input class="input mt-2" name="smtpUsername" value={digestSmtpUsername} oninput={(event) => (digestSmtpUsername = (event.currentTarget as HTMLInputElement).value)} placeholder={hasUnreadableSecret("digest_smtp_username") ? "Enter replacement SMTP username" : digestSettings.smtp_username_set ? "Already configured · leave blank" : "Optional"} /></label>
+                                <label class="block min-w-0 text-sm font-medium text-surface-800-200">Password<input class="input mt-2" name="smtpPassword" type="password" value={digestSmtpPassword} oninput={(event) => (digestSmtpPassword = (event.currentTarget as HTMLInputElement).value)} placeholder={hasUnreadableSecret("digest_smtp_password") ? "Enter replacement SMTP password" : digestSettings.smtp_password_set ? "Already configured · leave blank" : "Optional"} /></label>
                               </div>
-                              {#if digestSettings.smtp_username_set || digestSettings.smtp_password_set}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearSmtpCredentials" checked={digestClearSmtpCredentials} onchange={(event) => (digestClearSmtpCredentials = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved credentials</label>{/if}
-                            </div>{:else}<input type="hidden" name="emailTo" value={digestEmailTo} /><input type="hidden" name="emailFrom" value={digestEmailFrom} /><input type="hidden" name="smtpHost" value={digestSmtpHost} /><input type="hidden" name="smtpPort" value={digestSmtpPort} /><input type="hidden" name="smtpSecurity" value={digestSmtpSecurity} />{/if}
+                              {#if digestSettings.smtp_username_set || digestSettings.smtp_password_set || hasUnreadableSecret("digest_smtp_username") || hasUnreadableSecret("digest_smtp_password")}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearSmtpCredentials" checked={digestClearSmtpCredentials} onchange={(event) => (digestClearSmtpCredentials = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved credentials</label>{/if}
+                            </div>{:else}<input type="hidden" name="emailTo" value={digestEmailTo} /><input type="hidden" name="emailFrom" value={digestEmailFrom} /><input type="hidden" name="smtpHost" value={digestSmtpHost} /><input type="hidden" name="smtpPort" value={digestSmtpPort} /><input type="hidden" name="smtpSecurity" value={digestSmtpSecurity} />{#if hasUnreadableSecret("digest_smtp_username") || hasUnreadableSecret("digest_smtp_password")}<button class="btn btn-reflow relative z-20 mt-3 min-h-10 w-full preset-tonal-surface text-xs" type="submit" name="clearSmtpCredentials" value="on" formnovalidate disabled={isPending("digest-settings")}>Clear unreadable SMTP credentials</button>{/if}{/if}
                           </div>
                         </div>
                       </section>

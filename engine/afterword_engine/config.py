@@ -1,8 +1,32 @@
+from cryptography.fernet import Fernet
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+FERNET_KEY_VALIDATION_MESSAGE = (
+    "AFTERWORD_SECRET_KEY must be a valid URL-safe base64-encoded 32-byte Fernet key. "
+    "Generate one with: openssl rand -base64 32 | tr '+/' '-_'"
+)
+
+
+def validate_fernet_secret_key(value: str | None) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(FERNET_KEY_VALIDATION_MESSAGE)
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    try:
+        Fernet(cleaned.encode("ascii"))
+    except (UnicodeEncodeError, ValueError):
+        raise ValueError(FERNET_KEY_VALIDATION_MESSAGE) from None
+    return cleaned
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="AFTERWORD_", extra="ignore")
     db: str = "/data/afterword.db"
+    secret_key: str = ""
     backup_dir: str = ""
     backup_interval_hours: int = 24
     backup_retention_count: int = 7
@@ -61,5 +85,11 @@ class Settings(BaseSettings):
     oidc_client_secret: str = ""
     oidc_redirect_uri: str = ""
     oidc_auto_provision: bool = False
+
+    @field_validator("secret_key", mode="before")
+    @classmethod
+    def _validate_secret_key(cls, value: str | None) -> str:
+        return validate_fernet_secret_key(value)
+
 
 settings = Settings()
