@@ -3163,7 +3163,7 @@
 
 <div
   data-sticky-shell
-  class="relative isolate flex min-h-screen flex-col overflow-x-clip text-surface-900-100 before:pointer-events-none before:fixed before:inset-0 before:-z-10 before:content-[''] before:bg-[radial-gradient(circle_at_14%_2%,_color-mix(in_oklab,_var(--color-primary-500)_72%,_transparent)_0%,_transparent_36%),radial-gradient(circle_at_86%_8%,_color-mix(in_oklab,_var(--color-secondary-500)_60%,_transparent)_0%,_transparent_32%),radial-gradient(circle_at_52%_100%,_color-mix(in_oklab,_var(--color-tertiary-500)_64%,_transparent)_0%,_transparent_44%)] before:opacity-70 after:pointer-events-none after:fixed after:inset-0 after:-z-10 after:content-[''] after:bg-[linear-gradient(118deg,_transparent_0%,_color-mix(in_oklab,_var(--color-primary-500)_22%,_transparent)_42%,_transparent_68%),linear-gradient(180deg,_transparent_50%,_color-mix(in_oklab,_var(--color-secondary-500)_18%,_transparent)_100%)] after:opacity-90 dark:before:opacity-90 dark:after:opacity-100"
+  class="relative isolate flex min-h-screen flex-col overflow-x-clip text-surface-900-100 before:pointer-events-none before:fixed before:inset-0 before:-z-10 before:content-[''] before:bg-[radial-gradient(circle_at_14%_2%,_color-mix(in_oklab,_var(--color-primary-500)_24%,_transparent)_0%,_transparent_36%),radial-gradient(circle_at_86%_8%,_color-mix(in_oklab,_var(--color-secondary-500)_21%,_transparent)_0%,_transparent_32%),radial-gradient(circle_at_52%_100%,_color-mix(in_oklab,_var(--color-tertiary-500)_19%,_transparent)_0%,_transparent_44%)] before:opacity-80 after:pointer-events-none after:fixed after:inset-0 after:-z-10 after:content-[''] after:bg-[linear-gradient(118deg,_transparent_0%,_color-mix(in_oklab,_var(--color-primary-500)_10%,_transparent)_42%,_transparent_68%),linear-gradient(180deg,_transparent_50%,_color-mix(in_oklab,_var(--color-secondary-500)_8%,_transparent)_100%)] after:opacity-80 dark:before:opacity-90 dark:after:opacity-90"
 >
   <header
     class="sticky top-0 z-40 border-b border-primary-500/15 preset-filled-surface-50-950 shadow-lg shadow-primary-500/5 backdrop-blur-xl"
@@ -3600,7 +3600,7 @@
                     {#if showSynopsisToggle}
                       <button
                         type="button"
-                        class="inline-flex min-h-8 items-center text-sm font-medium text-secondary-700-300 underline decoration-secondary-500/60 underline-offset-4 hover:text-secondary-900-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-secondary-500"
+                        class="inline-flex min-h-8 items-center text-sm font-medium text-secondary-700-300 underline decoration-current/60 underline-offset-4 hover:text-secondary-900-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-secondary-500"
                         aria-expanded={synopsisExpanded}
                         aria-controls={`book-synopsis-${book.id}`}
                         onclick={() => toggleSynopsis(book.id)}
@@ -3619,7 +3619,7 @@
                   }}
                 >
                   <summary class="flex min-h-10 cursor-pointer list-none items-center gap-2 font-medium text-primary-600-400">
-                    <Sparkles size={15} /><span>{rationaleLabel}</span><ChevronDown size={15} class="ml-auto transition group-open/details:rotate-180" />
+                    <Sparkles size={15} /><span class="underline decoration-current/60 underline-offset-4">{rationaleLabel}</span><ChevronDown size={15} class="ml-auto transition group-open/details:rotate-180" />
                   </summary>
                   <div>
                     {#if (book.explanation ?? []).length > 0}
@@ -3942,7 +3942,7 @@
                         class="flex min-h-9 cursor-pointer list-none items-center gap-2 text-left text-sm font-medium text-primary-600-400 [&::-webkit-details-marker]:hidden"
                         aria-label={`Reading details for ${item.title} by ${item.author}`}
                       >
-                        <span>Reading details</span>
+                        <span class="underline decoration-current/60 underline-offset-4">Reading details</span>
                         <ChevronDown size={15} aria-hidden="true" class="ml-auto transition group-open/details:rotate-180" />
                       </summary>
                       <div class="pt-2">
@@ -4190,7 +4190,7 @@
                                     <input type="hidden" name="id" value={source.id} />
                                     <input type="hidden" name="lifecycle" value="permanent" />
                                     <button
-                                      class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-500-300 disabled:opacity-50"
+                                      class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-800-200 disabled:opacity-50"
                                       type="submit"
                                       disabled={isPending(`source-lifecycle-${source.id}`)}
                                       aria-busy={isPending(`source-lifecycle-${source.id}`)}
@@ -4219,7 +4219,7 @@
                                     <input type="hidden" name="id" value={source.id} />
                                     <input type="hidden" name="lifecycle" value="one_time" />
                                     <button
-                                      class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-500-300 disabled:opacity-50"
+                                      class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-800-200 disabled:opacity-50"
                                       type="submit"
                                       disabled={isPending(`source-lifecycle-${source.id}`)}
                                       aria-busy={isPending(`source-lifecycle-${source.id}`)}
@@ -4246,7 +4246,7 @@
                                     setSourceEditOpen(source.id, isOpen);
                                   }}
                                 >
-                                  <summary class="min-h-8 cursor-pointer py-2 text-xs font-medium text-secondary-600-400 hover:text-secondary-500-300">
+                                  <summary class="min-h-8 cursor-pointer py-2 text-xs font-medium text-secondary-600-400 hover:text-secondary-800-200">
                                     Edit source
                                   </summary>
                                   <form
@@ -4302,7 +4302,7 @@
                                   class="w-full max-w-full"
                                   open={formState?.sourcePreview?.id === source.id || formState?.zeroMatchConfirm?.id === source.id || undefined}
                                 >
-                                  <summary class="min-h-8 cursor-pointer py-2 text-xs font-medium text-secondary-600-400 hover:text-secondary-500-300">
+                                  <summary class="min-h-8 cursor-pointer py-2 text-xs font-medium text-secondary-600-400 hover:text-secondary-800-200">
                                     Filters{source.filters.include_genres.length || source.filters.exclude_genres.length
                                       ? ` · ${source.filters.include_genres.length + source.filters.exclude_genres.length} set`
                                       : ""}
@@ -4553,7 +4553,7 @@
                       <option value="one_time">One-time import · scan once</option>
                     </select></label
                   ><details class="mt-4 border-l-2 border-tertiary-500/30 pl-3">
-                    <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-tertiary-600-400 hover:text-tertiary-500-300">
+                    <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-tertiary-600-400 hover:text-tertiary-800-200">
                       Optional filters
                     </summary>
                     <div class="mt-3 space-y-3">

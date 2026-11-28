@@ -152,6 +152,47 @@ function contrastRatio(c1: Oklab, c2: Oklab): number {
 	return (Math.max(lum1, lum2) + 0.05) / (Math.min(lum1, lum2) + 0.05);
 }
 
+function oklabToClampedSrgb({ L, a, b }: Oklab): [number, number, number] {
+	const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+	const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+	const s_ = L - 0.0894841775 * a - 1.291485548 * b;
+	const l = l_ * l_ * l_;
+	const m = m_ * m_ * m_;
+	const s = s_ * s_ * s_;
+	const r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+	const g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+	const bl = -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s;
+	const toSrgb = (c: number) => {
+		const clamped = Math.max(0, Math.min(1, c));
+		return clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * Math.pow(clamped, 1 / 2.4) - 0.055;
+	};
+	return [toSrgb(r), toSrgb(g), toSrgb(bl)];
+}
+
+function mixSrgbAlphaOklab(base: Oklab, overlay: Oklab, alpha: number): Oklab {
+	const [br, bg, bb] = oklabToClampedSrgb(base);
+	const [or, og, ob] = oklabToClampedSrgb(overlay);
+	const w = Math.max(0, Math.min(1, alpha));
+	const toHex = (c: number) =>
+		Math.round(Math.max(0, Math.min(1, c)) * 255)
+			.toString(16)
+			.padStart(2, '0');
+	const r = br * (1 - w) + or * w;
+	const g = bg * (1 - w) + og * w;
+	const b = bb * (1 - w) + ob * w;
+	return parseHexToOklab(`#${toHex(r)}${toHex(g)}${toHex(b)}`);
+}
+
+function mixOklabWeight(first: Oklab, second: Oklab, secondWeight: number): Oklab {
+	const w2 = Math.max(0, Math.min(1, secondWeight));
+	const w1 = 1 - w2;
+	return {
+		L: first.L * w1 + second.L * w2,
+		a: first.a * w1 + second.a * w2,
+		b: first.b * w1 + second.b * w2,
+	};
+}
+
 function parseCssVars(css: string): Record<string, string> {
 	const vars: Record<string, string> = {};
 	for (const match of css.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
@@ -384,6 +425,109 @@ describe('WCAG 2.2 non-text and focus contrast across all 48 theme-mode pairs', 
 			expect(contrastRatio(focusOuter, dialogSurface)).toBeGreaterThanOrEqual(3);
 			expect(contrastRatio(focusOuter, rootBg)).toBeGreaterThanOrEqual(3);
 			expect(contrastRatio(swatchFocusInner, activeSwatchFill)).toBeGreaterThanOrEqual(3);
+		},
+	);
+
+	it('enforces calibrated paired role utilities, capped shell glow weights, underlined tonal toggles, and calibrated login-submit stops in templates', () => {
+		const mainPage = readFileSync(join(process.cwd(), 'src/routes/+page.svelte'), 'utf8');
+		const loginPage = readFileSync(join(process.cwd(), 'src/routes/login/+page.svelte'), 'utf8');
+
+		// No uncalibrated -500-300 text or hover utilities remain in +page.svelte:
+		expect(mainPage).not.toMatch(/text-(?:primary|secondary|tertiary|success|warning|error|surface)-500-300/);
+		expect(mainPage).toContain('hover:text-secondary-800-200');
+		expect(mainPage).toContain('hover:text-tertiary-800-200');
+
+		// Sticky shell `before:` and `after:` ambient glows stay within <= 30% calibrated envelope:
+		const stickyShellMatch = mainPage.match(/data-sticky-shell[\s\S]{0,1400}?<header/);
+		expect(stickyShellMatch?.[0]).toBeTruthy();
+		const shellChunk = stickyShellMatch![0];
+		const shellWeights = [
+			...shellChunk.matchAll(/--color-(?:primary|secondary|tertiary)-500\)[_\s]+([0-9.]+)%/g),
+		].map((m) => Number.parseFloat(m[1]));
+		expect(shellWeights.length).toBeGreaterThanOrEqual(5);
+		for (const weight of shellWeights) {
+			expect(weight).toBeLessThanOrEqual(30);
+		}
+
+		// Interactive toggles inside tonal cards preserve visible underlines without sole reliance on color:
+		expect(mainPage).toContain('decoration-current/60');
+		expect(mainPage).toMatch(/underline decoration-current\/60 underline-offset-4[\s\S]{0,500}?Read full summary/);
+		expect(mainPage).toMatch(/underline decoration-current\/60 underline-offset-4[^>]*>\s*Reading details/);
+		expect(mainPage).toMatch(/underline decoration-current\/60 underline-offset-4[^>]*>\{rationaleLabel\}/);
+
+		// `.login-submit` uses calibrated rest/hover tokens instead of uncalibrated `brightness(...)` filter:
+		expect(loginPage).toContain('--login-submit-fg');
+		expect(loginPage).toContain('--login-submit-stop-1');
+		expect(loginPage).toContain('--login-submit-hover-stop-1');
+		expect(loginPage).toContain('filter: none');
+		expect(loginPage).not.toContain('brightness(');
+		expect(loginPage).toContain('prefers-reduced-motion: reduce');
+		expect(loginPage).toContain('forced-colors: active');
+	});
+
+	it.each(themeModePairs)(
+		'achieves >= 4.5:1 normal-text contrast for warning/hover paired tokens, tonal 8% card overlays, shell glows, and .login-submit midpoints in $theme ($mode)',
+		async ({ theme, mode }) => {
+			const vars = await loadThemeVars(theme, mode);
+			const surfaceBg = resolveColorExpr('var(--color-surface-50-950)', vars, mode);
+			const rootBg = resolveColorExpr(
+				mode === 'light' ? 'var(--color-root-bg-light)' : 'var(--color-root-bg-dark)',
+				vars,
+				mode,
+			);
+			const primary500 = resolveColorExpr('var(--color-primary-500)', vars, mode);
+			const secondary500 = resolveColorExpr('var(--color-secondary-500)', vars, mode);
+			const tertiary500 = resolveColorExpr('var(--color-tertiary-500)', vars, mode);
+
+			const glowBackgrounds = [
+				surfaceBg,
+				rootBg,
+				mixOklabWeight(rootBg, primary500, 0.3),
+				mixOklabWeight(rootBg, secondary500, 0.26),
+				mixOklabWeight(rootBg, tertiary500, 0.23),
+				mixSrgbAlphaOklab(mixSrgbAlphaOklab(rootBg, primary500, 0.22), primary500, 0.09),
+				mixSrgbAlphaOklab(mixSrgbAlphaOklab(rootBg, tertiary500, 0.19), secondary500, 0.08),
+			];
+
+			for (const token of [
+				'var(--color-surface-700-300)',
+				'var(--color-warning-700-300)',
+				'var(--color-secondary-800-200)',
+				'var(--color-tertiary-800-200)',
+				'var(--color-error-700-300)',
+				'var(--color-success-700-300)',
+			]) {
+				const fg = resolveColorExpr(token, vars, mode);
+				for (const bg of glowBackgrounds) {
+					expect(contrastRatio(fg, bg)).toBeGreaterThanOrEqual(4.5);
+				}
+			}
+
+			for (const tonalRole of ['warning', 'error', 'success', 'primary', 'secondary', 'tertiary'] as const) {
+				const tonalBg = resolveColorExpr(`var(--color-${tonalRole}-50-950)`, vars, mode);
+				const tonalFg = resolveColorExpr(`var(--color-${tonalRole}-950-50)`, vars, mode);
+				for (const accent of [primary500, secondary500, tertiary500]) {
+					expect(contrastRatio(tonalFg, mixSrgbAlphaOklab(tonalBg, accent, 0.08))).toBeGreaterThanOrEqual(
+						4.5,
+					);
+				}
+			}
+
+			const loginFg = resolveColorExpr('var(--login-submit-fg)', vars, mode);
+			for (const prefix of ['--login-submit-stop', '--login-submit-hover-stop'] as const) {
+				const s1 = resolveColorExpr(`var(${prefix}-1)`, vars, mode);
+				const s2 = resolveColorExpr(`var(${prefix}-2)`, vars, mode);
+				const s3 = resolveColorExpr(`var(${prefix}-3)`, vars, mode);
+				for (const [a, b] of [
+					[s1, s2],
+					[s2, s3],
+				] as const) {
+					for (const t of [0, 0.25, 0.5, 0.75, 1]) {
+						expect(contrastRatio(loginFg, mixSrgbAlphaOklab(a, b, t))).toBeGreaterThanOrEqual(4.5);
+						expect(contrastRatio(loginFg, mixOklabWeight(a, b, t))).toBeGreaterThanOrEqual(4.5);
+					}
+				}
+			}
 		},
 	);
 });

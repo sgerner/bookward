@@ -20,58 +20,112 @@
 		--color-surface-700-300: oklch(0.371 0 0);
 		--color-surface-800-200: oklch(0.269 0 0);
 		--color-surface-900-100: oklch(0.205 0 0);
-		--color-primary-50: oklch(0.985 0 0);
-		--color-primary-950: oklch(0.145 0 0);
-		--color-primary-50-950: oklch(0.985 0 0);
-		--color-primary-950-50: oklch(0.145 0 0);
-		--color-primary-600: oklch(0.439 0 0);
+		--color-primary-50: oklch(0.9874 0 0);
+		--color-primary-100: oklch(0.97 0 0);
+		--color-primary-200: oklch(0.922 0 0);
+		--color-primary-300: oklch(0.87 0 0);
 		--color-primary-400: oklch(0.708 0 0);
+		--color-primary-600: oklch(0.439 0 0);
+		--color-primary-700: oklch(0.371 0 0);
+		--color-primary-800: oklch(0.269 0 0);
+		--color-primary-900: oklch(0.205 0 0);
+		--color-primary-950: oklch(0.145 0 0);
+		--color-primary-50-950: oklch(0.9874 0 0);
+		--color-primary-950-50: oklch(0.145 0 0);
 		--color-primary-600-400: oklch(0.439 0 0);
+		--color-primary-700-300: oklch(0.371 0 0);
+		--color-primary-800-200: oklch(0.269 0 0);
+		--color-primary-900-100: oklch(0.205 0 0);
 		--color-primary-500: oklch(0.5468 0 0);
 		--color-primary-contrast-500: oklch(0.985 0 0);
-		--color-secondary-50: oklch(0.985 0 0);
-		--color-secondary-950: oklch(0.145 0 0);
-		--color-secondary-50-950: oklch(0.985 0 0);
-		--color-secondary-950-50: oklch(0.145 0 0);
-		--color-secondary-600: oklch(0.439 0 0);
+		--color-secondary-50: oklch(0.9874 0 0);
+		--color-secondary-100: oklch(0.97 0 0);
+		--color-secondary-200: oklch(0.922 0 0);
+		--color-secondary-300: oklch(0.87 0 0);
 		--color-secondary-400: oklch(0.708 0 0);
+		--color-secondary-600: oklch(0.439 0 0);
+		--color-secondary-700: oklch(0.371 0 0);
+		--color-secondary-800: oklch(0.269 0 0);
+		--color-secondary-900: oklch(0.205 0 0);
+		--color-secondary-950: oklch(0.145 0 0);
+		--color-secondary-50-950: oklch(0.9874 0 0);
+		--color-secondary-950-50: oklch(0.145 0 0);
 		--color-secondary-600-400: oklch(0.439 0 0);
+		--color-secondary-700-300: oklch(0.371 0 0);
+		--color-secondary-800-200: oklch(0.269 0 0);
+		--color-secondary-900-100: oklch(0.205 0 0);
 		--color-secondary-500: oklch(0.5468 0 0);
 		--color-secondary-contrast-500: oklch(0.985 0 0);
-		--color-tertiary-50: oklch(0.985 0 0);
-		--color-tertiary-950: oklch(0.145 0 0);
-		--color-tertiary-50-950: oklch(0.985 0 0);
-		--color-tertiary-950-50: oklch(0.145 0 0);
-		--color-tertiary-600: oklch(0.439 0 0);
+		--color-tertiary-50: oklch(0.9874 0 0);
+		--color-tertiary-100: oklch(0.97 0 0);
+		--color-tertiary-200: oklch(0.922 0 0);
+		--color-tertiary-300: oklch(0.87 0 0);
 		--color-tertiary-400: oklch(0.708 0 0);
+		--color-tertiary-600: oklch(0.439 0 0);
+		--color-tertiary-700: oklch(0.371 0 0);
+		--color-tertiary-800: oklch(0.269 0 0);
+		--color-tertiary-900: oklch(0.205 0 0);
+		--color-tertiary-950: oklch(0.145 0 0);
+		--color-tertiary-50-950: oklch(0.9874 0 0);
+		--color-tertiary-950-50: oklch(0.145 0 0);
 		--color-tertiary-600-400: oklch(0.439 0 0);
+		--color-tertiary-700-300: oklch(0.371 0 0);
+		--color-tertiary-800-200: oklch(0.269 0 0);
+		--color-tertiary-900-100: oklch(0.205 0 0);
 		--color-tertiary-500: oklch(0.5468 0 0);
 		--color-tertiary-contrast-500: oklch(0.985 0 0);
-		--color-success-50: oklch(0.985 0 0);
-		--color-success-950: oklch(0.145 0 0);
-		--color-success-50-950: oklch(0.985 0 0);
-		--color-success-950-50: oklch(0.145 0 0);
-		--color-success-600: oklch(0.439 0 0);
+		--color-success-50: oklch(0.9874 0 0);
+		--color-success-100: oklch(0.97 0 0);
+		--color-success-200: oklch(0.922 0 0);
+		--color-success-300: oklch(0.87 0 0);
 		--color-success-400: oklch(0.708 0 0);
+		--color-success-600: oklch(0.439 0 0);
+		--color-success-700: oklch(0.371 0 0);
+		--color-success-800: oklch(0.269 0 0);
+		--color-success-900: oklch(0.205 0 0);
+		--color-success-950: oklch(0.145 0 0);
+		--color-success-50-950: oklch(0.9874 0 0);
+		--color-success-950-50: oklch(0.145 0 0);
 		--color-success-600-400: oklch(0.439 0 0);
+		--color-success-700-300: oklch(0.371 0 0);
+		--color-success-800-200: oklch(0.269 0 0);
+		--color-success-900-100: oklch(0.205 0 0);
 		--color-success-500: oklch(0.5468 0 0);
 		--color-success-contrast-500: oklch(0.985 0 0);
-		--color-warning-50: oklch(0.985 0 0);
-		--color-warning-950: oklch(0.145 0 0);
-		--color-warning-50-950: oklch(0.985 0 0);
-		--color-warning-950-50: oklch(0.145 0 0);
-		--color-warning-600: oklch(0.439 0 0);
+		--color-warning-50: oklch(0.9874 0 0);
+		--color-warning-100: oklch(0.97 0 0);
+		--color-warning-200: oklch(0.922 0 0);
+		--color-warning-300: oklch(0.87 0 0);
 		--color-warning-400: oklch(0.708 0 0);
+		--color-warning-600: oklch(0.439 0 0);
+		--color-warning-700: oklch(0.371 0 0);
+		--color-warning-800: oklch(0.269 0 0);
+		--color-warning-900: oklch(0.205 0 0);
+		--color-warning-950: oklch(0.145 0 0);
+		--color-warning-50-950: oklch(0.9874 0 0);
+		--color-warning-950-50: oklch(0.145 0 0);
 		--color-warning-600-400: oklch(0.439 0 0);
+		--color-warning-700-300: oklch(0.371 0 0);
+		--color-warning-800-200: oklch(0.269 0 0);
+		--color-warning-900-100: oklch(0.205 0 0);
 		--color-warning-500: oklch(0.5468 0 0);
 		--color-warning-contrast-500: oklch(0.985 0 0);
-		--color-error-50: oklch(0.985 0 0);
-		--color-error-950: oklch(0.145 0 0);
-		--color-error-50-950: oklch(0.985 0 0);
-		--color-error-950-50: oklch(0.145 0 0);
-		--color-error-600: oklch(0.439 0 0);
+		--color-error-50: oklch(0.9874 0 0);
+		--color-error-100: oklch(0.97 0 0);
+		--color-error-200: oklch(0.922 0 0);
+		--color-error-300: oklch(0.87 0 0);
 		--color-error-400: oklch(0.708 0 0);
+		--color-error-600: oklch(0.439 0 0);
+		--color-error-700: oklch(0.371 0 0);
+		--color-error-800: oklch(0.269 0 0);
+		--color-error-900: oklch(0.205 0 0);
+		--color-error-950: oklch(0.145 0 0);
+		--color-error-50-950: oklch(0.9874 0 0);
+		--color-error-950-50: oklch(0.145 0 0);
 		--color-error-600-400: oklch(0.439 0 0);
+		--color-error-700-300: oklch(0.371 0 0);
+		--color-error-800-200: oklch(0.269 0 0);
+		--color-error-900-100: oklch(0.205 0 0);
 		--color-error-500: oklch(0.5468 0 0);
 		--color-error-contrast-500: oklch(0.985 0 0);
 		--color-surface-50-950: oklch(0.99 0 0);
@@ -79,9 +133,16 @@
 		--color-surface-600-400: oklch(0.439 0 0);
 		--color-surface-500: oklch(0.5468 0 0);
 		--color-surface-contrast-500: oklch(0.985 0 0);
+		--login-submit-fg: oklch(0.985 0 0);
+		--login-submit-stop-1: oklch(0.5423 0 0);
+		--login-submit-stop-2: oklch(0.5423 0 0);
+		--login-submit-stop-3: oklch(0.5423 0 0);
+		--login-submit-hover-stop-1: oklch(0.5023 0 0);
+		--login-submit-hover-stop-2: oklch(0.5023 0 0);
+		--login-submit-hover-stop-3: oklch(0.5023 0 0);
 		--typo-base--color-light: oklch(0.145 0 0);
 		--typo-base--color-dark: oklch(0.985 0 0);
-		--typo-anchor--color-light: oklch(0.458 0 0);
+		--typo-anchor--color-light: oklch(0.4549 0 0);
 		--typo-anchor--color-dark: oklch(0.708 0 0);
 	}
 
@@ -92,33 +153,51 @@
 		--color-surface-800-200: oklch(0.922 0 0);
 		--color-surface-900-100: oklch(0.97 0 0);
 		--color-primary-50-950: oklch(0.145 0 0);
-		--color-primary-950-50: oklch(0.985 0 0);
+		--color-primary-950-50: oklch(0.9874 0 0);
 		--color-primary-600-400: oklch(0.708 0 0);
+		--color-primary-700-300: oklch(0.87 0 0);
+		--color-primary-800-200: oklch(0.922 0 0);
+		--color-primary-900-100: oklch(0.97 0 0);
 		--color-primary-500: oklch(0.5781 0 0);
 		--color-primary-contrast-500: oklch(0.12 0 0);
 		--color-secondary-50-950: oklch(0.145 0 0);
-		--color-secondary-950-50: oklch(0.985 0 0);
+		--color-secondary-950-50: oklch(0.9874 0 0);
 		--color-secondary-600-400: oklch(0.708 0 0);
+		--color-secondary-700-300: oklch(0.87 0 0);
+		--color-secondary-800-200: oklch(0.922 0 0);
+		--color-secondary-900-100: oklch(0.97 0 0);
 		--color-secondary-500: oklch(0.5781 0 0);
 		--color-secondary-contrast-500: oklch(0.12 0 0);
 		--color-tertiary-50-950: oklch(0.145 0 0);
-		--color-tertiary-950-50: oklch(0.985 0 0);
+		--color-tertiary-950-50: oklch(0.9874 0 0);
 		--color-tertiary-600-400: oklch(0.708 0 0);
+		--color-tertiary-700-300: oklch(0.87 0 0);
+		--color-tertiary-800-200: oklch(0.922 0 0);
+		--color-tertiary-900-100: oklch(0.97 0 0);
 		--color-tertiary-500: oklch(0.5781 0 0);
 		--color-tertiary-contrast-500: oklch(0.12 0 0);
 		--color-success-50-950: oklch(0.145 0 0);
-		--color-success-950-50: oklch(0.985 0 0);
+		--color-success-950-50: oklch(0.9874 0 0);
 		--color-success-600-400: oklch(0.708 0 0);
+		--color-success-700-300: oklch(0.87 0 0);
+		--color-success-800-200: oklch(0.922 0 0);
+		--color-success-900-100: oklch(0.97 0 0);
 		--color-success-500: oklch(0.5781 0 0);
 		--color-success-contrast-500: oklch(0.12 0 0);
 		--color-warning-50-950: oklch(0.145 0 0);
-		--color-warning-950-50: oklch(0.985 0 0);
+		--color-warning-950-50: oklch(0.9874 0 0);
 		--color-warning-600-400: oklch(0.708 0 0);
+		--color-warning-700-300: oklch(0.87 0 0);
+		--color-warning-800-200: oklch(0.922 0 0);
+		--color-warning-900-100: oklch(0.97 0 0);
 		--color-warning-500: oklch(0.5781 0 0);
 		--color-warning-contrast-500: oklch(0.12 0 0);
 		--color-error-50-950: oklch(0.145 0 0);
-		--color-error-950-50: oklch(0.985 0 0);
+		--color-error-950-50: oklch(0.9874 0 0);
 		--color-error-600-400: oklch(0.708 0 0);
+		--color-error-700-300: oklch(0.87 0 0);
+		--color-error-800-200: oklch(0.922 0 0);
+		--color-error-900-100: oklch(0.97 0 0);
 		--color-error-500: oklch(0.5781 0 0);
 		--color-error-contrast-500: oklch(0.12 0 0);
 		--color-surface-50-950: oklch(0.145 0 0);
@@ -126,6 +205,13 @@
 		--color-surface-600-400: oklch(0.708 0 0);
 		--color-surface-500: oklch(0.5781 0 0);
 		--color-surface-contrast-500: oklch(0.12 0 0);
+		--login-submit-fg: oklch(0.115 0 0);
+		--login-submit-stop-1: oklch(0.5822 0 0);
+		--login-submit-stop-2: oklch(0.5822 0 0);
+		--login-submit-stop-3: oklch(0.5822 0 0);
+		--login-submit-hover-stop-1: oklch(0.6222 0 0);
+		--login-submit-hover-stop-2: oklch(0.6222 0 0);
+		--login-submit-hover-stop-3: oklch(0.6222 0 0);
 	}
 }
 
@@ -150,57 +236,111 @@
 	--color-surface-800-200: oklch(0.32 0 0);
 	--color-surface-900-100: oklch(0.25 0 0);
 	--color-primary-50: oklch(0.945 0.0264 257.51);
+	--color-primary-100: oklch(0.8587 0.0709 254.62);
+	--color-primary-200: oklch(0.7884 0.1092 254.28);
+	--color-primary-300: oklch(0.7185 0.1492 254.36);
+	--color-primary-400: oklch(0.6831 0.1694 255.71);
+	--color-primary-600: oklch(0.4555 0.1698 258.15);
+	--color-primary-700: oklch(0.4305 0.1579 257.78);
+	--color-primary-800: oklch(0.4 0.14 257.62);
+	--color-primary-900: oklch(0.34 0.11 257.14);
 	--color-primary-950: oklch(0.28 0.08 257.49);
 	--color-primary-50-950: oklch(0.945 0.0264 257.51);
 	--color-primary-950-50: oklch(0.28 0.08 257.49);
-	--color-primary-600: oklch(0.4555 0.1698 258.15);
-	--color-primary-400: oklch(0.6831 0.1694 255.71);
 	--color-primary-600-400: oklch(0.4555 0.1698 258.15);
+	--color-primary-700-300: oklch(0.4305 0.1579 257.78);
+	--color-primary-800-200: oklch(0.4 0.14 257.62);
+	--color-primary-900-100: oklch(0.34 0.11 257.14);
 	--color-primary-500: oklch(0.5538 0.2077 258.29);
 	--color-primary-contrast-500: oklch(0.985 0.0071 258.29);
 	--color-secondary-50: oklch(0.945 0.0308 300.12);
+	--color-secondary-100: oklch(0.8667 0.0803 303.55);
+	--color-secondary-200: oklch(0.8014 0.1244 304.43);
+	--color-secondary-300: oklch(0.7342 0.17 303.8);
+	--color-secondary-400: oklch(0.7004 0.1917 302.74);
+	--color-secondary-600: oklch(0.45 0.21 299.59);
+	--color-secondary-700: oklch(0.42 0.19 298.25);
+	--color-secondary-800: oklch(0.38 0.17 296.27);
+	--color-secondary-900: oklch(0.34 0.15 293.96);
 	--color-secondary-950: oklch(0.3 0.13 291.15);
 	--color-secondary-50-950: oklch(0.945 0.0308 300.12);
 	--color-secondary-950-50: oklch(0.3 0.13 291.15);
-	--color-secondary-600: oklch(0.45 0.21 299.59);
-	--color-secondary-400: oklch(0.7004 0.1917 302.74);
 	--color-secondary-600-400: oklch(0.45 0.21 299.59);
+	--color-secondary-700-300: oklch(0.42 0.19 298.25);
+	--color-secondary-800-200: oklch(0.38 0.17 296.27);
+	--color-secondary-900-100: oklch(0.34 0.15 293.96);
 	--color-secondary-500: oklch(0.49 0.23 300.45);
 	--color-secondary-contrast-500: oklch(0.87 0.05 300.12);
 	--color-tertiary-50: oklch(0.945 0.045 328.89);
+	--color-tertiary-100: oklch(0.8723 0.0928 339.66);
+	--color-tertiary-200: oklch(0.8076 0.1375 345.54);
+	--color-tertiary-300: oklch(0.7422 0.1865 350.67);
+	--color-tertiary-400: oklch(0.7077 0.2094 355.84);
+	--color-tertiary-600: oklch(0.4753 0.192 1.69);
+	--color-tertiary-700: oklch(0.4503 0.1824 0.5);
+	--color-tertiary-800: oklch(0.4203 0.1705 359.65);
+	--color-tertiary-900: oklch(0.3733 0.1522 357.7);
 	--color-tertiary-950: oklch(0.26 0.085 355.33);
 	--color-tertiary-50-950: oklch(0.945 0.045 328.89);
 	--color-tertiary-950-50: oklch(0.26 0.085 355.33);
-	--color-tertiary-600: oklch(0.4753 0.192 1.69);
-	--color-tertiary-400: oklch(0.7077 0.2094 355.84);
 	--color-tertiary-600-400: oklch(0.4753 0.192 1.69);
+	--color-tertiary-700-300: oklch(0.4503 0.1824 0.5);
+	--color-tertiary-800-200: oklch(0.4203 0.1705 359.65);
+	--color-tertiary-900-100: oklch(0.3733 0.1522 357.7);
 	--color-tertiary-500: oklch(0.65 0.2554 2.47);
 	--color-tertiary-contrast-500: oklch(0.2298 0.085 355.33);
-	--color-success-50: oklch(0.94 0.0873 178.68);
-	--color-success-950: oklch(0.27 0.04 185.3);
-	--color-success-50-950: oklch(0.94 0.0873 178.68);
-	--color-success-950-50: oklch(0.27 0.04 185.3);
-	--color-success-600: oklch(0.4383 0.0821 175.71);
+	--color-success-50: oklch(0.9779 0.0305 178.68);
+	--color-success-100: oklch(0.9579 0.0597 178.62);
+	--color-success-200: oklch(0.9187 0.11 177.17);
+	--color-success-300: oklch(0.88 0.12 176.91);
 	--color-success-400: oklch(0.85 0.13 175.46);
+	--color-success-600: oklch(0.4383 0.0821 175.71);
+	--color-success-700: oklch(0.4133 0.0773 176);
+	--color-success-800: oklch(0.3833 0.0704 178.29);
+	--color-success-900: oklch(0.3461 0.06 179.75);
+	--color-success-950: oklch(0.27 0.04 185.3);
+	--color-success-50-950: oklch(0.9779 0.0305 178.68);
+	--color-success-950-50: oklch(0.27 0.04 185.3);
 	--color-success-600-400: oklch(0.4383 0.0821 175.71);
+	--color-success-700-300: oklch(0.4133 0.0773 176);
+	--color-success-800-200: oklch(0.3833 0.0704 178.29);
+	--color-success-900-100: oklch(0.3461 0.06 179.75);
 	--color-success-500: oklch(0.83 0.13 174.96);
 	--color-success-contrast-500: oklch(0.27 0.04 185.3);
-	--color-warning-50: oklch(0.96 0.0417 84.57);
-	--color-warning-950: oklch(0.26 0.0674 51.44);
-	--color-warning-50-950: oklch(0.96 0.0417 84.57);
-	--color-warning-950-50: oklch(0.26 0.0674 51.44);
-	--color-warning-600: oklch(0.4546 0.0972 72.26);
+	--color-warning-50: oklch(0.9779 0.0229 84.57);
+	--color-warning-100: oklch(0.9579 0.0408 82.17);
+	--color-warning-200: oklch(0.9187 0.0763 80.34);
+	--color-warning-300: oklch(0.88 0.1 80.02);
 	--color-warning-400: oklch(0.85 0.12 78.36);
+	--color-warning-600: oklch(0.4546 0.0972 72.26);
+	--color-warning-700: oklch(0.4296 0.0942 68.1);
+	--color-warning-800: oklch(0.3996 0.091 63.18);
+	--color-warning-900: oklch(0.3603 0.0863 57.97);
+	--color-warning-950: oklch(0.26 0.0674 51.44);
+	--color-warning-50-950: oklch(0.9779 0.0229 84.57);
+	--color-warning-950-50: oklch(0.26 0.0674 51.44);
 	--color-warning-600-400: oklch(0.4546 0.0972 72.26);
+	--color-warning-700-300: oklch(0.4296 0.0942 68.1);
+	--color-warning-800-200: oklch(0.3996 0.091 63.18);
+	--color-warning-900-100: oklch(0.3603 0.0863 57.97);
 	--color-warning-500: oklch(0.82 0.14 76.72);
 	--color-warning-contrast-500: oklch(0.4332 0.1122 51.44);
 	--color-error-50: oklch(0.945 0.0277 14);
+	--color-error-100: oklch(0.8678 0.07 19.8);
+	--color-error-200: oklch(0.8019 0.11 21.97);
+	--color-error-300: oklch(0.7345 0.15 24.89);
+	--color-error-400: oklch(0.7023 0.1889 26.71);
+	--color-error-600: oklch(0.4727 0.1935 28.53);
+	--color-error-700: oklch(0.4477 0.1833 28.58);
+	--color-error-800: oklch(0.4177 0.1711 28.72);
+	--color-error-900: oklch(0.3721 0.1525 28.88);
 	--color-error-950: oklch(0.26 0.085 29.23);
 	--color-error-50-950: oklch(0.945 0.0277 14);
 	--color-error-950-50: oklch(0.26 0.085 29.23);
-	--color-error-600: oklch(0.4727 0.1935 28.53);
-	--color-error-400: oklch(0.7023 0.1889 26.71);
 	--color-error-600-400: oklch(0.4727 0.1935 28.53);
+	--color-error-700-300: oklch(0.4477 0.1833 28.58);
+	--color-error-800-200: oklch(0.4177 0.1711 28.72);
+	--color-error-900-100: oklch(0.3721 0.1525 28.88);
 	--color-error-500: oklch(0.64 0.22 28.71);
 	--color-error-contrast-500: oklch(0.2246 0.085 29.23);
 	--color-surface-50-950: oklch(0.99 0 0);
@@ -208,6 +348,13 @@
 	--color-surface-600-400: oklch(0.4499 0 0);
 	--color-surface-500: oklch(0.51 0 0);
 	--color-surface-contrast-500: oklch(0.99 0 0);
+	--login-submit-fg: oklch(0.985 0.0071 258.29);
+	--login-submit-stop-1: oklch(0.5496 0.2061 258.29);
+	--login-submit-stop-2: oklch(0.49 0.23 300.45);
+	--login-submit-stop-3: oklch(0.5723 0.2309 2.47);
+	--login-submit-hover-stop-1: oklch(0.5096 0.1911 258.29);
+	--login-submit-hover-stop-2: oklch(0.45 0.23 300.45);
+	--login-submit-hover-stop-3: oklch(0.5323 0.2147 2.47);
 	--typo-base--color-light: oklch(0.18 0 0);
 	--typo-base--color-dark: oklch(0.99 0 0);
 	--typo-anchor--color-light: oklch(0.4556 0.1709 258.29);
@@ -223,28 +370,48 @@
 	--color-primary-50-950: oklch(0.28 0.08 257.49);
 	--color-primary-950-50: oklch(0.945 0.0264 257.51);
 	--color-primary-600-400: oklch(0.6831 0.1694 255.71);
+	--color-primary-700-300: oklch(0.7185 0.1492 254.36);
+	--color-primary-800-200: oklch(0.7884 0.1092 254.28);
+	--color-primary-900-100: oklch(0.8587 0.0709 254.62);
 	--color-primary-500: oklch(0.5852 0.21 258.29);
 	--color-primary-contrast-500: oklch(0.12 0.03 258.29);
 	--color-secondary-50-950: oklch(0.3 0.13 291.15);
 	--color-secondary-950-50: oklch(0.945 0.0308 300.12);
 	--color-secondary-600-400: oklch(0.7004 0.1917 302.74);
+	--color-secondary-700-300: oklch(0.7342 0.17 303.8);
+	--color-secondary-800-200: oklch(0.8014 0.1244 304.43);
+	--color-secondary-900-100: oklch(0.8667 0.0803 303.55);
 	--color-secondary-500: oklch(0.5268 0.23 300.45);
 	--color-secondary-contrast-500: oklch(0.9203 0.045 300.12);
 	--color-tertiary-50-950: oklch(0.26 0.085 355.33);
 	--color-tertiary-950-50: oklch(0.945 0.045 328.89);
 	--color-tertiary-600-400: oklch(0.7077 0.2094 355.84);
+	--color-tertiary-700-300: oklch(0.7422 0.1865 350.67);
+	--color-tertiary-800-200: oklch(0.8076 0.1375 345.54);
+	--color-tertiary-900-100: oklch(0.8723 0.0928 339.66);
 	--color-success-50-950: oklch(0.27 0.04 185.3);
-	--color-success-950-50: oklch(0.94 0.0873 178.68);
+	--color-success-950-50: oklch(0.9779 0.0305 178.68);
 	--color-success-600-400: oklch(0.85 0.13 175.46);
+	--color-success-700-300: oklch(0.88 0.12 176.91);
+	--color-success-800-200: oklch(0.9187 0.11 177.17);
+	--color-success-900-100: oklch(0.9579 0.0597 178.62);
 	--color-warning-50-950: oklch(0.26 0.0674 51.44);
-	--color-warning-950-50: oklch(0.96 0.0417 84.57);
+	--color-warning-950-50: oklch(0.9779 0.0229 84.57);
 	--color-warning-600-400: oklch(0.85 0.12 78.36);
+	--color-warning-700-300: oklch(0.88 0.1 80.02);
+	--color-warning-800-200: oklch(0.9187 0.0763 80.34);
+	--color-warning-900-100: oklch(0.9579 0.0408 82.17);
 	--color-error-50-950: oklch(0.26 0.085 29.23);
 	--color-error-950-50: oklch(0.945 0.0277 14);
 	--color-error-600-400: oklch(0.7023 0.1889 26.71);
+	--color-error-700-300: oklch(0.7345 0.15 24.89);
+	--color-error-800-200: oklch(0.8019 0.11 21.97);
+	--color-error-900-100: oklch(0.8678 0.07 19.8);
 	--color-surface-50-950: oklch(0.18 0 0);
 	--color-surface-950-50: oklch(0.99 0 0);
 	--color-surface-600-400: oklch(0.6814 0 0);
+	--login-submit-stop-2: oklch(0.5268 0.23 300.45);
+	--login-submit-hover-stop-2: oklch(0.4868 0.23 300.45);
 }
 
 /* Shared tonal foreground inheritance to prevent WCAG 2.2 Failure F24. */
@@ -300,6 +467,1146 @@
 	.preset-tonal-error
 ) :is(.h1, .h2, .h3, .h4, .h5, .h6) {
 	color: var(--bookward-tonal-fg, inherit);
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-primary-950-50),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-primary-950-50:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-primary-950-50));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-primary-900-100),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-primary-900-100:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-primary-900-100));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-primary-800-200),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-primary-800-200:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-primary-800-200));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-primary-700-300),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-primary-700-300:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-primary-700-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-primary-600-400),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-primary-600-400:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-primary-600-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-primary-700),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-primary-700:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-primary-700));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-primary-600),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-primary-600:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-primary-600));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-primary-500),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-primary-500:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-primary-500));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-primary-400),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-primary-400:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-primary-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-primary-300),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-primary-300:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-primary-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-secondary-950-50),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-secondary-950-50:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-secondary-950-50));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-secondary-900-100),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-secondary-900-100:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-secondary-900-100));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-secondary-800-200),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-secondary-800-200:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-secondary-800-200));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-secondary-700-300),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-secondary-700-300:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-secondary-700-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-secondary-600-400),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-secondary-600-400:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-secondary-600-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-secondary-700),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-secondary-700:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-secondary-700));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-secondary-600),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-secondary-600:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-secondary-600));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-secondary-500),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-secondary-500:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-secondary-500));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-secondary-400),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-secondary-400:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-secondary-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-secondary-300),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-secondary-300:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-secondary-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-tertiary-950-50),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-tertiary-950-50:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-tertiary-950-50));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-tertiary-900-100),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-tertiary-900-100:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-tertiary-900-100));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-tertiary-800-200),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-tertiary-800-200:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-tertiary-800-200));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-tertiary-700-300),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-tertiary-700-300:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-tertiary-700-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-tertiary-600-400),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-tertiary-600-400:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-tertiary-600-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-tertiary-700),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-tertiary-700:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-tertiary-700));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-tertiary-600),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-tertiary-600:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-tertiary-600));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-tertiary-500),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-tertiary-500:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-tertiary-500));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-tertiary-400),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-tertiary-400:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-tertiary-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-tertiary-300),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-tertiary-300:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-tertiary-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-success-950-50),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-success-950-50:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-success-950-50));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-success-900-100),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-success-900-100:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-success-900-100));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-success-800-200),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-success-800-200:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-success-800-200));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-success-700-300),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-success-700-300:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-success-700-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-success-600-400),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-success-600-400:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-success-600-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-success-700),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-success-700:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-success-700));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-success-600),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-success-600:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-success-600));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-success-500),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-success-500:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-success-500));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-success-400),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-success-400:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-success-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-success-300),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-success-300:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-success-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-warning-950-50),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-warning-950-50:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-warning-950-50));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-warning-900-100),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-warning-900-100:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-warning-900-100));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-warning-800-200),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-warning-800-200:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-warning-800-200));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-warning-700-300),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-warning-700-300:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-warning-700-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-warning-600-400),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-warning-600-400:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-warning-600-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-warning-700),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-warning-700:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-warning-700));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-warning-600),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-warning-600:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-warning-600));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-warning-500),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-warning-500:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-warning-500));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-warning-400),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-warning-400:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-warning-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-warning-300),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-warning-300:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-warning-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-error-950-50),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-error-950-50:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-error-950-50));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-error-900-100),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-error-900-100:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-error-900-100));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-error-800-200),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-error-800-200:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-error-800-200));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-error-700-300),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-error-700-300:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-error-700-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-error-600-400),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-error-600-400:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-error-600-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-error-700),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-error-700:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-error-700));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-error-600),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-error-600:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-error-600));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-error-500),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-error-500:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-error-500));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-error-400),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-error-400:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-error-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-error-300),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-error-300:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-error-300));
 }
 
 :is(
@@ -394,5 +1701,765 @@
 	.preset-tonal-warning,
 	.preset-tonal-error
 ) .text-surface-600-400:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-surface-600-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-surface-700),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-surface-700:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-surface-700));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-surface-600),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-surface-600:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-surface-600));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-surface-500),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-surface-500:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-surface-500));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-surface-400),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-surface-400:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-surface-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-surface-300),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-surface-300:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-surface-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-primary-950-50:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-primary-950-50:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-primary-950-50));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-primary-900-100:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-primary-900-100:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-primary-900-100));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-primary-800-200:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-primary-800-200:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-primary-800-200));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-primary-700-300:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-primary-700-300:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-primary-700-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-primary-600-400:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-primary-600-400:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-primary-600-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-secondary-950-50:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-secondary-950-50:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-secondary-950-50));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-secondary-900-100:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-secondary-900-100:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-secondary-900-100));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-secondary-800-200:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-secondary-800-200:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-secondary-800-200));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-secondary-700-300:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-secondary-700-300:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-secondary-700-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-secondary-600-400:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-secondary-600-400:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-secondary-600-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-tertiary-950-50:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-tertiary-950-50:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-tertiary-950-50));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-tertiary-900-100:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-tertiary-900-100:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-tertiary-900-100));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-tertiary-800-200:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-tertiary-800-200:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-tertiary-800-200));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-tertiary-700-300:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-tertiary-700-300:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-tertiary-700-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-tertiary-600-400:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-tertiary-600-400:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-tertiary-600-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-success-950-50:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-success-950-50:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-success-950-50));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-success-900-100:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-success-900-100:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-success-900-100));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-success-800-200:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-success-800-200:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-success-800-200));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-success-700-300:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-success-700-300:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-success-700-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-success-600-400:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-success-600-400:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-success-600-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-warning-950-50:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-warning-950-50:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-warning-950-50));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-warning-900-100:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-warning-900-100:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-warning-900-100));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-warning-800-200:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-warning-800-200:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-warning-800-200));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-warning-700-300:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-warning-700-300:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-warning-700-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-warning-600-400:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-warning-600-400:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-warning-600-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-error-950-50:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-error-950-50:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-error-950-50));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-error-900-100:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-error-900-100:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-error-900-100));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-error-800-200:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-error-800-200:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-error-800-200));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-error-700-300:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-error-700-300:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-error-700-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-error-600-400:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-error-600-400:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-error-600-400));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-surface-950-50:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-surface-950-50:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-surface-950-50));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-surface-900-100:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-surface-900-100:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-surface-900-100));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-surface-800-200:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-surface-800-200:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-surface-800-200));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-surface-700-300:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-surface-700-300:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-surface-700-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.hover\:text-surface-600-400:hover),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .hover\:text-surface-600-400:hover:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
 	color: var(--bookward-tonal-fg, var(--color-surface-600-400));
 }

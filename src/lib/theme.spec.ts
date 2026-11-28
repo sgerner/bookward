@@ -178,8 +178,10 @@ describe('theme preferences', () => {
 			from: stylesheetPath,
 			onDependency: () => undefined,
 		});
-		const compiled = compiler.build([]);
+		const compiled = compiler.build(['preset-tonal-warning', 'text-secondary-800-200', 'text-warning-700-300']);
 		expect(compiled).toContain(`[data-theme="${DEFAULT_THEME}"]`);
+		expect(compiled).toContain('--bookward-tonal-fg');
+		expect(compiled).toContain('.text-secondary-800-200');
 		expect(compiled).not.toContain('[data-scope=');
 	});
 
@@ -211,6 +213,37 @@ describe('theme preferences', () => {
 					surfaceLightness[i],
 					`${palette.id} surface-${THEME_SHADES[i]} > surface-${THEME_SHADES[i + 1]}`,
 				).toBeGreaterThan(surfaceLightness[i + 1]);
+			}
+
+			// Every role's calibrated light-mode dark shades (600..950) and dark-mode light shades (50..400)
+			// must be strictly monotonic from lighter to darker.
+			const darkEndShades = ['600', '700', '800', '900', '950'] as const;
+			const lightEndShades = ['50', '100', '200', '300', '400'] as const;
+			for (const role of THEME_COLOR_ROLES) {
+				const darkEndL = darkEndShades.map((shade) => {
+					const token = calibrated.light[`--color-${role}-${shade}`];
+					expect(token, `${palette.id} light --color-${role}-${shade}`).toBeDefined();
+					return parseCssColor(token).L;
+				});
+				for (let i = 0; i < darkEndL.length - 1; i += 1) {
+					expect(
+						darkEndL[i],
+						`${palette.id} ${role}-${darkEndShades[i]} > ${role}-${darkEndShades[i + 1]}`,
+					).toBeGreaterThan(darkEndL[i + 1]);
+				}
+
+				const darkMerged = { ...calibrated.light, ...calibrated.dark };
+				const lightEndL = lightEndShades.map((shade) => {
+					const token = darkMerged[`--color-${role}-${shade}`];
+					expect(token, `${palette.id} dark --color-${role}-${shade}`).toBeDefined();
+					return parseCssColor(token).L;
+				});
+				for (let i = 0; i < lightEndL.length - 1; i += 1) {
+					expect(
+						lightEndL[i],
+						`${palette.id} dark ${role}-${lightEndShades[i]} > ${role}-${lightEndShades[i + 1]}`,
+					).toBeGreaterThan(lightEndL[i + 1]);
+				}
 			}
 
 			for (const mode of ['light', 'dark'] as const) {
@@ -255,7 +288,7 @@ describe('theme preferences', () => {
 					`${palette.id}/${mode} --color-surface-contrast-950-50 on surface-950-50`,
 				).toBeGreaterThanOrEqual(4.5);
 
-				// Solid surfaces + 5%-8% envelope + real translucent card/modal/callout/login mixes (10%-30%):
+				// Solid surfaces + 5%-8% envelope + real translucent card/modal/callout/login/shell mixes (10%-30%):
 				const backgroundMixes: Array<[string, ReturnType<typeof parseCssColor>]> = [
 					['surface-50-950', surfaceBg],
 					['root-bg', rootBg],
@@ -285,6 +318,17 @@ describe('theme preferences', () => {
 					['login radial glow (30% primary oklab)', mixOklab(surfaceBg, primary500, 0.3)],
 					['login radial glow (26% secondary oklab)', mixOklab(surfaceBg, secondary500, 0.26)],
 					['login radial glow (23% tertiary oklab)', mixOklab(surfaceBg, tertiary500, 0.23)],
+					['root-bg radial glow (30% primary srgb)', mixSrgbAlpha(rootBg, primary500, 0.3)],
+					['root-bg radial glow (26% secondary srgb)', mixSrgbAlpha(rootBg, secondary500, 0.26)],
+					['root-bg radial glow (23% tertiary srgb)', mixSrgbAlpha(rootBg, tertiary500, 0.23)],
+					[
+						'shell top/bottom stacked glow (22% primary + 9% primary on root-bg)',
+						mixSrgbAlpha(mixSrgbAlpha(rootBg, primary500, 0.22), primary500, 0.09),
+					],
+					[
+						'shell bottom stacked glow (19% tertiary + 8% secondary on root-bg)',
+						mixSrgbAlpha(mixSrgbAlpha(rootBg, tertiary500, 0.19), secondary500, 0.08),
+					],
 				];
 
 				const textProps = [
@@ -311,21 +355,36 @@ describe('theme preferences', () => {
 					}
 				}
 
-				// Underlying 600 (light) and 400 (dark) tokens inlined by Tailwind v4 utilities,
-				// paired 600-400 tokens, tonal presets (+ 10-15% overlays), filled-500 presets, and switches.
+				// Underlying single-shade (600..900 in light; 400..100 in dark) and paired
+				// (600-400, 700-300, 800-200, 900-100) tokens across all 7 roles, tonal presets (+ 8%-15% overlays),
+				// filled-500 presets, and switches.
+				const modeSingleShades =
+					mode === 'light'
+						? (['600', '700', '800', '900'] as const)
+						: (['400', '300', '200', '100'] as const);
+				const pairedScaleSuffixes = ['600-400', '700-300', '800-200', '900-100'] as const;
+
 				for (const role of THEME_COLOR_ROLES) {
-					const shadeProp = `--color-${role}-${mode === 'light' ? '600' : '400'}`;
-					const shadeFg = parseCssColor(active[shadeProp]);
-					const paired600400 = parseCssColor(active[`--color-${role}-600-400`]);
-					for (const [mixLabel, bg] of backgroundMixes) {
-						expect(
-							contrastRatio(shadeFg, bg),
-							`${palette.id}/${mode} ${shadeProp} on ${mixLabel}`,
-						).toBeGreaterThanOrEqual(4.5);
-						expect(
-							contrastRatio(paired600400, bg),
-							`${palette.id}/${mode} --color-${role}-600-400 on ${mixLabel}`,
-						).toBeGreaterThanOrEqual(4.5);
+					for (const shade of modeSingleShades) {
+						const shadeProp = `--color-${role}-${shade}`;
+						const shadeFg = parseCssColor(active[shadeProp]);
+						for (const [mixLabel, bg] of backgroundMixes) {
+							expect(
+								contrastRatio(shadeFg, bg),
+								`${palette.id}/${mode} ${shadeProp} on ${mixLabel}`,
+							).toBeGreaterThanOrEqual(4.5);
+						}
+					}
+
+					for (const pairSuffix of pairedScaleSuffixes) {
+						const pairProp = `--color-${role}-${pairSuffix}`;
+						const pairFg = parseCssColor(active[pairProp]);
+						for (const [mixLabel, bg] of backgroundMixes) {
+							expect(
+								contrastRatio(pairFg, bg),
+								`${palette.id}/${mode} ${pairProp} on ${mixLabel}`,
+							).toBeGreaterThanOrEqual(4.5);
+						}
 					}
 
 					const tonalBg = parseCssColor(active[`--color-${role}-50-950`]);
@@ -334,6 +393,9 @@ describe('theme preferences', () => {
 						['solid tonal', tonalBg],
 						['tonal + 5% primary-500', mixSrgbAlpha(tonalBg, primary500, 0.05)],
 						['tonal + 5% surface-950-50', mixSrgbAlpha(tonalBg, oppositeSurfaceBg, 0.05)],
+						['tonal + 8% primary-500', mixSrgbAlpha(tonalBg, primary500, 0.08)],
+						['tonal + 8% secondary-500', mixSrgbAlpha(tonalBg, secondary500, 0.08)],
+						['tonal + 8% tertiary-500', mixSrgbAlpha(tonalBg, tertiary500, 0.08)],
 						['tonal + 15% primary-500', mixSrgbAlpha(tonalBg, primary500, 0.15)],
 						['tonal + 15% secondary-500', mixSrgbAlpha(tonalBg, secondary500, 0.15)],
 						['tonal + 10% surface-950-50', mixSrgbAlpha(tonalBg, oppositeSurfaceBg, 0.1)],
@@ -357,6 +419,42 @@ describe('theme preferences', () => {
 							contrastRatio(filledBg, surfaceBg),
 							`${palette.id}/${mode} switch ${role}-500 vs surface-50-950`,
 						).toBeGreaterThanOrEqual(3);
+					}
+				}
+
+				// `.login-submit` gradient stops + sRGB/Oklab midpoints at rest and on hover:
+				const loginFg = parseCssColor(active['--login-submit-fg']);
+				const restStops = [
+					parseCssColor(active['--login-submit-stop-1']),
+					parseCssColor(active['--login-submit-stop-2']),
+					parseCssColor(active['--login-submit-stop-3']),
+				] as const;
+				const hoverStops = [
+					parseCssColor(active['--login-submit-hover-stop-1']),
+					parseCssColor(active['--login-submit-hover-stop-2']),
+					parseCssColor(active['--login-submit-hover-stop-3']),
+				] as const;
+
+				for (const [stateLabel, stops] of [
+					['rest', restStops],
+					['hover', hoverStops],
+				] as const) {
+					const segments: Array<[number, (typeof stops)[number], (typeof stops)[number]]> = [
+						[1, stops[0], stops[1]],
+						[2, stops[1], stops[2]],
+					];
+					for (const [segIdx, a, b] of segments) {
+						for (let step = 0; step <= 10; step += 1) {
+							const t = step / 10;
+							expect(
+								contrastRatio(loginFg, mixSrgbAlpha(a, b, t)),
+								`${palette.id}/${mode} login-submit ${stateLabel} seg${segIdx} srgb@${t}`,
+							).toBeGreaterThanOrEqual(4.5);
+							expect(
+								contrastRatio(loginFg, mixOklab(a, b, t)),
+								`${palette.id}/${mode} login-submit ${stateLabel} seg${segIdx} oklab@${t}`,
+							).toBeGreaterThanOrEqual(4.5);
+						}
 					}
 				}
 			}
@@ -389,6 +487,18 @@ describe('theme preferences', () => {
 				expect(emittedVars['--color-surface-50-950']).toBe(expectedVars['--color-surface-50-950']);
 				expect(emittedVars['--color-primary-500']).toBe(expectedVars['--color-primary-500']);
 				expect(emittedVars['--color-primary-600-400']).toBe(expectedVars['--color-primary-600-400']);
+				expect(emittedVars['--color-warning-700-300']).toBe(expectedVars['--color-warning-700-300']);
+				expect(emittedVars['--color-secondary-800-200']).toBe(
+					expectedVars['--color-secondary-800-200'],
+				);
+				expect(emittedVars['--color-tertiary-800-200']).toBe(
+					expectedVars['--color-tertiary-800-200'],
+				);
+				expect(emittedVars['--login-submit-fg']).toBe(expectedVars['--login-submit-fg']);
+				expect(emittedVars['--login-submit-stop-1']).toBe(expectedVars['--login-submit-stop-1']);
+				expect(emittedVars['--login-submit-hover-stop-1']).toBe(
+					expectedVars['--login-submit-hover-stop-1'],
+				);
 			}
 		}
 	});

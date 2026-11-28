@@ -266,25 +266,52 @@
 	}
 
 	.login-submit {
-		border: 1px solid color-mix(in oklab, var(--color-primary-500) 70%, transparent);
-		background: linear-gradient(110deg, var(--color-primary-500), var(--color-secondary-500) 58%, var(--color-tertiary-500));
-		color: var(--color-primary-contrast-500);
+		border: 1px solid color-mix(in oklab, var(--login-submit-stop-1) 70%, transparent);
+		background: linear-gradient(
+			110deg,
+			var(--login-submit-stop-1),
+			var(--login-submit-stop-2) 58%,
+			var(--login-submit-stop-3)
+		);
+		color: var(--login-submit-fg);
+		filter: none;
 		box-shadow: 0 10px 28px color-mix(in oklab, var(--color-primary-500) 28%, transparent);
-		transition: filter 160ms ease, box-shadow 160ms ease, transform 160ms ease;
+		transition: box-shadow 160ms ease, transform 160ms ease;
 	}
 
-	.login-submit:hover {
-		filter: brightness(1.08);
+	.login-submit:hover:not(:disabled) {
+		background: linear-gradient(
+			110deg,
+			var(--login-submit-hover-stop-1),
+			var(--login-submit-hover-stop-2) 58%,
+			var(--login-submit-hover-stop-3)
+		);
+		filter: none;
 		box-shadow: 0 14px 34px color-mix(in oklab, var(--color-primary-500) 38%, transparent);
 	}
 
-	.login-submit:active {
+	.login-submit:active:not(:disabled) {
 		transform: translateY(1px);
 	}
 
 	@media (prefers-reduced-motion: reduce) {
 		.login-submit {
 			transition: none;
+		}
+	}
+
+	@media (forced-colors: active) {
+		.login-submit,
+		.login-submit:hover:not(:disabled) {
+			background: ButtonFace;
+			color: ButtonText;
+			border: 1px solid ButtonText;
+			box-shadow: none;
+		}
+
+		.login-submit:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
 		}
 	}
 </style>
