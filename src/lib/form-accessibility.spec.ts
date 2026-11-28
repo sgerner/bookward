@@ -17,6 +17,73 @@ function duplicateIds(html: string): string[] {
 	return [...duplicates];
 }
 
+function stripHtmlComments(html: string): string {
+	let out = '';
+	let cursor = 0;
+	while (cursor < html.length) {
+		const commentStart = html.indexOf('<!--', cursor);
+		if (commentStart === -1) {
+			out += html.slice(cursor);
+			break;
+		}
+		out += html.slice(cursor, commentStart);
+		const commentEnd = html.indexOf('-->', commentStart + 4);
+		if (commentEnd === -1) {
+			out += html.slice(commentStart);
+			break;
+		}
+		cursor = commentEnd + 3;
+	}
+	return out;
+}
+
+function labelInnerHtml(html: string, forId: string): string | null {
+	const marker = `<label for="${forId}"`;
+	const start = html.indexOf(marker);
+	if (start === -1) return null;
+	const afterMarker = html[start + marker.length];
+	if (afterMarker !== ' ' && afterMarker !== '>') return null;
+	const openEnd = html.indexOf('>', start + marker.length);
+	if (openEnd === -1) return null;
+	const closeStart = html.indexOf('</label>', openEnd + 1);
+	if (closeStart === -1) return null;
+	return stripHtmlComments(html.slice(openEnd + 1, closeStart));
+}
+
+function openingTagById(html: string, id: string): string | null {
+	const marker = `id="${id}"`;
+	const idPos = html.indexOf(marker);
+	if (idPos === -1) return null;
+	const tagStart = html.lastIndexOf('<', idPos);
+	if (tagStart === -1) return null;
+	const tagEnd = html.indexOf('>', idPos + marker.length);
+	if (tagEnd === -1) return null;
+	return html.slice(tagStart, tagEnd + 1);
+}
+
+function countOpeningTags(html: string, tagName: string, requiredAttr?: string): number {
+	const prefix = `<${tagName}`;
+	let count = 0;
+	let cursor = 0;
+	while (cursor < html.length) {
+		const start = html.indexOf(prefix, cursor);
+		if (start === -1) break;
+		const nextChar = html[start + prefix.length];
+		if (nextChar === ' ' || nextChar === '>' || nextChar === '\n' || nextChar === '\t') {
+			const end = html.indexOf('>', start + prefix.length);
+			if (end === -1) break;
+			const tag = html.slice(start, end + 1);
+			if (!requiredAttr || tag.includes(requiredAttr)) {
+				count += 1;
+			}
+			cursor = end + 1;
+		} else {
+			cursor = start + prefix.length;
+		}
+	}
+	return count;
+}
+
 const baseLoginData = {
 	setup_required: false,
 	local_login_enabled: true,
@@ -376,32 +443,51 @@ describe('auth form accessibility SSR markup', () => {
 			expect(html).not.toMatch(/\bnovalidate\b/i);
 		}
 
-		expect(setupHtml).toMatch(/id="setup-username"[^>]*required[^>]*maxlength="160"/);
-		expect(setupHtml).toMatch(/id="setup-password"[^>]*minlength="12"[^>]*required/);
-		expect(loginHtml).toMatch(/id="login-username"[^>]*required[^>]*maxlength="160"/);
-		expect(loginHtml).toMatch(/id="login-password"[^>]*required/);
+		const setupUsernameTag = openingTagById(setupHtml, 'setup-username') ?? '';
+		expect(setupUsernameTag).toContain('required');
+		expect(setupUsernameTag).toContain('maxlength="160"');
+		const setupPasswordTag = openingTagById(setupHtml, 'setup-password') ?? '';
+		expect(setupPasswordTag).toContain('minlength="12"');
+		expect(setupPasswordTag).toContain('required');
+		const loginUsernameTag = openingTagById(loginHtml, 'login-username') ?? '';
+		expect(loginUsernameTag).toContain('required');
+		expect(loginUsernameTag).toContain('maxlength="160"');
+		const loginPasswordTag = openingTagById(loginHtml, 'login-password') ?? '';
+		expect(loginPasswordTag).toContain('required');
 
-		expect(accountHtml).toMatch(
-			/<label for="account-current-password"[^>]*>Current password(?:<!--[\s\S]*?-->)*<span class="sr-only"> to change your password<\/span>(?:<!--[\s\S]*?-->)*<\/label>/
+		expect(labelInnerHtml(accountHtml, 'account-current-password')).toBe(
+			'Current password<span class="sr-only"> to change your password</span>'
 		);
-		expect(accountHtml).toMatch(
-			/<label for="reset-history-current-password"[^>]*>Current password(?:<!--[\s\S]*?-->)*<span class="sr-only"> to reset your reading history<\/span>(?:<!--[\s\S]*?-->)*<\/label>/
+		expect(labelInnerHtml(accountHtml, 'reset-history-current-password')).toBe(
+			'Current password<span class="sr-only"> to reset your reading history</span>'
 		);
-		expect(accountHtml).toMatch(
-			/<label for="delete-account-current-password"[^>]*>Current password(?:<!--[\s\S]*?-->)*<span class="sr-only"> to delete your account<\/span>(?:<!--[\s\S]*?-->)*<\/label>/
+		expect(labelInnerHtml(accountHtml, 'delete-account-current-password')).toBe(
+			'Current password<span class="sr-only"> to delete your account</span>'
 		);
-		expect(accountHtml).toMatch(
-			/<label for="reset-history-confirm"[^>]*>Confirmation(?:<!--[\s\S]*?-->)*<span class="sr-only"> to reset your reading history<\/span>(?:<!--[\s\S]*?-->)*<\/label>/
+		expect(labelInnerHtml(accountHtml, 'reset-history-confirm')).toBe(
+			'Confirmation<span class="sr-only"> to reset your reading history</span>'
 		);
-		expect(accountHtml).toMatch(
-			/<label for="delete-account-confirm"[^>]*>Confirmation(?:<!--[\s\S]*?-->)*<span class="sr-only"> to delete your account<\/span>(?:<!--[\s\S]*?-->)*<\/label>/
+		expect(labelInnerHtml(accountHtml, 'delete-account-confirm')).toBe(
+			'Confirmation<span class="sr-only"> to delete your account</span>'
 		);
-		expect(accountHtml).toMatch(
-			/id="reset-history-confirm"[^>]*pattern="RESET"[^>]*title="Type RESET in uppercase to confirm\."[^>]*required/
+
+		const adversarialComments =
+			'<label for="account-current-password">Current password<!--' +
+			'--><!--'.repeat(5000) +
+			'X<span class="sr-only"> to change your password</span></label>';
+		expect(labelInnerHtml(adversarialComments, 'account-current-password')).toBe(
+			'Current password<!--X<span class="sr-only"> to change your password</span>'
 		);
-		expect(accountHtml).toMatch(
-			/id="delete-account-confirm"[^>]*pattern="DELETE"[^>]*title="Type DELETE in uppercase to confirm\."[^>]*required/
-		);
+
+		const resetConfirmTag = openingTagById(accountHtml, 'reset-history-confirm') ?? '';
+		expect(resetConfirmTag).toContain('pattern="RESET"');
+		expect(resetConfirmTag).toContain('title="Type RESET in uppercase to confirm."');
+		expect(resetConfirmTag).toContain('required');
+
+		const deleteConfirmTag = openingTagById(accountHtml, 'delete-account-confirm') ?? '';
+		expect(deleteConfirmTag).toContain('pattern="DELETE"');
+		expect(deleteConfirmTag).toContain('title="Type DELETE in uppercase to confirm."');
+		expect(deleteConfirmTag).toContain('required');
 
 		for (const headingId of [
 			'account-password-heading',
@@ -412,8 +498,8 @@ describe('auth form accessibility SSR markup', () => {
 			expect(accountHtml).toContain(`aria-labelledby="${headingId}"`);
 			expect(accountHtml).toContain(`id="${headingId}"`);
 		}
-		expect((accountHtml.match(/<section\b/g) ?? []).length).toBe(4);
-		expect((accountHtml.match(/<section\b[^>]*aria-labelledby="/g) ?? []).length).toBe(4);
+		expect(countOpeningTags(accountHtml, 'section')).toBe(4);
+		expect(countOpeningTags(accountHtml, 'section', 'aria-labelledby="')).toBe(4);
 
 		for (const headingId of [
 			'admin-create-account-heading',
@@ -425,10 +511,10 @@ describe('auth form accessibility SSR markup', () => {
 			expect(adminHtml).toContain(`aria-labelledby="${headingId}"`);
 			expect(adminHtml).toContain(`id="${headingId}"`);
 		}
-		expect((adminHtml.match(/<section\b/g) ?? []).length).toBe(3);
-		expect((adminHtml.match(/<section\b[^>]*aria-labelledby="/g) ?? []).length).toBe(3);
-		expect((adminHtml.match(/<article\b/g) ?? []).length).toBe(2);
-		expect((adminHtml.match(/<article\b[^>]*aria-labelledby="/g) ?? []).length).toBe(2);
+		expect(countOpeningTags(adminHtml, 'section')).toBe(3);
+		expect(countOpeningTags(adminHtml, 'section', 'aria-labelledby="')).toBe(3);
+		expect(countOpeningTags(adminHtml, 'article')).toBe(2);
+		expect(countOpeningTags(adminHtml, 'article', 'aria-labelledby="')).toBe(2);
 	});
 });
 
