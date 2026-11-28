@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { proxyApi } from "./api-proxy";
-import { ENGINE_UNAVAILABLE_MESSAGE } from "./engine";
+import {
+  ENGINE_UNAVAILABLE_MESSAGE,
+  SERVICE_AUTH_MISMATCH_CODE,
+  resetServiceAuthWarningState,
+} from "./engine";
 
 afterEach(() => {
+  resetServiceAuthWarningState();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
@@ -306,5 +312,57 @@ describe("public API proxy", () => {
     await expect(res503Busy.json()).resolves.toEqual({
       detail: "API token verification is busy. Try again shortly.",
     });
+  });
+
+  it("maps upstream 403 service_auth_mismatch to HTTP 503 with rate-limited warning and no secret leakage", async () => {
+    const proxySecret = ["proxy", "mismatch", "fixture"].join("-");
+    vi.stubEnv("ENGINE_SERVICE_SECRET", `  ${proxySecret}  `);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            detail: "Engine service authentication mismatch.",
+            code: SERVICE_AUTH_MISMATCH_CODE,
+          }),
+          {
+            status: 403,
+            headers: {
+              "content-type": "application/json",
+              "x-bookward-error-code": SERVICE_AUTH_MISMATCH_CODE,
+            },
+          },
+        ),
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const resGet = await proxyApi(
+      eventFor(
+        new Request("http://bookward.test/api/v1/recommendations", {
+          headers: { origin: "https://client.example" },
+        }),
+      ),
+    );
+    expect(resGet.status).toBe(503);
+    expect(resGet.headers.get("cache-control")).toBe("no-store");
+    expect(resGet.headers.get("access-control-allow-origin")).toBe("https://client.example");
+    const body = await resGet.json();
+    expect(body).toEqual({
+      detail: "Bookward API is unavailable",
+      code: SERVICE_AUTH_MISMATCH_CODE,
+    });
+    expect(JSON.stringify(body)).not.toContain(proxySecret);
+
+    const resHead = await proxyApi(
+      eventFor(
+        new Request("http://bookward.test/api/v1/recommendations", {
+          method: "HEAD",
+        }),
+      ),
+    );
+    expect(resHead.status).toBe(503);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls[0]?.[0]).not.toContain(proxySecret);
   });
 });

@@ -7,6 +7,10 @@ import { isRedirect } from '@sveltejs/kit';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { handle, init, isPublicApiPath, withSecurityHeaders } from './hooks.server';
 import {
+	SERVICE_AUTH_MISMATCH_CODE,
+	resetServiceAuthWarningState
+} from '#lib/server/engine.js';
+import {
 	currentClientIp,
 	currentSessionToken,
 	resetClientAddressFallbackWarning
@@ -60,6 +64,7 @@ adapterBridge.__bookwardHooksSpecRespond = (request) => adapterRespond(request);
 
 afterEach(() => {
 	resetClientAddressFallbackWarning();
+	resetServiceAuthWarningState();
 	vi.unstubAllGlobals();
 	vi.unstubAllEnvs();
 	vi.restoreAllMocks();
@@ -1081,5 +1086,108 @@ describe('authentication boundary', () => {
 			status: 303,
 			location: '/login?manual=1'
 		});
+	});
+
+	it('preserves bookward_session on /, /account, /admin, and /login during service_auth_mismatch while allowing explicit logout', async () => {
+		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+		vi.stubEnv('ORIGIN', 'http://afterword.test');
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockImplementation(
+				() =>
+					new Response(
+						JSON.stringify({
+							detail: 'Engine service authentication mismatch.',
+							code: SERVICE_AUTH_MISMATCH_CODE
+						}),
+						{
+							status: 403,
+							headers: {
+								'content-type': 'application/json',
+								'x-bookward-error-code': SERVICE_AUTH_MISMATCH_CODE
+							}
+						}
+					)
+			)
+		);
+
+		for (const pathname of ['/', '/account', '/admin', '/login']) {
+			const event = eventFor(new Request(`http://afterword.test${pathname}`), 'valid-session') as {
+				locals: App.Locals;
+				cookies: { delete: ReturnType<typeof vi.fn> };
+			};
+			const resolve = vi
+				.fn()
+				.mockResolvedValue(new Response('<main id="main-content"></main>', { status: 503 }));
+			const response = await handle({ event: event as never, resolve } as never);
+
+			expect(response.status).toBe(503);
+			expect(event.locals.engineUnavailable).toBe(true);
+			expect(event.locals.engineUnavailableReason).toBe(SERVICE_AUTH_MISMATCH_CODE);
+			expect(event.cookies.delete).not.toHaveBeenCalled();
+		}
+		expect(warnSpy).toHaveBeenCalledTimes(1);
+
+		// Explicit POST /auth/logout still deletes bookward_session and redirects with HTTP 303.
+		const logoutEvent = eventFor(
+			new Request('http://afterword.test/auth/logout', {
+				method: 'POST',
+				headers: {
+					origin: 'http://afterword.test',
+					accept: 'text/html',
+					'content-type': 'application/x-www-form-urlencoded'
+				},
+				body: new URLSearchParams()
+			}),
+			'valid-session'
+		) as { cookies: { delete: ReturnType<typeof vi.fn> } };
+
+		await expect(
+			handle({ event: logoutEvent as never, resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/login?manual=1'
+		});
+		expect(logoutEvent.cookies.delete).toHaveBeenCalledWith('bookward_session', {
+			httpOnly: true,
+			secure: false,
+			sameSite: 'lax',
+			path: '/'
+		});
+	});
+
+	it('triggers non-blocking startup verification probe in init and logs service_auth_mismatch warnings', async () => {
+		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+		vi.stubEnv('ADDRESS_HEADER', 'x-forwarded-for');
+		vi.stubEnv('ENGINE_SERVICE_SECRET', 'web-startup-secret');
+		vi.stubEnv('XFF_DEPTH', '1');
+
+		let resolveFetch!: (response: Response) => void;
+		const fetchPromise = new Promise<Response>((resolve) => {
+			resolveFetch = resolve;
+		});
+		const fetchMock = vi.fn().mockReturnValue(fetchPromise);
+		vi.stubGlobal('fetch', fetchMock);
+
+		// init() returns synchronously without awaiting the probe.
+		init();
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(fetchMock.mock.calls[0]?.[0]).toBe('http://127.0.0.1:8000/api/health');
+		const probeHeaders = new Headers((fetchMock.mock.calls[0]?.[1] as RequestInit).headers);
+		expect(probeHeaders.get('x-bookward-service')).toBe('web-startup-secret');
+		expect(probeHeaders.get('x-bookward-service-probe')).toBe('1');
+		expect(warnSpy).not.toHaveBeenCalled();
+
+		resolveFetch(
+			new Response(JSON.stringify({ code: SERVICE_AUTH_MISMATCH_CODE }), {
+				status: 403,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		await vi.waitFor(() => {
+			expect(warnSpy).toHaveBeenCalledTimes(1);
+		});
+		expect(warnSpy.mock.calls[0]?.[0]).toContain('startup probe');
+		expect(warnSpy.mock.calls[0]?.[0]).not.toContain('web-startup-secret');
 	});
 });

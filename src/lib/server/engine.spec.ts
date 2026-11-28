@@ -2,15 +2,25 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	ENGINE_UNAVAILABLE_MESSAGE,
 	EngineError,
+	SERVICE_AUTH_MISMATCH_CODE,
+	SERVICE_AUTH_MISMATCH_MESSAGE,
+	SERVICE_AUTH_WARN_COOLDOWN_MS,
 	engine,
 	engineStatus,
+	engineStream,
 	isEngineUnavailable,
+	isServiceAuthMismatch,
+	probeEngineServiceAuth,
+	resetServiceAuthWarningState,
 	sanitizeEngineMessage,
 	validateClientIpConfig
 } from './engine';
 import { withRequestContext, withSessionToken } from './request-context';
 
 afterEach(() => {
+	resetServiceAuthWarningState();
+	vi.useRealTimers();
+	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
 	vi.unstubAllEnvs();
 });
@@ -232,5 +242,120 @@ describe('private engine client', () => {
 		vi.stubEnv('ADDRESS_HEADER', 'x-forwarded-for');
 		vi.stubEnv('ENGINE_SERVICE_SECRET', '');
 		await expect(engine('/auth/config')).rejects.toThrow(/ENGINE_SERVICE_SECRET must be set/);
+	});
+
+	it('maps HTTP 403 service_auth_mismatch responses to 503 EngineError, trims headers, and rate-limits warnings', async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date('2026-11-28T12:00:00Z'));
+		const webSecret = ['web', 'secret', 'fixture'].join('-');
+		const engineSecret = ['engine', 'secret', 'fixture'].join('-');
+		vi.stubEnv('ENGINE_SERVICE_SECRET', `  ${webSecret}  `);
+		vi.stubEnv('AFTERWORD_SERVICE_SECRET', engineSecret);
+		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+		const fetchMock = vi.fn().mockImplementation(() =>
+			Promise.resolve(
+				new Response(
+					JSON.stringify({
+						detail: 'Engine service authentication mismatch.',
+						code: SERVICE_AUTH_MISMATCH_CODE
+					}),
+					{
+						status: 403,
+						headers: {
+							'content-type': 'application/json',
+							'x-bookward-error-code': SERVICE_AUTH_MISMATCH_CODE
+						}
+					}
+				)
+			)
+		);
+		vi.stubGlobal('fetch', fetchMock);
+
+		for (let attempt = 0; attempt < 4; attempt += 1) {
+			let caught: unknown;
+			try {
+				await engine('/auth/me');
+			} catch (error) {
+				caught = error;
+			}
+			expect(caught).toBeInstanceOf(EngineError);
+			expect((caught as EngineError).status).toBe(503);
+			expect((caught as EngineError).message).toBe(SERVICE_AUTH_MISMATCH_MESSAGE);
+			expect(isServiceAuthMismatch(caught)).toBe(true);
+			expect(isEngineUnavailable(caught)).toBe(true);
+			expect(engineStatus(caught)).toBe(503);
+		}
+
+		const [, firstInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+		expect(new Headers(firstInit.headers).get('x-bookward-service')).toBe(webSecret);
+		expect(warnSpy).toHaveBeenCalledTimes(1);
+		expect(warnSpy.mock.calls[0]?.[0]).toContain('ENGINE_SERVICE_SECRET');
+		expect(warnSpy.mock.calls[0]?.[0]).toContain('AFTERWORD_SERVICE_SECRET');
+		expect(warnSpy.mock.calls[0]?.[0]).not.toContain(webSecret);
+		expect(warnSpy.mock.calls[0]?.[0]).not.toContain(engineSecret);
+
+		// Advance past cooldown; next stream mismatch logs suppressed count.
+		vi.advanceTimersByTime(SERVICE_AUTH_WARN_COOLDOWN_MS + 1_000);
+		await expect(engineStream('/api/librarr/search/stream?q=dune')).rejects.toMatchObject({
+			status: 503,
+			code: SERVICE_AUTH_MISMATCH_CODE
+		});
+		expect(warnSpy).toHaveBeenCalledTimes(2);
+		expect(warnSpy.mock.calls[1]?.[0]).toContain('(3 mismatched requests suppressed)');
+		expect(sanitizeEngineMessage(`Leaked ${engineSecret}`, 403)).toBe('Leaked [redacted]');
+	});
+
+	it('runs non-blocking startup health probe and warns only on service_auth_mismatch', async () => {
+		const probeSecret = ['probe', 'secret', 'fixture'].join('-');
+		const warnings: string[] = [];
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValueOnce(
+				new Response(JSON.stringify({ ok: true }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				})
+			)
+		);
+		await expect(
+			probeEngineServiceAuth(
+				{ ENGINE_URL: 'http://127.0.0.1:8000', ENGINE_SERVICE_SECRET: ` ${probeSecret} ` },
+				{ warn: (msg) => warnings.push(msg) }
+			)
+		).resolves.toBe(true);
+		expect(warnings).toHaveLength(0);
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValueOnce(
+				new Response(JSON.stringify({ code: SERVICE_AUTH_MISMATCH_CODE }), {
+					status: 403,
+					headers: { 'content-type': 'application/json' }
+				})
+			)
+		);
+		await expect(
+			probeEngineServiceAuth(
+				{ ENGINE_URL: 'http://127.0.0.1:8000', ENGINE_SERVICE_SECRET: probeSecret },
+				{ warn: (msg) => warnings.push(msg) }
+			)
+		).resolves.toBe(false);
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain('startup probe');
+		expect(warnings[0]).not.toContain(probeSecret);
+
+		// Transient connection refusal during startup returns false quietly without false mismatch warnings.
+		resetServiceAuthWarningState();
+		warnings.length = 0;
+		vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new TypeError('fetch failed')));
+		await expect(
+			probeEngineServiceAuth(
+				{ ENGINE_URL: 'http://127.0.0.1:8000', ENGINE_SERVICE_SECRET: probeSecret },
+				{ warn: (msg) => warnings.push(msg) }
+			)
+		).resolves.toBe(false);
+		expect(warnings).toHaveLength(0);
 	});
 });

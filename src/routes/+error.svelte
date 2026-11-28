@@ -8,6 +8,22 @@
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return duration;
     return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : duration;
   }
+
+  const isServiceAuthMismatch = $derived(
+    page.status === 503 && page.error?.code === 'service_auth_mismatch'
+  );
+
+  function safeErrorCopy(message: string | undefined): string {
+    if (!message) return 'We couldn’t load this page.';
+    if (
+      message.includes('Traceback (most recent call last)') ||
+      /\n\s*File "[^"]+", line \d+/.test(message) ||
+      /\n\s+at\s+\S+/.test(message)
+    ) {
+      return 'We couldn’t load this page.';
+    }
+    return message;
+  }
 </script>
 
 <svelte:head>
@@ -20,8 +36,8 @@
   <div in:scale={{ duration: motionDuration(280) }} class="card preset-tonal-surface space-y-5 p-6 sm:p-10">
     <span in:fly={{ x: -8, duration: motionDuration(180) }} class="badge preset-tonal-warning">{page.status}</span>
     <h1 class="h2">{page.status === 503 ? 'A short intermission' : page.status === 404 ? 'Page not found' : page.status === 413 ? 'File too large' : 'Something went wrong'}</h1>
-    <p class="text-surface-700-300 leading-relaxed">{page.status === 503 ? 'We couldn’t reach your book library. Please try again in a moment.' : page.status === 404 ? 'That page doesn’t exist or may have moved. Return to your Bookward home to continue browsing.' : page.status === 413 ? 'Goodreads CSV exports must be 10 MB or smaller (up to 20,000 books). Choose a smaller CSV file and try again.' : page.error?.message ?? 'We couldn’t load this page.'}</p>
+    <p class="text-surface-700-300 leading-relaxed">{isServiceAuthMismatch ? 'Bookward is temporarily unavailable due to a server configuration mismatch. Please try again in a moment.' : page.status === 503 ? 'We couldn’t reach your book library. Please try again in a moment.' : page.status === 404 ? 'That page doesn’t exist or may have moved. Return to your Bookward home to continue browsing.' : page.status === 413 ? 'Goodreads CSV exports must be 10 MB or smaller (up to 20,000 books). Choose a smaller CSV file and try again.' : safeErrorCopy(page.error?.message)}</p>
     <a class="btn btn-reflow preset-filled-primary-500 min-h-11" href={page.status === 413 ? '/?view=settings' : '/'}>{page.status === 404 ? 'Go to Bookward' : page.status === 413 ? 'Back to Settings' : 'Try again'}<ArrowRight size={16} /></a>
-    {#if page.status === 503}<details class="text-sm text-surface-700-300"><summary class="cursor-pointer py-2">Server administrator?</summary><p class="pt-2">Check that the recommendation service is running and reachable from the web server.</p></details>{/if}
+    {#if page.status === 503}<details class="text-sm text-surface-700-300"><summary class="cursor-pointer py-2">Server administrator?</summary>{#if isServiceAuthMismatch}<p class="pt-2 leading-relaxed">Verify that <code class="break-words font-mono">ENGINE_SERVICE_SECRET</code> on the web server matches <code class="break-words font-mono">AFTERWORD_SERVICE_SECRET</code> on the recommendation engine, then restart the updated container.</p>{:else}<p class="pt-2">Check that the recommendation service is running and reachable from the web server.</p>{/if}</details>{/if}
   </div>
 </main>

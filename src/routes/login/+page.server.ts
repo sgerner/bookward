@@ -1,8 +1,14 @@
 const env = process.env;
-import { error as httpError, fail, redirect } from '@sveltejs/kit';
+import { fail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import { SESSION_COOKIE, sessionCookieOptions } from '#lib/server/cookies.js';
-import { EngineError, engine } from '#lib/server/engine.js';
+import {
+	EngineError,
+	SERVICE_AUTH_MISMATCH_CODE,
+	engine,
+	isServiceAuthMismatch,
+	throwEngineUnavailable
+} from '#lib/server/engine.js';
 import { formatWaitDuration } from '#lib/lockout-ui.js';
 import { currentClientIp, resolveClientAddress, withRequestContext } from '#lib/server/request-context.js';
 import { safeNext } from '#lib/server/safe-next.js';
@@ -12,13 +18,13 @@ type SessionResult = { session_token: string; max_age: number };
 
 export const load: PageServerLoad = async ({ url, locals }) => {
 	if (locals?.engineUnavailable) {
-		throw httpError(503, "Bookward's recommendation engine is unavailable.");
+		throwEngineUnavailable(locals.engineUnavailableReason);
 	}
 	let config: AuthConfig;
 	try {
 		config = await engine<AuthConfig>('/auth/config');
-	} catch {
-		throw httpError(503, "Bookward's recommendation engine is unavailable.");
+	} catch (error) {
+		throwEngineUnavailable(error);
 	}
 	const next = safeNext(url.searchParams.get('next'));
 	const errorCode = url.searchParams.get('error');
@@ -37,14 +43,16 @@ const formFail = (
 	formId: 'login' | 'setup',
 	message: string,
 	fieldErrors: Record<string, string> = {},
-	values?: Record<string, string>
+	values?: Record<string, string>,
+	code?: typeof SERVICE_AUTH_MISMATCH_CODE
 ) =>
 	fail(status, {
 		formId,
 		error: true as const,
 		message,
 		fieldErrors,
-		...(values ? { values } : {})
+		...(values ? { values } : {}),
+		...(code ? { code } : {})
 	});
 
 const hasControlCharacters = (value: string) =>
@@ -105,7 +113,8 @@ export const actions: Actions = {
 				'login',
 				error instanceof Error ? error.message : 'Sign-in is unavailable.',
 				{},
-				{ username: cleanUsername }
+				{ username: cleanUsername },
+				isServiceAuthMismatch(error) ? SERVICE_AUTH_MISMATCH_CODE : undefined
 			);
 		}
 		cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
@@ -151,7 +160,14 @@ export const actions: Actions = {
 							? { password: msg }
 							: {}
 					: {};
-			return formFail(status, 'setup', msg, mappedFieldErrors, { username: cleanUsername });
+			return formFail(
+				status,
+				'setup',
+				msg,
+				mappedFieldErrors,
+				{ username: cleanUsername },
+				isServiceAuthMismatch(error) ? SERVICE_AUTH_MISMATCH_CODE : undefined
+			);
 		}
 		cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
 		throw redirect(303, '/');

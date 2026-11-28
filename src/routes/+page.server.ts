@@ -6,6 +6,7 @@ import {
   engine,
   engineStatus,
   isPayloadTooLarge,
+  throwEngineUnavailable,
 } from "#lib/server/engine.js";
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
@@ -198,7 +199,7 @@ const distinctGenres = (items: Array<{ genres: string[] }>) => {
 
 export const load: PageServerLoad = async ({ url, locals }) => {
   if (locals?.engineUnavailable) {
-    throw httpError(503, "Bookward's recommendation engine is unavailable.");
+    throwEngineUnavailable(locals.engineUnavailableReason);
   }
   const fallbackBackupStatus: BackupStatus = {
     enabled: false,
@@ -247,8 +248,8 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   let overview: Overview;
   try {
     overview = await overviewRequest;
-  } catch {
-    throw httpError(503, "Bookward's recommendation engine is unavailable.");
+  } catch (error) {
+    throwEngineUnavailable(error);
   }
   const [backupStatus, rawCatalogQuality] = await Promise.all([
     backupStatusRequest,

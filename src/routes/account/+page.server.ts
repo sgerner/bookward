@@ -1,11 +1,11 @@
-import { error as httpError, fail as kitFail, redirect } from '@sveltejs/kit';
+import { fail as kitFail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import {
 	SESSION_COOKIE,
 	sessionCookieDeleteOptions,
 	sessionCookieOptions
 } from '#lib/server/cookies.js';
-import { EngineError, engine } from '#lib/server/engine.js';
+import { EngineError, engine, throwEngineUnavailable } from '#lib/server/engine.js';
 import { formatWaitDuration } from '#lib/lockout-ui.js';
 import {
 	currentClientIp,
@@ -46,7 +46,7 @@ function ownsLocalUsername(username: string | undefined, explicitFlag?: boolean)
 
 export const load: PageServerLoad = async ({ locals, url }) => {
 	if (locals?.engineUnavailable) {
-		throw httpError(503, "Bookward's recommendation engine is unavailable.");
+		throwEngineUnavailable(locals.engineUnavailableReason);
 	}
 	if (!locals.user) throw redirect(303, '/login');
 	let methods: AuthMethods;
@@ -58,7 +58,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		]);
 	} catch (error) {
 		if (error instanceof EngineError && error.status === 401) throw redirect(303, '/login');
-		throw httpError(503, "Bookward's recommendation engine is unavailable.");
+		throwEngineUnavailable(error);
 	}
 	const hasLocalUsername = ownsLocalUsername(
 		locals.user.username,

@@ -75,6 +75,16 @@ def disable_background_loops(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def reset_service_auth_warnings() -> Any:
+    """Ensure service-auth mismatch warning cooldown state never leaks across tests."""
+    from afterword_engine import main
+
+    main._reset_service_auth_warning_state()
+    yield
+    main._reset_service_auth_warning_state()
+
+
+@pytest.fixture(autouse=True)
 def no_real_rate_limit_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     """Skip real Open Library sleeps unless a test installs its own fake clock."""
 
