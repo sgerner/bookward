@@ -1,6 +1,6 @@
 <script lang="ts">
   import { applyAction, deserialize, enhance, type SubmitFunction } from "$app/forms";
-  import { invalidateAll, pushState } from "$app/navigation";
+  import { goto, refreshAll } from "$app/navigation";
   import { page } from "$app/state";
   import { onMount, tick, untrack } from "svelte";
   import { flip } from "svelte/animate";
@@ -807,7 +807,7 @@
     if (typeof window === "undefined") return;
     if (activeView !== "settings" || !catalogAudit.active) return;
     const timer = window.setInterval(() => {
-      void invalidateAll();
+      void refreshAll();
     }, 4000);
     return () => window.clearInterval(timer);
   });
@@ -1254,7 +1254,7 @@
     getDigestReviewRequested: () => data.digestReview.requested,
     getCurrentLocationUrl: () =>
       typeof window !== "undefined" ? new URL(window.location.href) : null,
-    pushUrl: (nextUrl) => pushState(nextUrl, {}),
+    pushUrl: (nextUrl) => void goto(nextUrl, { shallow: true }),
     scrollToTop: () => {
       if (typeof window !== "undefined") {
         window.scrollTo(0, 0);
@@ -2463,7 +2463,7 @@
       const url = new URL(window.location.href);
       url.searchParams.delete("digest");
       url.searchParams.delete("digest_period");
-      pushState(url, {});
+      void goto(url, { shallow: true });
     }
   }
 
@@ -2997,7 +2997,7 @@
       if (closeAfter) {
         announceActionSuccess(`${resultTitle(result)} added to Librarr.`);
         closeLibrarrSearch();
-        await invalidateAll();
+        await refreshAll();
       }
       return true;
     } catch (error) {
@@ -3029,11 +3029,11 @@
     if (failed) {
       librarrSearchMessage = added ? `${added} high-confidence match${added === 1 ? "" : "es"} added.` : "No high-confidence matches were added.";
       librarrSearchError = `${failed} match${failed === 1 ? "" : "es"} could not be added. Review the remaining results and try again.`;
-      if (added) await invalidateAll();
+      if (added) await refreshAll();
     } else if (added) {
       announceActionSuccess(`${added} high-confidence match${added === 1 ? "" : "es"} added to Librarr.`);
       closeLibrarrSearch();
-      await invalidateAll();
+      await refreshAll();
     }
   }
 
@@ -3114,7 +3114,7 @@
                   throw new Error(payloadErrorMessage(payload, "Could not shortlist that book."));
                 }
                 await applyAction(deserialize(await response.text()));
-                await invalidateAll();
+                await refreshAll();
                 change?.commit?.();
                 go("saved");
                 return { id, status: "saved" };
