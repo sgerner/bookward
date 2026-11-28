@@ -90,6 +90,13 @@ from .http_bounds import (
     stream_json_async,
 )
 from .security import safe_error_message, validate_public_url, validate_service_url
+from .opml import (
+    OPML_FILENAME,
+    OPML_MAX_BYTES,
+    OPMLTooLargeError,
+    export_sources_opml,
+    import_opml_sources,
+)
 from .jobs import enqueue_job, worker_loop
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, _vector_dimensions
 from .ranking import normalize_explanation_items, rank_candidates
@@ -4729,6 +4736,215 @@ def add_source(payload: SourceIn):
     return {"id":cursor.lastrowid, "filters": payload.filters.model_dump(), "job_id":job_id}
 
 
+def _split_genre_query_values(values: Sequence[object]) -> list[str]:
+    parts: list[str] = []
+    for raw in values:
+        if not isinstance(raw, str):
+            continue
+        for item in raw.split(","):
+            cleaned = item.strip()
+            if cleaned:
+                parts.append(cleaned)
+    return parts
+
+
+def _parse_opml_filters(
+    *,
+    raw_filters_json: str | None = None,
+    include_values: Sequence[object] = (),
+    exclude_values: Sequence[object] = (),
+) -> dict[str, list[str]]:
+    if raw_filters_json is not None and raw_filters_json.strip():
+        try:
+            decoded = json.loads(raw_filters_json)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(400, "Invalid source filters") from exc
+        if not isinstance(decoded, dict):
+            raise HTTPException(400, "Invalid source filters")
+        try:
+            return SourceFilters.model_validate(decoded).model_dump()
+        except ValidationError as exc:
+            raise HTTPException(400, "Invalid source filters") from exc
+    try:
+        return SourceFilters(
+            include_genres=_split_genre_query_values(include_values),
+            exclude_genres=_split_genre_query_values(exclude_values),
+        ).model_dump()
+    except ValidationError as exc:
+        raise HTTPException(400, "Invalid source filters") from exc
+
+
+_OPML_IMPORT_OPENAPI_EXTRA: dict[str, Any] = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            "multipart/form-data": {
+                "schema": {
+                    "type": "object",
+                    "required": ["file"],
+                    "properties": {
+                        "file": {"type": "string", "format": "binary"},
+                        "lifecycle": {
+                            "type": "string",
+                            "enum": ["permanent", "one_time"],
+                            "default": "permanent",
+                        },
+                        "filters": {"type": "string"},
+                        "include_genres": {"type": "string"},
+                        "exclude_genres": {"type": "string"},
+                    },
+                }
+            },
+            "application/xml": {"schema": {"type": "string"}},
+            "text/xml": {"schema": {"type": "string"}},
+            "text/x-opml": {"schema": {"type": "string"}},
+        },
+    }
+}
+
+
+def _export_sources_opml_response() -> Response:
+    payload = export_sources_opml()
+    return Response(
+        content=payload,
+        media_type="application/xml; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{OPML_FILENAME}"',
+        },
+    )
+
+
+@fenced_async
+async def _import_opml_request(
+    request: Request,
+    *,
+    lifecycle_query: str | None = None,
+    include_genres_query: list[str] | None = None,
+    exclude_genres_query: list[str] | None = None,
+) -> dict[str, Any]:
+    content_type = (request.headers.get("content-type") or "").lower()
+    raw_content_length = request.headers.get("content-length")
+    is_multipart = content_type.startswith("multipart/form-data")
+    if raw_content_length is not None and raw_content_length.strip():
+        try:
+            declared_length = int(raw_content_length.strip())
+        except ValueError as exc:
+            raise HTTPException(400, "Invalid Content-Length header") from exc
+        max_wire_bytes = OPML_MAX_BYTES + (65_536 if is_multipart else 0)
+        if declared_length > max_wire_bytes:
+            raise HTTPException(413, "OPML file is larger than 2 MB")
+
+    if is_multipart:
+        try:
+            form_ctx = request.form(
+                max_files=4,
+                max_fields=16,
+                max_part_size=OPML_MAX_BYTES + 1024,
+            )
+            async with form_ctx as form:
+                part = form.get("file")
+                if part is None:
+                    raise HTTPException(400, "Choose an OPML file to import")
+                if hasattr(part, "read"):
+                    buf = bytearray()
+                    while chunk := await part.read(256 * 1024):  # type: ignore[union-attr]
+                        buf.extend(chunk)
+                        if len(buf) > OPML_MAX_BYTES:
+                            raise HTTPException(413, "OPML file is larger than 2 MB")
+                    content = bytes(buf)
+                elif isinstance(part, str):
+                    content = part.encode("utf-8")
+                    if len(content) > OPML_MAX_BYTES:
+                        raise HTTPException(413, "OPML file is larger than 2 MB")
+                else:
+                    raise HTTPException(400, "Choose an OPML file to import")
+
+                form_lifecycle = form.get("lifecycle")
+                raw_lifecycle = (
+                    form_lifecycle.strip()
+                    if isinstance(form_lifecycle, str) and form_lifecycle.strip()
+                    else (lifecycle_query or "permanent")
+                )
+                raw_filters_field = form.get("filters")
+                raw_filters_json = (
+                    raw_filters_field if isinstance(raw_filters_field, str) else None
+                )
+                include_values: list[object] = [
+                    *form.getlist("include_genres"),
+                    *form.getlist("includeGenres"),
+                    *(include_genres_query or []),
+                ]
+                exclude_values: list[object] = [
+                    *form.getlist("exclude_genres"),
+                    *form.getlist("excludeGenres"),
+                    *(exclude_genres_query or []),
+                ]
+        except HTTPException:
+            raise
+        except Exception as exc:
+            if "413" in str(exc) or "too large" in str(exc).lower():
+                raise HTTPException(413, "OPML file is larger than 2 MB") from exc
+            raise HTTPException(400, "Invalid multipart OPML upload") from exc
+    else:
+        buf = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > OPML_MAX_BYTES:
+                raise HTTPException(413, "OPML file is larger than 2 MB")
+        content = bytes(buf)
+        raw_lifecycle = (lifecycle_query or "permanent").strip()
+        raw_filters_json = None
+        include_values = list(include_genres_query or [])
+        exclude_values = list(exclude_genres_query or [])
+
+    if raw_lifecycle not in {"permanent", "one_time"}:
+        raise HTTPException(400, "Source lifecycle must be 'permanent' or 'one_time'")
+    lifecycle_literal: Literal["permanent", "one_time"] = (
+        "one_time" if raw_lifecycle == "one_time" else "permanent"
+    )
+    filters = _parse_opml_filters(
+        raw_filters_json=raw_filters_json,
+        include_values=include_values,
+        exclude_values=exclude_values,
+    )
+
+    try:
+        return await asyncio.to_thread(
+            import_opml_sources,
+            content,
+            lifecycle=lifecycle_literal,
+            filters=filters,
+            reject_inline_nyt_key=_reject_inline_nyt_key,
+            validate_url=validate_public_url,
+        )
+    except OPMLTooLargeError as exc:
+        raise HTTPException(413, safe_error_message(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, safe_error_message(exc)) from exc
+
+
+@app.get("/api/sources/opml")
+def export_opml_sources():
+    return _export_sources_opml_response()
+
+
+@app.post("/api/sources/opml", openapi_extra=_OPML_IMPORT_OPENAPI_EXTRA)
+async def import_opml(
+    request: Request,
+    lifecycle: str | None = Query(default=None),
+    include_genres: list[str] | None = Query(default=None),
+    exclude_genres: list[str] | None = Query(default=None),
+):
+    return await _import_opml_request(
+        request,
+        lifecycle_query=lifecycle,
+        include_genres_query=include_genres,
+        exclude_genres_query=exclude_genres,
+    )
+
+
 def _is_builtin_demo_source(source) -> bool:
     return source["url"] == "builtin://upcoming" or source["kind"] == "builtin"
 
@@ -5972,6 +6188,8 @@ def api_root():
             "undo": "POST /api/v1/recommendations/{id}/undo",
             "mark_read": "POST /api/v1/recommendations/{id}/read",
             "sources": "GET /api/v1/sources",
+            "sources_opml_export": "GET /api/v1/sources/opml",
+            "sources_opml_import": "POST /api/v1/sources/opml",
             "sync": "POST /api/v1/sync",
         },
     }
@@ -6068,6 +6286,26 @@ async def api_source_preview(payload: SourcePreviewIn):
 @api_v1.post("/sources")
 def api_add_source(payload: SourceIn):
     return add_source(payload)
+
+
+@api_v1.get("/sources/opml")
+def api_export_opml_sources():
+    return export_opml_sources()
+
+
+@api_v1.post("/sources/opml", openapi_extra=_OPML_IMPORT_OPENAPI_EXTRA)
+async def api_import_opml(
+    request: Request,
+    lifecycle: str | None = Query(default=None),
+    include_genres: list[str] | None = Query(default=None),
+    exclude_genres: list[str] | None = Query(default=None),
+):
+    return await import_opml(
+        request,
+        lifecycle=lifecycle,
+        include_genres=include_genres,
+        exclude_genres=exclude_genres,
+    )
 
 
 @api_v1.put("/sources/{source_id}/toggle")
