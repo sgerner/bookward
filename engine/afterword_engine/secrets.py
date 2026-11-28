@@ -48,10 +48,16 @@ def _profile_database_for_key(path: Path) -> Path | None:
 
 def _read_or_create_key_file(path: Path) -> bytes:
     if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if path.parent.name == "profiles":
+            try:
+                path.parent.chmod(0o700)
+            except OSError:
+                pass
         try:
             descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "wb") as handle:
+                os.fchmod(handle.fileno(), 0o600)
                 handle.write(Fernet.generate_key())
         except FileExistsError:
             pass

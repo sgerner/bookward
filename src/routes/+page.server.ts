@@ -1,6 +1,11 @@
-import { error as httpError, fail as kitFail } from "@sveltejs/kit";
+import { error as httpError, fail as kitFail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 import {
+  SESSION_COOKIE,
+  sessionCookieDeleteOptions,
+} from "#lib/server/cookies.js";
+import {
+  EngineError,
   GOODREADS_CSV_LIMIT_MESSAGE,
   GOODREADS_CSV_MAX_BYTES,
   engine,
@@ -196,7 +201,7 @@ const distinctGenres = (items: Array<{ genres: string[] }>) => {
   return [...seen.values()].sort((left, right) => left.localeCompare(right));
 };
 
-export const load: PageServerLoad = async ({ url, locals }) => {
+export const load: PageServerLoad = async ({ url, locals, cookies }) => {
   if (locals?.engineUnavailable) {
     throw httpError(503, "Bookward's recommendation engine is unavailable.");
   }
@@ -247,7 +252,12 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   let overview: Overview;
   try {
     overview = await overviewRequest;
-  } catch {
+  } catch (error) {
+    if (error instanceof EngineError && error.status === 401) {
+      cookies?.delete(SESSION_COOKIE, sessionCookieDeleteOptions(url));
+      const next = `${url.pathname}${url.search}`;
+      throw redirect(303, `/login?next=${encodeURIComponent(next)}`);
+    }
     throw httpError(503, "Bookward's recommendation engine is unavailable.");
   }
   const [backupStatus, rawCatalogQuality] = await Promise.all([

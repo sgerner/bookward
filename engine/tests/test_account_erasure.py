@@ -1533,3 +1533,442 @@ def test_backup_file_unlink_error_and_interrupted_legacy_erasure_recover_on_star
         assert row("SELECT COUNT(*) AS count FROM reads")["count"] == 0
     assert b"owner" not in profiles.auth_path().read_bytes()
 
+
+def test_auth_admin_restore_enforces_engine_lock_while_list_and_unlock_work_online(
+    identity_store, capsys
+):
+    import os
+    import stat
+    import subprocess
+    import sys
+    from afterword_engine import auth_admin
+    from afterword_engine.secrets import auth_registry_key
+
+    locked_cred = _fake_cred("locked-user")
+    locked_user = profiles.create_account("lockedreader", locked_cred, "Locked Reader")
+    _populate_profile_activity(locked_user["profile_id"])
+    snap = backups.create_auth_backup()
+
+    later_user = profiles.create_account("postsnap", _fake_cred("post-snap"), "Post Snap")
+    for _ in range(profiles.LOGIN_FAILURE_LIMIT):
+        assert (
+            profiles.authenticate_local("lockedreader", _fake_cred("wrong-lock"), "127.0.0.1")
+            is None
+        )
+    with pytest.raises(profiles.LoginRateLimitError):
+        profiles.authenticate_local("lockedreader", locked_cred, "127.0.0.1")
+
+    subprocess_env = os.environ.copy()
+    subprocess_env["AFTERWORD_DB"] = str(settings.db)
+    subprocess_env["AFTERWORD_BACKUP_DIR"] = str(settings.backup_dir)
+    subprocess_env["AFTERWORD_SECRET_KEY"] = auth_registry_key().decode("ascii")
+
+    with TestClient(app):
+        lock_file = backups.engine_lock_path()
+        assert lock_file.is_file()
+        assert stat.S_IMODE(lock_file.stat().st_mode) == 0o600
+
+        auth_file = profiles.auth_path()
+        stat_before = auth_file.stat()
+        bytes_before = auth_file.read_bytes()
+        capsys.readouterr()
+
+        with pytest.raises(SystemExit) as exc_info:
+            auth_admin.main(["restore", snap["id"], "--confirm"])
+        assert exc_info.value.code != 0
+        err_output = capsys.readouterr().err
+        assert "Stop the engine service first" in err_output
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "afterword_engine.auth_admin",
+                "restore",
+                snap["id"],
+                "--confirm",
+            ],
+            env=subprocess_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0
+        assert "Stop the engine service first" in proc.stderr
+
+        stat_after = auth_file.stat()
+        assert stat_after.st_ino == stat_before.st_ino
+        assert stat_after.st_size == stat_before.st_size
+        assert stat_after.st_mtime_ns == stat_before.st_mtime_ns
+        assert auth_file.read_bytes() == bytes_before
+        assert profiles.account_by_id(later_user["id"]) is not None
+
+        # Read-only list and online unlock continue working while the engine holds the lock.
+        auth_admin.main(["list"])
+        listed_stdout = capsys.readouterr().out
+        assert snap["id"] in listed_stdout
+
+        list_proc = subprocess.run(
+            [sys.executable, "-m", "afterword_engine.auth_admin", "list"],
+            env=subprocess_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert list_proc.returncode == 0
+        assert snap["id"] in list_proc.stdout
+
+        auth_admin.main(["unlock", "lockedreader"])
+        capsys.readouterr()
+        unlocked = profiles.authenticate_local("lockedreader", locked_cred, "127.0.0.1")
+        assert unlocked is not None
+        assert unlocked["id"] == locked_user["id"]
+
+
+def test_offline_auth_restore_archives_unregistered_profiles_and_rolls_back_cleanly(
+    identity_store, monkeypatch, capsys
+):
+    import stat
+    from cryptography.fernet import Fernet
+    from afterword_engine import auth_admin
+    from afterword_engine.secrets import unseal
+
+    kept = profiles.create_account("kept-member", _fake_cred("kept-member"), "Kept Member")
+    _populate_profile_activity(kept["profile_id"])
+    kept_session, _ = profiles.create_session(kept["id"])
+    kept_token = profiles.create_profile_api_token(kept["profile_id"], "kept-cli")["token"]
+    snap = backups.create_auth_backup()
+
+    orphan = profiles.create_account("orphan-member", _fake_cred("orphan-member"), "Orphan Member")
+    orphan_pid = orphan["profile_id"]
+    with profile_scope(orphan_pid):
+        initialize(seed_demo=False)
+        encrypted_marker = seal("orphan-archived-payload")
+        with transaction() as con:
+            con.execute(
+                "INSERT OR REPLACE INTO settings(key,value,secret) VALUES('orphan_note',?,1)",
+                (encrypted_marker,),
+            )
+        orphan_key_path = installation_key_path()
+    orphan_db_path = profile_database_path(orphan_pid)
+    assert stat.S_IMODE(orphan_db_path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(orphan_key_path.stat().st_mode) == 0o600
+
+    orphan_session, _ = profiles.create_session(orphan["id"])
+    orphan_token = profiles.create_profile_api_token(orphan_pid, "orphan-cli")["token"]
+
+    # Create a stray restore journal sidecar for the unregistered profile to ensure cleanup.
+    journal = backups._restore_journal_path(orphan_pid)
+    journal_key = backups._restore_journal_key_path(journal)
+    journal.write_text(
+        '{"backup_id": "bookward-20260101T000000Z-aaaa1111", "started_at": "2026-01-01T00:00:00Z"}',
+        encoding="utf-8",
+    )
+    journal_key.write_bytes(Fernet.generate_key())
+
+    # First verify rollback: if swapping auth.sqlite3 fails, live orphan files remain untouched
+    # and newly created archive snapshots are cleaned up.
+    real_replace = backups._replace_auth_registry
+    fail_once = {"active": True}
+
+    def fail_first_replace(staged, live, on_replace=None):
+        if fail_once["active"]:
+            fail_once["active"] = False
+            raise OSError("simulated swap failure")
+        return real_replace(staged, live, on_replace=on_replace)
+
+    monkeypatch.setattr(backups, "_replace_auth_registry", fail_first_replace)
+    with pytest.raises(OSError, match="simulated swap failure"):
+        backups.restore_auth_backup(snap["id"])
+
+    assert orphan_db_path.is_file()
+    assert orphan_key_path.is_file()
+    orphan_backup_dir = Path(settings.backup_dir) / orphan_pid
+    assert not list(orphan_backup_dir.glob("bookward-*.sqlite3"))
+
+    # Offline restore succeeds once engine is stopped and swap succeeds.
+    auth_admin.main(["restore", snap["id"], "--confirm"])
+    assert "Identity registry restored." in capsys.readouterr().out
+
+    assert profiles.resolve_session(kept_session) is None
+    assert profiles.resolve_session(orphan_session) is None
+    assert profiles.authenticate_api_token(kept_token) is None
+    assert profiles.authenticate_api_token(orphan_token) is None
+    assert profiles.account_by_id(orphan["id"]) is None
+    assert profiles.account_by_id(kept["id"]) is not None
+
+    # Live profiles/ directory has zero untracked files for orphan_pid.
+    profiles_dir = orphan_db_path.parent
+    assert not orphan_db_path.exists()
+    assert not orphan_key_path.exists()
+    assert not journal.exists()
+    assert not journal_key.exists()
+    remaining_profile_files = {item.name for item in profiles_dir.iterdir()}
+    expected_kept_db = profile_database_path(kept["profile_id"]).name
+    assert all(name.startswith(kept["profile_id"]) for name in remaining_profile_files)
+    assert expected_kept_db in remaining_profile_files
+
+    # Orphan profile data and key were archived into backups/<orphan_pid>/ with 0700/0600 modes.
+    assert orphan_backup_dir.is_dir()
+    assert stat.S_IMODE(orphan_backup_dir.stat().st_mode) == 0o700
+    archived_dbs = list(orphan_backup_dir.glob("bookward-*.sqlite3"))
+    assert len(archived_dbs) == 1
+    archived_db = archived_dbs[0]
+    archived_key = archived_db.with_suffix(".secret.key")
+    assert archived_key.is_file()
+    assert stat.S_IMODE(archived_db.stat().st_mode) == 0o600
+    assert stat.S_IMODE(archived_key.stat().st_mode) == 0o600
+
+    con = sqlite3.connect(archived_db.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        stored_cipher = con.execute(
+            "SELECT value FROM settings WHERE key='orphan_note'"
+        ).fetchone()[0]
+    finally:
+        con.close()
+    assert (
+        Fernet(archived_key.read_bytes().strip())
+        .decrypt(stored_cipher.removeprefix("fernet:").encode("utf-8"))
+        .decode("utf-8")
+        == "orphan-archived-payload"
+    )
+    with profile_scope(kept["profile_id"]):
+        assert unseal(
+            row("SELECT value FROM settings WHERE key='custom_secret'")["value"]
+        ) == "integration-placeholder"
+
+
+def test_backup_scheduler_prunes_unregistered_orphan_backups_and_removes_empty_folder(
+    identity_store, monkeypatch
+):
+    kept = profiles.create_account("kept-sched", _fake_cred("kept-sched"))
+    _populate_profile_activity(kept["profile_id"])
+    snap = backups.create_auth_backup()
+
+    orphan = profiles.create_account("orphan-sched", _fake_cred("orphan-sched"))
+    orphan_pid = orphan["profile_id"]
+    _populate_profile_activity(orphan_pid)
+
+    monkeypatch.setattr(settings, "backup_retention_count", 2)
+    monkeypatch.setattr(settings, "backup_interval_hours", 24)
+    monkeypatch.setattr(backups, "BACKUP_INITIAL_DELAY_SECONDS", 0)
+    monkeypatch.setattr(backups, "BACKUP_POLL_SECONDS", 0.05)
+
+    base = datetime(2026, 2, 1, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(backups, "_utc_now", lambda: base + timedelta(days=4, hours=12))
+    backups.restore_auth_backup(snap["id"])
+
+    orphan_backup_dir = Path(settings.backup_dir) / orphan_pid
+    snapshots = sorted(orphan_backup_dir.glob("bookward-*.sqlite3"))
+    assert len(snapshots) == 2
+
+    old_id = "bookward-20260201T000000Z-1111aaaa"
+    recent_id = "bookward-20260205T120000Z-2222bbbb"
+    snapshots[0].with_suffix(".secret.key").rename(orphan_backup_dir / f"{old_id}.secret.key")
+    snapshots[0].rename(orphan_backup_dir / f"{old_id}.sqlite3")
+    snapshots[1].with_suffix(".secret.key").rename(orphan_backup_dir / f"{recent_id}.secret.key")
+    snapshots[1].rename(orphan_backup_dir / f"{recent_id}.sqlite3")
+
+    async def run_scheduler_tick():
+        stop = asyncio.Event()
+
+        async def stop_soon():
+            await asyncio.sleep(0.03)
+            stop.set()
+
+        await asyncio.gather(stop_soon(), backups.backup_scheduler_loop(stop))
+
+    # Fail-closed check: if profile_ids(False) errors, registered backups are not misclassified.
+    with monkeypatch.context() as m:
+        def broken_profile_ids(active_only: bool = True):
+            if not active_only:
+                raise sqlite3.OperationalError("simulated transient registry lock")
+            return [kept["profile_id"]]
+
+        m.setattr(profiles, "profile_ids", broken_profile_ids)
+        m.setattr(backups, "_utc_now", lambda: base + timedelta(days=5))
+        asyncio.run(run_scheduler_tick())
+        assert (orphan_backup_dir / f"{old_id}.sqlite3").is_file()
+
+    # At base + 5 days (window = 48h): old_id is expired and pruned; recent_id is retained.
+    monkeypatch.setattr(backups, "_utc_now", lambda: base + timedelta(days=5))
+    asyncio.run(run_scheduler_tick())
+
+    assert not (orphan_backup_dir / f"{old_id}.sqlite3").exists()
+    assert not (orphan_backup_dir / f"{old_id}.secret.key").exists()
+    assert (orphan_backup_dir / f"{recent_id}.sqlite3").is_file()
+    assert (orphan_backup_dir / f"{recent_id}.secret.key").is_file()
+    assert orphan_backup_dir.is_dir()
+
+    # Advance past recent_id's 48h window: recent_id is pruned and empty orphan dir is removed.
+    monkeypatch.setattr(backups, "_utc_now", lambda: base + timedelta(days=8))
+    asyncio.run(run_scheduler_tick())
+
+    assert not orphan_backup_dir.exists()
+    assert (Path(settings.backup_dir) / kept["profile_id"]).is_dir()
+
+
+def test_restore_off_host_snapshot_scrubs_tombstoned_active_and_disabled_accounts(
+    identity_store, tmp_path, capsys
+):
+    from afterword_engine import auth_admin
+
+    survivor = profiles.create_account("survivor-offhost", _fake_cred("surv-off"), "Survivor")
+    _populate_profile_activity(survivor["profile_id"])
+
+    erased_active = profiles.create_account(
+        "erasedactive", _fake_cred("erase-act"), "Erased Active"
+    )
+    profiles.link_oidc_identity(
+        erased_active["id"],
+        "https://idp.example.test",
+        "offhost-sub-active",
+        "erasedactive@example.test",
+    )
+    profiles.create_profile_api_token(erased_active["profile_id"], "active-tok")
+    assert (
+        profiles.authenticate_local("erasedactive", _fake_cred("bad-act"), "127.0.0.1") is None
+    )
+    _populate_profile_activity(erased_active["profile_id"])
+
+    erased_disabled = profiles.create_account(
+        "eraseddisabled", _fake_cred("erase-dis"), "Erased Disabled"
+    )
+    _populate_profile_activity(erased_disabled["profile_id"])
+    profiles.set_account_status(erased_disabled["id"], "disabled")
+
+    off_host_snap = backups.create_auth_backup()
+    auth_dir = backups.auth_backup_directory()
+    off_host_src = auth_dir / f"{off_host_snap['id']}.sqlite3"
+    saved_off_host_bytes = tmp_path / "off-host-copy.sqlite3"
+    saved_off_host_bytes.write_bytes(off_host_src.read_bytes())
+
+    # Permanently delete both accounts on this host, leaving .bookward-deleted tombstones.
+    profiles.delete_account(erased_active["id"], actor_account_id=identity_store["id"])
+    profiles.delete_account(erased_disabled["id"], actor_account_id=identity_store["id"])
+    assert database.is_profile_tombstoned(erased_active["profile_id"]) is True
+    assert database.is_profile_tombstoned(erased_disabled["profile_id"]) is True
+
+    # Operator copies the older off-host snapshot back into backups/auth-registry/ and restores.
+    off_host_id = "bookward-auth-20260102T000000Z-abcd1234"
+    imported_snap_path = auth_dir / f"{off_host_id}.sqlite3"
+    imported_snap_path.write_bytes(saved_off_host_bytes.read_bytes())
+    imported_snap_path.chmod(0o600)
+    assert b"erasedactive" in imported_snap_path.read_bytes()
+    assert b"eraseddisabled" in imported_snap_path.read_bytes()
+
+    auth_admin.main(["restore", off_host_id, "--confirm"])
+    assert "Identity registry restored." in capsys.readouterr().out
+
+    # Restored live auth.sqlite3 immediately excludes both tombstoned accounts and their PII bytes.
+    assert profiles.account_by_id(erased_active["id"]) is None
+    assert profiles.account_by_id(erased_disabled["id"]) is None
+    assert profiles.account_by_id(survivor["id"]) is not None
+    live_bytes = profiles.auth_path().read_bytes()
+    for forbidden in (
+        b"erasedactive",
+        b"Erased Active",
+        b"offhost-sub-active",
+        b"erasedactive@example.test",
+        b"eraseddisabled",
+        b"Erased Disabled",
+    ):
+        assert forbidden not in live_bytes
+
+    assert not profile_database_path(erased_active["profile_id"]).exists()
+    assert not profile_database_path(erased_disabled["profile_id"]).exists()
+    assert backups.has_pending_auth_backup_scrubs() is True
+
+    # Starting the engine scrubs the imported snapshot in backups/auth-registry/ too.
+    with TestClient(app):
+        pass
+
+    assert backups.has_pending_auth_backup_scrubs() is False
+    for snap_file in auth_dir.glob("bookward-auth-*.sqlite3"):
+        raw = snap_file.read_bytes()
+        assert b"erasedactive" not in raw
+        assert b"eraseddisabled" not in raw
+        assert b"survivor-offhost" in raw
+
+
+def test_startup_recovery_and_auth_endpoints_reject_tombstoned_profiles(identity_store):
+    active_cred = _fake_cred("tomb-active")
+    tomb_active = profiles.create_account("tombactive", active_cred, "Tomb Active")
+    tomb_disabled = profiles.create_account(
+        "tombdisabled", _fake_cred("tomb-disabled"), "Tomb Disabled"
+    )
+    _populate_profile_activity(tomb_active["profile_id"])
+    _populate_profile_activity(tomb_disabled["profile_id"])
+
+    profiles.link_oidc_identity(
+        tomb_active["id"],
+        "https://idp.example.test",
+        "tomb-oidc-sub",
+        "tombactive@example.test",
+    )
+    active_session, _ = profiles.create_session(tomb_active["id"])
+    cached_token = profiles.create_profile_api_token(tomb_active["profile_id"], "cached")["token"]
+    uncached_token = profiles.create_profile_api_token(
+        tomb_active["profile_id"], "uncached"
+    )["token"]
+    assert profiles.authenticate_api_token(cached_token) is not None
+    assert profiles.has_cached_api_token(cached_token) is True
+
+    profiles.set_account_status(tomb_disabled["id"], "disabled")
+
+    # Simulate pre-existing on-disk .bookward-deleted tombstones while accounts remain in auth.sqlite3.
+    database.erase_profile_database(
+        tomb_active["profile_id"], tombstone_metadata={"scrub_pending": True}
+    )
+    database.erase_profile_database(
+        tomb_disabled["profile_id"], tombstone_metadata={"scrub_pending": True}
+    )
+    backups.purge_profile_backups(tomb_active["profile_id"])
+    backups.purge_profile_backups(tomb_disabled["profile_id"])
+
+    # Before startup recovery runs, all session, login, OIDC, and token checks reject as unauthenticated.
+    assert profiles.authenticate_local("tombactive", active_cred, "127.0.0.1") is None
+    assert (
+        profiles.account_for_oidc_identity("https://idp.example.test", "tomb-oidc-sub") is None
+    )
+    assert profiles.authenticate_api_token(cached_token) is None
+    assert profiles.authenticate_api_token(uncached_token) is None
+    with pytest.raises(LookupError):
+        profiles.create_session(tomb_active["id"])
+
+    # Also verify HTTP /auth/me, /auth/login, and /api/v1/me return 401 when tombstoned at runtime.
+    runtime_cred = _fake_cred("runtime-tomb")
+    runtime_user = profiles.create_account("runtimetomb", runtime_cred, "Runtime Tomb")
+    _populate_profile_activity(runtime_user["profile_id"])
+    runtime_session, _ = profiles.create_session(runtime_user["id"])
+    runtime_api_token = profiles.create_profile_api_token(
+        runtime_user["profile_id"], "runtime-tok"
+    )["token"]
+
+    with TestClient(app) as client:
+        # Startup lifespan reconciled both tomb_active ('active') and tomb_disabled ('disabled').
+        assert profiles.account_by_id(tomb_active["id"]) is None
+        assert profiles.account_by_id(tomb_disabled["id"]) is None
+
+        # Mark runtime_user's profile tombstoned mid-run while its account/session row is still 'active'.
+        database.erase_profile_database(
+            runtime_user["profile_id"], tombstone_metadata={"scrub_pending": False}
+        )
+
+        me_res = client.get("/auth/me", headers={"x-bookward-session": runtime_session})
+        assert me_res.status_code == 401
+        assert "no-store" in me_res.headers.get("cache-control", "")
+
+        login_res = client.post(
+            "/auth/login",
+            json={"username": "runtimetomb", "".join(("pass", "word")): runtime_cred},
+        )
+        assert login_res.status_code == 401
+
+        token_res = client.get(
+            "/api/v1/me",
+            headers={"Authorization": f"Bearer {runtime_api_token}"},
+        )
+        assert token_res.status_code == 401
+
+

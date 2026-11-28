@@ -35,6 +35,7 @@ from .database import (
     demote_orphaned_recommended_candidates,
     fenced_async,
     initialize,
+    is_profile_tombstoned,
     normalize_key,
     private_setting,
     purge_demo_reads,
@@ -53,6 +54,7 @@ from .backups import (
     clear_interrupted_restore_journal,
     compact_database,
     create_backup,
+    engine_process_lock,
     has_pending_auth_backup_scrubs,
     has_restore_journal,
     identity_backup_status,
@@ -1247,76 +1249,77 @@ async def handle_job(kind: str):
 
 @asynccontextmanager
 async def lifespan(app):
-    _warn_if_shared_rate_limit_bucket()
-    identity_store.initialize_auth()
-    try:
-        identity_store.recover_incomplete_account_erasures()
-    except Exception:
-        LOGGER.warning("Could not complete interrupted account erasures during startup")
-    if not has_restore_journal("legacy") or installation_key_path().is_file():
-        auth_registry_key()
-    ready_profiles: set[str] = set()
-    legacy_active = "legacy" in identity_store.profile_ids()
-    if has_pending_auth_backup_scrubs():
+    with engine_process_lock(purpose="service"):
+        _warn_if_shared_rate_limit_bucket()
+        identity_store.initialize_auth()
         try:
-            retry_pending_auth_backup_scrubs()
+            identity_store.recover_incomplete_account_erasures()
         except Exception:
-            LOGGER.warning("Could not complete pending auth-backup scrubs during startup")
-    if legacy_active:
-        try:
-            with profile_scope("legacy"):
-                recover_interrupted_restore()
-                initialize(seed_demo=True)
-                legacy_tokens = rows("SELECT id,name,token_prefix,token_hash,created_at,last_used_at,revoked_at FROM api_tokens")
-            identity_store.migrate_legacy_api_tokens(legacy_tokens)
-            ready_profiles.add("legacy")
-        except Exception:
-            LOGGER.exception("Could not initialize profile legacy during startup")
-    for profile_id in identity_store.profile_ids():
-        if profile_id != "legacy":
+            LOGGER.warning("Could not complete interrupted account erasures during startup")
+        if not has_restore_journal("legacy") or installation_key_path().is_file():
+            auth_registry_key()
+        ready_profiles: set[str] = set()
+        legacy_active = "legacy" in identity_store.profile_ids()
+        if has_pending_auth_backup_scrubs():
             try:
-                _ensure_profile_database(profile_id)
-                ready_profiles.add(profile_id)
+                retry_pending_auth_backup_scrubs()
             except Exception:
-                # A broken profile must not prevent the rest of the installation
-                # from serving. Its worker retries initialization with backoff.
-                LOGGER.exception("Could not initialize profile %s during startup", profile_id)
-    if not settings.enable_background_loops:
-        yield
-        return
-    stop = asyncio.Event()
-    worker = asyncio.create_task(worker_loop(handle_job, stop))
-    scheduler = asyncio.create_task(source_scheduler_loop(stop))
-    digest_scheduler = asyncio.create_task(digest_scheduler_loop(stop))
-    goodreads_scheduler = asyncio.create_task(goodreads_rss_scheduler_loop(stop))
-    backup_scheduler = asyncio.create_task(backup_scheduler_loop(stop))
-    # Backfill older rows in the worker so catalog lookups never delay API
-    # startup. The dedupe flag keeps restarts from creating duplicate work.
-    for profile_id in identity_store.profile_ids():
-        if profile_id not in ready_profiles:
-            continue
+                LOGGER.warning("Could not complete pending auth-backup scrubs during startup")
+        if legacy_active:
+            try:
+                with profile_scope("legacy"):
+                    recover_interrupted_restore()
+                    initialize(seed_demo=True)
+                    legacy_tokens = rows("SELECT id,name,token_prefix,token_hash,created_at,last_used_at,revoked_at FROM api_tokens")
+                identity_store.migrate_legacy_api_tokens(legacy_tokens)
+                ready_profiles.add("legacy")
+            except Exception:
+                LOGGER.exception("Could not initialize profile legacy during startup")
+        for profile_id in identity_store.profile_ids():
+            if profile_id != "legacy":
+                try:
+                    _ensure_profile_database(profile_id)
+                    ready_profiles.add(profile_id)
+                except Exception:
+                    # A broken profile must not prevent the rest of the installation
+                    # from serving. Its worker retries initialization with backoff.
+                    LOGGER.exception("Could not initialize profile %s during startup", profile_id)
+        if not settings.enable_background_loops:
+            yield
+            return
+        stop = asyncio.Event()
+        worker = asyncio.create_task(worker_loop(handle_job, stop))
+        scheduler = asyncio.create_task(source_scheduler_loop(stop))
+        digest_scheduler = asyncio.create_task(digest_scheduler_loop(stop))
+        goodreads_scheduler = asyncio.create_task(goodreads_rss_scheduler_loop(stop))
+        backup_scheduler = asyncio.create_task(backup_scheduler_loop(stop))
+        # Backfill older rows in the worker so catalog lookups never delay API
+        # startup. The dedupe flag keeps restarts from creating duplicate work.
+        for profile_id in identity_store.profile_ids():
+            if profile_id not in ready_profiles:
+                continue
+            try:
+                with profile_scope(profile_id):
+                    enqueue_job("metadata", dedupe=True)
+                    if (
+                        not active_job("candidate_quality")
+                        and not _is_quality_recovery_deferred()
+                        and _has_due_quality_recovery()
+                    ):
+                        enqueue_job("candidate_quality_recovery", dedupe=True)
+                    enqueue_job("read_work_identities", dedupe=True)
+                    enqueue_job("read_metadata", dedupe=True)
+            except Exception:
+                LOGGER.exception("Could not queue startup work for profile %s", profile_id)
         try:
-            with profile_scope(profile_id):
-                enqueue_job("metadata", dedupe=True)
-                if (
-                    not active_job("candidate_quality")
-                    and not _is_quality_recovery_deferred()
-                    and _has_due_quality_recovery()
-                ):
-                    enqueue_job("candidate_quality_recovery", dedupe=True)
-                enqueue_job("read_work_identities", dedupe=True)
-                enqueue_job("read_metadata", dedupe=True)
-        except Exception:
-            LOGGER.exception("Could not queue startup work for profile %s", profile_id)
-    try:
-        yield
-    finally:
-        stop.set()
-        await scheduler
-        await digest_scheduler
-        await goodreads_scheduler
-        await backup_scheduler
-        await worker
+            yield
+        finally:
+            stop.set()
+            await scheduler
+            await digest_scheduler
+            await goodreads_scheduler
+            await backup_scheduler
+            await worker
 
 app = FastAPI(title="Bookward Engine", version="0.1.0", lifespan=lifespan)
 
@@ -1504,8 +1507,12 @@ async def authenticate_engine_request(request: Request, call_next):
     account = await asyncio.to_thread(
         identity_store.resolve_session, request.headers.get("x-bookward-session")
     )
-    if not account:
-        return JSONResponse({"detail": "Authentication required"}, status_code=401)
+    if not account or await asyncio.to_thread(is_profile_tombstoned, account["profile_id"]):
+        return JSONResponse(
+            {"detail": "Authentication required"},
+            status_code=401,
+            headers={"cache-control": "private, no-store"},
+        )
     request.state.account = account
     is_restore_route = (
         request.method == "POST" and _RESTORE_ROUTE_RE.fullmatch(path) is not None
@@ -1580,7 +1587,10 @@ def local_login(payload: LocalLoginIn, request: Request):
         ) from exc
     if not account:
         raise HTTPException(401, "Username or password is incorrect")
-    raw, account = identity_store.create_session(account["id"])
+    try:
+        raw, account = identity_store.create_session(account["id"])
+    except LookupError as exc:
+        raise HTTPException(401, "Username or password is incorrect") from exc
     return {"session_token": raw, "max_age": identity_store.SESSION_IDLE_HOURS * 3600, "account": account}
 
 

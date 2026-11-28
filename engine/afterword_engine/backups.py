@@ -1,6 +1,8 @@
 """Private, WAL-safe SQLite backups and guarded in-place recovery."""
 
 import asyncio
+import errno
+import fcntl
 import hashlib
 import json
 import logging
@@ -8,6 +10,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 import threading
 import uuid
@@ -15,6 +18,7 @@ import weakref
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 from cryptography.fernet import Fernet, InvalidToken
 
 from .config import settings
@@ -22,12 +26,19 @@ from .database import (
     MIGRATIONS,
     RESTORE_EPOCH_KEY,
     TOMBSTONE_SUFFIX,
+    _DATABASE_LOCKS,
+    _DATABASE_LOCKS_GUARD,
+    _DATABASE_SETUP_LOCKS,
     _LockedConnection,
+    _fsync_directory_if_present,
+    _is_tombstoned_on_disk,
     _restrict_database_files,
     connect,
     database_lock,
+    erase_profile_database,
     is_database_deleted,
     read_restore_epoch,
+    read_tombstone_marker,
     record_restore_epoch,
     recorded_restore_epoch,
     transaction,
@@ -107,6 +118,87 @@ class BackupError(ValueError):
     """A backup or restore could not be completed safely."""
 
 
+ENGINE_RUNNING_RESTORE_ERROR = (
+    "The Bookward engine is currently running. Stop the engine service first "
+    "(for example: docker compose stop engine) before restoring the identity registry."
+)
+ENGINE_ALREADY_RUNNING_ERROR = (
+    "Another Bookward engine process or offline restore is already using this data directory."
+)
+
+
+def engine_lock_path() -> Path:
+    database = Path(settings.db)
+    return database.with_name(f".{database.name}.lock")
+
+
+@contextmanager
+def engine_process_lock(
+    *, purpose: Literal["service", "restore"] = "service"
+):
+    """Hold an exclusive OS advisory lock across the engine lifetime or offline restore."""
+
+    lock_path = engine_lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    busy_message = (
+        ENGINE_RUNNING_RESTORE_ERROR
+        if purpose == "restore"
+        else ENGINE_ALREADY_RUNNING_ERROR
+    )
+    fd: int | None = None
+    for _ in range(3):
+        if lock_path.is_symlink():
+            raise BackupError("The Bookward engine lockfile path is invalid.")
+        try:
+            candidate_fd = os.open(lock_path, open_flags, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise BackupError("The Bookward engine lockfile path is invalid.") from exc
+            raise
+        try:
+            fd_stat = os.fstat(candidate_fd)
+            if not stat.S_ISREG(fd_stat.st_mode):
+                raise BackupError("The Bookward engine lockfile path is invalid.")
+            try:
+                fcntl.flock(candidate_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}:
+                    raise BackupError(busy_message) from exc
+                raise
+            try:
+                path_stat = os.lstat(lock_path)
+            except FileNotFoundError:
+                fcntl.flock(candidate_fd, fcntl.LOCK_UN)
+                os.close(candidate_fd)
+                continue
+            if not stat.S_ISREG(path_stat.st_mode):
+                fcntl.flock(candidate_fd, fcntl.LOCK_UN)
+                raise BackupError("The Bookward engine lockfile path is invalid.")
+            if (fd_stat.st_dev, fd_stat.st_ino) != (
+                path_stat.st_dev,
+                path_stat.st_ino,
+            ):
+                fcntl.flock(candidate_fd, fcntl.LOCK_UN)
+                os.close(candidate_fd)
+                continue
+            os.fchmod(candidate_fd, 0o600)
+            fd = candidate_fd
+            break
+        except Exception:
+            os.close(candidate_fd)
+            raise
+    if fd is None:
+        raise BackupError("Could not acquire the Bookward engine lockfile.")
+    try:
+        yield lock_path
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 class _ProfileBackupLock:
     """Serialize backup, restore, and retention pruning for one profile DB.
 
@@ -172,17 +264,19 @@ def has_restore_journal(profile_id: str | None = None) -> bool:
     return _has_restore_journal(_restore_journal_path(profile_id))
 
 
-def backup_directory() -> Path:
+def _backup_root_directory() -> Path:
     configured = str(settings.backup_dir or "").strip()
-    base = Path(configured) if configured else Path(settings.db).parent / "backups"
+    return Path(configured) if configured else Path(settings.db).parent / "backups"
+
+
+def backup_directory() -> Path:
+    base = _backup_root_directory()
     profile_id = current_profile_id() or "legacy"
     return base if profile_id == "legacy" else base / profile_id
 
 
 def auth_backup_directory() -> Path:
-    configured = str(settings.backup_dir or "").strip()
-    base = Path(configured) if configured else Path(settings.db).parent / "backups"
-    return base / "auth-registry"
+    return _backup_root_directory() / "auth-registry"
 
 
 def backup_interval_hours() -> int:
@@ -721,9 +815,15 @@ def pending_auth_backup_scrub_account_ids() -> set[str]:
 
 
 def record_pending_auth_backup_scrub(
-    account_id: str, profile_id: str, normalized_username: str
+    account_id: str,
+    profile_id: str,
+    normalized_username: str = "",
+    *,
+    username_sha256: str = "",
 ) -> str:
-    username_sha256 = _sha256_hex(normalized_username)
+    resolved_hash = username_sha256 or (
+        _sha256_hex(normalized_username) if normalized_username else ""
+    )
     with _AUTH_BACKUP_LOCK:
         entries = [
             item
@@ -734,7 +834,7 @@ def record_pending_auth_backup_scrub(
             {
                 "account_id": account_id,
                 "profile_id": profile_id,
-                "username_sha256": username_sha256,
+                "username_sha256": resolved_hash,
             }
         )
         _save_pending_auth_backup_scrubs_unlocked(entries)
@@ -743,9 +843,9 @@ def record_pending_auth_backup_scrub(
                 profile_id,
                 scrub_pending=True,
                 account_id=account_id,
-                username_sha256=username_sha256,
+                username_sha256=resolved_hash,
             )
-    return username_sha256
+    return resolved_hash
 
 
 def complete_auth_backup_scrub(
@@ -903,6 +1003,172 @@ def _create_auth_backup_unlocked(*, prune: bool = True) -> dict:
             source.close()
 
 
+def _register_auth_scrub_functions(con: sqlite3.Connection) -> None:
+    con.create_function("sha256_hex", 1, _sha256_hex, deterministic=True)
+    con.create_function(
+        "lockout_username_sha256",
+        1,
+        _lockout_notice_username_sha256,
+        deterministic=True,
+    )
+
+
+def _scrub_account_rows_in_connection(
+    con: sqlite3.Connection,
+    *,
+    account_id: str = "",
+    profile_id: str = "",
+    normalized_username: str = "",
+    username_sha256: str = "",
+    tables: set[str] | None = None,
+) -> int:
+    target_hash = username_sha256 or (
+        _sha256_hex(normalized_username) if normalized_username else ""
+    )
+    resolved_tables = (
+        tables
+        if tables is not None
+        else {
+            item[0]
+            for item in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+    )
+    changed = 0
+    if "login_attempts" in resolved_tables:
+        if normalized_username:
+            changed += max(
+                0,
+                con.execute(
+                    "DELETE FROM login_attempts WHERE normalized_username=?",
+                    (normalized_username,),
+                ).rowcount,
+            )
+        elif target_hash:
+            changed += max(
+                0,
+                con.execute(
+                    "DELETE FROM login_attempts WHERE sha256_hex(normalized_username)=?",
+                    (target_hash,),
+                ).rowcount,
+            )
+    if account_id:
+        if "oidc_identities" in resolved_tables:
+            changed += max(
+                0,
+                con.execute(
+                    "DELETE FROM oidc_identities WHERE account_id=?",
+                    (account_id,),
+                ).rowcount,
+            )
+        if "auth_sessions" in resolved_tables:
+            changed += max(
+                0,
+                con.execute(
+                    "DELETE FROM auth_sessions WHERE account_id=?",
+                    (account_id,),
+                ).rowcount,
+            )
+        if "auth_transactions" in resolved_tables:
+            changed += max(
+                0,
+                con.execute(
+                    "DELETE FROM auth_transactions WHERE account_id=?",
+                    (account_id,),
+                ).rowcount,
+            )
+        if "accounts" in resolved_tables:
+            changed += max(
+                0,
+                con.execute(
+                    "DELETE FROM accounts WHERE id=?",
+                    (account_id,),
+                ).rowcount,
+            )
+    if "auth_meta" in resolved_tables:
+        if account_id:
+            changed += max(
+                0,
+                con.execute(
+                    "DELETE FROM auth_meta WHERE key=?",
+                    (f"erasure_pending:{account_id}",),
+                ).rowcount,
+            )
+        if normalized_username:
+            notice_prefix = (
+                f"lockout_notice:{len(normalized_username)}:{normalized_username}:"
+            )
+            notice_end = (
+                f"lockout_notice:{len(normalized_username)}:{normalized_username};"
+            )
+            changed += max(
+                0,
+                con.execute(
+                    "DELETE FROM auth_meta WHERE key>=? AND key<?",
+                    (notice_prefix, notice_end),
+                ).rowcount,
+            )
+        elif target_hash:
+            changed += max(
+                0,
+                con.execute(
+                    "DELETE FROM auth_meta WHERE key>='lockout_notice:' AND key<'lockout_notice;' "
+                    "AND lockout_username_sha256(key)=?",
+                    (target_hash,),
+                ).rowcount,
+            )
+    if profile_id and "api_tokens" in resolved_tables:
+        changed += max(
+            0,
+            con.execute(
+                "DELETE FROM api_tokens WHERE profile_id=?",
+                (profile_id,),
+            ).rowcount,
+        )
+    if profile_id and "profiles" in resolved_tables:
+        if profile_id != "legacy":
+            has_other_account = (
+                "accounts" in resolved_tables
+                and con.execute(
+                    "SELECT 1 FROM accounts WHERE profile_id=? LIMIT 1",
+                    (profile_id,),
+                ).fetchone()
+                is not None
+            )
+            if not has_other_account:
+                changed += max(
+                    0,
+                    con.execute(
+                        "DELETE FROM profiles WHERE id=?",
+                        (profile_id,),
+                    ).rowcount,
+                )
+        else:
+            has_legacy_account = (
+                "accounts" in resolved_tables
+                and con.execute(
+                    "SELECT 1 FROM accounts WHERE profile_id='legacy' LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+            if not has_legacy_account:
+                row_state = con.execute(
+                    "SELECT status,display_name FROM profiles WHERE id='legacy'"
+                ).fetchone()
+                if row_state and (
+                    row_state[0] != "disabled"
+                    or row_state[1] != "My profile"
+                ):
+                    changed += max(
+                        0,
+                        con.execute(
+                            "UPDATE profiles SET status='disabled',display_name='My profile' WHERE id='legacy'"
+                        ).rowcount,
+                    )
+    return changed
+
+
 def scrub_account_from_auth_backups(
     account_id: str,
     profile_id: str,
@@ -949,13 +1215,7 @@ def scrub_account_from_auth_backups(
                 os.chmod(staged, 0o600)
 
                 con = sqlite3.connect(staged, timeout=30)
-                con.create_function("sha256_hex", 1, _sha256_hex, deterministic=True)
-                con.create_function(
-                    "lockout_username_sha256",
-                    1,
-                    _lockout_notice_username_sha256,
-                    deterministic=True,
-                )
+                _register_auth_scrub_functions(con)
                 con.execute("PRAGMA foreign_keys=ON")
                 con.execute("PRAGMA busy_timeout=5000")
                 con.execute("PRAGMA secure_delete=ON")
@@ -965,136 +1225,15 @@ def scrub_account_from_auth_backups(
                         "SELECT name FROM sqlite_master WHERE type='table'"
                     )
                 }
-                changed = 0
                 con.execute("BEGIN IMMEDIATE")
-                if "login_attempts" in tables:
-                    if normalized_username:
-                        changed += max(
-                            0,
-                            con.execute(
-                                "DELETE FROM login_attempts WHERE normalized_username=?",
-                                (normalized_username,),
-                            ).rowcount,
-                        )
-                    elif target_hash:
-                        changed += max(
-                            0,
-                            con.execute(
-                                "DELETE FROM login_attempts WHERE sha256_hex(normalized_username)=?",
-                                (target_hash,),
-                            ).rowcount,
-                        )
-                if "oidc_identities" in tables:
-                    changed += max(
-                        0,
-                        con.execute(
-                            "DELETE FROM oidc_identities WHERE account_id=?",
-                            (account_id,),
-                        ).rowcount,
-                    )
-                if "auth_sessions" in tables:
-                    changed += max(
-                        0,
-                        con.execute(
-                            "DELETE FROM auth_sessions WHERE account_id=?",
-                            (account_id,),
-                        ).rowcount,
-                    )
-                if "auth_transactions" in tables:
-                    changed += max(
-                        0,
-                        con.execute(
-                            "DELETE FROM auth_transactions WHERE account_id=?",
-                            (account_id,),
-                        ).rowcount,
-                    )
-                if "accounts" in tables:
-                    changed += max(
-                        0,
-                        con.execute(
-                            "DELETE FROM accounts WHERE id=?",
-                            (account_id,),
-                        ).rowcount,
-                    )
-                if "auth_meta" in tables:
-                    changed += max(
-                        0,
-                        con.execute(
-                            "DELETE FROM auth_meta WHERE key=?",
-                            (f"erasure_pending:{account_id}",),
-                        ).rowcount,
-                    )
-                    if normalized_username:
-                        notice_prefix = (
-                            f"lockout_notice:{len(normalized_username)}:{normalized_username}:"
-                        )
-                        notice_end = (
-                            f"lockout_notice:{len(normalized_username)}:{normalized_username};"
-                        )
-                        changed += max(
-                            0,
-                            con.execute(
-                                "DELETE FROM auth_meta WHERE key>=? AND key<?",
-                                (notice_prefix, notice_end),
-                            ).rowcount,
-                        )
-                    elif target_hash:
-                        changed += max(
-                            0,
-                            con.execute(
-                                "DELETE FROM auth_meta WHERE key>='lockout_notice:' AND key<'lockout_notice;' "
-                                "AND lockout_username_sha256(key)=?",
-                                (target_hash,),
-                            ).rowcount,
-                        )
-                if "api_tokens" in tables:
-                    changed += max(
-                        0,
-                        con.execute(
-                            "DELETE FROM api_tokens WHERE profile_id=?",
-                            (profile_id,),
-                        ).rowcount,
-                    )
-                if "profiles" in tables:
-                    if profile_id != "legacy":
-                        has_other_account = (
-                            "accounts" in tables
-                            and con.execute(
-                                "SELECT 1 FROM accounts WHERE profile_id=? LIMIT 1",
-                                (profile_id,),
-                            ).fetchone()
-                            is not None
-                        )
-                        if not has_other_account:
-                            changed += max(
-                                0,
-                                con.execute(
-                                    "DELETE FROM profiles WHERE id=?",
-                                    (profile_id,),
-                                ).rowcount,
-                            )
-                    else:
-                        has_legacy_account = (
-                            "accounts" in tables
-                            and con.execute(
-                                "SELECT 1 FROM accounts WHERE profile_id='legacy' LIMIT 1"
-                            ).fetchone()
-                            is not None
-                        )
-                        if not has_legacy_account:
-                            row_state = con.execute(
-                                "SELECT status,display_name FROM profiles WHERE id='legacy'"
-                            ).fetchone()
-                            if row_state and (
-                                row_state[0] != "disabled"
-                                or row_state[1] != "My profile"
-                            ):
-                                changed += max(
-                                    0,
-                                    con.execute(
-                                        "UPDATE profiles SET status='disabled',display_name='My profile' WHERE id='legacy'"
-                                    ).rowcount,
-                                )
+                changed = _scrub_account_rows_in_connection(
+                    con,
+                    account_id=account_id,
+                    profile_id=profile_id,
+                    normalized_username=normalized_username,
+                    username_sha256=target_hash,
+                    tables=tables,
+                )
                 con.commit()
                 con.close()
                 con = None
@@ -1211,13 +1350,246 @@ def _replace_auth_registry(staged: Path, live: Path, on_replace=None) -> None:
         os.close(directory_fd)
 
 
+def _scrub_tombstoned_entries_from_staged_auth(
+    staged: Path,
+) -> tuple[list[dict[str, str]], set[str]]:
+    pending_by_account = {
+        item["account_id"]: item
+        for item in _load_pending_auth_backup_scrubs_unlocked()
+    }
+    scrubbed_entries: list[dict[str, str]] = []
+    changed = 0
+    con = sqlite3.connect(staged, timeout=30)
+    try:
+        _register_auth_scrub_functions(con)
+        con.execute("PRAGMA foreign_keys=ON")
+        con.execute("PRAGMA busy_timeout=5000")
+        con.execute("PRAGMA secure_delete=ON")
+        tables = {
+            item[0]
+            for item in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        con.execute("BEGIN IMMEDIATE")
+        staged_pending_ids: set[str] = set()
+        if "auth_meta" in tables:
+            for (meta_key,) in con.execute(
+                "SELECT key FROM auth_meta WHERE key LIKE 'erasure_pending:%'"
+            ):
+                acct_id = str(meta_key).removeprefix("erasure_pending:").strip()
+                if acct_id:
+                    staged_pending_ids.add(acct_id)
+
+        handled_profiles: set[str] = set()
+        if "accounts" in tables:
+            account_rows = [
+                (str(r[0]), str(r[1]), str(r[2] or ""))
+                for r in con.execute(
+                    "SELECT id, profile_id, normalized_username FROM accounts"
+                )
+            ]
+            for acct_id, prof_id, norm_user in account_rows:
+                tombstoned = (
+                    prof_id != "legacy"
+                    and _is_tombstoned_on_disk(profile_database_path(prof_id))
+                )
+                if (
+                    not tombstoned
+                    and acct_id not in pending_by_account
+                    and acct_id not in staged_pending_ids
+                ):
+                    continue
+                pending_info = pending_by_account.get(acct_id, {})
+                marker = read_tombstone_marker(prof_id) or {}
+                uhash = (
+                    (_sha256_hex(norm_user) if norm_user else "")
+                    or str(pending_info.get("username_sha256") or "").strip()
+                    or str(marker.get("username_sha256") or "").strip()
+                )
+                changed += _scrub_account_rows_in_connection(
+                    con,
+                    account_id=acct_id,
+                    profile_id=prof_id,
+                    normalized_username=norm_user,
+                    username_sha256=uhash,
+                    tables=tables,
+                )
+                handled_profiles.add(prof_id)
+                scrubbed_entries.append(
+                    {
+                        "account_id": acct_id,
+                        "profile_id": prof_id,
+                        "normalized_username": norm_user,
+                        "username_sha256": uhash,
+                    }
+                )
+
+        if "profiles" in tables:
+            orphan_prof_ids = [
+                str(r[0])
+                for r in con.execute("SELECT id FROM profiles WHERE id!='legacy'")
+                if str(r[0]) not in handled_profiles
+            ]
+            for prof_id in orphan_prof_ids:
+                if not _is_tombstoned_on_disk(profile_database_path(prof_id)):
+                    continue
+                marker = read_tombstone_marker(prof_id) or {}
+                marker_acct = str(marker.get("account_id") or "").strip()
+                marker_hash = str(marker.get("username_sha256") or "").strip()
+                changed += _scrub_account_rows_in_connection(
+                    con,
+                    account_id=marker_acct,
+                    profile_id=prof_id,
+                    normalized_username="",
+                    username_sha256=marker_hash,
+                    tables=tables,
+                )
+                scrubbed_entries.append(
+                    {
+                        "account_id": marker_acct,
+                        "profile_id": prof_id,
+                        "normalized_username": "",
+                        "username_sha256": marker_hash,
+                    }
+                )
+
+        restored_profile_ids = {
+            str(r[0]) for r in con.execute("SELECT id FROM profiles")
+        }
+        con.commit()
+    finally:
+        con.close()
+
+    if changed > 0:
+        vacuum_con = sqlite3.connect(staged, timeout=30, isolation_level=None)
+        try:
+            vacuum_con.execute("PRAGMA busy_timeout=5000")
+            vacuum_con.execute("VACUUM")
+            vacuum_con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        finally:
+            vacuum_con.close()
+    return scrubbed_entries, restored_profile_ids
+
+
+def _profile_id_from_profiles_entry(name: str) -> str | None:
+    for suffix in (
+        ".sqlite3.secret.key",
+        ".sqlite3-wal",
+        ".sqlite3-shm",
+        ".sqlite3-journal",
+        ".sqlite3",
+    ):
+        if name.endswith(suffix):
+            candidate = name.removesuffix(suffix)
+            return candidate if re.fullmatch(r"[0-9a-f]{32}", candidate) else None
+    for suffix in (f"{RESTORE_JOURNAL_NAME}.key", RESTORE_JOURNAL_NAME):
+        if name.startswith(".") and name.endswith(suffix):
+            candidate = name[1:].removesuffix(suffix)
+            return candidate if re.fullmatch(r"[0-9a-f]{32}", candidate) else None
+    return None
+
+
+def _collect_unregistered_live_profiles(
+    restored_profile_ids: set[str],
+) -> tuple[list[str], list[str]]:
+    profiles_dir = Path(settings.db).parent / "profiles"
+    if not profiles_dir.exists():
+        return [], []
+    if profiles_dir.is_symlink() or not profiles_dir.is_dir():
+        raise BackupError("The profile database directory is invalid.")
+    _ensure_private_directory(profiles_dir)
+    live_unregistered: set[str] = set()
+    tombstoned_unregistered: set[str] = set()
+    for entry in profiles_dir.iterdir():
+        pid = _profile_id_from_profiles_entry(entry.name)
+        if not pid or pid in restored_profile_ids:
+            continue
+        if _is_tombstoned_on_disk(profile_database_path(pid)):
+            tombstoned_unregistered.add(pid)
+        else:
+            live_unregistered.add(pid)
+    return sorted(live_unregistered), sorted(tombstoned_unregistered)
+
+
+def _archive_unregistered_profile(
+    profile_id: str,
+) -> tuple[list[Path], Path | None, Path | None]:
+    db_path = profile_database_path(profile_id)
+    key_path = db_path.with_name(f"{db_path.name}.secret.key")
+    if db_path.is_symlink() or key_path.is_symlink():
+        raise BackupError("An unregistered profile database path is invalid.")
+    if not db_path.is_file():
+        return [], None, None
+    with profile_scope(profile_id), _profile_backup_lock(db_path):
+        if _has_restore_journal():
+            try:
+                recover_interrupted_restore()
+            except BackupError:
+                pass
+        con = sqlite3.connect(db_path, timeout=30)
+        try:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            page_count = int(con.execute("PRAGMA page_count").fetchone()[0] or 0)
+        finally:
+            con.close()
+        if page_count == 0:
+            return [], None, None
+        directory = backup_directory()
+        created_dir = directory if not directory.exists() else None
+        had_live_key = key_path.is_file()
+        destination = _create_snapshot_unlocked(ignore_restore_journal=True)
+        created_files = [destination]
+        sidecar = _key_sidecar(destination)
+        if sidecar.is_file():
+            created_files.append(sidecar)
+        generated_live_key = key_path if (not had_live_key and key_path.is_file()) else None
+        return created_files, created_dir, generated_live_key
+
+
+def _remove_unregistered_live_profile_files(profile_id: str) -> None:
+    from .llm_reranker import clear_llm_rerank_cache
+
+    clear_llm_rerank_cache(profile_id)
+    db_path = profile_database_path(profile_id)
+    key_path = db_path.with_name(f"{db_path.name}.secret.key")
+    journal = _restore_journal_path(db_path)
+    db_path.unlink(missing_ok=True)
+    _remove_sidecars(db_path)
+    key_path.unlink(missing_ok=True)
+    journal.unlink(missing_ok=True)
+    _restore_journal_key_path(journal).unlink(missing_ok=True)
+    _RESTORE_JOURNAL_ERRORS.pop(str(journal), None)
+    record_restore_epoch(0, db_path)
+    with _DATABASE_LOCKS_GUARD:
+        _DATABASE_LOCKS.pop(str(db_path), None)
+        _DATABASE_SETUP_LOCKS.pop(str(db_path), None)
+
+
+def _clean_unregistered_profile_temp_files() -> None:
+    profiles_dir = Path(settings.db).parent / "profiles"
+    if not profiles_dir.is_dir() or profiles_dir.is_symlink():
+        return
+    temp_prefixes = (
+        ".bookward-restore-",
+        ".bookward-key-",
+        ".bookward-tombstone-",
+    )
+    for entry in list(profiles_dir.iterdir()):
+        if entry.is_dir() or entry.is_symlink():
+            continue
+        if any(entry.name.startswith(prefix) for prefix in temp_prefixes):
+            entry.unlink(missing_ok=True)
+    _fsync_directory_if_present(profiles_dir)
+
+
 def restore_auth_backup(backup_id: str) -> dict:
     """Restore a staged registry, retaining a pre-restore safety snapshot.
 
     This is an operator recovery action and must only run with the engine
     stopped. It is intentionally not exposed as a browser route.
     """
-    with _AUTH_BACKUP_LOCK:
+    with engine_process_lock(purpose="restore"), _AUTH_BACKUP_LOCK:
         return _restore_auth_backup_unlocked(backup_id)
 
 
@@ -1240,7 +1612,11 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
     os.close(descriptor)
     staged = Path(name)
     replaced = False
+    rollback_succeeded = False
     safety_backup = None
+    archived_files: list[Path] = []
+    archived_dirs: list[Path] = []
+    generated_live_keys: list[Path] = []
 
     def mark_replaced():
         nonlocal replaced
@@ -1259,17 +1635,59 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
             con.execute("DELETE FROM login_attempts")
             con.execute("DELETE FROM auth_meta WHERE key='setup_token_hash' OR (key>='lockout_notice:' AND key<'lockout_notice;')")
             con.commit()
-            integrity = con.execute("PRAGMA integrity_check").fetchone()
-            if not integrity or integrity[0] != "ok" or con.execute("PRAGMA foreign_key_check").fetchone():
-                raise BackupError("The restored identity registry failed integrity checks.")
         finally:
             con.close()
+        scrubbed_tombstones, restored_profile_ids = (
+            _scrub_tombstoned_entries_from_staged_auth(staged)
+        )
+        check_con = sqlite3.connect(staged, timeout=30)
+        try:
+            integrity = check_con.execute("PRAGMA integrity_check").fetchone()
+            if (
+                not integrity
+                or integrity[0] != "ok"
+                or check_con.execute("PRAGMA foreign_key_check").fetchone()
+            ):
+                raise BackupError("The restored identity registry failed integrity checks.")
+        finally:
+            check_con.close()
         with staged.open("rb") as handle:
             os.fsync(handle.fileno())
+        live_unregistered, tombstoned_unregistered = (
+            _collect_unregistered_live_profiles(restored_profile_ids)
+        )
+        for profile_id in live_unregistered:
+            created_files, created_dir, generated_key = _archive_unregistered_profile(
+                profile_id
+            )
+            archived_files.extend(created_files)
+            if created_dir is not None:
+                archived_dirs.append(created_dir)
+            if generated_key is not None:
+                generated_live_keys.append(generated_key)
         # Protect the selected snapshot from retention pruning before taking
         # the safety copy, and preserve the operator safety copy itself.
         safety_backup = create_auth_backup(prune=False) if live.is_file() else None
         _replace_auth_registry(staged, live, on_replace=mark_replaced)
+        for profile_id in live_unregistered:
+            _remove_unregistered_live_profile_files(profile_id)
+        tombstoned_profiles_to_clean = set(tombstoned_unregistered) | {
+            item["profile_id"]
+            for item in scrubbed_tombstones
+            if item["profile_id"] and item["profile_id"] != "legacy"
+        }
+        for profile_id in sorted(tombstoned_profiles_to_clean):
+            erase_profile_database(profile_id)
+            purge_profile_backups(profile_id)
+        _clean_unregistered_profile_temp_files()
+        for item in scrubbed_tombstones:
+            if item["account_id"]:
+                record_pending_auth_backup_scrub(
+                    item["account_id"],
+                    item["profile_id"],
+                    item["normalized_username"],
+                    username_sha256=item["username_sha256"],
+                )
         _record_auth_backup_state(restore_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
         return {"restored": True, "sessions_revoked": True, "api_tokens_revoked": True}
     except Exception as exc:
@@ -1280,11 +1698,22 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
                 rollback = _copy_to_stage(safety_path, live.parent)
                 _replace_auth_registry(rollback, live)
                 rollback = None
+                rollback_succeeded = True
             except Exception:
                 LOGGER.exception("Failed to roll back an unsuccessful identity-registry restore")
             finally:
                 if rollback is not None:
                     rollback.unlink(missing_ok=True)
+        if not replaced or rollback_succeeded:
+            for created in archived_files:
+                created.unlink(missing_ok=True)
+            for created_dir in archived_dirs:
+                try:
+                    created_dir.rmdir()
+                except OSError:
+                    pass
+            for generated_key in generated_live_keys:
+                generated_key.unlink(missing_ok=True)
         _record_auth_backup_state(error=exc)
         raise
     finally:
@@ -1292,8 +1721,8 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
         _remove_sidecars(staged)
 
 
-def _create_snapshot_unlocked() -> Path:
-    if _has_restore_journal():
+def _create_snapshot_unlocked(*, ignore_restore_journal: bool = False) -> Path:
+    if not ignore_restore_journal and _has_restore_journal():
         raise BackupError(
             "Backup cannot run while an interrupted restore is awaiting recovery."
         )
@@ -1417,8 +1846,7 @@ def _prune_backups(*, expire_before: datetime | None = None) -> None:
 def purge_profile_backups(profile_id: str | None = None) -> int:
     """Remove all snapshots and generated-key sidecars for one profile."""
 
-    configured = str(settings.backup_dir or "").strip()
-    base = Path(configured) if configured else Path(settings.db).parent / "backups"
+    base = _backup_root_directory()
     selected = profile_id if profile_id is not None else (current_profile_id() or "legacy")
     removed = 0
     first_error: OSError | None = None
@@ -2494,6 +2922,60 @@ def _prune_disabled_profile_backups(
             _prune_backups(expire_before=expire_before)
 
 
+def _unregistered_backup_profile_ids(registered_profiles: set[str]) -> list[str]:
+    base = _backup_root_directory()
+    if not base.is_dir() or base.is_symlink():
+        return []
+    found: list[str] = []
+    try:
+        entries = sorted(base.iterdir(), key=lambda item: item.name)
+    except OSError:
+        LOGGER.exception("Could not enumerate backup directories for orphan pruning")
+        return []
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        if not re.fullmatch(r"[0-9a-f]{32}", entry.name):
+            continue
+        if entry.name not in registered_profiles:
+            found.append(entry.name)
+    return found
+
+
+def _prune_unregistered_profile_backups(
+    profile_id: str, expire_before: datetime | None
+) -> None:
+    from .profiles import profile_ids
+
+    if not re.fullmatch(r"[0-9a-f]{32}", profile_id):
+        return
+    live_path = profile_database_path(profile_id)
+    if is_database_deleted(live_path):
+        purge_profile_backups(profile_id)
+        return
+    with profile_scope(profile_id):
+        directory = backup_directory()
+        if directory.is_symlink() or not directory.is_dir():
+            return
+        with _profile_backup_lock(live_path).try_acquire() as acquired:
+            if not acquired:
+                return
+            if is_database_deleted(live_path):
+                purge_profile_backups(profile_id)
+                return
+            if live_path.is_file() or profile_id in set(profile_ids(False)):
+                return
+            _prune_backups(expire_before=expire_before)
+            if not directory.is_dir() or list_backups():
+                return
+            if _has_restore_journal(_restore_journal_path(live_path)):
+                return
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+
+
 async def backup_scheduler_loop(stop: asyncio.Event) -> None:
     """Create hourly-polled backups without depending on host cron."""
 
@@ -2527,8 +3009,10 @@ async def backup_scheduler_loop(stop: asyncio.Event) -> None:
                 continue
             except Exception:
                 LOGGER.exception("Scheduled Bookward backup failed for profile %s", profile_id)
+        enumerated_all_profiles = False
         try:
             all_profiles = await asyncio.to_thread(profile_ids, False)
+            enumerated_all_profiles = True
         except Exception:
             LOGGER.exception("Could not enumerate disabled profiles for backup pruning")
             all_profiles = []
@@ -2556,6 +3040,27 @@ async def backup_scheduler_loop(stop: asyncio.Event) -> None:
                     "Scheduled Bookward backup pruning failed for disabled profile %s",
                     profile_id,
                 )
+        if enumerated_all_profiles:
+            registered_set = set(all_profiles)
+            unregistered_profiles = await asyncio.to_thread(
+                _unregistered_backup_profile_ids, registered_set
+            )
+            for profile_id in unregistered_profiles:
+                if stop.is_set():
+                    break
+                try:
+                    await asyncio.to_thread(
+                        _prune_unregistered_profile_backups,
+                        profile_id,
+                        expire_before,
+                    )
+                except ProfileDeletedError:
+                    continue
+                except Exception:
+                    LOGGER.exception(
+                        "Scheduled Bookward backup pruning failed for unregistered profile %s",
+                        profile_id,
+                    )
         try:
             await asyncio.wait_for(stop.wait(), timeout=BACKUP_POLL_SECONDS)
         except TimeoutError:

@@ -1,7 +1,7 @@
 """Operator commands for identity-registry disaster recovery."""
 
 import argparse
-from .backups import AUTH_BACKUP_ID, auth_backup_directory, restore_auth_backup
+from .backups import AUTH_BACKUP_ID, BackupError, auth_backup_directory, restore_auth_backup
 from .profiles import auth_path, unlock_all_accounts, unlock_username
 
 
@@ -66,7 +66,10 @@ def main(argv: list[str] | None = None):
         return
     if not args.confirm:
         parser.error("Restoring replaces the account registry; pass --confirm after stopping the engine")
-    restore_auth_backup(args.snapshot_id)
+    try:
+        restore_auth_backup(args.snapshot_id)
+    except BackupError as exc:
+        parser.error(str(exc))
     print("Identity registry restored. All sessions and API tokens were revoked.")
 
 
