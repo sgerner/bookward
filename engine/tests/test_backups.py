@@ -2738,3 +2738,36 @@ def test_backup_scheduler_loop_runs_due_checks_off_event_loop_thread(
     assert observed_threads["profile_due"] and loop_thread_id not in observed_threads["profile_due"]
     assert alice["profile_id"] not in checked_profiles
     assert set(checked_profiles) == {"legacy", bob["profile_id"]}
+
+
+def test_list_backups_tie_breaks_identical_second_and_mtime_ns(database, monkeypatch):
+    import os
+
+    first = backups.create_backup()
+    second = backups.create_backup()
+    backup_dir = backups.backup_directory()
+    shared_stamp = "20261128T224100Z"
+    id_a = f"bookward-{shared_stamp}-aaaa1111"
+    id_b = f"bookward-{shared_stamp}-bbbb2222"
+    path_a = backup_dir / f"{id_a}.sqlite3"
+    path_b = backup_dir / f"{id_b}.sqlite3"
+    (backup_dir / f"{first['id']}.sqlite3").replace(path_a)
+    (backup_dir / f"{second['id']}.sqlite3").replace(path_b)
+    first_key = backup_dir / f"{first['id']}.secret.key"
+    second_key = backup_dir / f"{second['id']}.secret.key"
+    if first_key.exists():
+        first_key.replace(backup_dir / f"{id_a}.secret.key")
+    if second_key.exists():
+        second_key.replace(backup_dir / f"{id_b}.secret.key")
+
+    identical_ns = 1_795_905_660_000_000_000
+    os.utime(path_a, ns=(identical_ns, identical_ns))
+    os.utime(path_b, ns=(identical_ns, identical_ns))
+
+    listed = backups.list_backups()
+    assert [entry["id"] for entry in listed] == [id_b, id_a]
+
+    monkeypatch.setattr(settings, "backup_retention_count", 1)
+    backups._prune_backups()
+    retained = backups.list_backups()
+    assert [entry["id"] for entry in retained] == [id_b]
