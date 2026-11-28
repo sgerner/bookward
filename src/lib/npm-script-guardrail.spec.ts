@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -274,25 +276,301 @@ function parseDockerfileStages(source: string): DockerfileStage[] {
   return stages;
 }
 
+const NPM_INSTALL_SUBCOMMANDS = new Set([
+  "ci",
+  "install",
+  "i",
+  "add",
+  "install-clean",
+  "ic",
+  "install-test",
+  "it",
+  "cit",
+]);
+
+const NPM_VALUE_FLAGS = new Set([
+  "--prefix",
+  "-C",
+  "--cache",
+  "--userconfig",
+  "--globalconfig",
+  "--loglevel",
+  "--registry",
+  "--workspace",
+  "-w",
+]);
+
+function isWorkflowFilename(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  return lower.endsWith(".yml") || lower.endsWith(".yaml");
+}
+
+function readWorkflowFiles(
+  workflowsDirPath = fileURLToPath(new URL("../../.github/workflows", import.meta.url)),
+): Map<string, string> {
+  const names = readdirSync(workflowsDirPath, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && isWorkflowFilename(entry.name))
+    .map((entry) => entry.name)
+    .sort();
+  const workflows = new Map<string, string>();
+  for (const name of names) {
+    workflows.set(name, readFileSync(join(workflowsDirPath, name), "utf8"));
+  }
+  return workflows;
+}
+
+function stripInlineCommentOutsideQuotes(input: string): string {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (quote === '"') {
+      if (ch === "\\") {
+        i += 1;
+      } else if (ch === '"') {
+        quote = null;
+      }
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") {
+        if (input[i + 1] === "'") {
+          i += 1;
+        } else {
+          quote = null;
+        }
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(input[i - 1]))) {
+      return input.slice(0, i).trimEnd();
+    }
+  }
+  return input.trim();
+}
+
+function unquoteYamlFlowScalar(raw: string): string {
+  const withoutComment = stripInlineCommentOutsideQuotes(raw);
+  if (withoutComment.length >= 2 && withoutComment.startsWith('"') && withoutComment.endsWith('"')) {
+    return withoutComment
+      .slice(1, -1)
+      .replace(/\\n/g, "\n")
+      .replace(/\\r/g, "\r")
+      .replace(/\\t/g, "\t")
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, "\\");
+  }
+  if (withoutComment.length >= 2 && withoutComment.startsWith("'") && withoutComment.endsWith("'")) {
+    return withoutComment.slice(1, -1).replace(/''/g, "'");
+  }
+  return withoutComment;
+}
+
+function splitShellSegments(line: string): string[] {
+  const segments: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote === '"') {
+      current += ch;
+      if (ch === "\\" && i + 1 < line.length) {
+        current += line[i + 1];
+        i += 1;
+      } else if (ch === '"') {
+        quote = null;
+      }
+      continue;
+    }
+    if (quote === "'") {
+      current += ch;
+      if (ch === "'") {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if ((ch === "&" && line[i + 1] === "&") || (ch === "|" && line[i + 1] === "|")) {
+      segments.push(current);
+      current = "";
+      i += 1;
+      continue;
+    }
+    if (ch === ";" || ch === "|") {
+      segments.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+
+  segments.push(current);
+  return segments;
+}
+
+function tokenizeShellWords(segment: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  let hasTokenChars = false;
+
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i];
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < segment.length) {
+        current += segment[i + 1];
+        i += 1;
+      } else if (ch === '"') {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      hasTokenChars = true;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      hasTokenChars = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasTokenChars = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasTokenChars) {
+        tokens.push(current);
+        current = "";
+        hasTokenChars = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasTokenChars = true;
+  }
+
+  if (hasTokenChars) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+function isEnvAssignmentToken(token: string): boolean {
+  const eqIndex = token.indexOf("=");
+  if (eqIndex <= 0) return false;
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(token.slice(0, eqIndex));
+}
+
+function findNpmSubcommand(args: string[]): string | null {
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (NPM_VALUE_FLAGS.has(token)) {
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      continue;
+    }
+    return token;
+  }
+  return null;
+}
+
 function extractNpmInstallCommands(source: string): string[] {
   const commands: string[] = [];
-  const segments = source
-    .replace(/\\\r?\n/g, " ")
-    .split(/\r?\n|&&|\|\||;/)
-    .map((segment) => segment.trim())
-    .filter((segment) => segment && !segment.startsWith("#"));
+  const normalizedLines = source.replace(/\\\r?\n/g, " ").split(/\r?\n/);
+  const candidateLines: string[] = [];
 
-  for (const segment of segments) {
-    const cleaned = segment
-      .replace(/^(?:-\s+)?run:\s*(?:[|>][-+]?)?\s*/i, "")
-      .replace(/^RUN\s+/i, "")
-      .trim();
-    if (/^npm\s+(?:ci|install|i)\b/.test(cleaned)) {
-      commands.push(cleaned);
+  for (const rawLine of normalizedLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+
+    const withoutListDash = trimmed.startsWith("-") ? trimmed.slice(1).trimStart() : trimmed;
+    if (/^run:\s*/i.test(withoutListDash)) {
+      const rhs = withoutListDash.slice(withoutListDash.indexOf(":") + 1).trim();
+      if (!rhs || /^[|>][-+]?(?:\s+#.*)?$/.test(rhs)) {
+        continue;
+      }
+      for (const unfoldedLine of unquoteYamlFlowScalar(rhs).split(/\r?\n/)) {
+        const cleanUnfolded = stripInlineCommentOutsideQuotes(unfoldedLine.trim());
+        if (cleanUnfolded) candidateLines.push(cleanUnfolded);
+      }
+      continue;
+    }
+
+    const withoutDockerfileRun = /^RUN\s+/i.test(trimmed) ? trimmed.slice(4).trim() : trimmed;
+    const withoutComment = stripInlineCommentOutsideQuotes(withoutDockerfileRun);
+    if (withoutComment) {
+      candidateLines.push(withoutComment);
+    }
+  }
+
+  for (const line of candidateLines) {
+    for (const rawSegment of splitShellSegments(line)) {
+      let cleaned = rawSegment.trim();
+      while (cleaned.startsWith("(") && cleaned.endsWith(")")) {
+        cleaned = cleaned.slice(1, -1).trim();
+      }
+      if (
+        cleaned.length >= 2 &&
+        ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+          (cleaned.startsWith("'") && cleaned.endsWith("'")))
+      ) {
+        const inner = unquoteYamlFlowScalar(cleaned);
+        if (inner !== cleaned) {
+          commands.push(...extractNpmInstallCommands(inner));
+          continue;
+        }
+      }
+
+      const tokens = tokenizeShellWords(cleaned);
+      let index = 0;
+      while (
+        index < tokens.length &&
+        (isEnvAssignmentToken(tokens[index]) ||
+          tokens[index] === "env" ||
+          tokens[index] === "command")
+      ) {
+        index += 1;
+      }
+      const executable = tokens[index];
+      if (!executable || (executable !== "npm" && !executable.endsWith("/npm"))) {
+        continue;
+      }
+      const npmArgs = tokens.slice(index + 1);
+      const subcommand = findNpmSubcommand(npmArgs);
+      if (subcommand && NPM_INSTALL_SUBCOMMANDS.has(subcommand)) {
+        commands.push(["npm", ...npmArgs].join(" "));
+      }
     }
   }
 
   return commands;
+}
+
+function findUnguardedWorkflowNpmCommands(workflows: ReadonlyMap<string, string>): string[] {
+  const violations: string[] = [];
+  for (const [workflowName, workflowSource] of workflows) {
+    for (const command of extractNpmInstallCommands(workflowSource)) {
+      if (!hasStrictIgnoreScriptsFlag(command)) {
+        violations.push(`${workflowName}: ${command}`);
+      }
+    }
+  }
+  return violations;
 }
 
 function hasStrictIgnoreScriptsFlag(command: string): boolean {
@@ -403,8 +681,18 @@ describe("npm install-script policy guardrails", () => {
     }
   });
 
-  it("passes --ignore-scripts for every npm install command in CI workflows", () => {
-    const ciSource = readRepoFile("../../.github/workflows/ci.yml");
+  it("passes --ignore-scripts for every npm install command across all GitHub Actions workflows", () => {
+    const workflows = readWorkflowFiles();
+    expect([...workflows.keys()]).toEqual(
+      expect.arrayContaining([
+        "ci.yml",
+        "publish.yml",
+        "codeql.yml",
+        "dependency-review.yml",
+      ]),
+    );
+
+    const ciSource = workflows.get("ci.yml") ?? "";
     const jobs = parseWorkflowJobs(ciSource);
 
     for (const requiredJob of ["web", "smoke"]) {
@@ -423,11 +711,10 @@ describe("npm install-script policy guardrails", () => {
       }
     }
 
-    const allCommands = extractNpmInstallCommands(ciSource);
-    expect(allCommands.every(hasStrictIgnoreScriptsFlag)).toBe(true);
+    expect(findUnguardedWorkflowNpmCommands(workflows)).toEqual([]);
   });
 
-  it("rejects malformed allowScripts policies, regressed flags, and unreviewed Linux scripts", () => {
+  it("rejects malformed allowScripts policies, regressed flags, quoted workflow installs, and unreviewed Linux scripts", () => {
     expect(validateAllowScriptsPolicy(["esbuild"])).toEqual([
       "package.json allowScripts must be a plain object mapping package specs to booleans",
     ]);
@@ -500,5 +787,59 @@ describe("npm install-script policy guardrails", () => {
     expect(hasStrictIgnoreScriptsFlag("npm ci --ignore-scripts --ignore-scripts=false")).toBe(
       false,
     );
+
+    const zeroNpmWorkflow = new Map([
+      [
+        "dependency-review.yml",
+        "name: Dependency review\njobs:\n  review:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/dependency-review-action@v5\n",
+      ],
+    ]);
+    expect(findUnguardedWorkflowNpmCommands(zeroNpmWorkflow)).toEqual([]);
+
+    const quotedAndUnguardedWorkflows = new Map([
+      ["publish.yml", 'jobs:\n  publish:\n    steps:\n      - run: "npm ci"\n'],
+      ["audit.yaml", "jobs:\n  audit:\n    steps:\n      - run: 'npm install --no-audit'\n"],
+      [
+        "chained.yml",
+        'jobs:\n  build:\n    steps:\n      - name: Prep\n        run: "echo ready && npm i"\n',
+      ],
+      [
+        "commented.yml",
+        "jobs:\n  build:\n    steps:\n      - run: npm ci # --ignore-scripts\n",
+      ],
+      [
+        "guarded-quoted.yaml",
+        'jobs:\n  ok:\n    steps:\n      - run: "npm ci --ignore-scripts"\n',
+      ],
+    ]);
+    expect(findUnguardedWorkflowNpmCommands(quotedAndUnguardedWorkflows)).toEqual([
+      "publish.yml: npm ci",
+      "audit.yaml: npm install --no-audit",
+      "chained.yml: npm i",
+      "commented.yml: npm ci",
+    ]);
+
+    const tempWorkflowsDir = mkdtempSync(join(tmpdir(), "bookward-workflows-"));
+    try {
+      writeFileSync(
+        join(tempWorkflowsDir, "ci.yml"),
+        "jobs:\n  web:\n    steps:\n      - run: npm ci --ignore-scripts\n",
+        "utf8",
+      );
+      writeFileSync(
+        join(tempWorkflowsDir, "release-check.yaml"),
+        'jobs:\n  release:\n    steps:\n      - run: "npm ci"\n',
+        "utf8",
+      );
+      writeFileSync(join(tempWorkflowsDir, "NOTES.md"), "run: npm ci\n", "utf8");
+
+      const discovered = readWorkflowFiles(tempWorkflowsDir);
+      expect([...discovered.keys()]).toEqual(["ci.yml", "release-check.yaml"]);
+      expect(findUnguardedWorkflowNpmCommands(discovered)).toEqual([
+        "release-check.yaml: npm ci",
+      ]);
+    } finally {
+      rmSync(tempWorkflowsDir, { recursive: true, force: true });
+    }
   });
 });

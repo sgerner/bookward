@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -87,8 +89,171 @@ function parseIgnoreRules(ecosystemBlock: string): Map<string, string[]> {
   return rules;
 }
 
+function isWorkflowFilename(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  return lower.endsWith(".yml") || lower.endsWith(".yaml");
+}
+
+function readWorkflowFiles(
+  workflowsDirPath = fileURLToPath(new URL("../../.github/workflows", import.meta.url)),
+): Map<string, string> {
+  const names = readdirSync(workflowsDirPath, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && isWorkflowFilename(entry.name))
+    .map((entry) => entry.name)
+    .sort();
+  const workflows = new Map<string, string>();
+  for (const name of names) {
+    workflows.set(name, readFileSync(join(workflowsDirPath, name), "utf8"));
+  }
+  return workflows;
+}
+
+function stripYamlCommentOutsideQuotes(raw: string): string {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote === '"') {
+      if (ch === "\\") {
+        i += 1;
+      } else if (ch === '"') {
+        quote = null;
+      }
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") {
+        if (raw[i + 1] === "'") {
+          i += 1;
+        } else {
+          quote = null;
+        }
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(raw[i - 1]))) {
+      return raw.slice(0, i).trimEnd();
+    }
+  }
+  return raw.trim();
+}
+
+function parseWorkflowScalar(rawValue: string): string {
+  const cleaned = stripYamlCommentOutsideQuotes(rawValue);
+  if (cleaned.startsWith('"') || cleaned.startsWith("'")) {
+    const quote = cleaned[0];
+    if (cleaned.length < 2 || !cleaned.endsWith(quote)) {
+      return cleaned;
+    }
+    return cleaned.slice(1, -1);
+  }
+  return cleaned;
+}
+
+function extractWorkflowNodeVersions(workflowSource: string): string[] {
+  const lines = workflowSource.split(/\r?\n/);
+  const specs: string[] = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+
+    const withoutDash = trimmed.startsWith("-") ? trimmed.slice(1).trimStart() : trimmed;
+    if (!withoutDash.startsWith("node-version:")) continue;
+
+    const keyIndent = line.length - line.trimStart().length;
+    const rawValue = withoutDash.slice("node-version:".length);
+    const parsed = parseWorkflowScalar(rawValue);
+    if (parsed.length > 0) {
+      specs.push(parsed);
+      continue;
+    }
+
+    const sequenceItems: string[] = [];
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const nextLine = lines[j];
+      const nextTrimmed = nextLine.trim();
+      if (!nextTrimmed || nextTrimmed.startsWith("#")) continue;
+      const nextIndent = nextLine.length - nextLine.trimStart().length;
+      if (nextIndent <= keyIndent || !nextTrimmed.startsWith("-")) {
+        break;
+      }
+      sequenceItems.push(parseWorkflowScalar(nextTrimmed.slice(1)));
+      i = j;
+    }
+
+    if (sequenceItems.length > 0) {
+      specs.push(...sequenceItems);
+    } else {
+      specs.push("");
+    }
+  }
+
+  return specs;
+}
+
+function isPinnedToNodeMajor(versionSpec: string, expectedMajor: number): boolean {
+  const match = /^(\d+)(?:\.\d+){0,2}$/.exec(versionSpec);
+  return match !== null && Number(match[1]) === expectedMajor;
+}
+
+function findWorkflowNodeVersionMismatches(
+  workflows: ReadonlyMap<string, string>,
+  expectedMajor: number,
+): string[] {
+  const mismatches: string[] = [];
+  for (const [workflowName, workflowSource] of workflows) {
+    for (const spec of extractWorkflowNodeVersions(workflowSource)) {
+      if (!isPinnedToNodeMajor(spec, expectedMajor)) {
+        mismatches.push(
+          `${workflowName}: node-version=${JSON.stringify(spec)} (expected major ${expectedMajor})`,
+        );
+      }
+    }
+  }
+  return mismatches;
+}
+
+function validateServerStartParity(params: {
+  packageStartScript: string | undefined;
+  dockerfileSource: string;
+  smokeScriptSource: string;
+}): string[] {
+  const errors: string[] = [];
+  if (params.packageStartScript !== "node server.js") {
+    errors.push(
+      `package.json scripts.start must be "node server.js", got ${JSON.stringify(params.packageStartScript)}`,
+    );
+  }
+
+  const dockerfileLines = params.dockerfileSource
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"));
+  const lastInstruction = dockerfileLines[dockerfileLines.length - 1];
+  if (lastInstruction !== 'CMD ["node", "server.js"]') {
+    errors.push(
+      `Dockerfile must end with CMD ["node", "server.js"], got ${JSON.stringify(lastInstruction)}`,
+    );
+  }
+
+  if (
+    !params.smokeScriptSource.includes('("web", web_cmd, ["node", str(root / "server.js")])')
+  ) {
+    errors.push(
+      'scripts/community_smoke.py must launch the default web service with ["node", str(root / "server.js")]',
+    );
+  }
+
+  return errors;
+}
+
 describe("Node runtime and @types/node parity", () => {
-  it("keeps @types/node and Dependabot aligned with the Node 24 container and CI runtime", () => {
+  it("keeps @types/node, workflows, start entrypoint, and Dependabot aligned with Node 24", () => {
     const dockerfile = readRepoFile("Dockerfile");
     const dockerfileNodeMajors = [...dockerfile.matchAll(/^FROM\s+node:(\d+)\b/gm)].map((match) =>
       Number(match[1]),
@@ -96,16 +261,34 @@ describe("Node runtime and @types/node parity", () => {
     expect(dockerfileNodeMajors).toEqual([24, 24]);
     const runtimeNodeMajor = dockerfileNodeMajors[0];
 
-    const ciWorkflow = readRepoFile(".github/workflows/ci.yml");
-    const ciNodeMajors = [
-      ...ciWorkflow.matchAll(/^\s*node-version:\s*["']?(\d+)(?:\.\d+)*["']?\s*$/gm),
-    ].map((match) => Number(match[1]));
-    expect(ciNodeMajors.length).toBeGreaterThanOrEqual(2);
-    expect(new Set(ciNodeMajors)).toEqual(new Set([runtimeNodeMajor]));
+    const workflows = readWorkflowFiles();
+    expect([...workflows.keys()]).toEqual(
+      expect.arrayContaining([
+        "ci.yml",
+        "publish.yml",
+        "codeql.yml",
+        "dependency-review.yml",
+      ]),
+    );
+
+    const ciNodeSpecs = extractWorkflowNodeVersions(workflows.get("ci.yml") ?? "");
+    expect(ciNodeSpecs.length).toBeGreaterThanOrEqual(2);
+    expect(findWorkflowNodeVersionMismatches(workflows, runtimeNodeMajor)).toEqual([]);
 
     const packageJson = JSON.parse(readRepoFile("package.json")) as {
+      scripts?: Record<string, string>;
       devDependencies?: Record<string, string>;
     };
+    const smokeScript = readRepoFile("scripts/community_smoke.py");
+    expect(packageJson.scripts?.start).toBe("node server.js");
+    expect(
+      validateServerStartParity({
+        packageStartScript: packageJson.scripts?.start,
+        dockerfileSource: dockerfile,
+        smokeScriptSource: smokeScript,
+      }),
+    ).toEqual([]);
+
     const packageLock = JSON.parse(readRepoFile("package-lock.json")) as {
       packages?: Record<
         string,
@@ -132,5 +315,83 @@ describe("Node runtime and @types/node parity", () => {
 
     const ignoreRules = parseIgnoreRules(npmUpdateBlock!);
     expect(ignoreRules.get("@types/node")).toEqual([`>=${runtimeNodeMajor + 1}.0.0`]);
+  });
+
+  it("rejects mismatched node-version pins, floating tags, and server.js start drift", () => {
+    const validWorkflows = new Map([
+      ["ci.yml", 'jobs:\n  web:\n    steps:\n      - with:\n          node-version: "24.19.2"\n'],
+      ["codeql.yml", "jobs:\n  analyze:\n    runs-on: ubuntu-latest\n"],
+    ]);
+    expect(findWorkflowNodeVersionMismatches(validWorkflows, 24)).toEqual([]);
+
+    const driftedWorkflows = new Map([
+      ["publish.yml", "jobs:\n  web:\n    steps:\n      - with:\n          node-version: 22\n"],
+      ["lts-tag.yml", 'jobs:\n  web:\n    steps:\n      - with:\n          node-version: "lts/*"\n'],
+      ["codename.yaml", "jobs:\n  web:\n    steps:\n      - with:\n          node-version: 'lts/jod'\n"],
+      ["wildcard.yml", "jobs:\n  web:\n    steps:\n      - with:\n          node-version: 24.x\n"],
+      ["range.yaml", 'jobs:\n  web:\n    steps:\n      - with:\n          node-version: ">=24"\n'],
+    ]);
+    expect(findWorkflowNodeVersionMismatches(driftedWorkflows, 24)).toEqual([
+      'publish.yml: node-version="22" (expected major 24)',
+      'lts-tag.yml: node-version="lts/*" (expected major 24)',
+      'codename.yaml: node-version="lts/jod" (expected major 24)',
+      'wildcard.yml: node-version="24.x" (expected major 24)',
+      'range.yaml: node-version=">=24" (expected major 24)',
+    ]);
+
+    const tempWorkflowsDir = mkdtempSync(join(tmpdir(), "bookward-node-parity-"));
+    try {
+      writeFileSync(
+        join(tempWorkflowsDir, "ci.yml"),
+        "jobs:\n  web:\n    steps:\n      - with:\n          node-version: 24\n",
+        "utf8",
+      );
+      writeFileSync(
+        join(tempWorkflowsDir, "preview.yaml"),
+        "jobs:\n  preview:\n    steps:\n      - with:\n          node-version: lts/*\n",
+        "utf8",
+      );
+      writeFileSync(join(tempWorkflowsDir, "README.txt"), "node-version: 18\n", "utf8");
+
+      const discovered = readWorkflowFiles(tempWorkflowsDir);
+      expect([...discovered.keys()]).toEqual(["ci.yml", "preview.yaml"]);
+      expect(findWorkflowNodeVersionMismatches(discovered, 24)).toEqual([
+        'preview.yaml: node-version="lts/*" (expected major 24)',
+      ]);
+    } finally {
+      rmSync(tempWorkflowsDir, { recursive: true, force: true });
+    }
+
+    const dockerfile = readRepoFile("Dockerfile");
+    const smokeScript = readRepoFile("scripts/community_smoke.py");
+
+    expect(
+      validateServerStartParity({
+        packageStartScript: "node build",
+        dockerfileSource: dockerfile,
+        smokeScriptSource: smokeScript,
+      }),
+    ).toEqual(['package.json scripts.start must be "node server.js", got "node build"']);
+
+    expect(
+      validateServerStartParity({
+        packageStartScript: "node server.js",
+        dockerfileSource: dockerfile.replace(
+          'CMD ["node", "server.js"]',
+          'CMD ["node", "build"]',
+        ),
+        smokeScriptSource: smokeScript,
+      }),
+    ).toEqual(['Dockerfile must end with CMD ["node", "server.js"], got "CMD [\\"node\\", \\"build\\"]"']);
+
+    expect(
+      validateServerStartParity({
+        packageStartScript: "node server.js",
+        dockerfileSource: dockerfile,
+        smokeScriptSource: smokeScript.replace('root / "server.js"', 'root / "build/index.js"'),
+      }),
+    ).toEqual([
+      'scripts/community_smoke.py must launch the default web service with ["node", str(root / "server.js")]',
+    ]);
   });
 });
