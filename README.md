@@ -177,7 +177,7 @@ The first eight discovery recommendations use a bounded anti-redundancy pass to 
 
 ### Prerequisites
 
-- Node.js 24 or newer
+- Node.js 24 (24.x)
 - Python 3.12 or newer
 - [uv](https://docs.astral.sh/uv/) for the Python environment
 - Docker and Docker Compose are optional for local development
