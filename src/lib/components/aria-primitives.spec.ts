@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createRawSnippet } from 'svelte';
-import { parse } from 'svelte/compiler';
+import { parse, type AST } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { THEMES } from '#lib/theme.js';
@@ -57,6 +57,28 @@ function getStaticAttr(el: AstElement, name: string): string | undefined {
 	if (!attr) return undefined;
 	if (attr.value === true || !Array.isArray(attr.value)) return '';
 	return attr.value.map((part) => part.data ?? '').join('');
+}
+
+function collectText(nodes: AST.TemplateNode[]): string {
+	let out = '';
+	for (const node of nodes) {
+		if (node.type === 'Text') out += node.data;
+		else if ('fragment' in node && node.fragment?.nodes) {
+			out += collectText(node.fragment.nodes);
+		}
+	}
+	return out;
+}
+
+function findElements(nodes: AST.TemplateNode[], tagName: string): AST.RegularElement[] {
+	const found: AST.RegularElement[] = [];
+	for (const node of nodes) {
+		if (node.type === 'RegularElement' && node.name === tagName) found.push(node);
+		if ('fragment' in node && node.fragment?.nodes) {
+			found.push(...findElements(node.fragment.nodes, tagName));
+		}
+	}
+	return found;
 }
 
 describe('ChipToggle primitive', () => {
@@ -138,10 +160,10 @@ describe('ToggleButtonGroup and SegmentedTabs primitives', () => {
 		expect(rendered.body).toContain('btn-reflow');
 		expect(rendered.body).toContain('font-semibold preset-filled-primary-500');
 
-		// Ensure the Read button's textContent (stripping HTML tags) starts with "Read (" without duplicate text cues
-		const buttonMatches = [...rendered.body.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/g)];
-		expect(buttonMatches).toHaveLength(4);
-		const readButtonText = buttonMatches[3][1].replace(/<[^>]+>/g, '').trim();
+		// Ensure the Read button's textContent (parsed via Svelte AST) starts with "Read (" without duplicate text cues
+		const buttons = findElements(parse(rendered.body, { modern: true }).fragment.nodes, 'button');
+		expect(buttons).toHaveLength(4);
+		const readButtonText = collectText(buttons[3]!.fragment.nodes).trim();
 		expect(readButtonText).toBe('Read (35)');
 		expect(readButtonText.startsWith('Read (')).toBe(true);
 	});
