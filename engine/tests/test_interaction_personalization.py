@@ -871,3 +871,194 @@ def test_five_thousand_events_equivalence_and_speedup():
     )
     assert actual_ranked == expected_ranked
     assert actual_diag == expected_diag
+
+
+def test_load_interaction_events_excludes_undone_feedback_and_supports_sourceless_fixture():
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    # Match engine/scripts/audit_production_pipeline.py's in-memory schema (no source column on recommendation_events).
+    con.executescript(
+        """
+        CREATE TABLE candidates (
+            id INTEGER PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '', release_date TEXT, genres TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE TABLE feedback (
+            id INTEGER PRIMARY KEY, candidate_id INTEGER NOT NULL, action TEXT NOT NULL,
+            created_at TEXT, previous_status TEXT, undone_at TEXT
+        );
+        CREATE TABLE recommendation_events (
+            id INTEGER PRIMARY KEY, event_key TEXT, candidate_id INTEGER NOT NULL,
+            event_type TEXT NOT NULL, value REAL, occurred_at TEXT, metadata TEXT
+        );
+        """
+    )
+    for cid in range(1, 6):
+        con.execute(
+            "INSERT INTO candidates(id,title,author,genres) VALUES(?,?,?,?)",
+            (cid, f"Fixture Book {cid}", f"Fixture Author {cid}", json.dumps(["Solar myth"])),
+        )
+    con.executemany(
+        "INSERT INTO feedback(id,candidate_id,action,created_at,previous_status,undone_at) VALUES(?,?,?,?,?,?)",
+        [
+            (1, 1, "save", "2026-09-20T10:00:00+00:00", "recommended", None),
+            (2, 2, "reject", "2026-09-21T10:00:00+00:00", "saved", "2026-09-21T10:05:00+00:00"),
+            (3, 3, "save", "2026-09-22T10:00:00+00:00", "recommended", None),
+            (4, 4, "reject", "2026-09-23T10:00:00+00:00", "recommended", "2026-09-23T10:05:00+00:00"),
+            (5, 5, "save", "2026-09-24T10:00:00+00:00", "recommended", ""),
+        ],
+    )
+    con.executemany(
+        "INSERT INTO recommendation_events(id,event_key,candidate_id,event_type,value,occurred_at,metadata) "
+        "VALUES(?,?,?,?,?,?,?)",
+        [
+            (10, "feedback:1", 1, "save", None, "2026-09-20T10:00:00+00:00", None),
+            (11, "feedback:2", 2, "reject", None, "2026-09-21T10:00:00+00:00", None),
+            (12, "undo-feedback:2", 2, "save", None, "2026-09-21T10:05:00+00:00", None),
+        ],
+    )
+
+    loaded = ip.load_interaction_events(con)
+    con.close()
+
+    by_candidate = {item["candidate_id"]: item for item in loaded}
+    assert set(by_candidate) == {1, 2, 3, 5}
+    assert by_candidate[1]["event_key"] == "feedback:1"
+    assert by_candidate[2]["event_key"] == "undo-feedback:2"
+    assert by_candidate[2]["event_type"] == "save"
+    assert by_candidate[3]["event_key"] is None
+    assert by_candidate[5]["event_key"] is None
+
+
+def test_latest_observations_undo_compensations_preserve_read_ratings_and_two_year_decay():
+    events = [
+        # 1-star read followed by an accidental shortlist + undo (and negative-id snapshot undo)
+        {
+            **interaction(1, "read", "Dark thriller", value=1, days_ago=10),
+            "event_key": "read:00000001",
+        },
+        {
+            **interaction(2, "save", "Dark thriller", days_ago=0),
+            "title": "Interaction book 1",
+            "author": "Writer 1",
+            "event_key": "undo-feedback:20",
+        },
+        {
+            **interaction(-3, "restore", "Dark thriller", days_ago=0),
+            "title": "Interaction book 1",
+            "author": "Writer 1",
+        },
+        # 5-star read followed by pass + undo
+        {
+            **interaction(4, "read", "Solar myth", value=5, days_ago=730),
+            "event_key": "read:00000002",
+        },
+        {
+            **interaction(5, "restore", "Solar myth", days_ago=0),
+            "title": "Interaction book 4",
+            "author": "Writer 4",
+            "source": "ui_undo",
+        },
+        # 730-day-old Librarr acquisition followed by pass + undo back to imported
+        {
+            **interaction(6, "librarr_import", "Solar myth", days_ago=730),
+            "event_key": "librarr-import:6",
+        },
+        {
+            **interaction(7, "librarr_import", "Solar myth", days_ago=0),
+            "title": "Interaction book 6",
+            "author": "Writer 6",
+            "event_key": "undo-feedback:21",
+        },
+        # 730-day-old save followed by restore + undo back to saved
+        {
+            **interaction(8, "save", "Solar myth", days_ago=730),
+            "event_key": "feedback:8",
+        },
+        {
+            **interaction(9, "save", "Solar myth", days_ago=0),
+            "title": "Interaction book 8",
+            "author": "Writer 8",
+            "event_key": "undo-feedback:22",
+        },
+    ]
+
+    observations = {
+        item["candidate_id"]: item for item in _latest_observations(events, now=NOW)
+    }
+    assert set(observations) == {1, 4, 6, 8}
+    assert observations[1]["label"] == 0.0
+    assert observations[1]["reliability"] == 1.0
+    assert observations[4]["label"] == 1.0
+    assert abs(observations[4]["weight"] - 0.5) < 1e-9
+    assert observations[6]["label"] == 1.0
+    assert observations[6]["reliability"] == 0.70
+    assert abs(observations[6]["weight"] - 0.35) < 1e-9
+    assert observations[8]["label"] == 1.0
+    assert abs(observations[8]["weight"] - 0.5) < 1e-9
+
+    # Also confirm personalize_recommendations keeps 1-star and 5-star signals intact after undo compensations.
+    read_events = []
+    for i in range(1, 7):
+        read_events.append(interaction(i, "read", "Solar myth", value=5, days_ago=30))
+        read_events.append(
+            {
+                **interaction(100 + i, "restore", "Solar myth", days_ago=0),
+                "title": f"Interaction book {i}",
+                "author": f"Writer {i}",
+                "event_key": f"undo-feedback:{100 + i}",
+            }
+        )
+        read_events.append(interaction(6 + i, "read", "Dark thriller", value=1, days_ago=30))
+        read_events.append(
+            {
+                **interaction(200 + i, "save", "Dark thriller", days_ago=0),
+                "title": f"Interaction book {6 + i}",
+                "author": f"Writer {6 + i}",
+                "event_key": f"undo-feedback:{200 + i}",
+            }
+        )
+    ranked, diagnostics = personalize_recommendations(
+        [candidate(501, "Dark thriller", 50), candidate(502, "Solar myth", 50)],
+        read_events,
+        now=NOW,
+    )
+    assert diagnostics["applied"] is True
+    assert [item["id"] for item in ranked] == [502, 501]
+    assert ranked[0]["score"] > 50 > ranked[1]["score"]
+
+
+def test_legacy_saved_and_imported_candidates_without_prior_events_expose_undo_fallback():
+    events = [
+        {
+            **interaction(1, "save", "Solar myth", days_ago=2),
+            "event_key": "undo-feedback:30",
+        },
+        {
+            **interaction(2, "librarr_import", "Solar myth", days_ago=1),
+            "event_key": "undo-feedback:31",
+        },
+        # Multiple fallback compensations for the same legacy book still resolve to the latest fallback.
+        {
+            **interaction(3, "save", "Dark thriller", days_ago=5),
+            "event_key": "undo-feedback:32",
+        },
+        {
+            **interaction(4, "reject", "Dark thriller", days_ago=1),
+            "title": "Interaction book 3",
+            "author": "Writer 3",
+            "event_key": "undo-feedback:33",
+        },
+    ]
+
+    observations = {
+        item["candidate_id"]: item for item in _latest_observations(events, now=NOW)
+    }
+    assert set(observations) == {1, 2, 4}
+    assert observations[1]["label"] == 1.0
+    assert observations[1]["reliability"] == 1.0
+    assert observations[2]["label"] == 1.0
+    assert observations[2]["reliability"] == 0.70
+    assert observations[4]["label"] == 0.0
+    assert observations[4]["reliability"] == 1.0
+

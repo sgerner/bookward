@@ -129,6 +129,7 @@ from .learning import (
     _impression_precedes,
     _read_label,
     _read_time,
+    _run_impression,
     _validate_identifier,
 )
 from .read_dates import read_day
@@ -4147,13 +4148,114 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
             event_type=compensation,
             source="ui_undo",
         )
+    undone_event = con.execute(
+        "SELECT id,run_id FROM recommendation_events WHERE event_key=?",
+        (f"feedback:{decision_id}",),
+    ).fetchone()
+    undone_run_id = (
+        str(undone_event["run_id"])
+        if undone_event and undone_event["run_id"]
+        else None
+    )
+    if undone_run_id and _run_impression(con, undone_run_id, candidate_id) is None:
+        undone_run_id = None
+
+    undo_run_id: str | None = undone_run_id
+    undo_label: float | None = None
+    undo_label_kind: str | None = None
+    undo_confidence: float | None = None
+
+    if compensation in {"save", "reject", "maybe_later"}:
+        prior_event = con.execute(
+            "SELECT e.id,e.event_key,e.run_id,e.event_type "
+            "FROM recommendation_events e "
+            "WHERE e.candidate_id=? "
+            "AND e.event_type IN ('save','reject','maybe_later','restore') "
+            "AND e.event_key NOT GLOB 'undo-feedback:*' "
+            "AND NOT EXISTS ("
+            "    SELECT 1 FROM feedback f "
+            "    WHERE f.id = CASE "
+            "        WHEN e.event_key GLOB 'feedback:*' "
+            "        THEN CAST(substr(e.event_key, 10) AS INTEGER) "
+            "    END "
+            "    AND e.event_key = 'feedback:' || f.id "
+            "    AND NULLIF(f.undone_at, '') IS NOT NULL"
+            ") "
+            "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
+            (candidate_id,),
+        ).fetchone()
+        if prior_event is not None and str(prior_event["event_type"]) == compensation:
+            prior_run_id = (
+                str(prior_event["run_id"]) if prior_event["run_id"] else None
+            )
+            if prior_run_id and _run_impression(con, prior_run_id, candidate_id) is None:
+                prior_run_id = None
+            if compensation in {"save", "reject"}:
+                archived_prior = con.execute(
+                    "SELECT run_id,confidence "
+                    "FROM recommendation_evidence_outcomes "
+                    "WHERE event_key=? AND label_kind='explicit_feedback' "
+                    "ORDER BY event_revision DESC, id DESC LIMIT 1",
+                    (str(prior_event["event_key"]),),
+                ).fetchone()
+                if (
+                    prior_run_id is None
+                    and archived_prior is not None
+                    and archived_prior["run_id"]
+                    and _run_impression(con, str(archived_prior["run_id"]), candidate_id)
+                    is not None
+                ):
+                    prior_run_id = str(archived_prior["run_id"])
+                has_live_prior_outcome = (
+                    con.execute(
+                        "SELECT 1 FROM recommendation_outcomes "
+                        "WHERE label_kind='explicit_feedback' AND event_id IN ("
+                        "    SELECT id FROM recommendation_events WHERE candidate_id=?"
+                        ") LIMIT 1",
+                        (candidate_id,),
+                    ).fetchone()
+                    is not None
+                )
+                if not has_live_prior_outcome:
+                    undo_run_id = prior_run_id
+                    undo_label = 1.0 if compensation == "save" else 0.0
+                    undo_label_kind = "explicit_feedback"
+                    if (
+                        archived_prior is not None
+                        and prior_run_id == str(archived_prior["run_id"])
+                    ):
+                        undo_confidence = float(archived_prior["confidence"])
+                    else:
+                        undo_confidence = 0.8 if prior_run_id else 0.5
+                else:
+                    undo_run_id = undone_run_id or prior_run_id
+            else:
+                undo_run_id = undone_run_id or prior_run_id
+    elif compensation == "librarr_import" and undo_run_id is None:
+        prior_import = con.execute(
+            "SELECT run_id FROM recommendation_events "
+            "WHERE candidate_id=? AND event_type='librarr_import' "
+            "AND event_key NOT GLOB 'undo-feedback:*' "
+            "AND run_id IS NOT NULL "
+            "ORDER BY datetime(occurred_at) DESC, id DESC LIMIT 1",
+            (candidate_id,),
+        ).fetchone()
+        if prior_import and prior_import["run_id"]:
+            candidate_import_run = str(prior_import["run_id"])
+            if _run_impression(con, candidate_import_run, candidate_id) is not None:
+                undo_run_id = candidate_import_run
+
     try:
         record_event_in_connection(
             con,
             event_key=f"undo-feedback:{decision_id}",
             candidate_id=candidate_id,
             event_type=compensation,
+            run_id=undo_run_id,
             source="ui_undo",
+            label=undo_label,
+            label_kind=undo_label_kind,
+            confidence=undo_confidence,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

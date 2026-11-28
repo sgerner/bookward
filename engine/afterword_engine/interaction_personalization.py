@@ -12,7 +12,7 @@ import math
 import re
 import unicodedata
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import date, datetime, timezone
 from typing import Any
 
@@ -90,20 +90,30 @@ def load_interaction_events(
     """
     values: tuple[Any, ...] = (max(1, min(MAX_INTERACTION_EVENTS, int(limit))),)
     query = """
-        SELECT id,candidate_id,event_type,value,occurred_at,title,author,genres,description,release_date,metadata
+        SELECT id,event_key,candidate_id,event_type,value,occurred_at,title,author,genres,description,release_date,metadata
         FROM (
-            SELECT e.id,e.candidate_id,e.event_type,e.value,e.occurred_at,
+            SELECT e.id,e.event_key,e.candidate_id,e.event_type,e.value,e.occurred_at,
                    c.title,c.author,c.genres,c.description,c.release_date,e.metadata
             FROM recommendation_events e
             JOIN candidates c ON c.id=e.candidate_id
             WHERE e.event_type IN ('save','reject','maybe_later','restore','read','librarr_import')
+              AND NOT EXISTS (
+                  SELECT 1 FROM feedback f
+                  WHERE f.id = CASE
+                      WHEN e.event_key GLOB 'feedback:*'
+                      THEN CAST(substr(e.event_key, 10) AS INTEGER)
+                  END
+                    AND e.event_key = 'feedback:' || f.id
+                    AND NULLIF(f.undone_at, '') IS NOT NULL
+              )
             UNION ALL
-            SELECT 1000000000+f.id AS id,f.candidate_id,f.action AS event_type,
+            SELECT 1000000000+f.id AS id,NULL AS event_key,f.candidate_id,f.action AS event_type,
                    NULL AS value,f.created_at AS occurred_at,
                    c.title,c.author,c.genres,c.description,c.release_date,NULL AS metadata
             FROM feedback f
             JOIN candidates c ON c.id=f.candidate_id
             WHERE f.action IN ('save','reject','maybe_later','restore')
+              AND NULLIF(f.undone_at, '') IS NULL
               AND NOT EXISTS (
                   SELECT 1 FROM recommendation_events e
                   WHERE e.event_key='feedback:' || f.id
@@ -193,6 +203,20 @@ _ELIGIBLE_EVENT_TYPES = frozenset(
 _UNSET = object()
 
 
+def _is_undo_compensation(event: Mapping[str, Any]) -> bool:
+    if str(event.get("event_key") or "").startswith("undo-feedback:"):
+        return True
+    if str(event.get("source") or "").strip().casefold() == "ui_undo":
+        return True
+    raw_id = event.get("id")
+    if raw_id is not None and not isinstance(raw_id, bool):
+        try:
+            return int(raw_id) < 0
+        except (TypeError, ValueError, OverflowError):
+            return False
+    return False
+
+
 def _event_order(
     event: dict[str, Any],
     input_index: int = 0,
@@ -206,10 +230,16 @@ def _event_order(
     # Stable event ids and input order break timestamp ties. Missing timestamps
     # sort before dated events, allowing a later known action to supersede them.
     timestamp = occurred.timestamp() if isinstance(occurred, datetime) else float("-inf")
-    try:
-        event_id = int(event.get("id") or 0)
-    except (TypeError, ValueError):
+    raw_id = event.get("id")
+    if isinstance(raw_id, bool):
         event_id = 0
+    else:
+        try:
+            event_id = int(raw_id or 0)
+        except (TypeError, ValueError, OverflowError):
+            event_id = 0
+    if event_id < 0:
+        event_id = -event_id
     return timestamp, event_id, input_index
 
 
@@ -307,11 +337,16 @@ def _latest_observations(
         identity = book_identity(event.get("title", ""), event.get("author", ""))
         if identity == "\x1f":
             continue
+        is_fallback = _is_undo_compensation(event)
+        existing = deduped.get(identity)
+        if existing is not None and not existing[5] and is_fallback:
+            continue
         occurred = _parse_datetime(event.get("occurred_at"))
         order_key = _event_order(event, input_index, occurred=occurred)
-        existing = deduped.get(identity)
         if existing is None:
-            deduped[identity] = [order_key, order_key, identity, event, occurred]
+            deduped[identity] = [order_key, order_key, identity, event, occurred, is_fallback]
+        elif existing[5] and not is_fallback:
+            existing[:] = [order_key, order_key, identity, event, occurred, False]
         else:
             if order_key < existing[0]:
                 existing[0] = order_key
@@ -322,7 +357,7 @@ def _latest_observations(
 
     vectors = interaction_vectors or {}
     observations: list[dict[str, Any]] = []
-    for _first_key, _winner_key, identity, event, occurred in sorted(
+    for _first_key, _winner_key, identity, event, occurred, _is_fallback in sorted(
         deduped.values(), key=lambda entry: entry[0]
     ):
         label, reliability = _event_label(event)
