@@ -3800,6 +3800,7 @@
             {#if readingHistoryState === "ready"}
               <div class="mb-5 grid gap-3 sm:grid-cols-3" role="group" aria-label="Filter and sort read books">
                 <LabeledSelect
+                  id="reading-history-rating-filter"
                   class="block text-sm font-medium text-surface-800-200"
                   selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
                   label="Rating"
@@ -5869,7 +5870,7 @@
                     ><BookOpen size={19} /></span
                   >
                   <h2 class="text-reflow flex-1 text-lg font-semibold text-surface-950-50">Recent reads</h2>
-                  <button type="button" class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary" onclick={() => go("decisions", "read")}>View full history <ArrowRight size={14} /></button>
+                  <button id="recent-reads-view-history" type="button" class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary" onclick={() => go("decisions", "read")}>View full history <ArrowRight size={14} /></button>
                 </div>
                 {#if recentReads.length}<div
                     class="grid min-w-0 gap-2 sm:grid-cols-2 lg:grid-cols-3"
