@@ -3337,6 +3337,134 @@ def test_identity_registry_restore_revokes_restored_sessions_and_tokens(identity
         ).fetchone() == (1,)
 
 
+def test_auth_admin_cli_lists_snapshots_requires_confirm_and_restores_registry(
+    tmp_path, monkeypatch, capsys
+):
+    import os
+    import subprocess
+    import sys
+    from afterword_engine import auth_admin
+
+    db_path = tmp_path / "data" / "afterword.db"
+    backup_dir = tmp_path / "backups"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", str(backup_dir))
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    # 1. `list` before any identity-registry snapshots exist.
+    auth_admin.main(["list"])
+    assert capsys.readouterr().out.strip() == "No identity-registry snapshots found."
+
+    profiles.initialize_auth()
+    admin = profiles.create_first_admin("cli-owner", OWNER_PASSWORD)
+    reader = profiles.create_account("cli-reader", f"reader-{uuid.uuid4().hex}")
+    token_before = profiles.create_profile_api_token(reader["profile_id"], "Before CLI restore")["token"]
+    session_before, _ = profiles.create_session(reader["id"])
+    snapshot = backups.create_auth_backup()
+
+    # Non-matching files and symlinks in auth-registry/ are ignored by `list`.
+    registry_dir = backups.auth_backup_directory()
+    snapshot_path = registry_dir / f"{snapshot['id']}.sqlite3"
+    (registry_dir / "notes.txt").write_text("ignored", encoding="utf-8")
+    fake_id = "bookward-auth-20990101T000000Z-deadbeef"
+    (registry_dir / f"{fake_id}.sqlite3").symlink_to(snapshot_path)
+
+    auth_admin.main(["list"])
+    listed_lines = capsys.readouterr().out.strip().splitlines()
+    assert listed_lines == [
+        f"{snapshot['id']}\t{snapshot_path.stat().st_size} bytes"
+    ]
+
+    later_reader = profiles.create_account("cli-later", f"later-{uuid.uuid4().hex}")
+    token_after = profiles.create_profile_api_token(later_reader["profile_id"], "After CLI snapshot")["token"]
+    session_after, _ = profiles.create_session(later_reader["id"])
+
+    # 2. `restore` without `--confirm` exits non-zero and leaves live state untouched.
+    with pytest.raises(SystemExit) as missing_confirm:
+        auth_admin.main(["restore", snapshot["id"]])
+    assert missing_confirm.value.code == 2
+    assert "--confirm" in capsys.readouterr().err
+    assert profiles.account_by_id(later_reader["id"]) is not None
+    assert profiles.resolve_session(session_before) is not None
+    assert profiles.authenticate_api_token(token_before) is not None
+
+    # 3. `restore --confirm` restores the snapshot and revokes sessions and API tokens.
+    auth_admin.main(["restore", snapshot["id"], "--confirm"])
+    assert (
+        capsys.readouterr().out.strip()
+        == "Identity registry restored. All sessions and API tokens were revoked."
+    )
+    assert profiles.account_by_id(admin["id"]) is not None
+    assert profiles.account_by_id(reader["id"]) is not None
+    assert profiles.account_by_id(later_reader["id"]) is None
+    assert profiles.resolve_session(session_before) is None
+    assert profiles.resolve_session(session_after) is None
+    assert profiles.authenticate_api_token(token_before) is None
+    assert profiles.authenticate_api_token(token_after) is None
+
+    # 4. Module CLI entrypoint (`python -m afterword_engine.auth_admin`) works end-to-end
+    #    against isolated temporary AFTERWORD_DB and AFTERWORD_BACKUP_DIR paths.
+    sub_db = tmp_path / "sub-data" / "afterword.db"
+    sub_backups = tmp_path / "sub-backups"
+    env = {k: v for k, v in os.environ.items() if k != "AFTERWORD_SECRET_KEY"}
+    env["AFTERWORD_DB"] = str(sub_db)
+    env["AFTERWORD_BACKUP_DIR"] = str(sub_backups)
+
+    help_proc = subprocess.run(
+        [sys.executable, "-m", "afterword_engine.auth_admin", "--help"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Bookward account-registry recovery" in help_proc.stdout
+    for subcommand in ("list", "unlock", "restore"):
+        assert subcommand in help_proc.stdout
+
+    monkeypatch.setattr(settings, "db", str(sub_db))
+    monkeypatch.setattr(settings, "backup_dir", str(sub_backups))
+    profiles.initialize_auth()
+    profiles.create_first_admin("sub-owner", OWNER_PASSWORD)
+    sub_snap = backups.create_auth_backup()
+    sub_later = profiles.create_account("sub-later", f"sub-{uuid.uuid4().hex}")
+
+    list_proc = subprocess.run(
+        [sys.executable, "-m", "afterword_engine.auth_admin", "list"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert list_proc.stdout.strip().startswith(f"{sub_snap['id']}\t")
+
+    unconfirmed_proc = subprocess.run(
+        [sys.executable, "-m", "afterword_engine.auth_admin", "restore", sub_snap["id"]],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert unconfirmed_proc.returncode != 0
+    assert "--confirm" in unconfirmed_proc.stderr
+    assert profiles.account_by_id(sub_later["id"]) is not None
+
+    restore_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "afterword_engine.auth_admin",
+            "restore",
+            sub_snap["id"],
+            "--confirm",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Identity registry restored." in restore_proc.stdout
+    assert profiles.account_by_id(sub_later["id"]) is None
+
+
 def test_identity_backup_failure_is_persisted_in_status(identity_store, monkeypatch):
     def fail_directory(_directory):
         raise OSError("backup storage is unavailable")

@@ -25,7 +25,107 @@ npm run build
 uv sync --project engine --extra dev --locked
 uv run --project engine python -c 'import pathlib, tomllib; d = tomllib.loads(pathlib.Path("engine/pyproject.toml").read_text(encoding="utf-8")); req, grp = d["build-system"]["requires"], d["dependency-groups"]["build"]; assert req == grp, f"build-system.requires ({req}) != dependency-groups.build ({grp})"'
 uv run --project engine pytest -q engine/tests
-uv run --project engine python -m compileall -q engine/afterword_engine
+uv run --project engine python -m compileall -q engine/afterword_engine engine/scripts engine/tests scripts
+uv run --project engine python -m afterword_engine.auth_admin --help >/dev/null
+uv run --project engine python - <<'PY'
+import os, subprocess, sys, tempfile, uuid
+
+with tempfile.TemporaryDirectory() as tmp:
+    db_path = os.path.join(tmp, "data", "afterword.db")
+    backup_dir = os.path.join(tmp, "backups")
+    env = {k: v for k, v in os.environ.items() if k != "AFTERWORD_SECRET_KEY"}
+    env["AFTERWORD_DB"] = db_path
+    env["AFTERWORD_BACKUP_DIR"] = backup_dir
+    os.environ.pop("AFTERWORD_SECRET_KEY", None)
+    os.environ["AFTERWORD_DB"] = db_path
+    os.environ["AFTERWORD_BACKUP_DIR"] = backup_dir
+
+    empty = subprocess.run(
+        [sys.executable, "-m", "afterword_engine.auth_admin", "list"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    assert "No identity-registry snapshots found." in empty.stdout, empty.stdout
+
+    from afterword_engine import backups, profiles
+
+    profiles.initialize_auth()
+    admin = profiles.create_first_admin("cli-admin", f"cred-{uuid.uuid4().hex}")
+    session_id, _ = profiles.create_session(admin["id"])
+    issued_tok = profiles.create_profile_api_token(admin["profile_id"], "cli-smoke")["token"]
+    snapshot = backups.create_auth_backup()
+    later = profiles.create_account("cli-later", f"cred-{uuid.uuid4().hex}")
+
+    listed = subprocess.run(
+        [sys.executable, "-m", "afterword_engine.auth_admin", "list"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    assert f"{snapshot['id']}\t" in listed.stdout and "bytes" in listed.stdout, listed.stdout
+
+    unconfirmed = subprocess.run(
+        [sys.executable, "-m", "afterword_engine.auth_admin", "restore", snapshot["id"]],
+        env=env, capture_output=True, text=True,
+    )
+    assert unconfirmed.returncode != 0, unconfirmed
+    assert "--confirm" in unconfirmed.stderr, unconfirmed.stderr
+    assert profiles.account_by_id(later["id"]) is not None
+
+    restored = subprocess.run(
+        [sys.executable, "-m", "afterword_engine.auth_admin", "restore", snapshot["id"], "--confirm"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    assert "Identity registry restored." in restored.stdout, restored.stdout
+    assert profiles.account_by_id(later["id"]) is None
+    assert profiles.resolve_session(session_id) is None
+    assert profiles.authenticate_api_token(issued_tok) is None
+PY
+uv run --project engine python - <<'PY'
+import ast, contextlib, importlib, io, pathlib, runpy, sys
+
+engine_dir = pathlib.Path("engine").resolve()
+scripts_dir = (engine_dir / "scripts").resolve()
+for entry in (str(scripts_dir), str(engine_dir)):
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+
+script_paths = sorted(scripts_dir.glob("*.py"))
+assert len(script_paths) >= 24, f"Expected >= 24 engine scripts, found {len(script_paths)}"
+
+argparse_scripts = []
+for path in script_paths:
+    importlib.import_module(path.stem)
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    uses_argparse = any(
+        isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Attribute) and node.func.attr == "ArgumentParser")
+            or (isinstance(node.func, ast.Name) and node.func.id == "ArgumentParser")
+        )
+        for node in ast.walk(tree)
+    )
+    if uses_argparse:
+        argparse_scripts.append(path)
+
+assert any(
+    path.name == "refresh_embedding_representation_private_aggregate.py"
+    for path in argparse_scripts
+), "Expected refresh_embedding_representation_private_aggregate.py in argparse scripts"
+
+saved_argv = sys.argv[:]
+try:
+    for path in argparse_scripts:
+        buffer = io.StringIO()
+        sys.argv = [str(path), "--help"]
+        try:
+            with contextlib.redirect_stdout(buffer):
+                runpy.run_path(str(path), run_name="__main__")
+        except SystemExit as exc:
+            assert exc.code in (0, None), f"{path.name} --help exited with {exc.code}"
+        else:
+            raise AssertionError(f"{path.name} --help did not exit")
+        assert "usage:" in buffer.getvalue().lower(), f"{path.name} --help missing usage"
+finally:
+    sys.argv = saved_argv
+PY
 
 # First-run web/engine integration (requires npm run build)
 uv run --project engine python scripts/community_smoke.py

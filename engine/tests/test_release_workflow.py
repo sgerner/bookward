@@ -2,7 +2,10 @@ from itertools import permutations
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
+import sys
+import tomllib
 
 import pytest
 import yaml
@@ -11,6 +14,8 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 PUBLISH_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "publish.yml"
+AGENTS_MD_PATH = REPO_ROOT / "AGENTS.md"
+ENGINE_PYPROJECT_PATH = REPO_ROOT / "engine" / "pyproject.toml"
 
 
 def _load_workflow(path: Path) -> dict:
@@ -147,6 +152,78 @@ def test_ci_workflow_runs_engine_pytest_and_protects_main_and_tag_refs():
         if "pytest" in step.get("run", "")
     ]
     assert any("engine/tests" in cmd for cmd in pytest_commands)
+
+
+def test_ci_workflow_engine_compiles_all_python_trees_and_verifies_clis():
+    ci = _load_workflow(CI_WORKFLOW_PATH)
+    agents_md = AGENTS_MD_PATH.read_text(encoding="utf-8")
+    pyproject = tomllib.loads(ENGINE_PYPROJECT_PATH.read_text(encoding="utf-8"))
+
+    # Keep playwright out of engine dependencies while compiling root scripts/.
+    declared_deps = [
+        *pyproject["project"]["dependencies"],
+        *(
+            dep
+            for group in pyproject["project"].get("optional-dependencies", {}).values()
+            for dep in group
+        ),
+    ]
+    assert all("playwright" not in dep.lower() for dep in declared_deps)
+
+    steps_by_name = {
+        step["name"]: step["run"]
+        for step in ci["jobs"]["engine"]["steps"]
+        if "name" in step and "run" in step
+    }
+
+    compile_cmd = steps_by_name["Python compilation"].strip()
+    expected_targets = ("engine/afterword_engine", "engine/scripts", "engine/tests", "scripts")
+    assert compile_cmd == (
+        "uv run --project engine python -m compileall -q " + " ".join(expected_targets)
+    )
+    assert compile_cmd in agents_md
+
+    tracked_py = subprocess.run(
+        ["git", "ls-files", "*.py"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert len(tracked_py) >= 131
+    assert "scripts/reflow_overlay_audit.py" in tracked_py
+    for rel_path in tracked_py:
+        assert any(
+            rel_path == target or rel_path.startswith(f"{target}/")
+            for target in expected_targets
+        ), f"Tracked Python file {rel_path!r} is outside compileall targets {expected_targets}"
+
+    auth_cli_cmd = steps_by_name["Verify auth_admin CLI"].strip()
+    assert "python -m afterword_engine.auth_admin --help" in auth_cli_cmd
+    assert "list" in auth_cli_cmd
+    assert "restore" in auth_cli_cmd
+    assert "--confirm" in auth_cli_cmd
+    assert "AFTERWORD_DB" in auth_cli_cmd
+    assert "AFTERWORD_BACKUP_DIR" in auth_cli_cmd
+    assert auth_cli_cmd in agents_md
+
+    scripts_cmd = steps_by_name["Verify engine scripts"].strip()
+    assert "importlib.import_module" in scripts_cmd
+    assert "ArgumentParser" in scripts_cmd
+    assert "--help" in scripts_cmd
+    assert "refresh_embedding_representation_private_aggregate.py" in scripts_cmd
+    assert scripts_cmd in agents_md
+
+    # Execute the exact CI steps offline against the active interpreter.
+    python_bin = shlex.quote(sys.executable)
+    for step_name in ("Python compilation", "Verify auth_admin CLI", "Verify engine scripts"):
+        raw_script = steps_by_name[step_name]
+        offline_script = raw_script.replace("uv run --project engine python", python_bin)
+        subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", offline_script],
+            cwd=REPO_ROOT,
+            check=True,
+        )
 
 
 def test_publish_workflow_serializes_duplicate_tag_runs_and_ghcr_pushes():
