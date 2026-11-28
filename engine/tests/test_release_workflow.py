@@ -149,6 +149,28 @@ def test_ci_workflow_runs_engine_pytest_and_protects_main_and_tag_refs():
     assert any("engine/tests" in cmd for cmd in pytest_commands)
 
 
+def test_ci_containers_job_runs_full_stack_proxy_smoke_and_checks_lockout_logs():
+    ci = _load_workflow(CI_WORKFLOW_PATH)
+    container_steps = ci["jobs"]["containers"]["steps"]
+    smoke_step = next(
+        step for step in container_steps if step.get("name") == "Boot and smoke-test containers"
+    )
+    run_script = smoke_step["run"]
+
+    assert "openssl rand -hex 32" in run_script
+    assert "isolated-smoke-service" not in run_script
+    assert "ADDRESS_HEADER=x-forwarded-for" in run_script
+    assert "XFF_DEPTH=1" in run_script
+    assert "BOOKWARD_SMOKE_FULL_STACK=1" in run_script
+    assert "8000:8000" not in run_script
+
+    engine_health_idx = run_script.index("wait_for_healthy bookward-smoke-engine")
+    web_health_idx = run_script.index("wait_for_healthy bookward-smoke-web")
+    smoke_exec_idx = run_script.index("python /tmp/community_smoke.py")
+    log_check_idx = run_script.index("Rate-limited login password verification")
+    assert engine_health_idx < web_health_idx < smoke_exec_idx < log_check_idx
+
+
 def test_publish_workflow_serializes_duplicate_tag_runs_and_ghcr_pushes():
     ci = _load_workflow(CI_WORKFLOW_PATH)
     publish = _load_workflow(PUBLISH_WORKFLOW_PATH)

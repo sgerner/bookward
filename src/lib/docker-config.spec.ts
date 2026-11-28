@@ -178,4 +178,25 @@ describe.skipIf(!hasDockerConfig)('root Docker web build configuration', () => {
 		expect(userNodeIndex).toBeGreaterThan(buildCopyIndex);
 		expect(runtimeStage.some((line) => line.includes('chown -R'))).toBe(false);
 	});
+
+	it('keeps blank ADDRESS_HEADER default and probes /login?manual=1 in runtime HEALTHCHECK', () => {
+		const runtimeStage = parseStageInstructions(dockerfileLines, 'runtime');
+		const envLine = runtimeStage.find((line) => line.startsWith('ENV '));
+		expect(envLine).toBeDefined();
+		expect(envLine).toContain('ADDRESS_HEADER=""');
+		expect(envLine).toContain('XFF_DEPTH=1');
+
+		const userNodeIndex = runtimeStage.indexOf('USER node');
+		const exposeIndex = runtimeStage.indexOf('EXPOSE 3000');
+		const healthcheckIndex = runtimeStage.findIndex((line) => line.startsWith('HEALTHCHECK '));
+		const cmdIndex = runtimeStage.indexOf('CMD ["node", "server.js"]');
+
+		expect(healthcheckIndex).toBeGreaterThan(userNodeIndex);
+		expect(healthcheckIndex).toBeGreaterThan(exposeIndex);
+		expect(cmdIndex).toBeGreaterThan(healthcheckIndex);
+		expect(runtimeStage[healthcheckIndex]).toContain(
+			'HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD node -e',
+		);
+		expect(runtimeStage[healthcheckIndex]).toContain('/login?manual=1');
+	});
 });

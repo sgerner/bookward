@@ -157,6 +157,25 @@ jobs:
       - name: Boot and smoke-test containers
         run: |
           docker image inspect bookward:ci bookward-engine:ci >/dev/null
+          wait_for_healthy() {
+            local container="$1"
+            local label="$2"
+            for _ in $(seq 1 30); do
+              local status
+              status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container")
+              if [[ "$status" == "healthy" ]]; then
+                return 0
+              fi
+              if [[ "$status" == "none" ]] || [[ "$status" == "unhealthy" ]] || [[ "$(docker inspect --format '{{.State.Running}}' "$container")" != "true" ]]; then
+                echo "$label container failed health check (status=$status)" >&2
+                return 1
+              fi
+              sleep 2
+            done
+            echo "$label container did not become healthy in time" >&2
+            return 1
+          }
+          service_id="$(openssl rand -hex 32)"
           docker network create bookward-smoke
           docker run -d \
             --name bookward-smoke-engine \
@@ -165,46 +184,44 @@ jobs:
             --health-interval=2s \
             --health-timeout=5s \
             --health-retries=15 \
-            -e AFTERWORD_SERVICE_SECRET=isolated-smoke-service \
+            -e "AFTERWORD_SERVICE_SECRET=$service_id" \
             -e AFTERWORD_PUBLIC_URL=http://127.0.0.1:3000 \
             -e AFTERWORD_BACKUP_INTERVAL_HOURS=0 \
             -e AFTERWORD_SOURCE_SYNC_INTERVAL_HOURS=0 \
             -e AFTERWORD_EMBEDDING_BACKEND=local \
             -e AFTERWORD_EMBEDDING_MODEL=hashing-768 \
             bookward-engine:ci
-          for _ in $(seq 1 30); do
-            status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' bookward-smoke-engine)
-            if [[ "$status" == "healthy" ]]; then
-              break
-            fi
-            if [[ "$status" == "unhealthy" ]] || [[ "$(docker inspect --format '{{.State.Running}}' bookward-smoke-engine)" != "true" ]]; then
-              echo "Engine container failed health check (status=$status)" >&2
-              exit 1
-            fi
-            sleep 2
-          done
-          if [[ "$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' bookward-smoke-engine)" != "healthy" ]]; then
-            echo "Engine container did not become healthy in time" >&2
-            exit 1
-          fi
+          wait_for_healthy bookward-smoke-engine Engine
           test "$(docker exec bookward-smoke-engine id -un)" = "afterword"
           docker exec bookward-smoke-engine python -c "import json, urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/health')) == {'ok': True}"
           docker run -d \
             --name bookward-smoke-web \
             --network bookward-smoke \
+            --health-interval=2s \
+            --health-timeout=5s \
+            --health-retries=15 \
             -p 127.0.0.1:3000:3000 \
             -e ORIGIN=http://127.0.0.1:3000 \
             -e ENGINE_URL=http://engine:8000 \
-            -e ENGINE_SERVICE_SECRET=isolated-smoke-service \
+            -e "ENGINE_SERVICE_SECRET=$service_id" \
+            -e ADDRESS_HEADER=x-forwarded-for \
+            -e XFF_DEPTH=1 \
             -e OIDC_AUTO_LOGIN=false \
             bookward:ci
+          wait_for_healthy bookward-smoke-web Web
+          test "$(docker exec bookward-smoke-web id -un)" = "node"
           docker run --rm \
             --network host \
             -e BOOKWARD_SMOKE_URL=http://127.0.0.1:3000 \
+            -e BOOKWARD_SMOKE_FULL_STACK=1 \
             -v "$PWD/scripts/community_smoke.py:/tmp/community_smoke.py:ro" \
             bookward-engine:ci \
             python /tmp/community_smoke.py
-          test "$(docker exec bookward-smoke-web id -un)" = "node"
+          lockout_warnings=$(docker logs bookward-smoke-engine 2>&1 | grep -c "Rate-limited login password verification" || true)
+          if [[ "$lockout_warnings" -ne 2 ]]; then
+            echo "Expected 2 lockout warnings in engine logs, got $lockout_warnings" >&2
+            exit 1
+          fi
 
       - name: Print container logs on failure
         if: failure()

@@ -16,4 +16,5 @@ COPY --chown=node:node --from=build /app/build ./build
 COPY --chown=node:node --from=build /app/server.js ./server.js
 USER node
 EXPOSE 3000
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/login?manual=1', { redirect: 'manual' }).then((r) => process.exit(r.status === 200 ? 0 : 1), () => process.exit(1))"
 CMD ["node", "server.js"]
