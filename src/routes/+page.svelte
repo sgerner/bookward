@@ -479,16 +479,25 @@
   const allBooks = $derived.by(() => {
     const byId = new Map<number, PageBook>();
     for (const book of [
-      ...data.books,
       ...(data.digestReview.books ?? []),
+      ...data.books,
       ...data.decisions,
       ...additionalDiscoverBooks,
       ...filteredDiscoverBooks,
       ...additionalDecisionBooks,
       ...queriedDecisionBooks,
     ]) {
-      if (!byId.has(book.id)) {
+      const existing = byId.get(book.id);
+      if (!existing) {
         byId.set(book.id, withStatusOverride(book));
+      } else if (!existing.recommendation_run_id && book.recommendation_run_id) {
+        byId.set(
+          book.id,
+          withStatusOverride({
+            ...existing,
+            recommendation_run_id: book.recommendation_run_id,
+          }),
+        );
       }
     }
     return [...byId.values()];
@@ -703,17 +712,13 @@
     ).length,
   );
   const selectedDigestCount = $derived(selectedDigestIds.size);
-  const selectedDigestRunId = $derived.by(() => {
-    if (!selectedDigestIds.size) return "";
+  const selectedDigestEntries = $derived.by(() => {
+    if (!selectedDigestIds.size) return [] as Array<{ id: number; runId: string }>;
     const booksById = new Map(allBooks.map((book) => [book.id, book]));
-    let sharedRunId = "";
-    for (const id of selectedDigestIds) {
+    return [...selectedDigestIds].map((id) => {
       const runId = booksById.get(id)?.recommendation_run_id?.trim() ?? "";
-      if (runId.length < 8) return "";
-      if (!sharedRunId) sharedRunId = runId;
-      else if (sharedRunId !== runId) return "";
-    }
-    return sharedRunId;
+      return { id, runId: runId.length >= 8 ? runId : "" };
+    });
   });
   const defaultSourceEnabled = $derived(
     defaultSourceEnabledOverride ?? Boolean(data.profile.default_source_enabled),
@@ -2599,7 +2604,7 @@
 
   function recordBookEvent(
     candidateId: number,
-    eventType: "visible" | "detail_open" | "source_open" | "librarr_search" | "librarr_import",
+    eventType: "visible" | "detail_open" | "source_open" | "librarr_search",
     metadata: Record<string, unknown> = {},
   ) {
     const runId = String(allBooks.find((book) => book.id === candidateId)?.recommendation_run_id || "");
@@ -2992,7 +2997,6 @@
       };
       if (!response.ok)
         throw new Error(payloadErrorMessage(payload, "Librarr could not add that book."));
-      if (librarrSearchBook) recordBookEvent(librarrSearchBook.id, "librarr_import", { result_index: index });
       librarrSearchMessage = `${resultTitle(result)} added to Librarr.`;
       if (closeAfter) {
         announceActionSuccess(`${resultTitle(result)} added to Librarr.`);
@@ -3507,8 +3511,7 @@
               {#if selectedDigestCount > 0}
                 <form method="POST" action="?/shortlistBulk" use:enhance={setPendingDigestBulk()}>
                   <ProfileField profileId={data.user?.profile_id} />
-                  {#if selectedDigestRunId}<input type="hidden" name="run_id" value={selectedDigestRunId} />{/if}
-                  {#each [...selectedDigestIds] as id (id)}<input type="hidden" name="ids" value={id} />{/each}
+                  {#each selectedDigestEntries as entry (entry.id)}<input type="hidden" name="ids" value={entry.id} />{#if entry.runId}<input type="hidden" name="run_ids" value={`${entry.id}:${entry.runId}`} />{/if}{/each}
                   <button type="submit" class="btn btn-sm btn-reflow min-h-10 preset-filled-secondary-500" disabled={isPending("shortlist-bulk")} aria-busy={isPending("shortlist-bulk")}>
                     {#if isPending("shortlist-bulk")}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Add {selectedDigestCount} to shortlist
                   </button>

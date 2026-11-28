@@ -124,6 +124,7 @@ def create_recommendation_run(
     session_id: str = "",
     status: str | None = None,
     limit: int | None = None,
+    surface: str | None = None,
     ranking_metadata: dict[str, Any] | None = None,
     discovery_slate_metadata: dict[str, Any] | None = None,
     decision_evidence: dict[str, Any] | None = None,
@@ -136,9 +137,16 @@ def create_recommendation_run(
 
     if session_id:
         _validate_identifier(session_id, "session identifier")
+    if surface is not None:
+        if not isinstance(surface, str) or not re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9_.:-]{0,31}", surface
+        ):
+            raise ValueError("Invalid recommendation surface")
     items = list(recommendations)
     run_id = str(uuid.uuid4())
-    metadata = {"status": status or "all"}
+    metadata: dict[str, Any] = {"status": status or "all"}
+    if surface:
+        metadata["surface"] = surface
     if limit is not None:
         metadata["limit"] = int(limit)
     if ranking_metadata:
@@ -480,6 +488,11 @@ def record_event_in_connection(
             ).rowcount
         outcome_status = "none"
     archived_revision: int | None = None
+    fallback_archive_run_id = (
+        str(impression["run_id"])
+        if not effective_run_id and impression is not None
+        else None
+    )
     if (
         not duplicate
         or read_changed
@@ -489,6 +502,7 @@ def record_event_in_connection(
             con,
             event_key=event_key,
             run_id=effective_run_id,
+            fallback_run_id=fallback_archive_run_id,
             candidate_id=candidate_id,
             event_type=event_type,
             value=value,
@@ -507,6 +521,7 @@ def record_event_in_connection(
                 con,
                 event_key=event_key,
                 run_id=effective_run_id,
+                fallback_run_id=fallback_archive_run_id,
                 candidate_id=candidate_id,
                 event_type=event_type,
                 value=value,

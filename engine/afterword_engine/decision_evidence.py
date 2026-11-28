@@ -27,6 +27,7 @@ import numpy as np
 from .config import settings
 from .database import connect, transaction
 from .embeddings import content_hash
+from .evaluation import SHORTLIST_INTENT_KINDS
 from .identity import book_identity
 from .scoring import document
 
@@ -73,7 +74,7 @@ PROFILE_FIELDS = (
     "first_publication_year", "publication_work_id",
 )
 REQUEST_FIELDS = (
-    "status", "limit", "offset", "recommended_limit", "build_id",
+    "status", "limit", "offset", "recommended_limit", "surface", "build_id",
     "engine_revision", "pipeline_version", "ranking_at", "exploration_enabled",
     "exploration_epsilon", "exploration_stable_top_k",
 )
@@ -262,7 +263,7 @@ def _safe_context(context: Mapping[str, Any] | None) -> dict[str, Any]:
         if key not in context:
             continue
         value = context[key]
-        if key in {"build_id", "engine_revision", "pipeline_version"}:
+        if key in {"build_id", "engine_revision", "pipeline_version", "surface"}:
             output[key] = _safe_identifier(value)
         else:
             output[key] = _json_value(value)
@@ -2054,6 +2055,7 @@ def archive_recommendation_event(
     value: float | None,
     source: str,
     occurred_at: str,
+    fallback_run_id: str | None = None,
 ) -> int | None:
     """Append a run-linked or superseding unlinked event revision without mutable-catalog references.
 
@@ -2064,7 +2066,12 @@ def archive_recommendation_event(
     bounded by the global ``MAX_STORED_EVIDENCE_BYTES`` storage quota.
     """
 
-    if not run_id:
+    target_run_id = (
+        (run_id or "").strip()
+        or (fallback_run_id or "").strip()
+        or None
+    )
+    if not target_run_id:
         # Unlinked retraction/superseding revisions are not tied to one run_id;
         # they bypass MAX_ARCHIVED_EVENTS_PER_RUN and rely on _budget_allows below.
         has_prior_evidence = (
@@ -2084,7 +2091,7 @@ def archive_recommendation_event(
     else:
         count = connection.execute(
             "SELECT COUNT(*) count FROM recommendation_evidence_events WHERE run_id=?",
-            (run_id,),
+            (target_run_id,),
         ).fetchone()["count"]
         if int(count) >= MAX_ARCHIVED_EVENTS_PER_RUN:
             LOGGER.warning("Recommendation evidence event cap exceeded")
@@ -2096,7 +2103,7 @@ def archive_recommendation_event(
         + len(source.encode("utf-8"))
         + len(occurred_at.encode("utf-8"))
     )
-    if not _budget_allows(connection, estimated_bytes, exclude_run_ids=(run_id,)):
+    if not _budget_allows(connection, estimated_bytes, exclude_run_ids=(target_run_id,)):
         LOGGER.warning("Recommendation evidence storage quota reached for events")
         return None
     revision = int(
@@ -2116,7 +2123,7 @@ def archive_recommendation_event(
             (
                 event_key,
                 revision,
-                run_id,
+                target_run_id,
                 candidate_id,
                 event_type,
                 value,
@@ -2138,16 +2145,21 @@ def retract_recommendation_outcome_evidence(
     source: str,
     occurred_at: str,
     event_key: str | None = None,
+    label_kinds: Iterable[str] = SHORTLIST_INTENT_KINDS,
 ) -> int:
-    """Append retraction revisions so replay hides retracted explicit feedback without deleting rows."""
+    """Append retraction revisions so replay hides retracted shortlist-intent outcomes without deleting rows."""
 
+    kinds = tuple(sorted({str(kind) for kind in label_kinds if str(kind)}))
+    if not kinds:
+        return 0
+    kind_marks = ",".join("?" for _ in kinds)
     params: tuple[Any, ...]
     if event_key is not None:
-        where_clause = "o.event_key=? AND o.label_kind='explicit_feedback'"
-        params = (event_key,)
+        where_clause = f"o.event_key=? AND o.label_kind IN ({kind_marks})"
+        params = (event_key, *kinds)
     else:
-        where_clause = "o.candidate_id=? AND o.label_kind='explicit_feedback'"
-        params = (int(candidate_id),)
+        where_clause = f"o.candidate_id=? AND o.label_kind IN ({kind_marks})"
+        params = (int(candidate_id), *kinds)
     active_keys = [
         str(item["event_key"])
         for item in connection.execute(

@@ -74,6 +74,7 @@ type Overview = {
   recommendation_run_id?: string;
   recommendations: Array<{
     id: number;
+    recommendation_run_id?: string;
     title: string;
     author: string;
     description: string;
@@ -225,42 +226,65 @@ export const load: PageServerLoad = async ({ url, locals }) => {
     evidence_complete_runs: 0,
     evidence_incomplete_runs: 0,
   };
-  const overviewRequest = engine<Overview>(
-    "/api/overview?recommendation_limit=24&decision_limit=24",
-  );
-  const backupStatusRequest = engine<BackupStatus>("/api/backups")
-    .then((status) => ({ ...fallbackBackupStatus, ...status }))
-    .catch(() => fallbackBackupStatus);
-  const catalogQualityRequest = engine<unknown>("/api/candidates/quality").catch(
-    () => null,
-  );
+  type DigestReviewResponse = {
+    ids?: unknown[];
+    items?: Overview["recommendations"];
+    found?: boolean;
+    recommendation_run_id?: string;
+  };
   let digestPeriod = url.searchParams.get("digest_period");
-  const digestReviewRequest = digestPeriod
-    ? engine<{
-        ids?: unknown[];
-        items?: Overview["recommendations"];
-        found?: boolean;
-      }>(`/api/digest/review?period=${encodeURIComponent(digestPeriod)}`).catch(
-        () => null,
-      )
-    : Promise.resolve(null);
   let overview: Overview;
-  try {
-    overview = await overviewRequest;
-  } catch {
-    throw httpError(503, "Bookward's recommendation engine is unavailable.");
+  let backupStatus: BackupStatus;
+  let rawCatalogQuality: unknown;
+  let review: DigestReviewResponse | null = null;
+  if (digestPeriod) {
+    const backupStatusRequest = engine<BackupStatus>("/api/backups")
+      .then((status) => ({ ...fallbackBackupStatus, ...status }))
+      .catch(() => fallbackBackupStatus);
+    const catalogQualityRequest = engine<unknown>(
+      "/api/candidates/quality",
+    ).catch(() => null);
+    review = await engine<DigestReviewResponse>(
+      `/api/digest/review?period=${encodeURIComponent(digestPeriod)}`,
+    ).catch(() => null);
+    if (review?.found === false) {
+      digestPeriod = null;
+    }
+    const overviewPath =
+      digestPeriod && review
+        ? "/api/overview?recommendation_limit=24&decision_limit=24&track_recommendations=false"
+        : "/api/overview?recommendation_limit=24&decision_limit=24";
+    try {
+      [overview, backupStatus, rawCatalogQuality] = await Promise.all([
+        engine<Overview>(overviewPath),
+        backupStatusRequest,
+        catalogQualityRequest,
+      ]);
+    } catch {
+      throw httpError(503, "Bookward's recommendation engine is unavailable.");
+    }
+  } else {
+    try {
+      [overview, backupStatus, rawCatalogQuality] = await Promise.all([
+        engine<Overview>(
+          "/api/overview?recommendation_limit=24&decision_limit=24",
+        ),
+        engine<BackupStatus>("/api/backups")
+          .then((status) => ({ ...fallbackBackupStatus, ...status }))
+          .catch(() => fallbackBackupStatus),
+        engine<unknown>("/api/candidates/quality").catch(() => null),
+      ]);
+    } catch {
+      throw httpError(503, "Bookward's recommendation engine is unavailable.");
+    }
   }
-  const [backupStatus, rawCatalogQuality] = await Promise.all([
-    backupStatusRequest,
-    catalogQualityRequest,
-  ]);
   const catalogQuality = normalizeCatalogQuality(rawCatalogQuality);
   const builtIn = overview.sources.find((source) => source.is_default);
   const runId = overview.recommendation_run_id ?? "";
   const books = overview.recommendations.map((book) =>
     toPageBook({
       ...book,
-      recommendation_run_id: runId,
+      recommendation_run_id: book.recommendation_run_id ?? runId,
     }),
   );
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));
@@ -269,25 +293,25 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   );
   let digestReviewIds: number[] = [];
   let digestReviewBooks: typeof books = [];
-  if (digestPeriod) {
-    const review = await digestReviewRequest;
-    if (review) {
-      digestReviewIds = Array.isArray(review.ids)
-        ? review.ids.filter((value): value is number => Number.isInteger(value))
-        : [];
-      if (review.found === false) {
-        digestPeriod = null;
-        digestReviewIds = [];
-      } else if (Array.isArray(review.items)) {
-        digestReviewBooks = review.items.map((item) => {
-          const existing = overviewBooksById.get(item.id);
-          return existing ?? toPageBook({ ...item, recommendation_run_id: "" });
-        });
-      } else {
-        digestReviewBooks = digestReviewIds
-          .map((id) => overviewBooksById.get(id))
-          .filter((item): item is (typeof books)[number] => Boolean(item && item.status === "recommended"));
-      }
+  if (digestPeriod && review) {
+    digestReviewIds = Array.isArray(review.ids)
+      ? review.ids.filter((value): value is number => Number.isInteger(value))
+      : [];
+    const digestRunId =
+      typeof review.recommendation_run_id === "string"
+        ? review.recommendation_run_id
+        : "";
+    if (Array.isArray(review.items)) {
+      digestReviewBooks = review.items.map((item) =>
+        toPageBook({
+          ...item,
+          recommendation_run_id: item.recommendation_run_id ?? digestRunId,
+        }),
+      );
+    } else {
+      digestReviewBooks = digestReviewIds
+        .map((id) => overviewBooksById.get(id))
+        .filter((item): item is (typeof books)[number] => Boolean(item && item.status === "recommended"));
     }
   }
   const recommendationGenres = Array.isArray(overview.recommendation_genres)
@@ -1615,6 +1639,19 @@ export const actions: Actions = {
       .map((result) => result.data);
     const uniqueIds = [...new Set(ids)];
     if (!uniqueIds.length) return fail(400, { message: "Select at least one book first." });
+    const uniqueIdSet = new Set(uniqueIds);
+    const runIds: Record<number, string> = {};
+    for (const rawEntry of formData.getAll("run_ids")) {
+      if (typeof rawEntry !== "string") continue;
+      const separatorIndex = rawEntry.indexOf(":");
+      if (separatorIndex <= 0) continue;
+      const parsedId = idSchema.safeParse(rawEntry.slice(0, separatorIndex).trim());
+      if (!parsedId.success || !uniqueIdSet.has(parsedId.data)) continue;
+      const itemRunId = rawEntry.slice(separatorIndex + 1).trim();
+      if (itemRunId.length >= 8 && itemRunId.length <= 128) {
+        runIds[parsedId.data] = itemRunId;
+      }
+    }
     try {
       const result = await engine<{
         updated?: number;
@@ -1627,6 +1664,7 @@ export const actions: Actions = {
             ids: uniqueIds,
             action: "save",
             ...(runId ? { run_id: runId } : {}),
+            ...(Object.keys(runIds).length ? { run_ids: runIds } : {}),
           }),
         },
       );
