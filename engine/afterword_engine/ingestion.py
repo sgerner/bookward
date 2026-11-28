@@ -3142,8 +3142,21 @@ def _should_discover_html_feeds(content: bytes, content_type: str, source_url: s
     return not _is_feed_response(content, content_type)
 
 
+def _is_wp_rest_rel(rel: str) -> bool:
+    if "://" not in rel:
+        return False
+    parsed_rel = urlparse(rel)
+    return (
+        parsed_rel.scheme in {"http", "https"}
+        and parsed_rel.hostname == "api.w.org"
+        and parsed_rel.path in {"", "/"}
+        and not parsed_rel.query
+        and not parsed_rel.fragment
+    )
+
+
 def _is_generic_rest_link(rels: set[str], mime_type: str, title: str, parsed) -> bool:
-    if "oembed" in rels or "https://api.w.org/" in rels or "oembed" in mime_type:
+    if "oembed" in rels or any(_is_wp_rest_rel(rel) for rel in rels) or "oembed" in mime_type:
         return True
     if OEMBED_HINT_RE.search(title) or OEMBED_HINT_RE.search(f"{parsed.path}?{parsed.query}"):
         return True

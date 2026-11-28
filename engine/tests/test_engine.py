@@ -835,6 +835,9 @@ def test_discover_feed_urls_supports_json_feed_and_skips_generic_rest_links():
       <head>
         <link rel="alternate" type="application/json" title="JSON" href="/wp-json/wp/v2/pages/42" />
         <link rel="alternate" type="application/json" title="WP REST Feed" href="/wp-json/wp/v2/posts" />
+        <link rel="alternate https://api.w.org/" type="application/json" title="WP Custom REST Feed" href="/custom-api/feed" />
+        <link rel="alternate http://api.w.org" type="application/feed+json" href="/custom-api/root.json" />
+        <link rel="alternate https://example.org/https://api.w.org/" type="application/feed+json" href="/curated.json" />
         <link rel="alternate" type="application/json" href="/?rest_route=/wp/v2/posts" />
         <link rel="alternate" type="application/json+oembed" href="/wp-json/oembed/1.0/embed?url=https%3A%2F%2Fnewsletter.example.test%2Fbook-feed" />
         <link rel="alternate" type="application/json" title="oEmbed Feed" href="/oembed.json?url=https%3A%2F%2Fnewsletter.example.test%2Fpost" />
@@ -858,6 +861,7 @@ def test_discover_feed_urls_supports_json_feed_and_skips_generic_rest_links():
         original_url="https://newsletter.example.test",
     )
     assert discovered == [
+        "https://newsletter.example.test/curated.json",
         "https://newsletter.example.test/blog/index.json",
         "https://newsletter.example.test/posts.json",
         "https://newsletter.example.test/dispatches.json",
