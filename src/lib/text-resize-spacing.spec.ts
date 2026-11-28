@@ -138,7 +138,16 @@ type HarnessAssets = {
   files: Map<string, { body: string | Uint8Array; contentType: string }>;
 };
 
-async function buildRealComponentHarness(): Promise<HarnessAssets> {
+let cachedHarnessPromise: Promise<HarnessAssets> | null = null;
+
+function buildRealComponentHarness(): Promise<HarnessAssets> {
+  if (!cachedHarnessPromise) {
+    cachedHarnessPromise = buildRealComponentHarnessUncached();
+  }
+  return cachedHarnessPromise;
+}
+
+async function buildRealComponentHarnessUncached(): Promise<HarnessAssets> {
   const virtualEntryId = "\0virtual:reflow-harness-entry.ts";
   const virtualPageStateId = "\0virtual:kit-app-state.svelte.js";
   const virtualFormsId = "\0virtual:kit-app-forms.js";
@@ -176,6 +185,7 @@ async function buildRealComponentHarness(): Promise<HarnessAssets> {
             form: null,
             state: {},
           });
+          export const liveHomeProps = $state({ data: {}, form: null });
           export function setHarnessPage(patch) {
             if (patch.href) page.url = new URL(patch.href, window.location.origin);
             if (typeof patch.status === 'number') page.status = patch.status;
@@ -226,7 +236,7 @@ async function buildRealComponentHarness(): Promise<HarnessAssets> {
       if (id === virtualEntryId) {
         return `
           import { flushSync, mount, unmount } from 'svelte';
-          import { setHarnessPage } from '$app/state';
+          import { liveHomeProps, setHarnessPage } from '$app/state';
           import '${join(ROUTES_DIR, "layout.css")}';
           import HomePage from '${join(ROUTES_DIR, "+page.svelte")}';
           import LoginPage from '${join(ROUTES_DIR, "login/+page.svelte")}';
@@ -259,9 +269,30 @@ async function buildRealComponentHarness(): Promise<HarnessAssets> {
               });
               const Component = routes[routeName];
               flushSync(() => {
-                currentInstance = mount(Component, { target, props });
+                if (routeName === 'home') {
+                  liveHomeProps.data = props.data;
+                  liveHomeProps.form = props.form ?? null;
+                  currentInstance = mount(Component, {
+                    target,
+                    props: {
+                      get data() {
+                        return liveHomeProps.data;
+                      },
+                      get form() {
+                        return liveHomeProps.form;
+                      },
+                    },
+                  });
+                } else {
+                  currentInstance = mount(Component, { target, props });
+                }
               });
               return true;
+            },
+            setForm(nextForm) {
+              flushSync(() => {
+                liveHomeProps.form = nextForm;
+              });
             },
             setPage(patch) {
               flushSync(() => {
@@ -387,7 +418,7 @@ async function withHarnessServer<T>(
       );
       return;
     }
-    if (reqUrl.pathname === "/api/books/read") {
+    if (reqUrl.pathname === "/api/books/read" || reqUrl.pathname === "/api/reading-history") {
       res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
       res.end(
         JSON.stringify({
@@ -408,7 +439,10 @@ async function withHarnessServer<T>(
       );
       return;
     }
-    if (reqUrl.pathname === "/api/books/read/scores") {
+    if (
+      reqUrl.pathname === "/api/books/read/scores" ||
+      reqUrl.pathname === "/api/reading-history/scores"
+    ) {
       res.writeHead(503, { "content-type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ detail: "Temporary score service interruption." }));
       return;
@@ -461,6 +495,7 @@ async function withHeadlessChrome<T>(fn: (cdp: CdpClient) => Promise<T>): Promis
         "--no-sandbox",
         "--disable-gpu",
         "--disable-dev-shm-usage",
+        "--disable-smooth-scrolling",
         "--enable-features=NetworkService,NetworkServiceInProcess",
         `--remote-debugging-port=${debugPort}`,
         `--user-data-dir=${tempDir}`,
@@ -1249,5 +1284,532 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
       });
     },
     45_000,
+  );
+
+  chromeIt(
+    "syncs sticky-shell scroll-padding and toast anchoring via ResizeObserver, yields Escape precedence, clears undo banners on view switch, demotes at 320x568 200%, and passes Tab/Shift+Tab focus sweeps across all 5 reader views",
+    async () => {
+      const assets = await buildRealComponentHarness();
+      const homeData = {
+        ...createHomeFixtureData(),
+        digestReview: { requested: false, ids: [], books: [] },
+      };
+
+      await withHarnessServer(assets, async (baseUrl) => {
+        await withHeadlessChrome(async (cdp) => {
+          const pressKey = async (
+            key: "Tab" | "Escape",
+            { shift = false }: { shift?: boolean } = {},
+          ) => {
+            const vk = key === "Tab" ? 9 : 27;
+            const modifiers = shift ? 8 : 0;
+            await cdp.send("Input.dispatchKeyEvent", {
+              type: "keyDown",
+              key,
+              code: key,
+              windowsVirtualKeyCode: vk,
+              nativeVirtualKeyCode: vk,
+              modifiers,
+            });
+            await cdp.send("Input.dispatchKeyEvent", {
+              type: "keyUp",
+              key,
+              code: key,
+              windowsVirtualKeyCode: vk,
+              nativeVirtualKeyCode: vk,
+              modifiers,
+            });
+          };
+
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: 375,
+            height: 812,
+            deviceScaleFactor: 2,
+            mobile: false,
+          });
+          await cdp.send("Page.navigate", { url: baseUrl });
+
+          for (let attempt = 0; attempt < 80; attempt++) {
+            const ready = await cdp.eval<boolean>(
+              "typeof window.__harness?.mountRoute === 'function'",
+            );
+            if (ready) break;
+            await new Promise((r) => setTimeout(r, 50));
+          }
+
+          await cdp.eval(
+            `window.__harness.mountRoute('home', { data: ${JSON.stringify(homeData)}, form: null }, { href: '${baseUrl}/' })`,
+          );
+
+          // 1 & 2. Verify ResizeObserver scroll-padding and toast anchoring across 280px–1280px from 100% to 200%
+          const viewportChecks: Array<{ width: number; height: number; fontPct: number }> = [
+            { width: 280, height: 812, fontPct: 100 },
+            { width: 280, height: 812, fontPct: 200 },
+            { width: 375, height: 812, fontPct: 100 },
+            { width: 375, height: 812, fontPct: 200 },
+            { width: 768, height: 900, fontPct: 100 },
+            { width: 768, height: 900, fontPct: 200 },
+            { width: 1280, height: 800, fontPct: 100 },
+            { width: 1280, height: 800, fontPct: 200 },
+          ];
+
+          for (const { width, height, fontPct } of viewportChecks) {
+            await cdp.send("Emulation.setDeviceMetricsOverride", {
+              width,
+              height,
+              deviceScaleFactor: 2,
+              mobile: false,
+            });
+            await cdp.eval(`(async () => {
+              window.scrollTo(0, 0);
+              if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+              document.getElementById('mode-override').textContent = ${JSON.stringify(
+                `${fontPct === 100 ? "" : `html { font-size: ${fontPct}% !important; } `}* { transition: none !important; animation: none !important; }`,
+              )};
+              window.__harness.setForm({
+                id: 101,
+                undo_id: 901,
+                message: 'Saved The Long Way to a Small, Angry Planet to shortlist.',
+              });
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            })()`);
+
+            const metrics = await cdp.eval<{
+              demoted: boolean;
+              headerHeight: number;
+              headerBottom: number;
+              mobileNavHeight: number;
+              toastTop: number;
+              toastBottom: number;
+              toastHeight: number;
+              scrollPaddingTop: number;
+              scrollPaddingBottom: number;
+              headerPos: string;
+              navPos: string;
+            }>(`(() => {
+              const shell = document.querySelector('[data-sticky-shell]');
+              const header = shell.querySelector(':scope > header');
+              const nav = shell.querySelector(':scope > nav[aria-label="Mobile navigation"]');
+              const toast = shell.querySelector('[data-sticky-toast-stack]');
+              const rootCs = getComputedStyle(document.documentElement);
+              const navCs = getComputedStyle(nav);
+              const hr = header.getBoundingClientRect();
+              const nr = navCs.display === 'none' ? { height: 0 } : nav.getBoundingClientRect();
+              const tr = toast.getBoundingClientRect();
+              return {
+                demoted: shell.getAttribute('data-sticky-demoted') === 'true',
+                headerHeight: hr.height,
+                headerBottom: hr.bottom,
+                mobileNavHeight: nr.height,
+                toastTop: tr.top,
+                toastBottom: tr.bottom,
+                toastHeight: tr.height,
+                scrollPaddingTop: parseFloat(rootCs.scrollPaddingTop) || 0,
+                scrollPaddingBottom: parseFloat(rootCs.scrollPaddingBottom) || 0,
+                headerPos: getComputedStyle(header).position,
+                navPos: navCs.position,
+              };
+            })()`);
+
+            const label = `${width}x${height}@${fontPct}%`;
+            if (metrics.demoted) {
+              expect(metrics.headerPos, `${label} demoted header`).toBe("static");
+              expect(metrics.scrollPaddingTop, `${label} demoted scrollPaddingTop`).toBe(0);
+              expect(metrics.scrollPaddingBottom, `${label} demoted scrollPaddingBottom`).toBe(0);
+            } else {
+              expect(
+                metrics.toastTop,
+                `${label} toast anchored below live header`,
+              ).toBeGreaterThanOrEqual(metrics.headerBottom + 8);
+              expect(
+                metrics.scrollPaddingTop,
+                `${label} scrollPaddingTop clears header + active toast`,
+              ).toBeGreaterThanOrEqual(metrics.toastBottom + 12);
+              if (width < 768) {
+                expect(
+                  metrics.scrollPaddingBottom,
+                  `${label} scrollPaddingBottom clears mobile nav`,
+                ).toBeGreaterThanOrEqual(metrics.mobileNavHeight + 12);
+              } else {
+                expect(metrics.scrollPaddingBottom, `${label} desktop scrollPaddingBottom`).toBe(0);
+              }
+            }
+          }
+
+          // 5. Verify 320x568 at 200% text size demotes oversized sticky chrome to static flow and zeroes scroll-padding
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: 320,
+            height: 568,
+            deviceScaleFactor: 2,
+            mobile: false,
+          });
+          await cdp.eval(`(async () => {
+            window.scrollTo(0, 0);
+            document.getElementById('mode-override').textContent = 'html { font-size: 200% !important; } * { transition: none !important; animation: none !important; }';
+            window.__harness.setForm(null);
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          })()`);
+
+          const demoted320 = await cdp.eval<{
+            demotedAttr: string | null;
+            headerPosition: string;
+            navPosition: string;
+            scrollPaddingTop: string;
+            scrollPaddingBottom: string;
+          }>(`(() => {
+            const shell = document.querySelector('[data-sticky-shell]');
+            const header = shell.querySelector(':scope > header');
+            const nav = shell.querySelector(':scope > nav[aria-label="Mobile navigation"]');
+            const rootCs = getComputedStyle(document.documentElement);
+            return {
+              demotedAttr: shell.getAttribute('data-sticky-demoted'),
+              headerPosition: getComputedStyle(header).position,
+              navPosition: getComputedStyle(nav).position,
+              scrollPaddingTop: rootCs.scrollPaddingTop,
+              scrollPaddingBottom: rootCs.scrollPaddingBottom,
+            };
+          })()`);
+          expect(demoted320).toEqual({
+            demotedAttr: "true",
+            headerPosition: "static",
+            navPosition: "static",
+            scrollPaddingTop: "0px",
+            scrollPaddingBottom: "0px",
+          });
+
+          // 3. Verify Escape overlay precedence (openReadMenuId, PopoverDialog, ModalDialog, <select>) and focus-preserving toast dismissal
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: 1280,
+            height: 800,
+            deviceScaleFactor: 2,
+            mobile: false,
+          });
+          await cdp.eval(`(() => {
+            document.getElementById('mode-override').textContent = '';
+            window.scrollTo(0, 0);
+            window.__harness.setForm({
+              id: 101,
+              undo_id: 902,
+              message: 'Saved The Long Way to a Small, Angry Planet.',
+            });
+            window.__harness.setForm({
+              message: 'Librarr connection settings saved.',
+            });
+            document
+              .querySelector('[data-sticky-toast-stack] [role="group"]')
+              ?.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true }));
+            window.dispatchEvent(new Event('resize'));
+          })()`);
+          await new Promise((r) => setTimeout(r, 30));
+
+          // Both undoBanner and transientNotice are active inside [data-sticky-toast-stack]
+          expect(
+            await cdp.eval<number>(
+              "document.querySelectorAll('[data-sticky-toast-stack] > :not([inert])').length",
+            ),
+          ).toBe(2);
+
+          // 3a. openReadMenuId takes precedence over toast dismissal
+          await cdp.eval(`document.querySelector('[data-read-menu-trigger="101"]').click()`);
+          expect(
+            await cdp.eval<string>(
+              "document.querySelector('[data-read-menu-trigger=\"101\"]').getAttribute('aria-expanded')",
+            ),
+          ).toBe("true");
+          await pressKey("Escape");
+          await new Promise((r) => setTimeout(r, 25));
+          expect(
+            await cdp.eval<string>(
+              "document.querySelector('[data-read-menu-trigger=\"101\"]').getAttribute('aria-expanded')",
+            ),
+          ).toBe("false");
+          expect(
+            await cdp.eval<number>(
+              "document.querySelectorAll('[data-sticky-toast-stack] > :not([inert])').length",
+            ),
+          ).toBe(2);
+
+          // 3b. PopoverDialog takes precedence over toast dismissal
+          await cdp.eval(`document.querySelector('button[aria-label="Open profile menu"]').click()`);
+          expect(
+            await cdp.eval<boolean>(
+              "Boolean(document.querySelector('[data-popover-root][data-popover-open=\"true\"]'))",
+            ),
+          ).toBe(true);
+          await pressKey("Escape");
+          await new Promise((r) => setTimeout(r, 25));
+          expect(
+            await cdp.eval<boolean>(
+              "Boolean(document.querySelector('[data-popover-root][data-popover-open=\"true\"]'))",
+            ),
+          ).toBe(false);
+          expect(
+            await cdp.eval<number>(
+              "document.querySelectorAll('[data-sticky-toast-stack] > :not([inert])').length",
+            ),
+          ).toBe(2);
+
+          // 3c. ModalDialog takes precedence over toast dismissal
+          await cdp.eval(`(async () => {
+            document.querySelector('[data-read-menu-trigger="101"]').click();
+            await new Promise((r) => setTimeout(r, 20));
+            document.querySelector('[data-read-menu-root="101"] button[aria-label^="Mark Read:"]').click();
+          })()`);
+          expect(
+            await cdp.eval<boolean>("Boolean(document.querySelector('dialog[open]'))"),
+          ).toBe(true);
+          await pressKey("Escape");
+          await new Promise((r) => setTimeout(r, 35));
+          expect(
+            await cdp.eval<boolean>("Boolean(document.querySelector('dialog[open]'))"),
+          ).toBe(false);
+          expect(
+            await cdp.eval<number>(
+              "document.querySelectorAll('[data-sticky-toast-stack] > :not([inert])').length",
+            ),
+          ).toBe(2);
+
+          // 3d. Focused native <select> yields Escape without dismissing toasts
+          await cdp.eval(`(() => {
+            const selectEl = document.querySelector('#main-content select');
+            selectEl.focus();
+          })()`);
+          await pressKey("Escape");
+          await new Promise((r) => setTimeout(r, 25));
+          expect(
+            await cdp.eval<number>(
+              "document.querySelectorAll('[data-sticky-toast-stack] > :not([inert])').length",
+            ),
+          ).toBe(2);
+
+          // 3e. Escape from a standard button in #main-content dismisses BOTH undoBanner & transientNotice without moving focus
+          const beforeFocusLabel = await cdp.eval<string>(`(() => {
+            const btn = document.querySelector('#main-content button[aria-label^="Pass on "]');
+            btn.focus();
+            return document.activeElement?.getAttribute('aria-label') ?? '';
+          })()`);
+          expect(beforeFocusLabel.startsWith("Pass on ")).toBe(true);
+          await pressKey("Escape");
+          await new Promise((r) => setTimeout(r, 220));
+          const afterEscape = await cdp.eval<{
+            toastStackPresent: boolean;
+            activeLabel: string;
+          }>(`(() => ({
+            toastStackPresent: Boolean(document.querySelector('[data-sticky-toast-stack]')),
+            activeLabel: document.activeElement?.getAttribute('aria-label') ?? '',
+          }))()`);
+          expect(afterEscape).toEqual({
+            toastStackPresent: false,
+            activeLabel: beforeFocusLabel,
+          });
+
+          // 4. Client-side view switch clears stale undoBanner
+          await cdp.eval(`(() => {
+            window.__harness.setForm({
+              id: 101,
+              undo_id: 903,
+              message: 'Moved book from Discover.',
+            });
+          })()`);
+          expect(
+            await cdp.eval<boolean>("Boolean(document.querySelector('[data-sticky-toast-stack]'))"),
+          ).toBe(true);
+          await cdp.eval(`(() => {
+            const savedNavBtn = Array.from(document.querySelectorAll('nav[aria-label="Primary navigation"] button'))
+              .find((b) => (b.textContent || '').includes('Shortlist') || (b.textContent || '').includes('Saved'));
+            savedNavBtn.click();
+          })()`);
+          await new Promise((r) => setTimeout(r, 220));
+          expect(
+            await cdp.eval<boolean>("Boolean(document.querySelector('[data-sticky-toast-stack]'))"),
+          ).toBe(false);
+
+          // 6. Tab and Shift+Tab sweeps across all 5 reader views from 100% to 200% text size record 0 completely hidden controls
+          const sweepViews = [
+            { view: "discover", navMatch: "Discover" },
+            { view: "saved", navMatch: "Saved" },
+            { view: "decisions", navMatch: "History" },
+            { view: "sources", navMatch: "Sources" },
+            { view: "settings", navMatch: "Settings" },
+          ] as const;
+
+          const runFocusSweep = async (label: string) => {
+            const count = await cdp.eval<number>(`(() => {
+              const focusable = Array.from(
+                document.querySelectorAll(
+                  'a[href], button:not(:disabled), input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])',
+                ),
+              ).filter((el) => {
+                if (el.closest('[hidden]') || el.closest('dialog:not([open])')) return false;
+                const cs = getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+                if (el.classList.contains('sr-only')) return true;
+                return el.getClientRects().length > 0;
+              });
+              return focusable.length;
+            })()`);
+
+            const checkActiveNotCompletelyHidden = async (dir: string, step: number) => {
+              const hidden = await cdp.eval<string | null>(`(async () => {
+                const evaluateActive = () => {
+                  const active = document.activeElement;
+                  if (!active || active === document.body || active === document.documentElement) {
+                    return null;
+                  }
+                  const visual =
+                    active.classList.contains('sr-only') && active.closest('label')
+                      ? active.closest('label')
+                      : active;
+                  const rect = visual.getBoundingClientRect();
+                  if (rect.width <= 0 || rect.height <= 0) return null;
+
+                  const vw = window.innerWidth;
+                  const vh = window.innerHeight;
+                  const clampedLeft = Math.max(1, Math.min(vw - 2, rect.left + 2));
+                  const clampedRight = Math.max(1, Math.min(vw - 2, rect.right - 2));
+                  const clampedTop = Math.max(1, Math.min(vh - 2, rect.top + 2));
+                  const clampedBottom = Math.max(1, Math.min(vh - 2, rect.bottom - 2));
+                  const cx = Math.max(1, Math.min(vw - 2, (rect.left + rect.right) / 2));
+                  const cy = Math.max(1, Math.min(vh - 2, (rect.top + rect.bottom) / 2));
+
+                  if (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw) {
+                    const rootCs = getComputedStyle(document.documentElement);
+                    const shell = document.querySelector('[data-sticky-shell]');
+                    return (
+                      'offscreen:' +
+                      (active.getAttribute('aria-label') || active.textContent || active.tagName).trim().slice(0, 60) +
+                      ' [rect=' + Math.round(rect.top) + '..' + Math.round(rect.bottom) +
+                      ' vh=' + vh + ' scrollY=' + Math.round(window.scrollY) +
+                      ' spTop=' + rootCs.scrollPaddingTop +
+                      ' demoted=' + shell?.getAttribute('data-sticky-demoted') + ']'
+                    );
+                  }
+
+                  const pts = [
+                    [cx, cy],
+                    [clampedLeft, clampedTop],
+                    [clampedRight, clampedTop],
+                    [clampedLeft, clampedBottom],
+                    [clampedRight, clampedBottom],
+                  ];
+                  const labelAnc = visual.closest('label');
+                  for (const [px, py] of pts) {
+                    if (px < rect.left - 1 || px > rect.right + 1 || py < rect.top - 1 || py > rect.bottom + 1) {
+                      continue;
+                    }
+                    const topEl = document.elementFromPoint(px, py);
+                    if (!topEl) continue;
+                    if (
+                      topEl === visual ||
+                      visual.contains(topEl) ||
+                      topEl.contains(visual) ||
+                      (labelAnc && labelAnc.contains(topEl))
+                    ) {
+                      return null;
+                    }
+                  }
+                  const topCenter = document.elementFromPoint(cx, cy);
+                  const rootCs = getComputedStyle(document.documentElement);
+                  const shell = document.querySelector('[data-sticky-shell]');
+                  const hdr = shell?.querySelector(':scope > header')?.getBoundingClientRect();
+                  return (
+                    'obscured:' +
+                    (active.getAttribute('aria-label') || active.textContent || active.tagName)
+                      .trim()
+                      .replace(/\\s+/g, ' ')
+                      .slice(0, 50) +
+                    ' by ' +
+                    (topCenter ? topCenter.tagName + '.' + (topCenter.className || '').toString().slice(0, 40) : 'none') +
+                    ' [rect=' + Math.round(rect.top) + '..' + Math.round(rect.bottom) +
+                    ' hdrBottom=' + Math.round(hdr?.bottom ?? -1) +
+                    ' scrollY=' + Math.round(window.scrollY) +
+                    ' spTop=' + rootCs.scrollPaddingTop +
+                    ' spBot=' + rootCs.scrollPaddingBottom +
+                    ' demoted=' + shell?.getAttribute('data-sticky-demoted') + ']'
+                  );
+                };
+
+                let problem = evaluateActive();
+                for (let retry = 0; problem && retry < 6; retry++) {
+                  await new Promise((r) => requestAnimationFrame(r));
+                  problem = evaluateActive();
+                }
+                return problem;
+              })()`);
+              if (hidden) {
+                throw new Error(`${label} [${dir} step ${step}] ${hidden}`);
+              }
+            };
+
+            await cdp.eval(`(async () => {
+              document.body.tabIndex = -1;
+              document.body.focus({ preventScroll: true });
+              document.body.removeAttribute('tabindex');
+              window.scrollTo(0, 0);
+              await new Promise((r) => requestAnimationFrame(r));
+            })()`);
+            const steps = Math.min(count + 2, 60);
+            for (let step = 0; step < steps; step++) {
+              await pressKey("Tab");
+              await checkActiveNotCompletelyHidden("Tab", step);
+            }
+            for (let step = 0; step < steps; step++) {
+              await pressKey("Tab", { shift: true });
+              await checkActiveNotCompletelyHidden("Shift+Tab", step);
+            }
+          };
+
+          const sweepConfigs = [
+            { width: 375, height: 812, fontPct: 100, withToast: true },
+            { width: 375, height: 812, fontPct: 200, withToast: true },
+            { width: 320, height: 568, fontPct: 200, withToast: false },
+            { width: 1280, height: 800, fontPct: 200, withToast: true },
+          ];
+
+          for (const cfg of sweepConfigs) {
+            await cdp.send("Emulation.setDeviceMetricsOverride", {
+              width: cfg.width,
+              height: cfg.height,
+              deviceScaleFactor: 2,
+              mobile: false,
+            });
+            await cdp.eval(`(async () => {
+              document.getElementById('mode-override').textContent = ${JSON.stringify(
+                `${cfg.fontPct === 100 ? "" : `html { font-size: ${cfg.fontPct}% !important; } `}* { transition: none !important; animation: none !important; }`,
+              )};
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            })()`);
+
+            for (const { view, navMatch } of sweepViews) {
+              await cdp.eval(`(() => {
+                const mobileBtn = Array.from(document.querySelectorAll('nav[aria-label="Mobile navigation"] button'))
+                  .find((b) => (b.textContent || '').includes(${JSON.stringify(navMatch)}));
+                const desktopBtn = Array.from(document.querySelectorAll('nav[aria-label="Primary navigation"] button'))
+                  .find((b) => (b.textContent || '').includes(${JSON.stringify(
+                    navMatch === "Saved" ? "Shortlist" : navMatch,
+                  )}) || (b.textContent || '').includes(${JSON.stringify(navMatch)}));
+                const target = ${cfg.width < 768 ? "mobileBtn" : "desktopBtn"};
+                target.click();
+              })()`);
+              if (cfg.withToast) {
+                await cdp.eval(`(() => {
+                  window.__harness.setForm({
+                    message: 'Active notification during focus sweep (${view}).',
+                  });
+                  document
+                    .querySelector('[data-sticky-toast-stack] [role="group"]')
+                    ?.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true }));
+                })()`);
+              } else {
+                await cdp.eval(`window.__harness.setForm(null)`);
+              }
+              await new Promise((r) => setTimeout(r, 25));
+              await runFocusSweep(`${cfg.width}x${cfg.height}@${cfg.fontPct}%:${view}`);
+            }
+          }
+        });
+      });
+    },
+    90_000,
   );
 });

@@ -157,6 +157,16 @@ export function createNotificationChannels(
 			undoBanner = null;
 			emit();
 		},
+		dismissAll() {
+			const hadActive = Boolean(transientNotice || undoBanner);
+			clearTimer();
+			resetPauseFlags();
+			if (!hadActive) return false;
+			transientNotice = null;
+			undoBanner = null;
+			emit();
+			return true;
+		},
 		clearUndoKey(key: string) {
 			if (undoBanner?.key !== key) return;
 			undoBanner = null;

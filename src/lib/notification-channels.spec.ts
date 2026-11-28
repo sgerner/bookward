@@ -2,8 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
 	TRANSIENT_ERROR_DISMISS_MS,
 	TRANSIENT_NOTICE_DISMISS_MS,
-	createNotificationChannels
+	createNotificationChannels,
+	type NotificationSnapshot
 } from './notification-channels';
+import { createUrlNavigationController, readUrlViewState, type UrlViewState } from './page-state';
+import { canDismissNotificationsOnEscape } from './sticky-shell';
 
 describe('split notification channels', () => {
 	beforeEach(() => vi.useFakeTimers());
@@ -198,6 +201,172 @@ describe('split notification channels', () => {
 		});
 
 		channels.clearUndoKey('undo-22');
+		expect(channels.getState().undoBanner).toBeNull();
+
+		channels.destroy();
+	});
+
+	it('dismisses active undoBanner and transientNotice together via dismissAll in a single emission', () => {
+		const snapshots: NotificationSnapshot[] = [];
+		const channels = createNotificationChannels((snap) => snapshots.push(snap));
+
+		expect(channels.dismissAll()).toBe(false);
+		expect(snapshots).toHaveLength(0);
+
+		channels.applyForm({
+			message: 'Saved to your shortlist.',
+			id: 5,
+			undo_id: 41,
+			undo_label: 'shortlisting this book'
+		});
+		channels.announceError('Could not reach Librarr.');
+		channels.setPointerInside(true);
+		channels.setFocusInside(true);
+		const countBeforeDismiss = snapshots.length;
+
+		expect(channels.dismissAll()).toBe(true);
+		expect(snapshots).toHaveLength(countBeforeDismiss + 1);
+		expect(channels.getState()).toEqual({
+			transientNotice: null,
+			undoBanner: null
+		});
+
+		// Subsequent transient notice still schedules normal auto-dismiss because pause flags were reset.
+		channels.announceSuccess('Reconnected to Librarr.');
+		vi.advanceTimersByTime(TRANSIENT_NOTICE_DISMISS_MS);
+		expect(channels.getState().transientNotice).toBeNull();
+
+		channels.destroy();
+	});
+
+	it('yields Escape dismissal to open modals, popovers, native select controls, and openReadMenuId', () => {
+		const baseEvent = {
+			key: 'Escape',
+			defaultPrevented: false,
+			isComposing: false,
+			target: { tagName: 'BUTTON', closest: () => null } as unknown as EventTarget
+		};
+		const emptyRoot = {
+			querySelector: () => null
+		} as unknown as ParentNode;
+
+		expect(
+			canDismissNotificationsOnEscape(baseEvent, {
+				openReadMenuId: null,
+				root: emptyRoot,
+				activeElement: { tagName: 'BUTTON', closest: () => null } as unknown as Element
+			})
+		).toBe(true);
+
+		// Non-Escape, prevented, or IME-composing events never dismiss.
+		expect(
+			canDismissNotificationsOnEscape({ ...baseEvent, key: 'Enter' }, { root: emptyRoot })
+		).toBe(false);
+		expect(
+			canDismissNotificationsOnEscape(
+				{ ...baseEvent, defaultPrevented: true },
+				{ root: emptyRoot }
+			)
+		).toBe(false);
+		expect(
+			canDismissNotificationsOnEscape({ ...baseEvent, isComposing: true }, { root: emptyRoot })
+		).toBe(false);
+
+		// Yields to openReadMenuId.
+		expect(
+			canDismissNotificationsOnEscape(baseEvent, {
+				openReadMenuId: 101,
+				root: emptyRoot
+			})
+		).toBe(false);
+
+		// Yields to native <select> target or activeElement.
+		expect(
+			canDismissNotificationsOnEscape(
+				{
+					...baseEvent,
+					target: { tagName: 'SELECT', closest: () => null } as unknown as EventTarget
+				},
+				{ root: emptyRoot, activeElement: null }
+			)
+		).toBe(false);
+		expect(
+			canDismissNotificationsOnEscape(baseEvent, {
+				root: emptyRoot,
+				activeElement: { tagName: 'SELECT', closest: () => null } as unknown as Element
+			})
+		).toBe(false);
+
+		// Yields to open ModalDialog (dialog[open]) and open PopoverDialog.
+		const modalRoot = {
+			querySelector: (sel: string) => (sel === 'dialog[open]' ? ({} as Element) : null)
+		} as unknown as ParentNode;
+		expect(canDismissNotificationsOnEscape(baseEvent, { root: modalRoot, activeElement: null })).toBe(
+			false
+		);
+
+		const popoverRoot = {
+			querySelector: (sel: string) =>
+				sel === '[data-popover-root][data-popover-open="true"]' ? ({} as Element) : null
+		} as unknown as ParentNode;
+		expect(
+			canDismissNotificationsOnEscape(baseEvent, { root: popoverRoot, activeElement: null })
+		).toBe(false);
+	});
+
+	it('clears stale undoBanner on client-side view switches while preserving duplicate-tab and sub-filter state', () => {
+		const channels = createNotificationChannels();
+		const historyStack = [new URL('http://bookward.test/')];
+		let historyIndex = 0;
+		let state: UrlViewState = readUrlViewState(historyStack[0]);
+
+		const nav = createUrlNavigationController({
+			getState: () => ({ ...state }),
+			setState: (patch) => {
+				state = { ...state, ...patch };
+			},
+			getDigestReviewRequested: () => false,
+			getCurrentLocationUrl: () => new URL(historyStack[historyIndex].href),
+			pushUrl: (nextUrl) => {
+				historyStack.splice(historyIndex + 1);
+				historyStack.push(new URL(nextUrl.href));
+				historyIndex = historyStack.length - 1;
+				nav.syncFromUrl(new URL(historyStack[historyIndex].href));
+			},
+			onViewChange: () => {
+				channels.dismissUndo();
+			}
+		});
+
+		channels.applyForm({
+			message: 'Saved to your shortlist.',
+			id: 101,
+			undo_id: 301,
+			undo_label: 'shortlisting this book'
+		});
+		channels.announceSuccess('Source refreshed.');
+
+		// Clicking already-active Discover tab preserves undoBanner.
+		nav.go('discover');
+		expect(channels.getState().undoBanner?.undo_id).toBe(301);
+
+		// Switching to Shortlist clears stale undoBanner while keeping active transientNotice timer.
+		nav.go('saved');
+		expect(channels.getState().undoBanner).toBeNull();
+		expect(channels.getState().transientNotice?.message).toBe('Source refreshed.');
+
+		// Switching within History sub-filters keeps undoBanner created on History; switching to Settings clears it.
+		nav.go('decisions');
+		channels.applyForm({
+			message: 'Returned to Discover.',
+			id: 103,
+			undo_id: 302,
+			undo_label: 'restoring this book'
+		});
+		nav.selectDecisionFilter('maybe_later');
+		expect(channels.getState().undoBanner?.undo_id).toBe(302);
+
+		nav.goHome();
 		expect(channels.getState().undoBanner).toBeNull();
 
 		channels.destroy();

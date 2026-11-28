@@ -4,6 +4,7 @@
 	import { Check, Monitor, Moon, Palette, Sun, X } from '@lucide/svelte';
 	import PopoverDialog from './PopoverDialog.svelte';
 	import RadioGroup from '#lib/components/RadioGroup.svelte';
+	import { observeStickyElements } from '#lib/sticky-shell.js';
 	import {
 		DEFAULT_MODE,
 		DEFAULT_THEME,
@@ -87,14 +88,9 @@
 			panelEl.style.maxHeight = `min(42rem, ${availableHeight}px)`;
 		};
 
-		syncBounds();
-		const observer =
-			typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncBounds) : null;
-		observer?.observe(siteHeaderEl);
-		window.addEventListener('resize', syncBounds);
+		const cleanupObserver = observeStickyElements([siteHeaderEl], syncBounds);
 		return () => {
-			observer?.disconnect();
-			window.removeEventListener('resize', syncBounds);
+			cleanupObserver();
 			clearInlineBounds();
 		};
 	});

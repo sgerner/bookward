@@ -75,6 +75,11 @@
     type UndoBanner,
   } from "#lib/notification-channels.js";
   import {
+    canDismissNotificationsOnEscape,
+    stickyShell,
+    stickyShellToast,
+  } from "#lib/sticky-shell.js";
+  import {
     formatLibrarrSearchStatus,
     formatLlmCatalogStatus,
     formatReadingHistoryStatus,
@@ -1264,6 +1269,9 @@
       const nextToken = tokenForView(view, untrack(() => revealedApiToken));
       if (!nextToken) apiTokenCopyStatus = null;
       revealedApiToken = nextToken;
+    },
+    onViewChange: () => {
+      notifications.dismissUndo();
     },
     onResetDecisionPagination: () => {
       readingHistoryVisibleCount = 30;
@@ -3046,6 +3054,10 @@
         const menuId = openReadMenuId;
         openReadMenuId = null;
         document.querySelector<HTMLButtonElement>(`[data-read-menu-trigger="${menuId}"]`)?.focus();
+        return;
+      }
+      if (canDismissNotificationsOnEscape(event, { openReadMenuId })) {
+        notifications.dismissAll();
       }
     };
     const onPointerDown = (event: PointerEvent) => {
@@ -3163,6 +3175,11 @@
 
 <div
   data-sticky-shell
+  use:stickyShell={{
+    toastActive: Boolean(undoBanner || transientNotice),
+    toastKey: `${undoBanner?.key ?? ""}:${transientNotice?.id ?? ""}`,
+    viewKey: activeView,
+  }}
   class="relative isolate flex min-h-screen flex-col overflow-x-clip text-surface-900-100 before:pointer-events-none before:fixed before:inset-0 before:-z-10 before:content-[''] before:bg-[radial-gradient(circle_at_14%_2%,_color-mix(in_oklab,_var(--color-primary-500)_72%,_transparent)_0%,_transparent_36%),radial-gradient(circle_at_86%_8%,_color-mix(in_oklab,_var(--color-secondary-500)_60%,_transparent)_0%,_transparent_32%),radial-gradient(circle_at_52%_100%,_color-mix(in_oklab,_var(--color-tertiary-500)_64%,_transparent)_0%,_transparent_44%)] before:opacity-70 after:pointer-events-none after:fixed after:inset-0 after:-z-10 after:content-[''] after:bg-[linear-gradient(118deg,_transparent_0%,_color-mix(in_oklab,_var(--color-primary-500)_22%,_transparent)_42%,_transparent_68%),linear-gradient(180deg,_transparent_50%,_color-mix(in_oklab,_var(--color-secondary-500)_18%,_transparent)_100%)] after:opacity-90 dark:before:opacity-90 dark:after:opacity-100"
 >
   <header
@@ -3264,8 +3281,10 @@
       />
       {#if undoBanner || transientNotice}
         <div
+          data-sticky-toast-stack
+          use:stickyShellToast
           inert={Boolean(markReadBook || librarrSearchOpen)}
-          class="pointer-events-none fixed inset-x-0 top-[calc(env(safe-area-inset-top)+4.75rem)] z-50 flex flex-col items-end gap-3 px-4 sm:inset-x-auto sm:right-5 sm:w-[min(26rem,calc(100vw-2.5rem))] sm:px-0"
+          class="pointer-events-none fixed inset-x-0 z-50 flex flex-col items-end gap-3 px-4 sm:inset-x-auto sm:right-5 sm:w-[min(26rem,calc(100vw-2.5rem))] sm:px-0"
         >
           {#if undoBanner}
             {#key undoBanner.key}
