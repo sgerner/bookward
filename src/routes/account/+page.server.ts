@@ -245,6 +245,9 @@ export const actions: Actions = {
 				});
 			}
 			const status = error instanceof EngineError ? error.status : 503;
+			if (error instanceof EngineError && error.status === 503 && error.retryAfterSeconds) {
+				setHeaders?.({ 'retry-after': String(error.retryAfterSeconds) });
+			}
 			const msg =
 				error instanceof Error ? error.message : 'Reading history could not be reset.';
 			const mappedFieldErrors: Record<string, string> = /current password/i.test(msg)

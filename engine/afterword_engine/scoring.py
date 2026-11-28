@@ -252,6 +252,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                 UNION ALL
                 SELECT f.candidate_id,f.created_at FROM feedback f
                 WHERE f.action IN ('save','reject','restore')
+                  AND f.undone_at IS NULL
                   AND NOT EXISTS (
                     SELECT 1 FROM recommendation_events e
                     WHERE e.event_key='feedback:' || f.id

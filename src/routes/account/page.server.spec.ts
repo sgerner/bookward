@@ -560,6 +560,30 @@ describe('account page server', () => {
 			formId: 'resetHistory',
 			message: 'Reading history and recommendation evidence were reset.'
 		});
+
+		const setHeaders = vi.fn();
+		engine.mockRejectedValueOnce(
+			new EngineError(
+				'Your Bookward profile is temporarily unavailable. Please try again.',
+				503,
+				5
+			)
+		);
+		const busy = await actions.resetHistory!({
+			request: makeRequest({ current_password: readerCandidate, confirm: 'RESET' }),
+			setHeaders
+		} as never);
+		expect(busy).toMatchObject({
+			status: 503,
+			data: {
+				formId: 'resetHistory',
+				error: true,
+				message: 'Your Bookward profile is temporarily unavailable. Please try again.',
+				fieldErrors: {}
+			}
+		});
+		expect(setHeaders).toHaveBeenCalledWith({ 'retry-after': '5' });
+		assertNoPasswordEcho(busy, readerCandidate);
 	});
 
 	it('requires typed DELETE, clears bookward_session with URL Secure flags, and redirects to /login?manual=1 on self-deletion', async () => {

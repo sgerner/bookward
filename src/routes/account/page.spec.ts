@@ -150,5 +150,10 @@ describe('account page SSR', () => {
 		expect(body).toContain('name="current_password"');
 		expect(body).not.toContain('name="username"');
 		expect(body).toContain('action="?/unlink"');
+		expect(body).toContain('saved and imported Shortlist books');
+		expect(body).toContain('past decisions');
+		expect(body).toContain('Librarr download tracking');
+		expect(body).toContain('API tokens');
+		expect(body).toContain('configured sources, and profile backup snapshots');
 	});
 });

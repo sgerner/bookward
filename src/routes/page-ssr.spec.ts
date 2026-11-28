@@ -34,6 +34,7 @@ const createPageData = () => ({
   recommendation_run_id: "run-1",
   books: [],
   recommendations_has_more: false,
+  recommendations_rescoring: false,
   recommendation_genres: [],
   decisions: [],
   decisions_has_more: false,
@@ -138,5 +139,58 @@ describe("+page.svelte URL state & Read history initial render", () => {
 
     expect(body).toContain("Your shortlist.");
     expect(body).toContain('aria-label="Search shortlist"');
+  });
+
+  it("renders active rescoring notice instead of 'You are all caught up' on Discover while rescoring", () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+
+    const rescoringData = createPageData();
+    rescoringData.recommendations_rescoring = true;
+    rescoringData.books = [
+      {
+        id: 11,
+        recommendation_run_id: "",
+        title: "Unscored Catalog Book",
+        author: "Catalog Author",
+        cover_url: "",
+        source_url: "https://example.test/book",
+        source_id: 1,
+        source_name: "Feed",
+        source_enabled: true,
+        quality_status: "accepted",
+        published_on: null,
+        published_kind: "unknown",
+        genres: ["Fiction"],
+        score: 0,
+        metadata_confidence: 0.8,
+        synopsis: "Summary",
+        explanation: [],
+        reason: "",
+        status: "new",
+      },
+    ] as never;
+    const { body: rescoringBody } = render(Page, {
+      props: {
+        data: rescoringData as never,
+        form: null,
+      },
+    });
+    expect(rescoringBody).toContain("Rescoring recommendations…");
+    expect(rescoringBody).toContain('aria-busy="true"');
+    expect(rescoringBody).not.toContain("You are all caught up");
+    expect(rescoringBody).not.toContain("Refresh your sources or check back");
+    expect(rescoringBody).not.toContain('action="?/runSync"><input');
+
+    const idleData = createPageData();
+    idleData.recommendations_rescoring = false;
+    const { body: idleBody } = render(Page, {
+      props: {
+        data: idleData as never,
+        form: null,
+      },
+    });
+    expect(idleBody).toContain("You are all caught up");
+    expect(idleBody).toContain("Refresh your sources or check back when your next set of books is ready.");
   });
 });

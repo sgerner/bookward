@@ -48,6 +48,7 @@ from .database import (
 from .backups import (
     BackupError,
     RESTORE_FENCE_DETAIL,
+    _is_sqlite_lock_error,
     backup_scheduler_loop,
     backup_status,
     clear_interrupted_restore_journal,
@@ -1700,7 +1701,16 @@ def auth_reset_history(
             _recover_profile_for_request(account["profile_id"])
         except Exception as exc:
             raise HTTPException(503, RESTORE_FENCE_DETAIL) from exc
-    return reset_profile_history(account["profile_id"])
+    try:
+        return reset_profile_history(account["profile_id"])
+    except (BackupError, sqlite3.OperationalError) as exc:
+        if isinstance(exc, sqlite3.OperationalError) and not _is_sqlite_lock_error(exc):
+            raise
+        raise HTTPException(
+            503,
+            "Your Bookward profile is temporarily unavailable. Please try again.",
+            headers={"Retry-After": "5"},
+        ) from exc
 
 
 @app.delete("/auth/account")
@@ -3141,6 +3151,35 @@ def overview_payload(
             connection=connection,
             private=private,
         )
+        has_active_rescore_job = (
+            connection.execute(
+                """SELECT 1 FROM jobs
+                WHERE status IN ('queued','running')
+                  AND (
+                      kind IN ('score','rebuild_embeddings','sync','sync_due','candidate_quality','candidate_quality_recovery')
+                      OR kind LIKE 'source:%'
+                  )
+                  AND EXISTS (
+                      SELECT 1 FROM candidates c
+                      JOIN sources s ON s.id=c.source_id
+                      JOIN candidate_quality q ON q.candidate_id=c.id
+                      WHERE c.status='new'
+                        AND s.enabled=1
+                        AND (
+                            q.quality_status='accepted'
+                            OR (
+                                q.quality_status IN ('pending','quarantine')
+                                AND (
+                                    jobs.kind IN ('sync','sync_due','candidate_quality','candidate_quality_recovery')
+                                    OR jobs.kind LIKE 'source:%'
+                                )
+                            )
+                        )
+                  )
+                LIMIT 1"""
+            ).fetchone()
+            is not None
+        )
 
     if deferred_prepared is not None:
         recommendations, run_id = _complete_tracked_recommendations(
@@ -3149,6 +3188,7 @@ def overview_payload(
     served_recommended = sum(
         1 for item in recommendations if item.get("status") == "recommended"
     )
+    recommendations_rescoring = served_recommended == 0 and has_active_rescore_job
     recommendations_has_more = (
         int(pool_summary.get("recommended_total", served_recommended))
         > served_recommended
@@ -3158,6 +3198,7 @@ def overview_payload(
         "counts": counts,
         "recommendations": recommendations,
         "recommendations_has_more": recommendations_has_more,
+        "recommendations_rescoring": recommendations_rescoring,
         "recommendation_genres": recommendation_genres,
         "decisions": decisions,
         "decisions_has_more": decisions_has_more,

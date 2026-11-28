@@ -92,6 +92,7 @@ type Overview = {
     quality_status?: string | null;
   }>;
   recommendations_has_more?: boolean;
+  recommendations_rescoring?: boolean;
   recommendation_genres?: string[];
   decisions?: Overview["recommendations"];
   decisions_has_more?: boolean;
@@ -301,6 +302,7 @@ export const load: PageServerLoad = async ({ url, locals }) => {
     recommendation_run_id: runId,
     books,
     recommendations_has_more: overview.recommendations_has_more === true,
+    recommendations_rescoring: overview.recommendations_rescoring === true,
     recommendation_genres: recommendationGenres,
     decisions,
     decisions_has_more: overview.decisions_has_more === true,

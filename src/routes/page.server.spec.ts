@@ -36,8 +36,29 @@ describe("page actions", () => {
     const result = (await load({
       url: new URL("http://afterword.test/?view=settings"),
       locals: { user: null },
-    } as never)) as { profile: { api_tokens: unknown[] } };
+    } as never)) as {
+      recommendations_rescoring: boolean;
+      profile: { api_tokens: unknown[] };
+    };
+    expect(result.recommendations_rescoring).toBe(false);
     expect(result.profile.api_tokens).toEqual([]);
+
+    const rescoringOverview = {
+      ...overview,
+      recommendations_rescoring: true,
+    };
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Response(JSON.stringify(rescoringOverview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    const rescoringResult = (await load({
+      url: new URL("http://afterword.test/"),
+      locals: { user: null },
+    } as never)) as { recommendations_rescoring: boolean };
+    expect(rescoringResult.recommendations_rescoring).toBe(true);
   });
 
   it("loads recommendations without creating or forwarding a device cookie", async () => {

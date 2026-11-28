@@ -125,6 +125,26 @@ def _populate_profile_activity(profile_id: str) -> dict:
                 (candidate_id,),
             )
             con.execute(
+                "INSERT OR IGNORE INTO candidates(title,author,description,genres,source_id,status,normalized_key) "
+                "VALUES(?,?,?,?,?,'new',?)",
+                (
+                    "Alecto the Ninth",
+                    "Tamsyn Muir",
+                    "Locked-tomb finale.",
+                    '["science fiction","fantasy"]',
+                    source_id,
+                    "alecto the ninth tamsyn muir",
+                ),
+            )
+            feedback_candidate_id = con.execute(
+                "SELECT id FROM candidates WHERE normalized_key='alecto the ninth tamsyn muir' LIMIT 1"
+            ).fetchone()[0]
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',audit_version='test' "
+                "WHERE candidate_id=?",
+                (feedback_candidate_id,),
+            )
+            con.execute(
                 "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id) "
                 "VALUES(?,?,?,?)",
                 (candidate_id, "idemp-jonathan-1", "imported", "ext-1"),
@@ -139,6 +159,26 @@ def _populate_profile_activity(profile_id: str) -> dict:
                 (read_id, candidate_id),
             )
         asyncio.run(score_all("local", "hashing-768", "", ""))
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO feedback(candidate_id,action,previous_status,undone_at) "
+                "VALUES(?,?,?,?)",
+                (
+                    candidate_id,
+                    "save",
+                    "recommended",
+                    "2026-10-01T00:00:00+00:00",
+                ),
+            )
+            con.execute(
+                "INSERT INTO feedback(candidate_id,action,previous_status) "
+                "VALUES(?,?,?)",
+                (feedback_candidate_id, "reject", "recommended"),
+            )
+            con.execute(
+                "UPDATE candidates SET status='rejected' WHERE id=?",
+                (feedback_candidate_id,),
+            )
         candidates = rows("SELECT * FROM candidates")
         run_id = create_recommendation_run(candidates, status="recommended")
         record_events(
@@ -158,6 +198,7 @@ def _populate_profile_activity(profile_id: str) -> dict:
             "source_id": source_id,
             "read_id": read_id,
             "candidate_id": candidate_id,
+            "feedback_candidate_id": feedback_candidate_id,
             "run_id": run_id,
             "backup_id": created_backup["id"],
         }
@@ -1093,6 +1134,7 @@ def test_reset_reading_history_enforces_password_and_oidc_window_and_preserves_b
         backup_dir = backups.backup_directory()
         assert backup_dir.is_dir() and any(backup_dir.iterdir())
         assert row("SELECT COUNT(*) AS count FROM reads")["count"] == 1
+        assert row("SELECT COUNT(*) AS count FROM feedback")["count"] == 2
         assert row("SELECT COUNT(*) AS count FROM scoring_batches")["count"] >= 1
         assert row("SELECT COUNT(*) AS count FROM recommendation_runs")["count"] >= 1
         assert row("SELECT COUNT(*) AS count FROM recommendation_evidence_vectors")["count"] >= 1
@@ -1128,12 +1170,19 @@ def test_reset_reading_history_enforces_password_and_oidc_window_and_preserves_b
         payload = reset_res.json()
         assert payload["reset"] is True
         assert payload["reads_removed"] == 1
+        assert payload["feedback_removed"] == 2
+        assert payload["restore_epoch"] >= 1
+        assert payload["score_job_id"] is not None
         assert "backups_removed" not in payload
 
         # Account and session remain active.
         me = client.get("/auth/me", headers={"x-bookward-session": session_token})
         assert me.status_code == 200
         assert me.json()["username"] == "dana"
+
+    from afterword_engine.impression_fatigue import load_unacted_visible_impression_counts
+    from afterword_engine.interaction_personalization import load_interaction_events
+    from afterword_engine.main import handle_job
 
     with profile_scope(reader["profile_id"]):
         for table in (
@@ -1152,16 +1201,91 @@ def test_reset_reading_history_enforces_password_and_oidc_window_and_preserves_b
         ):
             assert row(f"SELECT COUNT(*) AS count FROM {table}")["count"] == 0, table
 
-        # Configured sources, candidate catalog (with zeroed scores), AND profile backups remain intact.
+        # Configured sources, candidate catalog (with zeroed scores & 'new' status), AND profile backups remain intact.
         custom_source = row("SELECT * FROM sources WHERE id=?", (seeded["source_id"],))
         assert custom_source is not None
-        candidate = row("SELECT * FROM candidates WHERE id=?", (seeded["candidate_id"],))
-        assert candidate is not None
-        assert candidate["score"] == 0
-        assert candidate["explanation"] == "[]"
-        assert candidate["score_batch_id"] is None
+        for cid in (seeded["candidate_id"], seeded["feedback_candidate_id"]):
+            candidate = row("SELECT * FROM candidates WHERE id=?", (cid,))
+            assert candidate is not None
+            assert candidate["status"] == "new"
+            assert candidate["score"] == 0
+            assert candidate["explanation"] == "[]"
+            assert candidate["score_batch_id"] is None
+        queued_score = row(
+            "SELECT id,status FROM jobs WHERE id=? AND kind='score'",
+            (payload["score_job_id"],),
+        )
+        assert queued_score is not None and queued_score["status"] == "queued"
         retained_backups = backups.backup_status()["backups"]
         assert [item["id"] for item in retained_backups] == [seeded["backup_id"]]
+
+        # Post-reset personalization and impression fatigue must resurrect zero feedback or events.
+        with connect() as con:
+            assert load_interaction_events(con) == []
+            assert load_unacted_visible_impression_counts(
+                con,
+                now=datetime.now(timezone.utc),
+            ) == {}
+
+    # Immediately after reset (before background worker runs), overview has zero recommended items
+    # (only unscored 'new' catalog items) and reports active rescoring.
+    with TestClient(app) as client:
+        overview_res = client.get(
+            "/api/overview",
+            headers={"x-bookward-session": session_token},
+        )
+        assert overview_res.status_code == 200
+        overview_json = overview_res.json()
+        assert [
+            item
+            for item in overview_json["recommendations"]
+            if item["status"] == "recommended"
+        ] == []
+        assert all(
+            item["status"] == "new" and item["score"] == 0
+            for item in overview_json["recommendations"]
+        )
+        assert overview_json["recommendations_rescoring"] is True
+
+    # Execute the queued cold-start score job via worker_loop and confirm overview transitions to recommended books.
+    async def run_queued_rescore():
+        stop = asyncio.Event()
+
+        async def run_once(kind: str):
+            result = await handle_job(kind)
+            stop.set()
+            return result
+
+        await asyncio.wait_for(jobs.worker_loop(run_once, stop), timeout=5)
+
+    asyncio.run(run_queued_rescore())
+
+    with profile_scope(reader["profile_id"]):
+        assert row("SELECT COUNT(*) AS count FROM feedback")["count"] == 0
+        assert row("SELECT COUNT(*) AS count FROM recommendation_events")["count"] == 0
+        rescored = rows(
+            "SELECT id,status,score FROM candidates WHERE id IN (?,?) ORDER BY id",
+            (seeded["candidate_id"], seeded["feedback_candidate_id"]),
+        )
+        assert [item["status"] for item in rescored] == ["recommended", "recommended"]
+        assert all(item["score"] > 0 for item in rescored)
+
+    with TestClient(app) as client:
+        post_score_overview = client.get(
+            "/api/overview",
+            headers={"x-bookward-session": session_token},
+        )
+        assert post_score_overview.status_code == 200
+        post_score_json = post_score_overview.json()
+        assert post_score_json["recommendations_rescoring"] is False
+        assert {
+            item["id"]
+            for item in post_score_json["recommendations"]
+            if item["status"] == "recommended"
+        } >= {
+            seeded["candidate_id"],
+            seeded["feedback_candidate_id"],
+        }
 
     # Also verify SSO-only account 10-minute recent-authentication window on /auth/account/reset-history.
     sso_reader = profiles.create_oidc_account(
@@ -1533,3 +1657,343 @@ def test_backup_file_unlink_error_and_interrupted_legacy_erasure_recover_on_star
         assert row("SELECT COUNT(*) AS count FROM reads")["count"] == 0
     assert b"owner" not in profiles.auth_path().read_bytes()
 
+
+def test_undone_feedback_excluded_from_fallback_personalization_scoring_and_pruning(
+    identity_store,
+):
+    from afterword_engine.interaction_personalization import load_interaction_events
+    from afterword_engine.maintenance import prune_stale_and_dismissed_embeddings
+
+    reader_pass = _fake_cred("undone-fb")
+    reader = profiles.create_account("undonereader", reader_pass, "Undone Reader")
+    profile_id = reader["profile_id"]
+    seeded = _populate_profile_activity(profile_id)
+    session_token, _ = profiles.create_session(reader["id"])
+
+    # Exercise API feedback + undo, then clear recommendation_events so the
+    # NOT EXISTS fallback branch against feedback is exercised directly.
+    with TestClient(app) as client:
+        fb_res = client.post(
+            f"/api/recommendations/{seeded['candidate_id']}/feedback",
+            headers={"x-bookward-session": session_token},
+            json={"action": "reject"},
+        )
+        assert fb_res.status_code == 200
+        decision_id = fb_res.json()["decision_id"]
+
+        undo_res = client.post(
+            f"/api/recommendations/{seeded['candidate_id']}/undo",
+            headers={"x-bookward-session": session_token},
+            json={"decision_id": decision_id},
+        )
+        assert undo_res.status_code == 200
+
+    with profile_scope(profile_id):
+        with transaction() as con:
+            # Remove all recommendation_events and active feedback so ONLY undone feedback remains.
+            con.execute("DELETE FROM recommendation_events")
+            con.execute("DELETE FROM feedback WHERE undone_at IS NULL")
+            # Mark feedback_candidate_id as rejected with only an undone feedback row and no cached vector.
+            con.execute(
+                "INSERT INTO feedback(candidate_id,action,previous_status,undone_at) "
+                "VALUES(?,?,?,?)",
+                (
+                    seeded["feedback_candidate_id"],
+                    "reject",
+                    "recommended",
+                    "2026-10-02T00:00:00+00:00",
+                ),
+            )
+            con.execute(
+                "UPDATE candidates SET status='rejected' WHERE id=?",
+                (seeded["feedback_candidate_id"],),
+            )
+            con.execute(
+                "DELETE FROM embeddings WHERE entity_type='candidate' AND entity_id=?",
+                (seeded["feedback_candidate_id"],),
+            )
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM feedback WHERE undone_at IS NOT NULL"
+                ).fetchone()[0]
+                >= 2
+            )
+
+        with connect() as con:
+            assert load_interaction_events(con) == []
+
+        # score_all fallback query must ignore undone feedback rows and NOT re-embed rejected candidates.
+        scored_count = asyncio.run(score_all("local", "hashing-768", "", ""))
+        assert scored_count >= 1
+        assert (
+            row(
+                "SELECT COUNT(*) AS count FROM embeddings WHERE entity_type='candidate' AND entity_id=?",
+                (seeded["feedback_candidate_id"],),
+            )["count"]
+            == 0
+        )
+
+        # prune_embeddings fallback query must not retain dismissed candidate embeddings
+        # solely because of an undone feedback row.
+        with transaction() as con:
+            con.execute(
+                "UPDATE candidates SET status='rejected' WHERE id=?",
+                (seeded["candidate_id"],),
+            )
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM embeddings WHERE entity_type='candidate' AND entity_id=?",
+                    (seeded["candidate_id"],),
+                ).fetchone()[0]
+                == 1
+            )
+        pruned = prune_stale_and_dismissed_embeddings()
+        assert pruned["removed_dismissed"] >= 1
+        assert (
+            row(
+                "SELECT COUNT(*) AS count FROM embeddings WHERE entity_type='candidate' AND entity_id=?",
+                (seeded["candidate_id"],),
+            )["count"]
+            == 0
+        )
+
+
+def test_reset_history_clears_digest_and_goodreads_rss_cursors_and_skips_score_when_no_candidates(
+    identity_store,
+):
+    from afterword_engine.digest import digest_config, digest_is_due, period_key
+    from afterword_engine.main import private_settings, queue_goodreads_rss_if_due
+
+    reader_pass = _fake_cred("sched-reset")
+    reader = profiles.create_account("schedreader", reader_pass, "Schedule Reader")
+    profile_id = reader["profile_id"]
+    _populate_profile_activity(profile_id)
+    session_token, _ = profiles.create_session(reader["id"])
+
+    at = datetime(2026, 10, 30, 15, 30, tzinfo=timezone.utc)  # Friday (isoweekday=5) 15:30 UTC
+    current_period = period_key(at, "UTC")
+    rss_url = "https://www.goodreads.com/review/list_rss/12345?shelf=read"
+    webhook_url = "https://discord.com/api/webhooks/123456789/token-placeholder"
+
+    with profile_scope(profile_id):
+        with transaction() as con:
+            for key, val, is_secret in (
+                ("digest_enabled", "1", 0),
+                ("digest_channels", "discord", 0),
+                ("digest_day", "5", 0),
+                ("digest_time", "14:00", 0),
+                ("digest_timezone", "UTC", 0),
+                ("digest_discord_webhook_url", seal(webhook_url), 1),
+                ("digest_last_period", current_period, 0),
+                ("goodreads_rss_url", seal(rss_url), 1),
+                ("goodreads_rss_last_scheduled_date", at.date().isoformat(), 0),
+                ("goodreads_rss_last_sync_at", at.isoformat(), 0),
+                ("goodreads_rss_last_status", "ok", 0),
+                ("goodreads_rss_last_attempt_at", at.isoformat(), 0),
+                ("goodreads_rss_last_error", "previous transient warning", 0),
+            ):
+                con.execute(
+                    "INSERT OR REPLACE INTO settings(key,value,secret) VALUES(?,?,?)",
+                    (key, val, is_secret),
+                )
+            con.execute(
+                "INSERT INTO jobs(id,kind,status,created_at) VALUES('gr-today','goodreads_rss','complete',?)",
+                (at.strftime("%Y-%m-%d %H:%M:%S"),),
+            )
+            con.execute(
+                "INSERT INTO jobs(id,kind,status) VALUES('stale-digest','digest','queued')"
+            )
+            con.execute(
+                "INSERT INTO jobs(id,kind,status) VALUES('stale-retry','notification_retry:2026-W44','queued')"
+            )
+            con.execute(
+                "INSERT INTO jobs(id,kind,status) VALUES('running-sync','sync','running')"
+            )
+            # Disable all sources so zero eligible candidates remain for cold-start scoring.
+            con.execute("UPDATE sources SET enabled=0")
+
+        assert digest_is_due(private_settings(), at) is False
+        assert queue_goodreads_rss_if_due(at) is None
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/auth/account/reset-history",
+            headers={"x-bookward-session": session_token},
+            json=_confirm_payload(reader_pass, "RESET"),
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["score_job_id"] is None
+
+        overview_res = client.get(
+            "/api/overview",
+            headers={"x-bookward-session": session_token},
+        )
+        assert overview_res.status_code == 200
+        assert overview_res.json()["recommendations_rescoring"] is False
+
+    with profile_scope(profile_id):
+        current_private = private_settings()
+        cfg = digest_config(current_private)
+        assert cfg["enabled"] is True
+        assert cfg["channels"] == ["discord"]
+        assert cfg["last_period"] == ""
+        assert digest_is_due(current_private, at) is True
+
+        for cleared_key in (
+            "digest_last_period",
+            "goodreads_rss_last_scheduled_date",
+            "goodreads_rss_last_sync_at",
+            "goodreads_rss_last_status",
+            "goodreads_rss_last_attempt_at",
+            "goodreads_rss_last_error",
+        ):
+            assert row("SELECT value FROM settings WHERE key=?", (cleared_key,)) is None, cleared_key
+
+        # Configured Goodreads RSS URL is preserved and can schedule again immediately on the same day.
+        rescheduled_id = queue_goodreads_rss_if_due(at)
+        assert rescheduled_id is not None
+
+        # Derived jobs were cancelled while interrupted catalog 'sync' job was requeued cleanly.
+        assert row("SELECT status FROM jobs WHERE id='stale-digest'") is None
+        assert row("SELECT status FROM jobs WHERE id='stale-retry'") is None
+        sync_job = row("SELECT status FROM jobs WHERE id='running-sync'")
+        assert sync_job is not None and sync_job["status"] == "queued"
+
+
+def test_reset_history_fences_concurrent_workers_and_maps_lock_timeout_to_503(
+    identity_store, monkeypatch
+):
+    reader_pass = _fake_cred("fence-reset")
+    reader = profiles.create_account("fencereader", reader_pass, "Fence Reader")
+    profile_id = reader["profile_id"]
+    seeded = _populate_profile_activity(profile_id)
+    session_token, _ = profiles.create_session(reader["id"])
+
+    monkeypatch.setattr(database, "RESTORE_QUIESCENCE_TIMEOUT_SECONDS", 0.05)
+
+    # 1. Open-connection worker outliving quiesce timeout maps reset-history to 503 with Retry-After
+    #    and leaves reads, feedback, and restore_epoch untouched.
+    with profile_scope(profile_id):
+        epoch_before = database.current_restore_epoch()
+        lock_job_id = jobs.enqueue_job("blocking_score_like")
+
+    in_blocking = asyncio.Event()
+    release_blocking = Event()
+    stop_blocking = asyncio.Event()
+
+    def hold_db_connection():
+        with profile_scope(profile_id), connect() as con:
+            con.execute("SELECT 1").fetchone()
+            release_blocking.wait(timeout=5)
+
+    async def blocking_worker_handler(_kind: str):
+        in_blocking.set()
+        try:
+            await asyncio.shield(asyncio.to_thread(hold_db_connection))
+        except asyncio.CancelledError:
+            await asyncio.to_thread(release_blocking.wait, 5.0)
+        stop_blocking.set()
+        return {"held": True}
+
+    with TestClient(app) as client:
+
+        async def run_timeout_case():
+            worker = asyncio.create_task(
+                jobs.worker_loop(blocking_worker_handler, stop_blocking)
+            )
+            try:
+                await asyncio.wait_for(in_blocking.wait(), timeout=2)
+                busy_res = await asyncio.to_thread(
+                    lambda: client.post(
+                        "/auth/account/reset-history",
+                        headers={"x-bookward-session": session_token},
+                        json=_confirm_payload(reader_pass, "RESET"),
+                    )
+                )
+                assert busy_res.status_code == 503
+                assert busy_res.headers.get("retry-after") == "5"
+                assert "temporarily unavailable" in busy_res.json()["detail"]
+            finally:
+                release_blocking.set()
+                stop_blocking.set()
+                await asyncio.wait_for(worker, timeout=2)
+
+        asyncio.run(run_timeout_case())
+
+    with profile_scope(profile_id):
+        assert database.current_restore_epoch() == epoch_before
+        assert row("SELECT COUNT(*) AS count FROM reads")["count"] == 1
+        assert row("SELECT COUNT(*) AS count FROM feedback")["count"] == 2
+        assert row("SELECT status FROM jobs WHERE id=?", (lock_job_id,))["status"] == "complete"
+
+    # 2. Connectionless worker that ignores cancellation past quiesce(0.05) while reset commits
+    #    must fail closed with RestoreEpochError instead of writing stale pre-reset scores/reads.
+    with profile_scope(profile_id):
+        stale_job_id = jobs.enqueue_job("score")
+
+    started_stale = asyncio.Event()
+    allow_stale_write = asyncio.Event()
+    saw_epoch_error = asyncio.Event()
+    stop_stale = asyncio.Event()
+
+    async def stale_score_handler(_kind: str):
+        started_stale.set()
+        try:
+            await allow_stale_write.wait()
+        except asyncio.CancelledError:
+            await allow_stale_write.wait()
+        try:
+            with transaction() as con:
+                con.execute(
+                    "UPDATE candidates SET score=99,status='recommended' WHERE id=?",
+                    (seeded["candidate_id"],),
+                )
+                con.execute(
+                    "INSERT INTO reads(title,author,source) VALUES('Stale Pre-Reset Read','Author','test')"
+                )
+        except database.RestoreEpochError:
+            saw_epoch_error.set()
+        stop_stale.set()
+        return {"stale": True}
+
+    with TestClient(app) as client:
+
+        async def run_fenced_case():
+            worker = asyncio.create_task(
+                jobs.worker_loop(stale_score_handler, stop_stale)
+            )
+            try:
+                await asyncio.wait_for(started_stale.wait(), timeout=2)
+                ok_res = await asyncio.to_thread(
+                    lambda: client.post(
+                        "/auth/account/reset-history",
+                        headers={"x-bookward-session": session_token},
+                        json=_confirm_payload(reader_pass, "RESET"),
+                    )
+                )
+                assert ok_res.status_code == 200
+                reset_body = ok_res.json()
+                assert reset_body["restore_epoch"] == epoch_before + 1
+                assert reset_body["score_job_id"] is not None
+                allow_stale_write.set()
+                await asyncio.wait_for(worker, timeout=2)
+                return reset_body
+            finally:
+                allow_stale_write.set()
+                stop_stale.set()
+
+        reset_body = asyncio.run(run_fenced_case())
+
+    assert saw_epoch_error.is_set()
+    with profile_scope(profile_id):
+        assert database.current_restore_epoch() == epoch_before + 1
+        assert row("SELECT COUNT(*) AS count FROM reads")["count"] == 0
+        assert row("SELECT COUNT(*) AS count FROM feedback")["count"] == 0
+        cand = row("SELECT status,score FROM candidates WHERE id=?", (seeded["candidate_id"],))
+        assert cand["status"] == "new"
+        assert cand["score"] == 0
+        # Stale pre-reset score job was removed while the fresh cold-start score job remains queued.
+        assert row("SELECT id FROM jobs WHERE id=?", (stale_job_id,)) is None
+        fresh_job = row("SELECT status FROM jobs WHERE id=?", (reset_body["score_job_id"],))
+        assert fresh_job is not None and fresh_job["status"] == "queued"

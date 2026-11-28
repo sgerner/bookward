@@ -514,6 +514,9 @@
     }
     return items;
   });
+  const discoverRescoring = $derived(
+    Boolean(data.recommendations_rescoring) && unfilteredDiscoverBooks.length === 0,
+  );
   const hasActiveDiscoverFilter = $derived(
     !digestRequested && Boolean(discoverSearch.trim() || discoverGenre.trim()),
   );
@@ -809,6 +812,14 @@
     const timer = window.setInterval(() => {
       void invalidateAll();
     }, 4000);
+    return () => window.clearInterval(timer);
+  });
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    if (activeView !== "discover" || !discoverRescoring) return;
+    const timer = window.setInterval(() => {
+      void invalidateAll();
+    }, 2500);
     return () => window.clearInterval(timer);
   });
   const filteredLlmProviders = $derived.by(() => {
@@ -3406,6 +3417,7 @@
           digestVisible,
           digestRequested,
           discoverHasMore: effectiveDiscoverHasMore,
+          rescoring: discoverRescoring,
           loading: viewInitialLoading,
           hasError: Boolean(viewFilterError),
         })}
@@ -3761,14 +3773,14 @@
                 <InlineAlert message={viewFilterError} />
                 <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => (view === "decisions" ? reloadQueriedDecisions() : reloadFilteredDiscover())}><RefreshCw size={14} /> Try again</button>
               </div>
-            {:else}<div in:scale={{ duration: motionDuration(260) }} class="card col-span-full flex min-h-72 flex-col items-center justify-center gap-4 border-dashed preset-tonal-surface p-8 text-center">
-                <span class="grid size-14 place-items-center rounded-full preset-tonal-primary"><BookOpen size={24} /></span>
+            {:else}<div in:scale={{ duration: motionDuration(260) }} aria-busy={view === "discover" && discoverRescoring && !viewHasFilter && !digestVisible ? "true" : undefined} class="card col-span-full flex min-h-72 flex-col items-center justify-center gap-4 border-dashed preset-tonal-surface p-8 text-center">
+                <span class="grid size-14 place-items-center rounded-full preset-tonal-primary">{#if view === "discover" && discoverRescoring && !viewHasFilter && !digestVisible}<RefreshCw size={24} class="animate-spin" />{:else}<BookOpen size={24} />{/if}</span>
                 <div>
-                  <h2 class="text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" ? "No past decisions" : digestRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : "You are all caught up"}</h2>
-                  <p class="mt-1 max-w-sm text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : viewHasFilter ? "Change the search or genre filter to see more books." : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" ? "Books you pass on or set aside for later will appear here." : digestRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : "Refresh your sources or check back when your next set of books is ready."}</p>
+                  <h2 class="text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" ? "No past decisions" : digestRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : discoverRescoring ? "Rescoring recommendations…" : "You are all caught up"}</h2>
+                  <p class="mt-1 max-w-sm text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : viewHasFilter ? "Change the search or genre filter to see more books." : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" ? "Books you pass on or set aside for later will appear here." : digestRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : discoverRescoring ? "Bookward is scoring books from your enabled sources for a fresh start. Recommendations will appear automatically in a moment." : "Refresh your sources or check back when your next set of books is ready."}</p>
                 </div>
                 {#if view === "saved" && shortlistTotalCount === 0}<button in:fly={{ y: 8, duration: motionDuration(220) }} type="button" class="btn btn-reflow preset-filled-primary-500" onclick={() => go("discover")}>Browse recommendations <ArrowRight size={16} /></button>{/if}
-                {#if view === "discover" && !viewHasFilter && !digestVisible && !effectiveDiscoverHasMore && !discoverLoadError}<form method="POST" action="?/runSync" use:enhance={setPending("sync")}>
+                {#if view === "discover" && !discoverRescoring && !viewHasFilter && !digestVisible && !effectiveDiscoverHasMore && !discoverLoadError}<form method="POST" action="?/runSync" use:enhance={setPending("sync")}>
                   <ProfileField profileId={data.user?.profile_id} />
                   <button type="submit" class="btn btn-reflow preset-filled-primary-500" disabled={isPending("sync")} aria-busy={isPending("sync")}>
                     {#if isPending("sync")}<RefreshCw size={15} class="animate-spin" />{:else}<RefreshCw size={15} />{/if} Refresh recommendations

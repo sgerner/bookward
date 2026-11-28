@@ -182,6 +182,7 @@ export type RecommendationStatusInput = {
   digestVisible: boolean;
   digestRequested?: boolean;
   discoverHasMore: boolean;
+  rescoring?: boolean;
   loading?: boolean;
   hasError?: boolean;
 };
@@ -197,6 +198,7 @@ export function formatRecommendationStatus({
   digestVisible,
   digestRequested = false,
   discoverHasMore,
+  rescoring = false,
   loading = false,
   hasError = false,
 }: RecommendationStatusInput): string {
@@ -229,6 +231,9 @@ export function formatRecommendationStatus({
     }
     if (view === "saved") {
       return "No shortlist books match these filters.";
+    }
+    if (rescoring) {
+      return "Rescoring recommendations…";
     }
     return "You are all caught up.";
   }

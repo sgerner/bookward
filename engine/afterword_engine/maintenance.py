@@ -445,6 +445,7 @@ def prune_stale_and_dismissed_embeddings(
                           SELECT f.candidate_id, f.created_at AS occurred_at
                           FROM feedback f
                           WHERE f.action IN ('save', 'reject', 'maybe_later', 'restore')
+                            AND f.undone_at IS NULL
                             AND NOT EXISTS (
                                 SELECT 1 FROM recommendation_events e
                                 WHERE e.event_key = 'feedback:' || f.id

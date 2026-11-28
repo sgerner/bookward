@@ -217,7 +217,7 @@
 	</section>
 	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6">
 		<h2 class="text-xl font-semibold">Reset reading history</h2>
-		<p class="mt-1 text-sm text-surface-700-300">Clear your read books, imported shelf history, derived candidate scores, and recommendation decision evidence while keeping your login account, configured sources, and profile backup snapshots.</p>
+		<p class="mt-1 text-sm text-surface-700-300">Clear your read books, imported shelf history, saved and imported Shortlist books, past decisions (passed and Maybe later books), Librarr download tracking, derived candidate scores, and recommendation decision evidence, then rescore recommendations from your enabled sources. Your login account, connected SSO identities, API tokens, configured sources, and profile backup snapshots are kept.</p>
 		{#if formSuccessBanner(form, 'resetHistory')}
 			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'resetHistory')}</p>
 		{/if}

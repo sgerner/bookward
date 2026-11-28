@@ -296,6 +296,36 @@ describe("status message formatters", () => {
 
     expect(
       formatRecommendationStatus({
+        view: "discover",
+        visibleCount: 0,
+        matchedCount: 0,
+        shortlistTotalCount: 0,
+        totalDecisionCount: 0,
+        hasActiveFilter: false,
+        decisionFilter: "all",
+        digestVisible: false,
+        discoverHasMore: false,
+        rescoring: true,
+      }),
+    ).toBe("Rescoring recommendations…");
+
+    expect(
+      formatRecommendationStatus({
+        view: "discover",
+        visibleCount: 0,
+        matchedCount: 0,
+        shortlistTotalCount: 0,
+        totalDecisionCount: 0,
+        hasActiveFilter: false,
+        decisionFilter: "all",
+        digestVisible: false,
+        discoverHasMore: false,
+        rescoring: false,
+      }),
+    ).toBe("You are all caught up.");
+
+    expect(
+      formatRecommendationStatus({
         view: "decisions",
         visibleCount: 0,
         matchedCount: 0,

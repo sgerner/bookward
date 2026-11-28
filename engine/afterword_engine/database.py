@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+import uuid
 import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ from .tenancy import (
     restore_epoch_latch_scope,
     restore_epoch_scope,
     restore_fence_bypassed,
+    unbind_restore_epoch,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -3392,8 +3394,12 @@ def erase_profile_database(
             _restrict_database_files()
 
 
-def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool]:
-    """Purge reading history, derived scores, and recommendation evidence while keeping backups."""
+def reset_profile_history(
+    profile_id: str | None = None,
+    *,
+    timeout: float | None = None,
+) -> dict[str, int | bool | str | None]:
+    """Purge reading history, curation feedback, derived scores, and evidence while keeping backups."""
 
     from .decision_evidence import purge_recommendation_evidence
     from .llm_reranker import clear_llm_rerank_cache
@@ -3401,10 +3407,25 @@ def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool
     selected = profile_id if profile_id is not None else (current_profile_id() or "legacy")
     with profile_scope(selected):
         db_path = profile_database_path()
-        with database_lock(db_path):
+        lock = database_lock(db_path)
+        with (
+            unbind_restore_epoch(),
+            lock.quiesce(timeout=timeout) as deadline,
+            lock.exclusive(deadline),
+        ):
             with transaction() as con:
                 con.execute("PRAGMA secure_delete=ON")
+                next_epoch = (
+                    max(recorded_restore_epoch(db_path), read_restore_epoch(con)) + 1
+                )
+                con.execute(
+                    "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,"
+                    "updated_at=CURRENT_TIMESTAMP",
+                    (RESTORE_EPOCH_KEY, str(next_epoch)),
+                )
                 purged = purge_recommendation_evidence(con, clear_all_evidence=True)
+                feedback_removed = con.execute("DELETE FROM feedback").rowcount
                 reads_removed = con.execute("DELETE FROM reads").rowcount
                 con.execute("DELETE FROM read_metadata")
                 con.execute(
@@ -3420,11 +3441,30 @@ def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool
                 con.execute("DELETE FROM digest_items")
                 con.execute("DELETE FROM notification_deliveries")
                 con.execute(
-                    "DELETE FROM settings WHERE key='goodreads_rss_last_scheduled_date'"
+                    "DELETE FROM settings WHERE key IN ("
+                    "'digest_last_period',"
+                    "'goodreads_rss_last_scheduled_date',"
+                    "'goodreads_rss_last_sync_at',"
+                    "'goodreads_rss_last_status',"
+                    "'goodreads_rss_last_attempt_at',"
+                    "'goodreads_rss_last_error'"
+                    ")"
                 )
                 con.execute(
-                    "DELETE FROM jobs WHERE status='queued' "
-                    "AND kind IN ('score','read_work_identities','read_metadata','goodreads_rss')"
+                    "DELETE FROM jobs WHERE kind='goodreads_rss' "
+                    "OR (status IN ('queued','running') AND ("
+                    "kind IN ('score','rebuild_embeddings','read_work_identities',"
+                    "'read_metadata','digest','digest:manual','digest:force') "
+                    "OR kind LIKE 'digest:test:%' "
+                    "OR kind LIKE 'notification_retry:%' "
+                    "OR kind LIKE 'association:%'"
+                    "))"
+                )
+                con.execute(
+                    "UPDATE jobs SET status='queued', started_at=NULL, "
+                    "heartbeat_at=NULL, lease_token=NULL, "
+                    "attempts=CASE WHEN COALESCE(attempts, 0) > 0 THEN attempts - 1 ELSE 0 END "
+                    "WHERE status='running'"
                 )
                 candidates_reset = con.execute(
                     """UPDATE candidates
@@ -3444,12 +3484,36 @@ def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool
                 con.execute(
                     "UPDATE recommendation_evidence_budget SET used_bytes=0 WHERE id=1"
                 )
+                has_eligible_candidates = (
+                    con.execute(
+                        """SELECT 1
+                        FROM candidates c
+                        JOIN sources s ON s.id=c.source_id
+                        JOIN candidate_quality q ON q.candidate_id=c.id
+                        WHERE c.status='new'
+                          AND q.quality_status='accepted'
+                          AND s.enabled=1
+                        LIMIT 1"""
+                    ).fetchone()
+                    is not None
+                )
+                score_job_id: str | None = None
+                if has_eligible_candidates:
+                    score_job_id = str(uuid.uuid4())
+                    con.execute(
+                        "INSERT INTO jobs(id,kind,status) VALUES(?,'score','queued')",
+                        (score_job_id,),
+                    )
+            record_restore_epoch(next_epoch, db_path)
             _vacuum_and_checkpoint_unlocked(db_path)
             _restrict_database_files()
     clear_llm_rerank_cache(selected)
     return {
         "reset": True,
         "reads_removed": max(0, int(reads_removed)),
+        "feedback_removed": max(0, int(feedback_removed)),
         "candidates_reset": max(0, int(candidates_reset)),
+        "restore_epoch": next_epoch,
+        "score_job_id": score_job_id,
         **purged,
     }
