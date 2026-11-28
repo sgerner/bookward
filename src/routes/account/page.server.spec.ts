@@ -608,12 +608,9 @@ describe('account page server', () => {
 		expect(cookies.delete).not.toHaveBeenCalled();
 
 		engine.mockRejectedValueOnce(
-			new EngineError(
-				'Account access was revoked; remaining profile cleanup will finish automatically.',
-				503
-			)
+			new EngineError("Bookward's recommendation engine is unavailable.", 503, true)
 		);
-		const deferred = await actions.deleteAccount!({
+		const unavailable = await actions.deleteAccount!({
 			request: makeRequest({
 				current_password: deferredCandidate,
 				confirm: 'DELETE'
@@ -621,17 +618,43 @@ describe('account page server', () => {
 			cookies,
 			url: httpsUrl
 		} as never);
-		expect(deferred).toMatchObject({
+		expect(unavailable).toMatchObject({
 			status: 503,
 			data: {
 				formId: 'deleteAccount',
 				error: true,
-				message: 'Account access was revoked; remaining profile cleanup will finish automatically.',
+				message: "Bookward's recommendation engine is unavailable.",
 				fieldErrors: {}
 			}
 		});
-		assertNoPasswordEcho(deferred, deferredCandidate);
-		expect(cookies.delete).toHaveBeenCalledTimes(1);
+		assertNoPasswordEcho(unavailable, deferredCandidate);
+		expect(cookies.delete).not.toHaveBeenCalled();
+
+		engine.mockRejectedValueOnce(
+			new EngineError(
+				'Account access was revoked; remaining profile cleanup will finish automatically.',
+				503
+			)
+		);
+		await expect(
+			actions.deleteAccount!({
+				request: makeRequest({
+					current_password: deferredCandidate,
+					confirm: 'DELETE'
+				}),
+				cookies,
+				url: httpsUrl
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/login?manual=1&deleted=cleanup'
+		});
+		expect(cookies.delete).toHaveBeenCalledWith('bookward_session', {
+			httpOnly: true,
+			secure: true,
+			sameSite: 'lax',
+			path: '/'
+		});
 		cookies.delete.mockClear();
 
 		engine.mockResolvedValueOnce({ deleted: true });
@@ -643,7 +666,7 @@ describe('account page server', () => {
 			} as never)
 		).rejects.toMatchObject({
 			status: 303,
-			location: '/login?manual=1'
+			location: '/login?manual=1&deleted=1'
 		});
 		expect(engine).toHaveBeenLastCalledWith(
 			'/auth/account',

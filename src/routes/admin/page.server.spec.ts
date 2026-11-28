@@ -394,6 +394,32 @@ describe('admin page load and actions', () => {
 			}
 		});
 		assertNoPasswordEcho(selfDelete, adminCandidate);
+
+		engine.mockRejectedValueOnce(
+			new EngineError(
+				'Account access was revoked, but profile cleanup could not complete immediately. Retry deleting this account or wait for background cleanup.',
+				503
+			)
+		);
+		const deferredCleanup = await actions.deleteAccount!({
+			request: makeRequest({
+				account_id: 'reader-2',
+				confirm_username: 'alice',
+				current_password: adminCandidate
+			}),
+			locals
+		} as never);
+		expect(deferredCleanup).toMatchObject({
+			status: 503,
+			data: {
+				formId: 'deleteAccount-reader-2',
+				error: true,
+				message:
+					'Account access was revoked, but profile cleanup could not complete immediately. Retry deleting this account or wait for background cleanup.',
+				fieldErrors: {}
+			}
+		});
+		assertNoPasswordEcho(deferredCleanup, adminCandidate);
 	});
 
 	it('maps a 404 unlock target through failure() with per-row formId, error=true, and exact status', async () => {

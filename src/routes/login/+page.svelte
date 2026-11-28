@@ -160,6 +160,7 @@
 				{:else}
 					<h1 id="login-title" class="text-3xl font-semibold tracking-tight text-surface-950-50 sm:text-4xl">Sign in</h1>
 					<p class="mt-3 text-base leading-7 text-surface-700-300">Your Bookward profile opens automatically after you sign in.</p>
+					{#if data.notice}<p class="mt-5 rounded-xl border border-surface-300-700/60 p-3 text-sm leading-6 preset-tonal-surface" role="status">{data.notice}</p>{/if}
 					{#if data.error}<p class="mt-5 rounded-xl border border-error-500/30 p-3 text-sm leading-6 preset-tonal-error" role="alert">{data.error}</p>{/if}
 					<form class="mt-8 grid gap-5" method="POST" action="?/login" use:enhance={trackSubmission}>
 						<input type="hidden" name="next" value={data.next} />

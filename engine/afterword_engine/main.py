@@ -177,7 +177,13 @@ from .identity import (
 )
 from .isbn import isbn_parts
 from . import profiles as identity_store
-from .tenancy import ProfileDeletedError, current_profile_id, profile_database_path, profile_scope
+from .tenancy import (
+    ProfileDeletedError,
+    current_profile_id,
+    profile_database_path,
+    profile_scope,
+    unbind_restore_epoch,
+)
 import jwt
 
 SOURCE_SYNC_MIN_HOURS = 0
@@ -1700,7 +1706,15 @@ def auth_reset_history(
             _recover_profile_for_request(account["profile_id"])
         except Exception as exc:
             raise HTTPException(503, RESTORE_FENCE_DETAIL) from exc
-    return reset_profile_history(account["profile_id"])
+    try:
+        result = reset_profile_history(account["profile_id"])
+        with profile_scope(account["profile_id"]), unbind_restore_epoch():
+            job_id = enqueue_job("score", dedupe=True)
+    except BackupError as exc:
+        raise HTTPException(
+            503, "Your Bookward profile is temporarily unavailable. Please try again."
+        ) from exc
+    return {**result, "job_id": job_id}
 
 
 @app.delete("/auth/account")

@@ -80,11 +80,18 @@ export function isEngineUnavailable(error: unknown): boolean {
   return !(error instanceof EngineError) || error.unavailable || error.status >= 500;
 }
 
+export const SELF_DELETE_DEFERRED_MESSAGE =
+  'Account access was revoked; remaining profile cleanup will finish automatically.';
+export const ADMIN_DELETE_DEFERRED_MESSAGE =
+  'Account access was revoked, but profile cleanup could not complete immediately. Retry deleting this account or wait for background cleanup.';
+
 const SAFE_EXACT_5XX_MESSAGES = new Set([
   'Profile database is unavailable because an interrupted restore has not been recovered. Restore a valid backup or ask an administrator to clear the restore journal.',
   'API token verification is busy. Try again shortly.',
   'Your Bookward profile is temporarily unavailable. Please try again.',
   'The account was created but its profile could not be initialized',
+  SELF_DELETE_DEFERRED_MESSAGE,
+  ADMIN_DELETE_DEFERRED_MESSAGE,
   'The configured SSO issuer must use HTTPS',
   'The SSO callback URL must use HTTPS'
 ]);

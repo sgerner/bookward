@@ -49,6 +49,9 @@
 				} catch {
 					/* Server session is already cleared. */
 				}
+				if (typeof window !== 'undefined') {
+					window.dispatchEvent(new CustomEvent('bookward:logout'));
+				}
 			}
 			await update({ reset: result.type === 'success' });
 			if (result.type === 'failure') {
@@ -217,7 +220,7 @@
 	</section>
 	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6">
 		<h2 class="text-xl font-semibold">Reset reading history</h2>
-		<p class="mt-1 text-sm text-surface-700-300">Clear your read books, imported shelf history, derived candidate scores, and recommendation decision evidence while keeping your login account, configured sources, and profile backup snapshots.</p>
+		<p class="mt-1 text-sm text-surface-700-300">Clear your read books, imported shelf history, curation feedback, derived candidate scores, and recommendation decision evidence, disconnect automatic Goodreads RSS polling, and queue fresh recommendations while keeping your Shortlist, login account, configured sources, and profile backup snapshots.</p>
 		{#if formSuccessBanner(form, 'resetHistory')}
 			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'resetHistory')}</p>
 		{/if}

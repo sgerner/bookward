@@ -32,6 +32,7 @@ from .tenancy import (
     restore_epoch_latch_scope,
     restore_epoch_scope,
     restore_fence_bypassed,
+    unbind_restore_epoch,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -3393,7 +3394,7 @@ def erase_profile_database(
 
 
 def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool]:
-    """Purge reading history, derived scores, and recommendation evidence while keeping backups."""
+    """Purge reading history, derived scores, and recommendation evidence while keeping Shortlists and backups."""
 
     from .decision_evidence import purge_recommendation_evidence
     from .llm_reranker import clear_llm_rerank_cache
@@ -3401,17 +3402,22 @@ def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool
     selected = profile_id if profile_id is not None else (current_profile_id() or "legacy")
     with profile_scope(selected):
         db_path = profile_database_path()
-        with database_lock(db_path):
+        lock = database_lock(db_path)
+        with (
+            unbind_restore_epoch(),
+            lock.quiesce() as deadline,
+            lock.exclusive(deadline),
+        ):
             with transaction() as con:
                 con.execute("PRAGMA secure_delete=ON")
                 purged = purge_recommendation_evidence(con, clear_all_evidence=True)
+                con.execute("DELETE FROM feedback")
                 reads_removed = con.execute("DELETE FROM reads").rowcount
                 con.execute("DELETE FROM read_metadata")
                 con.execute(
                     "DELETE FROM metadata_field_provenance WHERE entity_type='read'"
                 )
                 con.execute("DELETE FROM goodreads_shelf_items")
-                con.execute("DELETE FROM librarr_imports")
                 con.execute("DELETE FROM embeddings")
                 con.execute("DELETE FROM association_evidence")
                 con.execute("DELETE FROM association_runs")
@@ -3420,11 +3426,18 @@ def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool
                 con.execute("DELETE FROM digest_items")
                 con.execute("DELETE FROM notification_deliveries")
                 con.execute(
-                    "DELETE FROM settings WHERE key='goodreads_rss_last_scheduled_date'"
+                    "DELETE FROM settings "
+                    "WHERE key='goodreads_rss_url' OR key GLOB 'goodreads_rss_last_*'"
                 )
                 con.execute(
-                    "DELETE FROM jobs WHERE status='queued' "
+                    "DELETE FROM jobs WHERE status IN ('queued','running') "
                     "AND kind IN ('score','read_work_identities','read_metadata','goodreads_rss')"
+                )
+                con.execute(
+                    "UPDATE jobs SET status='queued', started_at=NULL, "
+                    "heartbeat_at=NULL, lease_token=NULL, "
+                    "attempts=CASE WHEN COALESCE(attempts, 0) > 0 THEN attempts - 1 ELSE 0 END "
+                    "WHERE status='running'"
                 )
                 candidates_reset = con.execute(
                     """UPDATE candidates
@@ -3432,6 +3445,7 @@ def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool
                         explanation='[]',
                         score_batch_id=NULL,
                         status=CASE
+                            WHEN status IN ('saved','imported') THEN status
                             WHEN EXISTS (
                                 SELECT 1 FROM candidate_quality q
                                 WHERE q.candidate_id=candidates.id
@@ -3444,6 +3458,14 @@ def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool
                 con.execute(
                     "UPDATE recommendation_evidence_budget SET used_bytes=0 WHERE id=1"
                 )
+                next_epoch = max(recorded_restore_epoch(db_path), read_restore_epoch(con)) + 1
+                con.execute(
+                    "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,"
+                    "updated_at=CURRENT_TIMESTAMP",
+                    (RESTORE_EPOCH_KEY, str(next_epoch)),
+                )
+            record_restore_epoch(next_epoch, db_path)
             _vacuum_and_checkpoint_unlocked(db_path)
             _restrict_database_files()
     clear_llm_rerank_cache(selected)

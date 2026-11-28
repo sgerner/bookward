@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { render } from 'svelte/server';
 import { DEFAULT_MODE, DEFAULT_THEME, getThemeColor } from '#lib/theme.js';
@@ -150,5 +152,50 @@ describe('account page SSR', () => {
 		expect(body).toContain('name="current_password"');
 		expect(body).not.toContain('name="username"');
 		expect(body).toContain('action="?/unlink"');
+	});
+
+	it('renders updated Reset reading history copy with unchanged confirmation inputs and dispatches bookward:logout on delete redirect', () => {
+		const { body } = render(AccountPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					user: {
+						id: 'reader-1',
+						profile_id: 'reader-profile',
+						username: 'reader',
+						has_local_username: true,
+						display_name: 'Reader',
+						role: 'user',
+						must_change_password: false
+					},
+					methods: {
+						password_enabled: true,
+						has_local_username: true,
+						enrollment_verified: false,
+						oidc_identities: []
+					},
+					oidcEnabled: false,
+					enrollmentVerified: false,
+					forcePasswordChange: false,
+					reauthenticationRequired: false,
+					identityLinked: false,
+					linkError: false,
+					enrollConfirmed: false,
+					enrollError: false
+				},
+				form: null
+			}
+		});
+
+		expect(body).toContain('curation feedback');
+		expect(body).toContain('disconnect automatic Goodreads RSS polling');
+		expect(body).toContain('queue fresh recommendations');
+		expect(body).toContain('keeping your Shortlist, login account, configured sources, and profile backup snapshots');
+		expect(body).toContain('id="reset-history-current-password"');
+		expect(body).toContain('id="reset-history-confirm"');
+		expect(body).toContain('pattern="RESET"');
+
+		const source = readFileSync(resolve(import.meta.dirname, '+page.svelte'), 'utf8');
+		expect(source).toContain("window.dispatchEvent(new CustomEvent('bookward:logout'))");
 	});
 });

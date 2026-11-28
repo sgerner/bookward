@@ -2,7 +2,11 @@ const env = process.env;
 import { error as httpError, fail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import { SESSION_COOKIE, sessionCookieOptions } from '#lib/server/cookies.js';
-import { EngineError, engine } from '#lib/server/engine.js';
+import {
+	EngineError,
+	SELF_DELETE_DEFERRED_MESSAGE,
+	engine
+} from '#lib/server/engine.js';
 import { formatWaitDuration } from '#lib/lockout-ui.js';
 import { currentClientIp, resolveClientAddress, withRequestContext } from '#lib/server/request-context.js';
 import { safeNext } from '#lib/server/safe-next.js';
@@ -23,13 +27,20 @@ export const load: PageServerLoad = async ({ url, locals }) => {
 	const next = safeNext(url.searchParams.get('next'));
 	const errorCode = url.searchParams.get('error');
 	const error = errorCode === 'unlinked' ? 'This SSO identity is not linked yet. Sign in with your local account and link it from Account settings.' : errorCode === 'sso' ? 'Single sign-on could not be completed. Try again or use your username and password.' : '';
+	const deletedCode = url.searchParams.get('deleted');
+	const notice =
+		deletedCode === 'cleanup'
+			? SELF_DELETE_DEFERRED_MESSAGE
+			: deletedCode === '1'
+				? 'Your account was deleted.'
+				: '';
 	const autoSso = env.OIDC_AUTO_LOGIN?.trim().toLowerCase() === 'true' && config.oidc_enabled;
 	const manualLogin = url.searchParams.get('manual') === '1';
 	const ssoFailed = errorCode === 'sso' || errorCode === 'unlinked';
-	if (autoSso && !config.setup_required && !manualLogin && !ssoFailed) {
+	if (autoSso && !config.setup_required && !manualLogin && !ssoFailed && !notice) {
 		throw redirect(303, `/auth/oidc/start?intent=login&next=${encodeURIComponent(next)}`);
 	}
-	return { ...config, next, auto_sso: autoSso, manual_login: manualLogin, error };
+	return { ...config, next, auto_sso: autoSso, manual_login: manualLogin, error, notice };
 };
 
 const formFail = (

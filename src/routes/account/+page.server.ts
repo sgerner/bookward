@@ -5,7 +5,11 @@ import {
 	sessionCookieDeleteOptions,
 	sessionCookieOptions
 } from '#lib/server/cookies.js';
-import { EngineError, engine } from '#lib/server/engine.js';
+import {
+	EngineError,
+	SELF_DELETE_DEFERRED_MESSAGE,
+	engine
+} from '#lib/server/engine.js';
 import { formatWaitDuration } from '#lib/lockout-ui.js';
 import {
 	currentClientIp,
@@ -299,10 +303,15 @@ export const actions: Actions = {
 					retryAfterSeconds
 				});
 			}
-			const status = error instanceof EngineError ? error.status : 503;
-			if (error instanceof EngineError && error.status === 503) {
+			if (
+				error instanceof EngineError &&
+				error.status === 503 &&
+				error.message === SELF_DELETE_DEFERRED_MESSAGE
+			) {
 				cookies.delete(SESSION_COOKIE, sessionCookieDeleteOptions(url));
+				throw redirect(303, '/login?manual=1&deleted=cleanup');
 			}
+			const status = error instanceof EngineError ? error.status : 503;
 			const msg = error instanceof Error ? error.message : 'Account could not be deleted.';
 			const mappedFieldErrors: Record<string, string> = /current password/i.test(msg)
 				? { current_password: msg }
@@ -316,6 +325,6 @@ export const actions: Actions = {
 			});
 		}
 		cookies.delete(SESSION_COOKIE, sessionCookieDeleteOptions(url));
-		throw redirect(303, '/login?manual=1');
+		throw redirect(303, '/login?manual=1&deleted=1');
 	}
 };

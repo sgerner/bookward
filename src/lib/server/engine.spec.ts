@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+	ADMIN_DELETE_DEFERRED_MESSAGE,
 	ENGINE_UNAVAILABLE_MESSAGE,
 	EngineError,
+	SELF_DELETE_DEFERRED_MESSAGE,
 	engine,
 	engineStatus,
 	isEngineUnavailable,
@@ -123,6 +125,15 @@ describe('private engine client', () => {
 		expect(
 			sanitizeEngineMessage('API token verification is busy. Try again shortly.', 503)
 		).toBe('API token verification is busy. Try again shortly.');
+		expect(sanitizeEngineMessage(SELF_DELETE_DEFERRED_MESSAGE, 503)).toBe(
+			SELF_DELETE_DEFERRED_MESSAGE
+		);
+		expect(sanitizeEngineMessage(ADMIN_DELETE_DEFERRED_MESSAGE, 503)).toBe(
+			ADMIN_DELETE_DEFERRED_MESSAGE
+		);
+		expect(
+			sanitizeEngineMessage(`${SELF_DELETE_DEFERRED_MESSAGE} /data/profiles/u1.sqlite3`, 503)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
 		expect(sanitizeEngineMessage('Librarr search failed: HTTP 401 Unauthorized', 502)).toBe(
 			'Librarr search failed: HTTP 401 Unauthorized'
 		);
