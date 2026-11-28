@@ -2227,6 +2227,7 @@ def connect():
             mode = con.execute("PRAGMA journal_mode").fetchone()[0]
             if str(mode).lower() != "wal":
                 con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA synchronous=NORMAL")
             con.execute("PRAGMA foreign_keys=ON")
             con.execute("PRAGMA busy_timeout=5000")
             _restrict_database_files()
@@ -2252,7 +2253,8 @@ def _restrict_database_files():
     db_path = profile_database_path()
     for path in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
         try:
-            path.chmod(0o600)
+            if (path.stat().st_mode & 0o777) != 0o600:
+                path.chmod(0o600)
         except FileNotFoundError:
             continue
 
@@ -2380,6 +2382,19 @@ def transaction():
                 )
             binding.epoch = actual_epoch
         yield con
+        if binding is not None:
+            actual_epoch = read_restore_epoch(con)
+            if (
+                binding.generation is not None
+                and profile_restore_generation() != binding.generation
+            ):
+                raise RestoreEpochError(
+                    f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
+                )
+            if binding.epoch is not None and actual_epoch != binding.epoch:
+                raise RestoreEpochError(
+                    f"Profile restore epoch changed ({binding.epoch} -> {actual_epoch})"
+                )
         con.commit()
     except Exception:
         con.rollback()

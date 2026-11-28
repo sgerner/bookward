@@ -230,6 +230,7 @@ def auth_connect(*, timeout: float = 10):
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA foreign_keys=ON")
         con.execute(f"PRAGMA busy_timeout={busy_ms}")
+        con.execute("PRAGMA synchronous=NORMAL")
         return con
     except Exception:
         con.close()
@@ -431,6 +432,9 @@ def validate_credentials(username: str, password: str) -> tuple[str, str]:
 def initialize_auth() -> None:
     """Create the identity store and establish the existing-data profile."""
     with auth_connect() as con:
+        mode = con.execute("PRAGMA journal_mode").fetchone()[0]
+        if str(mode).lower() != "wal":
+            con.execute("PRAGMA journal_mode=WAL")
         con.executescript(AUTH_SCHEMA)
         account_columns = {row[1] for row in con.execute("PRAGMA table_info(accounts)")}
         if "must_change_password" not in account_columns:
@@ -512,6 +516,13 @@ def initialize_auth() -> None:
         # Older releases stored a setup-token digest here. First-admin setup
         # is now an atomic first-visitor claim, so remove any obsolete digest.
         con.execute("DELETE FROM auth_meta WHERE key='setup_token_hash'")
+    path = auth_path()
+    for sidecar in (Path(f"{path}-wal"), Path(f"{path}-shm")):
+        try:
+            if (sidecar.stat().st_mode & 0o777) != 0o600:
+                sidecar.chmod(0o600)
+        except OSError:
+            continue
 
 
 def setup_required() -> bool:
@@ -1153,10 +1164,11 @@ def resolve_session(raw: str | None):
         return None
     digest = hashlib.sha256(raw.encode()).hexdigest()
     now = utc_now()
+    now_iso = iso(now)
     with auth_connect() as con:
         con.execute("BEGIN IMMEDIATE")
         found = con.execute(
-            "SELECT a.*,s.token_hash,s.created_at session_created_at,s.idle_expires_at,s.absolute_expires_at,"
+            "SELECT a.*,s.token_hash,s.created_at session_created_at,s.last_seen_at,s.idle_expires_at,s.absolute_expires_at,"
             "s.auth_version session_auth_version,s.enrollment_verified_at "
             "FROM auth_sessions s JOIN accounts a ON a.id=s.account_id "
             "JOIN profiles p ON p.id=a.profile_id "
@@ -1167,14 +1179,21 @@ def resolve_session(raw: str | None):
             con.rollback()
             return None
         if now.isoformat() >= found["idle_expires_at"] or now.isoformat() >= found["absolute_expires_at"]:
-            con.execute("UPDATE auth_sessions SET revoked_at=? WHERE token_hash=?", (iso(now), digest))
+            con.execute("UPDATE auth_sessions SET revoked_at=? WHERE token_hash=?", (now_iso, digest))
             con.commit()
             return None
-        con.execute(
-            "UPDATE auth_sessions SET last_seen_at=?,idle_expires_at=? WHERE token_hash=?",
-            (iso(now), min(now + timedelta(hours=SESSION_IDLE_HOURS), datetime.fromisoformat(found["absolute_expires_at"])).isoformat(timespec="seconds"), digest),
-        )
-        con.commit()
+        next_idle = min(
+            now + timedelta(hours=SESSION_IDLE_HOURS),
+            datetime.fromisoformat(found["absolute_expires_at"]),
+        ).isoformat(timespec="seconds")
+        if found["last_seen_at"] != now_iso or found["idle_expires_at"] != next_idle:
+            con.execute(
+                "UPDATE auth_sessions SET last_seen_at=?,idle_expires_at=? WHERE token_hash=?",
+                (now_iso, next_idle, digest),
+            )
+            con.commit()
+        else:
+            con.rollback()
         account = _account(found)
         account["session_created_at"] = found["session_created_at"]
         account["session_token_hash"] = found["token_hash"]

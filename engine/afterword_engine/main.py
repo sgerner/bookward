@@ -1,4 +1,5 @@
 import hashlib
+import gc
 import ipaddress
 import json
 import asyncio
@@ -8,6 +9,7 @@ import hmac
 import re
 import secrets
 import sqlite3
+import sys
 import time
 import uuid
 import weakref
@@ -79,7 +81,9 @@ from .ingestion import (
     refresh_read_metadata,
     refresh_read_work_identities,
     refresh_missing_candidate_metadata,
+    run_in_import_worker,
     scan_source,
+    serialize_profile_import,
 )
 from .http_bounds import (
     JSON_CONTENT_TYPES,
@@ -980,7 +984,7 @@ async def handle_job(kind: str):
         if not url:
             return {"skipped": "not_configured"}
         result = await _sync_goodreads_rss(url)
-        result["job_id"] = await asyncio.to_thread(
+        result["job_id"] = await run_in_import_worker(
             lambda: enqueue_job("score", dedupe=True)
         )
         return result
@@ -4553,20 +4557,30 @@ async def download_librarr(payload: LibrarrDownloadIn):
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc)) from exc
 
+def _import_csv_and_enqueue_jobs(payload: bytes) -> dict[str, Any]:
+    result = import_csv(payload)
+    enqueue_job("read_work_identities", dedupe=True)
+    job_id = enqueue_job("score", dedupe=True)
+    return {
+        "imported": result["imported"],
+        "source": result["source"],
+        "job_id": job_id,
+    }
+
+
 @fenced_async
 async def _import_csv_upload(file: UploadFile):
     content = bytearray()
     while chunk := await file.read(1024 * 1024):
         content.extend(chunk)
-        if len(content) > 10_000_000: raise HTTPException(413, "CSV is larger than 10 MB")
-    try: result = import_csv(bytes(content))
-    except ValueError as exc: raise HTTPException(400, safe_error_message(exc))
-    enqueue_job("read_work_identities", dedupe=True)
-    return {
-        "imported": result["imported"],
-        "source": result["source"],
-        "job_id": enqueue_job("score", dedupe=True),
-    }
+        if len(content) > 10_000_000:
+            raise HTTPException(413, "CSV is larger than 10 MB")
+    payload = bytes(content)
+    async with serialize_profile_import():
+        try:
+            return await run_in_import_worker(_import_csv_and_enqueue_jobs, payload)
+        except ValueError as exc:
+            raise HTTPException(400, safe_error_message(exc)) from exc
 
 
 @app.post("/api/import/csv")
@@ -4579,38 +4593,24 @@ async def goodreads_csv(file: UploadFile = File(...)):
     return await _import_csv_upload(file)
 
 
-@fenced_async
-async def _sync_goodreads_rss(url: str):
-    try:
-        async with ingestion._source_client() as client:
-            read_result, shelf_results = await asyncio.gather(
-                import_goodreads_rss(url, client=client),
-                ingestion._fetch_goodreads_shelves(url, client=client),
-                return_exceptions=True,
+def _record_goodreads_rss_sync_failure(attempted_at: str, message: str) -> None:
+    with transaction() as con:
+        for key, value in (
+            ("goodreads_rss_last_status", "failed"),
+            ("goodreads_rss_last_attempt_at", attempted_at),
+            ("goodreads_rss_last_error", message),
+        ):
+            con.execute(
+                "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
+                (key, value),
             )
-        if isinstance(read_result, BaseException):
-            raise read_result
-        if isinstance(shelf_results, BaseException):
-            raise shelf_results
-        count = read_result
-        shelves = ingestion._apply_goodreads_shelves(shelf_results)
-    except RestoreEpochError:
-        raise
-    except Exception as exc:
-        attempted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        message = safe_error_message(exc, limit=300)
-        with transaction() as con:
-            for key, value in (
-                ("goodreads_rss_last_status", "failed"),
-                ("goodreads_rss_last_attempt_at", attempted_at),
-                ("goodreads_rss_last_error", message),
-            ):
-                con.execute(
-                    "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
-                    (key, value),
-                )
-        raise
+
+
+def _complete_goodreads_rss_sync(
+    shelf_results: dict[str, Any],
+) -> tuple[dict[str, int], str]:
+    shelves = ingestion._apply_goodreads_shelves(shelf_results)
     synced_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with transaction() as con:
         for key, value in (
@@ -4624,7 +4624,37 @@ async def _sync_goodreads_rss(url: str):
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
                 (key, value),
             )
-    return {"imported": count, "shelves": shelves, "synced_at": synced_at}
+    return shelves, synced_at
+
+
+@fenced_async
+async def _sync_goodreads_rss(url: str):
+    async with serialize_profile_import():
+        try:
+            async with ingestion._source_client() as client:
+                read_result, shelf_results = await asyncio.gather(
+                    import_goodreads_rss(url, client=client),
+                    ingestion._fetch_goodreads_shelves(url, client=client),
+                    return_exceptions=True,
+                )
+            if isinstance(read_result, BaseException):
+                raise read_result
+            if isinstance(shelf_results, BaseException):
+                raise shelf_results
+            count = read_result
+            shelves, synced_at = await run_in_import_worker(
+                _complete_goodreads_rss_sync, shelf_results
+            )
+        except RestoreEpochError:
+            raise
+        except Exception as exc:
+            attempted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            message = safe_error_message(exc, limit=300)
+            await run_in_import_worker(
+                _record_goodreads_rss_sync_failure, attempted_at, message
+            )
+            raise
+        return {"imported": count, "shelves": shelves, "synced_at": synced_at}
 
 
 @app.put("/api/settings/goodreads-rss")
@@ -4689,9 +4719,14 @@ def update_goodreads_rss_settings(payload: GoodreadsRSSSettingsIn):
 
 @app.post("/api/import/goodreads/rss")
 async def goodreads_rss(payload: UrlIn):
-    try: result = await _sync_goodreads_rss(str(payload.url))
-    except (ValueError,httpx.HTTPError) as exc: raise HTTPException(400,safe_error_message(exc))
-    return {**result, "job_id": enqueue_job("score", dedupe=True)}
+    try:
+        result = await _sync_goodreads_rss(str(payload.url))
+    except (ValueError, httpx.HTTPError) as exc:
+        raise HTTPException(400, safe_error_message(exc)) from exc
+    job_id = await run_in_import_worker(
+        lambda: enqueue_job("score", dedupe=True)
+    )
+    return {**result, "job_id": job_id}
 
 @app.post("/api/sources/preview")
 async def source_preview(payload: SourcePreviewIn):
@@ -6152,3 +6187,6 @@ async def api_librarr_download(payload: LibrarrDownloadIn):
 
 
 app.include_router(api_v1)
+if sys.getswitchinterval() > 0.001:
+    sys.setswitchinterval(0.001)
+gc.freeze()

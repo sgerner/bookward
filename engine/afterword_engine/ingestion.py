@@ -1,17 +1,24 @@
 import asyncio
 import csv
+import gc
 import hashlib
 import html
 import inspect
 import io
 import ipaddress
 import json
+import os
 import re
 import math
+import sys
+import threading
+import time
 import unicodedata
-from contextlib import asynccontextmanager
+import weakref
+from contextlib import asynccontextmanager, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 import feedparser
 import httpx
@@ -68,6 +75,86 @@ from .security import (
     validate_public_url,
 )
 from .subjects import normalize_subjects
+from .tenancy import profile_database_path
+
+IMPORT_WORKER_CONCURRENCY = 1
+_IMPORT_WORKER_SWITCH_INTERVAL = 0.0001
+_CSV_SQLITE_BATCH_SIZE = 100
+_IMPORT_WORKER_LIMITERS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, asyncio.Semaphore
+] = weakref.WeakKeyDictionary()
+_PROFILE_IMPORT_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, weakref.WeakValueDictionary[str, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
+_IMPORT_RUNTIME_GUARD = threading.Lock()
+_ACTIVE_IMPORT_WORKERS = 0
+_SAVED_SWITCH_INTERVAL: float | None = None
+_SAVED_GC_ENABLED = False
+
+
+def _run_with_import_runtime_guard(func, args, kwargs):
+    """Tighten GIL timeslicing and defer full cyclic GC scans inside worker threads."""
+    global _ACTIVE_IMPORT_WORKERS, _SAVED_SWITCH_INTERVAL, _SAVED_GC_ENABLED
+    with _IMPORT_RUNTIME_GUARD:
+        if _ACTIVE_IMPORT_WORKERS == 0:
+            _SAVED_SWITCH_INTERVAL = sys.getswitchinterval()
+            _SAVED_GC_ENABLED = gc.isenabled()
+            if _SAVED_SWITCH_INTERVAL > _IMPORT_WORKER_SWITCH_INTERVAL:
+                sys.setswitchinterval(_IMPORT_WORKER_SWITCH_INTERVAL)
+            if _SAVED_GC_ENABLED:
+                gc.disable()
+        _ACTIVE_IMPORT_WORKERS += 1
+    try:
+        return func(*args, **kwargs)
+    finally:
+        should_collect_young = False
+        with _IMPORT_RUNTIME_GUARD:
+            if _ACTIVE_IMPORT_WORKERS == 1 and _SAVED_GC_ENABLED:
+                should_collect_young = True
+        if should_collect_young:
+            gc.collect(0)
+        with _IMPORT_RUNTIME_GUARD:
+            _ACTIVE_IMPORT_WORKERS = max(0, _ACTIVE_IMPORT_WORKERS - 1)
+            if _ACTIVE_IMPORT_WORKERS == 0:
+                if _SAVED_SWITCH_INTERVAL is not None:
+                    sys.setswitchinterval(_SAVED_SWITCH_INTERVAL)
+                    _SAVED_SWITCH_INTERVAL = None
+                if _SAVED_GC_ENABLED:
+                    gc.enable()
+                    _SAVED_GC_ENABLED = False
+
+
+def _import_worker_limiter() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    limiter = _IMPORT_WORKER_LIMITERS.get(loop)
+    if limiter is None:
+        limiter = asyncio.Semaphore(IMPORT_WORKER_CONCURRENCY)
+        _IMPORT_WORKER_LIMITERS[loop] = limiter
+    return limiter
+
+
+async def run_in_import_worker(func, /, *args, **kwargs):
+    limiter = _import_worker_limiter()
+    async with limiter:
+        return await asyncio.to_thread(
+            _run_with_import_runtime_guard, func, args, kwargs
+        )
+
+
+@asynccontextmanager
+async def serialize_profile_import(path: str | Path | None = None):
+    loop = asyncio.get_running_loop()
+    locks = _PROFILE_IMPORT_LOCKS.get(loop)
+    if locks is None:
+        locks = weakref.WeakValueDictionary()
+        _PROFILE_IMPORT_LOCKS[loop] = locks
+    key = str(Path(path) if path is not None else profile_database_path())
+    lock = locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[key] = lock
+    async with lock:
+        yield
 
 GOODREADS_TIP_RE = re.compile(
     r'''new\s+Tip\(\$\('(?P<id>bookCover[^']+)'\),\s*"(?P<body>(?:\\.|[^"\\])*)"\s*,''',
@@ -888,6 +975,8 @@ def import_csv(content: bytes) -> dict[str, int | str]:
     try:
         for row_number, source_row in enumerate(reader, start=2):
             if row_number > 20_001: raise ValueError("CSV exceeds the 20,000-book limit")
+            if row_number % _CSV_SQLITE_BATCH_SIZE == 0:
+                time.sleep(0)
             # DictReader uses None for fields omitted from a truncated row.
             title = str(source_row.get("Title") or "").strip()[:500]
             if source == "storygraph_csv":
@@ -961,43 +1050,49 @@ def import_csv(content: bytes) -> dict[str, int | str]:
             )
         for kind, values in batches:
             if kind == "shelf":
-                con.executemany(
-                    "INSERT INTO goodreads_shelf_items("
-                    "shelf, source, title, author, additional_authors, isbn, added_at"
-                    ") VALUES(?, 'goodreads_csv', ?, ?, ?, ?, ?) "
-                    "ON CONFLICT(source, title, author) DO UPDATE SET "
-                    "shelf=excluded.shelf, "
-                    "additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), "
-                    "goodreads_shelf_items.additional_authors), "
-                    "isbn=COALESCE(excluded.isbn, goodreads_shelf_items.isbn), "
-                    "added_at=COALESCE(excluded.added_at, goodreads_shelf_items.added_at), "
-                    "updated_at=CURRENT_TIMESTAMP",
-                    values,
-                )
+                for offset in range(0, len(values), _CSV_SQLITE_BATCH_SIZE):
+                    chunk = values[offset : offset + _CSV_SQLITE_BATCH_SIZE]
+                    con.executemany(
+                        "INSERT INTO goodreads_shelf_items("
+                        "shelf, source, title, author, additional_authors, isbn, added_at"
+                        ") VALUES(?, 'goodreads_csv', ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(source, title, author) DO UPDATE SET "
+                        "shelf=excluded.shelf, "
+                        "additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), "
+                        "goodreads_shelf_items.additional_authors), "
+                        "isbn=COALESCE(excluded.isbn, goodreads_shelf_items.isbn), "
+                        "added_at=COALESCE(excluded.added_at, goodreads_shelf_items.added_at), "
+                        "updated_at=CURRENT_TIMESTAMP",
+                        chunk,
+                    )
+                    time.sleep(0)
                 continue
             # Shelf-to-read promotion intentionally preserves prior scoring batches
             # and serving runs so `attribute_read_outcomes()` can link this completed
             # read to preceding impressions while the book remains in `reads`.
-            con.executemany(
-                "DELETE FROM goodreads_shelf_items WHERE title=? AND author=?",
-                ((item[0], item[1]) for item in values),
-            )
-            con.executemany(
-                "INSERT INTO reads("
-                "title,author,additional_authors,rating,read_at,isbn,source"
-                ") VALUES(?,?,?,?,?,?,?) "
-                "ON CONFLICT(title,author) DO UPDATE SET "
-                "additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), "
-                "reads.additional_authors),"
-                "rating=excluded.rating,read_at=COALESCE(excluded.read_at,reads.read_at),"
-                "openlibrary_work_id=CASE WHEN excluded.isbn IS NOT NULL "
-                "AND excluded.isbn IS NOT reads.isbn THEN '' ELSE reads.openlibrary_work_id END,"
-                "openlibrary_lookup_attempted_at=CASE WHEN excluded.isbn IS NOT NULL "
-                "AND excluded.isbn IS NOT reads.isbn THEN NULL "
-                "ELSE reads.openlibrary_lookup_attempted_at END,"
-                "isbn=COALESCE(excluded.isbn,reads.isbn)",
-                values,
-            )
+            for offset in range(0, len(values), _CSV_SQLITE_BATCH_SIZE):
+                chunk = values[offset : offset + _CSV_SQLITE_BATCH_SIZE]
+                con.executemany(
+                    "DELETE FROM goodreads_shelf_items WHERE title=? AND author=?",
+                    ((item[0], item[1]) for item in chunk),
+                )
+                con.executemany(
+                    "INSERT INTO reads("
+                    "title,author,additional_authors,rating,read_at,isbn,source"
+                    ") VALUES(?,?,?,?,?,?,?) "
+                    "ON CONFLICT(title,author) DO UPDATE SET "
+                    "additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), "
+                    "reads.additional_authors),"
+                    "rating=excluded.rating,read_at=COALESCE(excluded.read_at,reads.read_at),"
+                    "openlibrary_work_id=CASE WHEN excluded.isbn IS NOT NULL "
+                    "AND excluded.isbn IS NOT reads.isbn THEN '' ELSE reads.openlibrary_work_id END,"
+                    "openlibrary_lookup_attempted_at=CASE WHEN excluded.isbn IS NOT NULL "
+                    "AND excluded.isbn IS NOT reads.isbn THEN NULL "
+                    "ELSE reads.openlibrary_lookup_attempted_at END,"
+                    "isbn=COALESCE(excluded.isbn,reads.isbn)",
+                    chunk,
+                )
+                time.sleep(0)
         if previous_shelf_rows:
             purge_deleted_shelf_evidence(con, previous_shelf_rows)
         # Importing a history is also the point at which naturally supplied
@@ -2393,7 +2488,7 @@ async def _fetch_goodreads_shelf(
         return None
     except Exception:
         return None
-    return _parse_goodreads_shelf_rows(shelf, content)
+    return await run_in_import_worker(_parse_goodreads_shelf_rows, shelf, content)
 
 
 async def _fetch_goodreads_shelves(
@@ -2484,16 +2579,19 @@ def _apply_goodreads_shelves(
                 (shelf,),
             )
             if shelf_rows:
-                con.executemany(
-                    "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn, added_at) "
-                    "VALUES(?, 'goodreads_rss', ?, ?, ?, ?) "
-                    "ON CONFLICT(source, title, author) DO UPDATE SET "
-                    "shelf=excluded.shelf, "
-                    "isbn=COALESCE(excluded.isbn, goodreads_shelf_items.isbn), "
-                    "added_at=COALESCE(excluded.added_at, goodreads_shelf_items.added_at), "
-                    "updated_at=CURRENT_TIMESTAMP",
-                    shelf_rows,
-                )
+                for offset in range(0, len(shelf_rows), _CSV_SQLITE_BATCH_SIZE):
+                    chunk = shelf_rows[offset : offset + _CSV_SQLITE_BATCH_SIZE]
+                    con.executemany(
+                        "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn, added_at) "
+                        "VALUES(?, 'goodreads_rss', ?, ?, ?, ?) "
+                        "ON CONFLICT(source, title, author) DO UPDATE SET "
+                        "shelf=excluded.shelf, "
+                        "isbn=COALESCE(excluded.isbn, goodreads_shelf_items.isbn), "
+                        "added_at=COALESCE(excluded.added_at, goodreads_shelf_items.added_at), "
+                        "updated_at=CURRENT_TIMESTAMP",
+                        chunk,
+                    )
+                    time.sleep(0)
             imported[shelf] = len(shelf_rows)
 
         purge_deleted_shelf_evidence(con, previous_rows)
@@ -2511,54 +2609,70 @@ async def import_goodreads_shelves(
         shelves=shelves,
         client=client,
     )
-    return _apply_goodreads_shelves(fetched_shelves, shelves=shelves)
+    return await run_in_import_worker(
+        _apply_goodreads_shelves, fetched_shelves, shelves=shelves
+    )
 
 
-async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None):
-    url = validate_goodreads_rss_url(url)
-    content, _ = await fetch_bytes(url, allow_goodreads_http=True, client=client)
+def _apply_goodreads_read_rss(content: bytes) -> int:
     feed = feedparser.parse(content)
     count = 0
     read_rows = []
+    for entry in feed.entries[:500]:
+        title = str(entry.get("title", "")).strip()[:500]
+        author = str(
+            entry.get("author_name") or entry.get("book_author_name") or "Unknown author"
+        ).strip()[:300]
+        if not title:
+            continue
+        raw_rating = entry.get("user_rating")
+        try:
+            rating = float(raw_rating) if raw_rating else None
+        except ValueError:
+            rating = None
+        if rating is not None and (not math.isfinite(rating) or not 0 <= rating <= 5):
+            rating = None
+        read_at = _read_date_value(entry.get("user_read_at"))
+        isbn = str(entry.get("isbn13") or entry.get("isbn") or "").strip('="')[:32] or None
+        read_rows.append((title, author, rating, read_at, isbn))
+        count += 1
     from .learning import attribute_read_outcomes
+
     with transaction() as con:
-        for entry in feed.entries[:500]:
-            title = str(entry.get("title", "")).strip()[:500]
-            author = str(entry.get("author_name") or entry.get("book_author_name") or "Unknown author").strip()[:300]
-            if not title: continue
-            raw_rating = entry.get("user_rating")
-            try: rating = float(raw_rating) if raw_rating else None
-            except ValueError: rating = None
-            if rating is not None and (not math.isfinite(rating) or not 0 <= rating <= 5): rating = None
-            read_at = _read_date_value(entry.get("user_read_at"))
-            isbn = str(entry.get("isbn13") or entry.get("isbn") or "").strip('="')[:32] or None
-            read_rows.append((title, author, rating, read_at, isbn))
-            count += 1
         if count > 0:
             purge_demo_reads(con)
         # Shelf-to-read promotion intentionally preserves prior scoring batches and
         # serving runs so `attribute_read_outcomes()` can attach outcomes to earlier
         # exposures while the book remains in `reads`.
         if read_rows:
-            con.executemany(
-                "DELETE FROM goodreads_shelf_items WHERE title=? AND author=?",
-                ((item[0], item[1]) for item in read_rows),
-            )
-        con.executemany(
-            "INSERT INTO reads(title,author,rating,read_at,isbn,source) "
-            "VALUES(?,?,?,?,?,'goodreads_rss') "
-            "ON CONFLICT(title,author) DO UPDATE SET "
-            "rating=excluded.rating,read_at=COALESCE(excluded.read_at,reads.read_at),"
-            "openlibrary_work_id=CASE WHEN excluded.isbn IS NOT NULL "
-            "AND excluded.isbn IS NOT reads.isbn THEN '' ELSE reads.openlibrary_work_id END,"
-            "openlibrary_lookup_attempted_at=CASE WHEN excluded.isbn IS NOT NULL "
-            "AND excluded.isbn IS NOT reads.isbn THEN NULL "
-            "ELSE reads.openlibrary_lookup_attempted_at END,"
-            "isbn=COALESCE(excluded.isbn,reads.isbn)",
-            read_rows,
-        )
+            for offset in range(0, len(read_rows), _CSV_SQLITE_BATCH_SIZE):
+                chunk = read_rows[offset : offset + _CSV_SQLITE_BATCH_SIZE]
+                con.executemany(
+                    "DELETE FROM goodreads_shelf_items WHERE title=? AND author=?",
+                    ((item[0], item[1]) for item in chunk),
+                )
+                con.executemany(
+                    "INSERT INTO reads(title,author,rating,read_at,isbn,source) "
+                    "VALUES(?,?,?,?,?,'goodreads_rss') "
+                    "ON CONFLICT(title,author) DO UPDATE SET "
+                    "rating=excluded.rating,read_at=COALESCE(excluded.read_at,reads.read_at),"
+                    "openlibrary_work_id=CASE WHEN excluded.isbn IS NOT NULL "
+                    "AND excluded.isbn IS NOT reads.isbn THEN '' ELSE reads.openlibrary_work_id END,"
+                    "openlibrary_lookup_attempted_at=CASE WHEN excluded.isbn IS NOT NULL "
+                    "AND excluded.isbn IS NOT reads.isbn THEN NULL "
+                    "ELSE reads.openlibrary_lookup_attempted_at END,"
+                    "isbn=COALESCE(excluded.isbn,reads.isbn)",
+                    chunk,
+                )
+                time.sleep(0)
         attribute_read_outcomes(con)
     return count
+
+
+async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None):
+    url = validate_goodreads_rss_url(url)
+    content, _ = await fetch_bytes(url, allow_goodreads_http=True, client=client)
+    return await run_in_import_worker(_apply_goodreads_read_rss, content)
 
 
 def _schema_type_matches(value, *wanted):
