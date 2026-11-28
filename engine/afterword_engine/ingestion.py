@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
+import xml.etree.ElementTree as ET
 import feedparser
 import httpx
 from bs4 import BeautifulSoup
@@ -315,6 +316,93 @@ def _apple_link(entry):
     return ""
 
 
+def _is_apple_spacer_image(value) -> bool:
+    raw = str(value or "").strip()
+    if not raw:
+        return False
+    try:
+        path = (urlparse(raw).path or "").casefold()
+    except ValueError:
+        path = raw.casefold()
+    return path == "spacer.gif" or path.endswith("/spacer.gif")
+
+
+def _apple_image_height(item) -> int:
+    if not isinstance(item, dict):
+        return 0
+    raw = item.get("height")
+    if raw in (None, "") and isinstance(item.get("attributes"), dict):
+        raw = item["attributes"].get("height")
+    try:
+        return int(str(raw or "").strip())
+    except (TypeError, ValueError):
+        return 0
+
+
+def _apple_image_url(item) -> str:
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, dict):
+        attributes = item.get("attributes")
+        attr_href = attributes.get("href") if isinstance(attributes, dict) else ""
+        value = item.get("label") or item.get("value") or item.get("href") or attr_href
+        if isinstance(value, str):
+            return value.strip()
+    return ""
+
+
+def _apple_artwork_dimension(value) -> int:
+    raw = str(value or "").strip()
+    if not raw:
+        return 0
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return 0
+    host = (parsed.hostname or "").casefold().rstrip(".")
+    if host != "mzstatic.com" and not host.endswith(".mzstatic.com"):
+        return 0
+    match = re.search(r"/(\d+)x(\d+)[a-z]*\.[a-z0-9]+$", parsed.path or "", re.I)
+    if not match:
+        return 0
+    return max(int(match.group(1)), int(match.group(2)))
+
+
+def _xml_local_name(tag) -> str:
+    raw = str(tag or "")
+    return raw.rsplit("}", 1)[-1] if "}" in raw else raw
+
+
+def _extract_apple_xml_images(content: bytes) -> list[list[dict[str, object]]]:
+    stripped = bytes(content or b"").lstrip()
+    if not stripped:
+        return []
+    try:
+        root = ET.fromstring(stripped)
+    except (ET.ParseError, ValueError, TypeError, LookupError):
+        return []
+    if _xml_local_name(root.tag) == "feed":
+        xml_entries = [child for child in root if _xml_local_name(child.tag) == "entry"]
+    else:
+        xml_entries = [
+            elem for elem in root.iter() if _xml_local_name(elem.tag) in {"entry", "item"}
+        ]
+    extracted: list[list[dict[str, object]]] = []
+    for xml_entry in xml_entries:
+        images: list[dict[str, object]] = []
+        for child in xml_entry:
+            if _xml_local_name(child.tag) != "image":
+                continue
+            url = (child.text or child.attrib.get("href") or "").strip()
+            if not url:
+                continue
+            height = str(child.attrib.get("height") or "").strip()
+            attributes = {"height": height} if height else {}
+            images.append({"label": url, "attributes": attributes})
+        extracted.append(images)
+    return extracted
+
+
 def _apple_cover(entry, summary, source_url):
     if isinstance(entry, dict):
         for key in (
@@ -327,29 +415,86 @@ def _apple_cover(entry, summary, source_url):
         ):
             value = entry.get(key)
             if isinstance(value, list):
-                values = [
-                    item.get("label")
-                    or item.get("value")
-                    or item.get("href")
-                    or item.get("attributes", {}).get("href")
-                    for item in value
-                    if isinstance(item, dict)
+                candidates = [
+                    (_apple_image_height(item), index, _apple_image_url(item))
+                    for index, item in enumerate(value)
                 ]
-                value = next((item for item in reversed(values) if item), "")
-            elif isinstance(value, dict):
-                value = (
-                    value.get("label")
-                    or value.get("value")
-                    or value.get("href")
-                    or value.get("attributes", {}).get("href")
-                )
-            if isinstance(value, str) and value.strip():
-                cover = safe_cover_url(value, source_url)
-                if cover:
-                    return cover
-    soup = BeautifulSoup(str(summary or ""), "html.parser")
-    images = [image.get("src") for image in soup.select("img[src]")]
-    return safe_cover_url(images[0] if images else "", source_url)
+                for _height, _index, candidate_url in sorted(candidates, reverse=True):
+                    if not candidate_url or _is_apple_spacer_image(candidate_url):
+                        continue
+                    cover = safe_cover_url(candidate_url, source_url)
+                    if cover:
+                        return cover
+            else:
+                candidate_url = _apple_image_url(value)
+                if candidate_url and not _is_apple_spacer_image(candidate_url):
+                    cover = safe_cover_url(candidate_url, source_url)
+                    if cover:
+                        return cover
+    soup = BeautifulSoup(html.unescape(str(summary or "")), "html.parser")
+    for image in soup.select("img[src]"):
+        src = str(image.get("src") or "").strip()
+        if not src or _is_apple_spacer_image(src):
+            continue
+        cover = safe_cover_url(src, source_url)
+        if cover:
+            return cover
+    return ""
+
+
+def _is_apple_price_table_text(value) -> bool:
+    cleaned = re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+    if not cleaned:
+        return False
+    return (
+        "genre:" in cleaned
+        and "price:" in cleaned
+        and ("publish date:" in cleaned or "release date:" in cleaned)
+    )
+
+
+def _apple_entry_summary(entry) -> str:
+    summary = _apple_value(entry, "summary")
+    if summary:
+        return summary
+    if not isinstance(entry, dict):
+        return ""
+    content = entry.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict):
+                text = _apple_value({"content": item}, "content")
+                if text:
+                    return text
+            elif isinstance(item, str) and item.strip():
+                return item.strip()
+        return ""
+    return _apple_value(entry, "content")
+
+
+def _clean_apple_description(summary) -> str:
+    raw = str(summary or "")
+    if not raw.strip():
+        return ""
+    if "<table" not in raw.casefold() and "&lt;table" in raw.casefold():
+        raw = html.unescape(raw)
+    soup = BeautifulSoup(raw, "html.parser")
+    if soup.find("table") is not None:
+        for row_node in reversed(soup.find_all("tr")):
+            if row_node.find("table") is not None or row_node.find("tr") is not None:
+                continue
+            if _is_apple_price_table_text(row_node.get_text(" ", strip=True)):
+                row_node.decompose()
+        for table in reversed(soup.find_all("table")):
+            if (
+                table.find("table") is None
+                and table.find("tr") is None
+                and _is_apple_price_table_text(table.get_text(" ", strip=True))
+            ):
+                table.decompose()
+            elif not table.get_text(strip=True):
+                table.decompose()
+    return _clean_text(str(soup))
 
 
 def _with_source_isbn(item, values=()):
@@ -369,7 +514,7 @@ def _with_source_isbn(item, values=()):
 def _parse_apple_entries(entries, source_url):
     items = []
     for entry in entries[: settings.source_max_items]:
-        summary = _apple_value(entry, "summary")
+        summary = _apple_entry_summary(entry)
         title = _apple_value(entry, "im:name", "im_name", "name", "trackName")
         author = _apple_value(entry, "im:artist", "im_artist", "artistName", "author")
         if not title:
@@ -418,7 +563,7 @@ def _parse_apple_entries(entries, source_url):
                     {
                         "title": title[:500],
                         "author": author[:300],
-                        "description": _clean_text(summary),
+                        "description": _clean_apple_description(summary),
                         "cover_url": _apple_cover(entry, summary, source_url),
                         "source_url": link,
                         "release_date": _date_value(release),
@@ -561,7 +706,7 @@ def _is_apple_source(source_url):
 
 
 def _apple_artwork_request_url(source_url):
-    """Prefer Apple's JSON feed, which includes artwork absent from its RSS."""
+    """Prefer Apple's JSON feed on marketingtools, which includes artwork absent from its RSS."""
 
     try:
         parsed = urlparse(source_url)
@@ -573,17 +718,6 @@ def _apple_artwork_request_url(source_url):
         and parsed.path.casefold().endswith(".rss")
     ):
         return parsed._replace(path=f"{parsed.path[:-4]}.json").geturl()
-    if (parsed.hostname or "").casefold().rstrip(".") == "itunes.apple.com":
-        match = re.fullmatch(
-            r"/(?P<storefront>[a-z]{2})/rss/top(?P<chart>paid|free)ebooks/limit=(?P<limit>\d+)/xml/?",
-            parsed.path.casefold(),
-        )
-        if match:
-            return (
-                "https://rss.marketingtools.apple.com/api/v2/"
-                f"{match.group('storefront')}/books/top-{match.group('chart')}/"
-                f"{match.group('limit')}/books.json"
-            )
     return source_url
 
 
@@ -595,6 +729,18 @@ def _is_goodreads_blog_source(source_url):
 
 def _is_editorial_source(source_url):
     return _source_host(source_url) in EDITORIAL_SOURCE_HOSTS
+
+
+def _goodreads_tooltip_description(soup) -> str:
+    for selector in (
+        "span[id^='freeText']:not([id^='freeTextContainer'])",
+        "span[id^='freeTextContainer']",
+    ):
+        node = soup.select_one(selector)
+        text = _clean_text(node) if node else ""
+        if text:
+            return text
+    return ""
 
 
 def _parse_goodreads_genre(content, source_url):
@@ -623,14 +769,14 @@ def _parse_goodreads_genre(content, source_url):
             description_match = re.search(r'<div class="addBookTipDescription">(.*?)</div>', decoded, re.S)
             description = description_match.group(1) if description_match else ""
             description_soup = BeautifulSoup(description, "html.parser")
-            visible_description = description_soup.select_one("span[id^='freeTextContainer']")
+            tooltip_description = _goodreads_tooltip_description(description_soup)
             link_match = GOODREADS_LINK_RE.search(body)
             year_match = GOODREADS_YEAR_RE.search(decoded)
             slug = urlparse(source_url).path.rstrip("/").rsplit("/", 1)[-1]
             items.append({
                 "title": title,
                 "author": author,
-                "description": _clean_text(visible_description or description),
+                "description": tooltip_description or _clean_text(description),
                 "cover_url": covers.get(match.group("id"), ""),
                 "source_url": metadata_url(link_match.group(1) if link_match else "", source_url),
                 "release_date": _date_value(year_match.group(1)) if year_match else None,
@@ -2222,7 +2368,7 @@ async def enrich_goodreads_blog_items(items, client):
             for author in soup.select("a.authorName")
             if author.get_text(strip=True)
         ]
-        description_node = soup.select_one("span[id^='freeTextContainer']")
+        tooltip_description = _goodreads_tooltip_description(soup)
         published = soup.select_one(".bookRatingAndPublishing")
         published_text = published.get_text(" ", strip=True) if published else ""
         year_match = GOODREADS_YEAR_RE.search(published_text)
@@ -2233,7 +2379,7 @@ async def enrich_goodreads_blog_items(items, client):
             if title_node
             else item["title"],
             "author": ", ".join(authors)[:300] if authors else item["author"],
-            "description": _clean_text(description_node or ""),
+            "description": tooltip_description,
             "source_url": metadata_url(
                 urljoin("https://www.goodreads.com", book_link), item.get("source_url", "")
             ),
@@ -3164,9 +3310,22 @@ def parse_book_items(content: bytes, content_type: str, source_url: str):
         or "atom" in lowered_type
         or content.lstrip().startswith((b"<?xml", b"<rss", b"<feed", b"<rdf:"))
     ):
+        apple_xml_images = (
+            _extract_apple_xml_images(content)
+            if _is_apple_source(source_url)
+            else []
+        )
         feed = feedparser.parse(content)
         if _is_apple_source(source_url):
-            return _parse_apple_entries(feed.entries, source_url)
+            entries = [
+                {**entry, "im:image": apple_xml_images[index]}
+                if isinstance(entry, dict)
+                and index < len(apple_xml_images)
+                and apple_xml_images[index]
+                else entry
+                for index, entry in enumerate(feed.entries)
+            ]
+            return _parse_apple_entries(entries, source_url)
         return [
             _with_source_isbn(
                 {
@@ -3778,6 +3937,110 @@ def _candidate_metadata_failure_is_transient(item: dict) -> bool:
     }
 
 
+def _is_apple_candidate_url(value) -> bool:
+    return any(
+        _source_matches(str(value or ""), host)
+        for host in (
+            "itunes.apple.com",
+            "geo.itunes.apple.com",
+            "rss.marketingtools.apple.com",
+            "books.apple.com",
+        )
+    )
+
+
+def _corrupted_apple_candidate_ids() -> set[int]:
+    """Identify candidates holding Apple price-table blurbs with source-only provenance."""
+
+    suspect_rows = rows(
+        "SELECT id,description,source_id,source_url FROM candidates "
+        "WHERE description LIKE '%Genre:%' AND description LIKE '%Price:%'"
+    )
+    if not suspect_rows:
+        return set()
+    apple_source_ids = {
+        int(source["id"])
+        for source in rows("SELECT id,url FROM sources")
+        if _is_apple_source(source.get("url", ""))
+    }
+    corrupted: set[int] = set()
+    for candidate in suspect_rows:
+        cid = int(candidate["id"])
+        if not _is_apple_price_table_text(candidate.get("description", "")):
+            continue
+        prov_rows = rows(
+            "SELECT provider,provider_id FROM metadata_field_provenance "
+            "WHERE entity_type='candidate' AND entity_id=? AND field='description'",
+            (cid,),
+        )
+        if not prov_rows:
+            continue
+        providers = {str(prov.get("provider") or "").strip().lower() for prov in prov_rows}
+        if providers != {"source"}:
+            continue
+        prov_apple = any(
+            str(prov.get("provider_id") or "").strip().isdigit()
+            and int(str(prov["provider_id"]).strip()) in apple_source_ids
+            for prov in prov_rows
+        ) or any(
+            _is_apple_candidate_url(prov.get("provider_id", ""))
+            for prov in prov_rows
+        )
+        source_apple = (
+            candidate.get("source_id") is not None
+            and int(candidate["source_id"]) in apple_source_ids
+        )
+        link_apple = _is_apple_candidate_url(candidate.get("source_url", ""))
+        linked_source_apple = False
+        if not (prov_apple or source_apple or link_apple) and apple_source_ids:
+            marks = ",".join("?" for _ in apple_source_ids)
+            linked_source_apple = bool(
+                row(
+                    f"SELECT 1 FROM candidate_sources WHERE candidate_id=? AND source_id IN ({marks}) LIMIT 1",
+                    (cid, *apple_source_ids),
+                )
+            )
+        if prov_apple or source_apple or link_apple or linked_source_apple:
+            corrupted.add(cid)
+    return corrupted
+
+
+def _repair_corrupted_apple_candidate_descriptions() -> set[int]:
+    """Clear Apple price-table blurbs and reset metadata_checked_at for catalog backfill."""
+
+    corrupted_ids = sorted(_corrupted_apple_candidate_ids())
+    if not corrupted_ids:
+        return set()
+    with transaction() as con:
+        for cid in corrupted_ids:
+            con.execute(
+                "UPDATE candidates SET description='',updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (cid,),
+            )
+            con.execute(
+                "DELETE FROM metadata_field_provenance "
+                "WHERE entity_type='candidate' AND entity_id=? AND field='description' AND provider='source'",
+                (cid,),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET metadata_checked_at=NULL,metadata_retry_status='',"
+                "updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
+                (cid,),
+            )
+    return set(corrupted_ids)
+
+
+def _description_extends_stored_prefix(stored: str, incoming: str) -> bool:
+    stored_clean = re.sub(r"\s+", " ", str(stored or "")).strip()
+    incoming_clean = re.sub(r"\s+", " ", str(incoming or "")).strip()
+    if not stored_clean or not incoming_clean or len(incoming_clean) <= len(stored_clean):
+        return False
+    if incoming_clean.startswith(stored_clean):
+        return True
+    prefix = re.sub(r"(?:\s*(?:\.\.\.|…))+\s*$", "", stored_clean).strip()
+    return bool(prefix) and prefix != stored_clean and incoming_clean.startswith(prefix)
+
+
 def candidate_metadata_refresh_remaining(
     retry_days: int = CANDIDATE_METADATA_RETRY_DAYS,
     *,
@@ -3800,8 +4063,14 @@ def candidate_metadata_refresh_remaining(
     transient_retry_before = (
         reference_time - timedelta(hours=CANDIDATE_METADATA_TRANSIENT_RETRY_HOURS)
     ).isoformat(timespec="seconds")
+    corrupted_ids = sorted(_corrupted_apple_candidate_ids())
+    corrupted_clause = (
+        f" OR c.id IN ({','.join('?' for _ in corrupted_ids)})"
+        if corrupted_ids
+        else ""
+    )
     result = row(
-        """SELECT COUNT(*) AS count FROM candidates c
+        f"""SELECT COUNT(*) AS count FROM candidates c
         JOIN candidate_quality q ON q.candidate_id=c.id
         WHERE c.status!='rejected' AND q.quality_status='accepted'
           AND (
@@ -3809,7 +4078,7 @@ def candidate_metadata_refresh_remaining(
             OR c.cover_url='' OR c.cover_url LIKE '%/b/isbn/%'
             OR c.cover_url LIKE 'https://placehold.co/%'
             OR c.description='' OR c.release_date IS NULL
-            OR CASE WHEN json_valid(c.genres) THEN json_array_length(c.genres) ELSE 0 END=0
+            OR CASE WHEN json_valid(c.genres) THEN json_array_length(c.genres) ELSE 0 END=0{corrupted_clause}
           )
           AND (
             q.metadata_version!=?
@@ -3818,14 +4087,16 @@ def candidate_metadata_refresh_remaining(
               WHEN q.metadata_retry_status IN ('transient','google_books_transient') THEN ?
               WHEN c.cover_url='' OR c.cover_url LIKE '%/b/isbn/%'
                 OR c.cover_url LIKE 'https://placehold.co/%'
-              THEN ? ELSE ? END
+              THEN ? ELSE ? END{corrupted_clause}
           )""",
         (
             METADATA_NORMALIZATION_VERSION,
+            *corrupted_ids,
             METADATA_NORMALIZATION_VERSION,
             transient_retry_before,
             cover_retry_before,
             retry_before,
+            *corrupted_ids,
         ),
     )
     return int(result["count"] if result else 0)
@@ -3833,9 +4104,10 @@ def candidate_metadata_refresh_remaining(
 
 def _prepare_missing_candidate_metadata_inputs(
     reference_time: datetime,
-) -> tuple[int, list[dict], list[dict]]:
+) -> tuple[int, set[int], list[dict], list[dict]]:
     normalize_stored_candidate_subjects()
     normalized_catalog_dates = normalize_stored_candidate_catalog_dates()
+    repaired_apple_ids = _repair_corrupted_apple_candidate_descriptions()
 
     candidates = rows(
         "SELECT c.id,c.title,c.author,c.description,c.cover_url,c.source_url,c.release_date,c.date_kind,c.genres,"
@@ -3877,7 +4149,7 @@ def _prepare_missing_candidate_metadata_inputs(
         ),
     )
     if not candidates:
-        return normalized_catalog_dates, [], []
+        return normalized_catalog_dates, repaired_apple_ids, [], []
     inputs = []
     for candidate in candidates:
         item = {**candidate, "genres": _stored_genre_values(candidate.get("genres"))}
@@ -3896,15 +4168,15 @@ def _prepare_missing_candidate_metadata_inputs(
             item["_expected_provider_id"] = candidate.get("_legacy_metadata_provider_id") or ""
             item["_prefer_catalog_synopsis"] = True
         inputs.append(item)
-    return normalized_catalog_dates, candidates, inputs
+    return normalized_catalog_dates, repaired_apple_ids, candidates, inputs
 
 
 def _persist_missing_candidate_metadata(
     candidates: list[dict],
     enriched: list[dict],
     reference_time: datetime,
-) -> int:
-    changed = 0
+) -> set[int]:
+    changed_ids: set[int] = set()
     with transaction() as con:
         for previous, item in zip(candidates, enriched):
             description = item.get("description", "")
@@ -3945,7 +4217,7 @@ def _persist_missing_candidate_metadata(
             release_changed = bool(release_date and not previous.get("release_date"))
             genres_changed = len(genres) > len(previous_genres)
             if description_changed or cover_changed or release_changed or genres_changed:
-                changed += 1
+                changed_ids.add(int(item["id"]))
             con.execute(
                 """UPDATE candidates SET
                 description=CASE WHEN (description='' AND ?!='') OR ?=1 THEN ? ELSE description END,
@@ -4025,7 +4297,7 @@ def _persist_missing_candidate_metadata(
                     item["id"],
                 ),
             )
-    return changed
+    return changed_ids
 
 
 async def refresh_missing_candidate_metadata(*, now: datetime | None = None):
@@ -4034,19 +4306,19 @@ async def refresh_missing_candidate_metadata(*, now: datetime | None = None):
     reference_time = now or datetime.now(timezone.utc)
     if reference_time.tzinfo is None:
         reference_time = reference_time.replace(tzinfo=timezone.utc)
-    normalized_catalog_dates, candidates, inputs = await asyncio.to_thread(
+    normalized_catalog_dates, repaired_apple_ids, candidates, inputs = await asyncio.to_thread(
         _prepare_missing_candidate_metadata_inputs, reference_time
     )
     if not candidates:
-        return normalized_catalog_dates
+        return normalized_catalog_dates + len(repaired_apple_ids)
     enriched = await enrich_book_metadata(inputs)
-    changed = await asyncio.to_thread(
+    changed_ids = await asyncio.to_thread(
         _persist_missing_candidate_metadata,
         candidates,
         enriched,
         reference_time,
     )
-    return changed + normalized_catalog_dates
+    return len(changed_ids | repaired_apple_ids) + normalized_catalog_dates
 
 
 def _parse_utc_timestamp(value) -> datetime | None:
@@ -4120,6 +4392,29 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
         )
         genres_json = json.dumps(genres, ensure_ascii=False, separators=(",", ":"))
         source_fields = set(item.get("_source_provided_fields", []))
+        existing_description = str(existing["description"] or "").strip() if existing else ""
+        incoming_description = str(item.get("description") or "").strip()
+        existing_description_providers = {
+            str(prov["provider"] or "").strip().lower()
+            for prov in con.execute(
+                "SELECT provider FROM metadata_field_provenance "
+                "WHERE entity_type='candidate' AND entity_id=? AND field='description'",
+                (existing["id"],),
+            ).fetchall()
+        } if existing and existing_description else set()
+        allow_description_update = bool(
+            incoming_description
+            and (
+                not existing_description
+                or (
+                    "description" in source_fields
+                    and existing_description_providers == {"source"}
+                    and _description_extends_stored_prefix(
+                        existing_description, incoming_description
+                    )
+                )
+            )
+        )
         existing_release_date = str(existing["release_date"] or "").strip() if existing else ""
         existing_date_kind = str(existing["date_kind"] or "").strip().lower() if existing else ""
         incoming_release_date = str(item.get("release_date") or "").strip() or None
@@ -4150,7 +4445,7 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
         con.execute(
             """INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,release_date,date_kind,genres,isbn13,isbn10,normalized_key)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(normalized_key) DO UPDATE SET
-            description=CASE WHEN description='' AND excluded.description!='' THEN excluded.description ELSE description END,
+            description=CASE WHEN ?=1 THEN excluded.description ELSE description END,
             cover_url=CASE WHEN length(excluded.cover_url)>0 AND excluded.cover_url NOT LIKE 'https://placehold.co/%' AND excluded.cover_url NOT LIKE '%/b/isbn/%' THEN excluded.cover_url ELSE cover_url END,
             source_url=CASE WHEN length(excluded.source_url)>0 THEN excluded.source_url ELSE source_url END,
             release_date=CASE WHEN ?=1 THEN excluded.release_date ELSE release_date END,
@@ -4172,6 +4467,7 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                 isbn13,
                 isbn10,
                 key,
+                int(allow_description_update),
                 int(allow_release_update),
                 int(allow_release_update),
             ),
@@ -4189,9 +4485,19 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             )
             description_added = bool(
                 item.get("description")
-                and not (existing["description"] if existing else "")
                 and candidate["description"] == item.get("description")
+                and (
+                    not existing_description
+                    or (allow_description_update and existing_description != candidate["description"])
+                )
             )
+            if description_added and existing_description and "description" in source_fields:
+                con.execute(
+                    "DELETE FROM metadata_field_provenance "
+                    "WHERE entity_type='candidate' AND entity_id=? AND field='description' "
+                    "AND provider='source' AND provider_id!=?",
+                    (int(candidate["id"]), str(source["id"])),
+                )
             cover_added = bool(
                 item.get("cover_url")
                 and not is_weak_cover_url(item.get("cover_url"))
@@ -4495,8 +4801,13 @@ async def scan_source(source):
             item["isbn13"] = isbn13
         if isbn10:
             item["isbn10"] = isbn10
-        if not _clean_text(item.get("description"), 4000) and _clean_text(stored.get("description"), 4000):
-            item["description"] = stored["description"]
+        stored_description = str(stored.get("description") or "")
+        if (
+            not _clean_text(item.get("description"), 4000)
+            and _clean_text(stored_description, 4000)
+            and not (_is_apple_source(source["url"]) and _is_apple_price_table_text(stored_description))
+        ):
+            item["description"] = stored_description
         if not item.get("release_date") and stored.get("release_date"):
             item["release_date"] = stored["release_date"]
             if not item.get("date_kind") and stored.get("date_kind"):
@@ -4508,14 +4819,25 @@ async def scan_source(source):
                 limit=METADATA_GENRE_LIMIT,
             )
         stored_cover = str(stored.get("cover_url") or "")
-        if stored_cover and not is_weak_cover_url(stored_cover) and (
-            not item.get("cover_url")
-            or is_weak_cover_url(item.get("cover_url"))
-            or not _scan_item_due_for_enrichment(
-                {**item, "cover_url": stored_cover},
-                stored,
-                now=scan_started_at,
-                has_new_source_isbn=has_new_source_isbn,
+        incoming_cover = str(item.get("cover_url") or "")
+        apple_cover_upgrade = (
+            _apple_artwork_dimension(incoming_cover) > _apple_artwork_dimension(stored_cover)
+            and _apple_artwork_dimension(stored_cover) > 0
+        )
+        if (
+            stored_cover
+            and not is_weak_cover_url(stored_cover)
+            and not _is_apple_spacer_image(stored_cover)
+            and not apple_cover_upgrade
+            and (
+                not incoming_cover
+                or is_weak_cover_url(incoming_cover)
+                or not _scan_item_due_for_enrichment(
+                    {**item, "cover_url": stored_cover},
+                    stored,
+                    now=scan_started_at,
+                    has_new_source_isbn=has_new_source_isbn,
+                )
             )
         ):
             item["cover_url"] = stored_cover

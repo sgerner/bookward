@@ -307,6 +307,182 @@ def test_source_parsers_handle_apple_open_library_and_goodreads_formats():
     assert nyt_items[0]["title"] == "NYT Pick" and nyt_items[0]["release_date"] == "2027-02-03"
 
 
+def test_apple_xml_parser_extracts_largest_im_image_strips_price_tables_and_keeps_itunes_xml():
+    assert (
+        ingestion._apple_artwork_request_url(
+            "https://itunes.apple.com/us/rss/toppaidebooks/limit=50/xml"
+        )
+        == "https://itunes.apple.com/us/rss/toppaidebooks/limit=50/xml"
+    )
+    assert (
+        ingestion._apple_artwork_request_url(
+            "https://itunes.apple.com/us/rss/topfreeebooks/limit=25/xml/"
+        )
+        == "https://itunes.apple.com/us/rss/topfreeebooks/limit=25/xml/"
+    )
+    assert (
+        ingestion._apple_artwork_request_url(
+            "https://rss.marketingtools.apple.com/api/v2/us/books/top-paid/50/books.rss"
+        )
+        == "https://rss.marketingtools.apple.com/api/v2/us/books/top-paid/50/books.json"
+    )
+
+    apple_xml = b'''<?xml version="1.0" encoding="utf-8"?>
+    <feed xmlns:im="http://itunes.apple.com/rss" xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <im:name>Audio Pick</im:name>
+        <im:artist>Narrator Writer</im:artist>
+        <im:image height="170">https://is1-ssl.mzstatic.com/image/thumb/Publication/170x170bb.png</im:image>
+        <im:image height="55">https://is1-ssl.mzstatic.com/image/thumb/Publication/55x55bb.png</im:image>
+        <im:image height="60">https://is1-ssl.mzstatic.com/image/thumb/Publication/60x60bb.png</im:image>
+        <link href="https://books.apple.com/us/audiobook/audio-pick/id10" />
+        <summary type="html">&lt;table border="0" width="100%"&gt;&lt;tr&gt;&lt;td&gt;&lt;table border="0" width="100%"&gt;&lt;tr valign="top"&gt;&lt;td&gt;&lt;img src="https://s.mzstatic.com/images/spacer.gif" /&gt;&lt;/td&gt;&lt;td&gt;&lt;img src="https://is1-ssl.mzstatic.com/image/thumb/Publication/100x100bb.png" /&gt;&lt;/td&gt;&lt;td&gt;&lt;b&gt;Audio Pick&lt;/b&gt;&lt;br/&gt;Narrator Writer&lt;br/&gt;&lt;b&gt;Genre:&lt;/b&gt; Sci-Fi &amp;amp; Fantasy&lt;br/&gt;&lt;b&gt;Price:&lt;/b&gt; $14.99&lt;br/&gt;&lt;b&gt;Publish Date:&lt;/b&gt; November 1, 2026&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;</summary>
+      </entry>
+      <entry>
+        <im:name>Content Table Ebook</im:name>
+        <im:artist>Second Author</im:artist>
+        <im:image height="60">https://is1-ssl.mzstatic.com/image/thumb/Publication/60x60bb.png</im:image>
+        <im:image height="170">https://is1-ssl.mzstatic.com/image/thumb/Publication/ebook-170x170bb.png</im:image>
+        <link href="https://books.apple.com/us/book/content-table-ebook/id11" />
+        <content type="html">&lt;table border="0" width="100%"&gt;&lt;tr&gt;&lt;td&gt;&lt;table border="0" width="100%"&gt;&lt;tr valign="top"&gt;&lt;td&gt;&lt;img src="https://s.mzstatic.com/images/spacer.gif" /&gt;&lt;/td&gt;&lt;td&gt;&lt;b&gt;Genre:&lt;/b&gt; Mysteries &amp;amp; Thrillers&lt;br/&gt;&lt;b&gt;Price:&lt;/b&gt; $9.99&lt;br/&gt;&lt;b&gt;Publish Date:&lt;/b&gt; October 15, 2026&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;&lt;/td&gt;&lt;/tr&gt;&lt;tr&gt;&lt;td&gt;&lt;font size="2"&gt;A complete second-row synopsis preserved when summary is absent.&lt;/font&gt;&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;</content>
+      </entry>
+    </feed>'''
+    items = parse_book_items(
+        apple_xml,
+        "application/atom+xml",
+        "https://itunes.apple.com/us/rss/topaudiobooks/limit=2/xml",
+    )
+    assert len(items) == 2
+    assert items[0]["title"] == "Audio Pick"
+    assert items[0]["cover_url"] == "https://is1-ssl.mzstatic.com/image/thumb/Publication/170x170bb.png"
+    assert items[0]["genres"] == ["Sci-Fi & Fantasy"]
+    assert items[0]["description"] == ""
+
+    assert items[1]["title"] == "Content Table Ebook"
+    assert items[1]["cover_url"] == "https://is1-ssl.mzstatic.com/image/thumb/Publication/ebook-170x170bb.png"
+    assert items[1]["genres"] == ["Mysteries & Thrillers"]
+    assert items[1]["description"] == "A complete second-row synopsis preserved when summary is absent."
+
+    # _apple_cover skips spacer.gif in both entry artwork lists and HTML fallbacks.
+    assert (
+        ingestion._apple_cover(
+            {"im:image": [{"label": "https://s.mzstatic.com/images/spacer.gif", "attributes": {"height": "300"}}]},
+            '<img src="https://s.mzstatic.com/images/spacer.gif"><img src="https://is1-ssl.mzstatic.com/100x100bb.png">',
+            "https://itunes.apple.com/us/rss/topaudiobooks/limit=1/xml",
+        )
+        == "https://is1-ssl.mzstatic.com/100x100bb.png"
+    )
+    assert (
+        ingestion._apple_cover(
+            {},
+            '<img src="https://s.mzstatic.com/images/spacer.gif">',
+            "https://itunes.apple.com/us/rss/topaudiobooks/limit=1/xml",
+        )
+        == ""
+    )
+
+    # Malformed XML falls back safely to feedparser entries without raising.
+    malformed_xml = b'''<?xml version="1.0"?><feed xmlns:im="http://itunes.apple.com/rss"><entry>
+      <im:name>Broken Feed Book</im:name><im:artist>Resilient Author</im:artist>
+      <summary>&lt;img src="https://s.mzstatic.com/images/spacer.gif"/&gt;&lt;img src="https://is1-ssl.mzstatic.com/fallback-100x100bb.png"/&gt;Survives broken XML.</summary>
+      <unclosed>
+    </entry>'''
+    fallback_items = parse_book_items(
+        malformed_xml,
+        "application/xml",
+        "https://itunes.apple.com/us/rss/toppaidebooks/limit=1/xml",
+    )
+    assert len(fallback_items) == 1
+    assert fallback_items[0]["title"] == "Broken Feed Book"
+    assert fallback_items[0]["cover_url"] == "https://is1-ssl.mzstatic.com/fallback-100x100bb.png"
+    assert fallback_items[0]["description"] == "Survives broken XML."
+
+
+@respx.mock
+def test_goodreads_genre_and_blog_parsers_prefer_full_freetext_over_truncated_container(monkeypatch):
+    goodreads_genre_html = b'''
+    <div class="coverWrapper" id="bookCover10"><img class="bookImage" src="https://i.gr-assets.com/long.jpg" /></div>
+    <div class="coverWrapper" id="bookCover11"><img class="bookImage" src="https://i.gr-assets.com/short.jpg" /></div>
+    <script>
+      new Tip($('bookCover10'), "<h2><a class=\\"readable bookTitle\\" href=\\"https://www.goodreads.com/book/show/10-long\\">Long Synopsis Book<\\/a></h2><div>by <a class=\\"authorName\\" href=\\"/author/show/10\\">Full Author<\\/a></div><div class=\\"addBookTipDescription\\"><span id=\\"freeTextContainer10\\">Truncated teaser...</span><span id=\\"freeText10\\" style=\\"display:none\\">Truncated teaser expanded into the complete multi-sentence book synopsis.</span><a href=\\"#\\">...more<\\/a></div>", {});
+      new Tip($('bookCover11'), "<h2><a class=\\"readable bookTitle\\" href=\\"https://www.goodreads.com/book/show/11-short\\">Short Blurb Book<\\/a></h2><div>by <a class=\\"authorName\\" href=\\"/author/show/11\\">Brief Author<\\/a></div><div class=\\"addBookTipDescription\\"><span id=\\"freeTextContainer11\\">Short complete tooltip without freeText sibling.</span></div>", {});
+    </script>'''
+    genre_items = parse_book_items(
+        goodreads_genre_html,
+        "text/html",
+        "https://www.goodreads.com/genres/science-fiction",
+    )
+    assert [item["description"] for item in genre_items] == [
+        "Truncated teaser expanded into the complete multi-sentence book synopsis.",
+        "Short complete tooltip without freeText sibling.",
+    ]
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    respx.get("https://93.184.216.34/tooltips").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "tooltips": {
+                    "Book.99": """<section class='tooltip'>
+                      <h2><a class='readable' href='/book/show/99-long'>Blog Pick</a></h2>
+                      by <a class='authorName'>Blog Author</a>
+                      <div class='bookRatingAndPublishing'>published 2026</div>
+                      <div class='addBookTipDescription'>
+                        <span id='freeTextContainer99'>Blog teaser...</span>
+                        <span id='freeText99' style='display:none'>Blog teaser with the full editorial synopsis attached.</span>
+                      </div>
+                    </section>""",
+                    "Book.100": """<section class='tooltip'>
+                      <h2><a class='readable' href='/book/show/100-short'>Short Blog Pick</a></h2>
+                      by <a class='authorName'>Short Author</a>
+                      <div class='addBookTipDescription'>
+                        <span id='freeTextContainer100'>Short blog description.</span>
+                      </div>
+                    </section>""",
+                }
+            },
+        )
+    )
+
+    async def run_blog():
+        async with _source_client() as client:
+            return await enrich_goodreads_blog_items(
+                [
+                    {
+                        "title": "Blog Pick",
+                        "author": "Unknown author",
+                        "description": "",
+                        "cover_url": "",
+                        "source_url": "https://www.goodreads.com/book/show/99-long",
+                        "release_date": None,
+                        "genres": [],
+                    },
+                    {
+                        "title": "Short Blog Pick",
+                        "author": "Unknown author",
+                        "description": "",
+                        "cover_url": "",
+                        "source_url": "https://www.goodreads.com/book/show/100-short",
+                        "release_date": None,
+                        "genres": [],
+                    },
+                ],
+                client,
+            )
+
+    blog_enriched = asyncio.run(run_blog())
+    assert [item["description"] for item in blog_enriched] == [
+        "Blog teaser with the full editorial synopsis attached.",
+        "Short blog description.",
+    ]
+
+
 def test_nyt_parser_preserves_valid_payload_and_amazon_isbns():
     nyt = json.dumps(
         {
