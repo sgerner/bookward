@@ -1504,6 +1504,96 @@ def test_goodreads_reimports_preserve_known_read_date_when_feed_date_is_blank(da
         "SELECT COUNT(*) count FROM goodreads_shelf_items WHERE title='RSS Read'"
     )["count"] == 0
 
+
+def test_goodreads_csv_recovers_isbn10_formulas_merges_duplicate_rows_and_reconciles_identities(
+    database,
+):
+    from afterword_engine.identity import ReadIdentityIndex
+
+    goodreads_payload = (
+        "Title,Author,Additional Authors,My Rating,Date Read,Exclusive Shelf,ISBN,ISBN13\n"
+        '"The Martian",Andy Weir,,5,2025/05/01,read,="0553418025",=""\n'
+        '"Snow Crash",Neal Stephenson,,4,2024/09/10,read,="0-385-49081-X",=""\n'
+        '"A Canticle for Leibowitz","Walter M. Miller, Jr.",,4,2023/06/19,read,="0553273817",="9781234567890"\n'
+        '"Invalid Identifiers",Solo Writer,,3,2024/01/02,read,="B08FHBV4ZX",="9781234567890"\n'
+        '"Project Hail Mary (Unabridged)",Andy Weir,,5,2025/08/10,read,="",=""\n'
+        '"Project Hail Mary",Andy Weir,Ray Porter,0,2023/02/01,read,="0593135202",=""\n'
+        '"MaddAddam (MaddAddam, #1)",Margaret Atwood,,4,2022/04/01,read,="",="9780385528771"\n'
+    ).encode("utf-8")
+
+    assert import_goodreads_csv(goodreads_payload) == 6
+
+    martian = row("SELECT isbn, rating FROM reads WHERE title='The Martian'")
+    assert martian == {"isbn": "9780553418026", "rating": 5.0}
+    assert row("SELECT isbn FROM reads WHERE title='Snow Crash'")["isbn"] == "9780385490818"
+    assert (
+        row("SELECT isbn FROM reads WHERE title='A Canticle for Leibowitz'")["isbn"]
+        == "9780553273816"
+    )
+    assert row("SELECT isbn FROM reads WHERE title='Invalid Identifiers'")["isbn"] is None
+
+    hail_mary_rows = rows(
+        "SELECT title, author, additional_authors, rating, read_at, isbn "
+        "FROM reads WHERE author='Andy Weir' AND title LIKE 'Project Hail Mary%'"
+    )
+    assert hail_mary_rows == [
+        {
+            "title": "Project Hail Mary (Unabridged)",
+            "author": "Andy Weir",
+            "additional_authors": "Ray Porter",
+            "rating": 5.0,
+            "read_at": "2025/08/10",
+            "isbn": "9780593135204",
+        }
+    ]
+
+    index = ReadIdentityIndex.from_reads(rows("SELECT * FROM reads"))
+    assert index.matches(
+        {
+            "title": "El Marciano (Edición Española)",
+            "author": "Andy Weir",
+            "isbn13": "9780553418026",
+        }
+    )
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        cand_id = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES(?,?,88,'recommended',?,?)",
+            ("Unmatched Weir Work", "Andy Weir", source_id, "unmatched weir work"),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',"
+            "provider='openlibrary',work_id='/works/OL999999W' WHERE candidate_id=?",
+            (cand_id,),
+        )
+    due_batch, total_due = ingestion._select_read_work_identity_batch(25)
+    due_isbns = {entry["isbn"] for _priority, entry in due_batch}
+    assert "9780553418026" in due_isbns
+    assert total_due >= 2
+
+    storygraph_followup = (
+        "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
+        '"MaddAddam","Margaret  Atwood",9780307455475,read,2025/10/12,4.75\n'
+    ).encode("utf-8")
+    assert import_csv(storygraph_followup) == {"imported": 1, "source": "storygraph_csv"}
+
+    maddaddam_rows = rows(
+        "SELECT title, author, rating, read_at, isbn FROM reads WHERE title LIKE 'MaddAddam%'"
+    )
+    assert maddaddam_rows == [
+        {
+            "title": "MaddAddam (MaddAddam, #1)",
+            "author": "Margaret Atwood",
+            "rating": 4.75,
+            "read_at": "2025/10/12",
+            "isbn": "9780385528771",
+        }
+    ]
+
 def test_local_cpu_scoring_runs_without_model_download(database):
     assert asyncio.run(score_all("local", "hashing-768")) == 4
     assert row("SELECT score FROM candidates ORDER BY score DESC LIMIT 1")["score"] > 0
@@ -5564,6 +5654,59 @@ def test_storygraph_csv_imports_completed_books_fractional_ratings_dates_and_isb
             "source": "storygraph_csv",
         },
     ]
+
+
+def test_storygraph_csv_splits_coauthors_and_preserves_generational_and_roman_suffixes(
+    database,
+):
+    from afterword_engine.identity import ReadIdentityIndex
+
+    payload = (
+        "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
+        '"This Is How You Lose the Time War","Amal El-Mohtar, Max Gladstone",9781534431003,read,2024/01/18,4.75\n'
+        '"A Canticle for Leibowitz","Walter M. Miller, Jr.",0553273817,read,2023/06/19,4.25\n'
+        '"House of Sand and Fog","Andre Dubus, III",9780375727344,read,2023/07/01,4.0\n'
+        '"Collaborative Anthology","Kurt Vonnegut, Jr., Harlan Ellison, Ursula K. Le Guin",,read,2024/05/10,4.5\n'
+    ).encode("utf-8")
+
+    assert import_csv(payload) == {"imported": 4, "source": "storygraph_csv"}
+    imported = rows(
+        "SELECT title, author, additional_authors FROM reads "
+        "WHERE source='storygraph_csv' ORDER BY title"
+    )
+    assert imported == [
+        {
+            "title": "A Canticle for Leibowitz",
+            "author": "Walter M. Miller, Jr.",
+            "additional_authors": "",
+        },
+        {
+            "title": "Collaborative Anthology",
+            "author": "Kurt Vonnegut, Jr.",
+            "additional_authors": "Harlan Ellison, Ursula K. Le Guin",
+        },
+        {
+            "title": "House of Sand and Fog",
+            "author": "Andre Dubus, III",
+            "additional_authors": "",
+        },
+        {
+            "title": "This Is How You Lose the Time War",
+            "author": "Amal El-Mohtar",
+            "additional_authors": "Max Gladstone",
+        },
+    ]
+
+    index = ReadIdentityIndex.from_reads(imported)
+    assert index.matches(
+        {"title": "This Is How You Lose the Time War", "author": "Max Gladstone"}
+    )
+    assert index.matches(
+        {"title": "Collaborative Anthology", "author": "Ursula K. Le Guin"}
+    )
+    assert index.matches(
+        {"title": "House of Sand and Fog", "author": "Andre Dubus III"}
+    )
 
 
 def test_invalid_storygraph_rating_rolls_back_all_rows(database):

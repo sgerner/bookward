@@ -395,6 +395,67 @@ def test_rating_edits_synchronize_attributed_outcomes_telemetry_and_evidence(dat
     ]
 
 
+def test_unrated_csv_reimports_preserve_inline_ratings_and_attributed_outcomes(database):
+    from afterword_engine.ingestion import import_csv, import_goodreads_csv
+
+    headers = authenticated_headers()
+    recs, _run_id = tracked_recommendations(limit=5)
+    assert recs
+    exposed_candidate = recs[0]
+    candidate_id = int(exposed_candidate["id"])
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2025-01-01T00:00:00+00:00' "
+            "WHERE candidate_id=?",
+            (candidate_id,),
+        )
+
+    client = TestClient(app, headers=headers)
+    mark_resp = client.post(f"/api/recommendations/{candidate_id}/read", json={})
+    assert mark_resp.status_code == 200
+    read_id = int(
+        row(
+            "SELECT id FROM reads WHERE title=? AND author=?",
+            (exposed_candidate["title"], exposed_candidate["author"]),
+        )["id"]
+    )
+
+    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 5}).status_code == 200
+    assert row("SELECT label_kind FROM recommendation_outcomes WHERE read_id=?", (read_id,))[
+        "label_kind"
+    ] == "rating_positive"
+
+    gr_csv = (
+        "Title,Author,Additional Authors,My Rating,Date Read,Exclusive Shelf\n"
+        f'"{exposed_candidate["title"]}","{exposed_candidate["author"]}",Coauthor Credit,0,2025/06/15,read\n'
+    ).encode("utf-8")
+    assert import_goodreads_csv(gr_csv) == 1
+
+    sg_csv = (
+        "Title,Authors,Read Status,Last Date Read,Star Rating\n"
+        f'"{exposed_candidate["title"]} (Unabridged)","{exposed_candidate["author"]}",read,2025/06/15,\n'
+    ).encode("utf-8")
+    assert import_csv(sg_csv) == {"imported": 1, "source": "storygraph_csv"}
+
+    preserved_read = row(
+        "SELECT id, rating, additional_authors, read_at FROM reads WHERE id=?",
+        (read_id,),
+    )
+    assert preserved_read == {
+        "id": read_id,
+        "rating": 5.0,
+        "additional_authors": "Coauthor Credit",
+        "read_at": "2025/06/15",
+    }
+    assert row("SELECT COUNT(*) count FROM reads")["count"] == 1
+
+    outcome = row("SELECT * FROM recommendation_outcomes WHERE read_id=?", (read_id,))
+    assert outcome["label_kind"] == "rating_positive"
+    assert outcome["label"] == pytest.approx(1.0)
+    assert outcome["confidence"] == pytest.approx(1.0)
+
+
 def test_rerating_succeeds_when_existing_read_event_has_run_id_without_live_impression(database):
     headers = authenticated_headers()
     recs, run_id = tracked_recommendations(limit=5)

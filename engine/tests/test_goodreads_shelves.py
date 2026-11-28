@@ -604,6 +604,131 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
     ]
 
 
+def test_import_goodreads_csv_accepts_completed_custom_shelves_and_skips_abandoned_or_unrated(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.identity import read_metadata_identity_hash
+    from afterword_engine.ingestion import import_csv, import_goodreads_csv
+
+    db_path = tmp_path / "custom_goodreads_shelves.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('currently-reading', 'goodreads_rss', 'Book Club Pick', 'Club Author')"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    csv_data = (
+        "Title,Author,Additional Authors,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN,ISBN13\n"
+        'All-Time Favorite,"R.F. Kuang",,5,,2025/01/10,favorites,="0063250837",=""\n'
+        'Book Club Pick,Club Author,,0,2025/09/20,2025/09/01,book-club,="",="9780593135204"\n'
+        'Someday Wishlist,Wish Writer,,0,,2025/10/01,wishlist,="",=""\n'
+        'Abandoned DNF,Quit Writer,,2,2025/10/05,2025/10/01,dnf,="",=""\n'
+        'Did Not Finish Shelf,Quit Writer Two,,1,2025/10/06,2025/10/01,did-not-finish,="",=""\n'
+        'Abandoned Custom,Quit Writer Three,,3,,2025/10/01,abandoned,="",=""\n'
+        'Still Queued,Queue Writer,,4,,2025/11/01,to-read,="0441172717",=""\n'
+    ).encode("utf-8")
+
+    assert import_goodreads_csv(csv_data) == 2
+
+    con = sqlite3.connect(db_path)
+    con.row_factory = sqlite3.Row
+    try:
+        imported_reads = [
+            (r["title"], r["author"], r["rating"], r["read_at"], r["isbn"])
+            for r in con.execute("SELECT * FROM reads ORDER BY title").fetchall()
+        ]
+        shelf_rows = [
+            (r["shelf"], r["source"], r["title"], r["isbn"])
+            for r in con.execute(
+                "SELECT shelf, source, title, isbn FROM goodreads_shelf_items ORDER BY title"
+            ).fetchall()
+        ]
+
+        con.execute(
+            "UPDATE reads SET openlibrary_work_id='/works/OL777W' WHERE title='All-Time Favorite'"
+        )
+        fav_row = dict(
+            con.execute("SELECT * FROM reads WHERE title='All-Time Favorite'").fetchone()
+        )
+        initial_hash = read_metadata_identity_hash(fav_row)
+        con.execute(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,"
+            "identity_provider_id,identity_hash,description) VALUES(?,?,?,?,?,?)",
+            (
+                fav_row["id"],
+                "/works/OL777W",
+                "openlibrary",
+                "/works/OL777W",
+                initial_hash,
+                "Verified metadata preserved across StoryGraph edition re-import.",
+            ),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    assert imported_reads == [
+        ("All-Time Favorite", "R.F. Kuang", 5.0, None, "9780063250833"),
+        ("Book Club Pick", "Club Author", None, "2025/09/20", "9780593135204"),
+    ]
+    assert shelf_rows == [
+        ("to-read", "goodreads_csv", "Still Queued", "9780441172719"),
+    ]
+
+    storygraph_reimport = (
+        "Title,Authors,ISBN/UID,Read Status,Date Added,Last Date Read,Star Rating\n"
+        '"All-Time Favorite (Unabridged)","R. F. Kuang, Narrator Credit",9780008532819,read,2025/01/01,2025/02/14,\n'
+        '"Coauthored Queue","Amal El-Mohtar, Max Gladstone",9781534431003,currently-reading,2026/02/10,,\n'
+    ).encode("utf-8")
+    assert import_csv(storygraph_reimport) == {"imported": 1, "source": "storygraph_csv"}
+
+    con = sqlite3.connect(db_path)
+    con.row_factory = sqlite3.Row
+    try:
+        reconciled = dict(
+            con.execute("SELECT * FROM reads WHERE title='All-Time Favorite'").fetchone()
+        )
+        total_reads = con.execute("SELECT COUNT(*) FROM reads").fetchone()[0]
+        cached_meta = con.execute(
+            "SELECT verified_work_id, identity_hash, description FROM read_metadata WHERE read_id=?",
+            (reconciled["id"],),
+        ).fetchone()
+        sg_shelf = con.execute(
+            "SELECT shelf, title, author, additional_authors, isbn "
+            "FROM goodreads_shelf_items WHERE title='Coauthored Queue'"
+        ).fetchone()
+    finally:
+        con.close()
+
+    assert total_reads == 2
+    assert reconciled["author"] == "R.F. Kuang"
+    assert reconciled["additional_authors"] == "Narrator Credit"
+    assert reconciled["rating"] == 5.0
+    assert reconciled["read_at"] == "2025/02/14"
+    assert reconciled["isbn"] == "9780063250833"
+    assert reconciled["openlibrary_work_id"] == "/works/OL777W"
+    assert read_metadata_identity_hash(reconciled) == initial_hash
+    assert tuple(cached_meta) == (
+        "/works/OL777W",
+        initial_hash,
+        "Verified metadata preserved across StoryGraph edition re-import.",
+    )
+    assert tuple(sg_shelf) == (
+        "currently-reading",
+        "Coauthored Queue",
+        "Amal El-Mohtar",
+        "Max Gladstone",
+        "9781534431003",
+    )
+
+
 def test_migration_32_recovers_hidden_rows_preserving_user_feedback_dedupes_shelves_and_isolates_profiles(
     tmp_path: Path, monkeypatch
 ) -> None:
