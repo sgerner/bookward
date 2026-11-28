@@ -10,6 +10,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+CODEQL_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "codeql.yml"
 PUBLISH_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "publish.yml"
 
 
@@ -147,6 +148,46 @@ def test_ci_workflow_runs_engine_pytest_and_protects_main_and_tag_refs():
         if "pytest" in step.get("run", "")
     ]
     assert any("engine/tests" in cmd for cmd in pytest_commands)
+
+
+def test_codeql_workflow_analyzes_actions_js_ts_and_python_with_isolated_categories():
+    codeql = _load_workflow(CODEQL_WORKFLOW_PATH)
+
+    assert codeql.get("permissions") == {
+        "contents": "read",
+        "security-events": "write",
+    }
+
+    analyze_job = codeql["jobs"]["analyze"]
+    strategy = analyze_job["strategy"]
+    assert strategy.get("fail-fast") is False
+    assert strategy["matrix"]["language"] == [
+        "actions",
+        "javascript-typescript",
+        "python",
+    ]
+
+    steps = analyze_job["steps"]
+    init_steps = [
+        step
+        for step in steps
+        if str(step.get("uses", "")).startswith("github/codeql-action/init@")
+    ]
+    assert len(init_steps) == 1
+    assert init_steps[0].get("with") == {
+        "languages": "${{ matrix.language }}",
+        "queries": "security-extended",
+    }
+
+    analyze_steps = [
+        step
+        for step in steps
+        if str(step.get("uses", "")).startswith("github/codeql-action/analyze@")
+    ]
+    assert len(analyze_steps) == 1
+    assert analyze_steps[0].get("with") == {
+        "category": "/language:${{ matrix.language }}",
+    }
 
 
 def test_publish_workflow_serializes_duplicate_tag_runs_and_ghcr_pushes():
