@@ -1693,3 +1693,173 @@ def test_serving_runs_llm_rerank_before_diversify_discovery_slate(
     assert run_meta["interaction_learning"]["llm_rerank"]["applied"] is True
     assert run_meta["discovery_slate"]["author_repeat_swaps"] == 2
 
+
+def test_same_day_1_star_read_overrides_save_and_import_while_next_day_restore_wins() -> None:
+    from afterword_engine.llm_reranker import _resolve_active_discovery_decisions
+
+    candidates = [
+        {"id": 1, "title": "Fresh Candidate Alpha", "author": "Author Alpha", "score": 82.0},
+        {"id": 2, "title": "Fresh Candidate Beta", "author": "Author Beta", "score": 81.0},
+    ]
+    reads = [
+        # Same-day 1-star inline edit after afternoon save
+        {
+            "id": 10,
+            "title": "Afternoon Saved Then Hated",
+            "author": "Writer One",
+            "rating": 1.0,
+            "read_at": "2026-09-24",
+        },
+        # Same-day 1-star inline edit after afternoon acquisition (subtitle variant)
+        {
+            "id": 11,
+            "title": "Afternoon Acquired Then Hated",
+            "author": "Writer Two",
+            "rating": 1.0,
+            "read_at": "2026-09-24",
+        },
+        # Historical reads rated inline without interaction_events read rows ->
+        # rated_read_keys must still exclude both saved ISBN and acquired work-ID editions
+        {
+            "id": 12,
+            "title": "Dune Classic Paperback",
+            "author": "F. Herbert",
+            "isbn": "0441172717",
+            "rating": 5.0,
+            "read_at": "2017-01-01",
+        },
+        {
+            "id": 13,
+            "title": "Solaris Archive Paperback",
+            "author": "S. Lem",
+            "openlibrary_work_id": "/works/OL999111W",
+            "rating": 4.0,
+            "read_at": "2018-06-01",
+        },
+    ]
+    events = [
+        {
+            "id": 1,
+            "candidate_id": 501,
+            "title": "Afternoon Saved Then Hated",
+            "author": "Writer One",
+            "event_type": "save",
+            "occurred_at": "2026-09-24T14:00:00Z",
+        },
+        {
+            "id": 2,
+            "candidate_id": 501,
+            "title": "Afternoon Saved Then Hated",
+            "author": "Writer One",
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-09-24",
+            "metadata": json.dumps({"time_precision": "day"}),
+        },
+        {
+            "id": 3,
+            "candidate_id": 502,
+            "title": "Afternoon Acquired Then Hated: A Novel",
+            "author": "Writer Two",
+            "event_type": "librarr_import",
+            "occurred_at": "2026-09-24T14:00:00Z",
+        },
+        {
+            "id": 4,
+            "candidate_id": 502,
+            "title": "Afternoon Acquired Then Hated",
+            "author": "Writer Two",
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-09-24",
+            "metadata": json.dumps(
+                {"time_precision": "day", "rated_at": "2026-09-24T18:05:00+00:00"}
+            ),
+        },
+        # Saved ISBN-13 edition of rated read #12 without a read event in interaction_events
+        {
+            "id": 5,
+            "candidate_id": 503,
+            "title": "Dune Deluxe Hardcover",
+            "author": "Frank Herbert",
+            "isbn13": "9780441172719",
+            "event_type": "save",
+            "occurred_at": "2026-09-20T10:00:00Z",
+        },
+        # Acquired work-ID edition of rated read #13 without a read event in interaction_events
+        {
+            "id": 6,
+            "candidate_id": 504,
+            "title": "Solaris Collector Import",
+            "author": "Stanisław Lem",
+            "openlibrary_work_id": "OL999111W",
+            "event_type": "librarr_import",
+            "occurred_at": "2026-09-21T10:00:00Z",
+        },
+        # Day-precision read on day D followed by restore on day D + 1 -> restore clears it
+        {
+            "id": 7,
+            "candidate_id": 505,
+            "title": "Restored On Next Day",
+            "author": "Writer Five",
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-09-24",
+            "metadata": json.dumps({"time_precision": "day"}),
+        },
+        {
+            "id": 8,
+            "candidate_id": 505,
+            "title": "Restored On Next Day",
+            "author": "Writer Five",
+            "event_type": "restore",
+            "occurred_at": "2026-09-25T00:00:00Z",
+        },
+        # Active control save and acquisition that should remain
+        {
+            "id": 9,
+            "candidate_id": 506,
+            "title": "Still Shortlisted Book",
+            "author": "Writer Six",
+            "event_type": "save",
+            "occurred_at": "2026-09-24T15:00:00Z",
+        },
+        {
+            "id": 10,
+            "candidate_id": 507,
+            "title": "Still Acquired Book",
+            "author": "Writer Seven",
+            "event_type": "librarr_import",
+            "occurred_at": "2026-09-24T15:05:00Z",
+        },
+    ]
+
+    decisions = _resolve_active_discovery_decisions(events)
+    decision_types_by_title = {item["title"]: item["event_type"] for item in decisions}
+    assert decision_types_by_title == {
+        "Afternoon Saved Then Hated": "read",
+        "Afternoon Acquired Then Hated": "read",
+        "Dune Deluxe Hardcover": "save",
+        "Solaris Collector Import": "librarr_import",
+        "Restored On Next Day": "restore",
+        "Still Shortlisted Book": "save",
+        "Still Acquired Book": "librarr_import",
+    }
+
+    messages = build_rerank_prompt(reads, candidates, interaction_events=events, top_k=24)
+    payload = json.loads(messages[1]["content"])
+
+    assert {b["title"] for b in payload["rated_reads_liked"]} == {
+        "Dune Classic Paperback",
+        "Solaris Archive Paperback",
+    }
+    assert {b["title"] for b in payload["rated_reads_disliked"]} == {
+        "Afternoon Saved Then Hated",
+        "Afternoon Acquired Then Hated",
+    }
+    assert [b["title"] for b in payload["recent_discovery_saved_books"]] == [
+        "Still Shortlisted Book"
+    ]
+    assert [b["title"] for b in payload["recent_discovery_acquired_books"]] == [
+        "Still Acquired Book"
+    ]

@@ -72,6 +72,7 @@ PROFILE_FIELDS = (
     "author", "genres", "description", "release_date", "date_kind",
     "first_publication_year", "publication_work_id",
 )
+PROFILE_METADATA_FIELDS = ("rated_at", "time_precision", "read_source")
 REQUEST_FIELDS = (
     "status", "limit", "offset", "recommended_limit", "build_id",
     "engine_revision", "pipeline_version", "ranking_at", "exploration_enabled",
@@ -154,6 +155,34 @@ def _snapshot(item: Mapping[str, Any], fields: Iterable[str]) -> dict[str, Any]:
         for key in fields
         if key in item
     }
+    return result
+
+
+def _profile_snapshot(item: Mapping[str, Any]) -> dict[str, Any]:
+    result = _snapshot(item, PROFILE_FIELDS)
+    raw_meta = item.get("metadata")
+    parsed_meta: Mapping[str, Any] | None = None
+    if isinstance(raw_meta, Mapping):
+        parsed_meta = raw_meta
+    elif isinstance(raw_meta, str):
+        text = raw_meta.strip()
+        if text:
+            if len(text.encode("utf-8")) > MAX_FIELD_BYTES:
+                raise _EvidenceLimitError("field_limit_exceeded")
+            try:
+                decoded = json.loads(text)
+            except ValueError:
+                decoded = None
+            if isinstance(decoded, Mapping):
+                parsed_meta = decoded
+    if parsed_meta is not None:
+        safe_meta = {
+            key: _json_value(parsed_meta[key], depth=1)
+            for key in PROFILE_METADATA_FIELDS
+            if key in parsed_meta and parsed_meta[key] is not None
+        }
+        if safe_meta:
+            result["metadata"] = safe_meta
     return result
 
 
@@ -1150,7 +1179,7 @@ def build_decision_evidence(
             "personalized": [_snapshot(item, POOL_FIELDS) for item in personalized_items],
             "final": [_snapshot(item, POOL_FIELDS) for item in final_items],
         }
-        profile = [_snapshot(item, PROFILE_FIELDS) for item in profile_items]
+        profile = [_profile_snapshot(item) for item in profile_items]
         candidate_by_id: dict[int, Mapping[str, Any]] = {}
         pool_ids: set[int] = set()
         identity_records: dict[int, tuple[str, str]] = {}

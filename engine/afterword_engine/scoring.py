@@ -225,7 +225,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         "WHEN q.quality_status='accepted' THEN 0.85 ELSE 0 END AS catalog_confidence "
         "FROM candidates c JOIN sources s ON s.id=c.source_id "
         "JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE c.status IN ('new','recommended','maybe_later') AND q.quality_status='accepted' "
+        "WHERE c.status IN ('new','recommended','maybe_later','saved','imported') AND q.quality_status='accepted' "
         "AND s.enabled=1"
     )
     candidates = [

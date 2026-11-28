@@ -459,6 +459,28 @@ describe('authentication boundary', () => {
 			resolve: vi.fn()
 		} as never);
 		expect(sliceMismatch.status).toBe(409);
+
+		const jobMissingProfile = await handle({
+			event: eventFor(new Request('http://afterword.test/api/jobs/job-123'), 'valid-session'),
+			resolve: vi.fn()
+		} as never);
+		expect(jobMissingProfile.status).toBe(409);
+
+		const jobMismatchedProfile = await handle({
+			event: eventFor(new Request('http://afterword.test/api/jobs/job-123', {
+				headers: { 'x-bookward-profile': 'bob-profile' }
+			}), 'valid-session'),
+			resolve: vi.fn()
+		} as never);
+		expect(jobMismatchedProfile.status).toBe(409);
+
+		const jobMatchingProfile = await handle({
+			event: eventFor(new Request('http://afterword.test/api/jobs/job-123', {
+				headers: { 'x-bookward-profile': 'alice-profile' }
+			}), 'valid-session'),
+			resolve: vi.fn(() => Promise.resolve(new Response('{"status":"complete"}', { status: 200 })))
+		} as never);
+		expect(jobMatchingProfile.status).toBe(200);
 	});
 
 	it('returns both detail and message on 401, 403, 409, and 503 JSON responses', async () => {

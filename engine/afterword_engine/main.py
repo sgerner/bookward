@@ -119,11 +119,13 @@ from .decision_evidence import retract_recommendation_outcome_evidence
 from .learning import (
     EVENT_TYPES,
     HISTORICAL_READ_SOURCES,
+    attribute_read_outcomes,
     create_recommendation_run,
     build_decision_evidence,
     reconcile_read_outcomes_in_connection,
     record_event_in_connection,
     record_events,
+    select_best_candidate_for_read_in_connection,
     sync_read_rating_in_connection,
     validate_candidate_run_id,
     _impression_precedes,
@@ -775,10 +777,15 @@ async def goodreads_rss_scheduler_loop(stop):
 
 
 def _finish_read_work_identities_job(result: dict[str, Any]) -> None:
+    attributed = 0
+    if result["matched"]:
+        attributed = int(attribute_read_outcomes().get("reads_attributed", 0))
     if result["remaining"]:
         enqueue_followup_job("read_work_identities")
     if result["matched"]:
         enqueue_job("read_metadata", dedupe=True)
+        if attributed > 0:
+            enqueue_job("score", dedupe=True)
 
 
 def _rated_publication_years() -> dict[int, tuple[Any, Any]]:
@@ -799,10 +806,18 @@ def _rated_publication_years() -> dict[int, tuple[Any, Any]]:
 def _finish_read_metadata_job(
     before_years: dict[int, tuple[Any, Any]],
     has_remaining: bool,
+    *,
+    updated: int = 0,
 ) -> str | None:
+    attributed = 0
+    if updated:
+        with connect() as probe:
+            has_db = probe is not None
+        if has_db:
+            attributed = int(attribute_read_outcomes().get("reads_attributed", 0))
     if has_remaining:
         enqueue_followup_job("read_metadata")
-    if _rated_publication_years() != before_years:
+    if _rated_publication_years() != before_years or attributed > 0:
         return enqueue_job("score", dedupe=True)
     return None
 
@@ -968,9 +983,11 @@ async def handle_job(kind: str):
         before_years = await asyncio.to_thread(_rated_publication_years)
         result = await refresh_read_metadata()
         score_job_id = await asyncio.to_thread(
-            _finish_read_metadata_job,
-            before_years,
-            bool(result["remaining"]),
+            lambda: _finish_read_metadata_job(
+                before_years,
+                bool(result["remaining"]),
+                updated=int(result.get("updated") or 0),
+            )
         )
         return {**result, "score_job_id": score_job_id}
     if kind == "digest":
@@ -3256,6 +3273,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 con,
                 updated,
                 read_at_updated=read_at_updated,
+                rating_updated=rating_updated,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -3872,15 +3890,24 @@ def _mark_candidate_read_in_connection(
             "FROM reads WHERE id=?",
             (read["id"],),
         ).fetchone()
-    manual_event_key = f"manual-read:{int(candidate['id'])}:{int(read['id']):08d}"
-    read_event_key = f"read:{int(read['id']):08d}"
-    candidate_read_event_key = f"read:{int(read['id']):08d}:{int(candidate['id'])}"
+    clicked_candidate_id = int(candidate["id"])
+    read_id_int = int(read["id"])
+    read_event_key = f"read:{read_id_int:08d}"
     existing_read_event = con.execute(
-        "SELECT event_key,candidate_id FROM recommendation_events "
-        "WHERE event_key IN (?,?,?) ORDER BY id",
-        (manual_event_key, read_event_key, candidate_read_event_key),
+        "SELECT id,event_key,candidate_id FROM recommendation_events "
+        "WHERE event_type='read' AND ("
+        "event_key=? OR event_key GLOB ? OR event_key GLOB ?"
+        ") ORDER BY id",
+        (
+            read_event_key,
+            f"read:{read_id_int:08d}:*",
+            f"manual-read:[0-9]*:{read_id_int:08d}",
+        ),
     ).fetchall()
-    if any(str(item["event_key"]) == manual_event_key for item in existing_read_event):
+    if any(
+        str(item["event_key"]).startswith("manual-read:")
+        for item in existing_read_event
+    ):
         try:
             reconcile_read_outcomes_in_connection(
                 con,
@@ -3894,13 +3921,14 @@ def _mark_candidate_read_in_connection(
 
     saved_rating = read["rating"]
     read_time, day_precision = _read_time(read["read_at"])
+    target_candidate_id = clicked_candidate_id
     impression = None
     if not historical and read_time is not None:
         prior_impressions = con.execute(
             "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
             "FROM recommendation_impressions WHERE candidate_id=? "
             "ORDER BY COALESCE(visible_at,presented_at) DESC,id DESC",
-            (candidate["id"],),
+            (clicked_candidate_id,),
         ).fetchall()
         impression = next(
             (
@@ -3909,6 +3937,17 @@ def _mark_candidate_read_in_connection(
             ),
             None,
         )
+        if impression is None:
+            best_cand, best_imp = select_best_candidate_for_read_in_connection(
+                con,
+                dict(read),
+                read_time=read_time,
+                day_precision=day_precision,
+                preferred_candidate_id=clicked_candidate_id,
+            )
+            if best_cand is not None and best_imp is not None:
+                target_candidate_id = int(best_cand["id"])
+                impression = best_imp
     label, label_kind, confidence = _read_label({"rating": saved_rating})
     event_metadata: dict[str, Any] = {
         "read_source": str(read["source"] or "unknown")[:32],
@@ -3924,20 +3963,20 @@ def _mark_candidate_read_in_connection(
         (
             str(item["event_key"])
             for item in existing_read_event
-            if int(item["candidate_id"]) == int(candidate["id"])
+            if int(item["candidate_id"]) == target_candidate_id
         ),
         None,
     )
     event_key = (
         matched_existing_key
         if matched_existing_key is not None
-        else manual_event_key
+        else f"manual-read:{target_candidate_id}:{read_id_int:08d}"
     )
     try:
         recorded = record_event_in_connection(
             con,
             event_key=event_key,
-            candidate_id=int(candidate["id"]),
+            candidate_id=target_candidate_id,
             event_type="read",
             value=saved_rating,
             source="manual_read",
@@ -3947,7 +3986,7 @@ def _mark_candidate_read_in_connection(
             label=label if impression is not None else None,
             label_kind=label_kind if impression is not None else None,
             confidence=confidence if impression is not None else None,
-            read_id=int(read["id"]) if impression is not None else None,
+            read_id=read_id_int if impression is not None else None,
             clear_read_outcome=impression is None,
         )
     except ValueError as exc:
@@ -3955,7 +3994,12 @@ def _mark_candidate_read_in_connection(
     if impression is None:
         con.execute(
             "DELETE FROM recommendation_outcomes WHERE read_id=? OR event_id=?",
-            (int(read["id"]), int(recorded["id"])),
+            (read_id_int, int(recorded["id"])),
+        )
+    else:
+        con.execute(
+            "DELETE FROM recommendation_outcomes WHERE read_id=? AND NOT (impression_id=? AND event_id=?)",
+            (read_id_int, int(impression["id"]), int(recorded["id"])),
         )
     return read, already_present
 

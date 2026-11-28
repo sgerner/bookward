@@ -2,7 +2,7 @@
   import { applyAction, deserialize, enhance, type SubmitFunction } from "$app/forms";
   import { invalidateAll, pushState } from "$app/navigation";
   import { page } from "$app/state";
-  import { onMount, tick, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { flip } from "svelte/animate";
   import { fade, fly, scale, slide } from "svelte/transition";
   import {
@@ -63,6 +63,7 @@
   } from "#lib/reader-form-actions.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import { payloadErrorMessage } from "#lib/client-errors.js";
+  import { createHistoryEditRefreshCoordinator } from "#lib/history-edit-refresh.js";
   import {
     canRunDigestNow,
     canTestDigestChannel,
@@ -205,6 +206,8 @@
   const DECISION_PAGE_SIZE = 24;
   const FILTER_DEBOUNCE_MS = 180;
   let discoverVisibleCount = $state(DISCOVER_PAGE_SIZE);
+  let refreshedSavedBooks = $state<PageBook[] | null>(null);
+  let refreshedDiscoverBooks = $state<PageBook[] | null>(null);
   let additionalDiscoverBooks = $state<PageBook[]>([]);
   let unfilteredDiscoverOffset = $state(
     untrack(() => data.books.filter((book) => book.status === "recommended").length),
@@ -476,9 +479,12 @@
   const digestRequested = $derived(
     digestVisible && data.digestReview.requested,
   );
+  const baseDiscoverBooks = $derived(refreshedDiscoverBooks ?? data.books);
   const allBooks = $derived.by(() => {
     const byId = new Map<number, PageBook>();
     for (const book of [
+      ...(refreshedSavedBooks ?? []),
+      ...(refreshedDiscoverBooks ?? []),
       ...data.books,
       ...(data.digestReview.books ?? []),
       ...data.decisions,
@@ -506,7 +512,7 @@
   const unfilteredDiscoverBooks = $derived.by(() => {
     const seen = new Set<number>();
     const items: PageBook[] = [];
-    for (const raw of [...data.books, ...additionalDiscoverBooks]) {
+    for (const raw of [...baseDiscoverBooks, ...additionalDiscoverBooks]) {
       if (seen.has(raw.id)) continue;
       seen.add(raw.id);
       const book = withStatusOverride(raw);
@@ -556,9 +562,17 @@
       ? discoverViewBooks
       : discoverViewBooks.slice(0, discoverVisibleCount),
   );
-  const savedBooks = $derived(
-    allBooks.filter((book) => book.status === "saved" || book.status === "imported"),
-  );
+  const savedBooks = $derived.by(() => {
+    if (refreshedSavedBooks === null) {
+      return allBooks.filter((book) => book.status === "saved" || book.status === "imported");
+    }
+    const refreshedIds = new Set(refreshedSavedBooks.map((book) => book.id));
+    return allBooks.filter(
+      (book) =>
+        (book.status === "saved" || book.status === "imported") &&
+        (refreshedIds.has(book.id) || bookStatusOverrides[book.id] !== undefined),
+    );
+  });
   const shortlistTotalCount = $derived(savedBooks.length);
   const shortlistBooks = $derived.by(() =>
     savedBooks
@@ -1022,6 +1036,9 @@
     discoverFilterAbortController = null;
     decisionQueryAbortController?.abort();
     decisionQueryAbortController = null;
+    historyEditRefresh.reset();
+    refreshedSavedBooks = null;
+    refreshedDiscoverBooks = null;
     additionalDiscoverBooks = [];
     unfilteredDiscoverOffset = data.books.filter(
       (book) => book.status === "recommended",
@@ -1195,6 +1212,77 @@
     bufferedReadingHistoryScores = new Map();
     await loadReadingHistoryScores(readingHistory.length, generation);
   }
+  async function refreshDiscoverSliceFromEngine() {
+    if (digestRequested) {
+      await invalidateAll();
+      return;
+    }
+    if (hasActiveDiscoverFilter) {
+      await fetchInitialFilteredDiscover(
+        activeDiscoverFilterKey,
+        discoverSearch.trim(),
+        discoverGenre.trim(),
+      );
+      return;
+    }
+    discoverFilterAbortController?.abort();
+    const controller = new AbortController();
+    discoverFilterAbortController = controller;
+    discoverLoading = true;
+    discoverLoadError = "";
+    try {
+      const params = new URLSearchParams({
+        status: "recommended",
+        limit: String(DISCOVER_PAGE_SIZE),
+        offset: "0",
+      });
+      const response = await fetch(`/api/recommendations?${params.toString()}`, {
+        headers: profileHeaders,
+        signal: controller.signal,
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        items?: PageBook[];
+        has_more?: boolean;
+        message?: string;
+        detail?: string;
+      };
+      if (discoverFilterAbortController !== controller) return;
+      if (!response.ok || !Array.isArray(payload.items)) {
+        throw new Error(payloadErrorMessage(payload, "Recommendations could not be loaded."));
+      }
+      refreshedDiscoverBooks = payload.items;
+      additionalDiscoverBooks = [];
+      unfilteredDiscoverOffset = payload.items.length;
+      unfilteredDiscoverHasMore = payload.has_more === true;
+      discoverVisibleCount = DISCOVER_PAGE_SIZE;
+      recommendationsImmediate = true;
+    } catch (error) {
+      if (controller.signal.aborted || discoverFilterAbortController !== controller) return;
+      discoverLoadError =
+        error instanceof Error
+          ? error.message
+          : "Recommendations could not be loaded.";
+    } finally {
+      if (discoverFilterAbortController === controller) {
+        discoverFilterAbortController = null;
+        discoverLoading = false;
+      }
+    }
+  }
+  let latestRatingJobId: string | null = null;
+  const historyEditRefresh = createHistoryEditRefreshCoordinator<PageBook>({
+    fetchImpl: (input, init) => fetch(input, init),
+    getProfileHeaders: () => profileHeaders,
+    refreshHistoryScores: () => refreshReadingHistoryScores(),
+    onShortlistRefreshed: (books) => {
+      refreshedSavedBooks = books;
+    },
+    isDiscoverActive: () => activeView === "discover",
+    refreshDiscoverNow: () => refreshDiscoverSliceFromEngine(),
+  });
+  onDestroy(() => {
+    historyEditRefresh.destroy();
+  });
   const ratingController = createReadingHistoryRatingController({
     saveRating: async (id, nextRating) => {
       const response = await fetch(`/api/reading-history/${id}`, {
@@ -1204,6 +1292,7 @@
       });
       const payload = (await response.json().catch(() => ({}))) as {
         item?: { rating?: number | null };
+        job_id?: string | null;
         message?: string;
         detail?: string;
       };
@@ -1212,6 +1301,8 @@
           payloadErrorMessage(payload, "Rating could not be saved. Your change was reverted."),
         );
       }
+      latestRatingJobId =
+        typeof payload.job_id === "string" && payload.job_id ? payload.job_id : null;
       return payload.item && "rating" in payload.item ? (payload.item.rating ?? null) : nextRating;
     },
     onStateChange: ({ overrides, pendingIds }) => {
@@ -1225,11 +1316,11 @@
     },
     onCommittedSuccess: ({ title, rating }) => {
       announceActionSuccess(formatRatingConfirmation(title, rating));
-      void refreshReadingHistoryScores();
+      void historyEditRefresh.scheduleAfterHistoryEdit(latestRatingJobId);
     },
     onRollbackError: ({ serverMutatedBeforeFailure, error }) => {
       if (serverMutatedBeforeFailure) {
-        void refreshReadingHistoryScores();
+        void historyEditRefresh.scheduleAfterHistoryEdit(latestRatingJobId);
       }
       announceActionError(
         error instanceof Error
@@ -1650,6 +1741,12 @@
         ? items.map((item) => (item.id === id ? { ...item, status } : item))
         : items;
     filteredDiscoverBooks = updateSlice(filteredDiscoverBooks);
+    if (refreshedSavedBooks !== null) {
+      refreshedSavedBooks = updateSlice(refreshedSavedBooks);
+    }
+    if (refreshedDiscoverBooks !== null) {
+      refreshedDiscoverBooks = updateSlice(refreshedDiscoverBooks);
+    }
     if (
       isDecision &&
       !prevQueriedDecision &&
@@ -1853,6 +1950,7 @@
       });
       const payload = (await response.json().catch(() => ({}))) as {
         item?: Partial<ReadingHistoryItem> & { id: number };
+        job_id?: string | null;
         message?: string;
         detail?: string;
       };
@@ -1877,7 +1975,9 @@
           ? `Cleared completion date for "${item.title}".`
           : `Updated completion date for "${item.title}" to ${nextReadAt}.`,
       );
-      void refreshReadingHistoryScores();
+      void historyEditRefresh.scheduleAfterHistoryEdit(
+        typeof payload.job_id === "string" && payload.job_id ? payload.job_id : null,
+      );
     } catch (error) {
       readingHistory = readingHistory.map((entry) =>
         entry.id === item.id ? snapshot : entry,
@@ -2276,7 +2376,7 @@
         filteredDiscoverHasMore = payload.has_more === true;
       } else {
         const existing = new Set(
-          [...data.books, ...additionalDiscoverBooks].map((book) => book.id),
+          [...baseDiscoverBooks, ...additionalDiscoverBooks].map((book) => book.id),
         );
         additionalDiscoverBooks = [
           ...additionalDiscoverBooks,
@@ -2673,6 +2773,14 @@
   });
 
   $effect(() => {
+    if (activeView === "discover") {
+      untrack(() => {
+        void historyEditRefresh.refreshDiscoverOnEntry();
+      });
+    }
+  });
+
+  $effect(() => {
     if (
       activeView === "decisions" &&
       decisionFilter === "read" &&
@@ -2703,6 +2811,9 @@
     previousDataRecommendationsHasMore = nextRecommendationsHasMore;
     previousDataDecisions = nextDecisions;
     previousDataDecisionsHasMore = nextDecisionsHasMore;
+    historyEditRefresh.clearDiscoverDirty();
+    refreshedSavedBooks = null;
+    refreshedDiscoverBooks = null;
     const reconciled = reconcilePagedBooks(
       nextBooks,
       nextDecisions,

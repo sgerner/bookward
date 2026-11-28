@@ -144,8 +144,64 @@ def _parse_genres(raw_genres: object, *, limit: int = 4) -> list[str]:
     return result
 
 
+_DAY_ONLY_DATE_RE = re.compile(r"^\d{4}[-/]\d{2}[-/]\d{2}$")
+
+
+def _extract_read_event_metadata(raw_metadata: object) -> tuple[str | None, str | None]:
+    if not raw_metadata:
+        return None, None
+    parsed: Any = raw_metadata
+    if isinstance(raw_metadata, str):
+        text = raw_metadata.strip()
+        if not text or ("rated_at" not in text and "time_precision" not in text):
+            return None, None
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            return None, None
+    if not isinstance(parsed, Mapping):
+        return None, None
+    rated_raw = parsed.get("rated_at")
+    rated_at = str(rated_raw).strip() if isinstance(rated_raw, str) and rated_raw.strip() else None
+    precision_raw = parsed.get("time_precision")
+    precision = (
+        str(precision_raw).strip().casefold()
+        if isinstance(precision_raw, str) and precision_raw.strip()
+        else None
+    )
+    return rated_at, precision
+
+
+def _is_day_precision_timestamp(raw_occurred: object, time_precision: str | None) -> bool:
+    if time_precision == "day":
+        return True
+    if time_precision == "timestamp":
+        return False
+    if isinstance(raw_occurred, date) and not isinstance(raw_occurred, datetime):
+        return True
+    if isinstance(raw_occurred, str):
+        return bool(_DAY_ONLY_DATE_RE.match(raw_occurred.strip()))
+    return False
+
+
+def _effective_event_datetime(event: Mapping[str, Any]) -> datetime | None:
+    event_type = str(event.get("event_type") or event.get("action") or "").strip().casefold()
+    raw_occurred = event.get("occurred_at") or event.get("created_at")
+    if event_type != "read":
+        return _parse_datetime(raw_occurred)
+    rated_at_str, time_precision = _extract_read_event_metadata(event.get("metadata"))
+    if rated_at_str:
+        rated_dt = _parse_datetime(rated_at_str)
+        if rated_dt is not None:
+            return rated_dt
+    occurred = _parse_datetime(raw_occurred)
+    if occurred is not None and _is_day_precision_timestamp(event.get("occurred_at"), time_precision):
+        return occurred.replace(hour=23, minute=59, second=59, microsecond=999999)
+    return occurred
+
+
 def _event_chronological_key(seq_index: int, event: Mapping[str, Any]) -> tuple[int, float, int, int]:
-    occurred = _parse_datetime(event.get("occurred_at") or event.get("created_at"))
+    occurred = _effective_event_datetime(event)
     has_ts = 1 if occurred is not None else 0
     ts = occurred.timestamp() if occurred is not None else float("-inf")
     event_id = _safe_int(event.get("id"), 0)
@@ -304,6 +360,7 @@ def _build_rerank_prompt_data(
     )
 
     seen_read_keys: set[tuple[str, ...]] = set()
+    rated_read_keys: set[tuple[str, ...]] = set()
     liked: list[dict[str, Any]] = []
     disliked: list[dict[str, Any]] = []
     for _recency, r in ordered_reads:
@@ -319,6 +376,7 @@ def _build_rerank_prompt_data(
         rating = _safe_float(r.get("rating"))
         if rating is None:
             continue
+        rated_read_keys.update(r_keys)
         author = " ".join(str(r.get("author") or "").split())[:100].strip()
         entry = {"title": title, "author": author, "rating": rating}
         if rating >= 4.0 and len(liked) < cap_items:
@@ -345,6 +403,7 @@ def _build_rerank_prompt_data(
             rating = decision["value"]
             if rating is not None and not (decision["keys"] & seen_read_keys):
                 seen_read_keys.update(decision["keys"])
+                rated_read_keys.update(decision["keys"])
                 read_entry = {"title": title, "author": author, "rating": rating}
                 if rating >= 4.0 and len(liked) < cap_items:
                     liked.append(read_entry)
@@ -358,9 +417,13 @@ def _build_rerank_prompt_data(
             "genres": decision["genres"],
         }
         if event_type == "save":
+            if decision["keys"] & rated_read_keys:
+                continue
             if len(saved_discovery) < cap_items:
                 saved_discovery.append(item_info)
         elif event_type == "librarr_import":
+            if decision["keys"] & rated_read_keys:
+                continue
             if len(acquired_discovery) < cap_items:
                 acquired_discovery.append(item_info)
         elif event_type == "reject":
