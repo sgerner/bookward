@@ -2596,6 +2596,7 @@ def _prepare_tracked_recommendations(
     base_pool = personalized_pool = None
     ranked = None
     recommendations = None
+    has_more = False
     interaction_events: list[dict[str, Any]] = []
     cached_vectors: dict[int, Any] = {}
     visible_day_counts: dict[int, int] = {}
@@ -2718,17 +2719,26 @@ def _prepare_tracked_recommendations(
                 )
                 pool_summary["recommended_total"] = len(fallback_recommended)
                 pool_summary["recommendation_genres"] = _distinct_genres(fallback_recommended)
-            recommendations = recommendation_list(
+            fetch_limit = None if limit is None else max(0, int(limit)) + 1
+            fallback_rows = recommendation_list(
                 connection,
                 status=status,
-                limit=limit,
+                limit=fetch_limit,
                 offset=offset,
                 search=search,
                 genre=genre,
                 recommended_limit=recommended_limit,
                 identity_context=identity_context,
                 include_imported=include_imported,
+                format_urls=False,
             )
+            if limit is not None and recommended_limit is None:
+                cap = max(0, int(limit))
+                has_more = len(fallback_rows) > cap
+                recommendations = fallback_rows[:cap]
+            else:
+                recommendations = fallback_rows
+            _format_recommendation_urls(recommendations)
             learning_metadata = {
                 "mode": "base_ranker_fallback",
                 "scope": "installation",
@@ -2744,17 +2754,26 @@ def _prepare_tracked_recommendations(
                 "base_ranker_fallback"
             )
     else:
-        recommendations = recommendation_list(
+        fetch_limit = None if limit is None else max(0, int(limit)) + 1
+        rows = recommendation_list(
             connection,
             status=status,
-            limit=limit,
+            limit=fetch_limit,
             offset=offset,
             search=search,
             genre=genre,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
             include_imported=include_imported,
+            format_urls=False,
         )
+        if limit is not None and recommended_limit is None:
+            cap = max(0, int(limit))
+            has_more = len(rows) > cap
+            recommendations = rows[:cap]
+        else:
+            recommendations = rows
+        _format_recommendation_urls(recommendations)
 
     return {
         "status": status,
@@ -2774,6 +2793,7 @@ def _prepare_tracked_recommendations(
         "personalized_pool": personalized_pool,
         "ranked": ranked,
         "recommendations": recommendations,
+        "has_more": has_more,
         "interaction_events": interaction_events,
         "cached_vectors": cached_vectors,
         "visible_day_counts": visible_day_counts,
@@ -2807,6 +2827,7 @@ def _complete_tracked_recommendations(
     personalized_pool = prepared["personalized_pool"]
     ranked = prepared["ranked"]
     recommendations = prepared["recommendations"]
+    has_more = bool(prepared.get("has_more", False))
     interaction_events = prepared["interaction_events"]
     cached_vectors = prepared["cached_vectors"]
     visible_day_counts = prepared["visible_day_counts"]
@@ -2888,12 +2909,13 @@ def _complete_tracked_recommendations(
                     for item in ranked
                     if item.get("status") in {"saved", "imported", "new"}
                 ]
-                recommendations = (
-                    recommended_out[: max(0, int(recommended_limit))] + remaining
-                )
+                cap = max(0, int(recommended_limit))
+                has_more = len(recommended_out) > cap
+                recommendations = recommended_out[:cap] + remaining
             else:
                 start = max(0, int(offset))
                 end = None if limit is None else start + max(0, int(limit))
+                has_more = end is not None and len(ranked) > end
                 recommendations = ranked[start:end]
             _format_recommendation_urls(recommendations)
         except Exception:
@@ -2902,26 +2924,45 @@ def _complete_tracked_recommendations(
             )
             base_pool = personalized_pool = final_pool = None
             llm_rerank_output = None
-            if pool_summary is not None:
-                fallback_recommended = _recommendation_rows(
-                    connection,
-                    statuses=("recommended",),
-                    limit=None,
+            fetch_limit = None if limit is None else max(0, int(limit)) + 1
+
+            def _load_fallback_rows(fallback_con):
+                if pool_summary is not None:
+                    fallback_recommended = _recommendation_rows(
+                        fallback_con,
+                        statuses=("recommended",),
+                        limit=None,
+                        identity_context=prepared["identity_context"],
+                    )
+                    pool_summary["recommended_total"] = len(fallback_recommended)
+                    pool_summary["recommendation_genres"] = _distinct_genres(
+                        fallback_recommended
+                    )
+                return recommendation_list(
+                    fallback_con,
+                    status=status,
+                    limit=fetch_limit,
+                    offset=offset,
+                    search=search,
+                    genre=genre,
+                    recommended_limit=recommended_limit,
                     identity_context=prepared["identity_context"],
+                    include_imported=prepared["include_imported"],
+                    format_urls=False,
                 )
-                pool_summary["recommended_total"] = len(fallback_recommended)
-                pool_summary["recommendation_genres"] = _distinct_genres(fallback_recommended)
-            recommendations = recommendation_list(
-                connection,
-                status=status,
-                limit=limit,
-                offset=offset,
-                search=search,
-                genre=genre,
-                recommended_limit=recommended_limit,
-                identity_context=prepared["identity_context"],
-                include_imported=prepared["include_imported"],
-            )
+
+            if connection is not None:
+                fallback_rows = _load_fallback_rows(connection)
+            else:
+                with connect() as fallback_con:
+                    fallback_rows = _load_fallback_rows(fallback_con)
+            if limit is not None and recommended_limit is None:
+                cap = max(0, int(limit))
+                has_more = len(fallback_rows) > cap
+                recommendations = fallback_rows[:cap]
+            else:
+                recommendations = fallback_rows
+            _format_recommendation_urls(recommendations)
             learning_metadata = {
                 "mode": "base_ranker_fallback",
                 "scope": "installation",
@@ -2937,9 +2978,12 @@ def _complete_tracked_recommendations(
                 "base_ranker_fallback"
             )
 
-    if not can_personalize:
-        # Non-ranking requests (shortlist, history, decisions) never create a
-        # recommendation run or explore the tail.
+    if pool_summary is not None:
+        pool_summary["has_more"] = has_more
+
+    if not can_personalize or not recommendations:
+        # Non-ranking requests (shortlist, history, decisions) and empty slices
+        # never create a recommendation run or explore the tail.
         return recommendations, ""
     # Keep exploration outside the scorer and behind an environment flag.  A
     # disabled deployment receives the same deterministic order and scores as
@@ -3080,6 +3124,36 @@ def tracked_recommendations(
     return _complete_tracked_recommendations(prepared, connection=None)
 
 
+def tracked_recommendations_page(
+    *,
+    status: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+    search: str | None = None,
+    genre: str | None = None,
+    connection=None,
+    recommended_limit: int | None = None,
+    identity_context=None,
+    include_imported: bool = False,
+    private: dict | None = None,
+):
+    page_summary: dict[str, Any] = {}
+    values, run_id = tracked_recommendations(
+        status=status,
+        limit=limit,
+        offset=offset,
+        search=search,
+        genre=genre,
+        connection=connection,
+        recommended_limit=recommended_limit,
+        identity_context=identity_context,
+        include_imported=include_imported,
+        private=private,
+        pool_summary=page_summary,
+    )
+    return values, bool(page_summary.get("has_more", False)), run_id
+
+
 def overview_payload(
     *,
     include_api_tokens: bool = True,
@@ -3119,6 +3193,15 @@ def overview_payload(
             identity_context=identity_context,
         )
         decision_genres = _distinct_genres(all_decision_rows)
+        decision_genres_by_status = {
+            "all": decision_genres,
+            "maybe_later": _distinct_genres(
+                [item for item in all_decision_rows if item.get("status") == "maybe_later"]
+            ),
+            "rejected": _distinct_genres(
+                [item for item in all_decision_rows if item.get("status") == "rejected"]
+            ),
+        }
         decisions_has_more = len(all_decision_rows) > decision_limit
         decisions = [
             _format_recommendation_item(item)
@@ -3162,6 +3245,7 @@ def overview_payload(
         "decisions": decisions,
         "decisions_has_more": decisions_has_more,
         "decision_genres": decision_genres,
+        "decision_genres_by_status": decision_genres_by_status,
         "recommendation_run_id": run_id,
         "sources": sources_list,
         "history": history_list,
@@ -3777,6 +3861,34 @@ def recommendations(
     if run_id:
         response.headers["X-Bookward-Recommendation-Run"] = run_id
     return values
+
+
+@app.get("/api/recommendations/page")
+def recommendations_page(
+    response: Response,
+    status: Annotated[Literal["recommended", "saved", "imported", "all", "decisions", "rejected", "maybe_later"] | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 100,
+    offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
+    search: Annotated[str | None, Query(max_length=200)] = None,
+    genre: Annotated[str | None, Query(max_length=100)] = None,
+):
+    values, has_more, run_id = tracked_recommendations_page(
+        status=status,
+        limit=limit,
+        offset=offset,
+        search=search,
+        genre=genre,
+        include_imported=status in {"saved", "imported", "all"},
+    )
+    for item in values:
+        item["recommendation_run_id"] = run_id
+    if run_id:
+        response.headers["X-Bookward-Recommendation-Run"] = run_id
+    return {
+        "items": values,
+        "has_more": has_more,
+        "recommendation_run_id": run_id,
+    }
 
 
 def _mark_candidate_read_in_connection(
@@ -6018,6 +6130,18 @@ def api_recommendations(
     genre: Annotated[str | None, Query(max_length=100)] = None,
 ):
     return recommendations(response, status, limit, offset, search=search, genre=genre)
+
+
+@api_v1.get("/recommendations/page")
+def api_recommendations_page(
+    response: Response,
+    status: Annotated[Literal["recommended", "saved", "imported", "all", "decisions", "rejected", "maybe_later"] | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 100,
+    offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
+    search: Annotated[str | None, Query(max_length=200)] = None,
+    genre: Annotated[str | None, Query(max_length=100)] = None,
+):
+    return recommendations_page(response, status, limit, offset, search=search, genre=genre)
 
 
 @api_v1.post("/recommendations/bulk-feedback")

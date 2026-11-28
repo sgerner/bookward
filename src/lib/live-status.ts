@@ -182,6 +182,7 @@ export type RecommendationStatusInput = {
   digestVisible: boolean;
   digestRequested?: boolean;
   discoverHasMore: boolean;
+  decisionsHasMore?: boolean;
   loading?: boolean;
   hasError?: boolean;
 };
@@ -197,6 +198,7 @@ export function formatRecommendationStatus({
   digestVisible,
   digestRequested = false,
   discoverHasMore,
+  decisionsHasMore = false,
   loading = false,
   hasError = false,
 }: RecommendationStatusInput): string {
@@ -208,6 +210,12 @@ export function formatRecommendationStatus({
   }
 
   if (matchedCount === 0) {
+    if (
+      (view === "discover" && discoverHasMore) ||
+      (view === "decisions" && decisionFilter !== "read" && decisionsHasMore)
+    ) {
+      return "";
+    }
     if (view === "saved" && shortlistTotalCount === 0) {
       return "Your shortlist is empty.";
     }

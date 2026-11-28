@@ -1,0 +1,696 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+	CdpBrowserSession,
+	compileSvelteClientBundle,
+} from '#lib/components/svelte-dom-test-harness.js';
+
+describe('+page.svelte interactive slice retention, refill, home reset, and status genres', () => {
+	let session: CdpBrowserSession;
+	let bundle: { js: string; css: string };
+
+	beforeAll(async () => {
+		bundle = await compileSvelteClientBundle({
+			entryFile: '__virtual__/page-slice-entry.js',
+			files: {
+				'__virtual__/page-slice-entry.js': `
+					import { mount, unmount, flushSync } from 'svelte';
+					import { page } from '$app/state';
+					import Page from '../src/routes/+page.svelte';
+
+					let mounted = null;
+					const fetchQueue = [];
+					const fetchLog = [];
+					const actionGateQueue = [];
+
+					globalThis.__bookwardEnhance = (formElement, submitFn) => {
+						const onSubmit = async (event) => {
+							event.preventDefault();
+							const submitter = event.submitter ?? null;
+							const formData = new FormData(formElement);
+							const controller = new AbortController();
+							let cancelled = false;
+							const callback = submitFn
+								? submitFn({
+										action: new URL(formElement.getAttribute('action') || '?/decide', window.location.href),
+										formData,
+										formElement,
+										controller,
+										submitter,
+										cancel: () => {
+											cancelled = true;
+										},
+									})
+								: null;
+							if (cancelled || typeof callback !== 'function') return;
+							if (window.__holdNextAction) {
+								await new Promise((resolve) => actionGateQueue.push(resolve));
+							}
+							await callback({
+								result: { type: 'success', status: 200, data: {} },
+								update: async () => {},
+							});
+						};
+						formElement.addEventListener('submit', onSubmit);
+						return {
+							destroy() {
+								formElement.removeEventListener('submit', onSubmit);
+							},
+						};
+					};
+
+					const originalFetch = window.fetch.bind(window);
+					window.fetch = (input, init) => {
+						const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+						if (url.startsWith('/api/recommendations')) {
+							fetchLog.push(url);
+							const handler = fetchQueue.shift();
+							if (handler) return handler(url, init);
+							return Promise.resolve(
+								new Response(
+									JSON.stringify({ items: [], has_more: false, recommendation_run_id: '' }),
+									{ status: 200, headers: { 'content-type': 'application/json' } },
+								),
+							);
+						}
+						if (url.startsWith('/api/events')) {
+							return Promise.resolve(
+								new Response(JSON.stringify({ recorded: 0 }), {
+									status: 200,
+									headers: { 'content-type': 'application/json' },
+								}),
+							);
+						}
+						return originalFetch(input, init);
+					};
+
+					function makeBook({ id, status = 'recommended', title, author = 'Archive Author', genres = ['Fantasy'], score = 88 }) {
+						return {
+							id,
+							recommendation_run_id: 'run-12345678',
+							title,
+							author,
+							cover_url: '',
+							source_url: '',
+							source_id: 1,
+							source_name: 'Archive Source',
+							source_enabled: true,
+							quality_status: 'accepted',
+							published_on: '2026-10-01',
+							published_kind: 'day',
+							synopsis: 'An intricate speculative novel.',
+							genres,
+							score,
+							status,
+							rationale: ['Strong match'],
+							evidence: null,
+						};
+					}
+
+					function createBaseData(overrides = {}) {
+						return {
+							user: {
+								user_id: 'user-1',
+								profile_id: 'profile-1',
+								username: 'reader',
+								display_name: 'Reader',
+								role: 'admin',
+							},
+							recommendation_run_id: 'run-12345678',
+							books: [],
+							recommendations_has_more: false,
+							recommendation_genres: ['Fantasy', 'Mystery', 'Science Fiction'],
+							decisions: [],
+							decisions_has_more: false,
+							decision_genres: ['Fantasy', 'History', 'Mystery'],
+							decision_genres_by_status: {
+								all: ['Fantasy', 'History', 'Mystery'],
+								maybe_later: ['Fantasy'],
+								rejected: ['History'],
+							},
+							decision_slice: null,
+							history: [],
+							readCount: 4,
+							backupStatus: {
+								enabled: false,
+								interval_hours: 24,
+								retention_count: 14,
+								last_success_at: null,
+								last_error: null,
+								next_backup_at: null,
+								backups: [],
+							},
+							digestReview: { requested: false, ids: [], books: [] },
+							sources: [{ id: 1, label: 'Archive Source', url: 'https://example.test/feed', enabled: 1, lifecycle: 'permanent' }],
+							profile: {
+								goodreads_url: '',
+								goodreads_rss_last_sync_at: '',
+								goodreads_rss_last_status: '',
+								goodreads_rss_last_attempt_at: '',
+								goodreads_rss_last_error: '',
+								default_source_enabled: 1,
+								librar_url: '',
+								librar_connected: 0,
+								embedding_backend: 'local',
+								embedding_model: 'local-hash-v1',
+								embedding_url: '',
+								embedding_api_key_set: false,
+								nyt_api_key_set: false,
+								librarr_url: '',
+								librarr_api_key_set: false,
+								librarr_media_type: 'audiobook',
+								source_sync_interval_hours: 24,
+								digest: {
+									enabled: false,
+									channels: [],
+									day: 5,
+									time: '14:00',
+									timezone: 'UTC',
+									minimum_score: 60,
+									maximum_books: 5,
+									only_new: true,
+									app_url: '',
+									discord_webhook_set: false,
+									email_to: '',
+									email_from: '',
+									smtp_host: '',
+									smtp_port: 587,
+									smtp_security: 'starttls',
+									smtp_username_set: false,
+									smtp_password_set: false,
+									last_period: '',
+									last_delivery: null,
+								},
+								associations: {
+									openlibrary_enabled: false,
+									openlibrary_contact: '',
+									librarything_enabled: false,
+									librarything_api_key_set: false,
+									google_books_api_key_set: false,
+								},
+								llm_rerank: {
+									enabled: false,
+									provider: '',
+									api_url: '',
+									api_key_set: false,
+									model: '',
+								},
+								api_tokens: [],
+							},
+							...overrides,
+						};
+					}
+
+					window.__harness = {
+						makeBook,
+						fetchLog,
+						clearLogs() {
+							fetchLog.length = 0;
+							fetchQueue.length = 0;
+							actionGateQueue.length = 0;
+							window.__holdNextAction = false;
+						},
+						enqueueDeferredFetch() {
+							let resolveResponse;
+							const gate = new Promise((resolve) => {
+								resolveResponse = resolve;
+							});
+							fetchQueue.push(() =>
+								gate.then(
+									(payload) =>
+										new Response(JSON.stringify(payload), {
+											status: 200,
+											headers: { 'content-type': 'application/json' },
+										}),
+								),
+							);
+							return (payload) => resolveResponse(payload);
+						},
+						releaseNextAction() {
+							const next = actionGateQueue.shift();
+							if (next) next();
+						},
+						mountScenario(initialUrl, overrides = {}) {
+							if (mounted) {
+								unmount(mounted);
+								mounted = null;
+							}
+							const target = document.getElementById('app');
+							target.innerHTML = '';
+							window.history.replaceState({}, '', initialUrl);
+							page.url = new URL(initialUrl, 'http://bookward.test');
+							page.shallow = null;
+							mounted = mount(Page, {
+								target,
+								props: {
+									data: createBaseData(overrides),
+									form: null,
+								},
+							});
+							flushSync();
+						},
+						visibleCardTitles() {
+							return [...document.querySelectorAll('[data-view="recommendations"] article h2')].map((el) =>
+								el.textContent.trim(),
+							);
+						},
+						liveStatusTexts() {
+							return [...document.querySelectorAll('[role="status"]')].map((el) => el.textContent.trim()).filter(Boolean);
+						},
+						typeSearch(ariaLabel, value) {
+							const input = document.querySelector(\`input[aria-label="\${ariaLabel}"]\`);
+							if (!input) throw new Error('Missing search input: ' + ariaLabel);
+							input.value = value;
+							input.dispatchEvent(new Event('input', { bubbles: true }));
+							flushSync();
+						},
+						selectGenre(srSuffix, value) {
+							const selects = [...document.querySelectorAll('select')];
+							const select = selects.find((el) => el.closest('label')?.textContent?.includes(srSuffix)) ?? selects[0];
+							if (!select) throw new Error('Missing genre select');
+							select.value = value;
+							select.dispatchEvent(new Event('change', { bubbles: true }));
+							flushSync();
+						},
+						genreOptions() {
+							const select = document.querySelector('[data-view="recommendations"] select');
+							if (!select) return [];
+							return [...select.querySelectorAll('option')].map((o) => o.textContent.trim());
+						},
+					};
+				`,
+			},
+		});
+		session = await CdpBrowserSession.launch();
+		await session.loadBundle(bundle);
+	}, 45_000);
+
+	afterAll(async () => {
+		await session?.close();
+	});
+
+	it('keeps committed server slices mounted across FILTER_DEBOUNCE_MS and in-flight fetches in Discover and Past decisions', async () => {
+		const discoverResult = await session.evaluate<{
+			initialTitles: string[];
+			afterFirstSearchTitles: string[];
+			duringDebounceTitles: string[];
+			duringDebounceUpdatingBanner: boolean;
+			duringInFlightTitles: string[];
+			afterRefinedTitles: string[];
+			fetchLog: string[];
+		}>(`(async () => {
+			const h = window.__harness;
+			h.clearLogs();
+			const overviewBooks = Array.from({ length: 10 }, (_, idx) =>
+				h.makeBook({ id: idx + 1, title: 'Overview Book ' + (idx + 1), genres: ['Fantasy'] }),
+			);
+			h.mountScenario('/', {
+				books: overviewBooks,
+				recommendations_has_more: true,
+			});
+			const initialTitles = h.visibleCardTitles();
+
+			// First filtered query resolves to 2 deep-catalog matches not in overviewBooks.
+			const resolveFirst = h.enqueueDeferredFetch();
+			h.typeSearch('Search recommendations', 'pir');
+			await new Promise((r) => setTimeout(r, 210));
+			resolveFirst({
+				items: [
+					h.makeBook({ id: 201, title: 'Piranesi', genres: ['Fantasy'] }),
+					h.makeBook({ id: 202, title: 'Pirate Latitudes', genres: ['Mystery'] }),
+				],
+				has_more: false,
+				recommendation_run_id: 'run-87654321',
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			const afterFirstSearchTitles = h.visibleCardTitles();
+
+			// Refine query to "piran": across the 180ms debounce window AND while fetch is in flight,
+			// the committed ['Piranesi', 'Pirate Latitudes'] slice must stay mounted (never reverting to Overview Book 1..8).
+			const resolveSecond = h.enqueueDeferredFetch();
+			h.typeSearch('Search recommendations', 'piran');
+			const duringDebounceTitles = h.visibleCardTitles();
+			const duringDebounceUpdatingBanner = document.body.textContent.includes('Updating recommendations');
+
+			await new Promise((r) => setTimeout(r, 210));
+			const duringInFlightTitles = h.visibleCardTitles();
+
+			resolveSecond({
+				items: [h.makeBook({ id: 201, title: 'Piranesi', genres: ['Fantasy'] })],
+				has_more: false,
+				recommendation_run_id: 'run-99999999',
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			const afterRefinedTitles = h.visibleCardTitles();
+
+			return {
+				initialTitles,
+				afterFirstSearchTitles,
+				duringDebounceTitles,
+				duringDebounceUpdatingBanner,
+				duringInFlightTitles,
+				afterRefinedTitles,
+				fetchLog: [...h.fetchLog],
+			};
+		})()`);
+
+		expect(discoverResult.initialTitles).toHaveLength(8);
+		expect(discoverResult.afterFirstSearchTitles).toEqual(['Piranesi', 'Pirate Latitudes']);
+		expect(discoverResult.duringDebounceTitles).toEqual(['Piranesi', 'Pirate Latitudes']);
+		expect(discoverResult.duringDebounceUpdatingBanner).toBe(true);
+		expect(discoverResult.duringInFlightTitles).toEqual(['Piranesi', 'Pirate Latitudes']);
+		expect(discoverResult.afterRefinedTitles).toEqual(['Piranesi']);
+		expect(discoverResult.fetchLog).toEqual([
+			'/api/recommendations?status=recommended&limit=8&offset=0&search=pir',
+			'/api/recommendations?status=recommended&limit=8&offset=0&search=piran',
+		]);
+
+		// Now verify the same guarantee in Past decisions hydrated from ?view=decisions&filter=maybe_later
+		const decisionsResult = await session.evaluate<{
+			initialTitles: string[];
+			duringDebounceTitles: string[];
+			duringInFlightTitles: string[];
+			afterResolvedTitles: string[];
+			fetchLog: string[];
+		}>(`(async () => {
+			const h = window.__harness;
+			h.clearLogs();
+			const hydratedItems = [
+				h.makeBook({ id: 301, status: 'maybe_later', title: 'Deferred Archive One', genres: ['Fantasy'] }),
+				h.makeBook({ id: 302, status: 'maybe_later', title: 'Deferred Archive Two', genres: ['Fantasy'] }),
+			];
+			h.mountScenario('/?view=decisions&filter=maybe_later', {
+				decisions: [
+					h.makeBook({ id: 401, status: 'rejected', title: 'Overview Rejected Book', genres: ['History'] }),
+				],
+				decision_slice: {
+					status: 'maybe_later',
+					items: hydratedItems,
+					has_more: true,
+				},
+			});
+			const initialTitles = h.visibleCardTitles();
+
+			const resolveDecisionSearch = h.enqueueDeferredFetch();
+			h.typeSearch('Search past decisions', 'archive two');
+			const duringDebounceTitles = h.visibleCardTitles();
+
+			await new Promise((r) => setTimeout(r, 210));
+			const duringInFlightTitles = h.visibleCardTitles();
+
+			resolveDecisionSearch({
+				items: [hydratedItems[1]],
+				has_more: false,
+				recommendation_run_id: '',
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			const afterResolvedTitles = h.visibleCardTitles();
+
+			return {
+				initialTitles,
+				duringDebounceTitles,
+				duringInFlightTitles,
+				afterResolvedTitles,
+				fetchLog: [...h.fetchLog],
+			};
+		})()`);
+
+		expect(decisionsResult.initialTitles).toEqual(['Deferred Archive One', 'Deferred Archive Two']);
+		expect(decisionsResult.duringDebounceTitles).toEqual(['Deferred Archive One', 'Deferred Archive Two']);
+		expect(decisionsResult.duringInFlightTitles).toEqual(['Deferred Archive One', 'Deferred Archive Two']);
+		expect(decisionsResult.afterResolvedTitles).toEqual(['Deferred Archive Two']);
+		expect(decisionsResult.fetchLog).toEqual([
+			'/api/recommendations?status=maybe_later&limit=24&offset=0&search=archive+two',
+		]);
+	});
+
+	it('auto-refills page 1 when triage or restore empties visible cards with has_more=true without empty-card + Load-more or zero-match notices', async () => {
+		const refillResult = await session.evaluate<{
+			discoverBeforeTriageHasLoadMore: boolean;
+			discoverOptimisticEmptyHasLoadMore: boolean;
+			discoverOptimisticEmptyHasEmptyCard: boolean;
+			discoverLiveDuringRefill: string[];
+			discoverRefilledTitles: string[];
+			discoverFetchLog: string[];
+			decisionOptimisticHasLoadMore: boolean;
+			decisionOptimisticHasNoDeferred: boolean;
+			decisionLiveDuringRefill: string[];
+			decisionRefilledTitles: string[];
+			decisionFetchLog: string[];
+		}>(`(async () => {
+			const h = window.__harness;
+			h.clearLogs();
+
+			// Keep IntersectionObserver idle so we specifically test triage-to-empty refill
+			// rather than viewport scroll-sentinel prefetching before triage occurs.
+			const RealIO = window.IntersectionObserver;
+			window.IntersectionObserver = class {
+				observe() {}
+				unobserve() {}
+				disconnect() {}
+			};
+
+			try {
+				// 1. Discover page-one triage refill (filtered slice with has_more: true)
+				h.mountScenario('/', {
+					books: [h.makeBook({ id: 500, status: 'recommended', title: 'Overview Seed' })],
+					recommendations_has_more: true,
+				});
+				const resolveInitialFilter = h.enqueueDeferredFetch();
+				h.typeSearch('Search recommendations', 'dune');
+				await new Promise((r) => setTimeout(r, 210));
+				resolveInitialFilter({
+					items: [h.makeBook({ id: 501, status: 'recommended', title: 'Last Visible Pick' })],
+					has_more: true,
+					recommendation_run_id: 'run-filter501',
+				});
+				await new Promise((r) => setTimeout(r, 20));
+				const discoverBeforeTriageHasLoadMore = [...document.querySelectorAll('button')].some((b) =>
+					b.textContent.includes('Load more'),
+				);
+
+				h.fetchLog.length = 0;
+				window.__holdNextAction = true;
+				const resolveDiscoverRefill = h.enqueueDeferredFetch();
+				const passButton = document.querySelector('button[aria-label="Pass on Last Visible Pick"]');
+				passButton.click();
+				await new Promise((r) => setTimeout(r, 15));
+
+				// While mutation is optimistic & refill is pending:
+				// - No empty-state card ("No books match these filters" / "You are all caught up")
+				// - No "Load more" button paired with 0 cards
+				// - No zero-match live region announcement
+				const discoverOptimisticEmptyHasLoadMore = [...document.querySelectorAll('button')].some((b) =>
+					b.textContent.includes('Load more'),
+				);
+				const discoverOptimisticEmptyHasEmptyCard =
+					document.body.textContent.includes('You are all caught up') ||
+					document.body.textContent.includes('No books match these filters');
+				const discoverLiveDuringRefill = h.liveStatusTexts();
+
+				// Commit the action -> triggers offset=0 refill request
+				window.__holdNextAction = false;
+				h.releaseNextAction();
+				await new Promise((r) => setTimeout(r, 25));
+
+				resolveDiscoverRefill({
+					items: [h.makeBook({ id: 502, status: 'recommended', title: 'Fresh Refill Pick' })],
+					has_more: false,
+					recommendation_run_id: 'run-refill123',
+				});
+				await new Promise((r) => setTimeout(r, 25));
+				const discoverRefilledTitles = h.visibleCardTitles();
+				const discoverFetchLog = [...h.fetchLog];
+
+				// 2. Past decisions (Maybe later) page-one restore refill
+				h.clearLogs();
+				window.__holdNextAction = true;
+				h.mountScenario('/?view=decisions&filter=maybe_later', {
+					decision_slice: {
+						status: 'maybe_later',
+						items: [h.makeBook({ id: 601, status: 'maybe_later', title: 'Only Deferred Pick' })],
+						has_more: true,
+					},
+				});
+				const resolveDecisionRefill = h.enqueueDeferredFetch();
+				const restoreButton = document.querySelector('button[aria-label="Return to Discover: Only Deferred Pick"]');
+				restoreButton.click();
+				await new Promise((r) => setTimeout(r, 15));
+
+				const decisionOptimisticHasLoadMore = [...document.querySelectorAll('button')].some((b) =>
+					b.textContent.includes('Load more decisions'),
+				);
+				const decisionOptimisticHasNoDeferred = document.body.textContent.includes('No deferred books');
+				const decisionLiveDuringRefill = h.liveStatusTexts();
+
+				window.__holdNextAction = false;
+				h.releaseNextAction();
+				await new Promise((r) => setTimeout(r, 25));
+
+				resolveDecisionRefill({
+					items: [h.makeBook({ id: 602, status: 'maybe_later', title: 'Second Page Deferred Pick' })],
+					has_more: false,
+					recommendation_run_id: '',
+				});
+				await new Promise((r) => setTimeout(r, 25));
+				const decisionRefilledTitles = h.visibleCardTitles();
+				const decisionFetchLog = [...h.fetchLog];
+
+				return {
+					discoverBeforeTriageHasLoadMore,
+					discoverOptimisticEmptyHasLoadMore,
+					discoverOptimisticEmptyHasEmptyCard,
+					discoverLiveDuringRefill,
+					discoverRefilledTitles,
+					discoverFetchLog,
+					decisionOptimisticHasLoadMore,
+					decisionOptimisticHasNoDeferred,
+					decisionLiveDuringRefill,
+					decisionRefilledTitles,
+					decisionFetchLog,
+				};
+			} finally {
+				window.IntersectionObserver = RealIO;
+			}
+		})()`);
+
+		expect(refillResult.discoverBeforeTriageHasLoadMore).toBe(true);
+		expect(refillResult.discoverOptimisticEmptyHasLoadMore).toBe(false);
+		expect(refillResult.discoverOptimisticEmptyHasEmptyCard).toBe(false);
+		expect(
+			refillResult.discoverLiveDuringRefill.some((text) =>
+				text.toLowerCase().includes('no recommendations'),
+			),
+		).toBe(false);
+		expect(refillResult.discoverFetchLog).toEqual([
+			'/api/recommendations?status=recommended&limit=8&offset=0&search=dune',
+		]);
+		expect(refillResult.discoverRefilledTitles).toEqual(['Fresh Refill Pick']);
+
+		expect(refillResult.decisionOptimisticHasLoadMore).toBe(false);
+		expect(refillResult.decisionOptimisticHasNoDeferred).toBe(false);
+		expect(
+			refillResult.decisionLiveDuringRefill.some((text) =>
+				text.toLowerCase().includes('no deferred'),
+			),
+		).toBe(false);
+		expect(refillResult.decisionFetchLog).toEqual([
+			'/api/recommendations?status=maybe_later&limit=24&offset=0',
+		]);
+		expect(refillResult.decisionRefilledTitles).toEqual(['Second Page Deferred Pick']);
+	});
+
+	it('clears discoverSearch and discoverGenre and restores the 8-card default page when clicking Bookward home, and scopes decision genres per status tab', async () => {
+		const homeAndGenres = await session.evaluate<{
+			filteredTitles: string[];
+			afterHomeSearchValue: string;
+			afterHomeGenreValue: string;
+			afterHomeTitlesCount: number;
+			allTabGenres: string[];
+			maybeLaterGenres: string[];
+			rejectedGenres: string[];
+		}>(`(async () => {
+			const h = window.__harness;
+			h.clearLogs();
+			const overviewBooks = Array.from({ length: 12 }, (_, idx) =>
+				h.makeBook({ id: 700 + idx, title: 'Default Pick ' + (idx + 1), genres: ['Fantasy'] }),
+			);
+			h.mountScenario('/', {
+				books: overviewBooks,
+				recommendations_has_more: true,
+				decisions: [
+					h.makeBook({ id: 801, status: 'maybe_later', title: 'Deferred Fantasy', genres: ['Fantasy'] }),
+					h.makeBook({ id: 802, status: 'rejected', title: 'Passed History', genres: ['History'] }),
+				],
+				decision_genres_by_status: {
+					all: ['Fantasy', 'History', 'Science Fiction'],
+					maybe_later: ['Fantasy', 'Science Fiction'],
+					rejected: ['History'],
+				},
+			});
+
+			const resolveFiltered = h.enqueueDeferredFetch();
+			h.typeSearch('Search recommendations', 'nebula');
+			h.selectGenre('for books', 'Mystery');
+			await new Promise((r) => setTimeout(r, 210));
+			resolveFiltered({
+				items: [h.makeBook({ id: 799, title: 'Nebula Mystery', genres: ['Mystery'] })],
+				has_more: false,
+				recommendation_run_id: 'run-home1234',
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			const filteredTitles = h.visibleCardTitles();
+
+			// Click Bookward home link -> invokes onHomeClick -> goHome -> resets discoverSearch, discoverGenre, and 8-card page
+			const homeLink = document.querySelector('a[aria-label="Bookward home"]');
+			homeLink.click();
+			await new Promise((r) => setTimeout(r, 20));
+
+			const searchInput = document.querySelector('input[aria-label="Search recommendations"]');
+			const genreSelect = document.querySelector('[data-view="recommendations"] select');
+			const afterHomeSearchValue = searchInput.value;
+			const afterHomeGenreValue = genreSelect.value;
+			const afterHomeTitlesCount = h.visibleCardTitles().length;
+
+			// Navigate to History and check genre options across All, Maybe later, and Passed
+			const historyBtn = [...document.querySelectorAll('nav[aria-label="Primary navigation"] button')].find((b) =>
+				b.textContent.includes('History'),
+			);
+			historyBtn.click();
+			await new Promise((r) => setTimeout(r, 20));
+			const allTabGenres = h.genreOptions();
+
+			const resolveMaybeLater = h.enqueueDeferredFetch();
+			const maybeLaterBtn = [...document.querySelectorAll('section[aria-label="History filters"] button')].find((b) =>
+				b.textContent.trim() === 'Maybe later',
+			);
+			maybeLaterBtn.click();
+			resolveMaybeLater({
+				items: [h.makeBook({ id: 801, status: 'maybe_later', title: 'Deferred Fantasy', genres: ['Fantasy'] })],
+				has_more: false,
+				recommendation_run_id: '',
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			const maybeLaterGenres = h.genreOptions();
+
+			const resolveRejected = h.enqueueDeferredFetch();
+			const rejectedBtn = [...document.querySelectorAll('section[aria-label="History filters"] button')].find((b) =>
+				b.textContent.trim() === 'Passed',
+			);
+			rejectedBtn.click();
+			resolveRejected({
+				items: [h.makeBook({ id: 802, status: 'rejected', title: 'Passed History', genres: ['History'] })],
+				has_more: false,
+				recommendation_run_id: '',
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			const rejectedGenres = h.genreOptions();
+
+			return {
+				filteredTitles,
+				afterHomeSearchValue,
+				afterHomeGenreValue,
+				afterHomeTitlesCount,
+				allTabGenres,
+				maybeLaterGenres,
+				rejectedGenres,
+			};
+		})()`);
+
+		expect(homeAndGenres.filteredTitles).toEqual(['Nebula Mystery']);
+		expect(homeAndGenres.afterHomeSearchValue).toBe('');
+		expect(homeAndGenres.afterHomeGenreValue).toBe('');
+		expect(homeAndGenres.afterHomeTitlesCount).toBe(8);
+		expect(homeAndGenres.allTabGenres).toEqual([
+			'All genres',
+			'Fantasy',
+			'History',
+			'Science Fiction',
+		]);
+		expect(homeAndGenres.maybeLaterGenres).toEqual([
+			'All genres',
+			'Fantasy',
+			'Science Fiction',
+		]);
+		expect(homeAndGenres.rejectedGenres).toEqual(['All genres', 'History']);
+	});
+});

@@ -137,6 +137,8 @@ def create_recommendation_run(
     if session_id:
         _validate_identifier(session_id, "session identifier")
     items = list(recommendations)
+    if not items:
+        return ""
     run_id = str(uuid.uuid4())
     metadata = {"status": status or "all"}
     if limit is not None:

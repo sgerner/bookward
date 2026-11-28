@@ -8,6 +8,7 @@ import {
   isPayloadTooLarge,
 } from "#lib/server/engine.js";
 import { toPageBook } from "#lib/server/recommendations.js";
+import { readUrlViewState } from "#lib/page-state.js";
 import { z } from "zod";
 
 type SourceFilters = {
@@ -96,6 +97,11 @@ type Overview = {
   decisions?: Overview["recommendations"];
   decisions_has_more?: boolean;
   decision_genres?: string[];
+  decision_genres_by_status?: {
+    all?: string[];
+    maybe_later?: string[];
+    rejected?: string[];
+  };
   history: Array<{
     id: number;
     title: string;
@@ -228,6 +234,22 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   const overviewRequest = engine<Overview>(
     "/api/overview?recommendation_limit=24&decision_limit=24",
   );
+  const initialUrlState = readUrlViewState(url);
+  const initialDecisionStatus: "maybe_later" | "rejected" | null =
+    initialUrlState.view === "decisions" &&
+    (initialUrlState.decisionFilter === "maybe_later" ||
+      initialUrlState.decisionFilter === "rejected")
+      ? initialUrlState.decisionFilter
+      : null;
+  const decisionSliceRequest = initialDecisionStatus
+    ? engine<{
+        items?: Overview["recommendations"];
+        has_more?: boolean;
+        recommendation_run_id?: string;
+      }>(
+        `/api/recommendations/page?status=${initialDecisionStatus}&limit=24&offset=0`,
+      ).catch(() => null)
+    : Promise.resolve(null);
   const backupStatusRequest = engine<BackupStatus>("/api/backups")
     .then((status) => ({ ...fallbackBackupStatus, ...status }))
     .catch(() => fallbackBackupStatus);
@@ -250,9 +272,10 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   } catch {
     throw httpError(503, "Bookward's recommendation engine is unavailable.");
   }
-  const [backupStatus, rawCatalogQuality] = await Promise.all([
+  const [backupStatus, rawCatalogQuality, rawDecisionSlice] = await Promise.all([
     backupStatusRequest,
     catalogQualityRequest,
+    decisionSliceRequest,
   ]);
   const catalogQuality = normalizeCatalogQuality(rawCatalogQuality);
   const builtIn = overview.sources.find((source) => source.is_default);
@@ -296,6 +319,47 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   const decisionGenres = Array.isArray(overview.decision_genres)
     ? distinctGenres([{ genres: overview.decision_genres }])
     : distinctGenres(decisions);
+  const decisionGenresByStatus = overview.decision_genres_by_status
+    ? {
+        all: Array.isArray(overview.decision_genres_by_status.all)
+          ? distinctGenres([{ genres: overview.decision_genres_by_status.all }])
+          : decisionGenres,
+        maybe_later: Array.isArray(overview.decision_genres_by_status.maybe_later)
+          ? distinctGenres([
+              { genres: overview.decision_genres_by_status.maybe_later },
+            ])
+          : distinctGenres(
+              decisions.filter((book) => book.status === "maybe_later"),
+            ),
+        rejected: Array.isArray(overview.decision_genres_by_status.rejected)
+          ? distinctGenres([
+              { genres: overview.decision_genres_by_status.rejected },
+            ])
+          : distinctGenres(
+              decisions.filter((book) => book.status === "rejected"),
+            ),
+      }
+    : {
+        all: decisionGenres,
+        maybe_later: distinctGenres(
+          decisions.filter((book) => book.status === "maybe_later"),
+        ),
+        rejected: distinctGenres(
+          decisions.filter((book) => book.status === "rejected"),
+        ),
+      };
+  const decisionSlice =
+    initialDecisionStatus &&
+    rawDecisionSlice &&
+    Array.isArray(rawDecisionSlice.items)
+      ? {
+          status: initialDecisionStatus,
+          items: rawDecisionSlice.items.map((book) =>
+            toPageBook({ ...book, recommendation_run_id: "" }),
+          ),
+          has_more: rawDecisionSlice.has_more === true,
+        }
+      : null;
   return {
     user: locals.user,
     recommendation_run_id: runId,
@@ -305,6 +369,8 @@ export const load: PageServerLoad = async ({ url, locals }) => {
     decisions,
     decisions_has_more: overview.decisions_has_more === true,
     decision_genres: decisionGenres,
+    decision_genres_by_status: decisionGenresByStatus,
+    decision_slice: decisionSlice,
     history: overview.history,
     readCount: overview.counts?.reads ?? overview.history.length,
     backupStatus,

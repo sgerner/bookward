@@ -426,4 +426,53 @@ describe("status message formatters", () => {
       }),
     ).toBe("No ebook results found. Try a title, author, or a shorter search.");
   });
+
+  it("suppresses zero-match recommendation and decision announcements when deeper server pages remain", () => {
+    expect(
+      formatRecommendationStatus({
+        view: "discover",
+        visibleCount: 0,
+        matchedCount: 0,
+        shortlistTotalCount: 0,
+        totalDecisionCount: 0,
+        hasActiveFilter: true,
+        decisionFilter: "all",
+        digestVisible: false,
+        discoverHasMore: true,
+        loading: false,
+      }),
+    ).toBe("");
+
+    expect(
+      formatRecommendationStatus({
+        view: "decisions",
+        visibleCount: 0,
+        matchedCount: 0,
+        shortlistTotalCount: 0,
+        totalDecisionCount: 0,
+        hasActiveFilter: false,
+        decisionFilter: "maybe_later",
+        digestVisible: false,
+        discoverHasMore: false,
+        decisionsHasMore: true,
+        loading: false,
+      }),
+    ).toBe("");
+
+    expect(
+      formatRecommendationStatus({
+        view: "decisions",
+        visibleCount: 0,
+        matchedCount: 0,
+        shortlistTotalCount: 0,
+        totalDecisionCount: 0,
+        hasActiveFilter: false,
+        decisionFilter: "maybe_later",
+        digestVisible: false,
+        discoverHasMore: false,
+        decisionsHasMore: false,
+        loading: false,
+      }),
+    ).toBe("No deferred books.");
+  });
 });

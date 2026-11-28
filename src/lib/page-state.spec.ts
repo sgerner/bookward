@@ -744,4 +744,57 @@ describe("batched reading-history score buffering and sorting", () => {
       sortReadingHistory(items, "score_high", true).map((item) => item.id),
     ).toEqual([12, 11, 10, 13]);
   });
+
+  it("clears Discover search and genre filters via onResetDiscoverFilters when goHome is invoked", () => {
+    let state: UrlViewState = {
+      view: "decisions",
+      decisionFilter: "maybe_later",
+      digestMode: false,
+    };
+    let currentUrl = new URL("http://bookward.test/?view=decisions&filter=maybe_later");
+    let discoverSearch = "quasar";
+    let discoverGenre = "Space Opera";
+    let discoverVisibleCount = 16;
+    let resetCalls = 0;
+
+    const controller = createUrlNavigationController({
+      getState: () => state,
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => currentUrl,
+      pushUrl: (nextUrl) => {
+        currentUrl = nextUrl;
+      },
+      onResetDiscoverFilters: () => {
+        resetCalls += 1;
+        discoverSearch = "";
+        discoverGenre = "";
+        discoverVisibleCount = 8;
+      },
+    });
+
+    controller.goHome();
+    expect(state).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+    });
+    expect(currentUrl.pathname + currentUrl.search).toBe("/");
+    expect(resetCalls).toBe(1);
+    expect(discoverSearch).toBe("");
+    expect(discoverGenre).toBe("");
+    expect(discoverVisibleCount).toBe(8);
+
+    // Invoking goHome while already on "/" also resets active client Discover filters.
+    discoverSearch = "piranesi";
+    discoverGenre = "Fantasy";
+    discoverVisibleCount = 24;
+    controller.goHome();
+    expect(resetCalls).toBe(2);
+    expect(discoverSearch).toBe("");
+    expect(discoverGenre).toBe("");
+    expect(discoverVisibleCount).toBe(8);
+  });
 });

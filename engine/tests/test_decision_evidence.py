@@ -1644,20 +1644,27 @@ def test_tracked_recommendations_skips_llm_settings_lookup_when_recommended_empt
         empty_recommended, empty_run = tracked_recommendations(
             status="recommended", limit=10, offset=0, connection=con
         )
+        overview_items, overview_run = tracked_recommendations(
+            status=None, limit=10, offset=0, connection=con
+        )
         saved_items, saved_run = tracked_recommendations(
             status="saved", limit=10, offset=0, connection=con
         )
         empty_evidence = load_decision_evidence(con, empty_run)
+        overview_evidence = load_decision_evidence(con, overview_run)
 
     assert empty_recommended == []
-    assert empty_run is not None
-    assert empty_evidence["capture_status"] == "complete"
+    assert empty_run == ""
+    assert empty_evidence is None
+    assert [item["id"] for item in overview_items] == [saved["id"]]
+    assert overview_run != ""
+    assert overview_evidence["capture_status"] == "complete"
     assert (
-        empty_evidence["decision"]["stage_inputs"]["llm_rerank"]["settings"]["enabled"]
+        overview_evidence["decision"]["stage_inputs"]["llm_rerank"]["settings"]["enabled"]
         is False
     )
     assert [item["id"] for item in saved_items] == [saved["id"]]
-    assert saved_run is not None
+    assert saved_run == ""
 
 
 def test_llm_rerank_precedes_discovery_slate_diversification_in_replay(

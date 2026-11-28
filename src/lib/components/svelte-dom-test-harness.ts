@@ -48,7 +48,10 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 		export async function goto() {}
 	`,
 	'$app/forms': `
-		export function enhance() {
+		export function enhance(formElement, submitFn) {
+			if (typeof globalThis.__bookwardEnhance === 'function') {
+				return globalThis.__bookwardEnhance(formElement, submitFn);
+			}
 			return { destroy() {} };
 		}
 		export async function applyAction() {}

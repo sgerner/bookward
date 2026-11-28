@@ -230,6 +230,7 @@ export type UrlNavigationControllerOptions = {
   pushUrl: (url: URL) => void;
   scrollToTop?: () => void;
   onViewEvaluated?: (view: View) => void;
+  onResetDiscoverFilters?: () => void;
   onResetDecisionPagination?: () => void;
   onClearDecisionsError?: () => void;
   onExitDigestMode?: () => void;
@@ -346,6 +347,7 @@ export function createUrlNavigationController(
         decisionFilter: "all",
         digestMode: false,
       });
+      options.onResetDiscoverFilters?.();
       if (current.digestMode) {
         options.onExitDigestMode?.();
       }

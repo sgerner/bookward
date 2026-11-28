@@ -9,7 +9,13 @@ from auth_helpers import authenticated_headers
 from afterword_engine import profiles
 from afterword_engine.config import settings
 from afterword_engine.database import initialize, normalize_key, row, transaction
-from afterword_engine.main import api_recommendations, app, recommendations
+from afterword_engine.main import (
+    api_recommendations,
+    api_recommendations_page,
+    app,
+    recommendations,
+    recommendations_page,
+)
 from afterword_engine.secrets import seal
 
 
@@ -194,11 +200,13 @@ def test_filtered_recommendations_skip_llm_reranker_and_full_slate_evidence(
         assert latest_unfiltered["capture_status"] == "complete"
         assert latest_unfiltered["payload_bytes"] > 0
 
+        target_title = unfiltered.json()[0]["title"]
         filtered = client.get(
             "/api/recommendations",
-            params={"status": "recommended", "limit": 4, "search": "piranesi"},
+            params={"status": "recommended", "limit": 4, "search": target_title[:8]},
         )
         assert filtered.status_code == 200
+        assert len(filtered.json()) >= 1
         assert rerank_calls == 1  # External LLM reranker was NOT called for filtered query
 
         latest_filtered = row(
@@ -211,6 +219,16 @@ def test_filtered_recommendations_skip_llm_reranker_and_full_slate_evidence(
         assert latest_filtered["reason"] == "filtered_query"
         assert latest_filtered["vector_count"] == 0
         assert latest_filtered["payload_bytes"] < latest_unfiltered["payload_bytes"]
+
+        runs_before_empty = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
+        empty_filtered = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 4, "search": "piranesi"},
+        )
+        assert empty_filtered.status_code == 200
+        assert empty_filtered.json() == []
+        assert "x-bookward-recommendation-run" not in empty_filtered.headers
+        assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_before_empty
 
 
 def test_v1_recommendations_token_and_direct_python_call_compatibility(database):
@@ -386,6 +404,11 @@ def test_decision_archive_orders_newest_active_decision_first_and_filters_by_sta
             "Epic Fantasy",
             "Solarpunk",
         ]
+        assert overview["decision_genres_by_status"] == {
+            "all": ["Cyberpunk", "Epic Fantasy", "Solarpunk"],
+            "maybe_later": ["Cyberpunk"],
+            "rejected": ["Epic Fantasy", "Solarpunk"],
+        }
 
         all_decisions = client.get(
             "/api/recommendations", params={"status": "decisions", "limit": 10}
@@ -420,3 +443,232 @@ def test_decision_archive_orders_newest_active_decision_first_and_filters_by_sta
             params={"status": "decisions", "search": "gamma writer", "limit": 10},
         ).json()
         assert [item["id"] for item in searched_decisions] == [low_score_id]
+
+
+def test_recommendations_page_envelope_logs_exact_impressions_and_skips_empty_runs(
+    database,
+):
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        deferred_ids: list[int] = []
+        rejected_ids: list[int] = []
+        for idx in range(1, 21):
+            _seed_candidate(
+                con,
+                title=f"Space Opera Volume {idx:02d}",
+                author=f"Space Author {idx:02d}",
+                score=float(100 - idx),
+                genres=["Space Opera"],
+            )
+        for idx in range(1, 7):
+            deferred_ids.append(
+                _seed_candidate(
+                    con,
+                    title=f"Deferred Xenolinguistics {idx:02d}",
+                    author=f"Deferred Author {idx:02d}",
+                    score=float(80 - idx),
+                    genres=["Xenolinguistics"],
+                )
+            )
+        for idx in range(1, 25):
+            rejected_ids.append(
+                _seed_candidate(
+                    con,
+                    title=f"Passed Noir {idx:02d}",
+                    author=f"Noir Author {idx:02d}",
+                    score=float(70 - idx),
+                    genres=["Noir"],
+                )
+            )
+
+    direct_page = recommendations_page(Response(), status="recommended", limit=8, offset=0)
+    assert len(direct_page["items"]) == 8
+    assert direct_page["has_more"] is True
+    assert direct_page["recommendation_run_id"] != ""
+    direct_v1_page = api_recommendations_page(Response(), status="recommended", limit=8, offset=0)
+    assert len(direct_v1_page["items"]) == 8
+    assert direct_v1_page["has_more"] is True
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        for cid in deferred_ids:
+            assert (
+                client.post(
+                    f"/api/recommendations/{cid}/feedback",
+                    json={"action": "maybe_later"},
+                ).status_code
+                == 200
+            )
+        for cid in rejected_ids:
+            assert (
+                client.post(
+                    f"/api/recommendations/{cid}/feedback",
+                    json={"action": "reject"},
+                ).status_code
+                == 200
+            )
+
+        overview = client.get(
+            "/api/overview", params={"recommendation_limit": 24, "decision_limit": 24}
+        ).json()
+        # Overview stays bounded to 24 combined decisions (all 24 newest are rejected),
+        # while exposing status-scoped genres across the entire decision archive.
+        assert len(overview["decisions"]) == 24
+        assert all(item["status"] == "rejected" for item in overview["decisions"])
+        assert overview["decisions_has_more"] is True
+        assert overview["decision_genres_by_status"] == {
+            "all": ["Noir", "Xenolinguistics"],
+            "maybe_later": ["Xenolinguistics"],
+            "rejected": ["Noir"],
+        }
+
+        deferred_page = client.get(
+            "/api/recommendations/page",
+            params={"status": "maybe_later", "limit": 24, "offset": 0},
+        )
+        assert deferred_page.status_code == 200
+        deferred_payload = deferred_page.json()
+        assert len(deferred_payload["items"]) == 6
+        assert all(item["status"] == "maybe_later" for item in deferred_payload["items"])
+        assert deferred_payload["has_more"] is False
+        assert deferred_payload["recommendation_run_id"] == ""
+
+        runs_before = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
+        impressions_before = row("SELECT COUNT(*) count FROM recommendation_impressions")["count"]
+
+        page_one = client.get(
+            "/api/recommendations/page",
+            params={
+                "status": "recommended",
+                "limit": 8,
+                "offset": 0,
+                "genre": "Space Opera",
+            },
+        )
+        assert page_one.status_code == 200
+        page_one_payload = page_one.json()
+        run_one = page_one_payload["recommendation_run_id"]
+        assert run_one != ""
+        assert page_one.headers.get("x-bookward-recommendation-run") == run_one
+        assert len(page_one_payload["items"]) == 8
+        assert page_one_payload["has_more"] is True
+        assert all(item["recommendation_run_id"] == run_one for item in page_one_payload["items"])
+        assert (
+            row(
+                "SELECT candidate_count FROM recommendation_runs WHERE id=?",
+                (run_one,),
+            )["candidate_count"]
+            == 8
+        )
+        assert (
+            row(
+                "SELECT COUNT(*) count FROM recommendation_impressions WHERE run_id=?",
+                (run_one,),
+            )["count"]
+            == 8
+        )
+        assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_before + 1
+        assert (
+            row("SELECT COUNT(*) count FROM recommendation_impressions")["count"]
+            == impressions_before + 8
+        )
+
+        page_two = client.get(
+            "/api/recommendations/page",
+            params={
+                "status": "recommended",
+                "limit": 8,
+                "offset": 8,
+                "genre": "Space Opera",
+            },
+        ).json()
+        assert len(page_two["items"]) == 8
+        assert page_two["has_more"] is True
+
+        page_three = client.get(
+            "/api/recommendations/page",
+            params={
+                "status": "recommended",
+                "limit": 8,
+                "offset": 16,
+                "genre": "Space Opera",
+            },
+        ).json()
+        assert len(page_three["items"]) == 4
+        assert page_three["has_more"] is False
+        assert (
+            row(
+                "SELECT COUNT(*) count FROM recommendation_impressions WHERE run_id=?",
+                (page_three["recommendation_run_id"],),
+            )["count"]
+            == 4
+        )
+
+        runs_after_three = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
+        impressions_after_three = row("SELECT COUNT(*) count FROM recommendation_impressions")["count"]
+
+        exhausted = client.get(
+            "/api/recommendations/page",
+            params={
+                "status": "recommended",
+                "limit": 8,
+                "offset": 24,
+                "genre": "Space Opera",
+            },
+        )
+        assert exhausted.status_code == 200
+        assert exhausted.json() == {
+            "items": [],
+            "has_more": False,
+            "recommendation_run_id": "",
+        }
+        assert "x-bookward-recommendation-run" not in exhausted.headers
+
+        zero_match = client.get(
+            "/api/recommendations/page",
+            params={
+                "status": "recommended",
+                "limit": 8,
+                "offset": 0,
+                "search": "unmatched-quasar-token",
+            },
+        )
+        assert zero_match.status_code == 200
+        assert zero_match.json() == {
+            "items": [],
+            "has_more": False,
+            "recommendation_run_id": "",
+        }
+        assert "x-bookward-recommendation-run" not in zero_match.headers
+        assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_after_three
+        assert (
+            row("SELECT COUNT(*) count FROM recommendation_impressions")["count"]
+            == impressions_after_three
+        )
+
+        # Flat list contracts remain intact on /api/recommendations and /api/v1/recommendations.
+        flat_res = client.get(
+            "/api/recommendations", params={"status": "recommended", "limit": 8}
+        )
+        assert flat_res.status_code == 200
+        assert isinstance(flat_res.json(), list)
+        assert len(flat_res.json()) == 8
+
+        token = client.post(
+            "/api/settings/api-tokens", json={"name": "Pagination Reader"}
+        ).json()["token"]
+        v1_flat = client.get(
+            "/api/v1/recommendations",
+            params={"status": "recommended", "limit": 8},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert v1_flat.status_code == 200
+        assert isinstance(v1_flat.json(), list)
+        v1_page = client.get(
+            "/api/v1/recommendations/page",
+            params={"status": "recommended", "limit": 8},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert v1_page.status_code == 200
+        assert len(v1_page.json()["items"]) == 8
+        assert v1_page.json()["has_more"] is True
