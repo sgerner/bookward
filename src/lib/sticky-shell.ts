@@ -170,11 +170,86 @@ function measuredHeight(element: HTMLElement | null): number {
 	return Number.isFinite(rectHeight) && rectHeight > 0 ? rectHeight : 0;
 }
 
+function isLeavingToastChild(element: Element): boolean {
+	if (element.hasAttribute('inert')) return true;
+	if (element.children && element.children.length > 0) {
+		return Array.from(element.children).every((grand) => grand.hasAttribute('inert'));
+	}
+	return false;
+}
+
+function measuredToastHeight(toastStackEl: HTMLElement | null): number {
+	if (!isElementRendered(toastStackEl)) return 0;
+	if (
+		!toastStackEl.hasAttribute('inert') &&
+		typeof toastStackEl.querySelector === 'function' &&
+		toastStackEl.children &&
+		toastStackEl.children.length > 0 &&
+		toastStackEl.querySelector('[inert]')
+	) {
+		const activeChildren = Array.from(toastStackEl.children).filter(
+			(child): child is HTMLElement => !isLeavingToastChild(child),
+		);
+		if (activeChildren.length === 0) return 0;
+		const stackStyle =
+			typeof getComputedStyle === 'function' ? getComputedStyle(toastStackEl) : null;
+		const gapPx = stackStyle ? parseFloat(stackStyle.rowGap || stackStyle.gap || '0') || 0 : 0;
+		let total = 0;
+		for (const child of activeChildren) {
+			if (typeof child.querySelector === 'function' && child.querySelector(':scope > [inert]')) {
+				const liveInner = Array.from(child.children).filter(
+					(grand): grand is HTMLElement => !grand.hasAttribute('inert'),
+				);
+				if (liveInner.length > 0) {
+					total += Math.max(...liveInner.map((el) => measuredHeight(el)));
+					continue;
+				}
+			}
+			total += measuredHeight(child);
+		}
+		return total + gapPx * Math.max(0, activeChildren.length - 1);
+	}
+	return measuredHeight(toastStackEl);
+}
+
+function resolveFocusedMainElement(params: {
+	shellNode: HTMLElement;
+	headerEl: HTMLElement | null;
+	mobileNavEl: HTMLElement | null;
+	toastStackEl: HTMLElement | null;
+}): HTMLElement | null {
+	const { shellNode, headerEl, mobileNavEl, toastStackEl } = params;
+	const active = typeof document !== 'undefined' ? document.activeElement : null;
+	if (
+		!active ||
+		typeof active.getBoundingClientRect !== 'function' ||
+		!shellNode.contains(active) ||
+		headerEl?.contains(active) ||
+		mobileNavEl?.contains(active) ||
+		(toastStackEl && toastStackEl.contains(active))
+	) {
+		return null;
+	}
+	if (typeof active.closest === 'function') {
+		if (
+			active.closest('dialog[open]') ||
+			active.closest('[data-popover-root][data-popover-open="true"]')
+		) {
+			return null;
+		}
+	}
+
+	return active.classList?.contains?.('sr-only') && typeof active.closest === 'function'
+		? ((active.closest('label') as HTMLElement | null) ?? (active as HTMLElement))
+		: (active as HTMLElement);
+}
+
 function computeEffectiveToastTopPx(params: {
 	shellNode: HTMLElement;
 	headerEl: HTMLElement | null;
 	mobileNavEl: HTMLElement | null;
 	toastStackEl: HTMLElement | null;
+	toastHeight: number;
 	metrics: StickyShellMetrics;
 	viewportHeight: number;
 	mobileNavHeight: number;
@@ -184,37 +259,23 @@ function computeEffectiveToastTopPx(params: {
 		headerEl,
 		mobileNavEl,
 		toastStackEl,
+		toastHeight,
 		metrics,
 		viewportHeight,
 		mobileNavHeight,
 	} = params;
-	if (metrics.demoted || !isElementRendered(toastStackEl)) {
+	if (metrics.demoted || !isElementRendered(toastStackEl) || toastHeight <= 0) {
 		return metrics.toastTopPx;
 	}
-	const active = typeof document !== 'undefined' ? document.activeElement : null;
-	if (
-		!active ||
-		typeof active.getBoundingClientRect !== 'function' ||
-		!shellNode.contains(active) ||
-		headerEl?.contains(active) ||
-		mobileNavEl?.contains(active) ||
-		toastStackEl.contains(active)
-	) {
+	const visualActive = resolveFocusedMainElement({
+		shellNode,
+		headerEl,
+		mobileNavEl,
+		toastStackEl,
+	});
+	if (!visualActive) {
 		return metrics.toastTopPx;
 	}
-	if (typeof active.closest === 'function') {
-		if (
-			active.closest('dialog[open]') ||
-			active.closest('[data-popover-root][data-popover-open="true"]')
-		) {
-			return metrics.toastTopPx;
-		}
-	}
-
-	const visualActive =
-		active.classList?.contains?.('sr-only') && typeof active.closest === 'function'
-			? (active.closest('label') ?? active)
-			: active;
 
 	const activeRect = visualActive.getBoundingClientRect();
 	const toastRect = toastStackEl.getBoundingClientRect();
@@ -228,7 +289,7 @@ function computeEffectiveToastTopPx(params: {
 	}
 
 	const restingTop = metrics.toastTopPx;
-	const toastHeightPx = Math.ceil(toastRect.height);
+	const toastHeightPx = Math.ceil(toastHeight);
 	const restingBottom = restingTop + toastHeightPx;
 	const overlapsX =
 		Math.min(activeRect.right + 4, toastRect.right) >
@@ -300,6 +361,8 @@ export function stickyShell(node: HTMLElement, initialOptions: StickyShellOption
 	};
 
 	let observer: ResizeObserver | null = null;
+	let previousDemoted = false;
+	let previousScrollPaddingTopPx = 0;
 
 	const sync = () => {
 		const viewportHeight = window.innerHeight;
@@ -317,7 +380,7 @@ export function stickyShell(node: HTMLElement, initialOptions: StickyShellOption
 		const mobileNavHeight = measuredHeight(mobileNavEl);
 		const toastActive =
 			options.toastActive !== undefined ? options.toastActive : Boolean(toastStackEl);
-		const toastHeight = toastActive ? measuredHeight(toastStackEl) : 0;
+		const toastHeight = toastActive ? measuredToastHeight(toastStackEl) : 0;
 
 		if (
 			headerHeight === 0 &&
@@ -337,6 +400,8 @@ export function stickyShell(node: HTMLElement, initialOptions: StickyShellOption
 		});
 
 		if (metrics.demoted) {
+			previousDemoted = true;
+			previousScrollPaddingTopPx = 0;
 			node.setAttribute('data-sticky-demoted', 'true');
 			node.style.removeProperty(SHELL_TOAST_TOP_VAR);
 			node.style.setProperty(SHELL_SWITCH_SCROLL_MARGIN_VAR, '0px');
@@ -345,22 +410,29 @@ export function stickyShell(node: HTMLElement, initialOptions: StickyShellOption
 			return;
 		}
 
+		const shouldKeepFocusedMainClear =
+			previousDemoted || metrics.scrollPaddingTopPx > previousScrollPaddingTopPx;
+		const focusedMainEl = shouldKeepFocusedMainClear
+			? resolveFocusedMainElement({
+					shellNode: node,
+					headerEl,
+					mobileNavEl,
+					toastStackEl,
+				})
+			: null;
+		const beforeFocusRect = focusedMainEl ? focusedMainEl.getBoundingClientRect() : null;
+		const wasFocusOnScreen =
+			beforeFocusRect !== null &&
+			beforeFocusRect.width > 0 &&
+			beforeFocusRect.height > 0 &&
+			beforeFocusRect.bottom > 0 &&
+			beforeFocusRect.top < viewportHeight;
+
+		previousDemoted = false;
+		previousScrollPaddingTopPx = metrics.scrollPaddingTopPx;
 		node.removeAttribute('data-sticky-demoted');
 		node.style.setProperty(SHELL_SWITCH_SCROLL_MARGIN_VAR, '0px');
-		const effectiveToastTopPx = computeEffectiveToastTopPx({
-			shellNode: node,
-			headerEl,
-			mobileNavEl,
-			toastStackEl: toastActive ? toastStackEl : null,
-			metrics,
-			viewportHeight,
-			mobileNavHeight,
-		});
 
-		node.style.setProperty(
-			SHELL_TOAST_TOP_VAR,
-			`calc(${effectiveToastTopPx}px + env(safe-area-inset-top, 0px))`,
-		);
 		rootStyle.setProperty(
 			ROOT_SCROLL_PADDING_TOP_VAR,
 			metrics.scrollPaddingTopPx > 0
@@ -370,6 +442,38 @@ export function stickyShell(node: HTMLElement, initialOptions: StickyShellOption
 		rootStyle.setProperty(
 			ROOT_SCROLL_PADDING_BOTTOM_VAR,
 			metrics.scrollPaddingBottomPx > 0 ? `${metrics.scrollPaddingBottomPx}px` : '0px',
+		);
+
+		if (
+			wasFocusOnScreen &&
+			focusedMainEl &&
+			typeof window.scrollBy === 'function' &&
+			(window.scrollY ?? 0) > 0
+		) {
+			const afterFocusRect = focusedMainEl.getBoundingClientRect();
+			const topObstructionPx =
+				toastActive && toastHeight > 0
+					? metrics.toastTopPx + Math.ceil(toastHeight)
+					: Math.ceil(headerHeight);
+			if (afterFocusRect.height > 0 && afterFocusRect.top < topObstructionPx) {
+				window.scrollBy(0, Math.floor(afterFocusRect.top - metrics.scrollPaddingTopPx));
+			}
+		}
+
+		const effectiveToastTopPx = computeEffectiveToastTopPx({
+			shellNode: node,
+			headerEl,
+			mobileNavEl,
+			toastStackEl: toastActive ? toastStackEl : null,
+			toastHeight,
+			metrics,
+			viewportHeight,
+			mobileNavHeight,
+		});
+
+		node.style.setProperty(
+			SHELL_TOAST_TOP_VAR,
+			`calc(${effectiveToastTopPx}px + env(safe-area-inset-top, 0px))`,
 		);
 	};
 

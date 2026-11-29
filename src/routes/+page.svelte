@@ -3287,72 +3287,76 @@
           class="pointer-events-none fixed inset-x-0 z-50 flex flex-col items-end gap-3 px-4 sm:inset-x-auto sm:right-5 sm:w-[min(26rem,calc(100vw-2.5rem))] sm:px-0"
         >
           {#if undoBanner}
-            {#key undoBanner.key}
-              <div
-                in:fly={{ x: 24, y: -8, duration: motionDuration(240) }}
-                out:fly={{ x: 16, duration: motionDuration(170) }}
-                class="pointer-events-auto relative w-full max-w-md overflow-hidden rounded-2xl border border-success-500/25 bg-surface-50-950/90 p-4 text-sm shadow-2xl shadow-primary-500/10 backdrop-blur-xl"
-                role="group"
-                aria-label="Decision undo notification"
-              >
-                <span
-                  aria-hidden="true"
-                  class="absolute inset-y-0 left-0 w-1 bg-success-500"
-                ></span>
-                <div class="flex items-start gap-3 pl-1">
+            <div
+              class="pointer-events-auto grid w-full max-w-md"
+              role="group"
+              aria-label="Decision undo notification"
+            >
+              {#key undoBanner.key}
+                <div
+                  in:fly={{ x: 24, y: -8, duration: motionDuration(240) }}
+                  out:fly={{ x: 16, duration: motionDuration(170) }}
+                  class="col-start-1 row-start-1 relative w-full overflow-hidden rounded-2xl border border-success-500/25 bg-surface-50-950/90 p-4 text-sm shadow-2xl shadow-primary-500/10 backdrop-blur-xl"
+                >
                   <span
-                    class="mt-0.5 grid size-9 shrink-0 place-items-center rounded-xl preset-tonal-success"
                     aria-hidden="true"
-                  >
-                    <Check size={18} />
-                  </span>
-                  <div class="min-w-0 flex-1">
-                    <p
-                      class="mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] text-success-600-400"
+                    class="absolute inset-y-0 left-0 w-1 bg-success-500"
+                  ></span>
+                  <div class="flex items-start gap-3 pl-1">
+                    <span
+                      class="mt-0.5 grid size-9 shrink-0 place-items-center rounded-xl preset-tonal-success"
+                      aria-hidden="true"
                     >
-                      All set
-                    </p>
-                    <p class="leading-relaxed text-surface-900-100">
-                      {undoBanner.message}
-                    </p>
-                    <form
-                      method="POST"
-                      action="?/undoDecision"
-                      class="mt-3"
-                      use:enhance={submitUndoDecision(undoBanner.key)}
-                    >
-                      <ProfileField profileId={data.user?.profile_id} />
-                      {#each undoBanner.decisions as item (`${item.id}-${item.decision_id}`)}
-                        <input type="hidden" name="id" value={item.id} />
-                        <input type="hidden" name="decision_id" value={item.decision_id} />
-                      {/each}
-                      <button
-                        type="submit"
-                        class="btn btn-sm min-h-9 preset-tonal-primary"
-                        disabled={isPending(undoBanner.key)}
-                        aria-busy={isPending(undoBanner.key)}
-                        aria-label={`Undo ${undoBanner.undo_label ?? "this decision"}`}
+                      <Check size={18} />
+                    </span>
+                    <div class="min-w-0 flex-1">
+                      <p
+                        class="mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] text-success-600-400"
                       >
-                        {#if isPending(undoBanner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<History size={14} />{/if}
-                        Undo
-                      </button>
-                    </form>
+                        All set
+                      </p>
+                      <p class="leading-relaxed text-surface-900-100">
+                        {undoBanner.message}
+                      </p>
+                      <form
+                        method="POST"
+                        action="?/undoDecision"
+                        class="mt-3"
+                        use:enhance={submitUndoDecision(undoBanner.key)}
+                      >
+                        <ProfileField profileId={data.user?.profile_id} />
+                        {#each undoBanner.decisions as item (`${item.id}-${item.decision_id}`)}
+                          <input type="hidden" name="id" value={item.id} />
+                          <input type="hidden" name="decision_id" value={item.decision_id} />
+                        {/each}
+                        <button
+                          type="submit"
+                          class="btn btn-sm min-h-9 preset-tonal-primary"
+                          disabled={isPending(undoBanner.key)}
+                          aria-busy={isPending(undoBanner.key)}
+                          aria-label={`Undo ${undoBanner.undo_label ?? "this decision"}`}
+                        >
+                          {#if isPending(undoBanner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<History size={14} />{/if}
+                          Undo
+                        </button>
+                      </form>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn btn-icon btn-sm min-h-8 min-w-8 shrink-0 preset-tonal-surface"
+                      aria-label="Dismiss undo notification"
+                      onclick={() => notifications.dismissUndo()}
+                    >
+                      <X size={15} />
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    class="btn btn-icon btn-sm min-h-8 min-w-8 shrink-0 preset-tonal-surface"
-                    aria-label="Dismiss undo notification"
-                    onclick={() => notifications.dismissUndo()}
-                  >
-                    <X size={15} />
-                  </button>
                 </div>
-              </div>
-            {/key}
+              {/key}
+            </div>
           {/if}
           {#if transientNotice}
             <div
-              class="pointer-events-auto w-full max-w-md"
+              class="pointer-events-auto grid w-full max-w-md"
               role="group"
               aria-label={formIsError ? "Action error notification" : "Action success notification"}
               onpointerenter={() => notifications.setPointerInside(true)}
@@ -3364,7 +3368,7 @@
                 <div
                   in:fly={{ x: 24, y: -8, duration: motionDuration(240) }}
                   out:fly={{ x: 16, duration: motionDuration(170) }}
-                  class={`relative w-full overflow-hidden rounded-2xl border bg-surface-50-950/90 p-4 text-sm shadow-2xl shadow-primary-500/10 backdrop-blur-xl ${formIsError ? "border-error-500/25" : "border-success-500/25"}`}
+                  class={`col-start-1 row-start-1 relative w-full overflow-hidden rounded-2xl border bg-surface-50-950/90 p-4 text-sm shadow-2xl shadow-primary-500/10 backdrop-blur-xl ${formIsError ? "border-error-500/25" : "border-success-500/25"}`}
                 >
                   <span
                     aria-hidden="true"

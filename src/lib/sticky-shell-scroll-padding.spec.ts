@@ -398,4 +398,171 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
     expect(rootStyle.getPropertyValue(ROOT_SCROLL_PADDING_TOP_VAR)).toBe("");
     expect(rootStyle.getPropertyValue(ROOT_SCROLL_PADDING_BOTTOM_VAR)).toBe("");
   });
+
+  it("ignores leaving [inert] toast cards during out:fly transitions and keeps focused <main> controls clear on undemotion", () => {
+    const makeBox = (top: number, left: number, width: number, height: number) => ({
+      top,
+      left,
+      width,
+      height,
+      right: left + width,
+      bottom: top + height,
+    });
+    const makeStyle = () => {
+      const store = new Map<string, string>();
+      return {
+        display: "block",
+        visibility: "visible",
+        rowGap: "12px",
+        gap: "12px",
+        setProperty: (key: string, val: string) => store.set(key, val),
+        removeProperty: (key: string) => store.delete(key),
+        getPropertyValue: (key: string) => store.get(key) ?? "",
+      };
+    };
+
+    const rootStyle = makeStyle();
+    const attrs = new Map<string, string>();
+    let headerRect = makeBox(0, 0, 1280, 337);
+    let navRect = makeBox(0, 0, 0, 0);
+    let scrollY = 1378;
+    let focusTop = 666;
+    const scrollDeltas: number[] = [];
+
+    const leavingCard = {
+      hasAttribute: (attr: string) => attr === "inert",
+      children: [],
+      getBoundingClientRect: () => makeBox(349, 760, 480, 195),
+    } as unknown as HTMLElement;
+    const activeCard = {
+      hasAttribute: () => false,
+      children: [],
+      querySelector: () => null,
+      getBoundingClientRect: () => makeBox(556, 760, 480, 195),
+    } as unknown as HTMLElement;
+
+    let toastChildren: HTMLElement[] = [leavingCard, activeCard];
+    let stackedToastHeight = 389;
+
+    const toastEl = {
+      hasAttribute: () => false,
+      children: {
+        get length() {
+          return toastChildren.length;
+        },
+        [Symbol.iterator]: () => toastChildren[Symbol.iterator](),
+      },
+      contains: () => false,
+      querySelector: (sel: string) => (sel === "[inert]" ? toastChildren.find((c) => c.hasAttribute("inert")) ?? null : null),
+      getBoundingClientRect: () => makeBox(349, 760, 480, stackedToastHeight),
+    } as unknown as HTMLElement;
+
+    const focusBtn = {
+      getBoundingClientRect: () => makeBox(focusTop, 120, 160, 80),
+      closest: () => null,
+    } as unknown as HTMLElement;
+
+    let activeEl: unknown = null;
+    const headerEl = {
+      hasAttribute: () => false,
+      contains: () => false,
+      getBoundingClientRect: () => headerRect,
+    } as unknown as HTMLElement;
+    const navEl = {
+      hasAttribute: () => false,
+      contains: () => false,
+      getBoundingClientRect: () => navRect,
+    } as unknown as HTMLElement;
+
+    const shellNode = {
+      style: makeStyle(),
+      setAttribute: (name: string, val: string) => {
+        attrs.set(name, val);
+      },
+      removeAttribute: (name: string) => {
+        const wasDemoted = attrs.get("data-sticky-demoted") === "true";
+        attrs.delete(name);
+        if (name === "data-sticky-demoted" && wasDemoted) {
+          // Removing static toast from flow shifts <main> controls upward.
+          focusTop -= 389;
+        }
+      },
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+      contains: (el: unknown) => el === focusBtn || el === toastEl,
+      querySelector: (selector: string) => {
+        if (selector === ":scope > header") return headerEl;
+        if (selector === ':scope > nav[aria-label="Mobile navigation"]') return navEl;
+        if (selector === "[data-sticky-toast-stack]") return toastEl;
+        return null;
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    } as unknown as HTMLElement;
+
+    vi.stubGlobal("window", {
+      innerHeight: 800,
+      get scrollY() {
+        return scrollY;
+      },
+      scrollBy: (_x: number, dy: number) => {
+        scrollDeltas.push(dy);
+        scrollY = Math.max(0, scrollY + dy);
+        focusTop -= dy;
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    vi.stubGlobal("document", {
+      documentElement: { style: rootStyle },
+      get activeElement() {
+        return activeEl;
+      },
+    });
+    vi.stubGlobal("getComputedStyle", () => ({
+      display: "block",
+      visibility: "visible",
+      rowGap: "12px",
+      gap: "12px",
+    }));
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+
+    // 1. Even while an outgoing [inert] toast card temporarily doubles stack DOM height to 389px,
+    // stickyShell measures only the active 195px card and avoids false < 160px demotion.
+    const action = stickyShell(shellNode, { toastActive: true });
+    expect(shellNode.getAttribute("data-sticky-demoted")).toBeNull();
+    expect(rootStyle.getPropertyValue(ROOT_SCROLL_PADDING_TOP_VAR)).toBe(
+      "calc(559px + env(safe-area-inset-top, 0px))",
+    );
+
+    // 2. When genuinely demoted (two live active toast cards = 402px) and then one dismisses,
+    // stickyShell scrolls upward so a focused <main> control is not stranded behind the sticky header.
+    const secondLiveCard = {
+      hasAttribute: () => false,
+      children: [],
+      querySelector: () => null,
+      getBoundingClientRect: () => makeBox(556, 760, 480, 195),
+    } as unknown as HTMLElement;
+    toastChildren = [activeCard, secondLiveCard];
+    stackedToastHeight = 402;
+    action.update({ toastActive: true, toastKey: "two-live" });
+    expect(shellNode.getAttribute("data-sticky-demoted")).toBe("true");
+
+    activeEl = focusBtn;
+    focusTop = 666;
+    toastChildren = [leavingCard, activeCard];
+    action.update({ toastActive: true, toastKey: "one-live" });
+    expect(shellNode.getAttribute("data-sticky-demoted")).toBeNull();
+    expect(scrollDeltas.length).toBe(1);
+    expect(scrollDeltas[0]).toBeLessThan(0);
+    expect(focusTop).toBeGreaterThanOrEqual(559);
+
+    action.destroy();
+  });
 });

@@ -85,6 +85,12 @@ class CdpClient {
         once: true,
       });
     });
+    ws.addEventListener("close", () => {
+      for (const waiter of this.pending.values()) {
+        waiter.reject(new Error("CDP WebSocket closed"));
+      }
+      this.pending.clear();
+    });
     ws.addEventListener("message", (event) => {
       const payload = JSON.parse(String(event.data)) as {
         id?: number;
@@ -530,10 +536,34 @@ async function withHeadlessChrome<T>(fn: (cdp: CdpClient) => Promise<T>): Promis
     await cdp.send("Runtime.enable");
     return await fn(cdp);
   } finally {
-    cdp?.close();
-    proc?.kill("SIGTERM");
-    await new Promise((r) => setTimeout(r, 100));
-    rmSync(tempDir, { recursive: true, force: true });
+    if (cdp) {
+      await Promise.race([
+        cdp.send("Browser.close").catch(() => {}),
+        new Promise((r) => setTimeout(r, 300)),
+      ]);
+      cdp.close();
+    }
+    const child = proc;
+    if (child && child.exitCode === null && child.signalCode === null) {
+      await new Promise<void>((resolveExit) => {
+        const killTimer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+        }, 1500);
+        child.once("exit", () => {
+          clearTimeout(killTimer);
+          resolveExit();
+        });
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          clearTimeout(killTimer);
+          resolveExit();
+        }
+      });
+    }
+    rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 
@@ -1283,7 +1313,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
         });
       });
     },
-    45_000,
+    90_000,
   );
 
   chromeIt(
@@ -1496,8 +1526,10 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
               message: 'Librarr connection settings saved.',
             });
             document
-              .querySelector('[data-sticky-toast-stack] [role="group"]')
-              ?.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true }));
+              .querySelectorAll('[data-sticky-toast-stack] [role="group"]')
+              .forEach((group) =>
+                group.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true })),
+              );
             window.dispatchEvent(new Event('resize'));
           })()`);
           await new Promise((r) => setTimeout(r, 30));
@@ -1792,18 +1824,37 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
                 target.click();
               })()`);
               if (cfg.withToast) {
-                await cdp.eval(`(() => {
+                const immediateDemoted = await cdp.eval<string | null>(`(() => {
                   window.__harness.setForm({
                     message: 'Active notification during focus sweep (${view}).',
                   });
                   document
-                    .querySelector('[data-sticky-toast-stack] [role="group"]')
-                    ?.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true }));
+                    .querySelectorAll('[data-sticky-toast-stack] [role="group"]')
+                    .forEach((group) =>
+                      group.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true })),
+                    );
+                  return document.querySelector('[data-sticky-shell]')?.getAttribute('data-sticky-demoted') ?? null;
                 })()`);
+                if (cfg.width === 1280 && cfg.height === 800) {
+                  expect(
+                    immediateDemoted,
+                    `1280x800@${cfg.fontPct}%:${view} toast replacement must not falsely demote sticky shell`,
+                  ).toBeNull();
+                }
               } else {
                 await cdp.eval(`window.__harness.setForm(null)`);
               }
-              await new Promise((r) => setTimeout(r, 25));
+              await cdp.eval(`(async () => {
+                const deadline = performance.now() + 800;
+                while (performance.now() < deadline) {
+                  const views = document.querySelectorAll('[data-view]').length;
+                  const headerLeaving = Boolean(document.querySelector('[data-sticky-shell] > header [inert]'));
+                  const toastLeaving = Boolean(document.querySelector('[data-sticky-toast-stack] [inert]'));
+                  if (views <= 1 && !headerLeaving && !toastLeaving) break;
+                  await new Promise((r) => requestAnimationFrame(r));
+                }
+                await new Promise((r) => requestAnimationFrame(r));
+              })()`);
               await runFocusSweep(`${cfg.width}x${cfg.height}@${cfg.fontPct}%:${view}`);
             }
           }
