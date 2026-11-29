@@ -121,6 +121,7 @@ from .learning import (
     HISTORICAL_READ_SOURCES,
     create_recommendation_run,
     build_decision_evidence,
+    is_discovery_run_metadata,
     reconcile_read_outcomes_in_connection,
     record_event_in_connection,
     record_events,
@@ -2278,9 +2279,20 @@ class SourcePreviewIn(UrlIn):
     filters: SourceFilters = Field(default_factory=SourceFilters)
 
 
+def _normalize_optional_run_id(value: Any) -> Any:
+    if isinstance(value, str) and not value.strip():
+        return None
+    return value
+
+
 class FeedbackIn(BaseModel):
     action: Literal["save", "reject", "maybe_later", "restore"]
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
+
+    @field_validator("run_id", mode="before")
+    @classmethod
+    def normalize_run_id(cls, value: Any) -> Any:
+        return _normalize_optional_run_id(value)
 
 
 class UndoFeedbackIn(BaseModel):
@@ -2359,6 +2371,11 @@ class TelemetryEventIn(BaseModel):
     source: str = Field(default="ui", min_length=1, max_length=32)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("run_id", mode="before")
+    @classmethod
+    def normalize_run_id(cls, value: Any) -> Any:
+        return _normalize_optional_run_id(value)
+
     @field_validator("event_type")
     @classmethod
     def valid_event_type(cls, value: str) -> str:
@@ -2384,6 +2401,11 @@ class BulkFeedbackIn(BaseModel):
     ids: list[int] = Field(min_length=1, max_length=100)
     action: Literal["save", "reject", "restore"]
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
+
+    @field_validator("run_id", mode="before")
+    @classmethod
+    def normalize_run_id(cls, value: Any) -> Any:
+        return _normalize_optional_run_id(value)
 
 
 class BulkUndoItemIn(BaseModel):
@@ -2593,10 +2615,41 @@ def _load_llm_rerank_inputs(connection, interaction_events: list[dict[str, Any]]
     return read_rows, llm_events
 
 
+def _slice_discovery_pool(
+    *,
+    recommended: list[dict[str, Any]],
+    non_recommended: list[dict[str, Any]],
+    status: str | None,
+    limit: int | None,
+    offset: int,
+    recommended_limit: int | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, int, int | None]:
+    ranked = recommended if status == "recommended" else recommended + non_recommended
+    if recommended_limit is not None and status is None and offset == 0:
+        cap = max(0, int(recommended_limit))
+        discovery_slice = recommended[:cap]
+        remaining = [
+            item
+            for item in non_recommended
+            if item.get("status") in {"saved", "imported", "new"}
+        ]
+        recommendations = discovery_slice + remaining
+        has_more = len(recommended) > len(discovery_slice)
+        return recommendations, discovery_slice, has_more, 0, cap
+    start = max(0, int(offset))
+    end = None if limit is None else start + max(0, int(limit))
+    recommendations = ranked[start:end]
+    discovery_slice = [
+        item for item in recommendations if item.get("status") == "recommended"
+    ]
+    has_more = end is not None and len(ranked) > end
+    return recommendations, discovery_slice, has_more, start, limit
+
+
 def _prepare_tracked_recommendations(
     *,
     status: str | None = None,
-    limit: int = 100,
+    limit: int | None = 100,
     offset: int = 0,
     search: str | None = None,
     genre: str | None = None,
@@ -2607,11 +2660,14 @@ def _prepare_tracked_recommendations(
     private: dict | None = None,
     pool_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if isinstance(status, str):
+        status = status.strip()
     ranking_at = datetime.now(timezone.utc)
     is_filtered = bool((search and search.strip()) or (genre and genre.strip()))
     base_pool = personalized_pool = None
     ranked = None
     recommendations = None
+    fallback_pool = None
     has_more = False
     interaction_events: list[dict[str, Any]] = []
     cached_vectors: dict[int, Any] = {}
@@ -2726,48 +2782,14 @@ def _prepare_tracked_recommendations(
             visible_day_counts = {}
             llm_cfg = {}
             llm_active = False
-            if pool_summary is not None:
-                fallback_recommended = _recommendation_rows(
-                    connection,
-                    statuses=("recommended",),
-                    limit=None,
-                    identity_context=identity_context,
-                )
-                pool_summary["recommended_total"] = len(fallback_recommended)
-                pool_summary["recommendation_genres"] = _distinct_genres(fallback_recommended)
-            fetch_limit = None if limit is None else max(0, int(limit)) + 1
-            fallback_rows = recommendation_list(
+            fallback_pool = recommendation_list(
                 connection,
                 status=status,
-                limit=fetch_limit,
-                offset=offset,
-                search=search,
-                genre=genre,
-                recommended_limit=recommended_limit,
+                limit=None,
+                offset=0,
                 identity_context=identity_context,
                 include_imported=include_imported,
                 format_urls=False,
-            )
-            if limit is not None and recommended_limit is None:
-                cap = max(0, int(limit))
-                has_more = len(fallback_rows) > cap
-                recommendations = fallback_rows[:cap]
-            else:
-                recommendations = fallback_rows
-            _format_recommendation_urls(recommendations)
-            learning_metadata = {
-                "mode": "base_ranker_fallback",
-                "scope": "installation",
-                "applied": False,
-                "observed_books": 0,
-                "qualified_features": 0,
-                "semantic_evidence_books": 0,
-                "semantic_adjusted_candidates": 0,
-                "adjusted_candidates": 0,
-                "max_score_adjustment": 0.0,
-            }
-            discovery_metadata = empty_discovery_slate_diagnostics(
-                "base_ranker_fallback"
             )
     else:
         fetch_limit = None if limit is None else max(0, int(limit)) + 1
@@ -2805,6 +2827,7 @@ def _prepare_tracked_recommendations(
         "ranking_at": ranking_at,
         "can_personalize": can_personalize,
         "fallback_triggered": fallback_triggered,
+        "fallback_pool": fallback_pool,
         "base_pool": base_pool,
         "personalized_pool": personalized_pool,
         "ranked": ranked,
@@ -2853,11 +2876,92 @@ def _complete_tracked_recommendations(
     llm_cfg = prepared["llm_cfg"]
     llm_rerank_output: dict[str, Any] | None = None
     final_pool = None
+    discovery_slice: list[dict[str, Any]] = []
+    exposure_offset = max(0, int(offset))
+    run_limit: int | None = limit
 
-    if can_personalize and not prepared["fallback_triggered"] and ranked is not None:
+    if not can_personalize:
+        # Non-ranking requests (shortlist, history, decisions) never create a
+        # recommendation run or explore the tail.
+        if pool_summary is not None:
+            pool_summary["has_more"] = has_more
+        return recommendations, ""
+
+    def _assemble_fallback_slate(raw_pool: list[dict[str, Any]]):
+        fallback_recommended = [
+            item for item in raw_pool if item.get("status") == "recommended"
+        ]
+        fallback_other = [
+            item for item in raw_pool if item.get("status") != "recommended"
+        ]
+        if settings.exploration_enabled and fallback_recommended:
+            fallback_recommended = epsilon_tail_explore(
+                fallback_recommended,
+                epsilon=settings.exploration_epsilon,
+                stable_top_k=settings.exploration_stable_top_k,
+            )
+        if pool_summary is not None:
+            pool_summary["recommended_total"] = len(fallback_recommended)
+            pool_summary["recommendation_genres"] = _distinct_genres(
+                fallback_recommended
+            )
+        if is_filtered:
+            fallback_recommended = [
+                item
+                for item in fallback_recommended
+                if _matches_recommendation_filter(item, search=search, genre=genre)
+            ]
+            fallback_other = [
+                item
+                for item in fallback_other
+                if _matches_recommendation_filter(item, search=search, genre=genre)
+            ]
+        (
+            fb_recommendations,
+            fb_discovery_slice,
+            fb_has_more,
+            fb_exposure_offset,
+            fb_run_limit,
+        ) = _slice_discovery_pool(
+            recommended=fallback_recommended,
+            non_recommended=fallback_other,
+            status=status,
+            limit=limit,
+            offset=offset,
+            recommended_limit=recommended_limit,
+        )
+        _format_recommendation_urls(fb_recommendations)
+        fb_learning_metadata = {
+            "mode": "base_ranker_fallback",
+            "scope": "installation",
+            "applied": False,
+            "observed_books": 0,
+            "qualified_features": 0,
+            "semantic_evidence_books": 0,
+            "semantic_adjusted_candidates": 0,
+            "adjusted_candidates": 0,
+            "max_score_adjustment": 0.0,
+        }
+        fb_discovery_metadata = empty_discovery_slate_diagnostics(
+            "base_ranker_fallback"
+        )
+        return (
+            fb_recommendations,
+            fb_discovery_slice,
+            fb_has_more,
+            fb_exposure_offset,
+            fb_run_limit,
+            fb_learning_metadata,
+            fb_discovery_metadata,
+        )
+
+    if not prepared["fallback_triggered"] and ranked is not None:
         try:
             recommended = [
                 item for item in ranked if item.get("status") == "recommended"
+            ]
+            non_recommended = [
+                item for item in ranked if item.get("status") != "recommended"
             ]
             if recommended:
                 if not is_filtered and prepared["llm_active"]:
@@ -2895,44 +2999,55 @@ def _complete_tracked_recommendations(
                 diversified, discovery_metadata = diversify_discovery_slate(
                     recommended, cached_vectors
                 )
-                ranked = diversified + [
-                    item for item in ranked if item.get("status") != "recommended"
-                ]
+                # Sample the full discovery pool before pagination so shortlist/imported
+                # candidates never inflate tail_size and paginated discovery slices
+                # retain true full-pool marginal propensities.
+                if settings.exploration_enabled:
+                    diversified = epsilon_tail_explore(
+                        diversified,
+                        epsilon=settings.exploration_epsilon,
+                        stable_top_k=settings.exploration_stable_top_k,
+                    )
+                recommended = diversified
             else:
                 discovery_metadata = empty_discovery_slate_diagnostics(
                     "no_recommended_candidates"
                 )
             if pool_summary is not None:
-                all_recommended = [
-                    item for item in ranked if item.get("status") == "recommended"
-                ]
-                pool_summary["recommended_total"] = len(all_recommended)
-                pool_summary["recommendation_genres"] = _distinct_genres(all_recommended)
+                pool_summary["recommended_total"] = len(recommended)
+                pool_summary["recommendation_genres"] = _distinct_genres(recommended)
             if not is_filtered:
-                final_pool = [dict(item) for item in ranked]
+                ranked_pool = (
+                    recommended
+                    if status == "recommended"
+                    else recommended + non_recommended
+                )
+                final_pool = [dict(item) for item in ranked_pool]
             else:
-                ranked = [
+                recommended = [
                     item
-                    for item in ranked
+                    for item in recommended
                     if _matches_recommendation_filter(item, search=search, genre=genre)
                 ]
-            if recommended_limit is not None and status is None and offset == 0:
-                recommended_out = [
-                    item for item in ranked if item.get("status") == "recommended"
-                ]
-                remaining = [
+                non_recommended = [
                     item
-                    for item in ranked
-                    if item.get("status") in {"saved", "imported", "new"}
+                    for item in non_recommended
+                    if _matches_recommendation_filter(item, search=search, genre=genre)
                 ]
-                cap = max(0, int(recommended_limit))
-                has_more = len(recommended_out) > cap
-                recommendations = recommended_out[:cap] + remaining
-            else:
-                start = max(0, int(offset))
-                end = None if limit is None else start + max(0, int(limit))
-                has_more = end is not None and len(ranked) > end
-                recommendations = ranked[start:end]
+            (
+                recommendations,
+                discovery_slice,
+                has_more,
+                exposure_offset,
+                run_limit,
+            ) = _slice_discovery_pool(
+                recommended=recommended,
+                non_recommended=non_recommended,
+                status=status,
+                limit=limit,
+                offset=offset,
+                recommended_limit=recommended_limit,
+            )
             _format_recommendation_urls(recommendations)
         except Exception:
             LOGGER.exception(
@@ -2940,76 +3055,49 @@ def _complete_tracked_recommendations(
             )
             base_pool = personalized_pool = final_pool = None
             llm_rerank_output = None
-            fetch_limit = None if limit is None else max(0, int(limit)) + 1
 
-            def _load_fallback_rows(fallback_con):
-                if pool_summary is not None:
-                    fallback_recommended = _recommendation_rows(
-                        fallback_con,
-                        statuses=("recommended",),
-                        limit=None,
-                        identity_context=prepared["identity_context"],
-                    )
-                    pool_summary["recommended_total"] = len(fallback_recommended)
-                    pool_summary["recommendation_genres"] = _distinct_genres(
-                        fallback_recommended
-                    )
+            def _load_fallback_pool(fallback_con):
                 return recommendation_list(
                     fallback_con,
                     status=status,
-                    limit=fetch_limit,
-                    offset=offset,
-                    search=search,
-                    genre=genre,
-                    recommended_limit=recommended_limit,
+                    limit=None,
+                    offset=0,
                     identity_context=prepared["identity_context"],
                     include_imported=prepared["include_imported"],
                     format_urls=False,
                 )
 
             if connection is not None:
-                fallback_rows = _load_fallback_rows(connection)
+                post_fallback_pool = _load_fallback_pool(connection)
             else:
                 with connect() as fallback_con:
-                    fallback_rows = _load_fallback_rows(fallback_con)
-            if limit is not None and recommended_limit is None:
-                cap = max(0, int(limit))
-                has_more = len(fallback_rows) > cap
-                recommendations = fallback_rows[:cap]
-            else:
-                recommendations = fallback_rows
-            _format_recommendation_urls(recommendations)
-            learning_metadata = {
-                "mode": "base_ranker_fallback",
-                "scope": "installation",
-                "applied": False,
-                "observed_books": 0,
-                "qualified_features": 0,
-                "semantic_evidence_books": 0,
-                "semantic_adjusted_candidates": 0,
-                "adjusted_candidates": 0,
-                "max_score_adjustment": 0.0,
-            }
-            discovery_metadata = empty_discovery_slate_diagnostics(
-                "base_ranker_fallback"
-            )
+                    post_fallback_pool = _load_fallback_pool(fallback_con)
+            (
+                recommendations,
+                discovery_slice,
+                has_more,
+                exposure_offset,
+                run_limit,
+                learning_metadata,
+                discovery_metadata,
+            ) = _assemble_fallback_slate(post_fallback_pool)
+    else:
+        (
+            recommendations,
+            discovery_slice,
+            has_more,
+            exposure_offset,
+            run_limit,
+            learning_metadata,
+            discovery_metadata,
+        ) = _assemble_fallback_slate(prepared["fallback_pool"] or [])
 
     if pool_summary is not None:
         pool_summary["has_more"] = has_more
 
-    if not can_personalize or not recommendations:
-        # Non-ranking requests (shortlist, history, decisions) and empty slices
-        # never create a recommendation run or explore the tail.
+    if not discovery_slice:
         return recommendations, ""
-    # Keep exploration outside the scorer and behind an environment flag.  A
-    # disabled deployment receives the same deterministic order and scores as
-    # before, while enabled traffic records exact tail propensities.
-    if settings.exploration_enabled:
-        recommendations = epsilon_tail_explore(
-            recommendations,
-            epsilon=settings.exploration_epsilon,
-            stable_top_k=settings.exploration_stable_top_k,
-        )
+
     if is_filtered:
         decision_evidence = {
             "schema_version": EVIDENCE_SCHEMA_VERSION,
@@ -3050,10 +3138,11 @@ def _complete_tracked_recommendations(
             "captured_at": ranking_at.isoformat(),
         }
     run_id = create_recommendation_run(
-        recommendations,
+        discovery_slice,
         decision_evidence=decision_evidence,
         status=status,
-        limit=limit,
+        limit=run_limit,
+        offset=exposure_offset,
         ranking_metadata=learning_metadata,
         discovery_slate_metadata=discovery_metadata,
     )
@@ -3245,6 +3334,25 @@ def overview_payload(
         recommendations, run_id = _complete_tracked_recommendations(
             deferred_prepared, connection=None
         )
+    effective_run_id = str(run_id or "")
+    recommendations = [
+        {
+            **item,
+            "recommendation_run_id": (
+                effective_run_id
+                if effective_run_id and item.get("status") == "recommended"
+                else ""
+            ),
+        }
+        for item in (recommendations or [])
+    ]
+    decisions = [
+        {
+            **item,
+            "recommendation_run_id": "",
+        }
+        for item in decisions
+    ]
     served_recommended = sum(
         1 for item in recommendations if item.get("status") == "recommended"
     )
@@ -3954,6 +4062,33 @@ def recommendation_list(
         _format_recommendation_urls(result)
     return result
 
+def _served_recommendations_page(
+    response: Response,
+    *,
+    status: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+    search: str | None = None,
+    genre: str | None = None,
+) -> tuple[list[dict[str, Any]], bool, str]:
+    values, has_more, run_id = tracked_recommendations_page(
+        status=status,
+        limit=limit,
+        offset=offset,
+        search=search,
+        genre=genre,
+        include_imported=status in {"saved", "imported", "all"},
+    )
+    for item in values:
+        item["recommendation_run_id"] = (
+            run_id if run_id and item.get("status") == "recommended" else ""
+        )
+    response.headers["X-Bookward-Has-More"] = "true" if has_more else "false"
+    if run_id:
+        response.headers["X-Bookward-Recommendation-Run"] = run_id
+    return values, has_more, run_id
+
+
 @app.get("/api/recommendations")
 def recommendations(
     response: Response,
@@ -3963,18 +4098,14 @@ def recommendations(
     search: Annotated[str | None, Query(max_length=200)] = None,
     genre: Annotated[str | None, Query(max_length=100)] = None,
 ):
-    values, run_id = tracked_recommendations(
+    values, _has_more, _run_id = _served_recommendations_page(
+        response,
         status=status,
         limit=limit,
         offset=offset,
         search=search,
         genre=genre,
-        include_imported=status in {"saved", "imported", "all"},
     )
-    for item in values:
-        item["recommendation_run_id"] = run_id
-    if run_id:
-        response.headers["X-Bookward-Recommendation-Run"] = run_id
     return values
 
 
@@ -3987,18 +4118,14 @@ def recommendations_page(
     search: Annotated[str | None, Query(max_length=200)] = None,
     genre: Annotated[str | None, Query(max_length=100)] = None,
 ):
-    values, has_more, run_id = tracked_recommendations_page(
+    values, has_more, run_id = _served_recommendations_page(
+        response,
         status=status,
         limit=limit,
         offset=offset,
         search=search,
         genre=genre,
-        include_imported=status in {"saved", "imported", "all"},
     )
-    for item in values:
-        item["recommendation_run_id"] = run_id
-    if run_id:
-        response.headers["X-Bookward-Recommendation-Run"] = run_id
     return {
         "items": values,
         "has_more": has_more,
@@ -4124,15 +4251,20 @@ def _mark_candidate_read_in_connection(
     impression = None
     if not historical and read_time is not None:
         prior_impressions = con.execute(
-            "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
-            "FROM recommendation_impressions WHERE candidate_id=? "
-            "ORDER BY COALESCE(visible_at,presented_at) DESC,id DESC",
+            "SELECT i.id,i.run_id,i.rank,i.score,i.propensity,i.presented_at,i.visible_at,"
+            "r.metadata AS run_metadata "
+            "FROM recommendation_impressions i "
+            "JOIN recommendation_runs r ON r.id=i.run_id "
+            "WHERE i.candidate_id=? "
+            "ORDER BY COALESCE(i.visible_at,i.presented_at) DESC,i.id DESC",
             (candidate["id"],),
         ).fetchall()
         impression = next(
             (
-                item for item in prior_impressions
-                if _impression_precedes(item, read_time, day_precision)
+                item
+                for item in prior_impressions
+                if is_discovery_run_metadata(item["run_metadata"])
+                and _impression_precedes(item, read_time, day_precision)
             ),
             None,
         )
@@ -4574,6 +4706,11 @@ def post_telemetry_events(payload: TelemetryBatchIn):
 class LibrarrImportIn(BaseModel):
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
 
+    @field_validator("run_id", mode="before")
+    @classmethod
+    def normalize_run_id(cls, value: Any) -> Any:
+        return _normalize_optional_run_id(value)
+
 
 def _record_librarr_import_in_connection(con, candidate_id: int, *, run_id: str | None = None):
     next_seq = int(
@@ -4736,6 +4873,11 @@ class LibrarrDownloadIn(BaseModel):
     result: dict[str, Any]
     candidate_id: int | None = Field(default=None, gt=0)
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
+
+    @field_validator("run_id", mode="before")
+    @classmethod
+    def normalize_run_id(cls, value: Any) -> Any:
+        return _normalize_optional_run_id(value)
 
 
 @app.post("/api/librarr/download")

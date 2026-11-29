@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from auth_helpers import authenticated_headers
 from afterword_engine import profiles
 from afterword_engine.config import settings
-from afterword_engine.database import initialize, normalize_key, row, transaction
+from afterword_engine.database import initialize, normalize_key, row, rows, transaction
 from afterword_engine.main import (
     api_recommendations,
     api_recommendations_page,
@@ -550,9 +550,11 @@ def test_recommendations_page_envelope_logs_exact_impressions_and_skips_empty_ru
         run_one = page_one_payload["recommendation_run_id"]
         assert run_one != ""
         assert page_one.headers.get("x-bookward-recommendation-run") == run_one
+        assert page_one.headers.get("x-bookward-has-more") == "true"
         assert len(page_one_payload["items"]) == 8
         assert page_one_payload["has_more"] is True
         assert all(item["recommendation_run_id"] == run_one for item in page_one_payload["items"])
+        page_one_ids = [int(item["id"]) for item in page_one_payload["items"]]
         assert (
             row(
                 "SELECT candidate_count FROM recommendation_runs WHERE id=?",
@@ -560,20 +562,29 @@ def test_recommendations_page_envelope_logs_exact_impressions_and_skips_empty_ru
             )["candidate_count"]
             == 8
         )
-        assert (
-            row(
-                "SELECT COUNT(*) count FROM recommendation_impressions WHERE run_id=?",
+        assert [
+            (int(r["candidate_id"]), int(r["rank"]))
+            for r in rows(
+                "SELECT candidate_id, rank FROM recommendation_impressions "
+                "WHERE run_id=? ORDER BY rank",
                 (run_one,),
-            )["count"]
-            == 8
-        )
+            )
+        ] == [(cid, idx) for idx, cid in enumerate(page_one_ids, 1)]
+        assert [
+            (int(r["candidate_id"]), int(r["rank"]))
+            for r in rows(
+                "SELECT candidate_id, rank FROM recommendation_evidence_exposures "
+                "WHERE run_id=? ORDER BY rank",
+                (run_one,),
+            )
+        ] == [(cid, idx) for idx, cid in enumerate(page_one_ids, 1)]
         assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_before + 1
         assert (
             row("SELECT COUNT(*) count FROM recommendation_impressions")["count"]
             == impressions_before + 8
         )
 
-        page_two = client.get(
+        page_two_res = client.get(
             "/api/recommendations/page",
             params={
                 "status": "recommended",
@@ -581,11 +592,38 @@ def test_recommendations_page_envelope_logs_exact_impressions_and_skips_empty_ru
                 "offset": 8,
                 "genre": "Space Opera",
             },
-        ).json()
+        )
+        assert page_two_res.status_code == 200
+        assert page_two_res.headers.get("x-bookward-has-more") == "true"
+        page_two = page_two_res.json()
+        run_two = page_two["recommendation_run_id"]
+        assert run_two != ""
+        assert page_two_res.headers.get("x-bookward-recommendation-run") == run_two
         assert len(page_two["items"]) == 8
         assert page_two["has_more"] is True
+        assert all(item["recommendation_run_id"] == run_two for item in page_two["items"])
+        page_two_ids = [int(item["id"]) for item in page_two["items"]]
+        assert json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (run_two,))["metadata"]
+        )["offset"] == 8
+        assert [
+            (int(r["candidate_id"]), int(r["rank"]))
+            for r in rows(
+                "SELECT candidate_id, rank FROM recommendation_impressions "
+                "WHERE run_id=? ORDER BY rank",
+                (run_two,),
+            )
+        ] == [(cid, idx) for idx, cid in enumerate(page_two_ids, 9)]
+        assert [
+            (int(r["candidate_id"]), int(r["rank"]))
+            for r in rows(
+                "SELECT candidate_id, rank FROM recommendation_evidence_exposures "
+                "WHERE run_id=? ORDER BY rank",
+                (run_two,),
+            )
+        ] == [(cid, idx) for idx, cid in enumerate(page_two_ids, 9)]
 
-        page_three = client.get(
+        page_three_res = client.get(
             "/api/recommendations/page",
             params={
                 "status": "recommended",
@@ -593,16 +631,30 @@ def test_recommendations_page_envelope_logs_exact_impressions_and_skips_empty_ru
                 "offset": 16,
                 "genre": "Space Opera",
             },
-        ).json()
+        )
+        assert page_three_res.status_code == 200
+        assert page_three_res.headers.get("x-bookward-has-more") == "false"
+        page_three = page_three_res.json()
+        run_three = page_three["recommendation_run_id"]
         assert len(page_three["items"]) == 4
         assert page_three["has_more"] is False
-        assert (
-            row(
-                "SELECT COUNT(*) count FROM recommendation_impressions WHERE run_id=?",
-                (page_three["recommendation_run_id"],),
-            )["count"]
-            == 4
-        )
+        page_three_ids = [int(item["id"]) for item in page_three["items"]]
+        assert [
+            (int(r["candidate_id"]), int(r["rank"]))
+            for r in rows(
+                "SELECT candidate_id, rank FROM recommendation_impressions "
+                "WHERE run_id=? ORDER BY rank",
+                (run_three,),
+            )
+        ] == [(cid, idx) for idx, cid in enumerate(page_three_ids, 17)]
+        assert [
+            (int(r["candidate_id"]), int(r["rank"]))
+            for r in rows(
+                "SELECT candidate_id, rank FROM recommendation_evidence_exposures "
+                "WHERE run_id=? ORDER BY rank",
+                (run_three,),
+            )
+        ] == [(cid, idx) for idx, cid in enumerate(page_three_ids, 17)]
 
         runs_after_three = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
         impressions_after_three = row("SELECT COUNT(*) count FROM recommendation_impressions")["count"]
@@ -622,6 +674,7 @@ def test_recommendations_page_envelope_logs_exact_impressions_and_skips_empty_ru
             "has_more": False,
             "recommendation_run_id": "",
         }
+        assert exhausted.headers.get("x-bookward-has-more") == "false"
         assert "x-bookward-recommendation-run" not in exhausted.headers
 
         zero_match = client.get(
@@ -639,6 +692,7 @@ def test_recommendations_page_envelope_logs_exact_impressions_and_skips_empty_ru
             "has_more": False,
             "recommendation_run_id": "",
         }
+        assert zero_match.headers.get("x-bookward-has-more") == "false"
         assert "x-bookward-recommendation-run" not in zero_match.headers
         assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_after_three
         assert (
@@ -646,29 +700,288 @@ def test_recommendations_page_envelope_logs_exact_impressions_and_skips_empty_ru
             == impressions_after_three
         )
 
-        # Flat list contracts remain intact on /api/recommendations and /api/v1/recommendations.
+        # Flat list contracts and exact-size headers work together on /api/recommendations and /api/v1/recommendations.
         flat_res = client.get(
-            "/api/recommendations", params={"status": "recommended", "limit": 8}
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 8, "offset": 8, "genre": "Space Opera"},
         )
         assert flat_res.status_code == 200
         assert isinstance(flat_res.json(), list)
         assert len(flat_res.json()) == 8
+        assert flat_res.headers.get("x-bookward-has-more") == "true"
+        flat_run = flat_res.headers["x-bookward-recommendation-run"]
+        flat_ids = [int(item["id"]) for item in flat_res.json()]
+        assert [
+            (int(r["candidate_id"]), int(r["rank"]))
+            for r in rows(
+                "SELECT candidate_id, rank FROM recommendation_impressions "
+                "WHERE run_id=? ORDER BY rank",
+                (flat_run,),
+            )
+        ] == [(cid, idx) for idx, cid in enumerate(flat_ids, 9)]
+        assert [
+            (int(r["candidate_id"]), int(r["rank"]))
+            for r in rows(
+                "SELECT candidate_id, rank FROM recommendation_evidence_exposures "
+                "WHERE run_id=? ORDER BY rank",
+                (flat_run,),
+            )
+        ] == [(cid, idx) for idx, cid in enumerate(flat_ids, 9)]
 
         token = client.post(
             "/api/settings/api-tokens", json={"name": "Pagination Reader"}
         ).json()["token"]
         v1_flat = client.get(
             "/api/v1/recommendations",
-            params={"status": "recommended", "limit": 8},
+            params={"status": "recommended", "limit": 8, "offset": 8, "genre": "Space Opera"},
             headers={"Authorization": f"Bearer {token}"},
         )
         assert v1_flat.status_code == 200
         assert isinstance(v1_flat.json(), list)
+        assert v1_flat.headers.get("x-bookward-has-more") == "true"
+        assert v1_flat.headers.get("x-bookward-recommendation-run") != ""
         v1_page = client.get(
             "/api/v1/recommendations/page",
             params={"status": "recommended", "limit": 8},
             headers={"Authorization": f"Bearer {token}"},
         )
         assert v1_page.status_code == 200
+        assert v1_page.headers.get("x-bookward-has-more") == "true"
         assert len(v1_page.json()["items"]) == 8
         assert v1_page.json()["has_more"] is True
+
+
+def test_mixed_status_pages_restrict_run_ids_and_offset_ranks_to_discover_items(database):
+    from afterword_engine.learning import create_recommendation_run
+
+    recommended_ids: list[int] = []
+    saved_ids: list[int] = []
+    imported_ids: list[int] = []
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        for idx in range(1, 12):
+            recommended_ids.append(
+                _seed_candidate(
+                    con,
+                    title=f"Discover Orbit {idx:02d}",
+                    author=f"Orbit Author {idx:02d}",
+                    score=float(100 - idx),
+                    status="recommended",
+                    genres=["Space Opera"],
+                )
+            )
+        for idx in range(1, 4):
+            saved_ids.append(
+                _seed_candidate(
+                    con,
+                    title=f"Shortlisted Nebula {idx:02d}",
+                    author=f"Nebula Author {idx:02d}",
+                    score=float(99 - idx),
+                    status="saved",
+                    genres=["Space Opera"],
+                )
+            )
+        for idx in range(1, 3):
+            imported_ids.append(
+                _seed_candidate(
+                    con,
+                    title=f"Waitlisted Quasar {idx:02d}",
+                    author=f"Quasar Author {idx:02d}",
+                    score=float(96 - idx),
+                    status="imported",
+                    genres=["Space Opera"],
+                )
+            )
+
+    with pytest.raises(ValueError, match="discovery slates"):
+        create_recommendation_run([{"id": recommended_ids[0], "score": 99}], status="saved")
+    with pytest.raises(ValueError, match="shortlist, imported, or archived"):
+        create_recommendation_run(
+            [{"id": saved_ids[0], "score": 98, "status": "saved"}],
+            status="all",
+        )
+    with pytest.raises(ValueError, match="non-negative integer"):
+        create_recommendation_run(
+            [{"id": recommended_ids[0], "score": 99, "status": "recommended"}],
+            offset=-1,
+        )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        token = client.post(
+            "/api/settings/api-tokens", json={"name": "Mixed Status Reader"}
+        ).json()["token"]
+        v1_headers = {"Authorization": f"Bearer {token}"}
+
+        # Page 1 (offset=0, limit=8, status=all): 8 Discover items at ranks 1..8
+        first_res = client.get(
+            "/api/recommendations/page",
+            params={"status": "all", "limit": 8, "offset": 0},
+        )
+        assert first_res.status_code == 200
+        assert first_res.headers.get("x-bookward-has-more") == "true"
+        first_body = first_res.json()
+        first_run = first_body["recommendation_run_id"]
+        assert first_run != ""
+        assert first_res.headers.get("x-bookward-recommendation-run") == first_run
+        assert first_body["has_more"] is True
+        assert [item["status"] for item in first_body["items"]] == ["recommended"] * 8
+        assert all(item["recommendation_run_id"] == first_run for item in first_body["items"])
+        first_ids = [int(item["id"]) for item in first_body["items"]]
+        assert [
+            (int(r["candidate_id"]), int(r["rank"]))
+            for r in rows(
+                "SELECT candidate_id, rank FROM recommendation_impressions "
+                "WHERE run_id=? ORDER BY rank",
+                (first_run,),
+            )
+        ] == [(cid, rank) for rank, cid in enumerate(first_ids, 1)]
+        assert [
+            (int(r["candidate_id"]), int(r["rank"]))
+            for r in rows(
+                "SELECT candidate_id, rank FROM recommendation_evidence_exposures "
+                "WHERE run_id=? ORDER BY rank",
+                (first_run,),
+            )
+        ] == [(cid, rank) for rank, cid in enumerate(first_ids, 1)]
+
+        # Page 2 (offset=8, limit=8, status=all): 3 remaining Discover items + 3 saved + 2 imported
+        mixed_res = client.get(
+            "/api/recommendations/page",
+            params={"status": "all", "limit": 8, "offset": 8},
+        )
+        assert mixed_res.status_code == 200
+        assert mixed_res.headers.get("x-bookward-has-more") == "false"
+        mixed_body = mixed_res.json()
+        mixed_run = mixed_body["recommendation_run_id"]
+        assert mixed_run != ""
+        assert mixed_res.headers.get("x-bookward-recommendation-run") == mixed_run
+        assert mixed_body["has_more"] is False
+        assert len(mixed_body["items"]) == 8
+
+        mixed_discover = [
+            item for item in mixed_body["items"] if item["status"] == "recommended"
+        ]
+        mixed_non_discover = [
+            item for item in mixed_body["items"] if item["status"] != "recommended"
+        ]
+        assert len(mixed_discover) == 3
+        assert [item["status"] for item in mixed_non_discover] == [
+            "saved",
+            "saved",
+            "saved",
+            "imported",
+            "imported",
+        ]
+        assert all(item["recommendation_run_id"] == mixed_run for item in mixed_discover)
+        assert all(item["recommendation_run_id"] == "" for item in mixed_non_discover)
+
+        mixed_discover_ids = [int(item["id"]) for item in mixed_discover]
+        run_row = row(
+            "SELECT candidate_count, metadata FROM recommendation_runs WHERE id=?",
+            (mixed_run,),
+        )
+        run_meta = json.loads(run_row["metadata"])
+        assert int(run_row["candidate_count"]) == 3
+        assert run_meta["status"] == "recommended"
+        assert run_meta["request_status"] == "all"
+        assert run_meta["offset"] == 8
+        assert [
+            (int(r["candidate_id"]), int(r["rank"]))
+            for r in rows(
+                "SELECT candidate_id, rank FROM recommendation_impressions "
+                "WHERE run_id=? ORDER BY rank",
+                (mixed_run,),
+            )
+        ] == [(cid, rank) for rank, cid in enumerate(mixed_discover_ids, 9)]
+        assert [
+            (int(r["candidate_id"]), int(r["rank"]))
+            for r in rows(
+                "SELECT candidate_id, rank FROM recommendation_evidence_exposures "
+                "WHERE run_id=? ORDER BY rank",
+                (mixed_run,),
+            )
+        ] == [(cid, rank) for rank, cid in enumerate(mixed_discover_ids, 9)]
+
+        # Flat /api/recommendations and /api/v1/recommendations/page enforce identical mixed-page contracts
+        flat_mixed = client.get(
+            "/api/recommendations",
+            params={"status": "all", "limit": 8, "offset": 8},
+        )
+        assert flat_mixed.status_code == 200
+        assert flat_mixed.headers.get("x-bookward-has-more") == "false"
+        flat_mixed_run = flat_mixed.headers["x-bookward-recommendation-run"]
+        for item in flat_mixed.json():
+            expected_run = flat_mixed_run if item["status"] == "recommended" else ""
+            assert item["recommendation_run_id"] == expected_run
+
+        v1_mixed = client.get(
+            "/api/v1/recommendations/page",
+            params={"status": "all", "limit": 8, "offset": 8},
+            headers=v1_headers,
+        )
+        assert v1_mixed.status_code == 200
+        assert v1_mixed.headers.get("x-bookward-has-more") == "false"
+        v1_mixed_run = v1_mixed.json()["recommendation_run_id"]
+        for item in v1_mixed.json()["items"]:
+            expected_run = v1_mixed_run if item["status"] == "recommended" else ""
+            assert item["recommendation_run_id"] == expected_run
+
+        # Default status=None mixed page also keeps run IDs off non-Discover items
+        unscoped_mixed = client.get(
+            "/api/recommendations/page",
+            params={"limit": 8, "offset": 8},
+        )
+        assert unscoped_mixed.status_code == 200
+        unscoped_body = unscoped_mixed.json()
+        unscoped_run = unscoped_body["recommendation_run_id"]
+        assert unscoped_run != ""
+        for item in unscoped_body["items"]:
+            expected_run = unscoped_run if item["status"] == "recommended" else ""
+            assert item["recommendation_run_id"] == expected_run
+
+        # Submitting empty run_id="" from a mixed-page shortlist card normalizes cleanly
+        shortlist_card = mixed_non_discover[0]
+        restored = client.post(
+            f"/api/recommendations/{shortlist_card['id']}/feedback",
+            json={"action": "restore", "run_id": shortlist_card["recommendation_run_id"]},
+        )
+        assert restored.status_code == 200
+        assert client.post(
+            f"/api/recommendations/{shortlist_card['id']}/undo",
+            json={"decision_id": restored.json()["decision_id"]},
+        ).status_code == 200
+
+        # Late mixed page (offset=11, limit=8, status=all): only saved + imported items remain -> zero runs!
+        runs_before_tail = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
+        impressions_before_tail = row("SELECT COUNT(*) count FROM recommendation_impressions")["count"]
+        exposures_before_tail = row(
+            "SELECT COUNT(*) count FROM recommendation_evidence_exposures"
+        )["count"]
+
+        non_discover_tail = client.get(
+            "/api/recommendations/page",
+            params={"status": "all", "limit": 8, "offset": 11},
+        )
+        assert non_discover_tail.status_code == 200
+        assert non_discover_tail.headers.get("x-bookward-has-more") == "false"
+        assert "x-bookward-recommendation-run" not in non_discover_tail.headers
+        tail_body = non_discover_tail.json()
+        assert tail_body["has_more"] is False
+        assert tail_body["recommendation_run_id"] == ""
+        assert [item["status"] for item in tail_body["items"]] == [
+            "saved",
+            "saved",
+            "saved",
+            "imported",
+            "imported",
+        ]
+        assert all(item["recommendation_run_id"] == "" for item in tail_body["items"])
+        assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_before_tail
+        assert (
+            row("SELECT COUNT(*) count FROM recommendation_impressions")["count"]
+            == impressions_before_tail
+        )
+        assert (
+            row("SELECT COUNT(*) count FROM recommendation_evidence_exposures")["count"]
+            == exposures_before_tail
+        )

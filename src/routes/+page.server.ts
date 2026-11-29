@@ -91,6 +91,7 @@ type Overview = {
     source_name: string | null;
     source_enabled?: boolean;
     quality_status?: string | null;
+    recommendation_run_id?: string | null;
   }>;
   recommendations_has_more?: boolean;
   recommendation_genres?: string[];
@@ -283,7 +284,10 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   const books = overview.recommendations.map((book) =>
     toPageBook({
       ...book,
-      recommendation_run_id: runId,
+      recommendation_run_id:
+        book.status === "recommended"
+          ? (book.recommendation_run_id?.trim() || runId)
+          : "",
     }),
   );
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));

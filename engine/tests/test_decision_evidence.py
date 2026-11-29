@@ -1641,6 +1641,9 @@ def test_tracked_recommendations_skips_llm_settings_lookup_when_recommended_empt
         _set_embeddings(con, [saved], {saved["id"]: vector})
 
     with connect() as con:
+        prepared_overview = main_module._prepare_tracked_recommendations(
+            status=None, limit=10, offset=0, connection=con
+        )
         empty_recommended, empty_run = tracked_recommendations(
             status="recommended", limit=10, offset=0, connection=con
         )
@@ -1653,18 +1656,64 @@ def test_tracked_recommendations_skips_llm_settings_lookup_when_recommended_empt
         empty_evidence = load_decision_evidence(con, empty_run)
         overview_evidence = load_decision_evidence(con, overview_run)
 
+    assert prepared_overview["llm_active"] is False
+    assert prepared_overview["llm_cfg"] == {}
     assert empty_recommended == []
     assert empty_run == ""
     assert empty_evidence is None
     assert [item["id"] for item in overview_items] == [saved["id"]]
-    assert overview_run != ""
-    assert overview_evidence["capture_status"] == "complete"
-    assert (
-        overview_evidence["decision"]["stage_inputs"]["llm_rerank"]["settings"]["enabled"]
-        is False
-    )
+    assert overview_run == ""
+    assert overview_evidence is None
     assert [item["id"] for item in saved_items] == [saved["id"]]
     assert saved_run == ""
+
+
+def test_archive_served_exposures_applies_page_offset_and_rejects_invalid_offsets(
+    database,
+):
+    from afterword_engine.decision_evidence import archive_served_exposures
+
+    with transaction() as con:
+        first = _candidate(con, "Offset Book Nine", "Author Nine", score=88.0)
+        second = _candidate(con, "Offset Book Ten", "Author Ten", score=86.0)
+        with pytest.raises(ValueError, match="non-negative integer"):
+            archive_served_exposures(
+                con,
+                run_id="run-invalid-neg",
+                recommendations=[first],
+                presented_at="2026-11-29T00:00:00Z",
+                offset=-1,
+            )
+        with pytest.raises(ValueError, match="non-negative integer"):
+            archive_served_exposures(
+                con,
+                run_id="run-invalid-bool",
+                recommendations=[first],
+                presented_at="2026-11-29T00:00:00Z",
+                offset=True,
+            )
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,session_id,candidate_count,metadata,created_at) "
+            "VALUES('run-offset-8','test','v1','',2,'{\"status\":\"recommended\",\"offset\":8}','2026-11-29T00:00:00Z')"
+        )
+        archived = archive_served_exposures(
+            con,
+            run_id="run-offset-8",
+            recommendations=[first, second],
+            presented_at="2026-11-29T00:00:00Z",
+            offset=8,
+        )
+        exposure_ranks = [
+            (int(item["candidate_id"]), int(item["rank"]))
+            for item in con.execute(
+                "SELECT candidate_id, rank FROM recommendation_evidence_exposures "
+                "WHERE run_id=? ORDER BY rank",
+                ("run-offset-8",),
+            ).fetchall()
+        ]
+
+    assert archived == 2
+    assert exposure_ranks == [(int(first["id"]), 9), (int(second["id"]), 10)]
 
 
 def test_llm_rerank_precedes_discovery_slate_diversification_in_replay(

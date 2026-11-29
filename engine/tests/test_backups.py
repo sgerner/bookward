@@ -1852,6 +1852,23 @@ def test_backups_and_restores_never_delay_health_or_other_profiles_while_same_pr
                     "saved",
                 ),
             ).lastrowid
+            alice_discovery_id = con.execute(
+                "INSERT INTO candidates(source_id,title,author,normalized_key,status,score) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    alice_source_id,
+                    "Discovery slate pick",
+                    "Ursula K. Le Guin",
+                    "discovery slate pick::ursula k. le guin",
+                    "recommended",
+                    88.0,
+                ),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9,"
+                "metadata_confidence=0.85 WHERE candidate_id=?",
+                (alice_discovery_id,),
+            )
 
     with profile_scope(bob["profile_id"]):
         initialize(seed_demo=False)

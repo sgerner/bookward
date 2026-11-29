@@ -187,7 +187,16 @@ export function engineStatus(error: unknown, passthroughStatus?: number): number
   return 503;
 }
 
-export async function engine<T>(path: string, init?: RequestInit, timeoutMs = 30_000): Promise<T> {
+export type EngineResponse<T> = {
+  data: T;
+  headers: Headers;
+};
+
+export async function engineWithHeaders<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs = 30_000
+): Promise<EngineResponse<T>> {
   const timeout = AbortSignal.timeout(timeoutMs);
   const headers = new Headers(init?.headers);
   if (!(init?.body instanceof FormData) && !headers.has('content-type')) headers.set('content-type', 'application/json');
@@ -212,10 +221,17 @@ export async function engine<T>(path: string, init?: RequestInit, timeoutMs = 30
     );
   }
   try {
-    return (await response.json()) as T;
+    return {
+      data: (await response.json()) as T,
+      headers: response.headers
+    };
   } catch {
     throw new EngineError(ENGINE_UNAVAILABLE_MESSAGE, 503, true);
   }
+}
+
+export async function engine<T>(path: string, init?: RequestInit, timeoutMs = 30_000): Promise<T> {
+  return (await engineWithHeaders<T>(path, init, timeoutMs)).data;
 }
 
 export async function engineStream(path: string, init?: RequestInit): Promise<Response> {

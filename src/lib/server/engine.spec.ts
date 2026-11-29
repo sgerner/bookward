@@ -4,6 +4,7 @@ import {
 	EngineError,
 	engine,
 	engineStatus,
+	engineWithHeaders,
 	isEngineUnavailable,
 	sanitizeEngineMessage,
 	validateClientIpConfig
@@ -232,5 +233,24 @@ describe('private engine client', () => {
 		vi.stubEnv('ADDRESS_HEADER', 'x-forwarded-for');
 		vi.stubEnv('ENGINE_SERVICE_SECRET', '');
 		await expect(engine('/auth/config')).rejects.toThrow(/ENGINE_SERVICE_SECRET must be set/);
+	});
+
+	it('returns parsed data and upstream pagination headers via engineWithHeaders', async () => {
+		const fetchMock = vi.fn().mockResolvedValue(
+			new Response(JSON.stringify([{ id: 1 }]), {
+				status: 200,
+				headers: {
+					'content-type': 'application/json',
+					'x-bookward-has-more': 'true',
+					'x-bookward-recommendation-run': 'run-header-1'
+				}
+			})
+		);
+		vi.stubGlobal('fetch', fetchMock);
+
+		const response = await engineWithHeaders<Array<{ id: number }>>('/api/recommendations?limit=8');
+		expect(response.data).toEqual([{ id: 1 }]);
+		expect(response.headers.get('x-bookward-has-more')).toBe('true');
+		expect(response.headers.get('x-bookward-recommendation-run')).toBe('run-header-1');
 	});
 });

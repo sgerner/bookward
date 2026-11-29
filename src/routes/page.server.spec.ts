@@ -3018,4 +3018,80 @@ describe("page actions", () => {
     expect(result.decision_slice?.items).toHaveLength(24);
     expect(result.decision_slice?.items[0].title).toBe("Deferred Book 100");
   });
+
+  it("keeps recommendation_run_id off non-Discover overview cards while preserving Discover card run IDs", async () => {
+    const makeOverviewBook = (
+      id: number,
+      status: "recommended" | "saved" | "imported",
+      recommendation_run_id?: string,
+    ) => ({
+      id,
+      title: `Overview Book ${id}`,
+      author: "Overview Author",
+      description: "Summary",
+      cover_url: "",
+      source_url: "",
+      source_id: 1,
+      release_date: "2026-10-01",
+      date_kind: "day",
+      genres: ["Fantasy"],
+      score: 88,
+      metadata_confidence: 0.9,
+      explanation: ["Match"],
+      status,
+      source_name: "Default",
+      ...(recommendation_run_id !== undefined ? { recommendation_run_id } : {}),
+    });
+
+    const overview = {
+      recommendation_run_id: "run-overview-discover-01",
+      recommendations: [
+        makeOverviewBook(1, "recommended"),
+        makeOverviewBook(2, "saved", "run-overview-discover-01"),
+        makeOverviewBook(3, "imported", "run-overview-discover-01"),
+      ],
+      decisions: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(() =>
+        new Response(JSON.stringify(overview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+
+    const result = (await load({
+      url: new URL("http://bookward.test/"),
+      locals: { user: null },
+    } as never)) as {
+      books: Array<{ id: number; status: string; recommendation_run_id: string }>;
+    };
+
+    expect(
+      result.books.map((book) => ({
+        id: book.id,
+        status: book.status,
+        recommendation_run_id: book.recommendation_run_id,
+      })),
+    ).toEqual([
+      { id: 1, status: "recommended", recommendation_run_id: "run-overview-discover-01" },
+      { id: 2, status: "saved", recommendation_run_id: "" },
+      { id: 3, status: "imported", recommendation_run_id: "" },
+    ]);
+  });
 });

@@ -982,7 +982,7 @@ def test_goodreads_import_runs_read_attribution(database):
     with transaction() as con:
         source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
         con.execute(
-            "INSERT INTO candidates(title,author,source_id,normalized_key) VALUES(?,?,?,?)",
+            "INSERT INTO candidates(title,author,status,source_id,normalized_key) VALUES(?,?,'recommended',?,?)",
             ("Imported later", "A Reader", source_id, "imported later a reader"),
         )
         candidate_id = con.execute("SELECT id FROM candidates WHERE title='Imported later'").fetchone()[0]
@@ -2419,7 +2419,7 @@ def test_storygraph_csv_import_attributes_dated_fractional_rating_outcomes(datab
     with transaction() as con:
         source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
         con.execute(
-            "INSERT INTO candidates(title,author,source_id,normalized_key) VALUES(?,?,?,?)",
+            "INSERT INTO candidates(title,author,status,source_id,normalized_key) VALUES(?,?,'recommended',?,?)",
             ("StoryGraph Pick", "Primary Writer", source_id, "storygraph pick primary writer"),
         )
         candidate_id = con.execute(
