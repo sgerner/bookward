@@ -459,11 +459,13 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
                       id: 301,
                       algorithm_score: 96.2,
                       algorithm_explanation: ['Refreshed background score'],
+                      metadata_confidence: 0.95,
                     },
                     {
                       id: 302,
                       algorithm_score: 84.0,
                       algorithm_explanation: ['Atmospheric mystery'],
+                      metadata_confidence: 0.9,
                     },
                   ],
                 }),
