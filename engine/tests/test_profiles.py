@@ -1955,6 +1955,114 @@ def test_deferred_heartbeat_cancels_live_job_at_lease_expiry_before_duplicate_re
     assert final_job["result"] == '{"attempt": 2}'
 
 
+def test_lost_lease_cancellation_preserves_attempts_when_lock_releases_immediately(
+    identity_store, monkeypatch
+):
+    monkeypatch.setattr(jobs, "JOB_LEASE_SECONDS", 0.08)
+    monkeypatch.setattr(jobs, "JOB_HEARTBEAT_SECONDS", 0.02)
+    monkeypatch.setattr(jobs, "JOB_DEFERRED_HEARTBEAT_RETRY_SECONDS", 0.02)
+    monkeypatch.setattr(jobs, "JOB_REAPER_SECONDS", 0.02)
+
+    alice = profiles.create_account(
+        "hb-immediate-unlock-alice", "hb-immediate-unlock-password-long"
+    )
+    with profile_scope(alice["profile_id"]):
+        initialize(seed_demo=False)
+        retry_job_id = enqueue_job("retry_after_lost_lease")
+
+    alice_path = profile_database_path(alice["profile_id"])
+    first_started = Event()
+    lock_held = Event()
+    release_lock = Event()
+    holder_released = Event()
+    stop = asyncio.Event()
+    attempts_seen = 0
+
+    def hold_exclusive_until_cancelled():
+        with database_lock(alice_path):
+            lock_held.set()
+            release_lock.wait(timeout=5)
+        holder_released.set()
+
+    async def retry_handler(kind: str):
+        nonlocal attempts_seen
+        assert kind == "retry_after_lost_lease"
+        attempts_seen += 1
+        if attempts_seen == 1:
+            first_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                # Deterministically release the exclusive lock before CancelledError
+                # unwinds to worker_loop so _requeue_aborted_job acquires try_shared().
+                release_lock.set()
+                await asyncio.to_thread(holder_released.wait, 2)
+                raise
+        stop.set()
+        return {"attempt": attempts_seen}
+
+    async def run_retry_case():
+        worker = asyncio.create_task(worker_loop(retry_handler, stop))
+        holder = Thread(target=hold_exclusive_until_cancelled, daemon=True)
+        try:
+            assert await asyncio.to_thread(first_started.wait, 2)
+            holder.start()
+            assert await asyncio.to_thread(lock_held.wait, 2)
+            await asyncio.wait_for(worker, timeout=3)
+        finally:
+            release_lock.set()
+            stop.set()
+            await asyncio.gather(worker, return_exceptions=True)
+            await asyncio.to_thread(holder.join, 2)
+
+    asyncio.run(run_retry_case())
+    assert attempts_seen == 2
+    with profile_scope(alice["profile_id"]), connect() as con:
+        retried_row = con.execute(
+            "SELECT status,attempts,result FROM jobs WHERE id=?", (retry_job_id,)
+        ).fetchone()
+    assert retried_row["status"] == "complete"
+    assert retried_row["attempts"] == 2
+    assert retried_row["result"] == '{"attempt": 2}'
+
+    # Also verify JOB_MAX_ATTEMPTS exhaustion fails the job instead of refunding attempts.
+    with profile_scope(alice["profile_id"]):
+        exhausted_job_id = enqueue_job("exhaust_on_lost_lease")
+        with transaction() as con:
+            con.execute(
+                "UPDATE jobs SET attempts=? WHERE id=?",
+                (jobs.JOB_MAX_ATTEMPTS - 1, exhausted_job_id),
+            )
+        assert jobs._requeue_aborted_job(
+            alice["profile_id"],
+            exhausted_job_id,
+            "missing-token",
+            0,
+            lease_lost=True,
+        ) is False
+        with transaction() as con:
+            con.execute(
+                "UPDATE jobs SET status='running',lease_token='final-lease',attempts=? WHERE id=?",
+                (jobs.JOB_MAX_ATTEMPTS, exhausted_job_id),
+            )
+        assert jobs._requeue_aborted_job(
+            alice["profile_id"],
+            exhausted_job_id,
+            "final-lease",
+            0,
+            lease_lost=True,
+        ) is True
+        with connect() as con:
+            exhausted_row = con.execute(
+                "SELECT status,attempts,error,lease_token FROM jobs WHERE id=?",
+                (exhausted_job_id,),
+            ).fetchone()
+    assert exhausted_row["status"] == "failed"
+    assert exhausted_row["attempts"] == jobs.JOB_MAX_ATTEMPTS
+    assert exhausted_row["error"] == "Job lease expired after maximum attempts"
+    assert exhausted_row["lease_token"] is None
+
+
 def test_quiesce_requeues_active_worker_job_and_times_out_on_stuck_connection(
     identity_store,
 ):

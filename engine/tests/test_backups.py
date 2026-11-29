@@ -2738,3 +2738,36 @@ def test_backup_scheduler_loop_runs_due_checks_off_event_loop_thread(
     assert observed_threads["profile_due"] and loop_thread_id not in observed_threads["profile_due"]
     assert alice["profile_id"] not in checked_profiles
     assert set(checked_profiles) == {"legacy", bob["profile_id"]}
+
+
+def test_list_and_prune_backups_tie_break_identical_second_and_mtime_ns(
+    database, monkeypatch
+):
+    import os
+
+    monkeypatch.setattr(settings, "backup_retention_count", 2)
+    first = backups.create_backup()
+    backup_dir = backups.backup_directory()
+    source_bytes = (backup_dir / f"{first['id']}.sqlite3").read_bytes()
+
+    same_second_ids = [
+        "bookward-20261128T225500Z-aaaa1111",
+        "bookward-20261128T225500Z-bbbb2222",
+        "bookward-20261128T225500Z-cccc3333",
+    ]
+    shared_ns = 1764370500_000_000_000
+    for snap_id in same_second_ids:
+        snap_path = backup_dir / f"{snap_id}.sqlite3"
+        snap_path.write_bytes(source_bytes)
+        snap_path.chmod(0o600)
+        os.utime(snap_path, ns=(shared_ns, shared_ns))
+
+    listed = backups.list_backups()
+    same_second_listed = [
+        item["id"] for item in listed if item["id"] in set(same_second_ids)
+    ]
+    assert same_second_listed == sorted(same_second_ids, reverse=True)
+
+    backups._prune_backups()
+    after_prune = backups.list_backups()
+    assert len(after_prune) == 2
