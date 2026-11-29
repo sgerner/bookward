@@ -239,4 +239,81 @@ describe("Undo decision form enhancement", () => {
     expect(clearUndoSnapshots).not.toHaveBeenCalled();
     expect(announceError).toHaveBeenCalledWith("Network connection lost.");
   });
+
+  it("runs prepareFocusHandoff before optimistic mutation and reports failed/terminalConflict outcomes after setPending(false)", async () => {
+    const events: string[] = [];
+    const submitter = {} as HTMLElement;
+
+    const submit = createUndoDecisionSubmit({
+      key: "undo-31-140",
+      setPending: (_key, pending) => {
+        events.push(`pending:${pending}`);
+      },
+      startOptimistic: () => {
+        events.push("startOptimistic");
+        return {
+          rollback: () => {
+            events.push("rollback");
+          },
+        };
+      },
+      clearUndoKey: () => {
+        events.push("clearUndoKey");
+      },
+      clearUndoSnapshots: () => {
+        events.push("clearUndoSnapshots");
+      },
+      announceError: vi.fn(),
+      prepareFocusHandoff: ({ ids, submitter: receivedSubmitter }) => {
+        expect(ids).toEqual([31]);
+        expect(receivedSubmitter).toBe(submitter);
+        events.push("prepareFocusHandoff");
+        return {
+          afterOptimistic: () => {
+            events.push("afterOptimistic");
+          },
+          afterSettled: async ({ failed, terminalConflict }) => {
+            events.push(`afterSettled:${failed}:${terminalConflict}`);
+          },
+        };
+      },
+    });
+
+    const formData = new FormData();
+    formData.append("id", "31");
+    formData.append("decision_id", "140");
+
+    const callback = await submit({
+      formData,
+      action: new URL("http://bookward.test/?/undoDecision"),
+      formElement: {} as HTMLFormElement,
+      submitter,
+      cancel: vi.fn(),
+      controller: new AbortController(),
+    } as never);
+
+    await callback!({
+      result: {
+        type: "failure",
+        status: 409,
+        data: { message: "Only the latest decision can be undone" },
+      },
+      update: vi.fn().mockResolvedValue(undefined),
+      action: new URL("http://bookward.test/?/undoDecision"),
+      formData,
+      formElement: {} as HTMLFormElement,
+    } as never);
+
+    expect(events).toEqual([
+      "prepareFocusHandoff",
+      "pending:true",
+      "startOptimistic",
+      "afterOptimistic",
+      "rollback",
+      "clearUndoSnapshots",
+      "clearUndoKey",
+      "pending:false",
+      "afterSettled:true:true",
+    ]);
+  });
 });

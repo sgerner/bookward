@@ -11,6 +11,14 @@ export function isTerminalUndoErrorStatus(status: number | undefined): boolean {
 	return status === 404 || status === 409;
 }
 
+export type UndoFocusLifecycle = {
+	afterOptimistic?: () => void;
+	afterSettled?: (outcome: {
+		failed: boolean;
+		terminalConflict: boolean;
+	}) => Promise<void> | void;
+};
+
 export function createUndoDecisionSubmit(options: {
 	key: string;
 	setPending: (key: string, pending: boolean) => void;
@@ -18,8 +26,12 @@ export function createUndoDecisionSubmit(options: {
 	clearUndoKey: (key: string) => void;
 	clearUndoSnapshots?: (ids: number[]) => void;
 	announceError: (message: string) => void;
+	prepareFocusHandoff?: (context: {
+		ids: number[];
+		submitter: HTMLElement | null;
+	}) => UndoFocusLifecycle | void;
 }): SubmitFunction {
-	return ({ formData }) => {
+	return ({ formData, submitter }) => {
 		const ids = [
 			...new Set(
 				formData
@@ -28,6 +40,10 @@ export function createUndoDecisionSubmit(options: {
 					.filter((id) => Number.isInteger(id))
 			)
 		];
+		const focusLifecycle = options.prepareFocusHandoff?.({
+			ids,
+			submitter: submitter ?? null
+		});
 		options.setPending(options.key, true);
 		let change: OptimisticChange | void;
 		try {
@@ -35,8 +51,10 @@ export function createUndoDecisionSubmit(options: {
 		} catch {
 			change = undefined;
 		}
+		focusLifecycle?.afterOptimistic?.();
 		return async ({ update, result }) => {
 			const succeeded = result.type === 'success' || result.type === 'redirect';
+			let failed = !succeeded;
 			const status =
 				'status' in result && typeof result.status === 'number' ? result.status : undefined;
 			const terminalConflict = !succeeded && isTerminalUndoErrorStatus(status);
@@ -65,6 +83,7 @@ export function createUndoDecisionSubmit(options: {
 					change?.commit?.();
 				}
 			} catch (error) {
+				failed = true;
 				rollback();
 				options.announceError(
 					error instanceof Error
@@ -73,6 +92,7 @@ export function createUndoDecisionSubmit(options: {
 				);
 			} finally {
 				options.setPending(options.key, false);
+				await focusLifecycle?.afterSettled?.({ failed, terminalConflict });
 			}
 		};
 	};
