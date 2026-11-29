@@ -7,7 +7,11 @@ import {
   engineStatus,
   isPayloadTooLarge,
 } from "#lib/server/engine.js";
-import { parseStarRating } from "#lib/reading-history-ratings.js";
+import {
+  RATING_VALIDATION_MESSAGE,
+  isQuarterStarRating,
+  parseStarRating,
+} from "#lib/reading-history-ratings.js";
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
 
@@ -675,19 +679,28 @@ export const actions: Actions = {
   markRead: async ({ request }) => {
     const data = await request.formData();
     const id = idSchema.safeParse(data.get("id"));
-    const rawRating = formText(data, "rating");
-    const parsedRating = rawRating
-      ? parseStarRating(rawRating)
-      : ({ ok: true, value: null } as const);
+    const rawRatingEntry = data.get("rating");
+    const rawRating =
+      typeof rawRatingEntry === "string" ? rawRatingEntry.trim() : "";
+    const parsedRating =
+      rawRatingEntry instanceof File
+        ? ({ ok: false, message: RATING_VALIDATION_MESSAGE } as const)
+        : rawRating
+          ? parseStarRating(rawRating)
+          : ({ ok: true, value: null } as const);
     const rating =
-      rawRating && parsedRating.ok && parsedRating.value !== null
+      parsedRating.ok && parsedRating.value !== null
         ? parsedRating.value
         : undefined;
     const historical = ["1", "true", "on"].includes(
       formText(data, "historical").toLowerCase(),
     );
     const parsedReadAt = parseReadAtDateInput(formText(data, "read_at"));
-    if (!id.success || !parsedRating.ok) {
+    if (
+      !id.success ||
+      !parsedRating.ok ||
+      (rating !== undefined && !isQuarterStarRating(rating))
+    ) {
       return fail(400, {
         message:
           "Choose a valid book and an optional rating in 0.25-star increments from 0.25 to 5.",
