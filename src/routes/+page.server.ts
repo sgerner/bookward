@@ -606,29 +606,36 @@ export const actions: Actions = {
       recommended: "restore",
     }[status.data];
     try {
-      const result = await engine<{ decision_id?: number }>(
+      const result = await engine<{ status?: string; decision_id?: number }>(
         `/api/recommendations/${id.data}/feedback`, {
         method: "POST",
         body: JSON.stringify({ action, ...(runId ? { run_id: runId } : {}) }),
       });
+      const movedToDormantNew =
+        status.data === "recommended" && result.status === "new";
       const messages = {
         saved: "Saved to your shortlist.",
         rejected: "Passed on this recommendation.",
         maybe_later: "Set aside for later.",
-        recommended: "Returned to Discover.",
+        recommended: movedToDormantNew
+          ? "Removed from your shortlist."
+          : "Returned to Discover.",
       };
       return {
         message: messages[status.data],
+        ...(movedToDormantNew ? { status: "new" as const } : {}),
         ...(result.decision_id
           ? {
               undo_id: result.decision_id,
               id: id.data,
-              undo_label: {
-                saved: "shortlisting this book",
-                rejected: "passing on this book",
-                maybe_later: "setting this book aside",
-                recommended: "restoring this book",
-              }[status.data],
+              undo_label: movedToDormantNew
+                ? "removing this book from your shortlist"
+                : {
+                    saved: "shortlisting this book",
+                    rejected: "passing on this book",
+                    maybe_later: "setting this book aside",
+                    recommended: "restoring this book",
+                  }[status.data],
             }
           : {}),
       };
@@ -1218,10 +1225,18 @@ export const actions: Actions = {
       .parse(data.get("run_id"));
     if (!id.success) return fail(400, { message: "Invalid book." });
     try {
-      await engine(`/api/recommendations/${id.data}/import`, {
-        method: "POST",
-        body: JSON.stringify(runId ? { run_id: runId } : {}),
-      });
+      const result = await engine<{ duplicate?: boolean }>(
+        `/api/recommendations/${id.data}/import`,
+        {
+          method: "POST",
+          body: JSON.stringify(runId ? { run_id: runId } : {}),
+        },
+      );
+      if (result.duplicate) {
+        return {
+          message: "Book is already on the Librarr wishlist for this format.",
+        };
+      }
       return { message: "Book added to the Librarr wishlist." };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });

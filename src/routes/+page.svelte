@@ -60,6 +60,7 @@
   import {
     createLogoutSubmit,
     createMarkReadSubmit,
+    createUndoDecisionSubmit,
   } from "#lib/reader-form-actions.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import { payloadErrorMessage } from "#lib/client-errors.js";
@@ -102,6 +103,7 @@
     READING_HISTORY_SCORE_BATCH_SIZE,
     readUrlViewState,
     reconcileBookMutation,
+    reconcileClientSliceMutation,
     reconcilePagedBooks,
     runReadingHistoryScoreBatches,
     sortReadingHistory,
@@ -123,6 +125,7 @@
   type FormState = {
     message?: string;
     error?: boolean;
+    status?: string;
     token?: string;
     id?: number;
     undo_id?: number;
@@ -166,7 +169,7 @@
   };
   type LibrarrResult = Record<string, unknown>;
   type OptimisticChange = {
-    commit?: () => void;
+    commit?: (committedStatus?: string) => void;
     rollback?: () => void;
   };
   type OptimisticFactory = (formData: FormData) => OptimisticChange | void;
@@ -1392,48 +1395,18 @@
   }
 
   function submitUndoDecision(key: string): SubmitFunction {
-    return ({ formData }) => {
-      withPending(key, true);
-      let change: OptimisticChange | void;
-      try {
-        change = optimisticUndoDecision(formData);
-      } catch {
-        change = undefined;
-      }
-      return async ({ update, result }) => {
-        const succeeded = result.type === "success" || result.type === "redirect";
-        const rollback = () => {
-          try {
-            change?.rollback?.();
-          } catch {
-            // A rollback must never obscure the action result.
-          }
-        };
-        try {
-          if (!succeeded) {
-            rollback();
-          }
-          if (result.type === "error") {
-            announceActionError(actionResultMessage(result));
-            return;
-          }
-          if (succeeded) {
-            notifications.clearUndoKey(key);
-          }
-          await update({ navigate: false });
-          if (succeeded) change?.commit?.();
-        } catch (error) {
-          rollback();
-          announceActionError(
-            error instanceof Error
-              ? error.message
-              : "The request could not be completed. Your change was reverted.",
-          );
-        } finally {
-          withPending(key, false);
+    return createUndoDecisionSubmit({
+      key,
+      setPending: withPending,
+      startOptimistic: optimisticUndoDecision,
+      clearUndoKey: (undoKey) => notifications.clearUndoKey(undoKey),
+      clearUndoSnapshots: (ids) => {
+        for (const id of ids) {
+          undoBookSnapshots.delete(id);
         }
-      };
-    };
+      },
+      announceError: announceActionError,
+    });
   }
 
   function submitMarkRead(bookId: number): SubmitFunction {
@@ -1505,7 +1478,13 @@
           ) {
             resetReadingHistory();
           }
-          if (succeeded) change?.commit?.();
+          const committedStatus =
+            result.type === "success" &&
+            result.data &&
+            typeof (result.data as Record<string, unknown>).status === "string"
+              ? String((result.data as Record<string, unknown>).status)
+              : undefined;
+          if (succeeded) change?.commit?.(committedStatus);
           if (
             succeeded &&
             (key === "sync" ||
@@ -1620,49 +1599,23 @@
     fallbackBook?: PageBook,
   ) {
     const knownBook = allBooks.find((item) => item.id === id) ?? fallbackBook;
-    const prevFilteredDiscover = filteredDiscoverBooks.find((item) => item.id === id);
-    if (
-      prevFilteredDiscover &&
-      prevFilteredDiscover.status === "recommended" &&
-      status !== "recommended"
-    ) {
-      filteredDiscoverOffset = Math.max(0, filteredDiscoverOffset - 1);
-    } else if (
-      prevFilteredDiscover &&
-      prevFilteredDiscover.status !== "recommended" &&
-      status === "recommended"
-    ) {
-      filteredDiscoverOffset += 1;
-    }
-    const prevQueriedDecision = queriedDecisionBooks.find((item) => item.id === id);
-    const wasDecision = Boolean(
-      prevQueriedDecision &&
-        ["rejected", "maybe_later"].includes(prevQueriedDecision.status),
-    );
-    const isDecision = ["rejected", "maybe_later"].includes(status);
-    if (wasDecision && !isDecision) {
-      queriedDecisionOffset = Math.max(0, queriedDecisionOffset - 1);
-    } else if (!wasDecision && isDecision && prevQueriedDecision) {
-      queriedDecisionOffset += 1;
-    }
-    const updateSlice = (items: PageBook[]) =>
-      items.some((item) => item.id === id)
-        ? items.map((item) => (item.id === id ? { ...item, status } : item))
-        : items;
-    filteredDiscoverBooks = updateSlice(filteredDiscoverBooks);
-    if (
-      isDecision &&
-      !prevQueriedDecision &&
-      queriedDecisionLoadedKey !== "" &&
-      knownBook &&
-      (decisionFilter === "all" || decisionFilter === status) &&
-      matchesBookFilter(knownBook, decisionsSearch, decisionsGenre)
-    ) {
-      queriedDecisionBooks = [{ ...knownBook, status }, ...queriedDecisionBooks];
-      queriedDecisionOffset += 1;
-    } else {
-      queriedDecisionBooks = updateSlice(queriedDecisionBooks);
-    }
+    const nextSlices = reconcileClientSliceMutation({
+      filteredDiscoverBooks,
+      filteredDiscoverOffset,
+      queriedDecisionBooks,
+      queriedDecisionOffset,
+      queriedDecisionLoadedKey,
+      decisionFilter,
+      id,
+      nextStatus: status,
+      knownBook,
+      matchesDecisionsFilter: (book) =>
+        matchesBookFilter(book, decisionsSearch, decisionsGenre),
+    });
+    filteredDiscoverBooks = nextSlices.filteredDiscoverBooks;
+    filteredDiscoverOffset = nextSlices.filteredDiscoverOffset;
+    queriedDecisionBooks = nextSlices.queriedDecisionBooks;
+    queriedDecisionOffset = nextSlices.queriedDecisionOffset;
   }
 
   function optimisticBookStatus(
@@ -1674,28 +1627,37 @@
     const decisionIndex = additionalDecisionBooks.findIndex((item) => item.id === id);
     const book = allBooks.find((item) => item.id === id);
     if (!book) return;
-    if (recordUndo && ["saved", "rejected", "maybe_later"].includes(status)) {
+    if (
+      recordUndo &&
+      ["saved", "rejected", "maybe_later", "recommended", "new"].includes(status)
+    ) {
       undoBookSnapshots.set(id, {
         book: { ...book },
         previousStatus: book.status,
         discoverIndex,
         decisionIndex,
       });
-    } else if (status === "recommended" || status === "read") {
+    } else if (
+      status === "recommended" ||
+      status === "new" ||
+      status === "read" ||
+      status === "imported"
+    ) {
       undoBookSnapshots.delete(id);
     }
     const snapshot = { ...book };
     const previous = bookStatusOverrides[id];
     bookStatusOverrides = { ...bookStatusOverrides, [id]: status };
     return {
-      commit: () => {
+      commit: (committedStatus?: string) => {
+        const effectiveStatus = committedStatus || status;
         const reconciled = reconcileBookMutation({
           serverBooks: data.books,
           serverDecisions: data.decisions,
           additionalDiscoverBooks,
           additionalDecisionBooks,
           id,
-          nextStatus: status,
+          nextStatus: effectiveStatus,
           snapshot,
         });
         additionalDiscoverBooks = reconciled.additionalDiscoverBooks;
@@ -1706,7 +1668,7 @@
         unfilteredDecisionOffset =
           data.decisions.length + reconciled.additionalDecisionBooks.length;
         if (bookStatusOverrides[id] !== status) return;
-        applyCommittedStatusToClientSlices(id, status, snapshot);
+        applyCommittedStatusToClientSlices(id, effectiveStatus, snapshot);
         const next = { ...bookStatusOverrides };
         delete next[id];
         bookStatusOverrides = next;
@@ -1725,9 +1687,21 @@
   function optimisticDecision(formData: FormData) {
     const id = Number(formData.get("id"));
     const status = String(formData.get("status") ?? "");
-    return Number.isInteger(id) && ["saved", "rejected", "maybe_later", "recommended"].includes(status)
-      ? optimisticBookStatus(id, status, true)
-      : undefined;
+    if (
+      !Number.isInteger(id) ||
+      !["saved", "rejected", "maybe_later", "recommended"].includes(status)
+    ) {
+      return undefined;
+    }
+    const existing = allBooks.find((item) => item.id === id);
+    const targetStatus =
+      status === "recommended" &&
+      existing &&
+      (existing.status === "saved" || existing.status === "imported") &&
+      !isBookRestorable(existing)
+        ? "new"
+        : status;
+    return optimisticBookStatus(id, targetStatus, true);
   }
 
   function optimisticUndoDecision(formData: FormData): OptimisticChange | void {
@@ -1896,7 +1870,54 @@
 
   function optimisticImport(formData: FormData) {
     const id = Number(formData.get("id"));
-    return Number.isInteger(id) ? optimisticBookStatus(id, "imported") : undefined;
+    if (!Number.isInteger(id)) return undefined;
+    const change = optimisticBookStatus(id, "imported");
+    return {
+      commit: (committedStatus?: string) => {
+        notifications.clearUndoForBook(id);
+        change?.commit?.(committedStatus);
+      },
+      rollback: () => change?.rollback?.(),
+    };
+  }
+
+  function markLibrarrBookImported(bookId: number): OptimisticChange {
+    notifications.clearUndoForBook(bookId);
+    undoBookSnapshots.delete(bookId);
+    const existingBook = allBooks.find((item) => item.id === bookId);
+    const snapshot = existingBook ? { ...existingBook } : undefined;
+    bookStatusOverrides = { ...bookStatusOverrides, [bookId]: "imported" };
+    return {
+      commit: () => {
+        const reconciled = reconcileBookMutation({
+          serverBooks: data.books,
+          serverDecisions: data.decisions,
+          additionalDiscoverBooks,
+          additionalDecisionBooks,
+          id: bookId,
+          nextStatus: "imported",
+          snapshot,
+        });
+        additionalDiscoverBooks = reconciled.additionalDiscoverBooks;
+        additionalDecisionBooks = reconciled.additionalDecisionBooks;
+        unfilteredDiscoverOffset =
+          data.books.filter((item) => item.status === "recommended").length +
+          reconciled.additionalDiscoverBooks.length;
+        unfilteredDecisionOffset =
+          data.decisions.length + reconciled.additionalDecisionBooks.length;
+        if (data.books.some((item) => item.id === bookId)) {
+          applyCommittedStatusToClientSlices(bookId, "imported", snapshot);
+        }
+        if (
+          bookStatusOverrides[bookId] === "imported" &&
+          data.books.some((item) => item.id === bookId && item.status === "imported")
+        ) {
+          const next = { ...bookStatusOverrides };
+          delete next[bookId];
+          bookStatusOverrides = next;
+        }
+      },
+    };
   }
 
   function optimisticShortlistBulk(formData: FormData) {
@@ -2970,9 +2991,13 @@
     librarrAdded = new Set([...librarrAdded, identity]);
     librarrSearchError = "";
     librarrSearchMessage = "";
+    const targetBook = librarrSearchBook;
     try {
-      const runId = librarrSearchBook
-        ? String(allBooks.find((book) => book.id === librarrSearchBook?.id)?.recommendation_run_id || "").trim()
+      const existingBook = targetBook
+        ? allBooks.find((book) => book.id === targetBook.id)
+        : undefined;
+      const runId = existingBook
+        ? String(existingBook.recommendation_run_id || "").trim()
         : "";
       const response = await fetch("/api/librarr/download", {
         method: "POST",
@@ -2981,23 +3006,34 @@
           buildLibrarrDownloadPayload(
             librarrSearchedMediaType,
             result,
-            librarrSearchBook?.id,
+            targetBook?.id,
             runId,
           ),
         ),
       });
       const payload = (await response.json().catch(() => ({}))) as {
+        candidate?: { id?: number; status?: string };
         message?: string;
         detail?: string;
       };
       if (!response.ok)
         throw new Error(payloadErrorMessage(payload, "Librarr could not add that book."));
-      if (librarrSearchBook) recordBookEvent(librarrSearchBook.id, "librarr_import", { result_index: index });
+      if (targetBook) recordBookEvent(targetBook.id, "librarr_import", { result_index: index });
+      const candidateId = payload.candidate?.id ?? targetBook?.id;
+      const markedImported =
+        candidateId !== undefined &&
+        (payload.candidate?.status === "imported" ||
+          (!payload.candidate?.status && existingBook?.status !== "read"));
+      const importedChange =
+        markedImported && candidateId !== undefined
+          ? markLibrarrBookImported(candidateId)
+          : undefined;
       librarrSearchMessage = `${resultTitle(result)} added to Librarr.`;
       if (closeAfter) {
         announceActionSuccess(`${resultTitle(result)} added to Librarr.`);
         closeLibrarrSearch();
         await invalidateAll();
+        importedChange?.commit?.();
       }
       return true;
     } catch (error) {
@@ -3015,6 +3051,11 @@
   }
   async function addHighConfidenceLibrarrResults() {
     if (!highConfidenceLibrarrResults.length || librarrAddingKey !== null || librarrBulkAdding) return;
+    const targetBook = librarrSearchBook;
+    const existingBook = targetBook
+      ? allBooks.find((book) => book.id === targetBook.id)
+      : undefined;
+    const snapshot = existingBook ? { ...existingBook } : undefined;
     librarrBulkAdding = true;
     librarrSearchError = "";
     librarrSearchMessage = "";
@@ -3026,14 +3067,39 @@
       else failed += 1;
     }
     librarrBulkAdding = false;
+    const finalizeBatchImport = async () => {
+      await invalidateAll();
+      if (!targetBook || bookStatusOverrides[targetBook.id] !== "imported") return;
+      notifications.clearUndoForBook(targetBook.id);
+      const reconciled = reconcileBookMutation({
+        serverBooks: data.books,
+        serverDecisions: data.decisions,
+        additionalDiscoverBooks,
+        additionalDecisionBooks,
+        id: targetBook.id,
+        nextStatus: "imported",
+        snapshot,
+      });
+      additionalDiscoverBooks = reconciled.additionalDiscoverBooks;
+      additionalDecisionBooks = reconciled.additionalDecisionBooks;
+      unfilteredDiscoverOffset =
+        data.books.filter((item) => item.status === "recommended").length +
+        reconciled.additionalDiscoverBooks.length;
+      unfilteredDecisionOffset =
+        data.decisions.length + reconciled.additionalDecisionBooks.length;
+      applyCommittedStatusToClientSlices(targetBook.id, "imported", snapshot);
+      const next = { ...bookStatusOverrides };
+      delete next[targetBook.id];
+      bookStatusOverrides = next;
+    };
     if (failed) {
       librarrSearchMessage = added ? `${added} high-confidence match${added === 1 ? "" : "es"} added.` : "No high-confidence matches were added.";
       librarrSearchError = `${failed} match${failed === 1 ? "" : "es"} could not be added. Review the remaining results and try again.`;
-      if (added) await invalidateAll();
+      if (added) await finalizeBatchImport();
     } else if (added) {
       announceActionSuccess(`${added} high-confidence match${added === 1 ? "" : "es"} added to Librarr.`);
       closeLibrarrSearch();
-      await invalidateAll();
+      await finalizeBatchImport();
     }
   }
 
@@ -3720,8 +3786,8 @@
                     {#if !isBookRestorable(book)}
                       <p class="w-full text-xs leading-5 text-surface-700-300">
                         {!isBookSourceEnabled(book)
-                          ? "Re-enable this book’s source to return it to Discover, or shortlist or mark it read directly."
-                          : "This book no longer meets Discover metadata quality checks, so it can only be shortlisted or marked read."}
+                          ? "Re-enable this book’s source in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read."
+                          : "This book has not passed Discover catalog quality checks, so it stays off Discover. You can still shortlist it—and remove it later—or mark it read."}
                       </p>
                     {/if}
                   {:else if book.status === "rejected"}
@@ -3745,8 +3811,8 @@
                     {#if !isBookRestorable(book)}
                       <p class="w-full text-xs leading-5 text-surface-700-300">
                         {!isBookSourceEnabled(book)
-                          ? "Re-enable this book’s source to return it to Discover, or shortlist or mark it read directly."
-                          : "This book no longer meets Discover metadata quality checks, so it can only be shortlisted or marked read."}
+                          ? "Re-enable this book’s source in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read."
+                          : "This book has not passed Discover catalog quality checks, so it stays off Discover. You can still shortlist it—and remove it later—or mark it read."}
                       </p>
                     {/if}
                   {/if}

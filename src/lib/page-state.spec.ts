@@ -8,6 +8,7 @@ import {
   mergeLoadedBooks,
   readUrlViewState,
   reconcileBookMutation,
+  reconcileClientSliceMutation,
   reconcilePagedBooks,
   runReadingHistoryScoreBatches,
   sortReadingHistory,
@@ -484,6 +485,96 @@ describe("paged card reconciliation past item 24", () => {
     );
     expect(reconciled.additionalDiscoverBooks).toEqual([
       book(26, "recommended"),
+    ]);
+  });
+
+  it("removes Librarr-acquired books from filtered Discover and keeps them available for Shortlist", () => {
+    const serverBooks = [book(1, "recommended")];
+    const additionalDiscoverBooks = [
+      book(25, "recommended"),
+      book(26, "recommended"),
+    ];
+    const filteredDiscoverBooks = [
+      book(1, "recommended"),
+      book(25, "recommended"),
+      book(99, "recommended"),
+    ];
+
+    const clientSlices = reconcileClientSliceMutation({
+      filteredDiscoverBooks,
+      filteredDiscoverOffset: 3,
+      queriedDecisionBooks: [],
+      queriedDecisionOffset: 0,
+      queriedDecisionLoadedKey: "",
+      decisionFilter: "all",
+      id: 99,
+      nextStatus: "imported",
+      knownBook: book(99, "recommended"),
+      matchesDecisionsFilter: () => true,
+    });
+    expect(clientSlices.filteredDiscoverBooks?.map((item) => item.id)).toEqual([
+      1,
+      25,
+    ]);
+    expect(clientSlices.filteredDiscoverOffset).toBe(2);
+
+    // Once server overview refreshes with the newly imported shortlist card,
+    // additionalDiscoverBooks drops any stale Discover entry while Shortlist shows it as imported.
+    const refreshedServerBooks = [...serverBooks, book(99, "imported")];
+    const reconciled = reconcileBookMutation({
+      serverBooks: refreshedServerBooks,
+      serverDecisions: [],
+      additionalDiscoverBooks: [...additionalDiscoverBooks, book(99, "recommended")],
+      additionalDecisionBooks: [],
+      id: 99,
+      nextStatus: "imported",
+      snapshot: book(99, "recommended"),
+    });
+    expect(reconciled.additionalDiscoverBooks.map((item) => item.id)).toEqual([
+      25,
+      26,
+    ]);
+    const merged = mergeLoadedBooks(
+      refreshedServerBooks,
+      [],
+      reconciled.additionalDiscoverBooks,
+      reconciled.additionalDecisionBooks,
+    );
+    expect(merged.find((item) => item.id === 99)).toEqual(
+      book(99, "imported"),
+    );
+  });
+
+  it("keeps dormant 'new' Shortlist removals out of Discover and History slices", () => {
+    const reconciled = reconcileBookMutation({
+      serverBooks: [book(1, "recommended")],
+      serverDecisions: [],
+      additionalDiscoverBooks: [book(42, "saved")],
+      additionalDecisionBooks: [],
+      id: 42,
+      nextStatus: "new",
+      snapshot: book(42, "saved"),
+    });
+    expect(reconciled.additionalDiscoverBooks).toEqual([]);
+    expect(reconciled.additionalDecisionBooks).toEqual([]);
+
+    const clientSlices = reconcileClientSliceMutation({
+      filteredDiscoverBooks: [book(1, "recommended")],
+      filteredDiscoverOffset: 1,
+      queriedDecisionBooks: [book(200, "maybe_later")],
+      queriedDecisionOffset: 1,
+      queriedDecisionLoadedKey: "all::",
+      decisionFilter: "all",
+      id: 42,
+      nextStatus: "new",
+      knownBook: book(42, "saved"),
+      matchesDecisionsFilter: () => true,
+    });
+    expect(clientSlices.filteredDiscoverBooks).toEqual([
+      book(1, "recommended"),
+    ]);
+    expect(clientSlices.queriedDecisionBooks).toEqual([
+      book(200, "maybe_later"),
     ]);
   });
 });

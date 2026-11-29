@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -32,6 +33,29 @@ def normalize_media_type(value: str | None) -> str:
     if media_type not in MEDIA_TYPES:
         raise ValueError("Librarr media type must be ebook or audiobook")
     return media_type
+
+
+def canonical_librarr_url(value: str | None) -> str:
+    raw = str(value or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return raw
+    scheme = parsed.scheme.lower()
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if not scheme or not hostname or parsed.username or parsed.password:
+        return raw
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    try:
+        port = parsed.port
+    except ValueError:
+        return raw
+    default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    authority = f"{host_part}:{port}" if port is not None and not default_port else host_part
+    path = parsed.path.rstrip("/")
+    return urlunsplit((scheme, authority, path, "", ""))
 
 
 def _service(config: dict[str, Any]) -> tuple[str, dict[str, str]]:

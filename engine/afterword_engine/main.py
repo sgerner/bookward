@@ -96,6 +96,7 @@ from .ranking import normalize_explanation_items, rank_candidates
 from .secrets import auth_registry_key, installation_key_path, seal, unseal
 from .librarr import (
     StreamingUnsupportedError,
+    canonical_librarr_url,
     download as librarr_download,
     normalize_media_type,
     open_search_stream as librarr_open_search_stream,
@@ -3960,6 +3961,13 @@ def _mark_candidate_read_in_connection(
     return read, already_present
 
 
+def _is_candidate_restorable(candidate) -> bool:
+    return (
+        bool(int(candidate["source_enabled"]))
+        and str(candidate["quality_status"]) == "accepted"
+    )
+
+
 def _ensure_candidate_restorable(candidate) -> None:
     if not int(candidate["source_enabled"]):
         source_label = str(candidate["source_name"] or "its source").strip()
@@ -3983,14 +3991,21 @@ def _clear_explicit_feedback_outcomes(
     event_type: str,
     source: str = "ui",
     event_key: str | None = None,
+    include_librarr_import: bool = False,
 ) -> None:
     now = datetime.now(timezone.utc).isoformat()
+    label_kinds = (
+        ("explicit_feedback", "librarr_import")
+        if include_librarr_import
+        else ("explicit_feedback",)
+    )
+    kind_marks = ",".join("?" for _ in label_kinds)
     if event_key is not None:
         con.execute(
-            "DELETE FROM recommendation_outcomes "
-            "WHERE label_kind='explicit_feedback' AND event_id=("
+            f"DELETE FROM recommendation_outcomes "
+            f"WHERE label_kind IN ({kind_marks}) AND event_id=("
             "SELECT id FROM recommendation_events WHERE event_key=?)",
-            (event_key,),
+            (*label_kinds, event_key),
         )
         retract_recommendation_outcome_evidence(
             con,
@@ -3999,14 +4014,15 @@ def _clear_explicit_feedback_outcomes(
             source=source,
             occurred_at=now,
             event_key=event_key,
+            label_kinds=label_kinds,
         )
         return
     con.execute(
-        "DELETE FROM recommendation_outcomes "
-        "WHERE label_kind='explicit_feedback' AND ("
+        f"DELETE FROM recommendation_outcomes "
+        f"WHERE label_kind IN ({kind_marks}) AND ("
         "event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?) "
         "OR impression_id IN (SELECT id FROM recommendation_impressions WHERE candidate_id=?))",
-        (candidate_id, candidate_id),
+        (*label_kinds, candidate_id, candidate_id),
     )
     retract_recommendation_outcome_evidence(
         con,
@@ -4014,6 +4030,7 @@ def _clear_explicit_feedback_outcomes(
         event_type=event_type,
         source=source,
         occurred_at=now,
+        label_kinds=label_kinds,
     )
 
 
@@ -4037,20 +4054,35 @@ def feedback(candidate_id: int, payload: FeedbackIn):
         ).fetchone()
         if not candidate:
             raise HTTPException(404, "Recommendation not found")
-        if payload.action == "restore":
-            _ensure_candidate_restorable(candidate)
         previous_status = str(candidate["status"])
+        if payload.action == "restore":
+            pending_import = con.execute(
+                "SELECT 1 FROM librarr_imports WHERE candidate_id=? AND status='pending' LIMIT 1",
+                (candidate_id,),
+            ).fetchone()
+            if pending_import is not None:
+                raise HTTPException(409, "This book is currently being imported to Librarr")
+            if previous_status in {"saved", "imported"}:
+                status = "recommended" if _is_candidate_restorable(candidate) else "new"
+            else:
+                _ensure_candidate_restorable(candidate)
         con.execute("UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (status,candidate_id))
         feedback_id = con.execute(
             "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
             (candidate_id, payload.action, previous_status),
         ).lastrowid
+        if payload.action == "restore":
+            con.execute(
+                "DELETE FROM librarr_imports WHERE candidate_id=? AND status!='pending'",
+                (candidate_id,),
+            )
         if payload.action in {"restore", "maybe_later"}:
             _clear_explicit_feedback_outcomes(
                 con,
                 candidate_id,
                 event_type=payload.action,
                 source="ui",
+                include_librarr_import=(payload.action == "restore"),
             )
         label = 1.0 if payload.action == "save" else 0.0 if payload.action == "reject" else None
         try:
@@ -4108,15 +4140,20 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
     ).fetchone()
     if not current:
         raise HTTPException(404, "Recommendation not found")
+    raw_previous_status = str(decision["previous_status"])
     expected_status = {
         "save": "saved",
         "reject": "rejected",
         "maybe_later": "maybe_later",
         "restore": "recommended",
     }[decision["action"]]
-    if current["status"] != expected_status:
+    expected_statuses = (
+        {"recommended", "new"}
+        if decision["action"] == "restore" and raw_previous_status in {"saved", "imported"}
+        else {expected_status}
+    )
+    if str(current["status"]) not in expected_statuses:
         raise HTTPException(409, "The recommendation changed after this decision")
-    raw_previous_status = str(decision["previous_status"])
     previous_status = "new" if raw_previous_status == "hidden" else raw_previous_status
     con.execute(
         "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -4242,14 +4279,27 @@ def bulk_feedback(payload: BulkFeedbackIn):
             f"WHERE c.id IN ({placeholders})",
             ids,
         ).fetchall()
-        if payload.action == "restore":
-            for item in rows_found:
-                _ensure_candidate_restorable(item)
-        candidate_rows = {
-            int(item["id"]): str(item["status"])
+        rows_found_by_id = {
+            int(item["id"]): item
             for item in rows_found
         }
+        candidate_rows = {
+            candidate_id: str(item["status"])
+            for candidate_id, item in rows_found_by_id.items()
+        }
         found = [candidate_id for candidate_id in ids if candidate_id in candidate_rows]
+        if payload.action == "restore":
+            if found:
+                found_placeholders = ",".join("?" for _ in found)
+                pending_import = con.execute(
+                    f"SELECT 1 FROM librarr_imports WHERE candidate_id IN ({found_placeholders}) AND status='pending' LIMIT 1",
+                    found,
+                ).fetchone()
+                if pending_import is not None:
+                    raise HTTPException(409, "This book is currently being imported to Librarr")
+            for candidate_id in found:
+                if candidate_rows[candidate_id] not in {"saved", "imported"}:
+                    _ensure_candidate_restorable(rows_found_by_id[candidate_id])
         run_candidate_ids: set[int] = set()
         if payload.run_id is not None and found:
             run_placeholders = ",".join("?" for _ in found)
@@ -4261,22 +4311,36 @@ def bulk_feedback(payload: BulkFeedbackIn):
                     (payload.run_id, *found),
                 ).fetchall()
             }
+        applied_statuses: set[str] = set()
         for candidate_id in found:
             previous_status = candidate_rows[candidate_id]
+            target_status = (
+                "recommended"
+                if _is_candidate_restorable(rows_found_by_id[candidate_id])
+                else "new"
+            ) if (
+                payload.action == "restore" and previous_status in {"saved", "imported"}
+            ) else status
+            applied_statuses.add(target_status)
             con.execute(
                 "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (status, candidate_id),
+                (target_status, candidate_id),
             )
             feedback_id = con.execute(
                 "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
                 (candidate_id, payload.action, previous_status),
             ).lastrowid
             if payload.action == "restore":
+                con.execute(
+                    "DELETE FROM librarr_imports WHERE candidate_id=? AND status!='pending'",
+                    (candidate_id,),
+                )
                 _clear_explicit_feedback_outcomes(
                     con,
                     candidate_id,
                     event_type="restore",
                     source="ui",
+                    include_librarr_import=True,
                 )
             candidate_run_id = (
                 payload.run_id if candidate_id in run_candidate_ids else None
@@ -4302,10 +4366,15 @@ def bulk_feedback(payload: BulkFeedbackIn):
                 and previous_status != "read"
             ):
                 decisions.append({"id": candidate_id, "decision_id": int(feedback_id)})
+    effective_status = (
+        "new"
+        if payload.action == "restore" and applied_statuses == {"new"}
+        else status
+    )
     return {
         "updated": len(found),
         "skipped": len(ids) - len(found),
-        "status": status,
+        "status": effective_status,
         "ids": sorted(found),
         "decisions": decisions,
     }
@@ -4377,11 +4446,23 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
             validate_candidate_run_id(con, candidate_id, run_id)
         except ValueError as exc:
             raise HTTPException(400, safe_error_message(exc)) from exc
-    key = hashlib.sha256(f"{candidate_id}:{candidate['normalized_key']}".encode()).hexdigest()
+    if candidate["status"] not in {"saved", "imported", "read"}:
+        raise HTTPException(409, "Shortlist this book before importing it")
+    config = private_settings()
+    raw_librarr_url = str(config.get("librarr_url") or "").strip()
+    librarr_api_key = str(config.get("librarr_api_key") or "").strip()
+    if not raw_librarr_url or not librarr_api_key:
+        raise HTTPException(409, "Connect Librarr first")
+    try:
+        media_type = normalize_media_type(config.get("librarr_media_type"))
+    except ValueError as exc:
+        raise HTTPException(400, safe_error_message(exc)) from exc
+    canonical_url = canonical_librarr_url(raw_librarr_url)
+    key = hashlib.sha256(
+        f"{candidate_id}:{candidate['normalized_key']}:{media_type}:{canonical_url}".encode()
+    ).hexdigest()
     existing = row("SELECT * FROM librarr_imports WHERE idempotency_key=? AND status='complete'", (key,))
     if existing:
-        if candidate["status"] not in {"saved", "imported", "read"}:
-            raise HTTPException(409, "Shortlist this book before importing it")
         with transaction() as con:
             current = con.execute("SELECT status FROM candidates WHERE id=?", (candidate_id,)).fetchone()
             current_status = str(current["status"]) if current else str(candidate["status"])
@@ -4394,9 +4475,8 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
                 current_status = "imported"
                 _record_librarr_import_in_connection(con, candidate_id, run_id=run_id)
         return {"id": candidate_id, "status": current_status, "remote_id": existing["remote_id"], "duplicate": True}
-    if candidate["status"] != "saved": raise HTTPException(409, "Shortlist this book before importing it")
-    config = private_settings()
-    if not config.get("librarr_url") or not config.get("librarr_api_key"): raise HTTPException(409, "Connect Librarr first")
+    if candidate["status"] not in {"saved", "imported"}:
+        raise HTTPException(409, "Shortlist this book before importing it")
     with transaction() as con:
         attempt = con.execute("SELECT status FROM librarr_imports WHERE idempotency_key=?",(key,)).fetchone()
         if attempt and attempt["status"] == "pending": raise HTTPException(409,"This book is already being imported")
@@ -4404,14 +4484,13 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
         else: con.execute("INSERT INTO librarr_imports(candidate_id,idempotency_key,status) VALUES(?,?,'pending')",(candidate_id,key))
     try:
         allowed = {host.strip().lower() for host in settings.librarr_allowed_hosts.split(",") if host.strip()}
-        validate_service_url(config["librarr_url"], allowed)
+        validate_service_url(raw_librarr_url, allowed)
         async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client:
-            media_type = normalize_media_type(config.get("librarr_media_type"))
             _response, body = await stream_bytes_async(
                 client,
                 "POST",
-                f"{config['librarr_url'].rstrip('/')}/api/wishlist",
-                headers={"X-Api-Key": config["librarr_api_key"], "Idempotency-Key": key},
+                f"{raw_librarr_url.rstrip('/')}/api/wishlist",
+                headers={"X-Api-Key": librarr_api_key, "Idempotency-Key": key},
                 json={"title": candidate["title"], "author": candidate["author"], "media_type": media_type},
                 max_bytes=settings.librarr_max_bytes,
                 allowed_content_types=JSON_CONTENT_TYPES,

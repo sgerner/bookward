@@ -3,9 +3,80 @@ import { tick } from 'svelte';
 import { actionResultMessage } from '#lib/action-result-message.js';
 
 export type OptimisticChange = {
-	commit?: () => void;
+	commit?: (committedStatus?: string) => void;
 	rollback?: () => void;
 };
+
+export function isTerminalUndoErrorStatus(status: number | undefined): boolean {
+	return status === 404 || status === 409;
+}
+
+export function createUndoDecisionSubmit(options: {
+	key: string;
+	setPending: (key: string, pending: boolean) => void;
+	startOptimistic: (formData: FormData) => OptimisticChange | void;
+	clearUndoKey: (key: string) => void;
+	clearUndoSnapshots?: (ids: number[]) => void;
+	announceError: (message: string) => void;
+}): SubmitFunction {
+	return ({ formData }) => {
+		const ids = [
+			...new Set(
+				formData
+					.getAll('id')
+					.map((value) => Number(value))
+					.filter((id) => Number.isInteger(id))
+			)
+		];
+		options.setPending(options.key, true);
+		let change: OptimisticChange | void;
+		try {
+			change = options.startOptimistic(formData);
+		} catch {
+			change = undefined;
+		}
+		return async ({ update, result }) => {
+			const succeeded = result.type === 'success' || result.type === 'redirect';
+			const status =
+				'status' in result && typeof result.status === 'number' ? result.status : undefined;
+			const terminalConflict = !succeeded && isTerminalUndoErrorStatus(status);
+			const rollback = () => {
+				try {
+					change?.rollback?.();
+				} catch {
+					// A rollback must never obscure the action result.
+				}
+			};
+			try {
+				if (!succeeded) {
+					rollback();
+				}
+				if (terminalConflict) {
+					options.clearUndoSnapshots?.(ids);
+					options.clearUndoKey(options.key);
+				}
+				if (result.type === 'error') {
+					options.announceError(actionResultMessage(result));
+					return;
+				}
+				await update({ navigate: false });
+				if (succeeded) {
+					options.clearUndoKey(options.key);
+					change?.commit?.();
+				}
+			} catch (error) {
+				rollback();
+				options.announceError(
+					error instanceof Error
+						? error.message
+						: 'The request could not be completed. Your change was reverted.'
+				);
+			} finally {
+				options.setPending(options.key, false);
+			}
+		};
+	};
+}
 
 export function createMarkReadSubmit(options: {
 	bookId: number;

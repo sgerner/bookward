@@ -2261,6 +2261,58 @@ describe("page actions", () => {
     );
   });
 
+  it("announces adaptive shortlist removal and exposes status 'new' when a removed book cannot return to Discover", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ id: 12, status: "new", decision_id: 88 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.set("id", "12");
+    body.set("status", "recommended");
+    body.set("run_id", "run-shortlist-2");
+    const result = await actions.decide!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+
+    expect(result).toEqual({
+      message: "Removed from your shortlist.",
+      status: "new",
+      undo_id: 88,
+      id: 12,
+      undo_label: "removing this book from your shortlist",
+    });
+  });
+
+  it("announces when a shortlisted book is already on the Librarr wishlist for the configured format", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          id: 12,
+          status: "imported",
+          remote_id: "remote-12",
+          duplicate: true,
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.set("id", "12");
+    const result = await actions.importLibrar!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+
+    expect(result).toEqual({
+      message: "Book is already on the Librarr wishlist for this format.",
+    });
+  });
+
   it("forwards a shared run_id and returns batch undo tokens for shortlistBulk", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
