@@ -15,6 +15,7 @@ from afterword_engine.database import connect, initialize, row, rows, transactio
 from afterword_engine.decision_evidence import build_decision_evidence, load_decision_evidence
 from afterword_engine.ingestion import import_goodreads_csv
 from afterword_engine.learning import (
+    _find_latest_impression,
     attribute_read_outcomes,
     create_recommendation_run,
     record_event_in_connection,
@@ -1645,15 +1646,51 @@ def test_paginated_discovery_forms_stable_exploration_partition_with_exact_prope
 
 
 def test_empty_run_id_feedback_falls_back_to_latest_discovery_impression(database):
-    recommendations, discovery_run_id = tracked_recommendations(status="recommended")
-    target = recommendations[0]
+    first_slate, earlier_discovery_run = tracked_recommendations(status="recommended")
+    target = first_slate[0]
+    _set_candidate_exposure_time(
+        target["id"], earlier_discovery_run, "2026-01-01T10:00:00+00:00"
+    )
+
+    second_slate, latest_discovery_run = tracked_recommendations(status="recommended")
+    assert latest_discovery_run != earlier_discovery_run
+    assert target["id"] in {item["id"] for item in second_slate}
+    _set_candidate_exposure_time(
+        target["id"], latest_discovery_run, "2026-01-02T10:00:00+00:00"
+    )
+    latest_rank = next(
+        idx for idx, item in enumerate(second_slate, start=1) if item["id"] == target["id"]
+    )
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,session_id,candidate_count,metadata,created_at) "
+            "VALUES('legacy-saved-newer','legacy','v0','',1,'{\"status\":\"saved\"}','2026-01-03T10:00:00+00:00')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+            "VALUES('legacy-saved-newer',?,1,75.0,1.0,'2026-01-03T10:00:00+00:00','2026-01-03T10:01:00+00:00')",
+            (target["id"],),
+        )
+
+    with connect() as con:
+        assert _find_latest_impression(con, target["id"])["run_id"] == latest_discovery_run
+        assert _find_latest_impression(con, target["id"], None)["run_id"] == latest_discovery_run
+        assert _find_latest_impression(con, target["id"], "")["run_id"] == latest_discovery_run
+        assert _find_latest_impression(con, target["id"], "   ")["run_id"] == latest_discovery_run
+        assert (
+            _find_latest_impression(con, target["id"], earlier_discovery_run)["run_id"]
+            == earlier_discovery_run
+        )
 
     with TestClient(app, headers=authenticated_headers()) as client:
+        # Explicit earlier Discover run credits that exact slate, not the newer one.
         save_res = client.post(
             f"/api/recommendations/{target['id']}/feedback",
-            json={"action": "save", "run_id": discovery_run_id},
+            json={"action": "save", "run_id": earlier_discovery_run},
         )
         assert save_res.status_code == 200
+        explicit_decision_id = save_res.json()["decision_id"]
 
         shortlist_items = client.get(
             "/api/recommendations?status=saved&limit=8&offset=0"
@@ -1663,37 +1700,82 @@ def test_empty_run_id_feedback_falls_back_to_latest_discovery_impression(databas
         )
         assert shortlisted["recommendation_run_id"] == ""
 
-        # Shortlist/history forms submit recommendation_run_id="" (or omit run_id).
+        explicit_outcome = row(
+            "SELECT i.run_id,o.confidence "
+            "FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id=o.impression_id "
+            "JOIN recommendation_events e ON e.id=o.event_id "
+            "WHERE e.event_key=?",
+            (f"feedback:{explicit_decision_id}",),
+        )
+        assert explicit_outcome == {"run_id": earlier_discovery_run, "confidence": 0.8}
+
+        # Shortlist/history forms submit recommendation_run_id="" (empty string).
         restore_res = client.post(
             f"/api/recommendations/{target['id']}/feedback",
             json={"action": "restore", "run_id": ""},
         )
         assert restore_res.status_code == 200
 
-        reject_res = client.post(
+        reject_empty_res = client.post(
             f"/api/recommendations/{target['id']}/feedback",
             json={"action": "reject", "run_id": ""},
         )
-        assert reject_res.status_code == 200
-        reject_decision_id = reject_res.json()["decision_id"]
+        assert reject_empty_res.status_code == 200
+        reject_empty_decision_id = reject_empty_res.json()["decision_id"]
 
-    event = row(
+        empty_event = row(
+            "SELECT id,run_id,event_type FROM recommendation_events WHERE event_key=?",
+            (f"feedback:{reject_empty_decision_id}",),
+        )
+        assert empty_event["run_id"] is None
+        assert empty_event["event_type"] == "reject"
+        empty_outcome = row(
+            "SELECT i.run_id,i.rank,o.label,o.label_kind,o.confidence "
+            "FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id=o.impression_id "
+            "WHERE o.event_id=?",
+            (empty_event["id"],),
+        )
+        assert empty_outcome == {
+            "run_id": latest_discovery_run,
+            "rank": latest_rank,
+            "label": 0.0,
+            "label_kind": "explicit_feedback",
+            "confidence": 0.5,
+        }
+
+        # Omitted run_id likewise falls back to the latest Discover impression.
+        restore_omitted_res = client.post(
+            f"/api/recommendations/{target['id']}/feedback",
+            json={"action": "restore"},
+        )
+        assert restore_omitted_res.status_code == 200
+
+        save_omitted_res = client.post(
+            f"/api/recommendations/{target['id']}/feedback",
+            json={"action": "save"},
+        )
+        assert save_omitted_res.status_code == 200
+        save_omitted_decision_id = save_omitted_res.json()["decision_id"]
+
+    omitted_event = row(
         "SELECT id,run_id,event_type FROM recommendation_events WHERE event_key=?",
-        (f"feedback:{reject_decision_id}",),
+        (f"feedback:{save_omitted_decision_id}",),
     )
-    assert event["run_id"] is None
-    assert event["event_type"] == "reject"
-    outcome = row(
+    assert omitted_event["run_id"] is None
+    assert omitted_event["event_type"] == "save"
+    omitted_outcome = row(
         "SELECT i.run_id,i.rank,o.label,o.label_kind,o.confidence "
         "FROM recommendation_outcomes o "
         "JOIN recommendation_impressions i ON i.id=o.impression_id "
         "WHERE o.event_id=?",
-        (event["id"],),
+        (omitted_event["id"],),
     )
-    assert outcome == {
-        "run_id": discovery_run_id,
-        "rank": 1,
-        "label": 0.0,
+    assert omitted_outcome == {
+        "run_id": latest_discovery_run,
+        "rank": latest_rank,
+        "label": 1.0,
         "label_kind": "explicit_feedback",
         "confidence": 0.5,
     }
@@ -1815,37 +1897,113 @@ def test_legacy_saved_runs_are_excluded_without_discovery_run_and_with_explicit_
         == 0
     )
 
-    # When both a discovery run and a newer legacy saved run exist, even passing
-    # run_id="legacy-saved-both" falls back to the discovery impression rather than
-    # crediting the non-discovery saved run.
-    recommendations, discovery_run_id = tracked_recommendations(status="recommended")
-    both_book = recommendations[0]
+    # When two Discover runs exist for the same candidate, an explicit missing,
+    # mismatched, or legacy non-Discover run ID must return no attributed impression
+    # rather than falling through and crediting the wrong Discover slate.
+    first_slate, discovery_run_early = tracked_recommendations(status="recommended")
+    both_book = first_slate[0]
+    other_book = first_slate[1]
+    _set_candidate_exposure_time(
+        both_book["id"], discovery_run_early, "2026-01-01T10:00:00+00:00"
+    )
+
+    second_slate, discovery_run_late = tracked_recommendations(status="recommended")
+    assert discovery_run_late != discovery_run_early
+    assert both_book["id"] in {item["id"] for item in second_slate}
+    _set_candidate_exposure_time(
+        both_book["id"], discovery_run_late, "2026-01-02T10:00:00+00:00"
+    )
+
+    mismatched_discovery_run = create_recommendation_run(
+        [{"id": other_book["id"], "score": 70.0, "status": "recommended"}],
+        status="recommended",
+    )
+
     with transaction() as con:
-        con.execute(
-            "INSERT INTO recommendation_runs(id,policy,policy_version,session_id,candidate_count,metadata,created_at) "
-            "VALUES('legacy-saved-both','legacy','v0','',1,'{\"status\":\"saved\"}','2098-01-01T00:00:00+00:00')"
+        for legacy_id, raw_meta in (
+            ("legacy-saved-both", '{"status":"saved"}'),
+            ("legacy-decisions-both", '{"status":"decisions"}'),
+            ("legacy-malformed-both", "{not-valid-json"),
+        ):
+            con.execute(
+                "INSERT INTO recommendation_runs(id,policy,policy_version,session_id,candidate_count,metadata,created_at) "
+                "VALUES(?,'legacy','v0','',1,?,'2098-01-01T00:00:00+00:00')",
+                (legacy_id, raw_meta),
+            )
+            con.execute(
+                "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+                "VALUES(?,?,1,75.0,1.0,'2098-01-01T00:00:00+00:00','2098-01-01T00:01:00+00:00')",
+                (legacy_id, both_book["id"]),
+            )
+
+    with connect() as con:
+        assert _find_latest_impression(con, both_book["id"], "missing-discover-run") is None
+        assert _find_latest_impression(con, both_book["id"], mismatched_discovery_run) is None
+        assert _find_latest_impression(con, both_book["id"], "legacy-saved-both") is None
+        assert _find_latest_impression(con, both_book["id"], "legacy-decisions-both") is None
+        assert _find_latest_impression(con, both_book["id"], "legacy-malformed-both") is None
+        assert (
+            _find_latest_impression(con, both_book["id"])["run_id"]
+            == discovery_run_late
         )
-        con.execute(
-            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
-            "VALUES('legacy-saved-both',?,1,75.0,1.0,'2098-01-01T00:00:00+00:00','2098-01-01T00:01:00+00:00')",
-            (both_book["id"],),
+        assert (
+            _find_latest_impression(con, both_book["id"], "")["run_id"]
+            == discovery_run_late
         )
+        assert (
+            _find_latest_impression(con, both_book["id"], discovery_run_early)["run_id"]
+            == discovery_run_early
+        )
+
     with TestClient(app, headers=authenticated_headers()) as client:
-        res = client.post(
+        legacy_res = client.post(
             f"/api/recommendations/{both_book['id']}/feedback",
             json={"action": "save", "run_id": "legacy-saved-both"},
         )
-        assert res.status_code == 200
-        decision_id = res.json()["decision_id"]
+        assert legacy_res.status_code == 200
+        decision_id = legacy_res.json()["decision_id"]
 
-    credited = row(
-        "SELECT i.run_id FROM recommendation_outcomes o "
-        "JOIN recommendation_impressions i ON i.id=o.impression_id "
-        "JOIN recommendation_events e ON e.id=o.event_id "
-        "WHERE e.event_key=?",
+        missing_res = client.post(
+            f"/api/recommendations/{both_book['id']}/feedback",
+            json={"action": "reject", "run_id": "missing-discover-run"},
+        )
+        assert missing_res.status_code == 400
+
+        mismatched_res = client.post(
+            f"/api/recommendations/{both_book['id']}/feedback",
+            json={"action": "reject", "run_id": mismatched_discovery_run},
+        )
+        assert mismatched_res.status_code == 400
+
+    legacy_event = row(
+        "SELECT id,run_id FROM recommendation_events WHERE event_key=?",
         (f"feedback:{decision_id}",),
     )
-    assert credited == {"run_id": discovery_run_id}
+    assert legacy_event["run_id"] == "legacy-saved-both"
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_outcomes WHERE event_id=?",
+            (legacy_event["id"],),
+        )["count"]
+        == 0
+    )
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id=o.impression_id "
+            "WHERE i.candidate_id=?",
+            (both_book["id"],),
+        )["count"]
+        == 0
+    )
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_evidence_outcomes "
+            "WHERE candidate_id=?",
+            (both_book["id"],),
+        )["count"]
+        == 0
+    )
 
 
 def test_internal_settings_and_sources_endpoints_enforce_auth_and_mask_secrets(

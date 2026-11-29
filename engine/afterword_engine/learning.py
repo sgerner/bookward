@@ -287,7 +287,7 @@ def _values_equal(left: Any, right: float | None) -> bool:
 
 
 def validate_candidate_run_id(con, candidate_id: int | None, run_id: str | None) -> str | None:
-    if run_id is None:
+    if run_id is None or (isinstance(run_id, str) and not run_id.strip()):
         return None
     _validate_identifier(run_id, "recommendation run")
     if candidate_id is None or int(candidate_id) <= 0 or not _candidate_exists(con, int(candidate_id)):
@@ -323,10 +323,19 @@ def _existing_event_matches(
 
 
 def _find_latest_impression(con, candidate_id: int, run_id: str | None = None):
-    if run_id:
-        matched = _run_impression(con, run_id, candidate_id)
+    normalized_run_id = run_id.strip() if isinstance(run_id, str) else run_id
+    if normalized_run_id is not None and normalized_run_id != "":
+        matched = con.execute(
+            "SELECT i.id,i.run_id,i.rank,i.score,i.propensity,i.presented_at,i.visible_at,"
+            "r.metadata AS run_metadata "
+            "FROM recommendation_impressions i "
+            "JOIN recommendation_runs r ON r.id=i.run_id "
+            "WHERE i.run_id=? AND i.candidate_id=?",
+            (str(normalized_run_id), candidate_id),
+        ).fetchone()
         if matched is not None and is_discovery_run_metadata(matched["run_metadata"]):
             return matched
+        return None
     rows = con.execute(
         "SELECT i.id,i.run_id,i.rank,i.score,i.propensity,i.presented_at,i.visible_at,"
         "r.metadata AS run_metadata "
@@ -408,6 +417,8 @@ def record_event_in_connection(
     candidate_id = int(candidate_id)
     if candidate_id <= 0 or not _candidate_exists(con, candidate_id):
         raise ValueError("Recommendation not found")
+    if isinstance(run_id, str) and not run_id.strip():
+        run_id = None
     if run_id is not None:
         _validate_identifier(run_id, "recommendation run")
         if _run_impression(con, run_id, candidate_id) is None:
