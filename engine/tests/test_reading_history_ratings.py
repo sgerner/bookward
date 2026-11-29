@@ -609,6 +609,10 @@ def test_inline_rating_and_date_edits_match_verified_work_subtitle_coauthor_isbn
             score: float = 70.0,
             status: str = "recommended",
             isbn13: str = "",
+            quality_isbn13: str | None = None,
+            isbn_verified: int = 0,
+            audit_version: str = "candidate-quality-v5",
+            openlibrary_work_id: str = "",
             work_id: str = "",
             provider: str = "",
             provider_id: str = "",
@@ -632,9 +636,19 @@ def test_inline_rating_and_date_edits_match_verified_work_subtitle_coauthor_isbn
             )
             con.execute(
                 "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.95,"
-                "metadata_confidence=1.0,work_id=?,provider=?,provider_id=?,isbn13=? "
+                "metadata_confidence=1.0,openlibrary_work_id=?,work_id=?,provider=?,provider_id=?,"
+                "isbn13=?,isbn_verified=?,audit_version=? "
                 "WHERE candidate_id=?",
-                (work_id, provider, provider_id, isbn13, cid),
+                (
+                    openlibrary_work_id,
+                    work_id,
+                    provider,
+                    provider_id,
+                    isbn13 if quality_isbn13 is None else quality_isbn13,
+                    isbn_verified,
+                    audit_version,
+                    cid,
+                ),
             )
             if exposed_at is not None:
                 con.execute(
@@ -685,24 +699,39 @@ def test_inline_rating_and_date_edits_match_verified_work_subtitle_coauthor_isbn
             rank=1,
         )
 
-        # 3. ISBN13 match across translated/variant edition title
+        # 3. ISBN13 match across translated/variant edition title (verified v6 quality ISBN wins; unverified v6 work-bag ISBN is ignored)
+        add_candidate(
+            "Unverified Work Bag Decoy",
+            "Unrelated Author",
+            score=99.0,
+            isbn13="",
+            quality_isbn13="9781635421699",
+            isbn_verified=0,
+            audit_version="candidate-quality-v6",
+            exposed_at="2026-08-06T13:00:00+00:00",
+            rank=1,
+        )
         isbn_cid = add_candidate(
             "L'Anomalie",
             "Hervé Le Tellier",
             score=81.0,
-            isbn13="9781635421699",
+            isbn13="",
+            quality_isbn13="9781635421699",
+            isbn_verified=1,
+            audit_version="candidate-quality-v6",
             exposed_at="2026-08-06T12:00:00+00:00",
             rank=3,
         )
 
-        # 4. Verified work ID match via read_metadata (when reads.openlibrary_work_id is NULL)
+        # 4. Verified work ID match via read_metadata against decoupled candidate_quality.openlibrary_work_id
         verified_work_cid = add_candidate(
             "Kalpa Imperial: The Greatest Empire That Never Was",
             "Angélica Gorodischer",
             score=90.0,
-            work_id="/works/OL4928172W",
-            provider="openlibrary",
-            provider_id="/works/OL4928172W",
+            openlibrary_work_id="/works/OL4928172W",
+            work_id="1500999888",
+            provider="apple_books",
+            provider_id="1500999888",
             exposed_at="2026-08-07T12:00:00+00:00",
             rank=5,
         )
