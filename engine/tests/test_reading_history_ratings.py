@@ -655,7 +655,7 @@ def test_inline_rating_edits_survive_unrated_goodreads_rss_and_csv_syncs(
     )["value"] == pytest.approx(4.0)
 
 
-def test_migration_33_repairs_stored_zero_ratings_updates_outcomes_preserves_metadata_and_is_idempotent(
+def test_migration_34_repairs_stored_zero_ratings_updates_outcomes_preserves_metadata_and_is_idempotent(
     tmp_path: Path, monkeypatch
 ):
     import hashlib
@@ -671,10 +671,10 @@ def test_migration_33_repairs_stored_zero_ratings_updates_outcomes_preserves_met
         load_decision_evidence,
     )
 
-    affected_db = tmp_path / "upgrade_v32_zero_ratings.db"
+    affected_db = tmp_path / "upgrade_v33_zero_ratings.db"
     monkeypatch.setattr(settings, "db", str(affected_db))
 
-    run_id = "run-v32-0001"
+    run_id = "run-v33-0001"
     checked_at = "2026-08-01T12:00:00+00:00"
 
     raw_con = sqlite3.connect(affected_db)
@@ -685,7 +685,7 @@ def test_migration_33_repairs_stored_zero_ratings_updates_outcomes_preserves_met
             "applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
         for version, script in MIGRATIONS:
-            if version >= 33:
+            if version >= 34:
                 break
             _execute_migration_script(raw_con, script)
             raw_con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
@@ -834,7 +834,7 @@ def test_migration_33_repairs_stored_zero_ratings_updates_outcomes_preserves_met
     initialize(seed_demo=False)
 
     assert row("SELECT COUNT(*) AS count FROM schema_migrations")["count"] == len(MIGRATIONS)
-    assert row("SELECT 1 FROM schema_migrations WHERE version=33") is not None
+    assert row("SELECT 1 FROM schema_migrations WHERE version=34") is not None
 
     assert row("SELECT rating FROM reads WHERE id=?", (read_1_id,))["rating"] is None
     assert row("SELECT rating FROM reads WHERE id=?", (read_2_id,))["rating"] is None
@@ -917,8 +917,8 @@ def test_migration_33_repairs_stored_zero_ratings_updates_outcomes_preserves_met
         == 2
     )
 
-    # Clean v32 database without stored <= 0 ratings does not queue an unnecessary score job
-    clean_db = tmp_path / "upgrade_v32_clean.db"
+    # Clean v33 database without stored <= 0 ratings does not queue an unnecessary score job
+    clean_db = tmp_path / "upgrade_v33_clean.db"
     monkeypatch.setattr(settings, "db", str(clean_db))
     clean_con = sqlite3.connect(clean_db)
     try:
@@ -928,7 +928,7 @@ def test_migration_33_repairs_stored_zero_ratings_updates_outcomes_preserves_met
             "applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
         for version, script in MIGRATIONS:
-            if version >= 33:
+            if version >= 34:
                 break
             _execute_migration_script(clean_con, script)
             clean_con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
