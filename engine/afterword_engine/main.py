@@ -3314,7 +3314,7 @@ def _evict_profile_rated_read_vector_cache() -> None:
         return
     stale_keys = [
         key
-        for key in _RATED_READ_VECTOR_CACHE
+        for key in list(_RATED_READ_VECTOR_CACHE)
         if isinstance(key, tuple) and len(key) >= 1 and key[0] == tenant_key
     ]
     for key in stale_keys:

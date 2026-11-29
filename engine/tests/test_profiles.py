@@ -1954,6 +1954,48 @@ def test_deferred_heartbeat_cancels_live_job_at_lease_expiry_before_duplicate_re
     assert final_job["attempts"] == 2
     assert final_job["result"] == '{"attempt": 2}'
 
+    # Even if an exclusive lock releases before _requeue_aborted_job acquires
+    # try_shared(), a lost-lease cancellation must preserve the consumed attempt
+    # count (and fail once JOB_MAX_ATTEMPTS is reached) rather than resetting
+    # attempts back to 0.
+    with profile_scope(alice["profile_id"]):
+        race_job_id = enqueue_job("lease_race_check")
+        with transaction() as con:
+            con.execute(
+                "UPDATE jobs SET status='running',started_at=?,heartbeat_at=?,"
+                "lease_token='race-token-1',attempts=1 WHERE id=?",
+                (jobs.now(), jobs.now(), race_job_id),
+            )
+    assert jobs._requeue_aborted_job(
+        alice["profile_id"], race_job_id, "race-token-1", 0, preserve_attempt=True
+    )
+    with profile_scope(alice["profile_id"]), connect() as con:
+        preserved = con.execute(
+            "SELECT status,attempts,lease_token FROM jobs WHERE id=?", (race_job_id,)
+        ).fetchone()
+    assert preserved["status"] == "queued"
+    assert preserved["attempts"] == 1
+    assert preserved["lease_token"] is None
+
+    with profile_scope(alice["profile_id"]), transaction() as con:
+        con.execute(
+            "UPDATE jobs SET status='running',started_at=?,heartbeat_at=?,"
+            "lease_token='race-token-max',attempts=? WHERE id=?",
+            (jobs.now(), jobs.now(), jobs.JOB_MAX_ATTEMPTS, race_job_id),
+        )
+    assert jobs._requeue_aborted_job(
+        alice["profile_id"], race_job_id, "race-token-max", 0, preserve_attempt=True
+    )
+    with profile_scope(alice["profile_id"]), connect() as con:
+        exhausted = con.execute(
+            "SELECT status,attempts,error,lease_token FROM jobs WHERE id=?",
+            (race_job_id,),
+        ).fetchone()
+    assert exhausted["status"] == "failed"
+    assert exhausted["attempts"] == jobs.JOB_MAX_ATTEMPTS
+    assert exhausted["error"] == "Job lease expired after maximum attempts"
+    assert exhausted["lease_token"] is None
+
 
 def test_quiesce_requeues_active_worker_job_and_times_out_on_stuck_connection(
     identity_store,

@@ -884,14 +884,17 @@ def test_delete_reading_history_purges_per_read_evidence_outcomes_metadata_and_r
     # Run scoring so real scoring_batches, scoring_batch_reads, and read embeddings are persisted.
     asyncio.run(score_all(backend="local", model="hashing-768"))
 
+    from afterword_engine.ingestion import read_metadata_identity_hash
+
     with transaction() as con:
         # Attach per-read metadata, provenance, and association_evidence on both reads.
         for rid, work_id in ((target_read_id, "/works/OL90001W"), (sibling_read_id, "/works/OL90002W")):
+            read_row = dict(con.execute("SELECT * FROM reads WHERE id=?", (rid,)).fetchone())
             con.execute(
                 "INSERT OR REPLACE INTO read_metadata"
                 "(read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash,description) "
-                "VALUES(?,?,'openlibrary',?,'hash-1','Enriched summary')",
-                (rid, work_id, work_id),
+                "VALUES(?,?,'openlibrary',?,?,'Enriched summary')",
+                (rid, work_id, work_id, read_metadata_identity_hash(read_row)),
             )
             con.execute(
                 "INSERT OR REPLACE INTO metadata_field_provenance"

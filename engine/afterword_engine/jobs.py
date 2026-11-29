@@ -292,7 +292,12 @@ def _fail_claimed_job(
 
 
 def _requeue_aborted_job(
-    profile_id: str, job_id: str, lease_token: str, epoch: int
+    profile_id: str,
+    job_id: str,
+    lease_token: str,
+    epoch: int,
+    *,
+    preserve_attempt: bool = False,
 ) -> bool:
     """Return a cancelled job to ``queued`` without waiting on an exclusive lock."""
 
@@ -305,6 +310,33 @@ def _requeue_aborted_job(
         if not acquired:
             return False
         with bind_restore_epoch(epoch), transaction() as con:
+            if preserve_attempt:
+                current = con.execute(
+                    "SELECT attempts FROM jobs WHERE id=? AND status='running' AND lease_token=?",
+                    (job_id, lease_token),
+                ).fetchone()
+                if not current:
+                    return False
+                if int(current["attempts"] or 0) >= JOB_MAX_ATTEMPTS:
+                    updated = con.execute(
+                        "UPDATE jobs SET status='failed',error=?,finished_at=?,"
+                        "heartbeat_at=NULL,lease_token=NULL "
+                        "WHERE id=? AND status='running' AND lease_token=?",
+                        (
+                            "Job lease expired after maximum attempts",
+                            now(),
+                            job_id,
+                            lease_token,
+                        ),
+                    ).rowcount
+                else:
+                    updated = con.execute(
+                        "UPDATE jobs SET status='queued',started_at=NULL,"
+                        "heartbeat_at=NULL,lease_token=NULL "
+                        "WHERE id=? AND status='running' AND lease_token=?",
+                        (job_id, lease_token),
+                    ).rowcount
+                return bool(updated)
             updated = con.execute(
                 "UPDATE jobs SET status='queued',started_at=NULL,heartbeat_at=NULL,"
                 "lease_token=NULL,attempts=CASE WHEN attempts>0 THEN attempts-1 ELSE 0 END "
@@ -390,6 +422,7 @@ async def worker_loop(handler, stop):
                 with profile_scope(profile_id), bind_restore_epoch(epoch):
                     heartbeat_stop = Event()
                     job_aborted = Event()
+                    lease_lost = Event()
                     job_token = _ACTIVE_JOB_CONTEXT.set((job["id"], lease_token, stop))
                     handler_task = asyncio.create_task(handler(job["kind"]))
 
@@ -403,6 +436,10 @@ async def worker_loop(handler, stop):
                         except RuntimeError:
                             pass
 
+                    def cancel_lost_lease() -> None:
+                        lease_lost.set()
+                        cancel_handler()
+
                     try:
                         with lock.track_worker_job(cancel_handler, loop_thread_id):
                             heartbeat = Thread(
@@ -412,7 +449,7 @@ async def worker_loop(handler, stop):
                                     job["id"],
                                     lease_token,
                                     heartbeat_stop,
-                                    cancel_handler,
+                                    cancel_lost_lease,
                                     epoch,
                                 ),
                                 kwargs={
@@ -455,6 +492,7 @@ async def worker_loop(handler, stop):
                                         job["id"],
                                         lease_token,
                                         epoch,
+                                        preserve_attempt=lease_lost.is_set(),
                                     )
                                 except ProfileDeletedError:
                                     raise
