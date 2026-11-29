@@ -31,6 +31,7 @@ def _seed_candidate(
     description: str = "A richly drawn speculative novel.",
     status: str = "recommended",
     source_id: int = 1,
+    source_url: str | None = None,
 ) -> int:
     key = normalize_key(title, author)
     cursor = con.execute(
@@ -50,7 +51,7 @@ def _seed_candidate(
             "2026-10-01",
             "day",
             json.dumps(genres),
-            f"https://openlibrary.org/works/OL{abs(hash(key)) % 900000 + 100000}W",
+            source_url or f"https://openlibrary.org/works/OL{abs(hash(key)) % 900000 + 100000}W",
             score,
             json.dumps(["Strong thematic alignment"]),
             status,
@@ -573,6 +574,7 @@ def test_recommendations_header_pagination_and_offset_impression_ranks_across_pr
                 score=float(100 - idx * 0.5),
                 genres=["Science Fiction"],
                 status="recommended",
+                source_url=f"https://openlibrary.org/works/OL810{idx:03d}W",
             )
         _seed_candidate(
             con,
@@ -581,6 +583,7 @@ def test_recommendations_header_pagination_and_offset_impression_ranks_across_pr
             score=91.0,
             genres=["Fantasy"],
             status="saved",
+            source_url="https://openlibrary.org/works/OL810901W",
         )
         _seed_candidate(
             con,
@@ -589,6 +592,7 @@ def test_recommendations_header_pagination_and_offset_impression_ranks_across_pr
             score=90.0,
             genres=["Fantasy"],
             status="imported",
+            source_url="https://openlibrary.org/works/OL810902W",
         )
 
     headers = authenticated_headers()
