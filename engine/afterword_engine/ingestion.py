@@ -52,6 +52,7 @@ from .identity import (
     book_openlibrary_work_id,
     book_row_author_identity_keys,
     book_row_identity_match_keys,
+    candidate_quality_identity_projection,
     read_metadata_identity_hash,
 )
 from .http_bounds import (
@@ -1153,8 +1154,12 @@ def _select_read_work_identity_batch(
 ) -> tuple[list[tuple[float, dict]], int]:
     reads = rows("SELECT * FROM reads ORDER BY id")
     candidates = rows(
-        "SELECT c.*,q.work_id quality_work_id,q.provider quality_provider,"
-        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10 "
+        "SELECT c.*,q.openlibrary_work_id quality_openlibrary_work_id,"
+        "q.work_id quality_work_id,q.provider quality_provider,"
+        "q.provider_id AS quality_provider_id,"
+        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
+        "COALESCE(q.isbn_verified,0) quality_isbn_verified,"
+        "q.quality_status quality_status,q.audit_version quality_audit_version "
         "FROM candidates c JOIN candidate_quality q ON q.candidate_id=c.id "
         "JOIN sources s ON s.id=c.source_id "
         "WHERE c.status IN ('new','recommended') "
@@ -1379,15 +1384,13 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
     if not rows_list:
         return []
     matcher = BookRowIdentityMatcher(rows_list)
+    quality_projection = candidate_quality_identity_projection(
+        con, exclude_quarantined=True
+    )
     shortlisted = [
         dict(row)
         for row in con.execute(
-            "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,"
-            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
-            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,"
-            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider_id ELSE '' END AS quality_provider_id,"
-            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,"
-            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10 "
+            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,{quality_projection} "
             "FROM candidates c "
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.status IN ('saved','imported')"

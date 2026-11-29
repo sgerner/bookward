@@ -180,6 +180,7 @@ from .identity import (
     book_identity_match_index,
     book_openlibrary_work_id,
     book_row_identity_match_keys,
+    candidate_quality_identity_projection,
     read_metadata_identity_hash,
 )
 from .isbn import isbn_parts
@@ -906,13 +907,16 @@ def _prepare_candidate_quality_recovery_job() -> tuple[str, float, str]:
 
 
 def _finish_candidate_quality_recovery_job(
-    profile_key: str, started: float
-) -> bool:
+    profile_key: str,
+    started: float,
+    quality: dict[str, Any],
+) -> tuple[bool, str | None]:
     after_ts = _recovery_clock()
     followup_deferred = False
+    followup_job_id = None
     if _has_due_quality_recovery():
         if (after_ts - started) < QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS:
-            _enqueue_candidate_quality_followup()
+            followup_job_id = _enqueue_candidate_quality_followup()
         else:
             _set_quality_recovery_settings(
                 **{
@@ -934,8 +938,18 @@ def _finish_candidate_quality_recovery_job(
                 QUALITY_RETRY_QUARANTINED_BEFORE_KEY: "",
             }
         )
-    enqueue_job("read_work_identities", dedupe=True)
-    return followup_deferred
+    if quality.get("audited", 0) > 0:
+        enqueue_job("read_work_identities", dedupe=True)
+    pool_changed = bool(
+        quality.get("status_changed", 0) > 0
+        or quality.get("rejected", 0) > 0
+        or quality.get("deduped", 0) > 0
+        or quality.get("enriched", 0) > 0
+    )
+    should_score_inline = followup_job_id is None and quality.get("audited", 0) > 0
+    if not should_score_inline and pool_changed:
+        enqueue_job("score", dedupe=True)
+    return followup_deferred, followup_job_id
 
 
 def _load_source_job_context(
@@ -1083,17 +1097,21 @@ async def handle_job(kind: str):
             )
         else:
             quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
-        followup_deferred = await asyncio.to_thread(
+        followup_deferred, followup_job_id = await asyncio.to_thread(
             _finish_candidate_quality_recovery_job,
             profile_key,
             started,
+            quality,
         )
-        scored = await score_all(
-            config.get("embedding_backend"),
-            config.get("embedding_model"),
-            config.get("embedding_url"),
-            config.get("embedding_api_key"),
-        )
+        if followup_job_id is None and quality.get("audited", 0) > 0:
+            scored = await score_all(
+                config.get("embedding_backend"),
+                config.get("embedding_model"),
+                config.get("embedding_url"),
+                config.get("embedding_api_key"),
+            )
+        else:
+            scored = 0
         return {**quality, "scored": scored, "followup_deferred": followup_deferred}
     if kind.startswith("source:"):
         try:
@@ -2561,11 +2579,10 @@ def _load_llm_rerank_inputs(connection, interaction_events: list[dict[str, Any]]
         if not batch:
             continue
         marks = ",".join("?" for _ in batch)
+        projection = _candidate_quality_identity_projection(connection)
         try:
             found = fetch(
-                "SELECT c.id,c.source_url,c.isbn13,c.isbn10,"
-                "q.work_id quality_work_id,q.provider quality_provider,"
-                "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10 "
+                f"SELECT c.id,c.source_url,c.isbn13,c.isbn10,{projection} "
                 "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                 f"WHERE c.id IN ({marks})",
                 batch,
@@ -3314,16 +3331,14 @@ def reading_history():
         projected_items = read_identity_rows_with_current_verified_work_ids(
             raw_items, read_metadata_rows
         )
+        quality_projection = _candidate_quality_identity_projection(
+            connection, exclude_quarantined=True
+        )
         existing_candidates = [
             dict(item)
             for item in connection.execute(
                 "SELECT c.id,c.title,c.author,c.source_url,c.status,c.score,c.updated_at,"
-                "c.isbn13,c.isbn10,"
-                "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
-                "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,"
-                "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider_id ELSE '' END AS quality_provider_id,"
-                "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,"
-                "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10 "
+                f"c.isbn13,c.isbn10,{quality_projection} "
                 "FROM candidates c "
                 "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                 "WHERE c.status!='new' "
@@ -3577,17 +3592,15 @@ def _load_reading_history_score_inputs(
         except sqlite3.OperationalError as exc:
             if "no such table: read_metadata" not in str(exc).casefold():
                 raise
+        quality_projection = _candidate_quality_identity_projection(
+            connection, exclude_quarantined=True
+        )
         existing_candidates = [
             dict(item)
             for item in connection.execute(
                 "SELECT c.id,c.title,c.author,c.description,c.genres,c.status,"
                 "c.score,c.updated_at,c.source_url,c.isbn13,c.isbn10,"
-                "q.quality_score,q.quality_status,"
-                "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
-                "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,"
-                "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider_id ELSE '' END AS quality_provider_id,"
-                "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,"
-                "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10,"
+                f"q.quality_score,{quality_projection},"
                 "s.weight source_weight,s.name source_name "
                 "FROM candidates c "
                 "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
@@ -3652,6 +3665,7 @@ async def reading_history_scores(
             "additional_authors": item.get("additional_authors") or "",
             "isbn": item.get("isbn") or "",
             "openlibrary_work_id": item.get("openlibrary_work_id") or "",
+            "quality_openlibrary_work_id": item.get("quality_openlibrary_work_id") or "",
             "quality_work_id": item.get("quality_work_id") or "",
             "quality_provider": item.get("quality_provider") or "",
         }
@@ -3737,6 +3751,16 @@ async def reading_history_scores(
         LOGGER.exception("Could not calculate current-profile reading history scores")
         raise
 
+def _candidate_quality_identity_projection(
+    connection=None,
+    *,
+    exclude_quarantined: bool = False,
+) -> str:
+    return candidate_quality_identity_projection(
+        connection, exclude_quarantined=exclude_quarantined
+    )
+
+
 def _recommendation_identity_context(connection=None):
     fetch = (
         lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()]
@@ -3757,12 +3781,11 @@ def _recommendation_identity_context(connection=None):
         read_rows, read_metadata_rows
     )
     read_identity_index = ReadIdentityIndex.from_reads(read_identity_rows)
+    projection = _candidate_quality_identity_projection(connection)
     shortlist_rows = [
         item
         for item in fetch(
-            "SELECT c.*,q.work_id quality_work_id,q.provider quality_provider,"
-            "q.provider_id AS quality_provider_id,"
-            "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10 "
+            f"SELECT c.*,{projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.status IN ('saved','imported')"
         )
@@ -3827,13 +3850,10 @@ def _recommendation_rows(
         if is_decision_archive
         else " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, c.score DESC, c.id DESC"
     )
+    projection = _candidate_quality_identity_projection(connection)
     query = (
-        "SELECT c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
-        "q.metadata_confidence,q.quality_status,"
-        "q.work_id quality_work_id,"
-        "q.provider quality_provider,q.provider_id AS quality_provider_id,"
-        "q.isbn13 quality_isbn13,"
-        f"q.isbn10 quality_isbn10{decision_select} "
+        f"SELECT c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
+        f"q.metadata_confidence,{projection}{decision_select} "
         "FROM candidates c "
         "LEFT JOIN sources s ON s.id=c.source_id "
         "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
@@ -4008,14 +4028,16 @@ def _mark_candidate_read_in_connection(
         (candidate["title"], candidate["author"]),
     ).fetchone()
     purge_demo_reads(con)
+    candidate_dict = dict(candidate)
     reconciler = ExistingReadReconciler(con)
-    existing, _existing_idx, _is_exact_pair = reconciler.find_match(dict(candidate))
+    existing, _existing_idx, _is_exact_pair = reconciler.find_match(candidate_dict)
     existing_is_real = existing is not None
     already_present = existing_is_real or (demo_existing is not None)
     now_iso = datetime.now(timezone.utc).isoformat()
     openlibrary_work_id = book_openlibrary_work_id(candidate)
     isbn13, _isbn10 = isbn_parts(
-        candidate["quality_isbn13"], candidate["quality_isbn10"]
+        candidate_dict.get("quality_isbn13") or candidate_dict.get("isbn13"),
+        candidate_dict.get("quality_isbn10") or candidate_dict.get("isbn10"),
     )
     if not existing_is_real:
         target_source = "manual_history" if historical else "manual"
@@ -4391,19 +4413,36 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         else None
     )
     with transaction() as con:
+        quality_projection = _candidate_quality_identity_projection(
+            con, exclude_quarantined=True
+        )
         candidate = con.execute(
-            "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,"
-            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
-            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,"
-            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider_id ELSE '' END AS quality_provider_id,"
-            "COALESCE(NULLIF(CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END,''),NULLIF(c.isbn13,''),'') quality_isbn13,"
-            "COALESCE(NULLIF(CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END,''),NULLIF(c.isbn10,''),'') quality_isbn10 "
+            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,{quality_projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.id=?",
             (candidate_id,),
         ).fetchone()
         if not candidate:
             raise HTTPException(404, "Recommendation not found")
+        candidate_dict = dict(candidate)
+        candidate_usable_isbns = _isbn_match_keys(candidate_dict)
+        unverified_quality_isbn13, _ = (
+            isbn_parts(
+                candidate_dict.get("quality_isbn13"),
+                candidate_dict.get("quality_isbn10"),
+            )
+            if not candidate_usable_isbns
+            else ("", "")
+        )
+        prior_read_had_quality_isbn = bool(
+            unverified_quality_isbn13
+            and any(
+                isbn_parts(r["isbn"])[0] == unverified_quality_isbn13
+                for r in con.execute(
+                    "SELECT isbn FROM reads WHERE source!='demo' AND COALESCE(isbn,'')!=''"
+                ).fetchall()
+            )
+        )
         read, already_present = _mark_candidate_read_in_connection(
             con,
             candidate,
@@ -4421,8 +4460,15 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         projected_read = read_identity_rows_with_current_verified_work_ids(
             [dict(read)], load_verified_read_metadata_rows_in_connection(con)
         )[0]
+        shortlist_read = (
+            {**projected_read, "isbn": ""}
+            if unverified_quality_isbn13
+            and not prior_read_had_quality_isbn
+            and isbn_parts(projected_read.get("isbn"))[0] == unverified_quality_isbn13
+            else projected_read
+        )
         transition_matching_shortlist_candidates_to_read(
-            con, [dict(candidate), projected_read]
+            con, [candidate_dict, shortlist_read]
         )
 
     read_work_identities_job_id = (
@@ -5615,15 +5661,12 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
         items: list[dict[str, Any]] = []
         if ids:
             placeholders = ",".join("?" for _ in ids)
+            projection = _candidate_quality_identity_projection(connection)
             candidate_rows = {
                 int(item["id"]): dict(item)
                 for item in connection.execute(
-                    "SELECT c.*,s.name source_name,COALESCE(s.enabled,1) source_enabled,"
-                    "q.metadata_confidence,q.quality_status,"
-                    "q.work_id quality_work_id,"
-                    "q.provider quality_provider,q.provider_id AS quality_provider_id,"
-                    "q.isbn13 quality_isbn13,"
-                    "q.isbn10 quality_isbn10 "
+                    f"SELECT c.*,s.name source_name,COALESCE(s.enabled,1) source_enabled,"
+                    f"q.metadata_confidence,{projection} "
                     "FROM candidates c "
                     "JOIN sources s ON s.id=c.source_id "
                     "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "

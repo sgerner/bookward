@@ -466,7 +466,7 @@ def test_reading_history_and_scores_reconcile_variants_verified_metadata_and_spa
             ),
         ).lastrowid
 
-        # 2. Verified work-ID variant of a prior recommendation.
+        # 2. Decoupled Open Library work-ID variant of a prior Google Books recommendation.
         cand_work = con.execute(
             "INSERT INTO candidates(title,author,description,genres,score,status,source_id,normalized_key) "
             "VALUES(?,?,?,?,?,?,?,?)",
@@ -483,7 +483,7 @@ def test_reading_history_and_scores_reconcile_variants_verified_metadata_and_spa
         ).lastrowid
         con.execute(
             "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.92,"
-            "provider='openlibrary',work_id='/works/OL14904848W' WHERE candidate_id=?",
+            "provider='google_books',work_id='',openlibrary_work_id='/works/OL14904848W' WHERE candidate_id=?",
             (cand_work,),
         )
         read_work = con.execute(
@@ -503,6 +503,28 @@ def test_reading_history_and_scores_reconcile_variants_verified_metadata_and_spa
                 anchor_desc,
                 '["Science Fiction","Classics"]',
             ),
+        )
+
+        # Unrelated candidate sharing an unverified v6 work-bag ISBN with read_verified_meta
+        # must NOT attach a false prior rank_score.
+        cand_unverified_isbn = con.execute(
+            "INSERT INTO candidates(title,author,description,genres,score,status,source_id,normalized_key) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                "Unrelated Work Bag Volume",
+                "Different Author",
+                "Completely unrelated topic.",
+                '["History"]',
+                99.0,
+                "recommended",
+                source_id,
+                normalize_key("Unrelated Work Bag Volume", "Different Author"),
+            ),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version='candidate-quality-v6',"
+            "isbn13='9781635575637',isbn_verified=0 WHERE candidate_id=?",
+            (cand_unverified_isbn,),
         )
 
         # 3. Unmatched read WITH fresh verified read_metadata (no candidate row).
