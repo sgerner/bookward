@@ -872,3 +872,340 @@ def test_reading_history_scores_grounds_read_metadata_and_verified_overlap_confi
         0.9325
     )
     assert by_id[verified_overlap_read_id]["algorithm_score"] > 50.0
+
+    # Verify on-demand ?ids=... queries also ground read_metadata and verified overlap confidence.
+    target_ids = [
+        verified_overlap_read_id,
+        negative_meta_read_id,
+        stale_meta_read_id,
+        verified_meta_read_id,
+        unmatched_id,
+    ]
+    ids_scores = asyncio.run(
+        main.reading_history_scores(
+            ids=[",".join(str(read_id) for read_id in target_ids)]
+        )
+    )
+    assert [entry["id"] for entry in ids_scores] == target_ids
+    assert {entry["id"]: entry for entry in ids_scores} == {
+        read_id: by_id[read_id] for read_id in target_ids
+    }
+
+
+def test_reading_history_scores_ids_query_preserves_leave_one_out_math_order_and_unpersisted_vectors(
+    database, monkeypatch
+):
+    _seed_reads(520)
+    read_vector_computations = 0
+    real_cached_vectors = main.cached_vectors
+
+    async def counting_cached_vectors(
+        embedder,
+        entity_type,
+        items,
+        *,
+        force=False,
+        persist=True,
+        expected_dimensions=None,
+    ):
+        nonlocal read_vector_computations
+        if entity_type == "read":
+            read_vector_computations += 1
+        return await real_cached_vectors(
+            embedder,
+            entity_type,
+            items,
+            force=force,
+            persist=persist,
+            expected_dimensions=expected_dimensions,
+        )
+
+    monkeypatch.setattr(main, "cached_vectors", counting_cached_vectors)
+
+    with main.connect() as con:
+        all_ids = [
+            int(row["id"])
+            for row in con.execute(
+                "SELECT id FROM reads ORDER BY COALESCE(read_at,created_at) DESC,id DESC"
+            ).fetchall()
+        ]
+    assert len(all_ids) == 520
+
+    # Custom order with duplicates and a missing ID to verify deduplicated request ordering.
+    visible_30_ids = list(reversed(all_ids[:30]))
+    query_tokens = [
+        f"{visible_30_ids[0]},{visible_30_ids[1]}",
+        str(visible_30_ids[0]),
+        "999999",
+        ",".join(str(item_id) for item_id in visible_30_ids[2:]),
+    ]
+    query_string = "&".join(f"ids={token}" for token in query_tokens)
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        visible_response = client.get(
+            f"/api/reading-history/scores?{query_string}",
+            headers=headers,
+        )
+        assert visible_response.status_code == 200
+        visible_scores = visible_response.json()
+        assert [entry["id"] for entry in visible_scores] == visible_30_ids
+        assert read_vector_computations == 1
+
+        # Subsequent 200-ID batch reuses _RATED_READ_VECTOR_CACHE without recomputing read vectors.
+        batch_200_ids = all_ids[30:230]
+        batch_response = client.get(
+            f"/api/reading-history/scores?ids={','.join(str(i) for i in batch_200_ids)}",
+            headers=headers,
+        )
+        assert batch_response.status_code == 200
+        batch_scores = batch_response.json()
+        assert [entry["id"] for entry in batch_scores] == batch_200_ids
+        assert read_vector_computations == 1
+
+        # Verify exact leave-one-out parity with rank_candidates and zero persisted read_candidate vectors.
+        with main.connect() as con:
+            persisted_virtual = con.execute(
+                "SELECT COUNT(*) AS n FROM embeddings WHERE entity_type='read_candidate'"
+            ).fetchone()["n"]
+            assert persisted_virtual == 0
+
+            rows_by_id = {
+                int(row["id"]): dict(row)
+                for row in con.execute(
+                    "SELECT id,title,author,rating,read_at,source,created_at FROM reads"
+                ).fetchall()
+            }
+            rated_reads = [
+                dict(row)
+                for row in con.execute(
+                    "SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id"
+                ).fetchall()
+            ]
+
+        embedder = get_embedder("local", "local-hash-v1", "", "")
+        read_vectors = asyncio.run(real_cached_vectors(embedder, "read", rated_reads))
+        virtual_candidates = [
+            {
+                "id": -item_id,
+                "title": rows_by_id[item_id]["title"],
+                "author": rows_by_id[item_id]["author"],
+                "description": "",
+                "genres": "[]",
+                "source_weight": 1,
+                "catalog_confidence": 0.0,
+            }
+            for item_id in visible_30_ids
+        ]
+        candidate_vectors = asyncio.run(
+            real_cached_vectors(
+                embedder, "read_candidate", virtual_candidates, persist=False
+            )
+        )
+        expected = {
+            -int(entry["id"]): entry["score"]
+            for entry in rank_candidates(
+                rated_reads,
+                read_vectors,
+                virtual_candidates,
+                candidate_vectors,
+                exclude_candidate_identity=True,
+            )
+        }
+        assert {
+            entry["id"]: entry["algorithm_score"] for entry in visible_scores
+        } == expected
+
+        # Editing a read's rating via PUT /api/reading-history/{id} invalidates the vector cache key.
+        edited_id = visible_30_ids[0]
+        update_res = client.put(
+            f"/api/reading-history/{edited_id}",
+            json={"rating": 1},
+            headers=headers,
+        )
+        assert update_res.status_code == 200
+
+        refreshed_response = client.get(
+            f"/api/reading-history/scores?ids={','.join(str(i) for i in visible_30_ids)}",
+            headers=headers,
+        )
+        assert refreshed_response.status_code == 200
+        assert read_vector_computations == 2
+
+
+def test_reading_history_scores_rejects_invalid_ids_with_http_400(database):
+    _seed_reads(5)
+    too_many_ids = ",".join(str(index) for index in range(1, 202))
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        for invalid_query in (
+            "ids=",
+            "ids=0",
+            "ids=-4",
+            "ids=1.5",
+            "ids=abc",
+            "ids=01",
+            "ids=1,,2",
+            "ids=9223372036854775808",
+            f"ids={too_many_ids}",
+        ):
+            response = client.get(
+                f"/api/reading-history/scores?{invalid_query}",
+                headers=headers,
+            )
+            assert response.status_code == 400, invalid_query
+
+
+def test_reading_history_and_scores_respect_decoupled_work_id_and_verified_isbn(
+    database,
+):
+    rich_synopsis = (
+        "Deep space archaeology aboard orbital ruins uncovers ancient alien "
+        "artifacts, interstellar diplomacy, linguistic puzzles, and first-contact "
+        "mysteries across a fractured galactic civilization of sentient starships, "
+        "forgotten jumpgates, and archival monastic orders preserving lost "
+        "astronomical cartography, relic translation matrices, and diplomatic "
+        "treaties across contested frontier star systems and deep-time vaults."
+    )
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM sources")
+        source_id = int(
+            con.execute(
+                "INSERT INTO sources(name,kind,url,weight,enabled) VALUES('Decoupled Feed','rss','https://example.com/decoupled',1.0,1)"
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,created_at) "
+            "VALUES('run-decoupled','discover','v1',2,'2026-02-10T10:00:00Z')"
+        )
+        for idx in range(1, 5):
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+                (
+                    f"Orbital Relic Archive {idx}",
+                    f"Anchor Positive {idx}",
+                    5,
+                    f"2026-01-0{idx}",
+                    "goodreads_csv",
+                ),
+            )
+        for idx in range(1, 4):
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+                (
+                    f"Homeowner Tax Ledger {idx}",
+                    f"Anchor Negative {idx}",
+                    1,
+                    f"2026-01-1{idx}",
+                    "goodreads_csv",
+                ),
+            )
+
+        # 1. Edition-backed Open Library candidate with work_id='' and openlibrary_work_id='/works/OL999991W'
+        edition_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,openlibrary_work_id,rating,read_at,source) "
+                "VALUES('The Book of the New Sun','Gene Wolfe','/works/OL999991W',5,'2026-02-11','goodreads_csv')"
+            ).lastrowid
+        )
+        edition_cand_id = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,description,genres,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    source_id,
+                    "Le Livre du Nouveau Soleil",
+                    "Gene Wolfe",
+                    rich_synopsis,
+                    json.dumps(["Science Fiction", "Space Opera", "Far Future", "Relics"]),
+                    "rejected",
+                    0.0,
+                    normalize_key("Le Livre du Nouveau Soleil", "Gene Wolfe"),
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality("
+            "candidate_id,quality_status,quality_score,work_id,openlibrary_work_id,"
+            "provider,provider_id,audit_version,flags_json"
+            ") VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                edition_cand_id,
+                "rejected",
+                0.0,
+                "",
+                "/works/OL999991W",
+                "openlibrary",
+                "/books/OL111111M",
+                "candidate-quality-v6",
+                '["read_overlap"]',
+            ),
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at) "
+            "VALUES('run-decoupled',?,1,86.4,1.0,'2026-02-10T10:00:00Z')",
+            (edition_cand_id,),
+        )
+
+        # 2. v6 candidate with unverified catalog ISBN (isbn_verified=0) must NOT match an unrelated read by ISBN.
+        unverified_isbn_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,isbn,rating,read_at,source) "
+                "VALUES('Distinct Read Edition','Distinct Author','9780553283686',5,'2026-02-12','goodreads_csv')"
+            ).lastrowid
+        )
+        unverified_isbn_cand_id = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,description,genres,status,score,normalized_key) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    source_id,
+                    "Unrelated Catalog Omnibus",
+                    "Different Writer",
+                    rich_synopsis,
+                    json.dumps(["Science Fiction", "Space Opera", "Far Future", "Relics"]),
+                    "recommended",
+                    77.5,
+                    normalize_key("Unrelated Catalog Omnibus", "Different Writer"),
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality("
+            "candidate_id,quality_status,quality_score,isbn13,isbn_verified,"
+            "provider,provider_id,audit_version"
+            ") VALUES(?,?,?,?,?,?,?,?)",
+            (
+                unverified_isbn_cand_id,
+                "accepted",
+                0.94,
+                "9780553283686",
+                0,
+                "openlibrary",
+                "/works/OL888888W",
+                "candidate-quality-v6",
+            ),
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at) "
+            "VALUES('run-decoupled',?,2,77.5,1.0,'2026-02-10T10:00:00Z')",
+            (unverified_isbn_cand_id,),
+        )
+
+    history = main.reading_history()
+    rank_by_id = {entry["id"]: entry["rank_score"] for entry in history}
+    assert rank_by_id[edition_read_id] == pytest.approx(86.4)
+    assert rank_by_id[unverified_isbn_read_id] is None
+
+    scores = asyncio.run(
+        main.reading_history_scores(
+            ids=[f"{edition_read_id},{unverified_isbn_read_id}"]
+        )
+    )
+    score_by_id = {entry["id"]: entry for entry in scores}
+    assert score_by_id[edition_read_id]["metadata_confidence"] == pytest.approx(0.9325)
+    assert score_by_id[edition_read_id]["algorithm_score"] > 50.0
+    assert score_by_id[unverified_isbn_read_id]["metadata_confidence"] == 0.0
+    assert score_by_id[unverified_isbn_read_id]["algorithm_score"] == pytest.approx(50.0)

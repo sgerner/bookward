@@ -905,13 +905,16 @@ def _prepare_candidate_quality_recovery_job() -> tuple[str, float, str]:
 
 
 def _finish_candidate_quality_recovery_job(
-    profile_key: str, started: float
-) -> bool:
+    profile_key: str,
+    started: float,
+    quality: dict[str, Any],
+) -> tuple[bool, str | None]:
     after_ts = _recovery_clock()
     followup_deferred = False
+    followup_job_id = None
     if _has_due_quality_recovery():
         if (after_ts - started) < QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS:
-            _enqueue_candidate_quality_followup()
+            followup_job_id = _enqueue_candidate_quality_followup()
         else:
             _set_quality_recovery_settings(
                 **{
@@ -933,8 +936,18 @@ def _finish_candidate_quality_recovery_job(
                 QUALITY_RETRY_QUARANTINED_BEFORE_KEY: "",
             }
         )
-    enqueue_job("read_work_identities", dedupe=True)
-    return followup_deferred
+    if quality.get("audited", 0) > 0:
+        enqueue_job("read_work_identities", dedupe=True)
+    pool_changed = bool(
+        quality.get("status_changed", 0) > 0
+        or quality.get("rejected", 0) > 0
+        or quality.get("deduped", 0) > 0
+        or quality.get("enriched", 0) > 0
+    )
+    should_score_inline = followup_job_id is None and quality.get("audited", 0) > 0
+    if not should_score_inline and pool_changed:
+        enqueue_job("score", dedupe=True)
+    return followup_deferred, followup_job_id
 
 
 def _load_source_job_context(
@@ -1082,17 +1095,21 @@ async def handle_job(kind: str):
             )
         else:
             quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
-        followup_deferred = await asyncio.to_thread(
+        followup_deferred, followup_job_id = await asyncio.to_thread(
             _finish_candidate_quality_recovery_job,
             profile_key,
             started,
+            quality,
         )
-        scored = await score_all(
-            config.get("embedding_backend"),
-            config.get("embedding_model"),
-            config.get("embedding_url"),
-            config.get("embedding_api_key"),
-        )
+        if followup_job_id is None and quality.get("audited", 0) > 0:
+            scored = await score_all(
+                config.get("embedding_backend"),
+                config.get("embedding_model"),
+                config.get("embedding_url"),
+                config.get("embedding_api_key"),
+            )
+        else:
+            scored = 0
         return {**quality, "scored": scored, "followup_deferred": followup_deferred}
     if kind.startswith("source:"):
         try:
@@ -2560,11 +2577,10 @@ def _load_llm_rerank_inputs(connection, interaction_events: list[dict[str, Any]]
         if not batch:
             continue
         marks = ",".join("?" for _ in batch)
+        projection = _candidate_quality_identity_projection(connection)
         try:
             found = fetch(
-                "SELECT c.id,c.source_url,c.isbn13,c.isbn10,"
-                "q.work_id quality_work_id,q.provider quality_provider,"
-                "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10 "
+                f"SELECT c.id,c.source_url,c.isbn13,c.isbn10,{projection} "
                 "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                 f"WHERE c.id IN ({marks})",
                 batch,
@@ -3311,6 +3327,44 @@ def _match_candidates_by_read_id(
     return matches_by_read_id
 
 
+def _non_quarantine_quality_identity_projection(connection) -> str:
+    available = {
+        str(col[1])
+        for col in connection.execute("PRAGMA table_info(candidate_quality)").fetchall()
+    }
+    ol_expr = (
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN COALESCE(q.openlibrary_work_id,'') ELSE '' END"
+        if "openlibrary_work_id" in available
+        else "''"
+    )
+    provider_id_expr = (
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN COALESCE(q.provider_id,'') ELSE '' END"
+        if "provider_id" in available
+        else "''"
+    )
+    verified_expr = (
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN COALESCE(q.isbn_verified,0) ELSE 0 END"
+        if "isbn_verified" in available
+        else "0"
+    )
+    version_expr = (
+        "COALESCE(q.audit_version,'')"
+        if "audit_version" in available
+        else "''"
+    )
+    return (
+        f"{ol_expr} AS quality_openlibrary_work_id,"
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,"
+        f"{provider_id_expr} AS quality_provider_id,"
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,"
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10,"
+        f"{verified_expr} AS quality_isbn_verified,"
+        "COALESCE(q.quality_status,'') AS quality_status,"
+        f"{version_expr} AS quality_audit_version"
+    )
+
+
 @app.get("/api/reading-history")
 def reading_history():
     """Return the read list without waiting for current-profile scoring."""
@@ -3326,16 +3380,13 @@ def reading_history():
         projected_reads = read_identity_rows_with_current_verified_work_ids(
             raw_reads, _load_read_metadata_work_id_rows(connection)
         )
+        quality_projection = _non_quarantine_quality_identity_projection(connection)
         served_candidates = (
             [
                 dict(item)
                 for item in connection.execute(
                     "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,"
-                    "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
-                    "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,"
-                    "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider_id ELSE '' END AS quality_provider_id,"
-                    "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,"
-                    "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10 "
+                    f"{quality_projection} "
                     "FROM candidates c "
                     "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                     "WHERE EXISTS ("
@@ -3603,7 +3654,8 @@ def _verified_candidate_confidence(candidate: dict[str, Any]) -> float | None:
     if not (flags & _OVERLAP_REJECTION_FLAGS):
         return None
     has_verified_identity = bool(
-        str(candidate.get("quality_work_id") or "").strip()
+        str(candidate.get("quality_openlibrary_work_id") or "").strip()
+        or str(candidate.get("quality_work_id") or "").strip()
         or str(candidate.get("quality_provider") or "").strip()
         or str(candidate.get("quality_audit_version") or "").strip()
         == "builtin-curated-v1"
@@ -3659,8 +3711,43 @@ def _verified_read_metadata_for_scoring(
     }
 
 
+_SQLITE_MAX_INTEGER = (1 << 63) - 1
+_POSITIVE_SCORE_ID_RE = re.compile(r"[1-9]\d*")
+
+
+def _parse_reading_history_score_ids(raw_values: Sequence[str | int]) -> list[int]:
+    tokens: list[str] = []
+    for raw in raw_values:
+        if isinstance(raw, bool):
+            raise HTTPException(400, "Invalid reading history score IDs.")
+        if isinstance(raw, int):
+            if raw < 1 or raw > _SQLITE_MAX_INTEGER:
+                raise HTTPException(400, "Invalid reading history score IDs.")
+            tokens.append(str(raw))
+            continue
+        if not isinstance(raw, str):
+            raise HTTPException(400, "Invalid reading history score IDs.")
+        parts = raw.split(",")
+        if not parts or any(not part.strip() for part in parts):
+            raise HTTPException(400, "Invalid reading history score IDs.")
+        tokens.extend(part.strip() for part in parts)
+    if not (1 <= len(tokens) <= READING_HISTORY_SCORE_MAX_LIMIT):
+        raise HTTPException(400, "Invalid reading history score IDs.")
+    parsed: list[int] = []
+    for token in tokens:
+        if not token.isascii() or not _POSITIVE_SCORE_ID_RE.fullmatch(token):
+            raise HTTPException(400, "Invalid reading history score IDs.")
+        value = int(token)
+        if value < 1 or value > _SQLITE_MAX_INTEGER:
+            raise HTTPException(400, "Invalid reading history score IDs.")
+        parsed.append(value)
+    return list(dict.fromkeys(parsed))
+
+
 def _load_reading_history_score_inputs(
-    offset: int, limit: int
+    offset: int,
+    limit: int,
+    requested_ids: Sequence[int] | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -3671,53 +3758,84 @@ def _load_reading_history_score_inputs(
     reads_recent_order_prefixed = READS_RECENT_ORDER_SQL.replace(
         "read_at", "r.read_at"
     ).replace("created_at", "r.created_at").replace("id DESC", "r.id DESC")
+    read_with_meta_select = (
+        "SELECT r.id,r.title,r.author,r.rating,r.read_at,r.isbn,"
+        "r.source,r.created_at,r.openlibrary_work_id,r.additional_authors,"
+        "m.read_id AS rm_read_id,m.verified_work_id AS rm_verified_work_id,"
+        "m.identity_provider AS rm_identity_provider,"
+        "m.identity_provider_id AS rm_identity_provider_id,"
+        "m.identity_hash AS rm_identity_hash,"
+        "m.description AS rm_description,m.genres AS rm_genres "
+        "FROM reads r "
+        "LEFT JOIN read_metadata m ON m.read_id=r.id "
+    )
+    read_only_select = (
+        "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
+        "openlibrary_work_id,additional_authors FROM reads "
+    )
     with connect() as connection:
-        try:
+        if requested_ids is not None:
+            unique_ids = list(dict.fromkeys(requested_ids))
+            if not unique_ids:
+                return [], [], {}, [], []
+            id_placeholders = ",".join("?" for _ in unique_ids)
+            try:
+                rows_by_id = {
+                    int(item["id"]): dict(item)
+                    for item in connection.execute(
+                        f"{read_with_meta_select}WHERE r.id IN ({id_placeholders})",
+                        unique_ids,
+                    ).fetchall()
+                }
+            except sqlite3.OperationalError as exc:
+                if "no such table: read_metadata" not in str(exc).casefold():
+                    raise
+                rows_by_id = {
+                    int(item["id"]): dict(item)
+                    for item in connection.execute(
+                        f"{read_only_select}WHERE id IN ({id_placeholders})",
+                        unique_ids,
+                    ).fetchall()
+                }
             items = [
-                dict(item)
-                for item in connection.execute(
-                    "SELECT r.id,r.title,r.author,r.rating,r.read_at,r.isbn,"
-                    "r.source,r.created_at,r.openlibrary_work_id,r.additional_authors,"
-                    "m.read_id AS rm_read_id,m.verified_work_id AS rm_verified_work_id,"
-                    "m.identity_provider AS rm_identity_provider,"
-                    "m.identity_provider_id AS rm_identity_provider_id,"
-                    "m.identity_hash AS rm_identity_hash,"
-                    "m.description AS rm_description,m.genres AS rm_genres "
-                    "FROM reads r "
-                    "LEFT JOIN read_metadata m ON m.read_id=r.id "
-                    f"ORDER BY {reads_recent_order_prefixed} LIMIT ? OFFSET ?",
-                    (limit, offset),
-                ).fetchall()
+                rows_by_id[read_id]
+                for read_id in unique_ids
+                if read_id in rows_by_id
             ]
-        except sqlite3.OperationalError as exc:
-            if "no such table: read_metadata" not in str(exc).casefold():
-                raise
-            items = [
-                dict(item)
-                for item in connection.execute(
-                    "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
-                    "openlibrary_work_id,additional_authors FROM reads "
-                    f"ORDER BY {READS_RECENT_ORDER_SQL} LIMIT ? OFFSET ?",
-                    (limit, offset),
-                ).fetchall()
-            ]
+        else:
+            try:
+                items = [
+                    dict(item)
+                    for item in connection.execute(
+                        f"{read_with_meta_select}"
+                        f"ORDER BY {reads_recent_order_prefixed} LIMIT ? OFFSET ?",
+                        (limit, offset),
+                    ).fetchall()
+                ]
+            except sqlite3.OperationalError as exc:
+                if "no such table: read_metadata" not in str(exc).casefold():
+                    raise
+                items = [
+                    dict(item)
+                    for item in connection.execute(
+                        f"{read_only_select}"
+                        f"ORDER BY {READS_RECENT_ORDER_SQL} LIMIT ? OFFSET ?",
+                        (limit, offset),
+                    ).fetchall()
+                ]
         if not items:
             return [], [], {}, [], []
+        quality_projection = _non_quarantine_quality_identity_projection(connection)
         existing_candidates = [
             dict(item)
             for item in connection.execute(
                 "SELECT c.id,c.title,c.author,c.description,c.genres,c.status,"
                 "c.source_url,c.isbn13,c.isbn10,"
-                "q.quality_score,q.quality_status,q.flags_json AS quality_flags_json,"
-                "q.audit_version AS quality_audit_version,"
+                "q.quality_score,q.flags_json AS quality_flags_json,"
                 "q.audited_at AS quality_audited_at,"
                 "q.title_match AS quality_title_match,"
                 "q.author_match AS quality_author_match,"
-                "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
-                "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,"
-                "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider_id ELSE '' END AS quality_provider_id,"
-                "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,"
-                "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10,"
+                f"{quality_projection},"
                 "s.weight source_weight,s.name source_name "
                 "FROM candidates c "
                 "JOIN candidate_quality q ON q.candidate_id=c.id "
@@ -3741,21 +3859,26 @@ def _load_reading_history_score_inputs(
 
 @app.get("/api/reading-history/scores")
 async def reading_history_scores(
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(
-        default=READING_HISTORY_SCORE_MAX_LIMIT,
-        ge=1,
-        le=READING_HISTORY_SCORE_MAX_LIMIT,
-    ),
+    ids: Annotated[list[str] | None, Query()] = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[
+        int,
+        Query(ge=1, le=READING_HISTORY_SCORE_MAX_LIMIT),
+    ] = READING_HISTORY_SCORE_MAX_LIMIT,
 ):
     """Rank a bounded slice of read books against the current reading profile."""
+    requested_ids = (
+        _parse_reading_history_score_ids(ids) if ids is not None else None
+    )
     (
         items,
         existing_candidates,
         config,
         rated_reads,
         read_embedding_rows,
-    ) = await asyncio.to_thread(_load_reading_history_score_inputs, offset, limit)
+    ) = await asyncio.to_thread(
+        _load_reading_history_score_inputs, offset, limit, requested_ids
+    )
     if not items:
         return []
 
@@ -3867,6 +3990,50 @@ async def reading_history_scores(
         LOGGER.exception("Could not calculate current-profile reading history scores")
         raise
 
+def _candidate_quality_identity_projection(connection=None) -> str:
+    if connection is None:
+        return (
+            "q.openlibrary_work_id quality_openlibrary_work_id,"
+            "q.work_id quality_work_id,q.provider quality_provider,"
+            "q.provider_id AS quality_provider_id,"
+            "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
+            "COALESCE(q.isbn_verified,0) quality_isbn_verified,"
+            "q.quality_status quality_status,q.audit_version quality_audit_version"
+        )
+    available = {
+        str(col[1])
+        for col in connection.execute("PRAGMA table_info(candidate_quality)").fetchall()
+    }
+    ol_expr = (
+        "q.openlibrary_work_id"
+        if "openlibrary_work_id" in available
+        else "''"
+    )
+    provider_id_expr = (
+        "q.provider_id"
+        if "provider_id" in available
+        else "''"
+    )
+    verified_expr = (
+        "COALESCE(q.isbn_verified,0)"
+        if "isbn_verified" in available
+        else "0"
+    )
+    version_expr = (
+        "q.audit_version"
+        if "audit_version" in available
+        else "''"
+    )
+    return (
+        f"{ol_expr} quality_openlibrary_work_id,"
+        "q.work_id quality_work_id,q.provider quality_provider,"
+        f"{provider_id_expr} AS quality_provider_id,"
+        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
+        f"{verified_expr} quality_isbn_verified,"
+        f"q.quality_status quality_status,{version_expr} quality_audit_version"
+    )
+
+
 def _recommendation_identity_context(connection=None):
     fetch = (
         lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()]
@@ -3887,10 +4054,9 @@ def _recommendation_identity_context(connection=None):
         read_rows, read_metadata_rows
     )
     read_identity_index = ReadIdentityIndex.from_reads(read_identity_rows)
+    projection = _candidate_quality_identity_projection(connection)
     shortlist_rows = fetch(
-        "SELECT c.*,q.work_id quality_work_id,q.provider quality_provider,"
-        "q.provider_id AS quality_provider_id,"
-        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10 "
+        f"SELECT c.*,{projection} "
         "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
         "WHERE c.status IN ('saved','imported')"
     )
@@ -3953,13 +4119,10 @@ def _recommendation_rows(
         if is_decision_archive
         else " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, c.score DESC, c.id DESC"
     )
+    projection = _candidate_quality_identity_projection(connection)
     query = (
-        "SELECT c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
-        "q.metadata_confidence,q.quality_status,"
-        "q.work_id quality_work_id,"
-        "q.provider quality_provider,q.provider_id AS quality_provider_id,"
-        "q.isbn13 quality_isbn13,"
-        f"q.isbn10 quality_isbn10{decision_select} "
+        f"SELECT c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
+        f"q.metadata_confidence,{projection}{decision_select} "
         "FROM candidates c "
         "LEFT JOIN sources s ON s.id=c.source_id "
         "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
@@ -4513,6 +4676,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
     with transaction() as con:
         candidate = con.execute(
             "SELECT c.id,c.title,c.author,c.source_url,"
+            "q.openlibrary_work_id quality_openlibrary_work_id,"
             "q.work_id quality_work_id,q.provider quality_provider,"
             "COALESCE(NULLIF(q.isbn13,''),NULLIF(c.isbn13,''),'') quality_isbn13,"
             "COALESCE(NULLIF(q.isbn10,''),NULLIF(c.isbn10,''),'') quality_isbn10 "
@@ -5727,15 +5891,12 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
         items: list[dict[str, Any]] = []
         if ids:
             placeholders = ",".join("?" for _ in ids)
+            projection = _candidate_quality_identity_projection(connection)
             candidate_rows = {
                 int(item["id"]): dict(item)
                 for item in connection.execute(
-                    "SELECT c.*,s.name source_name,COALESCE(s.enabled,1) source_enabled,"
-                    "q.metadata_confidence,q.quality_status,"
-                    "q.work_id quality_work_id,"
-                    "q.provider quality_provider,q.provider_id AS quality_provider_id,"
-                    "q.isbn13 quality_isbn13,"
-                    "q.isbn10 quality_isbn10 "
+                    f"SELECT c.*,s.name source_name,COALESCE(s.enabled,1) source_enabled,"
+                    f"q.metadata_confidence,{projection} "
                     "FROM candidates c "
                     "JOIN sources s ON s.id=c.source_id "
                     "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
