@@ -27,7 +27,12 @@ from afterword_engine.llm_reranker import (
     _resolve_active_discovery_decisions,
 )
 from afterword_engine.main import app, recommendation_list
-from afterword_engine.quality import _dedupe_and_hide, active_decision_identity_index
+from afterword_engine.quality import (
+    QUALITY_VERSION,
+    _dedupe_and_hide,
+    active_decision_identity_index,
+    recover_stale_hidden_candidates,
+)
 from afterword_engine.scoring import score_all
 
 
@@ -56,8 +61,12 @@ def _insert_candidate(
     quality_status: str = "accepted",
     quality_score: float = 0.92,
     work_id: str = "",
+    openlibrary_work_id: str = "",
     provider: str = "",
     provider_id: str = "",
+    quality_isbn13: str | None = None,
+    isbn_verified: int | None = None,
+    audit_version: str | None = None,
     flags: list[str] | None = None,
 ) -> int:
     if source_id is None:
@@ -75,22 +84,28 @@ def _insert_candidate(
                 status,
                 isbn13,
                 isbn10,
-                f"{normalize_key(title, author)}:{status}:{score}:{isbn13}:{work_id}",
+                f"{normalize_key(title, author)}:{status}:{score}:{isbn13}:{work_id}:{openlibrary_work_id}",
                 source_id,
             ),
         ).lastrowid
     )
+    resolved_q_isbn13 = isbn13 if quality_isbn13 is None else quality_isbn13
+    resolved_verified = int(bool(isbn13 or isbn10)) if isbn_verified is None else int(isbn_verified)
     con.execute(
         "UPDATE candidate_quality SET quality_status=?,quality_score=?,work_id=?,"
-        "provider=?,provider_id=?,isbn13=?,isbn10=?,flags_json=? WHERE candidate_id=?",
+        "openlibrary_work_id=?,provider=?,provider_id=?,isbn13=?,isbn10=?,isbn_verified=?,"
+        "audit_version=COALESCE(?,audit_version),flags_json=? WHERE candidate_id=?",
         (
             quality_status,
             quality_score,
             work_id,
+            openlibrary_work_id,
             provider,
             provider_id,
-            isbn13,
+            resolved_q_isbn13,
             isbn10,
+            resolved_verified,
+            audit_version,
             json.dumps(flags or []),
             cid,
         ),
@@ -434,7 +449,7 @@ def test_unread_sequels_coexist_across_serving_digest_review_shortlist_and_secon
             title="The Dark Tower: The Gunslinger",
             author="Stephen King",
             score=96.0,
-            work_id="/works/OLDT1W",
+            work_id="/works/OL10001W",
             provider="openlibrary",
         )
         drawing_id = _insert_candidate(
@@ -442,7 +457,7 @@ def test_unread_sequels_coexist_across_serving_digest_review_shortlist_and_secon
             title="The Dark Tower: The Drawing of the Three",
             author="Stephen King",
             score=94.0,
-            work_id="/works/OLDT2W",
+            work_id="/works/OL10002W",
             provider="openlibrary",
         )
         waste_lands_id = _insert_candidate(
@@ -450,7 +465,7 @@ def test_unread_sequels_coexist_across_serving_digest_review_shortlist_and_secon
             title="The Dark Tower: The Waste Lands",
             author="Stephen King",
             score=92.0,
-            work_id="/works/OLDT3W",
+            work_id="/works/OL10003W",
             provider="openlibrary",
         )
         con.execute(
@@ -916,4 +931,132 @@ def test_fixture_connection_compatibility_and_preupgrade_duplicate_restore_super
         == 200
     )
     assert [item["id"] for item in client.get("/api/recommendations").json()] == [newer_pass_id]
+
+
+def test_decoupled_openlibrary_work_id_and_unverified_v6_isbns_in_decisions_and_shelf_recovery(
+    database,
+):
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+    box_set_isbn = "9780345538376"
+
+    with transaction() as con:
+        # Google Books primary match (work_id='') with decoupled Open Library work ID.
+        gb_passed_id = _insert_candidate(
+            con,
+            title="Les Dépossédés",
+            author="Ursula K. Le Guin",
+            score=95.0,
+            provider="google_books",
+            provider_id="gb-dispossessed",
+            work_id="",
+            openlibrary_work_id="/works/OL59863W",
+            audit_version=QUALITY_VERSION,
+        )
+        ol_alt_edition_id = _insert_candidate(
+            con,
+            title="The Dispossessed",
+            author="Ursula K. Le Guin",
+            score=91.0,
+            provider="openlibrary",
+            provider_id="/works/OL59863W",
+            work_id="/works/OL59863W",
+            openlibrary_work_id="/works/OL59863W",
+            audit_version=QUALITY_VERSION,
+        )
+        # Deferred v6 title-search candidate carrying an unverified box-set ISBN in candidate_quality.
+        deferred_book1_id = _insert_candidate(
+            con,
+            title="A Game of Thrones",
+            author="George R. R. Martin",
+            score=93.0,
+            provider="openlibrary",
+            provider_id="/works/OL257943W",
+            work_id="/works/OL257943W",
+            openlibrary_work_id="/works/OL257943W",
+            quality_isbn13=box_set_isbn,
+            isbn_verified=0,
+            audit_version=QUALITY_VERSION,
+        )
+        sequel_with_boxset_isbn_id = _insert_candidate(
+            con,
+            title="A Clash of Kings",
+            author="George R. R. Martin",
+            score=90.0,
+            isbn13=box_set_isbn,
+            provider="openlibrary",
+            provider_id="/works/OL257942W",
+            work_id="/works/OL257942W",
+            openlibrary_work_id="/works/OL257942W",
+            isbn_verified=1,
+            audit_version=QUALITY_VERSION,
+        )
+        # Shelf currently-reading recovery respects decoupled openlibrary_work_id and v6 isbn_verified=0.
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author,isbn,openlibrary_work_id) VALUES"
+            "('currently-reading','goodreads_rss','Left Hand','U. K. Le Guin',?,'/works/OL59864W')",
+            (box_set_isbn,),
+        )
+        hidden_matching_decoupled_work_id = _insert_candidate(
+            con,
+            title="The Left Hand of Darkness",
+            author="Ursula K. Le Guin",
+            status="hidden",
+            score=0.0,
+            provider="google_books",
+            provider_id="gb-lhod",
+            work_id="",
+            openlibrary_work_id="/works/OL59864W",
+            audit_version=QUALITY_VERSION,
+        )
+        hidden_unverified_v6_isbn_sequel_id = _insert_candidate(
+            con,
+            title="A Storm of Swords",
+            author="George R. R. Martin",
+            status="hidden",
+            score=0.0,
+            provider="openlibrary",
+            provider_id="/works/OL257958W",
+            work_id="/works/OL257958W",
+            openlibrary_work_id="/works/OL257958W",
+            quality_isbn13=box_set_isbn,
+            isbn_verified=0,
+            audit_version=QUALITY_VERSION,
+        )
+
+    assert (
+        client.post(
+            f"/api/recommendations/{gb_passed_id}/feedback",
+            json={"action": "reject"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/api/recommendations/{deferred_book1_id}/feedback",
+            json={"action": "maybe_later"},
+        ).status_code
+        == 200
+    )
+
+    visible_ids = {item["id"] for item in client.get("/api/recommendations").json()}
+    assert ol_alt_edition_id not in visible_ids
+    assert sequel_with_boxset_isbn_id in visible_ids
+
+    with transaction() as con:
+        recovered_count = recover_stale_hidden_candidates(con)
+    assert recovered_count == 1
+    assert (
+        row("SELECT status FROM candidates WHERE id=?", (hidden_matching_decoupled_work_id,))[
+            "status"
+        ]
+        == "hidden"
+    )
+    assert (
+        row("SELECT status FROM candidates WHERE id=?", (hidden_unverified_v6_isbn_sequel_id,))[
+            "status"
+        ]
+        == "new"
+    )
+
 

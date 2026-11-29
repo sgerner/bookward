@@ -2411,11 +2411,22 @@ def purge_recommendation_evidence(
                     _identity_hash(srow.get("title"), srow.get("author"))
                 )
         if shelf_match_index:
+            available_q_cols = {
+                str(col[1])
+                for col in connection.execute("PRAGMA table_info(candidate_quality)").fetchall()
+            }
+            ol_expr = "q.openlibrary_work_id" if "openlibrary_work_id" in available_q_cols else "''"
+            verified_expr = "COALESCE(q.isbn_verified, 0)" if "isbn_verified" in available_q_cols else "NULL"
+            version_expr = "q.audit_version" if "audit_version" in available_q_cols else "''"
             for crow in connection.execute(
                 "SELECT c.id, c.title, c.author, c.source_url, c.score_batch_id, "
+                "c.isbn13, c.isbn10, "
+                f"{ol_expr} AS quality_openlibrary_work_id, "
                 "q.work_id AS quality_work_id, q.provider AS quality_provider, "
                 "q.provider_id AS quality_provider_id, "
-                "q.isbn13 AS quality_isbn13, q.isbn10 AS quality_isbn10 "
+                "q.isbn13 AS quality_isbn13, q.isbn10 AS quality_isbn10, "
+                f"{verified_expr} AS quality_isbn_verified, "
+                f"q.quality_status AS quality_status, {version_expr} AS quality_audit_version "
                 "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id"
             ).fetchall():
                 cdict = dict(crow)
