@@ -53,13 +53,24 @@ def audit(capture: dict, provenance: dict) -> dict:
         quality_status = item.get('quality_status') or qrow.get('quality_status')
         if quality_status != 'accepted':
             continue
+        isbn_verified = item.get('quality_isbn_verified')
+        if isbn_verified is None:
+            isbn_verified = qrow.get('isbn_verified')
         match_item = {
             **item,
+            'quality_openlibrary_work_id': (
+                item.get('quality_openlibrary_work_id') or qrow.get('openlibrary_work_id') or ''
+            ),
             'quality_work_id': item.get('quality_work_id') or qrow.get('work_id') or '',
             'quality_provider': item.get('quality_provider') or qrow.get('provider') or '',
             'quality_provider_id': item.get('quality_provider_id') or qrow.get('provider_id') or '',
             'quality_isbn13': item.get('quality_isbn13') or qrow.get('isbn13') or '',
             'quality_isbn10': item.get('quality_isbn10') or qrow.get('isbn10') or '',
+            'quality_isbn_verified': isbn_verified,
+            'quality_status': quality_status,
+            'quality_audit_version': (
+                item.get('quality_audit_version') or qrow.get('audit_version') or ''
+            ),
         }
         if not excluded.matches(match_item):
             candidates.append(item)
