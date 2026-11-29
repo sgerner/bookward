@@ -121,16 +121,20 @@
     type PendingOptions,
   } from "#lib/discover-reconciliation.js";
   import {
+    appendPagedBooks,
     createReadingHistoryScoreController,
     createUrlNavigationController,
+    fetchRecommendationsPage,
     isScoreReadingHistorySort,
     READING_HISTORY_SCORE_BATCH_SIZE,
     readUrlViewState,
     reconcilePagedBooks,
+    runPagedRecommendationsRequest,
     sortReadingHistory,
     type DecisionFilter,
     type ReadingHistoryScorePatch,
     type ReadingHistorySort,
+    type RecommendationsStatus,
     type View,
   } from "#lib/page-state.js";
   import { formatSourceScanStatus, sourceScanTone } from "#lib/source-health.js";
@@ -2366,32 +2370,24 @@
     discoverSessionStarting = true;
     discoverLoadError = "";
     try {
-      const params = new URLSearchParams({
-        status: "recommended",
-        limit: "24",
-        offset: "0",
-        start_run: "1",
-      });
-      const response = await fetch(`/api/recommendations?${params.toString()}`, {
+      const result = await fetchRecommendationsPage<PageBook>({
+        query: {
+          status: "recommended",
+          limit: 24,
+          offset: 0,
+          startRun: true,
+        },
         headers: profileHeaders,
+        fallbackError: "Recommendations could not be loaded.",
       });
-      const payload = (await response.json().catch(() => ({}))) as {
-        items?: PageBook[];
-        has_more?: boolean;
-        recommendation_run_id?: string;
-        message?: string;
-      };
-      if (!response.ok || !Array.isArray(payload.items)) {
-        throw new Error(payload.message || "Recommendations could not be loaded.");
-      }
       const nextRunId =
-        payload.recommendation_run_id ||
-        payload.items.find((item) => item.recommendation_run_id)?.recommendation_run_id ||
+        result.recommendationRunId ||
+        result.items.find((item) => item.recommendation_run_id)?.recommendation_run_id ||
         "";
-      clientDiscoverBooks = payload.items;
+      clientDiscoverBooks = result.items;
       additionalDiscoverBooks = [];
-      discoverLoadedCountOverride = payload.items.length;
-      discoverHasMoreOverride = payload.has_more === true;
+      discoverLoadedCountOverride = result.items.length;
+      discoverHasMoreOverride = result.hasMore;
       discoverVisibleCount = DISCOVER_PAGE_SIZE;
       if (forceNew) {
         bookStatusOverrides = {};
@@ -2412,58 +2408,44 @@
     searchQuery: string,
     selectedGenre: string,
   ) {
-    discoverFilterAbortController?.abort();
-    const controller = new AbortController();
-    discoverFilterAbortController = controller;
-    discoverLoading = true;
-    discoverLoadError = "";
-    try {
-      const params = new URLSearchParams({
+    await runPagedRecommendationsRequest<PageBook>({
+      query: {
         status: "recommended",
-        limit: String(DISCOVER_PAGE_SIZE),
-        offset: "0",
-        track_run: "false",
-      });
-      if (searchQuery) params.set("search", searchQuery);
-      if (selectedGenre) params.set("genre", selectedGenre);
-      const response = await fetch(`/api/recommendations?${params.toString()}`, {
-        headers: profileHeaders,
-        signal: controller.signal,
-      });
-      const payload = (await response.json().catch(() => ({}))) as {
-        items?: PageBook[];
-        has_more?: boolean;
-        message?: string;
-        detail?: string;
-      };
-      if (discoverFilterAbortController !== controller) return;
-      if (!response.ok || !Array.isArray(payload.items)) {
-        throw new Error(payloadErrorMessage(payload, "Recommendations could not be loaded."));
-      }
-      filteredDiscoverBooks = payload.items;
-      filteredDiscoverOffset = payload.items.length;
-      filteredDiscoverHasMore = payload.has_more === true;
-      filteredDiscoverLoadedKey = key;
-      filteredDiscoverPending = false;
-      discoverVisibleCount = DISCOVER_PAGE_SIZE;
-      recommendationsImmediate = true;
-    } catch (error) {
-      if (controller.signal.aborted || discoverFilterAbortController !== controller) return;
-      discoverLoadError =
-        error instanceof Error
-          ? error.message
-          : "Recommendations could not be loaded.";
-      filteredDiscoverBooks = [];
-      filteredDiscoverOffset = 0;
-      filteredDiscoverHasMore = false;
-      filteredDiscoverLoadedKey = key;
-      filteredDiscoverPending = false;
-    } finally {
-      if (discoverFilterAbortController === controller) {
-        discoverFilterAbortController = null;
-        discoverLoading = false;
-      }
-    }
+        limit: DISCOVER_PAGE_SIZE,
+        offset: 0,
+        trackRun: false,
+        search: searchQuery,
+        genre: selectedGenre,
+      },
+      headers: profileHeaders,
+      fallbackError: "Recommendations could not be loaded.",
+      getController: () => discoverFilterAbortController,
+      setController: (controller) => {
+        discoverFilterAbortController = controller;
+      },
+      setLoading: (loading) => {
+        discoverLoading = loading;
+      },
+      setError: (message) => {
+        discoverLoadError = message;
+      },
+      onSuccess: (result) => {
+        filteredDiscoverBooks = result.items;
+        filteredDiscoverOffset = result.items.length;
+        filteredDiscoverHasMore = result.hasMore;
+        filteredDiscoverLoadedKey = key;
+        filteredDiscoverPending = false;
+        discoverVisibleCount = DISCOVER_PAGE_SIZE;
+        recommendationsImmediate = true;
+      },
+      onError: () => {
+        filteredDiscoverBooks = [];
+        filteredDiscoverOffset = 0;
+        filteredDiscoverHasMore = false;
+        filteredDiscoverLoadedKey = key;
+        filteredDiscoverPending = false;
+      },
+    });
   }
 
   function reloadFilteredDiscover() {
@@ -2491,148 +2473,122 @@
 
     const filteredMode = hasActiveDiscoverFilter;
     const expectedFilterKey = activeDiscoverFilterKey;
-    const searchQuery = discoverSearch.trim();
-    const selectedGenre = discoverGenre.trim();
+    const expectedRunId = activeRunId;
     const offset = filteredMode ? filteredDiscoverOffset : unfilteredDiscoverOffset;
-    const controller = new AbortController();
-    discoverFilterAbortController = controller;
-    discoverLoading = true;
-    discoverLoadError = "";
-    try {
-      const params = new URLSearchParams({
+    await runPagedRecommendationsRequest<PageBook>({
+      query: {
         status: "recommended",
-        limit: String(DISCOVER_PAGE_SIZE),
-        offset: String(offset),
-      });
-      if (filteredMode) {
-        params.set("track_run", "false");
-        if (searchQuery) params.set("search", searchQuery);
-        if (selectedGenre) params.set("genre", selectedGenre);
-      } else if (activeRunId.length >= 8) {
-        params.set("run_id", activeRunId);
-      } else {
-        params.set("start_run", "1");
-      }
-      const response = await fetch(`/api/recommendations?${params.toString()}`, {
-        headers: profileHeaders,
-        signal: controller.signal,
-      });
-      const payload = (await response.json().catch(() => ({}))) as {
-        items?: PageBook[];
-        has_more?: boolean;
-        recommendation_run_id?: string;
-        message?: string;
-        detail?: string;
-      };
-      if (discoverFilterAbortController !== controller) return;
-      if (!response.ok || !Array.isArray(payload.items)) {
-        throw new Error(payloadErrorMessage(payload, "Recommendations could not be loaded."));
-      }
-      if (filteredMode) {
-        if (activeDiscoverFilterKey !== expectedFilterKey) return;
-        const existing = new Set(filteredDiscoverBooks.map((book) => book.id));
-        filteredDiscoverBooks = [
-          ...filteredDiscoverBooks,
-          ...payload.items.filter((book) => !existing.has(book.id)),
-        ];
-        filteredDiscoverOffset = offset + payload.items.length;
-        filteredDiscoverHasMore = payload.has_more === true;
-        discoverVisibleCount += DISCOVER_PAGE_SIZE;
-      } else {
-        const merged = mergeDiscoverPaginationSlice({
-          existingBooks: [...baseBooks, ...additionalDiscoverBooks],
-          additionalDiscoverBooks,
-          incomingItems: payload.items,
-          hasMore: payload.has_more === true,
-          responseRunId: payload.recommendation_run_id,
-          activeRunId,
-          discoverLoadedCount: offset,
-          discoverVisibleCount,
-          priorFilteredCount: discoverViewBooks.length,
-          pageSize: DISCOVER_PAGE_SIZE,
-        });
-        if (merged.activeRunIdOverride !== undefined) {
-          activeRunIdOverride = merged.activeRunIdOverride;
+        limit: DISCOVER_PAGE_SIZE,
+        offset,
+        ...(filteredMode
+          ? {
+              trackRun: false,
+              search: discoverSearch.trim(),
+              genre: discoverGenre.trim(),
+            }
+          : expectedRunId.length >= 8
+            ? { runId: expectedRunId }
+            : { startRun: true }),
+      },
+      headers: profileHeaders,
+      fallbackError: "Recommendations could not be loaded.",
+      getController: () => discoverFilterAbortController,
+      setController: (controller) => {
+        discoverFilterAbortController = controller;
+      },
+      setLoading: (loading) => {
+        discoverLoading = loading;
+      },
+      setError: (message) => {
+        discoverLoadError = message;
+      },
+      isCurrent: () =>
+        filteredMode
+          ? activeDiscoverFilterKey === expectedFilterKey
+          : activeRunId === expectedRunId,
+      onSuccess: (result) => {
+        if (filteredMode) {
+          const appended = appendPagedBooks({
+            current: filteredDiscoverBooks,
+            incoming: result.items,
+            offset,
+          });
+          filteredDiscoverBooks = appended.items;
+          filteredDiscoverOffset = appended.nextOffset;
+          filteredDiscoverHasMore = result.hasMore;
+          discoverVisibleCount += DISCOVER_PAGE_SIZE;
+        } else {
+          const merged = mergeDiscoverPaginationSlice({
+            existingBooks: [...baseBooks, ...additionalDiscoverBooks],
+            additionalDiscoverBooks,
+            incomingItems: result.items,
+            hasMore: result.hasMore,
+            responseRunId: result.recommendationRunId,
+            activeRunId,
+            discoverLoadedCount: offset,
+            discoverVisibleCount,
+            priorFilteredCount: discoverViewBooks.length,
+            pageSize: DISCOVER_PAGE_SIZE,
+          });
+          if (merged.activeRunIdOverride !== undefined) {
+            activeRunIdOverride = merged.activeRunIdOverride;
+          }
+          if (merged.discoverSessionInitializedOverride !== undefined) {
+            discoverSessionInitializedOverride =
+              merged.discoverSessionInitializedOverride;
+          }
+          additionalDiscoverBooks = merged.additionalDiscoverBooks;
+          discoverLoadedCountOverride = merged.discoverLoadedCountOverride;
+          discoverHasMoreOverride = merged.discoverHasMoreOverride;
+          discoverVisibleCount = merged.discoverVisibleCount;
         }
-        if (merged.discoverSessionInitializedOverride !== undefined) {
-          discoverSessionInitializedOverride = merged.discoverSessionInitializedOverride;
-        }
-        additionalDiscoverBooks = merged.additionalDiscoverBooks;
-        discoverLoadedCountOverride = merged.discoverLoadedCountOverride;
-        discoverHasMoreOverride = merged.discoverHasMoreOverride;
-        discoverVisibleCount = merged.discoverVisibleCount;
-      }
-      recommendationsImmediate = true;
-    } catch (error) {
-      if (controller.signal.aborted || discoverFilterAbortController !== controller) return;
-      discoverLoadError =
-        error instanceof Error
-          ? error.message
-          : "Recommendations could not be loaded.";
-    } finally {
-      if (discoverFilterAbortController === controller) {
-        discoverFilterAbortController = null;
-        discoverLoading = false;
-      }
-    }
+        recommendationsImmediate = true;
+      },
+    });
   }
 
   async function fetchInitialQueriedDecisions(
     key: string,
-    apiStatus: string,
+    apiStatus: RecommendationsStatus,
     searchQuery: string,
     selectedGenre: string,
   ) {
-    decisionQueryAbortController?.abort();
-    const controller = new AbortController();
-    decisionQueryAbortController = controller;
-    decisionsLoading = true;
-    decisionsLoadError = "";
-    try {
-      const params = new URLSearchParams({
+    await runPagedRecommendationsRequest<PageBook>({
+      query: {
         status: apiStatus,
-        limit: String(DECISION_PAGE_SIZE),
-        offset: "0",
-      });
-      if (searchQuery) params.set("search", searchQuery);
-      if (selectedGenre) params.set("genre", selectedGenre);
-      const response = await fetch(`/api/recommendations?${params.toString()}`, {
-        headers: profileHeaders,
-        signal: controller.signal,
-      });
-      const payload = (await response.json().catch(() => ({}))) as {
-        items?: PageBook[];
-        has_more?: boolean;
-        message?: string;
-        detail?: string;
-      };
-      if (decisionQueryAbortController !== controller) return;
-      if (!response.ok || !Array.isArray(payload.items)) {
-        throw new Error(payloadErrorMessage(payload, "Past decisions could not be loaded."));
-      }
-      queriedDecisionBooks = payload.items;
-      queriedDecisionOffset = payload.items.length;
-      queriedDecisionsHasMore = payload.has_more === true;
-      queriedDecisionLoadedKey = key;
-      queriedDecisionPending = false;
-      recommendationsImmediate = true;
-    } catch (error) {
-      if (controller.signal.aborted || decisionQueryAbortController !== controller) return;
-      decisionsLoadError =
-        error instanceof Error
-          ? error.message
-          : "Past decisions could not be loaded.";
-      queriedDecisionBooks = [];
-      queriedDecisionOffset = 0;
-      queriedDecisionsHasMore = false;
-      queriedDecisionLoadedKey = key;
-      queriedDecisionPending = false;
-    } finally {
-      if (decisionQueryAbortController === controller) {
-        decisionQueryAbortController = null;
-        decisionsLoading = false;
-      }
-    }
+        limit: DECISION_PAGE_SIZE,
+        offset: 0,
+        search: searchQuery,
+        genre: selectedGenre,
+      },
+      headers: profileHeaders,
+      fallbackError: "Past decisions could not be loaded.",
+      getController: () => decisionQueryAbortController,
+      setController: (controller) => {
+        decisionQueryAbortController = controller;
+      },
+      setLoading: (loading) => {
+        decisionsLoading = loading;
+      },
+      setError: (message) => {
+        decisionsLoadError = message;
+      },
+      onSuccess: (result) => {
+        queriedDecisionBooks = result.items;
+        queriedDecisionOffset = result.items.length;
+        queriedDecisionsHasMore = result.hasMore;
+        queriedDecisionLoadedKey = key;
+        queriedDecisionPending = false;
+        recommendationsImmediate = true;
+      },
+      onError: () => {
+        queriedDecisionBooks = [];
+        queriedDecisionOffset = 0;
+        queriedDecisionsHasMore = false;
+        queriedDecisionLoadedKey = key;
+        queriedDecisionPending = false;
+      },
+    });
   }
 
   function reloadQueriedDecisions() {
@@ -2652,67 +2608,56 @@
     const queriedMode = isQueriedDecisionMode;
     const expectedKey = activeDecisionQueryKey;
     const apiStatus = activeDecisionApiStatus;
-    const searchQuery = decisionsSearch.trim();
-    const selectedGenre = decisionsGenre.trim();
     const offset = queriedMode ? queriedDecisionOffset : unfilteredDecisionOffset;
-    const controller = new AbortController();
-    decisionQueryAbortController = controller;
-    decisionsLoading = true;
-    decisionsLoadError = "";
-    try {
-      const params = new URLSearchParams({
+    await runPagedRecommendationsRequest<PageBook>({
+      query: {
         status: apiStatus,
-        limit: String(DECISION_PAGE_SIZE),
-        offset: String(offset),
-      });
-      if (queriedMode && searchQuery) params.set("search", searchQuery);
-      if (queriedMode && selectedGenre) params.set("genre", selectedGenre);
-      const response = await fetch(`/api/recommendations?${params.toString()}`, {
-        headers: profileHeaders,
-        signal: controller.signal,
-      });
-      const payload = (await response.json().catch(() => ({}))) as {
-        items?: PageBook[];
-        has_more?: boolean;
-        message?: string;
-        detail?: string;
-      };
-      if (decisionQueryAbortController !== controller) return;
-      if (!response.ok || !Array.isArray(payload.items)) {
-        throw new Error(payloadErrorMessage(payload, "Past decisions could not be loaded."));
-      }
-      if (queriedMode) {
-        if (activeDecisionQueryKey !== expectedKey) return;
-        const existing = new Set(queriedDecisionBooks.map((book) => book.id));
-        queriedDecisionBooks = [
-          ...queriedDecisionBooks,
-          ...payload.items.filter((book) => !existing.has(book.id)),
-        ];
-        queriedDecisionOffset = offset + payload.items.length;
-        queriedDecisionsHasMore = payload.has_more === true;
-      } else {
-        const existing = new Set(
-          [...data.decisions, ...additionalDecisionBooks].map((book) => book.id),
-        );
-        additionalDecisionBooks = [
-          ...additionalDecisionBooks,
-          ...payload.items.filter((book) => !existing.has(book.id)),
-        ];
-        unfilteredDecisionOffset = offset + payload.items.length;
-        decisionsHasMoreOverride = payload.has_more === true;
-      }
-      recommendationsImmediate = true;
-    } catch (error) {
-      if (controller.signal.aborted || decisionQueryAbortController !== controller) return;
-      decisionsLoadError = error instanceof Error
-        ? error.message
-        : "Past decisions could not be loaded.";
-    } finally {
-      if (decisionQueryAbortController === controller) {
-        decisionQueryAbortController = null;
-        decisionsLoading = false;
-      }
-    }
+        limit: DECISION_PAGE_SIZE,
+        offset,
+        ...(queriedMode
+          ? {
+              search: decisionsSearch.trim(),
+              genre: decisionsGenre.trim(),
+            }
+          : {}),
+      },
+      headers: profileHeaders,
+      fallbackError: "Past decisions could not be loaded.",
+      getController: () => decisionQueryAbortController,
+      setController: (controller) => {
+        decisionQueryAbortController = controller;
+      },
+      setLoading: (loading) => {
+        decisionsLoading = loading;
+      },
+      setError: (message) => {
+        decisionsLoadError = message;
+      },
+      isCurrent: () => !queriedMode || activeDecisionQueryKey === expectedKey,
+      onSuccess: (result) => {
+        if (queriedMode) {
+          const appended = appendPagedBooks({
+            current: queriedDecisionBooks,
+            incoming: result.items,
+            offset,
+          });
+          queriedDecisionBooks = appended.items;
+          queriedDecisionOffset = appended.nextOffset;
+          queriedDecisionsHasMore = result.hasMore;
+        } else {
+          const appended = appendPagedBooks({
+            current: additionalDecisionBooks,
+            incoming: result.items,
+            offset,
+            exclude: data.decisions,
+          });
+          additionalDecisionBooks = appended.items;
+          unfilteredDecisionOffset = appended.nextOffset;
+          decisionsHasMoreOverride = result.hasMore;
+        }
+        recommendationsImmediate = true;
+      },
+    });
   }
 
   function toggleDigestBook(id: number) {

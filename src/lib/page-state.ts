@@ -1,3 +1,5 @@
+import { payloadErrorMessage } from "./client-errors.js";
+
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "maybe_later" | "rejected" | "read";
 export type ReadingHistorySort =
@@ -550,6 +552,33 @@ export function mergeLoadedBooks<T extends { id: number; status: string }>(
   return merged;
 }
 
+export function appendPagedBooks<T extends { id: number }>(params: {
+  current: readonly T[];
+  incoming: readonly T[];
+  offset: number;
+  exclude?: readonly { id: number }[];
+}): { items: T[]; nextOffset: number } {
+  const seen = new Set<number>();
+  if (params.exclude) {
+    for (const book of params.exclude) {
+      seen.add(book.id);
+    }
+  }
+  for (const book of params.current) {
+    seen.add(book.id);
+  }
+  const items = [...params.current];
+  for (const book of params.incoming) {
+    if (seen.has(book.id)) continue;
+    seen.add(book.id);
+    items.push(book);
+  }
+  return {
+    items,
+    nextOffset: params.offset + params.incoming.length,
+  };
+}
+
 export function reconcilePagedBooks<T extends { id: number; status: string }>(
   serverBooks: readonly T[],
   serverDecisions: readonly T[],
@@ -660,6 +689,189 @@ export function reconcileBookMutation<T extends { id: number; status: string }>(
   }
 
   return reconciled;
+}
+
+export type RecommendationsStatus =
+  | "recommended"
+  | "saved"
+  | "imported"
+  | "all"
+  | "decisions"
+  | "rejected"
+  | "maybe_later";
+
+export type PagedRecommendationsQuery = {
+  status: RecommendationsStatus;
+  limit: number;
+  offset: number;
+  search?: string;
+  genre?: string;
+  runId?: string;
+  startRun?: boolean;
+  trackRun?: boolean;
+};
+
+export type PagedRecommendationsResult<T> = {
+  items: T[];
+  hasMore: boolean;
+  recommendationRunId?: string;
+};
+
+export type PagedRecommendationsOutcome<T> =
+  | {
+      status: "ready";
+      items: T[];
+      hasMore: boolean;
+      recommendationRunId?: string;
+    }
+  | { status: "aborted" }
+  | { status: "stale" }
+  | { status: "error"; message: string };
+
+function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    (error as { name?: unknown }).name === "AbortError"
+  );
+}
+
+export function buildRecommendationsSearchParams(
+  query: PagedRecommendationsQuery,
+): URLSearchParams {
+  const params = new URLSearchParams({
+    status: query.status,
+    limit: String(query.limit),
+    offset: String(query.offset),
+  });
+  const runId = query.runId?.trim();
+  if (runId) {
+    params.set("run_id", runId);
+  } else if (query.startRun) {
+    params.set("start_run", "1");
+  }
+  if (query.trackRun !== undefined) {
+    params.set("track_run", query.trackRun ? "true" : "false");
+  }
+  const search = query.search?.trim();
+  if (search) params.set("search", search);
+  const genre = query.genre?.trim();
+  if (genre) params.set("genre", genre);
+  return params;
+}
+
+export async function fetchRecommendationsPage<T>(params: {
+  query: PagedRecommendationsQuery;
+  headers?: HeadersInit;
+  signal?: AbortSignal;
+  fallbackError?: string;
+  fetchFn?: typeof fetch;
+}): Promise<PagedRecommendationsResult<T>> {
+  const fallbackError =
+    params.fallbackError ?? "Recommendations could not be loaded.";
+  const fetchImpl = params.fetchFn ?? fetch;
+  const searchParams = buildRecommendationsSearchParams(params.query);
+  const response = await fetchImpl(
+    `/api/recommendations?${searchParams.toString()}`,
+    {
+      headers: params.headers,
+      signal: params.signal,
+    },
+  );
+  const payload = (await response.json().catch((error: unknown) => {
+    if (isAbortError(error) || params.signal?.aborted) {
+      throw error;
+    }
+    return {};
+  })) as {
+    items?: T[];
+    has_more?: unknown;
+    recommendation_run_id?: unknown;
+    message?: unknown;
+    detail?: unknown;
+  };
+  if (!response.ok || !Array.isArray(payload.items)) {
+    throw new Error(payloadErrorMessage(payload, fallbackError));
+  }
+  const recommendationRunId =
+    typeof payload.recommendation_run_id === "string" &&
+    payload.recommendation_run_id.trim()
+      ? payload.recommendation_run_id.trim()
+      : undefined;
+  return {
+    items: payload.items,
+    hasMore: payload.has_more === true,
+    ...(recommendationRunId ? { recommendationRunId } : {}),
+  };
+}
+
+export async function runPagedRecommendationsRequest<T>(params: {
+  query: PagedRecommendationsQuery;
+  headers?: HeadersInit;
+  fallbackError?: string;
+  fetchFn?: typeof fetch;
+  getController: () => AbortController | null;
+  setController: (controller: AbortController | null) => void;
+  setLoading?: (loading: boolean) => void;
+  setError?: (message: string) => void;
+  isCurrent?: () => boolean;
+  onSuccess?: (result: PagedRecommendationsResult<T>) => void;
+  onError?: (message: string) => void;
+}): Promise<PagedRecommendationsOutcome<T>> {
+  const fallbackError =
+    params.fallbackError ?? "Recommendations could not be loaded.";
+  params.getController()?.abort();
+  const controller = new AbortController();
+  params.setController(controller);
+  params.setLoading?.(true);
+  params.setError?.("");
+
+  try {
+    const result = await fetchRecommendationsPage<T>({
+      query: params.query,
+      headers: params.headers,
+      signal: controller.signal,
+      fallbackError,
+      fetchFn: params.fetchFn,
+    });
+    if (controller.signal.aborted || params.getController() !== controller) {
+      return { status: "aborted" };
+    }
+    if (params.isCurrent && !params.isCurrent()) {
+      return { status: "stale" };
+    }
+    params.onSuccess?.(result);
+    return {
+      status: "ready",
+      items: result.items,
+      hasMore: result.hasMore,
+      ...(result.recommendationRunId
+        ? { recommendationRunId: result.recommendationRunId }
+        : {}),
+    };
+  } catch (error) {
+    if (
+      controller.signal.aborted ||
+      isAbortError(error) ||
+      params.getController() !== controller
+    ) {
+      return { status: "aborted" };
+    }
+    if (params.isCurrent && !params.isCurrent()) {
+      return { status: "stale" };
+    }
+    const message =
+      error instanceof Error && error.message ? error.message : fallbackError;
+    params.setError?.(message);
+    params.onError?.(message);
+    return { status: "error", message };
+  } finally {
+    if (params.getController() === controller) {
+      params.setController(null);
+      params.setLoading?.(false);
+    }
+  }
 }
 
 export function applyReadingHistoryScores<
