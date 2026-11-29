@@ -7,6 +7,7 @@ import {
   engineStatus,
   isPayloadTooLarge,
 } from "#lib/server/engine.js";
+import { formatReadingSourceProvider } from "#lib/reading-sources.js";
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
 
@@ -438,7 +439,7 @@ async function handleCsvImport(request: Request) {
   }
   const file = incoming.get("file");
   if (!(file instanceof File) || file.size === 0)
-    return fail(400, { message: "Choose a Goodreads or StoryGraph CSV export." });
+    return fail(400, { message: "Choose a CSV or TSV library export." });
   if (file.size > GOODREADS_CSV_MAX_BYTES)
     return fail(413, { message: GOODREADS_CSV_LIMIT_MESSAGE });
   const body = new FormData();
@@ -448,8 +449,7 @@ async function handleCsvImport(request: Request) {
       "/api/import/csv",
       { method: "POST", body },
     );
-    const provider =
-      result.source === "storygraph_csv" ? "The StoryGraph" : "Goodreads";
+    const provider = formatReadingSourceProvider(result.source);
     const noun = result.imported === 1 ? "book" : "books";
     return { message: `Imported ${result.imported} ${noun} from ${provider}.` };
   } catch (error) {

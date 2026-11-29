@@ -3964,7 +3964,7 @@
                 <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
                 <div>
                   <h2 class="font-semibold text-surface-950-50">{decisionsSearch || readingHistoryRatingFilter !== "all" || readingHistorySourceFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || readingHistoryRatingFilter !== "all" || readingHistorySourceFilter !== "all" ? "Change the search, rating, or source filter to see more books." : "Import a Goodreads or StoryGraph CSV, or a Goodreads read-shelf feed, in Settings to see your reading history here."}</p>
+                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || readingHistoryRatingFilter !== "all" || readingHistorySourceFilter !== "all" ? "Change the search, rating, or source filter to see more books." : "Import a CSV or TSV export from Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing—or a Goodreads read-shelf feed—in Settings to see your reading history here."}</p>
                 </div>
               </div>
             {/if}
@@ -4856,7 +4856,7 @@
                     <h2
                       class="text-reflow text-lg font-semibold text-surface-950-50"
                     >
-                      CSV library export
+                      CSV or TSV library export
                     </h2>
                   </div>
                   <span class="badge shrink-0 preset-tonal-surface"
@@ -4864,15 +4864,15 @@
                   >
                 </div>
                 <p class="mt-1 text-sm leading-6 text-surface-700-300">
-                  Import completed books, ratings, and read dates from a Goodreads or The StoryGraph CSV export. Bookward detects the format automatically.
+                  Import completed books, ratings, read dates, and unread shelves from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing CSV and TSV exports. Bookward detects the format automatically.
                 </p>
                 <label
                   class="mt-5 block min-w-0 text-sm font-medium text-surface-800-200"
-                  >Goodreads or StoryGraph CSV<input
+                  >CSV or TSV export<input
                     class="input mt-2"
                     name="file"
                     type="file"
-                    accept=".csv,text/csv"
+                    accept=".csv,.tsv,text/csv,text/tab-separated-values"
                     required
                   /></label
                 ><button
@@ -4883,7 +4883,7 @@
                   >{#if isPending("csv-import")}<RefreshCw
                       size={16}
                       class="animate-spin"
-                    />{:else}<Upload size={16} />{/if} Import CSV</button
+                    />{:else}<Upload size={16} />{/if} Import CSV or TSV</button
                 >
               </form>
               <form

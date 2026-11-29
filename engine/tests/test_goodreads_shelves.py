@@ -1463,3 +1463,100 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
         ("goodreads_rss", "RSS Removed Boosted"),
     ]
 
+
+@pytest.mark.parametrize(
+    ("expected_source", "payload"),
+    [
+        (
+            "bookwyrm_csv",
+            (
+                "remote_id,title,author_text,isbn_13,shelf_name,rating,finish_dates\n"
+                "https://bw.example/1,Completed Book,Writer One,9780593135204,Read,4.5,2025-05-01\n"
+                "https://bw.example/2,Want Book,Writer Two,9780441172719,To Read,,\n"
+                "https://bw.example/3,Active Book,Writer Three,,Currently Reading,,\n"
+                "https://bw.example/4,Stopped Book,Writer Four,,Stopped Reading,2.0,\n"
+                "https://bw.example/5,Custom Shelf Book,Writer Five,,Owned Hardcovers,,\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "calibre_csv",
+            (
+                "Title,Authors,ISBN,Rating,Tags,#read,UUID\n"
+                "Completed Book,Writer One,9780593135204,9,Science Fiction,True,u1\n"
+                "Want Book,Writer Two,9780441172719,0,want-to-read,False,u2\n"
+                "Active Book,Writer Three,,0,currently-reading,False,u3\n"
+                "Stopped Book,Writer Four,,4,abandoned,False,u4\n"
+                "Custom Shelf Book,Writer Five,,0,Reference,False,u5\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "openlibrary_csv",
+            (
+                "Work ID,Title,Authors,ISBN,Bookshelf,My Ratings,RatingsDate\n"
+                "OL1W,Completed Book,Writer One,9780593135204,Already Read,5,2025-05-01\n"
+                "OL2W,Want Book,Writer Two,9780441172719,Want to Read,,\n"
+                "OL3W,Active Book,Writer Three,,Currently Reading,,\n"
+                "OL4W,Stopped Book,Writer Four,,Abandoned,1,\n"
+                "OL5W,Custom Shelf Book,Writer Five,,Summer List,,\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "openreads_csv",
+            (
+                "title,author,isbn,olid,status,rating,finish_date\n"
+                "Completed Book,Writer One,9780593135204,OL1W,finished,4.5,2025-05-01\n"
+                "Want Book,Writer Two,9780441172719,OL2W,for_later,,\n"
+                "Active Book,Writer Three,,OL3W,in_progress,,\n"
+                "Stopped Book,Writer Four,,OL4W,unfinished,2.0,\n"
+                "Custom Shelf Book,Writer Five,,OL5W,custom_shelf,,\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "librarything_tsv",
+            (
+                "Book ID\tTitle\tPrimary Author\tISBNs\tRating\tCollections\tDate Read\n"
+                "1\tCompleted Book\tOne, Writer\t[9780593135204]\t4.5\tYour library\t2025-05-01\n"
+                "2\tWant Book\tTwo, Writer\t[9780441172719]\t\tYour library, To read\t\n"
+                "3\tActive Book\tThree, Writer\t\t\tCurrently reading\t\n"
+                "4\tStopped Book\tFour, Writer\t\t2\tYour library, Abandoned\t\n"
+                "5\tCustom Shelf Book\tFive, Writer\t\t\tReference\t\n"
+            ).encode("utf-8"),
+        ),
+    ],
+)
+def test_multi_tracker_imports_map_shelves_and_skip_abandoned_or_custom_shelves(
+    tmp_path: Path, monkeypatch, expected_source: str, payload: bytes
+) -> None:
+    from afterword_engine.database import connect
+    from afterword_engine.ingestion import import_csv
+
+    db_path = tmp_path / f"{expected_source}_shelves.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    result = import_csv(payload)
+    assert result == {"imported": 1, "source": expected_source}
+
+    with connect() as con:
+        read_rows = [
+            tuple(row)
+            for row in con.execute(
+                "SELECT title, author, isbn, source FROM reads ORDER BY title"
+            ).fetchall()
+        ]
+        shelf_rows = [
+            tuple(row)
+            for row in con.execute(
+                "SELECT shelf, source, title, author, isbn FROM goodreads_shelf_items ORDER BY shelf"
+            ).fetchall()
+        ]
+
+    assert read_rows == [
+        ("Completed Book", "Writer One", "9780593135204", expected_source),
+    ]
+    assert shelf_rows == [
+        ("currently-reading", "goodreads_csv", "Active Book", "Writer Three", None),
+        ("to-read", "goodreads_csv", "Want Book", "Writer Two", "9780441172719"),
+    ]
+
+

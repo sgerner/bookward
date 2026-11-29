@@ -5578,45 +5578,258 @@ def test_invalid_storygraph_rating_rolls_back_all_rows(database):
 
 
 def test_unsupported_csv_headers_name_supported_formats(database):
+    expected = (
+        r"Goodreads.*StoryGraph.*BookWyrm.*Calibre.*Open Library.*OpenReads.*LibraryThing"
+    )
     payload = b"Heading,Writer,Rating\nSome Book,Someone,4\n"
-    with pytest.raises(ValueError, match="Goodreads.*StoryGraph"):
+    with pytest.raises(ValueError, match=expected):
         import_csv(payload)
-    calibre_like = b"Title,Authors,Publisher\nSome Book,Someone,Press\n"
-    with pytest.raises(ValueError, match="Goodreads.*StoryGraph"):
-        import_csv(calibre_like)
+    unidentified_authors = b"Title,Authors,Publisher\nSome Book,Someone,Press\n"
+    with pytest.raises(ValueError, match=expected):
+        import_csv(unidentified_authors)
+    bad_tsv = b"Item\tCost\nNotebook\t12\n"
+    with pytest.raises(ValueError, match=expected):
+        import_csv(bad_tsv)
 
 
-def test_csv_upload_routes_handle_storygraph_and_goodreads(database):
-    storygraph_csv = (
-        "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
-        "Piranesi,Susanna Clarke,9781635575637,read,2025/08/12,4.75\n"
+def test_open_tracker_csv_and_tsv_formats_normalize_fields_and_scale_calibre_ratings(
+    database,
+):
+    bookwyrm_csv = (
+        "remote_id,title,author_text,isbn_13,isbn_10,shelf_name,rating,finish_dates,stopped_dates\n"
+        'https://bookwyrm.example/book/1,"The Dispossessed",Ursula K. Le Guin,9780061054884,,Read,4.5,"2023-01-10, 2025-02-14",\n'
+        'https://bookwyrm.example/book/2,"Good Omens","Neil Gaiman, Terry Pratchett",,0060853980,to-read,,2024-01-01,\n'
+        'https://bookwyrm.example/book/3,"Dropped Novel",Some Writer,,,,2.0,,2024-04-01\n'
     ).encode("utf-8")
-    goodreads_csv_bytes = (
-        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
-        "Dune,Frank Herbert,5,2025/07/01,read\n"
+    assert import_csv(bookwyrm_csv) == {"imported": 1, "source": "bookwyrm_csv"}
+    assert row(
+        "SELECT title, author, additional_authors, rating, read_at, isbn, source "
+        "FROM reads WHERE title='The Dispossessed'"
+    ) == {
+        "title": "The Dispossessed",
+        "author": "Ursula K. Le Guin",
+        "additional_authors": "",
+        "rating": 4.5,
+        "read_at": "2025-02-14",
+        "isbn": "9780061054884",
+        "source": "bookwyrm_csv",
+    }
+
+    calibre_cli_csv = (
+        "id,title,authors,author_sort,isbn,identifiers,rating,tags,timestamp,#date_read,uuid\n"
+        '1,"Ancillary Justice",Ann Leckie,"Leckie, Ann",,isbn:031624662X,9,"Science Fiction, read",2025-01-01T00:00:00+00:00,2025-03-10,uuid-1\n'
+        '2,"Two Star Book","Amal El-Mohtar & Max Gladstone","El-Mohtar, Amal & Gladstone, Max",9781534431003,,4,"Fiction",2025-01-02T00:00:00+00:00,,uuid-2\n'
+        '3,"Unread Queue",Queued Writer,"Writer, Queued",9780441172719,,8,"to-read",2025-01-03T00:00:00+00:00,,uuid-3\n'
+        '4,"Abandoned Ebook",Skip Writer,"Writer, Skip",,,6,"dnf",2025-01-04T00:00:00+00:00,,uuid-4\n'
     ).encode("utf-8")
+    assert import_csv(calibre_cli_csv) == {"imported": 2, "source": "calibre_csv"}
+    assert row(
+        "SELECT author, rating, read_at, isbn, source FROM reads WHERE title='Ancillary Justice'"
+    ) == {
+        "author": "Ann Leckie",
+        "rating": 4.5,
+        "read_at": "2025-03-10",
+        "isbn": "9780316246620",
+        "source": "calibre_csv",
+    }
+    assert row(
+        "SELECT author, additional_authors, rating, read_at, isbn, source "
+        "FROM reads WHERE title='Two Star Book'"
+    ) == {
+        "author": "Amal El-Mohtar",
+        "additional_authors": "Max Gladstone",
+        "rating": 2.0,
+        "read_at": None,
+        "isbn": "9781534431003",
+        "source": "calibre_csv",
+    }
+
+    calibre_gui_csv = (
+        "Title,Authors,Author Sort,ISBN,Rating,Tags,Timestamp,UUID\n"
+        '"Parable of the Sower","Octavia E. Butler","Butler, Octavia E.",9780446675505,10,"Read",2025-04-01,uuid-gui\n'
+    ).encode("utf-8-sig")
+    assert import_csv(calibre_gui_csv) == {"imported": 1, "source": "calibre_csv"}
+    assert row(
+        "SELECT rating, read_at, isbn, source FROM reads WHERE title='Parable of the Sower'"
+    ) == {
+        "rating": 5.0,
+        "read_at": None,
+        "isbn": "9780446675505",
+        "source": "calibre_csv",
+    }
+
+    invalid_calibre = (
+        "title,authors,rating,isbn\n"
+        "Valid Calibre Book,Writer One,8,\n"
+        "Too High Rating,Writer Two,12,\n"
+    ).encode("utf-8")
+    with pytest.raises(ValueError, match="CSV row 3.*Too High Rating.*No books were imported"):
+        import_csv(invalid_calibre)
+    assert row("SELECT COUNT(*) count FROM reads WHERE title='Valid Calibre Book'")["count"] == 0
+
+    openlibrary_csv = (
+        "Work ID,Title,Authors,First Publish Year,Edition ID,ISBN,Bookshelf,My Ratings,RatingsDate\n"
+        'OL45804W,"Left Hand of Darkness",Ursula K. Le Guin,1969,OL7353617M,0441478123,Already Read,5,2024-11-20\n'
+        'OL99999W,"Queued OL Book",Another Author,2020,OL1111111M,,Want to Read,0,2025-01-05\n'
+    ).encode("utf-8")
+    assert import_csv(openlibrary_csv) == {"imported": 1, "source": "openlibrary_csv"}
+    assert row(
+        "SELECT author, rating, read_at, isbn, source FROM reads WHERE title='Left Hand of Darkness'"
+    ) == {
+        "author": "Ursula K. Le Guin",
+        "rating": 5.0,
+        "read_at": "2024-11-20",
+        "isbn": "9780441478125",
+        "source": "openlibrary_csv",
+    }
+
+    openreads_csv = (
+        "title,subtitle,author,isbn,olid,tags,my_review,book_format,status,rating,readings\n"
+        '"Station Eleven",,Emily St. John Mandel,9780385353304,OL16805660W,sci-fi|||||post-apocalyptic,,paperback,finished,4.5,2024-06-01|2024-06-14|0\n'
+        '"Unfinished OpenReads",,Some Author,,,dnf,,ebook,unfinished,2.0,\n'
+    ).encode("utf-8")
+    assert import_csv(openreads_csv) == {"imported": 1, "source": "openreads_csv"}
+    assert row(
+        "SELECT author, rating, read_at, isbn, source FROM reads WHERE title='Station Eleven'"
+    ) == {
+        "author": "Emily St. John Mandel",
+        "rating": 4.5,
+        "read_at": "2024-06-14",
+        "isbn": "9780385353304",
+        "source": "openreads_csv",
+    }
+
+    librarything_tsv = (
+        "Book ID\tTitle\tAuthor (First, Last)\tAuthor (Last, First)\tOther Authors\tISBNs\tStars\tCollections\tDate Read\n"
+        "101\tKindred\t\tButler, Octavia E.\t\t[0807083690]\t4.5\tYour library\tMay 12, 2024\n"
+        "102\tCustom Shelf Only\t\tWriter, Custom\t\t\t\tReference\t\n"
+    ).encode("utf-8")
+    assert import_csv(librarything_tsv) == {"imported": 1, "source": "librarything_tsv"}
+    assert row(
+        "SELECT author, rating, read_at, isbn, source FROM reads WHERE title='Kindred'"
+    ) == {
+        "author": "Octavia E. Butler",
+        "rating": 4.5,
+        "read_at": "2024-05-12",
+        "isbn": "9780807083697",
+        "source": "librarything_tsv",
+    }
+    assert row("SELECT COUNT(*) count FROM reads WHERE title='Custom Shelf Only'")["count"] == 0
+
+
+def test_csv_upload_routes_handle_all_seven_trackers_and_clear_demo_reads(database):
+    samples = [
+        (
+            "goodreads.csv",
+            "text/csv",
+            "goodreads_csv",
+            (
+                "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+                "Dune,Frank Herbert,5,2025/07/01,read\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "storygraph.csv",
+            "text/csv",
+            "storygraph_csv",
+            (
+                "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
+                "Piranesi,Susanna Clarke,9781635575637,read,2025/08/12,4.75\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "bookwyrm.csv",
+            "text/csv",
+            "bookwyrm_csv",
+            (
+                "remote_id,title,author_text,isbn_13,shelf_name,rating,finish_dates\n"
+                "https://bw.example/1,Hyperion,Dan Simmons,9780553283686,Read,4.5,2025-03-01\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "calibre-cli.csv",
+            "text/csv",
+            "calibre_csv",
+            (
+                "id,title,authors,author_sort,isbn,rating,tags,timestamp,uuid\n"
+                '1, Solaris,Stanislaw Lem,"Lem, Stanislaw",9780156027601,8,read,2025-01-01,u1\n'
+            ).encode("utf-8"),
+        ),
+        (
+            "calibre-gui.csv",
+            "text/csv",
+            "calibre_csv",
+            (
+                "Title,Authors,Author Sort,ISBN,Rating,Tags,UUID\n"
+                'Foundation,Isaac Asimov,"Asimov, Isaac",9780553293357,10,Read,u2\n'
+            ).encode("utf-8"),
+        ),
+        (
+            "openlibrary.csv",
+            "text/csv",
+            "openlibrary_csv",
+            (
+                "Work ID,Title,Authors,First Publish Year,Bookshelf,My Ratings,RatingsDate\n"
+                "OL1W,Neuromancer,William Gibson,1984,Already Read,4,2025-02-10\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "openreads.csv",
+            "text/csv",
+            "openreads_csv",
+            (
+                "title,author,isbn,olid,status,rating,finish_date\n"
+                "Children of Time,Adrian Tchaikovsky,9780316452502,OL2W,finished,5,2025-04-12\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "librarything.tsv",
+            "text/tab-separated-values",
+            "librarything_tsv",
+            (
+                "Book Id\tTitle\tPrimary Author\tISBNs\tRating\tCollections\tDate Read\n"
+                "1\tBinti\tOkorafor, Nnedi\t[9780765385253]\t4.5\tYour library\t2025-05-09\n"
+            ).encode("utf-8"),
+        ),
+    ]
 
     with TestClient(app, headers=authenticated_headers()) as client:
-        sg_res = client.post(
-            "/api/import/csv",
-            files={"file": ("storygraph.csv", storygraph_csv, "text/csv")},
-        )
-        assert sg_res.status_code == 200
-        assert sg_res.json()["imported"] == 1
-        assert sg_res.json()["source"] == "storygraph_csv"
-        assert sg_res.json()["job_id"]
-
-        gr_res = client.post(
-            "/api/import/goodreads/csv",
-            files={"file": ("goodreads.csv", goodreads_csv_bytes, "text/csv")},
-        )
-        assert gr_res.status_code == 200
-        assert gr_res.json()["imported"] == 1
-        assert gr_res.json()["source"] == "goodreads_csv"
-
         bad_res = client.post(
             "/api/import/csv",
             files={"file": ("other.csv", b"Name,Price\nTea,5\n", "text/csv")},
         )
         assert bad_res.status_code == 400
-        assert "StoryGraph" in bad_res.json()["detail"]
+        for tracker_name in (
+            "Goodreads",
+            "The StoryGraph",
+            "BookWyrm",
+            "Calibre",
+            "Open Library",
+            "OpenReads",
+            "LibraryThing",
+        ):
+            assert tracker_name in bad_res.json()["detail"]
+        assert row("SELECT COUNT(*) count FROM reads WHERE source='demo'")["count"] > 0
+
+        for filename, media_type, expected_source, payload in samples:
+            with transaction() as con:
+                con.execute(
+                    "INSERT INTO reads(title, author, rating, source) "
+                    "VALUES('Seed Demo Read', 'Demo Author', 4, 'demo') "
+                    "ON CONFLICT(title, author) DO NOTHING"
+                )
+            endpoint = (
+                "/api/import/goodreads/csv"
+                if filename == "goodreads.csv"
+                else "/api/import/csv"
+            )
+            res = client.post(
+                endpoint,
+                files={"file": (filename, payload, media_type)},
+            )
+            assert res.status_code == 200, (filename, res.text)
+            body = res.json()
+            assert body["imported"] == 1
+            assert body["source"] == expected_source
+            assert body["job_id"]
+            assert row("SELECT COUNT(*) count FROM reads WHERE source='demo'")["count"] == 0

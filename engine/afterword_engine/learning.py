@@ -52,7 +52,18 @@ EVENT_TYPES = {
     "restore",
     "read",
 }
-HISTORICAL_READ_SOURCES = frozenset({"manual_history", "goodreads_csv", "storygraph_csv"})
+HISTORICAL_READ_SOURCES = frozenset(
+    {
+        "manual_history",
+        "goodreads_csv",
+        "storygraph_csv",
+        "bookwyrm_csv",
+        "calibre_csv",
+        "openlibrary_csv",
+        "openreads_csv",
+        "librarything_tsv",
+    }
+)
 INACTIVE_CANDIDATE_STATUSES = frozenset({"rejected", "maybe_later", "hidden"})
 READ_OUTCOME_LABEL_KINDS = (
     "completed_unrated",
