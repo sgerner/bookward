@@ -384,3 +384,167 @@ def test_reading_history_scores_db_connect_error_not_logged_as_score_calculation
     ]
 
 
+def test_reading_history_scores_ids_query_preserves_leave_one_out_math_order_and_unpersisted_vectors(
+    database, monkeypatch
+):
+    _seed_reads(520)
+    read_vector_computations = 0
+    real_cached_vectors = main.cached_vectors
+
+    async def counting_cached_vectors(
+        embedder,
+        entity_type,
+        items,
+        *,
+        force=False,
+        persist=True,
+        expected_dimensions=None,
+    ):
+        nonlocal read_vector_computations
+        if entity_type == "read":
+            read_vector_computations += 1
+        return await real_cached_vectors(
+            embedder,
+            entity_type,
+            items,
+            force=force,
+            persist=persist,
+            expected_dimensions=expected_dimensions,
+        )
+
+    monkeypatch.setattr(main, "cached_vectors", counting_cached_vectors)
+
+    with main.connect() as con:
+        all_ids = [
+            int(row["id"])
+            for row in con.execute(
+                "SELECT id FROM reads ORDER BY COALESCE(read_at,created_at) DESC,id DESC"
+            ).fetchall()
+        ]
+    assert len(all_ids) == 520
+
+    # Custom order with duplicates and a missing ID to verify deduplicated request ordering.
+    visible_30_ids = list(reversed(all_ids[:30]))
+    query_tokens = [
+        f"{visible_30_ids[0]},{visible_30_ids[1]}",
+        str(visible_30_ids[0]),
+        "999999",
+        ",".join(str(item_id) for item_id in visible_30_ids[2:]),
+    ]
+    query_string = "&".join(f"ids={token}" for token in query_tokens)
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        visible_response = client.get(
+            f"/api/reading-history/scores?{query_string}",
+            headers=headers,
+        )
+        assert visible_response.status_code == 200
+        visible_scores = visible_response.json()
+        assert [entry["id"] for entry in visible_scores] == visible_30_ids
+        assert read_vector_computations == 1
+
+        # Subsequent 200-ID batch reuses _RATED_READ_VECTOR_CACHE without recomputing read vectors.
+        batch_200_ids = all_ids[30:230]
+        batch_response = client.get(
+            f"/api/reading-history/scores?ids={','.join(str(i) for i in batch_200_ids)}",
+            headers=headers,
+        )
+        assert batch_response.status_code == 200
+        batch_scores = batch_response.json()
+        assert [entry["id"] for entry in batch_scores] == batch_200_ids
+        assert read_vector_computations == 1
+
+        # Verify exact leave-one-out parity with rank_candidates and zero persisted read_candidate vectors.
+        with main.connect() as con:
+            persisted_virtual = con.execute(
+                "SELECT COUNT(*) AS n FROM embeddings WHERE entity_type='read_candidate'"
+            ).fetchone()["n"]
+            assert persisted_virtual == 0
+
+            rows_by_id = {
+                int(row["id"]): dict(row)
+                for row in con.execute(
+                    "SELECT id,title,author,rating,read_at,source,created_at FROM reads"
+                ).fetchall()
+            }
+            rated_reads = [
+                dict(row)
+                for row in con.execute(
+                    "SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id"
+                ).fetchall()
+            ]
+
+        embedder = get_embedder("local", "local-hash-v1", "", "")
+        read_vectors = asyncio.run(real_cached_vectors(embedder, "read", rated_reads))
+        virtual_candidates = [
+            {
+                "id": -item_id,
+                "title": rows_by_id[item_id]["title"],
+                "author": rows_by_id[item_id]["author"],
+                "description": "",
+                "genres": "[]",
+                "source_weight": 1,
+            }
+            for item_id in visible_30_ids
+        ]
+        candidate_vectors = asyncio.run(
+            real_cached_vectors(
+                embedder, "read_candidate", virtual_candidates, persist=False
+            )
+        )
+        expected = {
+            -int(entry["id"]): entry["score"]
+            for entry in rank_candidates(
+                rated_reads,
+                read_vectors,
+                virtual_candidates,
+                candidate_vectors,
+                exclude_candidate_identity=True,
+            )
+        }
+        assert {
+            entry["id"]: entry["algorithm_score"] for entry in visible_scores
+        } == expected
+
+        # Editing a read's rating via PUT /api/reading-history/{id} invalidates the vector cache key.
+        edited_id = visible_30_ids[0]
+        update_res = client.put(
+            f"/api/reading-history/{edited_id}",
+            json={"rating": 1},
+            headers=headers,
+        )
+        assert update_res.status_code == 200
+
+        refreshed_response = client.get(
+            f"/api/reading-history/scores?ids={','.join(str(i) for i in visible_30_ids)}",
+            headers=headers,
+        )
+        assert refreshed_response.status_code == 200
+        assert read_vector_computations == 2
+
+
+def test_reading_history_scores_rejects_invalid_ids_with_http_400(database):
+    _seed_reads(5)
+    too_many_ids = ",".join(str(index) for index in range(1, 202))
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        for invalid_query in (
+            "ids=",
+            "ids=0",
+            "ids=-4",
+            "ids=1.5",
+            "ids=abc",
+            "ids=01",
+            "ids=1,,2",
+            "ids=9223372036854775808",
+            f"ids={too_many_ids}",
+        ):
+            response = client.get(
+                f"/api/reading-history/scores?{invalid_query}",
+                headers=headers,
+            )
+            assert response.status_code == 400, invalid_query
+
+
+
