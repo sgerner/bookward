@@ -1,6 +1,5 @@
 import { tick } from "svelte";
 import { payloadErrorMessage } from "#lib/client-errors.js";
-import type { ReadingHistoryScorePatch } from "#lib/page-state.js";
 import {
   createReadingHistoryRatingController,
   formatRatingConfirmation,
@@ -11,11 +10,8 @@ export type CachedReadingHistoryEntry = {
   items: ReadingHistoryItem[];
   state: "idle" | "loading" | "ready" | "error";
   error: string;
-  scoreState: "idle" | "loading" | "ready" | "error";
-  scoreError: string;
-  scoreOffset: number;
-  bufferedScores: Map<number, ReadingHistoryScorePatch>;
   needsScoreRefresh: boolean;
+  isPanelMounted: boolean;
 };
 
 const readingHistoryCache = new WeakMap<object, CachedReadingHistoryEntry>();
@@ -29,11 +25,8 @@ export function getOrCreateReadingHistoryCacheEntry(
       items: [],
       state: "idle",
       error: "",
-      scoreState: "idle",
-      scoreError: "",
-      scoreOffset: 0,
-      bufferedScores: new Map(),
       needsScoreRefresh: false,
+      isPanelMounted: false,
     };
     readingHistoryCache.set(cacheKey, entry);
   }
@@ -54,7 +47,7 @@ export function markCachedReadingHistoryRating(
 
 export function markCachedReadingHistoryScoreRefreshNeeded(cacheKey: object) {
   const entry = readingHistoryCache.get(cacheKey);
-  if (!entry || entry.state !== "ready") return;
+  if (!entry || entry.state !== "ready" || entry.isPanelMounted) return;
   entry.needsScoreRefresh = true;
 }
 

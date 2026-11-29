@@ -534,6 +534,7 @@ describe("lazy view/modal client interactions and focus restoration", () => {
           import LazyHost from './__virtual_LazyHost.svelte';
 
           (window as unknown as { __historyFetches: string[] }).__historyFetches = [];
+          (window as unknown as { __scoreQueries: string[] }).__scoreQueries = [];
           window.fetch = async (input, init) => {
             const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
             const parsed = new URL(rawUrl, 'http://bookward.test');
@@ -558,16 +559,45 @@ describe("lazy view/modal client interactions and focus restoration", () => {
                       algorithm_explanation: ['Classic sci-fi'],
                       metadata_confidence: 0.95,
                     },
+                    {
+                      id: 12,
+                      title: 'Left Hand of Darkness',
+                      author: 'Ursula K. Le Guin',
+                      rating: null,
+                      read_at: '2026-01-10',
+                      source: 'manual',
+                      created_at: '2026-01-10T00:00:00Z',
+                      rank_score: null,
+                      algorithm_score: null,
+                      algorithm_explanation: [],
+                      metadata_confidence: null,
+                    },
                   ],
                 }),
                 { status: 200, headers: { 'content-type': 'application/json' } },
               );
             }
             if (parsed.pathname === '/api/reading-history/scores') {
-              return new Response(JSON.stringify({ scores: [] }), {
-                status: 200,
-                headers: { 'content-type': 'application/json' },
-              });
+              const headers = new Headers(init?.headers);
+              (window as unknown as { __scoreQueries: string[] }).__scoreQueries.push(
+                (headers.get('x-bookward-profile') ?? 'none') + ':' + parsed.search,
+              );
+              return new Response(
+                JSON.stringify({
+                  scores: [
+                    {
+                      id: 12,
+                      algorithm_score: null,
+                      algorithm_explanation: [],
+                      metadata_confidence: 0.8,
+                    },
+                  ],
+                }),
+                {
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                },
+              );
             }
             if (parsed.pathname === '/api/librarr/search') {
               return new Response(JSON.stringify({ results: [] }), {
@@ -664,8 +694,11 @@ describe("lazy view/modal client interactions and focus restoration", () => {
       restoredAriaLabel: "Find in Librarr: The Dispossessed by Ursula K. Le Guin",
     });
 
-    // 3. Open Reading History (fetches once for profile-a), switch away & back (cached, no re-fetch), then switch profile-b (re-fetches!)
-    const historyFetches = await session.evaluate<string[]>(`(async () => {
+    // 3. Open Reading History (fetches once for profile-a + ?ids=12 only), switch away & back (cached, no re-fetch), then switch profile-b (re-fetches!)
+    const historyTelemetry = await session.evaluate<{
+      historyFetches: string[];
+      scoreQueries: string[];
+    }>(`(async () => {
       const clickNav = (label) => {
         const btn = Array.from(document.querySelectorAll('header nav button')).find(
           (b) => b.textContent?.includes(label),
@@ -679,11 +712,11 @@ describe("lazy view/modal client interactions and focus restoration", () => {
         (b) => b.textContent?.includes('Read'),
       );
       readChip.click();
-      for (let i = 0; i < 30 && !document.querySelector('section[aria-label="Read books"] article'); i++) {
+      for (let i = 0; i < 30 && (!document.querySelector('section[aria-label="Read books"] article') || window.__scoreQueries.length < 1); i++) {
         await new Promise((r) => setTimeout(r, 15));
       }
 
-      // Navigate away and back to History -> Read: cache should prevent duplicate fetch for profile-a
+      // Navigate away and back to History -> Read: cache should prevent duplicate fetch & duplicate ?ids=12 score fetch for profile-a
       clickNav('Shortlist');
       clickNav('History');
       const readChipAgain = Array.from(document.querySelectorAll('section[aria-label="History filters"] button')).find(
@@ -693,14 +726,20 @@ describe("lazy view/modal client interactions and focus restoration", () => {
       window.__flush();
       await new Promise((r) => setTimeout(r, 30));
 
-      // Switch profile -> cacheKey resets -> triggers fresh fetch for profile-b
+      // Switch profile -> cacheKey resets -> triggers fresh fetch + fresh ?ids=12 score fetch for profile-b
       window.__host.switchProfile('profile-b');
       window.__flush();
-      for (let i = 0; i < 30 && window.__historyFetches.length < 2; i++) {
+      for (let i = 0; i < 30 && (window.__historyFetches.length < 2 || window.__scoreQueries.length < 2); i++) {
         await new Promise((r) => setTimeout(r, 15));
       }
-      return window.__historyFetches;
+      return {
+        historyFetches: window.__historyFetches,
+        scoreQueries: window.__scoreQueries,
+      };
     })()`);
-    expect(historyFetches).toEqual(["profile-a", "profile-b"]);
+    expect(historyTelemetry).toEqual({
+      historyFetches: ["profile-a", "profile-b"],
+      scoreQueries: ["profile-a:?ids=12", "profile-b:?ids=12"],
+    });
   });
 });

@@ -2671,6 +2671,7 @@
           <ReadingHistoryPanel
             cacheKey={readingHistoryCacheKey}
             {sessionKey}
+            isOpen={activeView === "decisions" && decisionFilter === "read"}
             serverHistory={data.history}
             {decisionsSearch}
             bind:visibleCount={readingHistoryVisibleCount}

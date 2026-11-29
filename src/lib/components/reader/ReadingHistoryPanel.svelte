@@ -1,3 +1,117 @@
+<script module lang="ts">
+  import { payloadErrorMessage } from "#lib/client-errors.js";
+  import {
+    createReadingHistoryScoreController,
+    READING_HISTORY_SCORE_BATCH_SIZE,
+    type ReadingHistoryScoreControllerState,
+    type ReadingHistoryScorePatch,
+    type ReadingHistorySort,
+  } from "#lib/page-state.js";
+  import type { CachedReadingHistoryEntry } from "./shared-rating-session.js";
+  import type { ReadingHistoryItem } from "./types.js";
+
+  type MountedScoreHost = {
+    getItems: () => readonly ReadingHistoryItem[];
+    setItems: (next: ReadingHistoryItem[]) => void;
+    getContext: () => {
+      isOpen: boolean;
+      ready: boolean;
+      sort: ReadingHistorySort;
+      visibleItems: readonly ReadingHistoryItem[];
+      matchingItems: readonly ReadingHistoryItem[];
+    };
+    getProfileHeaders: () => Record<string, string>;
+    onStateChange: (snapshot: ReadingHistoryScoreControllerState) => void;
+  };
+
+  type ScoreBundle = {
+    controller: ReturnType<
+      typeof createReadingHistoryScoreController<ReadingHistoryItem>
+    >;
+    attach: (host: MountedScoreHost) => () => void;
+  };
+
+  const scoreBundles = new WeakMap<CachedReadingHistoryEntry, ScoreBundle>();
+
+  function getOrCreateScoreBundle(
+    entry: CachedReadingHistoryEntry,
+  ): ScoreBundle {
+    const existing = scoreBundles.get(entry);
+    if (existing) return existing;
+
+    let currentHost: MountedScoreHost | null = null;
+    let lastProfileHeaders: Record<string, string> = {};
+
+    const controller = createReadingHistoryScoreController<ReadingHistoryItem>({
+      getItems: () => (currentHost ? currentHost.getItems() : entry.items),
+      setItems: (next) => {
+        entry.items = next;
+        currentHost?.setItems(next);
+      },
+      getContext: () => {
+        if (!currentHost) {
+          return {
+            isOpen: false,
+            ready: entry.state === "ready",
+            sort: "recent",
+            visibleItems: [],
+            matchingItems: [],
+          };
+        }
+        return currentHost.getContext();
+      },
+      batchSize: READING_HISTORY_SCORE_BATCH_SIZE,
+      fetchBatch: async (ids) => {
+        if (currentHost) {
+          lastProfileHeaders = currentHost.getProfileHeaders();
+        }
+        const response = await fetch(
+          `/api/reading-history/scores?ids=${ids.join(",")}`,
+          { headers: lastProfileHeaders },
+        );
+        const payload = (await response.json().catch(() => ({}))) as {
+          scores?: ReadingHistoryScorePatch[];
+          message?: string;
+          detail?: string;
+        };
+        return {
+          ok: response.ok,
+          status: response.status,
+          scores: payload.scores,
+          message: response.ok
+            ? payload.message
+            : payloadErrorMessage(
+                payload,
+                "Reading history scores could not be loaded.",
+              ),
+        };
+      },
+      onStateChange: (snapshot) => {
+        currentHost?.onStateChange(snapshot);
+      },
+    });
+
+    const bundle: ScoreBundle = {
+      controller,
+      attach: (host) => {
+        currentHost = host;
+        lastProfileHeaders = host.getProfileHeaders();
+        entry.isPanelMounted = true;
+        host.onStateChange(controller.getState());
+        return () => {
+          if (currentHost === host) {
+            currentHost = null;
+            entry.isPanelMounted = false;
+          }
+        };
+      },
+    };
+
+    scoreBundles.set(entry, bundle);
+    return bundle;
+  }
+</script>
+
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
   import { ArrowRight, BookOpen, ChevronDown, RefreshCw } from "@lucide/svelte";
@@ -5,15 +119,10 @@
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
   import StarRating from "#lib/components/StarRating.svelte";
   import StarRatingBadge from "#lib/components/StarRatingBadge.svelte";
-  import { payloadErrorMessage } from "#lib/client-errors.js";
   import { formatReadingHistoryStatus } from "#lib/live-status.js";
   import {
-    applyReadingHistoryScores,
-    READING_HISTORY_SCORE_BATCH_SIZE,
-    runReadingHistoryScoreBatches,
+    isScoreReadingHistorySort,
     sortReadingHistory,
-    type ReadingHistoryScorePatch,
-    type ReadingHistorySort,
   } from "#lib/page-state.js";
   import { applyRatingOverrides } from "#lib/reading-history-ratings.js";
   import { formatReadingSourceLabel } from "#lib/reading-sources.js";
@@ -22,11 +131,11 @@
     getSharedRatingSession,
     markCachedReadingHistoryRating,
   } from "./shared-rating-session.js";
-  import type { ReadingHistoryItem } from "./types.js";
 
   let {
     cacheKey,
     sessionKey,
+    isOpen = true,
     serverHistory,
     decisionsSearch,
     visibleCount = $bindable(30),
@@ -39,6 +148,7 @@
   }: {
     cacheKey: object;
     sessionKey: object;
+    isOpen?: boolean;
     serverHistory: unknown;
     decisionsSearch: string;
     visibleCount?: number;
@@ -54,6 +164,8 @@
     getOrCreateReadingHistoryCacheEntry(cacheKey),
   );
   let activeCacheKey: object = untrack(() => cacheKey);
+  let activeScoreBundle = getOrCreateScoreBundle(initialCache);
+  const initialScoreSnapshot = activeScoreBundle.controller.getState();
 
   let readingHistory = $state<ReadingHistoryItem[]>(initialCache.items);
   let readingHistoryState = $state<"idle" | "loading" | "ready" | "error">(
@@ -61,15 +173,16 @@
   );
   let readingHistoryError = $state(initialCache.error);
   let readingHistoryScoreState = $state<"idle" | "loading" | "ready" | "error">(
-    initialCache.scoreState === "loading" ? "idle" : initialCache.scoreState,
+    initialScoreSnapshot.state,
   );
-  let readingHistoryScoreError = $state(initialCache.scoreError);
-  let readingHistoryScoreOffset = initialCache.scoreOffset;
-  let readingHistoryScoreTask: Promise<void> | null = null;
+  let readingHistoryScoreError = $state(initialScoreSnapshot.error);
   let readingHistoryGeneration = 0;
-  let readingHistoryScoreRefreshQueued = false;
-  let bufferedReadingHistoryScores = $state(
-    new Map<number, ReadingHistoryScorePatch>(initialCache.bufferedScores),
+  let scoredReadingHistoryCount = $state(initialScoreSnapshot.scoredCount);
+  let bufferedReadingHistoryScoreCount = $state(
+    initialScoreSnapshot.bufferedCount,
+  );
+  let attemptedReadingHistoryScoreIds = $state<ReadonlySet<number>>(
+    initialScoreSnapshot.attemptedIds,
   );
   let readingHistoryRatingFilter = $state<"all" | "rated" | "unrated">("all");
   let readingHistorySourceFilter = $state("all");
@@ -89,11 +202,6 @@
     entry.items = readingHistory;
     entry.state = readingHistoryState === "loading" ? "idle" : readingHistoryState;
     entry.error = readingHistoryError;
-    entry.scoreState =
-      readingHistoryScoreState === "loading" ? "idle" : readingHistoryScoreState;
-    entry.scoreError = readingHistoryScoreError;
-    entry.scoreOffset = readingHistoryScoreOffset;
-    entry.bufferedScores = new Map(bufferedReadingHistoryScores);
   }
 
   $effect(() => {
@@ -121,17 +229,7 @@
     markCachedReadingHistoryRating(activeCacheKey, id, rating);
   });
   const unsubscribeScoreRefresh = ratingSession.subscribeScoreRefresh(() => {
-    void refreshReadingHistoryScores();
-  });
-
-  onDestroy(() => {
-    readingHistoryGeneration += 1;
-    readingHistoryScoreTask = null;
-    readingHistoryScoreRefreshQueued = false;
-    syncCacheSnapshot();
-    unsubscribeState();
-    unsubscribeItem();
-    unsubscribeScoreRefresh();
+    invalidateReadingHistoryScores();
   });
 
   function readingSourceLabel(source: string) {
@@ -166,7 +264,7 @@
     applyRatingOverrides(readingHistory, historyRatingOverrides),
   );
 
-  const filteredReadingHistory = $derived.by(() => {
+  const matchingReadingHistory = $derived.by(() => {
     const query = decisionsSearch.trim().toLowerCase();
     const matchesRating = (item: ReadingHistoryItem) => {
       if (readingHistoryRatingFilter === "rated")
@@ -178,20 +276,37 @@
     const matchesSearch = (item: ReadingHistoryItem) =>
       !query ||
       `${item.title} ${item.author} ${item.source}`.toLowerCase().includes(query);
-    const matching = synchronizedReadingHistory.filter(
+    return synchronizedReadingHistory.filter(
       (item) =>
         matchesSearch(item) &&
         matchesRating(item) &&
         (readingHistorySourceFilter === "all" ||
           item.source === readingHistorySourceFilter),
     );
-    return sortReadingHistory(
-      matching,
-      readingHistorySort,
-      readingHistoryScoreState === "idle" ||
-        readingHistoryScoreState === "loading",
+  });
+
+  const readingHistoryScoresPending = $derived.by(() => {
+    if (!isScoreReadingHistorySort(readingHistorySort)) return false;
+    if (
+      readingHistoryScoreState === "loading" ||
+      bufferedReadingHistoryScoreCount > 0
+    ) {
+      return true;
+    }
+    return matchingReadingHistory.some(
+      (item) =>
+        item.algorithm_score === null &&
+        !attemptedReadingHistoryScoreIds.has(item.id),
     );
   });
+
+  const filteredReadingHistory = $derived(
+    sortReadingHistory(
+      matchingReadingHistory,
+      readingHistorySort,
+      readingHistoryScoresPending,
+    ),
+  );
 
   const readingHistorySources = $derived(
     [...new Set(readingHistory.map((item) => item.source).filter(Boolean))].sort(
@@ -204,12 +319,47 @@
     filteredReadingHistory.slice(0, visibleCount),
   );
 
-  const scoredReadingHistoryCount = $derived(
-    readingHistory.filter(
-      (item) =>
-        item.algorithm_score !== null || bufferedReadingHistoryScores.has(item.id),
-    ).length,
+  function isReadingHistoryItemScorePending(item: ReadingHistoryItem) {
+    if (item.algorithm_score !== null) return false;
+    if (readingHistoryScoreState === "loading") return true;
+    if (readingHistoryScoreState === "error") return false;
+    return !attemptedReadingHistoryScoreIds.has(item.id);
+  }
+
+  const mountedScoreHost: MountedScoreHost = {
+    getItems: () => readingHistory,
+    setItems: (next) => {
+      readingHistory = next;
+    },
+    getContext: () => ({
+      isOpen,
+      ready: readingHistoryState === "ready",
+      sort: readingHistorySort,
+      visibleItems: visibleReadingHistory,
+      matchingItems: matchingReadingHistory,
+    }),
+    getProfileHeaders: () => profileHeaders,
+    onStateChange: (snapshot) => {
+      readingHistoryScoreState = snapshot.state;
+      readingHistoryScoreError = snapshot.error;
+      scoredReadingHistoryCount = snapshot.scoredCount;
+      bufferedReadingHistoryScoreCount = snapshot.bufferedCount;
+      attemptedReadingHistoryScoreIds = snapshot.attemptedIds;
+    },
+  };
+
+  let detachScoreHost = untrack(() =>
+    activeScoreBundle.attach(mountedScoreHost),
   );
+
+  onDestroy(() => {
+    readingHistoryGeneration += 1;
+    syncCacheSnapshot();
+    detachScoreHost();
+    unsubscribeState();
+    unsubscribeItem();
+    unsubscribeScoreRefresh();
+  });
 
   const computedStatusMessage = $derived(
     formatReadingHistoryStatus({
@@ -232,14 +382,11 @@
     if (readingHistoryState === "loading" || readingHistoryState === "ready")
       return;
     const generation = ++readingHistoryGeneration;
-    readingHistoryScoreTask = null;
+    const controller = activeScoreBundle.controller;
+    const scoreGeneration = controller.nextGeneration();
     readingHistoryState = "loading";
     immediate = true;
     readingHistoryError = "";
-    readingHistoryScoreState = "idle";
-    readingHistoryScoreError = "";
-    readingHistoryScoreOffset = 0;
-    bufferedReadingHistoryScores = new Map();
     try {
       const response = await fetch("/api/reading-history", {
         headers: profileHeaders,
@@ -255,11 +402,22 @@
           payloadErrorMessage(payload, "Reading history could not be loaded."),
         );
       }
-      readingHistory = payload.items;
+      const syncedItems = applyRatingOverrides(
+        payload.items,
+        untrack(() => historyRatingOverrides),
+      );
+      readingHistory = syncedItems;
       immediate = true;
       readingHistoryState = "ready";
       syncCacheSnapshot();
-      void loadReadingHistoryScores(payload.items.length, generation);
+      if (scoreGeneration === controller.getGeneration()) {
+        void controller.onHistoryLoaded(syncedItems, scoreGeneration);
+      } else {
+        void controller.onHistoryLoaded(
+          syncedItems,
+          controller.getGeneration(),
+        );
+      }
     } catch (error) {
       if (generation !== readingHistoryGeneration) return;
       readingHistoryError =
@@ -271,123 +429,10 @@
     }
   }
 
-  function loadReadingHistoryScores(
-    total: number,
-    generation = readingHistoryGeneration,
-  ) {
-    if (readingHistoryScoreTask) return readingHistoryScoreTask;
-    const batchSize = READING_HISTORY_SCORE_BATCH_SIZE;
-    if (total === 0 || readingHistoryScoreOffset >= total) {
-      if (bufferedReadingHistoryScores.size > 0) {
-        readingHistory = applyReadingHistoryScores(
-          readingHistory,
-          bufferedReadingHistoryScores,
-        );
-        bufferedReadingHistoryScores = new Map();
-      }
-      readingHistoryScoreState = "ready";
-      syncCacheSnapshot();
-      return Promise.resolve();
-    }
-    readingHistoryScoreState = "loading";
-    readingHistoryScoreError = "";
-    let finished = false;
-    let task: Promise<void> | null = null;
-    const run = async () => {
-      try {
-        const outcome = await runReadingHistoryScoreBatches({
-          total,
-          startOffset: readingHistoryScoreOffset,
-          initialBuffer: bufferedReadingHistoryScores,
-          batchSize,
-          isCurrent: () => generation === readingHistoryGeneration,
-          fetchBatch: async (offset, limit) => {
-            const response = await fetch(
-              `/api/reading-history/scores?offset=${offset}&limit=${limit}`,
-              { headers: profileHeaders },
-            );
-            const payload = (await response.json().catch(() => ({}))) as {
-              scores?: ReadingHistoryScorePatch[];
-              message?: string;
-              detail?: string;
-            };
-            return {
-              ok: response.ok,
-              status: response.status,
-              scores: payload.scores,
-              message: response.ok
-                ? payload.message
-                : payloadErrorMessage(
-                    payload,
-                    "Reading history scores could not be loaded.",
-                  ),
-            };
-          },
-          onBatch: ({ nextOffset, buffered }) => {
-            bufferedReadingHistoryScores = buffered;
-            readingHistoryScoreOffset = nextOffset;
-            syncCacheSnapshot();
-          },
-        });
-        if (outcome.status === "stale") return;
-        if (outcome.status === "error") {
-          readingHistoryScoreOffset = outcome.nextOffset;
-          bufferedReadingHistoryScores = outcome.buffered;
-          readingHistoryScoreError = outcome.message;
-          readingHistoryScoreState = "error";
-          syncCacheSnapshot();
-          return;
-        }
-        readingHistoryScoreOffset = outcome.nextOffset;
-        readingHistory = applyReadingHistoryScores(
-          readingHistory,
-          outcome.buffered,
-        );
-        bufferedReadingHistoryScores = new Map();
-        readingHistoryScoreState = "ready";
-        syncCacheSnapshot();
-      } catch (error) {
-        if (generation !== readingHistoryGeneration) return;
-        readingHistoryScoreError =
-          error instanceof Error
-            ? error.message
-            : "Reading history scores could not be loaded.";
-        readingHistoryScoreState = "error";
-        syncCacheSnapshot();
-      } finally {
-        finished = true;
-        if (task && readingHistoryScoreTask === task) {
-          readingHistoryScoreTask = null;
-        }
-      }
-    };
-    task = run();
-    if (!finished) {
-      readingHistoryScoreTask = task;
-    }
-    return task;
-  }
-
-  async function refreshReadingHistoryScores() {
-    if (readingHistoryState !== "ready") return;
-    const generation = readingHistoryGeneration;
-    if (readingHistoryScoreTask) {
-      if (readingHistoryScoreRefreshQueued) return;
-      readingHistoryScoreRefreshQueued = true;
-      try {
-        await readingHistoryScoreTask;
-      } finally {
-        readingHistoryScoreRefreshQueued = false;
-      }
-      if (
-        generation !== readingHistoryGeneration ||
-        readingHistoryState !== "ready"
-      )
-        return;
-    }
-    readingHistoryScoreOffset = 0;
-    bufferedReadingHistoryScores = new Map();
-    await loadReadingHistoryScores(readingHistory.length, generation);
+  function invalidateReadingHistoryScores() {
+    const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
+    entry.needsScoreRefresh = false;
+    void activeScoreBundle.controller.invalidate();
   }
 
   async function saveReadHistoryDate(
@@ -456,7 +501,7 @@
           ? `Cleared completion date for "${item.title}".`
           : `Updated completion date for "${item.title}" to ${nextReadAt}.`,
       );
-      void refreshReadingHistoryScores();
+      invalidateReadingHistoryScores();
     } catch (error) {
       readingHistory = readingHistory.map((entry) =>
         entry.id === item.id ? snapshot : entry,
@@ -477,19 +522,16 @@
   $effect(() => {
     const nextCacheKey = cacheKey;
     if (nextCacheKey !== activeCacheKey) {
+      detachScoreHost();
+      activeScoreBundle.controller.reset();
       activeCacheKey = nextCacheKey;
       readingHistoryGeneration += 1;
-      readingHistoryScoreTask = null;
-      readingHistoryScoreRefreshQueued = false;
       const entry = getOrCreateReadingHistoryCacheEntry(nextCacheKey);
+      activeScoreBundle = getOrCreateScoreBundle(entry);
       readingHistory = entry.items;
       readingHistoryState = entry.state === "loading" ? "idle" : entry.state;
       readingHistoryError = entry.error;
-      readingHistoryScoreState =
-        entry.scoreState === "loading" ? "idle" : entry.scoreState;
-      readingHistoryScoreError = entry.scoreError;
-      readingHistoryScoreOffset = entry.scoreOffset;
-      bufferedReadingHistoryScores = new Map(entry.bufferedScores);
+      detachScoreHost = activeScoreBundle.attach(mountedScoreHost);
     }
 
     if (readingHistoryState === "idle") {
@@ -501,11 +543,26 @@
       const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
       if (entry.needsScoreRefresh) {
         entry.needsScoreRefresh = false;
-        void refreshReadingHistoryScores();
-      } else if (readingHistoryScoreState === "idle") {
-        void loadReadingHistoryScores(readingHistory.length);
+        void activeScoreBundle.controller.invalidate();
       }
     }
+  });
+
+  $effect(() => {
+    const open = isOpen;
+    const ready = readingHistoryState === "ready";
+    const sort = readingHistorySort;
+    const visible = visibleReadingHistory;
+    const matching = matchingReadingHistory;
+    void sort;
+    void visible;
+    void matching;
+    if (!ready) return;
+    untrack(() => {
+      if (open || bufferedReadingHistoryScoreCount > 0) {
+        void activeScoreBundle.controller.sync();
+      }
+    });
   });
 </script>
 
@@ -568,7 +625,7 @@
         size="sm"
         message={`${readingHistoryScoreError} Scores loaded for ${scoredReadingHistoryCount} of ${readingHistory.length} books.`}
       />
-      <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => void loadReadingHistoryScores(readingHistory.length)}>Retry scoring</button>
+      <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => void activeScoreBundle.controller.retry()}>Retry scoring</button>
     </div>
   {/if}
   {#if readingHistoryState === "idle" || readingHistoryState === "loading"}
@@ -588,7 +645,7 @@
             <div class="min-w-0 flex-1 basis-[8rem]">
               <h2 class="text-reflow font-semibold leading-5 text-surface-950-50">{item.title}</h2>
               <p class="text-reflow mt-1 text-sm text-surface-700-300">{item.author}</p>
-              <p class="mt-2 text-xs text-surface-700-300">Bookward score <span class="font-semibold text-surface-950-50">{item.algorithm_score === null ? readingHistoryScoreState === "loading" ? "Calculating…" : "Unavailable" : `${item.algorithm_score.toFixed(1)} / 100`}</span></p>
+              <p class="mt-2 text-xs text-surface-700-300">Bookward score <span class="font-semibold text-surface-950-50">{item.algorithm_score === null ? isReadingHistoryItemScorePending(item) ? "Calculating…" : "Unavailable" : `${item.algorithm_score.toFixed(1)} / 100`}</span></p>
             </div>
             <div class="ml-auto flex shrink-0 flex-col items-end gap-2">
               <span class="badge badge-sm preset-tonal-success">Read</span>
