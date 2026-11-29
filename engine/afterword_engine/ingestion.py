@@ -10,6 +10,7 @@ import json
 import re
 import math
 import ssl
+import time
 import unicodedata
 import weakref
 from contextlib import asynccontextmanager
@@ -871,45 +872,83 @@ def _storygraph_read_date(last_date_read, dates_read) -> str | None:
     return best_date
 
 
+_IMPORT_YIELD_BATCH_SIZE = 250
+_IMPORT_YIELD_SLEEP_SECONDS = 0.0005
+
+
+def _executemany_yielding(
+    con,
+    sql: str,
+    param_rows: list[tuple],
+    batch_size: int = _IMPORT_YIELD_BATCH_SIZE,
+) -> None:
+    total = len(param_rows)
+    for start in range(0, total, batch_size):
+        con.executemany(sql, param_rows[start : start + batch_size])
+        if start + batch_size < total:
+            time.sleep(_IMPORT_YIELD_SLEEP_SECONDS)
+
+
 def import_csv(content: bytes) -> dict[str, int | str]:
     if len(content) > 10_000_000: raise ValueError("CSV is larger than 10 MB")
     try:
         text = content.decode("utf-8-sig", errors="strict")
     except UnicodeDecodeError as exc:
         raise ValueError("CSV must be UTF-8 encoded") from exc
-    reader = csv.DictReader(io.StringIO(text))
-    if reader.fieldnames:
-        reader.fieldnames = [
+    raw_reader = csv.reader(io.StringIO(text))
+    try:
+        raw_headers = next(raw_reader, None)
+    except csv.Error as exc:
+        raise ValueError("CSV is malformed") from exc
+    fieldnames = (
+        [
             name.strip() if isinstance(name, str) else name
-            for name in reader.fieldnames
+            for name in raw_headers
         ]
-    source = _detect_csv_source(reader.fieldnames)
+        if raw_headers is not None
+        else None
+    )
+    source = _detect_csv_source(fieldnames)
+    header_index = {
+        name: idx
+        for idx, name in enumerate(fieldnames or ())
+        if isinstance(name, str)
+    }
     shelf_header = "Read Status" if source == "storygraph_csv" else "Exclusive Shelf"
-    has_shelf_column = shelf_header in (reader.fieldnames or [])
+    has_shelf_column = shelf_header in header_index
+
+    def _cell(row: list[str], col: str) -> str:
+        idx = header_index.get(col)
+        return row[idx] if idx is not None and idx < len(row) else ""
+
     count = 0
     batches: list[tuple[str, list[tuple]]] = []
     try:
-        for row_number, source_row in enumerate(reader, start=2):
+        for row_number, source_row in enumerate(
+            (row for row in raw_reader if row),
+            start=2,
+        ):
             if row_number > 20_001: raise ValueError("CSV exceeds the 20,000-book limit")
-            # DictReader uses None for fields omitted from a truncated row.
-            title = str(source_row.get("Title") or "").strip()[:500]
+            if row_number % _IMPORT_YIELD_BATCH_SIZE == 0:
+                time.sleep(_IMPORT_YIELD_SLEEP_SECONDS)
+            title = _cell(source_row, "Title").strip()[:500]
             if source == "storygraph_csv":
-                author = _storygraph_primary_author(source_row.get("Authors"))
+                author = _storygraph_primary_author(_cell(source_row, "Authors"))
                 additional_authors = ""
-                shelf = str(source_row.get("Read Status") or "").strip().lower()
-                isbn = _storygraph_isbn(source_row.get("ISBN/UID"))
-                rating_raw = str(source_row.get("Star Rating") or "").strip()
+                shelf = _cell(source_row, "Read Status").strip().lower()
+                isbn = _storygraph_isbn(_cell(source_row, "ISBN/UID"))
+                rating_raw = _cell(source_row, "Star Rating").strip()
                 read_at = _storygraph_read_date(
-                    source_row.get("Last Date Read"),
-                    source_row.get("Dates Read"),
+                    _cell(source_row, "Last Date Read"),
+                    _cell(source_row, "Dates Read"),
                 )
             else:
-                author = str(source_row.get("Author") or "").strip()[:300]
-                additional_authors = str(source_row.get("Additional Authors") or "").strip()[:500]
-                shelf = str(source_row.get("Exclusive Shelf") or "").strip().lower()
-                isbn = str(source_row.get("ISBN13") or source_row.get("ISBN") or "").strip('="') or None
-                rating_raw = str(source_row.get("My Rating") or "").strip()
-                read_at = _read_date_value(source_row.get("Date Read"))
+                author = _cell(source_row, "Author").strip()[:300]
+                additional_authors = _cell(source_row, "Additional Authors").strip()[:500]
+                shelf = _cell(source_row, "Exclusive Shelf").strip().lower()
+                isbn = (_cell(source_row, "ISBN13") or _cell(source_row, "ISBN")).strip('="') or None
+                rating_raw = _cell(source_row, "My Rating").strip()
+                read_at = _read_date_value(_cell(source_row, "Date Read"))
             if not title or not author: continue
             if shelf in {"to-read", "currently-reading"}:
                 kind = "shelf"
@@ -919,7 +958,7 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                     author,
                     additional_authors,
                     isbn,
-                    _read_date_value(source_row.get("Date Added")),
+                    _read_date_value(_cell(source_row, "Date Added")),
                 )
             else:
                 if shelf and shelf != "read": continue
@@ -945,6 +984,7 @@ def import_csv(content: bytes) -> dict[str, int | str]:
             batches[-1][1].append(values)
     except csv.Error as exc:
         raise ValueError("CSV is malformed") from exc
+    time.sleep(_IMPORT_YIELD_SLEEP_SECONDS)
     from .learning import attribute_read_outcomes
     has_shelf_rows = any(kind == "shelf" for kind, _ in batches)
     with transaction() as con:
@@ -964,7 +1004,8 @@ def import_csv(content: bytes) -> dict[str, int | str]:
             )
         for kind, values in batches:
             if kind == "shelf":
-                con.executemany(
+                _executemany_yielding(
+                    con,
                     "INSERT INTO goodreads_shelf_items("
                     "shelf, source, title, author, additional_authors, isbn, added_at"
                     ") VALUES(?, 'goodreads_csv', ?, ?, ?, ?, ?) "
@@ -981,11 +1022,13 @@ def import_csv(content: bytes) -> dict[str, int | str]:
             # Shelf-to-read promotion intentionally preserves prior scoring batches
             # and serving runs so `attribute_read_outcomes()` can link this completed
             # read to preceding impressions while the book remains in `reads`.
-            con.executemany(
+            _executemany_yielding(
+                con,
                 "DELETE FROM goodreads_shelf_items WHERE title=? AND author=?",
-                ((item[0], item[1]) for item in values),
+                [(item[0], item[1]) for item in values],
             )
-            con.executemany(
+            _executemany_yielding(
+                con,
                 "INSERT INTO reads("
                 "title,author,additional_authors,rating,read_at,isbn,source"
                 ") VALUES(?,?,?,?,?,?,?) "
@@ -2387,9 +2430,13 @@ def _goodreads_parse_lock() -> asyncio.Lock:
 
 def _parse_goodreads_shelf_rows(shelf: str, content: bytes) -> list[GoodreadsShelfRow]:
     feed = feedparser.parse(content)
+    time.sleep(_IMPORT_YIELD_SLEEP_SECONDS)
     entries = list(feed.entries[:500])
+    del feed
     shelf_rows: list[GoodreadsShelfRow] = []
-    for entry in entries:
+    for idx, entry in enumerate(entries, start=1):
+        if idx % 100 == 0:
+            time.sleep(_IMPORT_YIELD_SLEEP_SECONDS)
         title = str(entry.get("title", "")).strip()[:500]
         author = str(
             entry.get("author_name") or entry.get("book_author_name") or "Unknown author"
@@ -2447,27 +2494,59 @@ async def _fetch_goodreads_shelves(
     return dict(zip(shelves, fetched))
 
 
+def _shelf_row_identity_signature(row: dict) -> tuple[str, str, str, str, str]:
+    return (
+        str(row.get("title") or ""),
+        str(row.get("author") or ""),
+        str(row.get("additional_authors") or ""),
+        str(row.get("isbn") or ""),
+        str(row.get("openlibrary_work_id") or ""),
+    )
+
+
 def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
     """Purge recommendation evidence for removed shelf rows not remaining on any shelf or in reads."""
     if not previous_rows:
         return
-    remaining_keys: set[tuple[str, ...]] = set()
-    for row in con.execute(
-        "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
-        "FROM goodreads_shelf_items"
-    ).fetchall():
-        remaining_keys.update(book_row_identity_match_keys(dict(row)))
-    removed_rows = [
+    current_rows = [
+        dict(row)
+        for row in con.execute(
+            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
+            "FROM goodreads_shelf_items"
+        ).fetchall()
+    ]
+    current_signatures = {
+        _shelf_row_identity_signature(row) for row in current_rows
+    }
+    possibly_removed = [
         row
         for row in previous_rows
-        if not set(book_row_identity_match_keys(row)).issubset(remaining_keys)
+        if _shelf_row_identity_signature(row) not in current_signatures
     ]
+    if not possibly_removed:
+        return
+    remaining_keys: set[tuple[str, ...]] = set()
+    for idx, row in enumerate(current_rows, start=1):
+        if idx % _IMPORT_YIELD_BATCH_SIZE == 0:
+            time.sleep(_IMPORT_YIELD_SLEEP_SECONDS)
+        remaining_keys.update(book_row_identity_match_keys(row))
+    removed_rows: list[dict] = []
+    for idx, row in enumerate(possibly_removed, start=1):
+        if idx % _IMPORT_YIELD_BATCH_SIZE == 0:
+            time.sleep(_IMPORT_YIELD_SLEEP_SECONDS)
+        if not set(book_row_identity_match_keys(row)).issubset(remaining_keys):
+            removed_rows.append(row)
     if not removed_rows:
         return
     read_keys: set[tuple[str, ...]] = set()
-    for row in con.execute(
-        "SELECT title, author, additional_authors, isbn, openlibrary_work_id FROM reads"
-    ).fetchall():
+    for idx, row in enumerate(
+        con.execute(
+            "SELECT title, author, additional_authors, isbn, openlibrary_work_id FROM reads"
+        ).fetchall(),
+        start=1,
+    ):
+        if idx % _IMPORT_YIELD_BATCH_SIZE == 0:
+            time.sleep(_IMPORT_YIELD_SLEEP_SECONDS)
         read_keys.update(book_row_identity_match_keys(dict(row)))
     # Intentional: books promoted from shelves into `reads` remain part
     # of the user's library and retain prior batches/runs so read-outcome
@@ -2516,7 +2595,8 @@ def _apply_goodreads_shelves(
                 (shelf,),
             )
             if shelf_rows:
-                con.executemany(
+                _executemany_yielding(
+                    con,
                     "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn, added_at) "
                     "VALUES(?, 'goodreads_rss', ?, ?, ?, ?) "
                     "ON CONFLICT(source, title, author) DO UPDATE SET "
@@ -2546,61 +2626,74 @@ async def import_goodreads_shelves(
     return await asyncio.to_thread(_apply_goodreads_shelves, fetched_shelves, shelves)
 
 
-def _parse_and_persist_goodreads_rss(content: bytes) -> int:
+def _parse_goodreads_rss_rows(
+    content: bytes,
+) -> list[tuple[str, str, float | None, str | None, str | None]]:
     feed = feedparser.parse(content)
-    count = 0
-    read_rows = []
+    time.sleep(_IMPORT_YIELD_SLEEP_SECONDS)
+    entries = list(feed.entries[:500])
+    del feed
+    read_rows: list[tuple[str, str, float | None, str | None, str | None]] = []
+    for idx, entry in enumerate(entries, start=1):
+        if idx % 100 == 0:
+            time.sleep(_IMPORT_YIELD_SLEEP_SECONDS)
+        title = str(entry.get("title", "")).strip()[:500]
+        author = str(
+            entry.get("author_name")
+            or entry.get("book_author_name")
+            or "Unknown author"
+        ).strip()[:300]
+        if not title:
+            continue
+        raw_rating = entry.get("user_rating")
+        try:
+            rating = float(raw_rating) if raw_rating else None
+        except ValueError:
+            rating = None
+        if rating is not None and (
+            not math.isfinite(rating) or not 0 <= rating <= 5
+        ):
+            rating = None
+        read_at = _read_date_value(entry.get("user_read_at"))
+        isbn = (
+            str(entry.get("isbn13") or entry.get("isbn") or "").strip('="')[:32]
+            or None
+        )
+        read_rows.append((title, author, rating, read_at, isbn))
+    return read_rows
+
+
+def _parse_and_persist_goodreads_rss(content: bytes) -> int:
+    read_rows = _parse_goodreads_rss_rows(content)
+    count = len(read_rows)
     from .learning import attribute_read_outcomes
 
     with transaction() as con:
-        for entry in feed.entries[:500]:
-            title = str(entry.get("title", "")).strip()[:500]
-            author = str(
-                entry.get("author_name")
-                or entry.get("book_author_name")
-                or "Unknown author"
-            ).strip()[:300]
-            if not title:
-                continue
-            raw_rating = entry.get("user_rating")
-            try:
-                rating = float(raw_rating) if raw_rating else None
-            except ValueError:
-                rating = None
-            if rating is not None and (
-                not math.isfinite(rating) or not 0 <= rating <= 5
-            ):
-                rating = None
-            read_at = _read_date_value(entry.get("user_read_at"))
-            isbn = (
-                str(entry.get("isbn13") or entry.get("isbn") or "").strip('="')[:32]
-                or None
-            )
-            read_rows.append((title, author, rating, read_at, isbn))
-            count += 1
         if count > 0:
             purge_demo_reads(con)
         # Shelf-to-read promotion intentionally preserves prior scoring batches and
         # serving runs so `attribute_read_outcomes()` can attach outcomes to earlier
         # exposures while the book remains in `reads`.
         if read_rows:
-            con.executemany(
+            _executemany_yielding(
+                con,
                 "DELETE FROM goodreads_shelf_items WHERE title=? AND author=?",
-                ((item[0], item[1]) for item in read_rows),
+                [(item[0], item[1]) for item in read_rows],
             )
-        con.executemany(
-            "INSERT INTO reads(title,author,rating,read_at,isbn,source) "
-            "VALUES(?,?,?,?,?,'goodreads_rss') "
-            "ON CONFLICT(title,author) DO UPDATE SET "
-            "rating=excluded.rating,read_at=COALESCE(excluded.read_at,reads.read_at),"
-            "openlibrary_work_id=CASE WHEN excluded.isbn IS NOT NULL "
-            "AND excluded.isbn IS NOT reads.isbn THEN '' ELSE reads.openlibrary_work_id END,"
-            "openlibrary_lookup_attempted_at=CASE WHEN excluded.isbn IS NOT NULL "
-            "AND excluded.isbn IS NOT reads.isbn THEN NULL "
-            "ELSE reads.openlibrary_lookup_attempted_at END,"
-            "isbn=COALESCE(excluded.isbn,reads.isbn)",
-            read_rows,
-        )
+            _executemany_yielding(
+                con,
+                "INSERT INTO reads(title,author,rating,read_at,isbn,source) "
+                "VALUES(?,?,?,?,?,'goodreads_rss') "
+                "ON CONFLICT(title,author) DO UPDATE SET "
+                "rating=excluded.rating,read_at=COALESCE(excluded.read_at,reads.read_at),"
+                "openlibrary_work_id=CASE WHEN excluded.isbn IS NOT NULL "
+                "AND excluded.isbn IS NOT reads.isbn THEN '' ELSE reads.openlibrary_work_id END,"
+                "openlibrary_lookup_attempted_at=CASE WHEN excluded.isbn IS NOT NULL "
+                "AND excluded.isbn IS NOT reads.isbn THEN NULL "
+                "ELSE reads.openlibrary_lookup_attempted_at END,"
+                "isbn=COALESCE(excluded.isbn,reads.isbn)",
+                read_rows,
+            )
         attribute_read_outcomes(con)
     return count
 

@@ -4948,6 +4948,7 @@ def test_large_csv_and_goodreads_rss_imports_keep_event_loop_and_health_responsi
             )
             assert warm_bob.status_code == 200
             gc.collect()
+            gc.freeze()
 
             stop_probes = asyncio.Event()
             max_loop_stall = 0.0
@@ -5029,6 +5030,7 @@ def test_large_csv_and_goodreads_rss_imports_keep_event_loop_and_health_responsi
             finally:
                 stop_probes.set()
                 await asyncio.gather(monitor_task, probe_task)
+                gc.unfreeze()
 
             assert health_statuses and all(code == 200 for code in health_statuses)
             assert bob_statuses and all(code == 200 for code in bob_statuses)

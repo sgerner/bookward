@@ -13,6 +13,7 @@ import logging
 import math
 import re
 import sqlite3
+import time
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
@@ -36,9 +37,12 @@ from .decision_evidence import (
 )
 from .identity import (
     _isbn_match_keys,
+    _work_match_keys,
+    book_author_identity_keys,
     book_identity,
     book_row_exact_and_prefix_match_keys,
     book_row_identity_match_keys,
+    canonical_part,
 )
 
 
@@ -707,13 +711,47 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
 
     by_any_match_key: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
     by_exact_match_key: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
-    for item in candidates:
+    for idx, item in enumerate(candidates, start=1):
+        if idx % 250 == 0:
+            time.sleep(0.0005)
         cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(item)
         for key in cand_exact:
             by_exact_match_key[key].append(item)
             by_any_match_key[key].append(item)
         for key in cand_prefix:
             by_any_match_key[key].append(item)
+
+    candidate_2tuple_heads = {
+        key[0] for key in by_any_match_key if len(key) == 2
+    }
+    has_candidate_isbn = "isbn" in candidate_2tuple_heads
+    has_candidate_work = any(
+        len(key) == 3 and key[0] == "work" for key in by_any_match_key
+    )
+    author_keys_cache: dict[tuple[str, str], frozenset[str]] = {}
+
+    def _read_emitted_author_keys(
+        author_raw: object,
+        additional_raw: object,
+    ) -> frozenset[str]:
+        cache_key = (str(author_raw or ""), str(additional_raw or ""))
+        cached = author_keys_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        parsed_authors = book_author_identity_keys(cache_key[0], cache_key[1])
+        if parsed_authors:
+            full_author_key = f"set:{'&'.join(sorted(parsed_authors))}"
+            result = frozenset(parsed_authors) | {full_author_key}
+        else:
+            raw_primary = canonical_part(cache_key[0])
+            raw_secondary = canonical_part(cache_key[1])
+            if raw_primary in {"", "unknown author"} and not raw_secondary:
+                result = frozenset({raw_primary})
+            else:
+                result = frozenset()
+        if len(author_keys_cache) < 4096:
+            author_keys_cache[cache_key] = result
+        return result
 
     read_cursor = con.execute("SELECT * FROM reads ORDER BY id")
     try:
@@ -734,8 +772,22 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
         read_metadata_rows,
     ):
         scanned += 1
+        if scanned % 250 == 0:
+            time.sleep(0.0005)
         read_id = int(read["id"])
-        read_exact, read_prefix = book_row_exact_and_prefix_match_keys(read)
+        emitted_authors = _read_emitted_author_keys(
+            read.get("author"),
+            read.get("additional_authors"),
+        )
+        if not emitted_authors.isdisjoint(candidate_2tuple_heads):
+            read_exact, read_prefix = book_row_exact_and_prefix_match_keys(read)
+        else:
+            read_exact = set()
+            read_prefix = set()
+            if has_candidate_isbn:
+                read_exact.update(_isbn_match_keys(read))
+            if has_candidate_work:
+                read_exact.update(_work_match_keys(read))
         matched_by_id: dict[int, dict[str, Any]] = {}
         for key in read_exact:
             for item in by_any_match_key.get(key, ()):
