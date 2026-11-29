@@ -21,10 +21,10 @@ export function createMarkReadSubmit(options: {
 	startOptimistic: (formData: FormData) => OptimisticChange | void;
 	onSuccess: () => void;
 	localOnly?: boolean;
-	flushTelemetry?: () => Promise<void>;
+	flushTelemetry?: () => Promise<void> | void;
 }): SubmitFunction {
 	const key = `shortlist-read-${options.bookId}`;
-	const prepare = (formData: FormData, submitter: HTMLElement | null) => {
+	return ({ formData, submitter }) => {
 		options.setError('');
 		options.setPending(key, true);
 		let change: OptimisticChange | void;
@@ -33,7 +33,14 @@ export function createMarkReadSubmit(options: {
 		} catch {
 			change = undefined;
 		}
+		const pendingFlush =
+			options.localOnly && options.flushTelemetry ? options.flushTelemetry() : undefined;
 		const handleResult: ReturnType<SubmitFunction> = async ({ update, result }) => {
+			try {
+				await pendingFlush;
+			} catch {
+				// Telemetry is advisory and must not fail user actions.
+			}
 			const succeeded = result.type === 'success' || result.type === 'redirect';
 			let failed = !succeeded;
 			const rollback = () => {
@@ -86,15 +93,6 @@ export function createMarkReadSubmit(options: {
 		};
 		return handleResult;
 	};
-	if (options.localOnly && options.flushTelemetry) {
-		const flush = options.flushTelemetry;
-		return async ({ formData, submitter }) => {
-			const handler = prepare(formData, submitter);
-			await flush();
-			return handler;
-		};
-	}
-	return ({ formData, submitter }) => prepare(formData, submitter);
 }
 
 export function createLogoutSubmit(options: {

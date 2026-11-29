@@ -151,25 +151,53 @@ describe("discover reconciliation helpers", () => {
     const committedResults: Array<ActionResultLike | undefined> = [];
     let rolledBack = false;
 
+    const lifecycleOrder: string[] = [];
     const localSubmit = createPendingSubmit({
       key: "save-5",
       options: { localOnly: true },
-      optimistic: () => ({
-        commit: (result) => committedResults.push(result),
-        rollback: () => {
-          rolledBack = true;
-        },
-      }),
+      optimistic: () => {
+        lifecycleOrder.push("optimistic");
+        return {
+          commit: (result) => {
+            lifecycleOrder.push("commit");
+            committedResults.push(result);
+          },
+          rollback: () => {
+            rolledBack = true;
+          },
+        };
+      },
       setPendingState: (key, pending) => pendingEvents.push([key, pending]),
-      flushTelemetry,
+      flushTelemetry: () => {
+        lifecycleOrder.push("flushTelemetry");
+        return flushTelemetry();
+      },
       clearOptimisticNotification: () => undefined,
       announceActionError: announceError,
+      prepareFocusHandoff: () => {
+        lifecycleOrder.push("prepareFocusHandoff");
+        return {
+          onOptimisticApplied: () => {
+            lifecycleOrder.push("onOptimisticApplied");
+          },
+          onSettled: ({ failed }) => {
+            lifecycleOrder.push(`onSettled:${failed ? "failed" : "ok"}`);
+          },
+        };
+      },
     });
 
-    const localCompletion = await localSubmit({
+    const localCompletion = localSubmit({
       formData: new FormData(),
     } as never);
+    expect(typeof localCompletion).toBe("function");
     expect(flushTelemetry).toHaveBeenCalledTimes(1);
+    expect(lifecycleOrder).toEqual([
+      "prepareFocusHandoff",
+      "optimistic",
+      "onOptimisticApplied",
+      "flushTelemetry",
+    ]);
 
     const updateLocal = vi.fn().mockResolvedValue(undefined);
     const successResult: ActionResultLike = {
@@ -177,10 +205,10 @@ describe("discover reconciliation helpers", () => {
       status: 200,
       data: { id: 5, status: "saved" },
     };
-    await localCompletion!({
+    await (localCompletion as (opts: unknown) => Promise<void>)({
       update: updateLocal,
       result: successResult,
-    } as never);
+    });
 
     expect(updateLocal).toHaveBeenCalledWith({
       reset: false,
@@ -193,7 +221,16 @@ describe("discover reconciliation helpers", () => {
       ["save-5", true],
       ["save-5", false],
     ]);
+    expect(lifecycleOrder).toEqual([
+      "prepareFocusHandoff",
+      "optimistic",
+      "onOptimisticApplied",
+      "flushTelemetry",
+      "commit",
+      "onSettled:ok",
+    ]);
 
+    let settledFailed: boolean | null = null;
     const failingSubmit = createPendingSubmit({
       key: "save-6",
       options: { localOnly: true },
@@ -206,6 +243,11 @@ describe("discover reconciliation helpers", () => {
       flushTelemetry: () => Promise.resolve(),
       clearOptimisticNotification: () => undefined,
       announceActionError: announceError,
+      prepareFocusHandoff: () => ({
+        onSettled: ({ failed }) => {
+          settledFailed = failed;
+        },
+      }),
     });
     const failingCompletion = await failingSubmit({
       formData: new FormData(),
@@ -219,6 +261,7 @@ describe("discover reconciliation helpers", () => {
       },
     } as never);
     expect(rolledBack).toBe(true);
+    expect(settledFailed).toBe(true);
 
     const standardSubmit = createPendingSubmit({
       key: "import-5",

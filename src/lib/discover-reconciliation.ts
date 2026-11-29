@@ -428,14 +428,23 @@ export function createOptimisticImport(
   };
 }
 
+export type PendingFocusHandoff = {
+  onOptimisticApplied?: () => void;
+  onSettled?: (outcome: { failed: boolean }) => Promise<void> | void;
+};
+
 export function createPendingSubmit(deps: {
   key: string;
   optimistic?: OptimisticFactory;
   options?: PendingOptions;
   setPendingState: (key: string, pending: boolean) => void;
-  flushTelemetry: () => Promise<void>;
+  flushTelemetry: () => Promise<void> | void;
   clearOptimisticNotification: () => void;
   announceActionError: (message: string) => void;
+  prepareFocusHandoff?: (context: {
+    formData: FormData;
+    submitter: HTMLElement | null;
+  }) => PendingFocusHandoff | void;
   onResetReadingHistory?: () => void;
   onResetClientPagination?: () => void;
   onReloadFilteredLists?: () => void;
@@ -450,6 +459,7 @@ export function createPendingSubmit(deps: {
     flushTelemetry,
     clearOptimisticNotification,
     announceActionError,
+    prepareFocusHandoff,
     onResetReadingHistory,
     onResetClientPagination,
     onReloadFilteredLists,
@@ -457,7 +467,7 @@ export function createPendingSubmit(deps: {
     onRefreshDiscoverIfOffView,
   } = deps;
 
-  return async ({ formData, submitter }) => {
+  return ({ formData, submitter }) => {
     if (
       typeof HTMLButtonElement !== "undefined" &&
       submitter instanceof HTMLButtonElement &&
@@ -466,6 +476,7 @@ export function createPendingSubmit(deps: {
     ) {
       formData.set(submitter.name, submitter.value);
     }
+    const focusHandoff = prepareFocusHandoff?.({ formData, submitter });
     setPendingState(key, true);
     let change: OptimisticChange | void;
     try {
@@ -473,12 +484,17 @@ export function createPendingSubmit(deps: {
     } catch {
       change = undefined;
     }
-    if (options?.localOnly) {
-      await flushTelemetry();
-    }
+    focusHandoff?.onOptimisticApplied?.();
+    const pendingFlush = options?.localOnly ? flushTelemetry() : undefined;
     return async ({ update, result }) => {
+      try {
+        await pendingFlush;
+      } catch {
+        // Telemetry is advisory and must not fail user actions.
+      }
       const succeeded =
         result.type === "success" || result.type === "redirect";
+      let failed = !succeeded;
       const rollback = () => {
         try {
           change?.rollback?.();
@@ -545,6 +561,7 @@ export function createPendingSubmit(deps: {
           }
         }
       } catch (error) {
+        failed = true;
         rollback();
         announceActionError(
           error instanceof Error
@@ -553,6 +570,7 @@ export function createPendingSubmit(deps: {
         );
       } finally {
         setPendingState(key, false);
+        await focusHandoff?.onSettled?.({ failed });
       }
     };
   };
