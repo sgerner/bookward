@@ -645,3 +645,56 @@ def test_mid_import_backup_restore_fences_csv_and_rss_with_409_and_rolls_back_wr
     assert row("SELECT 1 FROM goodreads_shelf_items WHERE title='Rolled Back Shelf Book'") is None
     assert [r["title"] for r in rows("SELECT title FROM reads")] == ["Snapshot Baseline Book"]
     assert database_lock()._connections == 0
+
+
+def test_resolve_session_coalesces_sliding_touches_and_preserves_immediate_revocation(
+    identity_store, monkeypatch
+):
+    from datetime import datetime, timedelta, timezone
+
+    current_time = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(profiles, "utc_now", lambda: current_time)
+
+    reader = profiles.create_account("touch-reader", "touch-reader-password-12345")
+    token, _ = profiles.create_session(reader["id"])
+
+    def session_row(raw_token: str):
+        import hashlib
+
+        digest = hashlib.sha256(raw_token.encode()).hexdigest()
+        with profiles.auth_connect() as con:
+            return dict(
+                con.execute(
+                    "SELECT last_seen_at, idle_expires_at, revoked_at FROM auth_sessions WHERE token_hash=?",
+                    (digest,),
+                ).fetchone()
+            )
+
+    initial = session_row(token)
+    assert initial["revoked_at"] is None
+
+    # Within SESSION_TOUCH_INTERVAL (e.g. +15s), resolve_session avoids write transactions
+    current_time = current_time + timedelta(seconds=15)
+    resolved = profiles.resolve_session(token)
+    assert resolved is not None and resolved["id"] == reader["id"]
+    assert session_row(token) == initial
+
+    # At >= SESSION_TOUCH_INTERVAL (+65s from creation), sliding idle window advances
+    current_time = current_time + timedelta(seconds=50)
+    resolved_after_window = profiles.resolve_session(token)
+    assert resolved_after_window is not None
+    refreshed = session_row(token)
+    assert refreshed["last_seen_at"] == profiles.iso(current_time)
+    assert refreshed["idle_expires_at"] > initial["idle_expires_at"]
+
+    # Immediate revocation is enforced even 1 second after a touch
+    current_time = current_time + timedelta(seconds=1)
+    profiles.revoke_session(token)
+    assert profiles.resolve_session(token) is None
+
+    # Idle expiry revokes and rejects the session immediately
+    expiring_token, _ = profiles.create_session(reader["id"])
+    current_time = current_time + timedelta(hours=profiles.SESSION_IDLE_HOURS, seconds=1)
+    assert profiles.resolve_session(expiring_token) is None
+    assert session_row(expiring_token)["revoked_at"] == profiles.iso(current_time)
+

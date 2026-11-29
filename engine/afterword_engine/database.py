@@ -2210,7 +2210,8 @@ def connect():
     db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if db_path.parent.name == "profiles":
         try:
-            db_path.parent.chmod(0o700)
+            if (db_path.parent.stat().st_mode & 0o777) != 0o700:
+                db_path.parent.chmod(0o700)
         except OSError:
             pass
     con = sqlite3.connect(

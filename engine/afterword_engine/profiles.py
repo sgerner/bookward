@@ -39,6 +39,7 @@ from .secrets import auth_registry_key
 
 LOGGER = logging.getLogger(__name__)
 SESSION_IDLE_HOURS = 24
+SESSION_TOUCH_INTERVAL = timedelta(seconds=60)
 SESSION_ABSOLUTE_DAYS = 7
 ENROLLMENT_VERIFICATION_MINUTES = 10
 LOGIN_FAILURE_LIMIT = 10
@@ -432,9 +433,6 @@ def validate_credentials(username: str, password: str) -> tuple[str, str]:
 def initialize_auth() -> None:
     """Create the identity store and establish the existing-data profile."""
     with auth_connect() as con:
-        mode = con.execute("PRAGMA journal_mode").fetchone()[0]
-        if str(mode).lower() != "wal":
-            con.execute("PRAGMA journal_mode=WAL")
         con.executescript(AUTH_SCHEMA)
         account_columns = {row[1] for row in con.execute("PRAGMA table_info(accounts)")}
         if "must_change_password" not in account_columns:
@@ -516,13 +514,6 @@ def initialize_auth() -> None:
         # Older releases stored a setup-token digest here. First-admin setup
         # is now an atomic first-visitor claim, so remove any obsolete digest.
         con.execute("DELETE FROM auth_meta WHERE key='setup_token_hash'")
-    path = auth_path()
-    for sidecar in (Path(f"{path}-wal"), Path(f"{path}-shm")):
-        try:
-            if (sidecar.stat().st_mode & 0o777) != 0o600:
-                sidecar.chmod(0o600)
-        except OSError:
-            continue
 
 
 def setup_required() -> bool:
@@ -1159,6 +1150,29 @@ def create_session(account_id: str) -> tuple[str, dict]:
         return raw, _account(found)
 
 
+def _should_touch_session(
+    last_seen_at: str | None,
+    idle_expires_at: str | None,
+    *,
+    now: datetime,
+    next_idle_dt: datetime,
+) -> bool:
+    try:
+        last_seen_dt = datetime.fromisoformat(last_seen_at or "")
+        idle_expires_dt = datetime.fromisoformat(idle_expires_at or "")
+    except ValueError:
+        return True
+    if last_seen_dt.tzinfo is None:
+        last_seen_dt = last_seen_dt.replace(tzinfo=timezone.utc)
+    if idle_expires_dt.tzinfo is None:
+        idle_expires_dt = idle_expires_dt.replace(tzinfo=timezone.utc)
+    if last_seen_dt > now:
+        return True
+    if (now - last_seen_dt) >= SESSION_TOUCH_INTERVAL:
+        return True
+    return (next_idle_dt - idle_expires_dt) >= SESSION_TOUCH_INTERVAL
+
+
 def resolve_session(raw: str | None):
     if not raw or len(raw) > 256:
         return None
@@ -1166,7 +1180,6 @@ def resolve_session(raw: str | None):
     now = utc_now()
     now_iso = iso(now)
     with auth_connect() as con:
-        con.execute("BEGIN IMMEDIATE")
         found = con.execute(
             "SELECT a.*,s.token_hash,s.created_at session_created_at,s.last_seen_at,s.idle_expires_at,s.absolute_expires_at,"
             "s.auth_version session_auth_version,s.enrollment_verified_at "
@@ -1176,24 +1189,40 @@ def resolve_session(raw: str | None):
             (digest,),
         ).fetchone()
         if not found or found["auth_version"] != found["session_auth_version"]:
-            con.rollback()
             return None
         if now.isoformat() >= found["idle_expires_at"] or now.isoformat() >= found["absolute_expires_at"]:
-            con.execute("UPDATE auth_sessions SET revoked_at=? WHERE token_hash=?", (now_iso, digest))
-            con.commit()
-            return None
-        next_idle = min(
-            now + timedelta(hours=SESSION_IDLE_HOURS),
-            datetime.fromisoformat(found["absolute_expires_at"]),
-        ).isoformat(timespec="seconds")
-        if found["last_seen_at"] != now_iso or found["idle_expires_at"] != next_idle:
+            con.execute("BEGIN IMMEDIATE")
             con.execute(
-                "UPDATE auth_sessions SET last_seen_at=?,idle_expires_at=? WHERE token_hash=?",
-                (now_iso, next_idle, digest),
+                "UPDATE auth_sessions SET revoked_at=COALESCE(revoked_at,?) WHERE token_hash=?",
+                (now_iso, digest),
             )
             con.commit()
-        else:
-            con.rollback()
+            return None
+        next_idle_dt = min(
+            now + timedelta(hours=SESSION_IDLE_HOURS),
+            datetime.fromisoformat(found["absolute_expires_at"]),
+        )
+        if _should_touch_session(
+            found["last_seen_at"],
+            found["idle_expires_at"],
+            now=now,
+            next_idle_dt=next_idle_dt,
+        ):
+            next_idle = next_idle_dt.isoformat(timespec="seconds")
+            con.execute("BEGIN IMMEDIATE")
+            updated = con.execute(
+                "UPDATE auth_sessions SET last_seen_at=?,idle_expires_at=? "
+                "WHERE token_hash=? AND revoked_at IS NULL "
+                "AND EXISTS ("
+                "SELECT 1 FROM accounts a JOIN profiles p ON p.id=a.profile_id "
+                "WHERE a.id=? AND a.status='active' AND a.auth_version=? AND p.status='active'"
+                ")",
+                (now_iso, next_idle, digest, found["id"], found["session_auth_version"]),
+            ).rowcount
+            if not updated:
+                con.rollback()
+                return None
+            con.commit()
         account = _account(found)
         account["session_created_at"] = found["session_created_at"]
         account["session_token_hash"] = found["token_hash"]
