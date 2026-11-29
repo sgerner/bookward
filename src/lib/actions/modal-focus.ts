@@ -11,6 +11,8 @@ export type FocusTarget =
 
 export type ModalFocusOptions = {
   fallback?: FocusTarget | readonly FocusTarget[];
+  opener?: Element | null;
+  restoreFocus?: boolean;
 };
 
 const activeModalStack: HTMLElement[] = [];
@@ -93,9 +95,9 @@ function isFocusTargetArray(value: unknown): value is readonly FocusTarget[] {
   return Array.isArray(value);
 }
 
-function resolveFocusTarget(
+export function resolveFocusTarget(
   targets: FocusTarget | readonly FocusTarget[],
-  root: ParentNode | undefined,
+  root: ParentNode | undefined = typeof document !== "undefined" ? document : undefined,
 ): HTMLElement | null {
   const queue: FocusTarget[] = isFocusTargetArray(targets) ? [...targets] : [targets];
 
@@ -151,7 +153,8 @@ export function modalFocus(
     };
   }
 
-  const previousFocus = doc.activeElement;
+  const initialOpener =
+    options.opener !== undefined ? options.opener : doc.activeElement;
   const lockedBody = doc.body?.style ? doc.body : null;
   let released = false;
 
@@ -214,8 +217,13 @@ export function modalFocus(
         }
       }
     }
-    if (isFocusableTarget(previousFocus)) {
-      previousFocus.focus({ preventScroll: true });
+    if (currentOptions.restoreFocus === false) {
+      return;
+    }
+    const opener =
+      currentOptions.opener !== undefined ? currentOptions.opener : initialOpener;
+    if (isFocusableTarget(opener)) {
+      opener.focus({ preventScroll: true });
       return;
     }
     if (currentOptions.fallback !== undefined) {
@@ -238,8 +246,13 @@ export function modalFocus(
         return;
       }
     }
-    if (previousFocus instanceof HTMLElement && previousFocus.isConnected) {
-      previousFocus.focus({ preventScroll: true });
+    if (
+      opener instanceof HTMLElement &&
+      opener !== doc.body &&
+      opener !== doc.documentElement &&
+      opener.isConnected
+    ) {
+      opener.focus({ preventScroll: true });
     }
   };
 
