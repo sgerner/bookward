@@ -254,22 +254,22 @@ def test_put_settings_queues_rebuild_on_target_or_endpoint_change_and_skips_unre
     assert row("SELECT COUNT(*) AS count FROM jobs WHERE kind='rebuild_embeddings'")["count"] == 1
 
 
-def test_migration_33_and_scoring_batch_columns_preserve_immutability_and_legacy_policy_fallback(
+def test_migration_34_and_scoring_batch_columns_preserve_immutability_and_legacy_policy_fallback(
     tmp_path: Path, monkeypatch
 ):
     from afterword_engine import scoring_evidence as scoring_evidence_module
 
-    upgrade_db = tmp_path / "migration-32-to-33.db"
+    upgrade_db = tmp_path / "migration-33-to-34.db"
     monkeypatch.setattr(settings, "db", str(upgrade_db))
 
-    # Build a real database through Migration 32 (simulating pre-Migration-33 state).
+    # Build a real database through Migration 33 (simulating pre-Migration-34 main state).
     raw_con = sqlite3.connect(upgrade_db)
     try:
         raw_con.execute(
             "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
         for version, sql in MIGRATIONS:
-            if version >= 33:
+            if version >= 34:
                 continue
             raw_con.executescript(sql)
             raw_con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
@@ -277,9 +277,11 @@ def test_migration_33_and_scoring_batch_columns_preserve_immutability_and_legacy
     finally:
         raw_con.close()
 
-    # Re-run initialize() twice to apply Migration 33 and verify idempotency + immutability.
+    # Re-run initialize() twice to apply Migration 34 and verify idempotency + immutability.
     initialize(seed_demo=False)
     initialize(seed_demo=False)
+
+    assert row("SELECT version FROM schema_migrations WHERE version=34") == {"version": 34}
 
     with transaction() as con:
         cols = {
@@ -379,10 +381,10 @@ def test_base_score_provenance_flags_cross_model_batches_including_legacy_policy
             "replayable",
         ]
 
-    # Simulate a pre-Migration-33 legacy complete batch by inserting a copy of batch_a with empty model columns.
+    # Simulate a pre-Migration-34 legacy complete batch by inserting a copy of batch_a with empty model columns.
     with transaction() as con:
         orig = con.execute("SELECT * FROM scoring_batches WHERE id=?", (batch_a,)).fetchone()
-        legacy_batch_id = "legacy-pre-m33-batch"
+        legacy_batch_id = "legacy-pre-m34-batch"
         con.execute(
             "INSERT INTO scoring_batches("
             "id,schema_version,capture_status,reason,captured_at,payload_encoding,payload,"
@@ -820,3 +822,51 @@ def test_update_settings_offloads_sqlite_and_followup_enqueue_off_event_loop_thr
     for name, tid, _ in recorded_threads:
         assert tid != loop_tid, f"{name} ran on the asyncio event loop thread"
 
+
+def test_score_all_respects_decoupled_openlibrary_work_ids_and_unverified_isbns_on_saved_shelves(
+    database,
+):
+    model = _DeterministicModelEmbedder("ollama", "qwen3-embedding:0.6b", [0.4, 0.7, 0.2])
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, isbn, source, openlibrary_work_id) "
+            "VALUES('Already Read By ISBN', 'Author One', 5, '2026-01-01', '9780307474278', 'goodreads', ''), "
+            "      ('Already Read By Work', 'Author Two', 4, '2026-01-02', '', 'goodreads', '/works/OL999999W')"
+        )
+        # Saved candidate with unverified catalog ISBN colliding with a read ISBN under v6:
+        # must NOT be skipped as a read overlap, and must receive a fresh batch score.
+        c_unverified_isbn = con.execute(
+            "INSERT INTO candidates(title, author, description, genres, status, score, normalized_key) "
+            "VALUES('Distinct Saved Book', 'Author Three', 'Thoughtful literary fiction', '[]', 'saved', 12.0, 'distinct saved book')"
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality "
+            "SET quality_status='accepted', quality_score=0.9, isbn13='9780307474278', "
+            "    isbn_verified=0, audit_version='candidate-quality-v6' "
+            "WHERE candidate_id=?",
+            (c_unverified_isbn,),
+        )
+        # Saved candidate whose decoupled openlibrary_work_id matches a read work ID:
+        # MUST be recognized as already read and excluded from rescoring.
+        c_work_overlap = con.execute(
+            "INSERT INTO candidates(title, author, description, genres, status, score, normalized_key) "
+            "VALUES('Translated Edition Title', 'Author Two', 'Another edition', '[]', 'saved', 15.0, 'translated edition title')"
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality "
+            "SET quality_status='accepted', quality_score=0.9, provider='google_books', "
+            "    work_id='gb-opaque-123', openlibrary_work_id='/works/OL999999W', "
+            "    audit_version='candidate-quality-v6' "
+            "WHERE candidate_id=?",
+            (c_work_overlap,),
+        )
+
+    assert asyncio.run(score_all(embedder=model)) == 1
+    kept = row("SELECT status, score, score_batch_id FROM candidates WHERE id=?", (c_unverified_isbn,))
+    skipped = row("SELECT status, score, score_batch_id FROM candidates WHERE id=?", (c_work_overlap,))
+    assert kept["status"] == "saved"
+    assert kept["score_batch_id"] is not None
+    assert kept["score"] != 12.0
+    assert skipped == {"status": "saved", "score": 15.0, "score_batch_id": None}
