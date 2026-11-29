@@ -533,4 +533,94 @@ describe("status message formatters", () => {
       }),
     ).toBe("Decision saved. Undo is available.");
   });
+
+  it("announces Reading History Load more books and filter count updates once without duplicate announcements when scores arrive", () => {
+    vi.useFakeTimers();
+    try {
+      const onAnnounce = vi.fn();
+      const controller = createLiveStatusController({ onAnnounce });
+
+      // Initial mount at 30 visible of 500 read books is silent.
+      controller.update(
+        formatReadingHistoryStatus({
+          state: "ready",
+          visibleCount: 30,
+          matchedCount: 500,
+          hasActiveFilter: false,
+        }),
+        { contextKey: "decisions:read" },
+      );
+      vi.advanceTimersByTime(LIVE_STATUS_DEBOUNCE_MS * 2);
+      expect(onAnnounce).not.toHaveBeenCalled();
+
+      // Async scores arriving for the initial 30 cards do not alter status text or announce.
+      controller.update(
+        formatReadingHistoryStatus({
+          state: "ready",
+          visibleCount: 30,
+          matchedCount: 500,
+          hasActiveFilter: false,
+        }),
+        { contextKey: "decisions:read" },
+      );
+      vi.advanceTimersByTime(LIVE_STATUS_DEBOUNCE_MS * 2);
+      expect(onAnnounce).not.toHaveBeenCalled();
+
+      // Clicking "Load more books" (+30 -> 60 visible) announces immediately once.
+      controller.update(
+        formatReadingHistoryStatus({
+          state: "ready",
+          visibleCount: 60,
+          matchedCount: 500,
+          hasActiveFilter: false,
+        }),
+        { contextKey: "decisions:read", immediate: true },
+      );
+      expect(onAnnounce).toHaveBeenCalledTimes(1);
+      expect(onAnnounce).toHaveBeenLastCalledWith("Showing 60 of 500 books.");
+
+      // Subsequent async score patch for cards 31..60 keeps the same message and stays silent.
+      controller.update(
+        formatReadingHistoryStatus({
+          state: "ready",
+          visibleCount: 60,
+          matchedCount: 500,
+          hasActiveFilter: false,
+        }),
+        { contextKey: "decisions:read" },
+      );
+      vi.advanceTimersByTime(LIVE_STATUS_DEBOUNCE_MS * 2);
+      expect(onAnnounce).toHaveBeenCalledTimes(1);
+
+      // Changing search/rating/source filter announces settled count once, unaffected by score completion.
+      controller.update(
+        formatReadingHistoryStatus({
+          state: "ready",
+          visibleCount: 14,
+          matchedCount: 14,
+          hasActiveFilter: true,
+        }),
+        { contextKey: "decisions:read" },
+      );
+      vi.advanceTimersByTime(LIVE_STATUS_DEBOUNCE_MS);
+      expect(onAnnounce).toHaveBeenCalledTimes(2);
+      expect(onAnnounce).toHaveBeenLastCalledWith("Showing 14 of 14 books.");
+
+      controller.update(
+        formatReadingHistoryStatus({
+          state: "ready",
+          visibleCount: 14,
+          matchedCount: 14,
+          hasActiveFilter: true,
+        }),
+        { contextKey: "decisions:read" },
+      );
+      vi.advanceTimersByTime(LIVE_STATUS_DEBOUNCE_MS * 2);
+      expect(onAnnounce).toHaveBeenCalledTimes(2);
+
+      controller.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
