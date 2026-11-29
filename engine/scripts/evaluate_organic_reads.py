@@ -198,9 +198,19 @@ def evaluate_organic_reads(db_path: Path, *, since: str = DEFAULT_SINCE) -> dict
             filtered_reads, read_metadata_rows
         )
 
+        quality_columns = {
+            str(col[1])
+            for col in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
+        }
+        openlibrary_work_expr = (
+            "q.openlibrary_work_id AS quality_openlibrary_work_id, "
+            if "openlibrary_work_id" in quality_columns
+            else "'' AS quality_openlibrary_work_id, "
+        )
         candidates = con.execute(
             "SELECT c.id, c.title, c.author, c.source_id, c.source_url, c.created_at, "
             "c.isbn13, c.isbn10, "
+            f"{openlibrary_work_expr}"
             "q.work_id AS quality_work_id, q.provider AS quality_provider, "
             "q.provider_id AS quality_provider_id, "
             "q.isbn13 AS quality_isbn13, q.isbn10 AS quality_isbn10 "
