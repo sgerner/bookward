@@ -275,7 +275,7 @@ def test_impression_fatigue_query_uses_partial_visible_index(database):
             int(row[0])
             for row in con.execute("SELECT version FROM schema_migrations").fetchall()
         }
-        assert 33 in applied_versions
+        assert 34 in applied_versions
 
         traced_queries: list[str] = []
         con.set_trace_callback(traced_queries.append)
@@ -301,13 +301,13 @@ def test_impression_fatigue_query_uses_partial_visible_index(database):
         assert any("MATERIALIZE" in detail for detail in plan_details)
 
 
-def test_migration_33_upgrades_pre_33_database_idempotently(tmp_path: Path, monkeypatch):
-    db_path = tmp_path / "upgrade-m33.db"
+def test_migration_34_upgrades_pre_34_database_idempotently(tmp_path: Path, monkeypatch):
+    db_path = tmp_path / "upgrade-m34.db"
     monkeypatch.setattr(settings, "db", str(db_path))
     monkeypatch.setattr(settings, "backup_dir", "")
 
-    pre_33 = [item for item in MIGRATIONS if item[0] < 33]
-    monkeypatch.setattr("afterword_engine.database.MIGRATIONS", pre_33)
+    pre_34 = [item for item in MIGRATIONS if item[0] < 34]
+    monkeypatch.setattr("afterword_engine.database.MIGRATIONS", pre_34)
     initialize(seed_demo=False)
 
     with connect() as con:
