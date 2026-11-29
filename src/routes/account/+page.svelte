@@ -2,6 +2,7 @@
 	import { enhance, type SubmitFunction } from '$app/forms';
 	import { tick } from 'svelte';
 	import FormField from '#lib/components/FormField.svelte';
+	import InlineAlert from '#lib/components/InlineAlert.svelte';
 	import ProfileField from '#lib/components/ProfileField.svelte';
 	import {
 		fieldError,
@@ -10,14 +11,30 @@
 		formSuccessBanner,
 		formValue
 	} from '#lib/form-errors.js';
+	import { formatWaitDuration } from '#lib/lockout-ui.js';
 	import type { ActionData, PageData } from './$types';
 
 	let { data, form }: { data: PageData; form: ActionData } = $props();
 	const isFormRateLimited = (formId: string) =>
 		Boolean(form && form.formId === formId && 'rateLimited' in form && form.rateLimited);
+	const accountFormBanner = (formId: string) => {
+		const banner = formErrorBanner(form, formId);
+		if (banner) return banner;
+		if (isFormRateLimited(formId)) {
+			const retrySeconds =
+				form && 'retryAfterSeconds' in form && typeof form.retryAfterSeconds === 'number'
+					? form.retryAfterSeconds
+					: 900;
+			return `Too many password attempts. Wait ${formatWaitDuration(retrySeconds)} before trying again.`;
+		}
+		return '';
+	};
 	const changePasswordRateLimited = $derived(isFormRateLimited('changePassword'));
 	const resetHistoryRateLimited = $derived(isFormRateLimited('resetHistory'));
 	const deleteAccountRateLimited = $derived(isFormRateLimited('deleteAccount'));
+	const changePasswordBanner = $derived(accountFormBanner('changePassword'));
+	const resetHistoryBanner = $derived(accountFormBanner('resetHistory'));
+	const deleteAccountBanner = $derived(accountFormBanner('deleteAccount'));
 
 	const hasLocalUsername = $derived(
 		data.methods.has_local_username ??
@@ -138,29 +155,33 @@
 						<input {...field} class="input" type="password" name="new_password" autocomplete="new-password" minlength="12" maxlength="1024" required />
 					{/snippet}
 				</FormField>
-				{#if formErrorBanner(form, 'changePassword')}
-					<p
-						class="rounded-xl p-3 text-sm {changePasswordRateLimited
-							? 'preset-tonal-warning'
-							: 'preset-tonal-error'}"
-						role="alert"
-					>
-						{formErrorBanner(form, 'changePassword')}
-					</p>
+				{#if changePasswordBanner}
+					{#if changePasswordRateLimited}
+						<InlineAlert tone="warning" size="md">
+							<p class="font-medium">{changePasswordBanner}</p>
+							<p class="mt-1 text-xs opacity-90">
+								An administrator can also unlock this account in Manage accounts or with <code class="rounded bg-surface-950/10 px-1 py-0.5 font-mono">auth_admin unlock</code>.
+							</p>
+						</InlineAlert>
+					{:else}
+						<InlineAlert tone="error" size="md" message={changePasswordBanner} />
+					{/if}
 				{/if}
 				<button class="btn btn-reflow preset-filled-primary-500 justify-self-start" type="submit">Update password</button>
 			</form>
 		{:else}
 			<div class="mt-4 grid justify-items-start gap-3">
-				{#if formErrorBanner(form, 'changePassword')}
-					<p
-						class="w-full rounded-xl p-3 text-sm {changePasswordRateLimited
-							? 'preset-tonal-warning'
-							: 'preset-tonal-error'}"
-						role="alert"
-					>
-						{formErrorBanner(form, 'changePassword')}
-					</p>
+				{#if changePasswordBanner}
+					{#if changePasswordRateLimited}
+						<InlineAlert tone="warning" size="md" class="w-full">
+							<p class="font-medium">{changePasswordBanner}</p>
+							<p class="mt-1 text-xs opacity-90">
+								An administrator can also unlock this account in Manage accounts or with <code class="rounded bg-surface-950/10 px-1 py-0.5 font-mono">auth_admin unlock</code>.
+							</p>
+						</InlineAlert>
+					{:else}
+						<InlineAlert tone="error" size="md" class="w-full" message={changePasswordBanner} />
+					{/if}
 				{/if}
 				<p class="text-sm text-surface-700-300">Confirm your single sign-on identity in a fresh sign-in before adding local credentials.</p>
 				{#if data.oidcEnabled}
@@ -246,15 +267,17 @@
 					<input {...field} class="input" name="confirm" autocomplete="off" pattern="RESET" required />
 				{/snippet}
 			</FormField>
-			{#if formErrorBanner(form, 'resetHistory')}
-				<p
-					class="rounded-xl p-3 text-sm {resetHistoryRateLimited
-						? 'preset-tonal-warning'
-						: 'preset-tonal-error'}"
-					role="alert"
-				>
-					{formErrorBanner(form, 'resetHistory')}
-				</p>
+			{#if resetHistoryBanner}
+				{#if resetHistoryRateLimited}
+					<InlineAlert tone="warning" size="md">
+						<p class="font-medium">{resetHistoryBanner}</p>
+						<p class="mt-1 text-xs opacity-90">
+							An administrator can also unlock this account in Manage accounts or with <code class="rounded bg-surface-950/10 px-1 py-0.5 font-mono">auth_admin unlock</code>.
+						</p>
+					</InlineAlert>
+				{:else}
+					<InlineAlert tone="error" size="md" message={resetHistoryBanner} />
+				{/if}
 			{/if}
 			<button class="btn btn-reflow preset-tonal-error justify-self-start" type="submit">Reset reading history</button>
 		</form>
@@ -292,15 +315,17 @@
 					<input {...field} class="input" name="confirm" autocomplete="off" pattern="DELETE" required />
 				{/snippet}
 			</FormField>
-			{#if formErrorBanner(form, 'deleteAccount')}
-				<p
-					class="rounded-xl p-3 text-sm {deleteAccountRateLimited
-						? 'preset-tonal-warning'
-						: 'preset-tonal-error'}"
-					role="alert"
-				>
-					{formErrorBanner(form, 'deleteAccount')}
-				</p>
+			{#if deleteAccountBanner}
+				{#if deleteAccountRateLimited}
+					<InlineAlert tone="warning" size="md">
+						<p class="font-medium">{deleteAccountBanner}</p>
+						<p class="mt-1 text-xs opacity-90">
+							An administrator can also unlock this account in Manage accounts or with <code class="rounded bg-surface-950/10 px-1 py-0.5 font-mono">auth_admin unlock</code>.
+						</p>
+					</InlineAlert>
+				{:else}
+					<InlineAlert tone="error" size="md" message={deleteAccountBanner} />
+				{/if}
 			{/if}
 			<button class="btn btn-reflow preset-filled-error-500 justify-self-start" type="submit">Delete account</button>
 		</form>

@@ -676,7 +676,7 @@ def test_forced_password_change_uses_isolated_session_bucket_and_admin_unlock_re
         if record.name == "afterword_engine.profiles" and record.levelname == "WARNING"
     ]
     assert len(cli_audit_logs) == 1
-    assert "admin_id=cli target_account_id=all cleared_attempts=20" in cli_audit_logs[0]
+    assert "admin_id=cli target_account_id=all cleared_attempts=10" in cli_audit_logs[0]
 
 
 def test_password_change_enforces_ip_bucket_across_multiple_sessions(
@@ -4834,3 +4834,676 @@ def test_admin_password_reset_blocks_sso_only_accounts_and_rejects_reserved_user
 
     reloaded = profiles.account_by_id(sso_reader["id"])
     assert reloaded["must_change_password"] is False
+
+
+def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry_after(
+    identity_store, monkeypatch
+):
+    import asyncio
+    import inspect
+    import threading
+    from afterword_engine import main as engine_main
+
+    password_routes = (
+        engine_main.local_login,
+        engine_main.initial_admin_setup,
+        engine_main.change_password,
+        engine_main.auth_reset_history,
+        engine_main.auth_delete_account,
+        engine_main.admin_create_account,
+        engine_main.admin_reset_password,
+        engine_main.admin_delete_account,
+    )
+    for handler in password_routes:
+        assert inspect.iscoroutinefunction(handler), f"{handler.__name__} must be async def"
+
+    assert profiles.PASSWORD_HASHER.time_cost == 3
+    assert profiles.PASSWORD_HASHER.memory_cost == 65536
+    assert profiles.PASSWORD_HASHER.parallelism == 2
+    assert profiles.PASSWORD_HASHER_CONCURRENCY == 2
+    assert profiles.PASSWORD_HASHER_WAIT_SECONDS == 5.0
+
+    proxy_secret = f"svc-{uuid.uuid4().hex}"
+    monkeypatch.setattr(settings, "service_secret", proxy_secret)
+    reader_secret = f"reader-{uuid.uuid4().hex}"
+    next_secret = f"next-{uuid.uuid4().hex}"
+    reader = profiles.create_account("pool-reader", reader_secret)
+    with profile_scope(reader["profile_id"]):
+        initialize()
+    reader_session, _ = profiles.create_session(reader["id"])
+    admin_session, _ = profiles.create_session(identity_store["id"])
+
+    # Seed a rate-limited IP and rate-limited session so we can prove 429 returns before the semaphore.
+    locked_ip = "198.51.100.77"
+    locked_reader = profiles.create_account("locked-reader", reader_secret)
+    locked_session, _ = profiles.create_session(locked_reader["id"])
+    for _ in range(profiles.LOGIN_FAILURE_LIMIT):
+        assert (
+            profiles.authenticate_local("owner", WRONG_PASSWORD, locked_ip)
+            is None
+        )
+        assert (
+            profiles.authenticate_local(
+                "locked-reader",
+                WRONG_PASSWORD,
+                f"session:{hashlib.sha256(locked_session.encode()).hexdigest()}",
+                scope="session",
+                client_address="198.51.100.78",
+            )
+            is None
+        )
+
+    real_hasher = profiles.PASSWORD_HASHER
+    slots_entered = threading.Event()
+    release_slots = threading.Event()
+    entered_count = 0
+    seen_threads: set[str] = set()
+    count_lock = threading.Lock()
+
+    class BlockingHasher:
+        def _block(self):
+            nonlocal entered_count
+            with count_lock:
+                entered_count += 1
+                seen_threads.add(threading.current_thread().name)
+                if entered_count >= 2:
+                    slots_entered.set()
+            release_slots.wait(timeout=10)
+
+        def verify(self, encoded, candidate):
+            self._block()
+            return real_hasher.verify(encoded, candidate)
+
+        def hash(self, candidate):
+            self._block()
+            return real_hasher.hash(candidate)
+
+        def check_needs_rehash(self, encoded):
+            return real_hasher.check_needs_rehash(encoded)
+
+    monkeypatch.setattr(profiles, "PASSWORD_HASHER", BlockingHasher())
+    monkeypatch.setattr(profiles, "PASSWORD_HASHER_WAIT_SECONDS", 0.08)
+
+    async def exercise_saturated_pool():
+        transport = httpx.ASGITransport(app=app)
+        base_headers = {"x-bookward-service": proxy_secret}
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver", headers=base_headers
+        ) as ac:
+            holder_1 = asyncio.create_task(
+                ac.post(
+                    "/auth/login",
+                    json={"username": "owner", "password": OWNER_PASSWORD},
+                    headers={"x-bookward-client-ip": "203.0.113.10"},
+                )
+            )
+            holder_2 = asyncio.create_task(
+                ac.post(
+                    "/auth/login",
+                    json={"username": "unknown-person", "password": WRONG_PASSWORD},
+                    headers={"x-bookward-client-ip": "203.0.113.11"},
+                )
+            )
+            assert await asyncio.to_thread(slots_entered.wait, 5.0)
+            assert all(name.startswith("bookward-argon2") for name in seen_threads)
+
+            # Reader endpoints stay responsive while both Argon2 slots are occupied.
+            me_resp = await ac.get(
+                "/auth/me", headers={"x-bookward-session": reader_session}
+            )
+            assert me_resp.status_code == 200
+            overview_resp = await ac.get(
+                "/api/overview", headers={"x-bookward-session": reader_session}
+            )
+            assert overview_resp.status_code == 200
+
+            # Rate-limited login and /account endpoints return 429 immediately before semaphore wait.
+            login_429 = await ac.post(
+                "/auth/login",
+                json={"username": "owner", "password": OWNER_PASSWORD},
+                headers={"x-bookward-client-ip": locked_ip},
+            )
+            assert login_429.status_code == 429
+            assert int(login_429.headers["retry-after"]) > 0
+
+            pw_429 = await ac.post(
+                "/auth/password/change",
+                json={"current_password": WRONG_PASSWORD, "new_password": next_secret},
+                headers={
+                    "x-bookward-session": locked_session,
+                    "x-bookward-client-ip": "198.51.100.78",
+                },
+            )
+            assert pw_429.status_code == 429
+
+            reset_429 = await ac.post(
+                "/auth/account/reset-history",
+                json={"current_password": WRONG_PASSWORD, "confirm": "RESET"},
+                headers={
+                    "x-bookward-session": locked_session,
+                    "x-bookward-client-ip": "198.51.100.78",
+                },
+            )
+            assert reset_429.status_code == 429
+
+            delete_429 = await ac.request(
+                "DELETE",
+                "/auth/account",
+                json={"current_password": WRONG_PASSWORD, "confirm": "DELETE"},
+                headers={
+                    "x-bookward-session": locked_session,
+                    "x-bookward-client-ip": "198.51.100.78",
+                },
+            )
+            assert delete_429.status_code == 429
+
+            # Saturated Argon2 queue returns 503 with Cache-Control: no-store and Retry-After: 1.
+            busy_checks = [
+                await ac.post(
+                    "/auth/login",
+                    json={"username": "owner", "password": OWNER_PASSWORD},
+                    headers={"x-bookward-client-ip": "203.0.113.90"},
+                ),
+                await ac.post(
+                    "/auth/password/change",
+                    json={"current_password": reader_secret, "new_password": next_secret},
+                    headers={
+                        "x-bookward-session": reader_session,
+                        "x-bookward-client-ip": "203.0.113.91",
+                    },
+                ),
+                await ac.post(
+                    "/auth/account/reset-history",
+                    json={"current_password": reader_secret, "confirm": "RESET"},
+                    headers={
+                        "x-bookward-session": reader_session,
+                        "x-bookward-client-ip": "203.0.113.91",
+                    },
+                ),
+                await ac.request(
+                    "DELETE",
+                    "/auth/account",
+                    json={"current_password": reader_secret, "confirm": "DELETE"},
+                    headers={
+                        "x-bookward-session": reader_session,
+                        "x-bookward-client-ip": "203.0.113.91",
+                    },
+                ),
+                await ac.post(
+                    "/admin/accounts",
+                    json={
+                        "username": "queued-user",
+                        "password": next_secret,
+                        "display_name": "Queued",
+                        "role": "user",
+                    },
+                    headers={"x-bookward-session": admin_session},
+                ),
+                await ac.post(
+                    f"/admin/accounts/{reader['id']}/password",
+                    json={"password": next_secret},
+                    headers={"x-bookward-session": admin_session},
+                ),
+                await ac.request(
+                    "DELETE",
+                    f"/admin/accounts/{reader['id']}",
+                    json={
+                        "confirm_username": "pool-reader",
+                        "current_password": OWNER_PASSWORD,
+                    },
+                    headers={"x-bookward-session": admin_session},
+                ),
+            ]
+            for resp in busy_checks:
+                assert resp.status_code == 503
+                assert resp.headers["cache-control"] == "no-store"
+                assert resp.headers["retry-after"] == "1"
+                assert resp.json()["detail"] == "Password verification is busy. Try again shortly."
+
+            release_slots.set()
+            res_1, res_2 = await asyncio.gather(holder_1, holder_2)
+            assert res_1.status_code == 200
+            assert res_2.status_code == 401
+
+    asyncio.run(exercise_saturated_pool())
+
+
+def test_single_row_session_attempts_admin_counts_and_legacy_schema_upgrade(
+    identity_store, monkeypatch, tmp_path
+):
+    proxy_secret = f"svc-{uuid.uuid4().hex}"
+    monkeypatch.setattr(settings, "service_secret", proxy_secret)
+    reader_secret = f"reader-{uuid.uuid4().hex}"
+    next_secret = f"next-{uuid.uuid4().hex}"
+
+    reader = profiles.create_account("single-row-reader", reader_secret)
+    session_1, _ = profiles.create_session(reader["id"])
+    session_2, _ = profiles.create_session(reader["id"])
+    session_1_hash = hashlib.sha256(session_1.encode()).hexdigest()
+    admin_session, _ = profiles.create_session(identity_store["id"])
+
+    with TestClient(app) as client:
+        for _ in range(profiles.LOGIN_FAILURE_LIMIT):
+            resp = client.post(
+                "/auth/password/change",
+                json={"current_password": WRONG_PASSWORD, "new_password": next_secret},
+                headers={
+                    "x-bookward-service": proxy_secret,
+                    "x-bookward-client-ip": "[::ffff:203.0.113.44]:51234",
+                    "x-bookward-session": session_1,
+                },
+            )
+            assert resp.status_code == 401
+
+        with profiles.auth_connect() as con:
+            stored = con.execute(
+                "SELECT remote_address, session_bucket, succeeded FROM login_attempts "
+                "WHERE normalized_username='single-row-reader'"
+            ).fetchall()
+        assert len(stored) == 10
+        assert all(row["remote_address"] == "pwchange:203.0.113.44" for row in stored)
+        assert all(row["session_bucket"] == f"session:{session_1_hash}" for row in stored)
+
+        # Both session_1 (even from a new IP) and IP 203.0.113.44 (even on session_2) are rate-limited.
+        assert (
+            client.post(
+                "/auth/password/change",
+                json={"current_password": reader_secret, "new_password": next_secret},
+                headers={
+                    "x-bookward-service": proxy_secret,
+                    "x-bookward-client-ip": "198.51.100.200",
+                    "x-bookward-session": session_1,
+                },
+            ).status_code
+            == 429
+        )
+        assert (
+            client.post(
+                "/auth/password/change",
+                json={"current_password": reader_secret, "new_password": next_secret},
+                headers={
+                    "x-bookward-service": proxy_secret,
+                    "x-bookward-client-ip": "203.0.113.44",
+                    "x-bookward-session": session_2,
+                },
+            ).status_code
+            == 429
+        )
+
+        # /admin/accounts reports 1 locked source and 10 failed attempts instead of 2 / 20.
+        accounts = client.get(
+            "/admin/accounts",
+            headers={
+                "x-bookward-service": proxy_secret,
+                "x-bookward-session": admin_session,
+            },
+        ).json()["accounts"]
+        entry = next(item for item in accounts if item["id"] == reader["id"])
+        assert entry["locked_bucket_count"] == 1
+        assert entry["recent_failed_attempts"] == 10
+        assert entry["lockout_retry_after_seconds"] > 0
+
+    # Verify upgrade path on a pre-existing auth.sqlite3 without session_bucket column.
+    legacy_db = tmp_path / "upgrade_test.sqlite"
+    monkeypatch.setattr(settings, "db", str(legacy_db))
+    legacy_auth = profiles.auth_path()
+    with sqlite3.connect(legacy_auth) as con:
+        con.executescript(
+            """
+            CREATE TABLE auth_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE profiles (
+                id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','disabled')),
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                profile_id TEXT NOT NULL UNIQUE REFERENCES profiles(id) ON DELETE CASCADE,
+                username TEXT NOT NULL,
+                normalized_username TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('admin','user')),
+                password_hash TEXT,
+                status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','disabled')),
+                auth_version INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE oidc_identities (
+                id INTEGER PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                issuer TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                email TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(issuer, subject)
+            );
+            CREATE TABLE auth_sessions (
+                token_hash TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                auth_version INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                idle_expires_at TEXT NOT NULL,
+                absolute_expires_at TEXT NOT NULL,
+                revoked_at TEXT
+            );
+            CREATE TABLE auth_transactions (
+                state_hash TEXT PRIMARY KEY,
+                csrf_hash TEXT NOT NULL,
+                nonce TEXT NOT NULL,
+                code_verifier TEXT NOT NULL,
+                purpose TEXT NOT NULL CHECK(purpose IN ('login','link','enroll')),
+                account_id TEXT REFERENCES accounts(id) ON DELETE CASCADE,
+                session_hash TEXT,
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE login_attempts (
+                id INTEGER PRIMARY KEY,
+                normalized_username TEXT NOT NULL,
+                remote_address TEXT NOT NULL,
+                succeeded INTEGER NOT NULL CHECK(succeeded IN (0,1)),
+                attempted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO login_attempts(normalized_username, remote_address, succeeded, attempted_at)
+            VALUES ('legacy-user', 'session:deadbeef', 0, '2026-11-29T00:00:00+00:00');
+            """
+        )
+    profiles.initialize_auth()
+    with profiles.auth_connect() as con:
+        cols = {row[1] for row in con.execute("PRAGMA table_info(login_attempts)")}
+        assert "session_bucket" in cols
+        indexes = {
+            row[1]
+            for row in con.execute("PRAGMA index_list(login_attempts)")
+        }
+        assert "idx_login_attempts_session_lookup" in indexes
+        assert "idx_login_attempts_attempted_at" in indexes
+        upgraded = con.execute(
+            "SELECT session_bucket FROM login_attempts WHERE normalized_username='legacy-user'"
+        ).fetchone()
+        assert upgraded["session_bucket"] == "session:deadbeef"
+
+
+def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
+    identity_store, monkeypatch, capsys
+):
+    from afterword_engine import auth_admin
+
+    proxy_secret = f"svc-{uuid.uuid4().hex}"
+    monkeypatch.setattr(settings, "service_secret", proxy_secret)
+    reader_secret = f"reader-{uuid.uuid4().hex}"
+    next_secret = f"next-{uuid.uuid4().hex}"
+    reader = profiles.create_account("cli-unlock-reader", reader_secret)
+
+    with TestClient(app) as client:
+        # 1) Raw IPv6, ::ffff: IPv4-mapped, ip:port, /24 CIDR, and /48 CIDR login unlocks:
+        cases = [
+            ("2001:db8::42", "2001:0DB8:0000:0000:0000:0000:0000:0042"),
+            ("203.0.113.51", "::ffff:203.0.113.51"),
+            ("203.0.113.52", "203.0.113.52:54321"),
+            ("203.0.113.99", "203.0.113.0/24"),
+            ("2001:db8:abcd:1234::9", "2001:db8:abcd::/48"),
+        ]
+        for request_ip, cli_ip in cases:
+            headers = {
+                "x-bookward-service": proxy_secret,
+                "x-bookward-client-ip": request_ip,
+            }
+            for _ in range(profiles.LOGIN_FAILURE_LIMIT):
+                assert (
+                    client.post(
+                        "/auth/login",
+                        json={"username": "cli-unlock-reader", "password": WRONG_PASSWORD},
+                        headers=headers,
+                    ).status_code
+                    == 401
+                )
+            assert (
+                client.post(
+                    "/auth/login",
+                    json={"username": "cli-unlock-reader", "password": reader_secret},
+                    headers=headers,
+                ).status_code
+                == 429
+            )
+            capsys.readouterr()
+            auth_admin.main(["unlock", "cli-unlock-reader", "--ip", cli_ip])
+            out = capsys.readouterr().out
+            assert "Unlocked account cli-unlock-reader" in out
+            recovered = client.post(
+                "/auth/login",
+                json={"username": "cli-unlock-reader", "password": reader_secret},
+                headers=headers,
+            )
+            assert recovered.status_code == 200
+
+        # 2) Paired session_bucket + lockout_notice cleared when unlocking /account lockout by CIDR:
+        active_session, _ = profiles.create_session(reader["id"])
+        acct_headers = {
+            "x-bookward-service": proxy_secret,
+            "x-bookward-client-ip": "198.51.100.73",
+            "x-bookward-session": active_session,
+        }
+        for _ in range(profiles.LOGIN_FAILURE_LIMIT):
+            assert (
+                client.post(
+                    "/auth/account/reset-history",
+                    json={"current_password": WRONG_PASSWORD, "confirm": "RESET"},
+                    headers=acct_headers,
+                ).status_code
+                == 401
+            )
+        assert (
+            client.post(
+                "/auth/account/reset-history",
+                json={"current_password": reader_secret, "confirm": "RESET"},
+                headers=acct_headers,
+            ).status_code
+            == 429
+        )
+        auth_admin.main(["unlock", "cli-unlock-reader", "--ip", "198.51.100.0/24"])
+        assert (
+            client.post(
+                "/auth/account/reset-history",
+                json={"current_password": reader_secret, "confirm": "RESET"},
+                headers=acct_headers,
+            ).status_code
+            == 200
+        )
+
+        # 3) --sessions clears only session lockouts while leaving public login IP lockouts intact:
+        login_headers = {
+            "x-bookward-service": proxy_secret,
+            "x-bookward-client-ip": "198.51.100.88",
+        }
+        for _ in range(profiles.LOGIN_FAILURE_LIMIT):
+            assert (
+                client.post(
+                    "/auth/login",
+                    json={"username": "cli-unlock-reader", "password": WRONG_PASSWORD},
+                    headers=login_headers,
+                ).status_code
+                == 401
+            )
+            assert (
+                client.post(
+                    "/auth/account/reset-history",
+                    json={"current_password": WRONG_PASSWORD, "confirm": "RESET"},
+                    headers=acct_headers,
+                ).status_code
+                == 401
+            )
+        auth_admin.main(["unlock", "cli-unlock-reader", "--sessions"])
+        assert (
+            client.post(
+                "/auth/account/reset-history",
+                json={"current_password": reader_secret, "confirm": "RESET"},
+                headers=acct_headers,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/auth/login",
+                json={"username": "cli-unlock-reader", "password": reader_secret},
+                headers=login_headers,
+            ).status_code
+            == 429
+        )
+
+        # 4) Exit code 1 with shared-bucket guidance when 0 rows match and ENGINE_SERVICE_SECRET is unset:
+        monkeypatch.setattr(settings, "service_secret", "")
+        monkeypatch.delenv("ENGINE_SERVICE_SECRET", raising=False)
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as zero_match_exc:
+            auth_admin.main(["unlock", "cli-unlock-reader", "--ip", "203.0.113.250"])
+        assert zero_match_exc.value.code == 1
+        err_out = capsys.readouterr().err
+        assert "ENGINE_SERVICE_SECRET" in err_out
+        assert "peer IP bucket" in err_out
+
+        # 5) Exit code 2 on invalid --ip syntax or conflicting flags:
+        for bad_args in (
+            ["unlock", "cli-unlock-reader", "--ip", "not-an-ip"],
+            ["unlock", "cli-unlock-reader", "--ip", "203.0.113.0/16"],
+            ["unlock", "cli-unlock-reader", "--ip", "2001:db8::/64"],
+            ["unlock", "cli-unlock-reader", "--ip", "203.0.113.1:99999"],
+            ["unlock", "cli-unlock-reader", "--sessions", "--ip", "203.0.113.1"],
+        ):
+            with pytest.raises(SystemExit) as syntax_exc:
+                auth_admin.main(bad_args)
+            assert syntax_exc.value.code == 2
+
+
+def test_login_attempts_index_query_plan_row_cap_and_prune_auth_registry(identity_store):
+    now_dt = profiles.utc_now()
+    reader_secret = f"reader-{uuid.uuid4().hex}"
+    reader = profiles.create_account("retention-reader", reader_secret)
+
+    # 1) Verify EXPLAIN QUERY PLAN uses idx_login_attempts_attempted_at for DELETE.
+    with profiles.auth_connect() as con:
+        plan_rows = con.execute(
+            "EXPLAIN QUERY PLAN DELETE FROM login_attempts WHERE attempted_at<?",
+            (profiles.iso(now_dt - timedelta(days=1)),),
+        ).fetchall()
+    plan_text = " ".join(" ".join(str(col) for col in row) for row in plan_rows)
+    assert "idx_login_attempts_attempted_at" in plan_text
+
+    # 2) Seed > 10,000 recent login_attempts plus >24h rows and verify cap <= 10,000.
+    with profiles.auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        con.executemany(
+            "INSERT INTO login_attempts(normalized_username, remote_address, succeeded, attempted_at) "
+            "VALUES (?, ?, 0, ?)",
+            [
+                (
+                    f"bulk-{i % 50}",
+                    f"198.51.100.{(i % 200) + 1}",
+                    profiles.iso(now_dt - timedelta(seconds=10_200 - i)),
+                )
+                for i in range(10_050)
+            ]
+            + [
+                (
+                    "aged-user",
+                    "192.0.2.9",
+                    profiles.iso(now_dt - timedelta(days=2)),
+                )
+            ],
+        )
+        con.commit()
+
+    # Trigger authenticate_local and verify login_attempts stays <= 10,000 and aged-user is pruned.
+    profiles.authenticate_local("retention-reader", reader_secret, "203.0.113.60")
+    with profiles.auth_connect() as con:
+        count_after_auth = con.execute("SELECT COUNT(*) FROM login_attempts").fetchone()[0]
+        aged_remaining = con.execute(
+            "SELECT COUNT(*) FROM login_attempts WHERE normalized_username='aged-user'"
+        ).fetchone()[0]
+    assert count_after_auth == profiles.LOGIN_ATTEMPTS_MAX_ROWS
+    assert aged_remaining == 0
+
+    # 3) Seed sessions & API tokens across retention boundaries and test scheduled pruning.
+    active_session, _ = profiles.create_session(reader["id"])
+    recent_revoked_session, _ = profiles.create_session(reader["id"])
+    old_revoked_session, _ = profiles.create_session(reader["id"])
+    old_expired_session, _ = profiles.create_session(reader["id"])
+
+    active_token = profiles.create_profile_api_token(reader["profile_id"], "Active token")
+    recent_revoked_token = profiles.create_profile_api_token(reader["profile_id"], "Recent revoked")
+    old_revoked_token = profiles.create_profile_api_token(reader["profile_id"], "Old revoked")
+
+    with profiles.auth_connect() as con:
+        con.execute(
+            "UPDATE auth_sessions SET revoked_at=? WHERE token_hash=?",
+            (
+                profiles.iso(now_dt - timedelta(days=3)),
+                hashlib.sha256(recent_revoked_session.encode()).hexdigest(),
+            ),
+        )
+        con.execute(
+            "UPDATE auth_sessions SET revoked_at=? WHERE token_hash=?",
+            (
+                profiles.iso(now_dt - timedelta(days=8)),
+                hashlib.sha256(old_revoked_session.encode()).hexdigest(),
+            ),
+        )
+        con.execute(
+            "UPDATE auth_sessions SET idle_expires_at=? WHERE token_hash=?",
+            (
+                profiles.iso(now_dt - timedelta(days=9)),
+                hashlib.sha256(old_expired_session.encode()).hexdigest(),
+            ),
+        )
+        con.execute(
+            "UPDATE api_tokens SET revoked_at=? WHERE id=?",
+            (profiles.iso(now_dt - timedelta(days=5)), recent_revoked_token["id"]),
+        )
+        con.execute(
+            "UPDATE api_tokens SET revoked_at=? WHERE id=?",
+            (profiles.iso(now_dt - timedelta(days=31)), old_revoked_token["id"]),
+        )
+
+    # Take a snapshot BEFORE scheduled pruning so we can also test restore_auth_backup() pruning!
+    pre_prune_snapshot = backups.create_auth_backup()
+
+    # Run scheduled auth backup hook (prunes live auth.sqlite3 under _AUTH_BACKUP_LOCK).
+    backups._run_scheduled_auth_backup()
+
+    assert (profiles.auth_path().stat().st_mode & 0o777) == 0o600
+    with profiles.auth_connect() as con:
+        remaining_session_hashes = {
+            row["token_hash"]
+            for row in con.execute("SELECT token_hash FROM auth_sessions").fetchall()
+        }
+        remaining_token_ids = {
+            row["id"] for row in con.execute("SELECT id FROM api_tokens").fetchall()
+        }
+    assert hashlib.sha256(active_session.encode()).hexdigest() in remaining_session_hashes
+    assert hashlib.sha256(recent_revoked_session.encode()).hexdigest() in remaining_session_hashes
+    assert hashlib.sha256(old_revoked_session.encode()).hexdigest() not in remaining_session_hashes
+    assert hashlib.sha256(old_expired_session.encode()).hexdigest() not in remaining_session_hashes
+    assert active_token["id"] in remaining_token_ids
+    assert recent_revoked_token["id"] in remaining_token_ids
+    assert old_revoked_token["id"] not in remaining_token_ids
+
+    # 4) Restore pre-prune snapshot: purges ALL auth_sessions and >30d revoked api_tokens,
+    # while preserving <=30d (and newly-revoked) api_tokens so Settings still shows Revoked.
+    backups.restore_auth_backup(pre_prune_snapshot["id"])
+    assert (profiles.auth_path().stat().st_mode & 0o777) == 0o600
+    with profiles.auth_connect() as con:
+        restored_sessions = con.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0]
+        restored_tokens = {
+            row["id"]: row["revoked_at"]
+            for row in con.execute("SELECT id, revoked_at FROM api_tokens").fetchall()
+        }
+    assert restored_sessions == 0
+    assert active_token["id"] in restored_tokens
+    assert restored_tokens[active_token["id"]] is not None
+    assert recent_revoked_token["id"] in restored_tokens
+    assert restored_tokens[recent_revoked_token["id"]] is not None
+    assert old_revoked_token["id"] not in restored_tokens
+

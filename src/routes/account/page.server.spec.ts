@@ -660,4 +660,71 @@ describe('account page server', () => {
 			path: '/'
 		});
 	});
+
+	it('forwards Retry-After on HTTP 503 busy responses across account actions without clearing session cookie', async () => {
+		const busyMessage = 'Password verification is busy. Try again shortly.';
+		const currentCandidate = makeLongInput();
+		const nextCandidate = makeLongInput();
+
+		const pwHeaders = vi.fn();
+		const pwForm = new FormData();
+		pwForm.set('current_password', currentCandidate);
+		pwForm.set('new_password', nextCandidate);
+		engine.mockRejectedValueOnce(new EngineError(busyMessage, 503, 1));
+		const pwBusy = await actions.changePassword!({
+			request: new Request('https://bookward.test/account?/changePassword', {
+				method: 'POST',
+				body: pwForm
+			}),
+			cookies: { set: vi.fn() },
+			url: new URL('https://bookward.test/account'),
+			setHeaders: pwHeaders
+		} as never);
+		expect(pwHeaders).toHaveBeenCalledWith({ 'retry-after': '1' });
+		expect(pwBusy).toMatchObject({
+			status: 503,
+			data: { formId: 'changePassword', error: true, message: busyMessage }
+		});
+		assertNoPasswordEcho(pwBusy, currentCandidate, nextCandidate);
+
+		const resetHeaders = vi.fn();
+		const resetForm = new FormData();
+		resetForm.set('current_password', currentCandidate);
+		resetForm.set('confirm', 'RESET');
+		engine.mockRejectedValueOnce(new EngineError(busyMessage, 503, 1));
+		const resetBusy = await actions.resetHistory!({
+			request: new Request('https://bookward.test/account?/resetHistory', {
+				method: 'POST',
+				body: resetForm
+			}),
+			setHeaders: resetHeaders
+		} as never);
+		expect(resetHeaders).toHaveBeenCalledWith({ 'retry-after': '1' });
+		expect(resetBusy).toMatchObject({
+			status: 503,
+			data: { formId: 'resetHistory', error: true, message: busyMessage }
+		});
+
+		const deleteHeaders = vi.fn();
+		const deleteCookies = { delete: vi.fn() };
+		const deleteForm = new FormData();
+		deleteForm.set('current_password', currentCandidate);
+		deleteForm.set('confirm', 'DELETE');
+		engine.mockRejectedValueOnce(new EngineError(busyMessage, 503, 1));
+		const deleteBusy = await actions.deleteAccount!({
+			request: new Request('https://bookward.test/account?/deleteAccount', {
+				method: 'POST',
+				body: deleteForm
+			}),
+			cookies: deleteCookies,
+			url: new URL('https://bookward.test/account'),
+			setHeaders: deleteHeaders
+		} as never);
+		expect(deleteHeaders).toHaveBeenCalledWith({ 'retry-after': '1' });
+		expect(deleteCookies.delete).not.toHaveBeenCalled();
+		expect(deleteBusy).toMatchObject({
+			status: 503,
+			data: { formId: 'deleteAccount', error: true, message: busyMessage }
+		});
+	});
 });

@@ -260,27 +260,7 @@ def _principal(request):
     return account
 
 
-def _normalize_ip(value: str | None) -> str | None:
-    candidate = (value or "").strip()
-    if not candidate or len(candidate) > 80:
-        return None
-    if candidate.startswith("[") and "]" in candidate:
-        host_part, _, remainder = candidate[1:].partition("]")
-        if remainder and not (remainder.startswith(":") and remainder[1:].isdigit()):
-            return None
-        candidate = host_part
-    elif candidate.count(":") == 1:
-        host_part, port_part = candidate.split(":", 1)
-        if port_part.isdigit():
-            candidate = host_part
-    zone_stripped = candidate.split("%", 1)[0]
-    try:
-        parsed = ipaddress.ip_address(zone_stripped)
-    except ValueError:
-        return None
-    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
-        parsed = parsed.ipv4_mapped
-    return str(parsed)
+_normalize_ip = identity_store._normalize_ip
 
 
 def _verified_client_ip(request: Request, *, service_authenticated: bool = False) -> str:
@@ -329,8 +309,10 @@ def _require_recent_authentication(
         raise HTTPException(401, message)
 
 
-def _verify_account_confirmation(account: dict, current_password: str, request: Request) -> None:
-    methods = identity_store.auth_methods(account["id"])
+async def _verify_account_confirmation(
+    account: dict, current_password: str, request: Request
+) -> None:
+    methods = await asyncio.to_thread(identity_store.auth_methods, account["id"])
     local_username = bool(
         methods.get(
             "has_local_username",
@@ -345,7 +327,7 @@ def _verify_account_confirmation(account: dict, current_password: str, request: 
             (request.headers.get("x-bookward-session") or "").encode()
         ).hexdigest()
         try:
-            verified = identity_store.authenticate_local(
+            verified = await identity_store.authenticate_local_async(
                 account["username"],
                 current_password,
                 f"session:{session_hash}",
@@ -380,6 +362,8 @@ def _mark_private_no_store(response: Response) -> None:
             if required not in folded:
                 directives.append(required)
         response.headers["cache-control"] = ", ".join(directives)
+    elif response.headers.get("cache-control", "").strip().casefold() == "no-store":
+        response.headers["cache-control"] = "no-store"
     else:
         response.headers["cache-control"] = "private, no-store"
 
@@ -1347,6 +1331,20 @@ async def handle_restore_epoch_error(_request: Request, _exc: RestoreEpochError)
     )
 
 
+@app.exception_handler(identity_store.PasswordHasherBusyError)
+async def handle_password_hasher_busy_error(
+    _request: Request, exc: identity_store.PasswordHasherBusyError
+):
+    return JSONResponse(
+        {"detail": str(exc)},
+        status_code=503,
+        headers={
+            "Cache-Control": "no-store",
+            "Retry-After": str(exc.retry_after_seconds),
+        },
+    )
+
+
 app.add_middleware(
     CORSMiddleware,
     # The web app's public proxy owns cross-origin access. Keep the engine's
@@ -1582,9 +1580,9 @@ def auth_config():
 
 
 @app.post("/auth/login")
-def local_login(payload: LocalLoginIn, request: Request):
+async def local_login(payload: LocalLoginIn, request: Request):
     try:
-        account = identity_store.authenticate_local(
+        account = await identity_store.authenticate_local_async(
             payload.username,
             payload.password,
             _request_client_ip(request),
@@ -1597,16 +1595,16 @@ def local_login(payload: LocalLoginIn, request: Request):
         ) from exc
     if not account:
         raise HTTPException(401, "Username or password is incorrect")
-    raw, account = identity_store.create_session(account["id"])
+    raw, account = await asyncio.to_thread(identity_store.create_session, account["id"])
     return {"session_token": raw, "max_age": identity_store.SESSION_IDLE_HOURS * 3600, "account": account}
 
 
 @app.post("/auth/setup")
-def initial_admin_setup(payload: InitialAdminIn):
+async def initial_admin_setup(payload: InitialAdminIn):
     try:
-        account = identity_store.create_first_admin(payload.username, payload.password)
-        _ensure_profile_database("legacy")
-        raw, account = identity_store.create_session(account["id"])
+        account = await identity_store.create_first_admin_async(payload.username, payload.password)
+        await asyncio.to_thread(_ensure_profile_database, "legacy")
+        raw, account = await asyncio.to_thread(identity_store.create_session, account["id"])
         return {"session_token": raw, "max_age": identity_store.SESSION_IDLE_HOURS * 3600, "account": account}
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
@@ -1638,16 +1636,16 @@ def auth_logout(request: Request):
 
 
 @app.post("/auth/password/change")
-def change_password(payload: PasswordChangeIn, request: Request):
+async def change_password(payload: PasswordChangeIn, request: Request):
     account = _principal(request)
-    methods = identity_store.auth_methods(account["id"])
+    methods = await asyncio.to_thread(identity_store.auth_methods, account["id"])
     local_username = bool(methods["has_local_username"])
     if methods["password_enabled"] and local_username:
         session_hash = account.get("session_token_hash") or hashlib.sha256(
             (request.headers.get("x-bookward-session") or "").encode()
         ).hexdigest()
         try:
-            verified = identity_store.authenticate_local(
+            verified = await identity_store.authenticate_local_async(
                 account["username"],
                 payload.current_password,
                 f"session:{session_hash}",
@@ -1665,14 +1663,14 @@ def change_password(payload: PasswordChangeIn, request: Request):
     else:
         _require_enrollment_verification(account)
     try:
-        identity_store.update_password(account["id"], payload.new_password, payload.username)
+        await identity_store.update_password_async(account["id"], payload.new_password, payload.username)
     except sqlite3.IntegrityError as exc:
         raise HTTPException(409, "That username is already in use") from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
-    raw, updated = identity_store.create_session(account["id"])
+    raw, updated = await asyncio.to_thread(identity_store.create_session, account["id"])
     return {
         "changed": True,
         "session_token": raw,
@@ -1704,34 +1702,36 @@ def auth_unlink_identity(identity_id: int, request: Request):
 
 
 @app.post("/auth/account/reset-history")
-def auth_reset_history(
+async def auth_reset_history(
     request: Request,
     payload: HistoryResetIn | None = Body(default=None),
 ):
     account = _principal(request)
     if payload is None or payload.confirm != "RESET":
         raise HTTPException(400, "Type RESET to confirm resetting your reading history")
-    _verify_account_confirmation(account, payload.current_password, request)
-    if has_restore_journal(account["profile_id"]):
+    await _verify_account_confirmation(account, payload.current_password, request)
+    if await asyncio.to_thread(has_restore_journal, account["profile_id"]):
         try:
-            _recover_profile_for_request(account["profile_id"])
+            await asyncio.to_thread(_recover_profile_for_request, account["profile_id"])
         except Exception as exc:
             raise HTTPException(503, RESTORE_FENCE_DETAIL) from exc
-    return reset_profile_history(account["profile_id"])
+    return await asyncio.to_thread(reset_profile_history, account["profile_id"])
 
 
 @app.delete("/auth/account")
-def auth_delete_account(
+async def auth_delete_account(
     request: Request,
     payload: AccountDeleteIn | None = Body(default=None),
 ):
     account = _principal(request)
     if payload is None or payload.confirm != "DELETE":
         raise HTTPException(400, "Type DELETE to confirm deleting your account")
-    _verify_account_confirmation(account, payload.current_password, request)
+    await _verify_account_confirmation(account, payload.current_password, request)
     try:
-        return identity_store.delete_account(
-            account["id"], actor_account_id=account["id"]
+        return await asyncio.to_thread(
+            identity_store.delete_account,
+            account["id"],
+            actor_account_id=account["id"],
         )
     except PermissionError as exc:
         raise HTTPException(401, str(exc)) from exc
@@ -1753,10 +1753,10 @@ def admin_accounts(request: Request):
 
 
 @app.post("/admin/accounts")
-def admin_create_account(payload: AccountCreateIn, request: Request):
+async def admin_create_account(payload: AccountCreateIn, request: Request):
     _require_admin(request)
     try:
-        account = identity_store.create_account(
+        account = await identity_store.create_account_async(
             payload.username, payload.password, payload.display_name, payload.role
         )
     except sqlite3.IntegrityError as exc:
@@ -1764,9 +1764,9 @@ def admin_create_account(payload: AccountCreateIn, request: Request):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     try:
-        _ensure_profile_database(account["profile_id"])
+        await asyncio.to_thread(_ensure_profile_database, account["profile_id"])
     except Exception as exc:
-        identity_store.set_account_status(account["id"], "disabled")
+        await asyncio.to_thread(identity_store.set_account_status, account["id"], "disabled")
         LOGGER.exception("Could not initialize profile database for account %s", account["id"])
         raise HTTPException(500, "The account was created but its profile could not be initialized") from exc
     return {
@@ -1776,12 +1776,12 @@ def admin_create_account(payload: AccountCreateIn, request: Request):
 
 
 @app.post("/admin/accounts/{account_id}/password")
-def admin_reset_password(account_id: str, payload: AccountPasswordIn, request: Request):
+async def admin_reset_password(account_id: str, payload: AccountPasswordIn, request: Request):
     admin = _require_admin(request)
     if admin["id"] == account_id:
         raise HTTPException(400, "Use Account settings to change your own password")
     try:
-        identity_store.reset_password(account_id, payload.password)
+        await identity_store.reset_password_async(account_id, payload.password)
     except (ValueError, LookupError) as exc:
         raise HTTPException(400 if isinstance(exc, ValueError) else 404, str(exc)) from exc
     return {"changed": True, "account_id": account_id}
@@ -1828,19 +1828,20 @@ def admin_set_account_status(account_id: str, payload: dict, request: Request):
 
 
 @app.delete("/admin/accounts/{account_id}")
-def admin_delete_account(
+async def admin_delete_account(
     account_id: str,
     request: Request,
     payload: AdminAccountDeleteIn | None = Body(default=None),
 ):
     admin = _require_admin(request)
-    target = identity_store.account_by_id(account_id)
+    target = await asyncio.to_thread(identity_store.account_by_id, account_id)
     if not target:
         raise HTTPException(404, "Account not found")
     if target["role"] == "admin":
+        all_accounts = await asyncio.to_thread(identity_store.accounts_list)
         remaining_active_admins = [
             item
-            for item in identity_store.accounts_list()
+            for item in all_accounts
             if item["role"] == "admin" and item["status"] == "active" and item["id"] != account_id
         ]
         if not remaining_active_admins:
@@ -1869,9 +1870,10 @@ def admin_delete_account(
         raise HTTPException(
             400, f"Type {expected_confirm} to confirm deleting this account"
         )
-    _verify_account_confirmation(admin, payload.current_password, request)
+    await _verify_account_confirmation(admin, payload.current_password, request)
     try:
-        return identity_store.delete_account(
+        return await asyncio.to_thread(
+            identity_store.delete_account,
             account_id,
             actor_account_id=admin["id"],
             require_active_admin_actor=True,

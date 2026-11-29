@@ -100,6 +100,9 @@ export const actions: Actions = {
 					values: { username: cleanUsername }
 				});
 			}
+			if (error instanceof EngineError && error.retryAfterSeconds !== undefined) {
+				setHeaders?.({ 'retry-after': String(error.retryAfterSeconds) });
+			}
 			return formFail(
 				error instanceof EngineError ? error.status : 503,
 				'login',
@@ -111,7 +114,7 @@ export const actions: Actions = {
 		cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
 		throw redirect(303, safeNext(form.get('next')));
 	},
-	setup: async ({ request, cookies, url }) => {
+	setup: async ({ request, cookies, url, setHeaders }) => {
 		const form = await request.formData();
 		const username = String(form.get('username') || '');
 		const cleanUsername = username.trim();
@@ -141,6 +144,9 @@ export const actions: Actions = {
 				body: JSON.stringify({ username, password })
 			});
 		} catch (error) {
+			if (error instanceof EngineError && error.retryAfterSeconds !== undefined) {
+				setHeaders?.({ 'retry-after': String(error.retryAfterSeconds) });
+			}
 			const status = error instanceof EngineError ? error.status : 503;
 			const msg = error instanceof Error ? error.message : 'Account setup is unavailable.';
 			const mappedFieldErrors: Record<string, string> =

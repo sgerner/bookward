@@ -167,6 +167,9 @@ export const actions: Actions = {
 					...(!hasLocalUsername ? { values: { username } } : {})
 				});
 			}
+			if (error instanceof EngineError && error.retryAfterSeconds !== undefined) {
+				setHeaders?.({ 'retry-after': String(error.retryAfterSeconds) });
+			}
 			const status = error instanceof EngineError ? error.status : 503;
 			const msg = error instanceof Error ? error.message : 'Password could not be updated.';
 			const mappedFieldErrors: Record<string, string> = /current password/i.test(msg)
@@ -184,7 +187,7 @@ export const actions: Actions = {
 			});
 		}
 	},
-	unlink: async ({ request }) => {
+	unlink: async ({ request, setHeaders }) => {
 		const form = await request.formData();
 		const id = Number(form.get('id'));
 		if (!Number.isSafeInteger(id) || id <= 0) {
@@ -194,6 +197,9 @@ export const actions: Actions = {
 			await engine(`/auth/identities/${id}`, { method: 'DELETE' });
 			return { formId: 'unlink', message: 'SSO login disconnected.' };
 		} catch (error) {
+			if (error instanceof EngineError && error.retryAfterSeconds !== undefined) {
+				setHeaders?.({ 'retry-after': String(error.retryAfterSeconds) });
+			}
 			return fail(error instanceof EngineError ? error.status : 503, {
 				formId: 'unlink',
 				message: error instanceof Error ? error.message : 'Login method could not be removed.'
@@ -243,6 +249,9 @@ export const actions: Actions = {
 					rateLimited: true as const,
 					retryAfterSeconds
 				});
+			}
+			if (error instanceof EngineError && error.retryAfterSeconds !== undefined) {
+				setHeaders?.({ 'retry-after': String(error.retryAfterSeconds) });
 			}
 			const status = error instanceof EngineError ? error.status : 503;
 			const msg =
@@ -299,8 +308,15 @@ export const actions: Actions = {
 					retryAfterSeconds
 				});
 			}
+			if (error instanceof EngineError && error.retryAfterSeconds !== undefined) {
+				setHeaders?.({ 'retry-after': String(error.retryAfterSeconds) });
+			}
 			const status = error instanceof EngineError ? error.status : 503;
-			if (error instanceof EngineError && error.status === 503) {
+			if (
+				error instanceof EngineError &&
+				error.status === 503 &&
+				error.retryAfterSeconds === undefined
+			) {
 				cookies.delete(SESSION_COOKIE, sessionCookieDeleteOptions(url));
 			}
 			const msg = error instanceof Error ? error.message : 'Account could not be deleted.';
