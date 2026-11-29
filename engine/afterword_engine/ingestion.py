@@ -1226,8 +1226,12 @@ def _select_read_work_identity_batch(
 ) -> tuple[list[tuple[float, dict]], int]:
     reads = rows("SELECT * FROM reads ORDER BY id")
     candidates = rows(
-        "SELECT c.*,q.work_id quality_work_id,q.provider quality_provider,"
-        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10 "
+        "SELECT c.*,q.openlibrary_work_id quality_openlibrary_work_id,"
+        "q.work_id quality_work_id,q.provider quality_provider,"
+        "q.provider_id AS quality_provider_id,"
+        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
+        "COALESCE(q.isbn_verified,0) quality_isbn_verified,"
+        "q.quality_status quality_status,q.audit_version quality_audit_version "
         "FROM candidates c JOIN candidate_quality q ON q.candidate_id=c.id "
         "JOIN sources s ON s.id=c.source_id "
         "WHERE c.status IN ('new','recommended') "
@@ -2532,13 +2536,41 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
             cleared_suppressed_keys.update(row_keys)
 
     if cleared_suppressed_keys:
+        available_quality_cols = {
+            str(col[1])
+            for col in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
+        }
+        ol_expr = (
+            "q.openlibrary_work_id"
+            if "openlibrary_work_id" in available_quality_cols
+            else "''"
+        )
+        provider_id_expr = (
+            "q.provider_id"
+            if "provider_id" in available_quality_cols
+            else "''"
+        )
+        verified_expr = (
+            "COALESCE(q.isbn_verified, 0)"
+            if "isbn_verified" in available_quality_cols
+            else "0"
+        )
+        version_expr = (
+            "q.audit_version"
+            if "audit_version" in available_quality_cols
+            else "''"
+        )
         hidden_candidates = [
             dict(crow)
             for crow in con.execute(
-                "SELECT c.id, c.title, c.author, c.source_url, "
+                f"SELECT c.id, c.title, c.author, c.source_url, c.isbn13, c.isbn10, "
+                f"{ol_expr} AS quality_openlibrary_work_id, "
                 "q.work_id AS quality_work_id, q.provider AS quality_provider, "
-                "q.provider_id AS quality_provider_id, "
-                "q.isbn13 AS quality_isbn13, q.isbn10 AS quality_isbn10 "
+                f"{provider_id_expr} AS quality_provider_id, "
+                "q.isbn13 AS quality_isbn13, q.isbn10 AS quality_isbn10, "
+                f"{verified_expr} AS quality_isbn_verified, "
+                "q.quality_status AS quality_status, "
+                f"{version_expr} AS quality_audit_version "
                 "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                 "WHERE c.status='hidden'"
             ).fetchall()

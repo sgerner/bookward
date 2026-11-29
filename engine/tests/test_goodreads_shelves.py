@@ -1470,12 +1470,12 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
     ]
 
 
-def test_migration_33_preserves_sources_custom_columns_and_supports_storygraph_dnf(
+def test_migration_34_preserves_sources_custom_columns_and_supports_storygraph_dnf(
     tmp_path: Path, monkeypatch
 ) -> None:
-    from afterword_engine.database import MIGRATIONS, connect
+    from afterword_engine.database import MIGRATIONS, _execute_migration_script, connect
 
-    db_path = tmp_path / "migration_33.db"
+    db_path = tmp_path / "migration_34.db"
     monkeypatch.setattr(settings, "db", str(db_path))
 
     con = sqlite3.connect(db_path)
@@ -1484,35 +1484,17 @@ def test_migration_33_preserves_sources_custom_columns_and_supports_storygraph_d
             "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
         for version, sql in MIGRATIONS:
-            if version >= 33:
+            if version >= 34:
                 break
-            if version == 32:
-                # Simulate v32 table before v33 (without storygraph_csv or did-not-finish)
-                con.executescript(
-                    """
-                    DROP TABLE IF EXISTS goodreads_shelf_items;
-                    CREATE TABLE goodreads_shelf_items (
-                        id INTEGER PRIMARY KEY,
-                        shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading')),
-                        source TEXT NOT NULL DEFAULT 'goodreads_csv'
-                            CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'legacy')),
-                        title TEXT NOT NULL,
-                        author TEXT NOT NULL,
-                        additional_authors TEXT NOT NULL DEFAULT '',
-                        isbn TEXT,
-                        openlibrary_work_id TEXT,
-                        added_at TEXT,
-                        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                        custom_note TEXT NOT NULL DEFAULT 'keep-me',
-                        UNIQUE(source, title, author)
-                    );
-                    CREATE INDEX idx_custom_shelf_note ON goodreads_shelf_items(custom_note);
-                    """
-                )
-            else:
-                con.executescript(sql)
+            _execute_migration_script(con, sql)
             con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
 
+        con.execute(
+            "ALTER TABLE goodreads_shelf_items ADD COLUMN custom_note TEXT NOT NULL DEFAULT 'keep-me'"
+        )
+        con.execute(
+            "CREATE INDEX idx_custom_shelf_note ON goodreads_shelf_items(custom_note)"
+        )
         con.execute(
             "INSERT INTO goodreads_shelf_items(shelf, source, title, author, custom_note) "
             "VALUES('to-read', 'goodreads_csv', 'GR CSV Book', 'Author A', 'csv-note')"
@@ -1525,13 +1507,22 @@ def test_migration_33_preserves_sources_custom_columns_and_supports_storygraph_d
             "INSERT INTO goodreads_shelf_items(shelf, source, title, author, custom_note) "
             "VALUES('to-read', 'legacy', 'Legacy Book', 'Author C', 'legacy-note')"
         )
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+                "VALUES('did-not-finish', 'storygraph_csv', 'DNF Book', 'Author D')"
+            )
         con.commit()
     finally:
         con.close()
 
     initialize(seed_demo=False)
+    initialize(seed_demo=False)
 
     with connect() as con:
+        applied_34 = con.execute(
+            "SELECT version FROM schema_migrations WHERE version = 34"
+        ).fetchone()
         preserved = [
             tuple(r)
             for r in con.execute(
@@ -1547,6 +1538,7 @@ def test_migration_33_preserves_sources_custom_columns_and_supports_storygraph_d
         )
         con.commit()
 
+    assert applied_34 is not None and applied_34[0] == 34
     assert preserved == [
         ("goodreads_csv", "to-read", "GR CSV Book", "csv-note"),
         ("goodreads_rss", "currently-reading", "GR RSS Book", "rss-note"),
@@ -1645,6 +1637,36 @@ def test_storygraph_and_goodreads_shelves_coexist_with_provider_reasons_dnf_supp
     assert cand_rows[206][0] == "new"
     assert replay["matches_archived"] is True
 
+    # Seed hidden candidates testing PR #301 decoupled openlibrary_work_id & unverified v6 ISBNs:
+    # - 207 matches Abandoned DNF Book's work ID via decoupled quality_openlibrary_work_id -> unhidden to 'new'
+    # - 208 has an unverified v6 work-bag ISBN colliding with Abandoned DNF Book -> stays 'hidden'
+    with transaction() as con:
+        src_id = con.execute("SELECT id FROM sources LIMIT 1").fetchone()[0]
+        con.execute(
+            "UPDATE goodreads_shelf_items SET openlibrary_work_id='/works/OL904W', isbn='9780307474278' "
+            "WHERE source='storygraph_csv' AND title='Abandoned DNF Book'"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, title, author, description, genres, status, source_id, normalized_key) "
+            "VALUES(207, 'Translated DNF Edition', 'Different Credit', 'Desc', '[\"Fiction\"]', 'hidden', ?, 'dnf-ol-207')",
+            (src_id,),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', provider='google_books', "
+            "work_id='gb-vol-207', openlibrary_work_id='/works/OL904W', isbn_verified=0, "
+            "audit_version='candidate-quality-v6' WHERE candidate_id=207"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, title, author, description, genres, status, source_id, normalized_key) "
+            "VALUES(208, 'Unrelated Box Set', 'Other Writer', 'Desc', '[\"Fiction\"]', 'hidden', ?, 'unrelated-208')",
+            (src_id,),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', provider='openlibrary', "
+            "work_id='/works/OL999W', openlibrary_work_id='/works/OL999W', isbn13='9780307474278', "
+            "isbn_verified=0, audit_version='candidate-quality-v6' WHERE candidate_id=208"
+        )
+
     # Re-importing StoryGraph CSV preserves Goodreads shelves while updating StoryGraph shelves.
     storygraph_csv_2 = (
         "Title,Authors,Read Status,Date Added\n"
@@ -1658,10 +1680,22 @@ def test_storygraph_and_goodreads_shelves_coexist_with_provider_reasons_dnf_supp
                 "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source, title"
             ).fetchall()
         ]
+        statuses_after = {
+            r["id"]: r["status"]
+            for r in con.execute(
+                "SELECT id, status FROM candidates WHERE id IN (204, 205, 207, 208)"
+            ).fetchall()
+        }
     assert shelves_after == [
         ("goodreads_csv", "to-read", "Goodreads Only Book"),
         ("goodreads_csv", "to-read", "Shared Shelf Book"),
         ("storygraph_csv", "to-read", "StoryGraph Only Book"),
     ]
+    assert statuses_after == {
+        204: "new",
+        205: "new",
+        207: "new",
+        208: "hidden",
+    }
 
 
