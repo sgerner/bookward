@@ -508,6 +508,7 @@ def test_run_purge_keeps_vectors_still_used_by_scoring_batch(database):
     shared_vector = np.asarray([0.7, 0.4, 0.2], dtype=np.float32)
     with transaction() as con:
         other_id = _candidate(con, "Independent Served Book", "I. Author")
+        con.execute("UPDATE candidates SET status='recommended' WHERE id=?", (other_id,))
         other = _served_candidate(con, other_id)
         _store_vector(con, "candidate", other_id, other, shared_vector)
         evidence = build_decision_evidence(

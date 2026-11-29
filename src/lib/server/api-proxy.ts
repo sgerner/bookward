@@ -19,7 +19,6 @@ function corsHeaders(request: Request, methods = nestedApiMethods) {
   const headers = new Headers({
     "access-control-allow-headers": "Accept, Authorization, Content-Type, Idempotency-Key, X-API-Key",
     "access-control-allow-methods": methods,
-    "access-control-expose-headers": "X-Bookward-Has-More, X-Bookward-Recommendation-Run",
     "access-control-max-age": "86400",
   });
   headers.set("access-control-allow-origin", origin || "*");
@@ -155,6 +154,15 @@ export async function proxyApi(event: RequestEvent) {
   ]) {
     const value = upstream.headers.get(name);
     if (value) responseHeaders.set(name, value);
+  }
+  const exposedHeaders = [
+    responseHeaders.has("x-bookward-has-more") ? "X-Bookward-Has-More" : null,
+    responseHeaders.has("x-bookward-recommendation-run")
+      ? "X-Bookward-Recommendation-Run"
+      : null,
+  ].filter(Boolean);
+  if (exposedHeaders.length > 0) {
+    responseHeaders.set("access-control-expose-headers", exposedHeaders.join(", "));
   }
   return new Response(upstream.body, {
     status: upstream.status,

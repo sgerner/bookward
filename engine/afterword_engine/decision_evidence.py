@@ -1356,8 +1356,29 @@ def _candidate_snapshot_json(item: Mapping[str, Any]) -> tuple[str, str]:
 
 
 _NON_DISCOVERY_EXPOSURE_STATUSES = frozenset(
-    {"saved", "imported", "rejected", "maybe_later", "read"}
+    {
+        "new",
+        "saved",
+        "imported",
+        "rejected",
+        "maybe_later",
+        "decisions",
+        "excluded",
+        "read",
+    }
 )
+
+
+def _is_discovery_exposure_item(item: Mapping[str, Any]) -> bool:
+    raw_status = item.get("status")
+    if raw_status is None:
+        return True
+    if not isinstance(raw_status, str):
+        return False
+    cleaned = raw_status.strip()
+    if cleaned in _NON_DISCOVERY_EXPOSURE_STATUSES:
+        return False
+    return cleaned in {"", "recommended"}
 
 
 def archive_served_exposures(
@@ -1370,15 +1391,13 @@ def archive_served_exposures(
 ) -> int:
     """Copy actual returned slots into the cleanup-independent evidence tables."""
 
-    items = [
-        item
-        for item in recommendations
-        if item.get("status") not in _NON_DISCOVERY_EXPOSURE_STATUSES
-    ]
+    if isinstance(offset, bool) or int(offset) < 0:
+        raise ValueError("Recommendation offset must be a non-negative integer")
+    items = [item for item in recommendations if _is_discovery_exposure_item(item)]
     if len(items) > MAX_EXPOSURES_PER_RUN:
         LOGGER.warning("Recommendation evidence exposure cap exceeded")
         return 0
-    start_rank = max(0, int(offset)) + 1
+    start_rank = int(offset) + 1
     archived = 0
     for rank, item in enumerate(items, start_rank):
         try:

@@ -830,22 +830,90 @@ def _read_json_or_sqlite(path: Path) -> dict[str, Any]:
         def fetch(table: str) -> list[dict[str, Any]]:
             return [dict(row) for row in con.execute(f"SELECT * FROM {table}")] if table in tables else []
         return {table: fetch(table) for table in (
-            "recommendation_runs", "recommendation_impressions", "recommendation_outcomes",
+            "recommendation_runs",
+            "recommendation_impressions",
+            "recommendation_outcomes",
+            "recommendation_evidence_exposures",
         )}
 
 
+_DISCOVERY_RUN_STATUSES = frozenset({"", "recommended", "all"})
+
+
+def _is_discovery_exposure_snapshot(raw_snapshot: Any) -> bool:
+    if raw_snapshot is None or raw_snapshot == "":
+        return True
+    if isinstance(raw_snapshot, str):
+        try:
+            snapshot = json.loads(raw_snapshot)
+        except (TypeError, ValueError):
+            return True
+    elif isinstance(raw_snapshot, Mapping):
+        snapshot = raw_snapshot
+    else:
+        return True
+    if not isinstance(snapshot, Mapping):
+        return True
+    status = snapshot.get("status")
+    if status is None:
+        return True
+    return isinstance(status, str) and status.strip() in {"", "recommended"}
+
+
+def _is_discovery_run(run: Mapping[str, Any]) -> bool:
+    direct_status = run.get("status")
+    if direct_status is not None and (
+        not isinstance(direct_status, str)
+        or direct_status.strip() not in _DISCOVERY_RUN_STATUSES
+    ):
+        return False
+    raw_metadata = run.get("metadata")
+    if raw_metadata is None or raw_metadata == "":
+        return True
+    if isinstance(raw_metadata, str):
+        try:
+            metadata = json.loads(raw_metadata)
+        except (TypeError, ValueError):
+            return False
+    elif isinstance(raw_metadata, Mapping):
+        metadata = raw_metadata
+    else:
+        return False
+    if not isinstance(metadata, Mapping):
+        return False
+    status = metadata.get("status")
+    if status is None:
+        return True
+    return isinstance(status, str) and status.strip() in _DISCOVERY_RUN_STATUSES
+
+
 def load_rows(source: str | Path | Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Load joined recommendation impressions and observed outcomes."""
+    """Load joined discovery recommendation impressions and observed outcomes."""
 
     data = dict(source) if isinstance(source, Mapping) else _read_json_or_sqlite(Path(source))
     runs = {str(row["id"]): row for row in data.get("recommendation_runs", [])}
+    excluded_run_ids = {
+        run_id for run_id, row in runs.items() if not _is_discovery_run(row)
+    }
+    excluded_exposures = {
+        (str(row.get("run_id")), str(row.get("candidate_id")))
+        for row in data.get("recommendation_evidence_exposures", [])
+        if not _is_discovery_exposure_snapshot(row.get("candidate_snapshot_json"))
+    }
     impressions = data.get("recommendation_impressions", [])
     outcomes_by_impression: dict[Any, list[Mapping[str, Any]]] = defaultdict(list)
     for outcome in data.get("recommendation_outcomes", []):
         outcomes_by_impression[outcome.get("impression_id")].append(outcome)
     values: list[dict[str, Any]] = []
     for impression in impressions:
-        run = runs.get(str(impression.get("run_id")), {})
+        run_key = str(impression.get("run_id"))
+        if run_key in excluded_run_ids:
+            continue
+        if (run_key, str(impression.get("candidate_id"))) in excluded_exposures:
+            continue
+        if not _is_discovery_exposure_snapshot(impression.get("candidate_snapshot_json")):
+            continue
+        run = runs.get(run_key, {})
         candidates = outcomes_by_impression.get(impression.get("id"), [])
         outcome = _select_primary_outcome(candidates)
         raw_confidence = outcome.get("confidence") if outcome is not None else None

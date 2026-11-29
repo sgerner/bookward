@@ -982,8 +982,8 @@ def test_goodreads_import_runs_read_attribution(database):
     with transaction() as con:
         source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
         con.execute(
-            "INSERT INTO candidates(title,author,source_id,normalized_key) VALUES(?,?,?,?)",
-            ("Imported later", "A Reader", source_id, "imported later a reader"),
+            "INSERT INTO candidates(title,author,status,source_id,normalized_key) VALUES(?,?,?,?,?)",
+            ("Imported later", "A Reader", "recommended", source_id, "imported later a reader"),
         )
         candidate_id = con.execute("SELECT id FROM candidates WHERE title='Imported later'").fetchone()[0]
     recommendations, run_id = tracked_recommendations()
@@ -2419,8 +2419,8 @@ def test_storygraph_csv_import_attributes_dated_fractional_rating_outcomes(datab
     with transaction() as con:
         source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
         con.execute(
-            "INSERT INTO candidates(title,author,source_id,normalized_key) VALUES(?,?,?,?)",
-            ("StoryGraph Pick", "Primary Writer", source_id, "storygraph pick primary writer"),
+            "INSERT INTO candidates(title,author,status,source_id,normalized_key) VALUES(?,?,?,?,?)",
+            ("StoryGraph Pick", "Primary Writer", "recommended", source_id, "storygraph pick primary writer"),
         )
         candidate_id = con.execute(
             "SELECT id FROM candidates WHERE title='StoryGraph Pick'"
@@ -2614,3 +2614,455 @@ def test_overview_scopes_impressions_to_discover_and_read_attribution_prefers_di
         "label": 1.0,
         "label_kind": "rating_positive",
     }
+
+
+def test_mixed_pages_exclude_new_and_non_discovery_items_from_impressions_exposures_and_run_ids(
+    database,
+):
+    from afterword_engine.decision_evidence import archive_served_exposures
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM recommendation_runs")
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM reads")
+
+        recommended_ids: list[int] = []
+        for idx in range(1, 11):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    f"Mixed Discover {idx:02d}",
+                    f"Discover Author {idx:02d}",
+                    float(100 - idx),
+                    "recommended",
+                    source_id,
+                    f"mixed-discover-{idx:02d}",
+                ),
+            ).lastrowid
+            recommended_ids.append(int(cid))
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score) "
+                "VALUES(?, 'accepted', 0.95)",
+                (cid,),
+            )
+
+        non_discovery_specs = [
+            ("Mixed Saved One", "Saved Author 1", 99.5, "saved"),
+            ("Mixed Saved Two", "Saved Author 2", 85.0, "saved"),
+            ("Mixed Imported One", "Imported Author 1", 98.5, "imported"),
+            ("Mixed Imported Two", "Imported Author 2", 84.0, "imported"),
+            ("Mixed Unscored New One", "New Author 1", 97.5, "new"),
+            ("Mixed Unscored New Two", "New Author 2", 83.0, "new"),
+        ]
+        non_discovery_ids: dict[str, list[int]] = {"saved": [], "imported": [], "new": []}
+        for idx, (title, author, score, status) in enumerate(non_discovery_specs, start=1):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,?,?,?)",
+                (title, author, score, status, source_id, f"mixed-non-disc-{idx:02d}"),
+            ).lastrowid
+            non_discovery_ids[status].append(int(cid))
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score) "
+                "VALUES(?, 'accepted', 0.95)",
+                (cid,),
+            )
+
+    headers = authenticated_headers()
+    with TestClient(app, headers=headers) as client:
+        # Page 1 (unqualified mixed status, offset=0, limit=8): 8 recommended items out of 16 total visible rows.
+        page_one = client.get("/api/recommendations", params={"limit": 8, "offset": 0})
+        assert page_one.status_code == 200
+        assert page_one.headers.get("X-Bookward-Has-More") == "true"
+        run_one = page_one.headers.get("X-Bookward-Recommendation-Run")
+        assert run_one
+        items_one = page_one.json()
+        assert len(items_one) == 8
+        assert all(item["status"] == "recommended" for item in items_one)
+        assert all(item["recommendation_run_id"] == run_one for item in items_one)
+
+        # Page 2 (status=all, offset=8, limit=8, seed_run_id=run_one):
+        # Returns remaining 2 recommended items PLUS 6 non-discovery items (saved, imported, new).
+        page_two = client.get(
+            "/api/recommendations",
+            params={
+                "status": "all",
+                "limit": 8,
+                "offset": 8,
+                "include_imported": "true",
+                "seed_run_id": run_one,
+            },
+        )
+        assert page_two.status_code == 200
+        assert page_two.headers.get("X-Bookward-Has-More") == "false"
+        run_two = page_two.headers.get("X-Bookward-Recommendation-Run")
+        assert run_two and run_two != run_one
+        items_two = page_two.json()
+        assert len(items_two) == 8
+
+        page_two_recommended = [item for item in items_two if item["status"] == "recommended"]
+        page_two_non_discovery = [item for item in items_two if item["status"] != "recommended"]
+        assert len(page_two_recommended) == 2
+        assert len(page_two_non_discovery) == 6
+        assert {item["status"] for item in page_two_non_discovery} == {
+            "saved",
+            "imported",
+            "new",
+        }
+        assert all(item["recommendation_run_id"] == run_two for item in page_two_recommended)
+        assert all(item["recommendation_run_id"] == "" for item in page_two_non_discovery)
+
+        # Verify ONLY the 2 recommended items received impressions or archived served_exposures,
+        # numbered at global discovery ranks 9 and 10 (never new, saved, or imported!).
+        impressions_two = rows(
+            "SELECT candidate_id, rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
+            (run_two,),
+        )
+        expected_page_two_ids = [item["id"] for item in page_two_recommended]
+        assert [(imp["candidate_id"], imp["rank"]) for imp in impressions_two] == [
+            (expected_page_two_ids[0], 9),
+            (expected_page_two_ids[1], 10),
+        ]
+
+        with connect() as con:
+            evidence_one = load_decision_evidence(con, run_one)
+            evidence_two = load_decision_evidence(con, run_two)
+        assert len(evidence_one["served_exposures"]) == 8
+        assert [
+            (item["candidate_id"], item["rank"], item["propensity"])
+            for item in evidence_two["served_exposures"]
+        ] == [
+            (expected_page_two_ids[0], 9, 1.0),
+            (expected_page_two_ids[1], 10, 1.0),
+        ]
+        meta_one = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (run_one,))["metadata"]
+        )
+        meta_two = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (run_two,))["metadata"]
+        )
+        assert meta_two["status"] == "recommended"
+        assert meta_two["request_status"] == "all"
+        assert meta_two["offset"] == 8
+        assert meta_two["exploration_seed"] == meta_one["exploration_seed"]
+
+        # Mixed slice containing ONLY saved/imported/new items (offset=10, limit=4):
+        # Creates zero recommendation_runs rows and omits X-Bookward-Recommendation-Run.
+        runs_before = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
+        non_disc_only = client.get(
+            "/api/recommendations",
+            params={
+                "status": "all",
+                "limit": 4,
+                "offset": 10,
+                "include_imported": "true",
+            },
+        )
+        assert non_disc_only.status_code == 200
+        assert non_disc_only.headers.get("X-Bookward-Has-More") == "true"
+        assert non_disc_only.headers.get("X-Bookward-Recommendation-Run") is None
+        non_disc_items = non_disc_only.json()
+        assert len(non_disc_items) == 4
+        assert all(item["status"] in {"saved", "imported", "new"} for item in non_disc_items)
+        assert all(item["recommendation_run_id"] == "" for item in non_disc_items)
+        assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_before
+
+    # Direct guards on create_recommendation_run and archive_served_exposures reject 'new',
+    # non-discovery statuses, negative offsets, and boolean offsets.
+    for bad_status in ("new", "saved", "imported", "rejected", "maybe_later", "decisions", "read"):
+        with pytest.raises(ValueError):
+            create_recommendation_run([], status=bad_status)
+        with pytest.raises(ValueError):
+            create_recommendation_run(
+                [{"id": recommended_ids[0], "score": 90.0, "status": bad_status}]
+            )
+    for bad_offset in (-1, True):
+        with pytest.raises(ValueError):
+            create_recommendation_run([], offset=bad_offset)
+        with connect() as con, pytest.raises(ValueError):
+            archive_served_exposures(
+                con,
+                run_id=run_one,
+                recommendations=[],
+                presented_at="2026-03-01T00:00:00+00:00",
+                offset=bad_offset,
+            )
+
+
+def test_legacy_saved_only_and_mixed_new_impressions_never_receive_attribution_or_evaluation(
+    database,
+):
+    from afterword_engine import evaluation
+    from afterword_engine.learning import (
+        _find_latest_impression,
+        reconcile_read_outcomes_in_connection,
+    )
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM recommendation_runs")
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM reads")
+
+        specs = [
+            ("Legacy Saved Only", "Shortlist Writer", 91.0, "saved"),
+            ("Legacy Saved CSV", "CSV Writer", 90.0, "saved"),
+            ("Legacy Mixed New Only", "Unscored Writer", 89.0, "new"),
+            ("Discover Plus Legacy Saved", "Dual Writer", 95.0, "recommended"),
+        ]
+        ids: dict[str, int] = {}
+        for idx, (title, author, score, status) in enumerate(specs, start=1):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,?,?,?)",
+                (title, author, score, status, source_id, f"legacy-only-{idx}"),
+            ).lastrowid
+            ids[title] = int(cid)
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score) "
+                "VALUES(?, 'accepted', 0.95)",
+                (cid,),
+            )
+
+        # 1. Insert legacy Shortlist-only run/impressions for "Legacy Saved Only" and "Legacy Saved CSV".
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,metadata,created_at) "
+            "VALUES('legacy-saved-only','legacy','legacy-v1',2,?,'2026-03-01T10:00:00+00:00')",
+            (json.dumps({"status": "saved", "limit": 8}),),
+        )
+        for rank_idx, title in enumerate(("Legacy Saved Only", "Legacy Saved CSV"), start=1):
+            con.execute(
+                "INSERT INTO recommendation_impressions("
+                "run_id,candidate_id,rank,propensity,score,presented_at,visible_at"
+                ") VALUES('legacy-saved-only',?,?,1.0,90.0,'2026-03-01T10:00:00+00:00','2026-03-01T10:01:00+00:00')",
+                (ids[title], rank_idx),
+            )
+            con.execute(
+                "INSERT INTO recommendation_evidence_exposures("
+                "run_id,candidate_id,identity_hash,rank,score,propensity,presented_at,candidate_snapshot_json"
+                ") VALUES('legacy-saved-only',?,'hash-saved',?,90.0,1.0,'2026-03-01T10:00:00+00:00',?)",
+                (ids[title], rank_idx, json.dumps({"status": "saved", "score": 90.0})),
+            )
+
+        # 2. Insert legacy mixed-page run where "Legacy Mixed New Only" had status='new' in snapshot.
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,metadata,created_at) "
+            "VALUES('legacy-mixed-new','legacy','legacy-v1',1,?,'2026-03-02T10:00:00+00:00')",
+            (json.dumps({"status": "all", "limit": 8}),),
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions("
+            "run_id,candidate_id,rank,propensity,score,presented_at,visible_at"
+            ") VALUES('legacy-mixed-new',?,1,1.0,89.0,'2026-03-02T10:00:00+00:00','2026-03-02T10:01:00+00:00')",
+            (ids["Legacy Mixed New Only"],),
+        )
+        con.execute(
+            "INSERT INTO recommendation_evidence_exposures("
+            "run_id,candidate_id,identity_hash,rank,score,propensity,presented_at,candidate_snapshot_json"
+            ") VALUES('legacy-mixed-new',?,'hash-new',1,89.0,1.0,'2026-03-02T10:00:00+00:00',?)",
+            (ids["Legacy Mixed New Only"], json.dumps({"status": "new", "score": 89.0})),
+        )
+
+        # 3. Insert both a valid Discover run (rank 4) and a newer legacy Shortlist run (rank 1)
+        #    for "Discover Plus Legacy Saved".
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,metadata,created_at) "
+            "VALUES('valid-discover-run','rating-neighborhood','v2',4,?,'2026-03-01T08:00:00+00:00')",
+            (json.dumps({"status": "recommended", "limit": 8}),),
+        )
+        valid_discover_imp_id = con.execute(
+            "INSERT INTO recommendation_impressions("
+            "run_id,candidate_id,rank,propensity,score,presented_at,visible_at"
+            ") VALUES('valid-discover-run',?,4,1.0,95.0,'2026-03-01T08:00:00+00:00','2026-03-01T08:01:00+00:00')",
+            (ids["Discover Plus Legacy Saved"],),
+        ).lastrowid
+        con.execute(
+            "INSERT INTO recommendation_evidence_exposures("
+            "run_id,candidate_id,identity_hash,rank,score,propensity,presented_at,candidate_snapshot_json"
+            ") VALUES('valid-discover-run',?,'hash-disc',4,95.0,1.0,'2026-03-01T08:00:00+00:00',?)",
+            (
+                ids["Discover Plus Legacy Saved"],
+                json.dumps({"status": "recommended", "score": 95.0}),
+            ),
+        )
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,metadata,created_at) "
+            "VALUES('legacy-saved-dual','legacy','legacy-v1',1,?,'2026-03-05T10:00:00+00:00')",
+            (json.dumps({"status": "saved", "limit": 8}),),
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions("
+            "run_id,candidate_id,rank,propensity,score,presented_at,visible_at"
+            ") VALUES('legacy-saved-dual',?,1,1.0,95.0,'2026-03-05T10:00:00+00:00','2026-03-05T10:01:00+00:00')",
+            (ids["Discover Plus Legacy Saved"],),
+        )
+        con.execute(
+            "INSERT INTO recommendation_evidence_exposures("
+            "run_id,candidate_id,identity_hash,rank,score,propensity,presented_at,candidate_snapshot_json"
+            ") VALUES('legacy-saved-dual',?,'hash-dual-saved',1,95.0,1.0,'2026-03-05T10:00:00+00:00',?)",
+            (
+                ids["Discover Plus Legacy Saved"],
+                json.dumps({"status": "saved", "score": 95.0}),
+            ),
+        )
+
+    headers = authenticated_headers()
+    with TestClient(app, headers=headers) as client:
+        saved_only_id = ids["Legacy Saved Only"]
+        mixed_new_id = ids["Legacy Mixed New Only"]
+        dual_id = ids["Discover Plus Legacy Saved"]
+
+        # Feedback with omitted run_id, empty run_id="", and explicit legacy Shortlist run_id
+        # must NEVER attribute an outcome to a legacy Shortlist-only or mixed-new-only impression!
+        for target_id, legacy_run in (
+            (saved_only_id, "legacy-saved-only"),
+            (mixed_new_id, "legacy-mixed-new"),
+        ):
+            assert (
+                client.post(
+                    f"/api/recommendations/{target_id}/feedback",
+                    json={"action": "reject", "run_id": ""},
+                ).status_code
+                == 200
+            )
+            assert (
+                client.post(
+                    f"/api/recommendations/{target_id}/feedback",
+                    json={"action": "save", "run_id": legacy_run},
+                ).status_code
+                == 200
+            )
+            events = rows(
+                "SELECT id, run_id, event_type FROM recommendation_events WHERE candidate_id=? ORDER BY id",
+                (target_id,),
+            )
+            assert [(ev["event_type"], ev["run_id"]) for ev in events] == [
+                ("reject", None),
+                ("save", legacy_run),
+            ]
+            assert (
+                row(
+                    "SELECT COUNT(*) count FROM recommendation_outcomes o "
+                    "JOIN recommendation_impressions i ON i.id = o.impression_id "
+                    "WHERE i.candidate_id = ?",
+                    (target_id,),
+                )["count"]
+                == 0
+            )
+
+            # Manual Mark Read + inline rating/date update + reconciliation must also produce zero outcomes.
+            mark_res = client.post(
+                f"/api/recommendations/{target_id}/read",
+                json={"rating": 5},
+            )
+            assert mark_res.status_code == 200
+            read_id = mark_res.json()["read_id"]
+            edit_res = client.put(
+                f"/api/reading-history/{read_id}",
+                json={"rating": 1, "read_at": "2026-03-15"},
+            )
+            assert edit_res.status_code == 200
+            updated_read = row("SELECT * FROM reads WHERE id=?", (int(read_id),))
+            with transaction() as con:
+                reconcile_read_outcomes_in_connection(
+                    con, updated_read, read_at_updated=True
+                )
+
+            assert (
+                row(
+                    "SELECT COUNT(*) count FROM recommendation_outcomes o "
+                    "JOIN recommendation_impressions i ON i.id = o.impression_id "
+                    "WHERE i.candidate_id = ?",
+                    (target_id,),
+                )["count"]
+                == 0
+            )
+
+        # CSV import / batch attribute_read_outcomes on Shortlist-only candidate produces zero outcomes.
+        csv_payload = (
+            b"Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+            b"Legacy Saved CSV,CSV Writer,5,2026/03/20,read\n"
+        )
+        assert import_goodreads_csv(csv_payload) == 1
+        assert (
+            row(
+                "SELECT COUNT(*) count FROM recommendation_events WHERE candidate_id=?",
+                (ids["Legacy Saved CSV"],),
+            )["count"]
+            == 0
+        )
+        assert (
+            row(
+                "SELECT COUNT(*) count FROM recommendation_outcomes o "
+                "JOIN recommendation_impressions i ON i.id = o.impression_id "
+                "WHERE i.candidate_id = ?",
+                (ids["Legacy Saved CSV"],),
+            )["count"]
+            == 0
+        )
+
+        # Dual candidate: explicit legacy Shortlist run_id refuses attribution rather than
+        # crediting the wrong slate, while omitted/empty run_id credits the valid Discover impression!
+        with connect() as con:
+            assert _find_latest_impression(con, dual_id, "legacy-saved-dual") is None
+            assert _find_latest_impression(con, dual_id, "missing-run-id") is None
+            assert _find_latest_impression(con, dual_id, "")["run_id"] == "valid-discover-run"
+            assert _find_latest_impression(con, dual_id)["run_id"] == "valid-discover-run"
+
+        explicit_legacy_fb = client.post(
+            f"/api/recommendations/{dual_id}/feedback",
+            json={"action": "reject", "run_id": "legacy-saved-dual"},
+        )
+        assert explicit_legacy_fb.status_code == 200
+        explicit_legacy_dec_id = explicit_legacy_fb.json()["decision_id"]
+        explicit_legacy_event = row(
+            "SELECT id, run_id FROM recommendation_events WHERE event_key=?",
+            (f"feedback:{explicit_legacy_dec_id}",),
+        )
+        assert explicit_legacy_event["run_id"] == "legacy-saved-dual"
+        assert (
+            row(
+                "SELECT COUNT(*) count FROM recommendation_outcomes WHERE event_id=?",
+                (explicit_legacy_event["id"],),
+            )["count"]
+            == 0
+        )
+
+        assert (
+            client.post(
+                f"/api/recommendations/{dual_id}/feedback",
+                json={"action": "restore", "run_id": ""},
+            ).status_code
+            == 200
+        )
+        dual_fb = client.post(
+            f"/api/recommendations/{dual_id}/feedback",
+            json={"action": "save", "run_id": ""},
+        )
+        assert dual_fb.status_code == 200
+        dual_dec_id = dual_fb.json()["decision_id"]
+        dual_event = row(
+            "SELECT id, run_id FROM recommendation_events WHERE event_key=?",
+            (f"feedback:{dual_dec_id}",),
+        )
+        assert dual_event["run_id"] is None
+        dual_outcome = row(
+            "SELECT impression_id, label_kind FROM recommendation_outcomes WHERE event_id=?",
+            (dual_event["id"],),
+        )
+        assert dual_outcome == {
+            "impression_id": int(valid_discover_imp_id),
+            "label_kind": "explicit_feedback",
+        }
+
+    # Offline evaluation loader includes only valid discovery runs and excludes legacy Shortlist runs.
+    eval_rows = evaluation.load_rows(database)
+    assert {item["run_id"] for item in eval_rows} == {"valid-discover-run"}
