@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 
@@ -592,7 +592,8 @@ def test_inline_rating_sets_rated_at_preserves_across_date_edits_and_keeps_base_
     client = TestClient(app, headers=headers)
     now_utc = datetime.now(timezone.utc)
     today_iso = now_utc.date().isoformat()
-    afternoon_iso = f"{today_iso}T14:00:00Z"
+    same_day_iso = (now_utc.date() - timedelta(days=1)).isoformat()
+    afternoon_iso = f"{same_day_iso}T14:00:00Z"
 
     with transaction() as con:
         source_id = con.execute("SELECT id FROM sources LIMIT 1").fetchone()[0]
@@ -629,7 +630,7 @@ def test_inline_rating_sets_rated_at_preserves_across_date_edits_and_keeps_base_
         read_sameday = con.execute(
             "INSERT INTO reads(title,author,rating,read_at,source) "
             "VALUES('Same Day Regret','Regret Author',NULL,?,'manual_history')",
-            (today_iso,),
+            (same_day_iso,),
         ).lastrowid
 
     # Rate 2017 read 5 stars, 2018 read 4 stars, and same-day saved book 1 star inline
@@ -1032,7 +1033,14 @@ def test_score_all_refreshes_saved_and_imported_shortlist_without_exposure_runs(
                 (cid,),
             )
 
-    asyncio.run(score_all())
+    pool_count = row(
+        "SELECT COUNT(*) count FROM candidates c "
+        "JOIN sources s ON s.id=c.source_id "
+        "JOIN candidate_quality q ON q.candidate_id=c.id "
+        "WHERE c.status IN ('new','recommended','maybe_later') "
+        "AND q.quality_status='accepted' AND s.enabled=1"
+    )["count"]
+    assert asyncio.run(score_all()) == pool_count
     runs_before = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
     initial_saved = {
         int(item["id"]): float(item["score"])
@@ -1040,7 +1048,7 @@ def test_score_all_refreshes_saved_and_imported_shortlist_without_exposure_runs(
     }
 
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": 5}).status_code == 200
-    asyncio.run(score_all())
+    assert asyncio.run(score_all()) == pool_count
     high_saved = {
         int(item["id"]): item
         for item in client.get("/api/recommendations?status=saved").json()
@@ -1051,7 +1059,7 @@ def test_score_all_refreshes_saved_and_imported_shortlist_without_exposure_runs(
     assert float(high_saved[imported_cid]["score"]) > initial_saved[imported_cid]
 
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": 1}).status_code == 200
-    asyncio.run(score_all())
+    assert asyncio.run(score_all()) == pool_count
     low_saved = {
         int(item["id"]): item
         for item in client.get("/api/recommendations?status=saved").json()
@@ -1059,3 +1067,10 @@ def test_score_all_refreshes_saved_and_imported_shortlist_without_exposure_runs(
     assert float(low_saved[saved_cid]["score"]) < float(high_saved[saved_cid]["score"])
     assert float(low_saved[imported_cid]["score"]) < float(high_saved[imported_cid]["score"])
     assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_before
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM scoring_batch_candidates WHERE candidate_id IN (?, ?)",
+            (saved_cid, imported_cid),
+        )["count"]
+        == 0
+    )

@@ -225,11 +225,27 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         "WHEN q.quality_status='accepted' THEN 0.85 ELSE 0 END AS catalog_confidence "
         "FROM candidates c JOIN sources s ON s.id=c.source_id "
         "JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE c.status IN ('new','recommended','maybe_later','saved','imported') AND q.quality_status='accepted' "
+        "WHERE c.status IN ('new','recommended','maybe_later') AND q.quality_status='accepted' "
         "AND s.enabled=1"
     )
     candidates = [
         item for item in candidates
+        if not read_identity_index.matches(item)
+    ]
+    shortlist_candidates = rows(
+        "SELECT c.*, COALESCE(s.name, '') source_name, COALESCE(s.weight, 1.0) source_weight, "
+        "q.work_id quality_work_id,q.provider quality_provider,"
+        "q.provider_id AS quality_provider_id,"
+        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
+        "q.quality_status quality_status,"
+        "CASE WHEN q.quality_score>0 THEN q.quality_score "
+        "WHEN q.quality_status='accepted' OR q.candidate_id IS NULL THEN 0.85 ELSE 0 END AS catalog_confidence "
+        "FROM candidates c LEFT JOIN sources s ON s.id=c.source_id "
+        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+        "WHERE c.status IN ('saved','imported')"
+    )
+    shortlist_candidates = [
+        item for item in shortlist_candidates
         if not read_identity_index.matches(item)
     ]
     with transaction() as con:
@@ -243,7 +259,8 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                 WHERE COALESCE(s.enabled, 0)=0 OR COALESCE(q.quality_status, 'pending')!='accepted'
             )"""
         )
-    if not candidates: return 0
+    if not candidates and not shortlist_candidates:
+        return 0
     interaction_candidates = rows(
         """SELECT DISTINCT c.* FROM candidates c WHERE c.id IN (
             SELECT candidate_id FROM (
@@ -259,13 +276,14 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
             ) ORDER BY datetime(occurred_at) DESC LIMIT 5000
         ) ORDER BY c.id"""
     )
-    candidate_items_by_id = {int(item["id"]): item for item in candidates}
+    scored_targets = [*candidates, *shortlist_candidates]
+    candidate_items_by_id = {int(item["id"]): item for item in scored_targets}
     for item in interaction_candidates:
         candidate_items_by_id.setdefault(int(item["id"]), item)
     candidate_items = list(candidate_items_by_id.values())
     from .publication_year_metadata import attach_publication_years
     with connect() as con:
-        attach_publication_years(con, reads, candidates)
+        attach_publication_years(con, reads, scored_targets)
     embedder = embedder or get_embedder(backend, model, url, api_key)
     read_vectors = await cached_vectors(embedder,"read",reads)
     all_candidate_vectors = await cached_vectors(
@@ -279,6 +297,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         for item, vector in zip(candidate_items, all_candidate_vectors)
     }
     candidate_vectors = [vectors_by_id[int(item["id"])] for item in candidates]
+    shortlist_vectors = [vectors_by_id[int(item["id"])] for item in shortlist_candidates]
     from .identity import book_row_identity_match_keys
     with connect() as con:
         shelf_rows = con.execute(
@@ -290,7 +309,16 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         target = currently_reading_keys if srow["shelf"] == "currently-reading" else to_read_keys
         target.update(book_row_identity_match_keys(dict(srow)))
 
-    ranked = rank_candidates(reads, read_vectors, candidates, candidate_vectors)
+    ranked = (
+        rank_candidates(reads, read_vectors, candidates, candidate_vectors)
+        if candidates
+        else []
+    )
+    ranked_shortlist = (
+        rank_candidates(reads, read_vectors, shortlist_candidates, shortlist_vectors)
+        if shortlist_candidates
+        else []
+    )
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
     batch_id = uuid.uuid4().hex
     captured_at = datetime.now(timezone.utc).isoformat()
@@ -332,6 +360,32 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
             written.append(candidate)
             if on_to_read:
                 to_read_written_ids.append(int(candidate["id"]))
+        for shortlist_item in ranked_shortlist:
+            cand_keys = set(book_row_identity_match_keys(shortlist_item))
+            base_score = float(shortlist_item["score"])
+            on_to_read = bool(cand_keys & to_read_keys)
+            if on_to_read:
+                shortlist_item["score"] = round(min(100.0, base_score + 10.0), 1)
+                explanation = list(shortlist_item.get("explanation") or [])
+                if "On your Goodreads to-read shelf" not in explanation:
+                    explanation.insert(0, "On your Goodreads to-read shelf")
+                shortlist_item["explanation"] = explanation
+            cursor = con.execute(
+                "UPDATE candidates SET score=?, explanation=?, "
+                "score_batch_id=CASE WHEN score IS ? THEN score_batch_id ELSE NULL END, "
+                "updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('saved','imported')",
+                (
+                    shortlist_item["score"],
+                    json.dumps(shortlist_item["explanation"]),
+                    shortlist_item["score"],
+                    shortlist_item["id"],
+                ),
+            )
+            if cursor.rowcount == 1 and shortlist_item.get("quality_status") is not None:
+                con.execute(
+                    "UPDATE candidate_quality SET metadata_confidence=?,updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
+                    (shortlist_item["metadata_confidence"], shortlist_item["id"]),
+                )
         if written:
             written_ids = {int(item["id"]) for item in written}
             written_inputs = [
