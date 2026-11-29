@@ -139,15 +139,33 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 	};
 }
 
-export function createUndoDecisionSubmit<TData = Record<string, unknown>>(options: {
+export function createUndoDecisionSubmit<
+	TData = Record<string, unknown>,
+	TState = void
+>(options: {
 	key: string;
 	setPending: (key: string, pending: boolean) => void;
 	startOptimistic: (formData: FormData) => OptimisticChange | void;
 	clearUndoKey: (key: string) => void;
 	announceError: (message: string) => void;
 	onSuccess?: (data?: TData, formData?: FormData) => void;
+	onBeforeOptimistic?: (params: {
+		formData: FormData;
+		submitter: HTMLElement | null;
+	}) => TState;
+	onAfterOptimistic?: (state: TState) => void;
+	onFinally?: (params: {
+		failed: boolean;
+		submitter: HTMLElement | null;
+		state: TState;
+	}) => void | Promise<void>;
 }): SubmitFunction {
-	return ({ formData }) => {
+	return ({ formData, submitter }) => {
+		const resolvedSubmitter = submitter ?? null;
+		const state = options.onBeforeOptimistic?.({
+			formData,
+			submitter: resolvedSubmitter
+		}) as TState;
 		options.setPending(options.key, true);
 		let change: OptimisticChange | void;
 		try {
@@ -155,8 +173,10 @@ export function createUndoDecisionSubmit<TData = Record<string, unknown>>(option
 		} catch {
 			change = undefined;
 		}
+		options.onAfterOptimistic?.(state);
 		return async ({ update, result }) => {
 			const succeeded = result.type === 'success' || result.type === 'redirect';
+			let failed = !succeeded;
 			const rollback = () => {
 				try {
 					change?.rollback?.();
@@ -183,6 +203,7 @@ export function createUndoDecisionSubmit<TData = Record<string, unknown>>(option
 					change?.commit?.();
 				}
 			} catch (error) {
+				failed = true;
 				rollback();
 				options.announceError(
 					error instanceof Error
@@ -191,12 +212,20 @@ export function createUndoDecisionSubmit<TData = Record<string, unknown>>(option
 				);
 			} finally {
 				options.setPending(options.key, false);
+				await options.onFinally?.({
+					failed,
+					submitter: resolvedSubmitter,
+					state
+				});
 			}
 		};
 	};
 }
 
-export function createPendingActionSubmit<TData = Record<string, unknown>>(options: {
+export function createPendingActionSubmit<
+	TData = Record<string, unknown>,
+	TState = void
+>(options: {
 	key: string;
 	setPending: (key: string, pending: boolean) => void;
 	startOptimistic?: (formData: FormData) => OptimisticChange | void;
@@ -214,16 +243,31 @@ export function createPendingActionSubmit<TData = Record<string, unknown>>(optio
 		data?: TData;
 		formData: FormData;
 	}) => void;
+	onBeforeOptimistic?: (params: {
+		formData: FormData;
+		submitter: HTMLElement | null;
+	}) => TState;
+	onAfterOptimistic?: (state: TState) => void;
+	onFinally?: (params: {
+		failed: boolean;
+		submitter: HTMLElement | null;
+		state: TState;
+	}) => void | Promise<void>;
 }): SubmitFunction {
 	return ({ action, formData, formElement, submitter }) => {
+		const resolvedSubmitter = submitter ?? null;
 		if (
 			typeof HTMLButtonElement !== 'undefined' &&
-			submitter instanceof HTMLButtonElement &&
-			submitter.name &&
-			!formData.has(submitter.name)
+			resolvedSubmitter instanceof HTMLButtonElement &&
+			resolvedSubmitter.name &&
+			!formData.has(resolvedSubmitter.name)
 		) {
-			formData.set(submitter.name, submitter.value);
+			formData.set(resolvedSubmitter.name, resolvedSubmitter.value);
 		}
+		const state = options.onBeforeOptimistic?.({
+			formData,
+			submitter: resolvedSubmitter
+		}) as TState;
 		options.setPending(options.key, true);
 		let change: OptimisticChange | void;
 		try {
@@ -231,8 +275,10 @@ export function createPendingActionSubmit<TData = Record<string, unknown>>(optio
 		} catch {
 			change = undefined;
 		}
+		options.onAfterOptimistic?.(state);
 		return async ({ update, result }) => {
 			const succeeded = result.type === 'success' || result.type === 'redirect';
+			let failed = !succeeded;
 			const rollback = () => {
 				try {
 					change?.rollback?.();
@@ -287,6 +333,7 @@ export function createPendingActionSubmit<TData = Record<string, unknown>>(optio
 					});
 				}
 			} catch (error) {
+				failed = true;
 				rollback();
 				options.announceError(
 					error instanceof Error
@@ -295,6 +342,11 @@ export function createPendingActionSubmit<TData = Record<string, unknown>>(optio
 				);
 			} finally {
 				options.setPending(options.key, false);
+				await options.onFinally?.({
+					failed,
+					submitter: resolvedSubmitter,
+					state
+				});
 			}
 		};
 	};

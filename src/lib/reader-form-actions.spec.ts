@@ -463,4 +463,87 @@ describe('reader-form-actions enhancers and reload policy', () => {
 		expect(commit).not.toHaveBeenCalled();
 		expect(errors.at(-1)).toBe('Client apply failed');
 	});
+
+	it('orders onBeforeOptimistic, startOptimistic, onAfterOptimistic, and onFinally for focus handoff and rollback', async () => {
+		const events: string[] = [];
+		const undoSubmit = createUndoDecisionSubmit<Record<string, unknown>, { token: string }>({
+			key: 'undo-99',
+			setPending: (_key, val) => events.push(`pending:${val}`),
+			onBeforeOptimistic: () => {
+				events.push('before');
+				return { token: 'snap-99' };
+			},
+			startOptimistic: () => {
+				events.push('optimistic');
+				return {
+					commit: () => events.push('commit'),
+					rollback: () => events.push('rollback')
+				};
+			},
+			onAfterOptimistic: (state) => events.push(`after:${state.token}`),
+			clearUndoKey: () => events.push('clearUndo'),
+			announceError: () => {},
+			onSuccess: () => events.push('onSuccess'),
+			onFinally: ({ failed, state }) => {
+				events.push(`finally:${failed}:${state.token}`);
+			}
+		});
+
+		const runUndoOk = undoSubmit({ formData: new FormData(), submitter: null } as never);
+		expect(events).toEqual(['before', 'pending:true', 'optimistic', 'after:snap-99']);
+		await (runUndoOk as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: {} }
+		});
+		expect(events).toEqual([
+			'before',
+			'pending:true',
+			'optimistic',
+			'after:snap-99',
+			'clearUndo',
+			'onSuccess',
+			'commit',
+			'pending:false',
+			'finally:false:snap-99'
+		]);
+
+		events.length = 0;
+		const pendingSubmit = createPendingActionSubmit<Record<string, unknown>, { card: number }>({
+			key: 'pass-42',
+			setPending: (_key, val) => events.push(`pending:${val}`),
+			onBeforeOptimistic: () => {
+				events.push('before');
+				return { card: 42 };
+			},
+			startOptimistic: () => {
+				events.push('optimistic');
+				return {
+					rollback: () => events.push('rollback')
+				};
+			},
+			onAfterOptimistic: (state) => events.push(`after:${state.card}`),
+			announceError: () => {},
+			onFinally: ({ failed, state }) => {
+				events.push(`finally:${failed}:${state.card}`);
+			}
+		});
+		const runPendingFail = pendingSubmit({
+			action: new URL('http://bookward.test/?/decide'),
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		await (runPendingFail as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'failure', status: 500, data: { message: 'Boom' } }
+		});
+		expect(events).toEqual([
+			'before',
+			'pending:true',
+			'optimistic',
+			'after:42',
+			'rollback',
+			'pending:false',
+			'finally:true:42'
+		]);
+	});
 });
