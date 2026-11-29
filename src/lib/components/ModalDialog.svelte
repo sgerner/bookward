@@ -1,5 +1,8 @@
 <script module lang="ts">
-	import { modalFocus, type FocusTarget as ModalFallbackTarget } from '#lib/actions/modal-focus.js';
+	import {
+		modalFocus,
+		type FocusTarget as ModalFocusTarget,
+	} from '#lib/actions/modal-focus.js';
 
 	/**
 	 * Native `<dialog>` modal primitive promoted to the browser Top Layer via
@@ -16,7 +19,7 @@
 		closeOnBackdrop?: boolean;
 		restoreFocus?: boolean;
 		opener?: Element | null;
-		fallback?: ModalFallbackTarget | readonly ModalFallbackTarget[];
+		fallback?: ModalFocusTarget | readonly ModalFocusTarget[];
 	};
 
 	type FocusTarget = {
@@ -123,8 +126,8 @@
 				}
 				focusTrap?.update({
 					opener: previousFocus,
-					fallback: nextOptions.fallback,
-					restoreFocus: nextOptions.restoreFocus,
+					fallback: options.fallback,
+					restoreFocus: options.restoreFocus,
 				});
 			},
 			destroy() {
@@ -140,14 +143,16 @@
 					node.close();
 				}
 				focusTrap?.destroy();
-				const currentActive = typeof document !== 'undefined' ? document.activeElement : null;
-				if (
-					options.restoreFocus !== false &&
-					isFocusTarget(previousFocus) &&
-					previousFocus.isConnected !== false &&
-					currentActive !== previousFocus
-				) {
-					previousFocus.focus({ preventScroll: true });
+				if (!focusTrap) {
+					const currentActive = typeof document !== 'undefined' ? document.activeElement : null;
+					if (
+						options.restoreFocus !== false &&
+						isFocusTarget(previousFocus) &&
+						previousFocus.isConnected !== false &&
+						currentActive !== previousFocus
+					) {
+						previousFocus.focus({ preventScroll: true });
+					}
 				}
 			},
 		};
@@ -166,7 +171,7 @@
 		closeOnBackdrop = true,
 		restoreFocus = true,
 		opener = undefined,
-		restoreFallback = undefined,
+		fallback = undefined,
 		onClose = undefined,
 		class: className = '',
 		children,
@@ -179,7 +184,7 @@
 		closeOnBackdrop?: boolean;
 		restoreFocus?: boolean;
 		opener?: Element | null;
-		restoreFallback?: ModalFallbackTarget | readonly ModalFallbackTarget[];
+		fallback?: ModalFocusTarget | readonly ModalFocusTarget[];
 		onClose?: () => void;
 		class?: string;
 		children: Snippet;
@@ -195,7 +200,7 @@
 
 {#if open}
 	<dialog
-		use:attachModalDialog={{ onClose, closeOnBackdrop, restoreFocus, opener, fallback: restoreFallback }}
+		use:attachModalDialog={{ onClose, closeOnBackdrop, restoreFocus, opener, fallback }}
 		{id}
 		aria-label={ariaLabel}
 		aria-labelledby={ariaLabelledby}

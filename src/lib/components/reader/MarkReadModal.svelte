@@ -14,7 +14,7 @@
     initialHistorical = false,
     error = $bindable(""),
     opener = undefined,
-    restoreFallback = undefined,
+    resolveMarkReadFallback = undefined,
     profileId = undefined,
     todayIsoDate,
     isPending,
@@ -26,7 +26,7 @@
     initialHistorical?: boolean;
     error?: string;
     opener?: Element | null;
-    restoreFallback?: FocusTarget | readonly FocusTarget[];
+    resolveMarkReadFallback?: FocusTarget | readonly FocusTarget[];
     profileId?: string;
     todayIsoDate: string;
     isPending: (key: string) => boolean;
@@ -56,7 +56,7 @@
   <ModalDialog
     open={Boolean(book)}
     {opener}
-    {restoreFallback}
+    fallback={resolveMarkReadFallback}
     ariaLabelledby="mark-read-title"
     ariaDescribedby="mark-read-description"
     onClose={onClose}

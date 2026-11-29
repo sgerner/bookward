@@ -162,6 +162,107 @@ describe('ModalDialog', () => {
 		expect(trigger.focus).toHaveBeenCalledWith({ preventScroll: true });
 	});
 
+	it('closes native showModal dialog before restoring fallback focus when opener detaches or becomes inert', () => {
+		const callOrder: string[] = [];
+
+		class FakeHTMLElement {
+			isConnected = true;
+			tabIndex = 0;
+			inert = false;
+			attrs = new Map<string, string>();
+			hasAttribute(name: string) {
+				return Boolean(this.attrs?.has(name));
+			}
+			setAttribute(name: string, value: string) {
+				if (!this.attrs) this.attrs = new Map<string, string>();
+				this.attrs.set(name, value);
+				if (name === 'tabindex') this.tabIndex = Number(value);
+			}
+			getClientRects() {
+				return [{ top: 12, left: 12, width: 80, height: 36 }];
+			}
+			closest(selector: string) {
+				if (selector.includes('inert') && this.inert) return {};
+				return null;
+			}
+			focus = vi.fn(() => {
+				callOrder.push(dialog.open ? 'focus-while-open' : 'focus-after-close');
+				fakeDoc.activeElement = this;
+			});
+		}
+
+		const opener = new FakeHTMLElement();
+		const nextCardButton = new FakeHTMLElement();
+		const headingFallback = new FakeHTMLElement();
+		headingFallback.setAttribute('tabindex', '-1');
+
+		const fakeDoc = {
+			activeElement: opener as unknown,
+			body: { style: { overflow: '' } },
+			querySelectorAll: (selector: string) => {
+				if (selector === '[data-view-heading]') return [headingFallback];
+				return [];
+			},
+			addEventListener: vi.fn(),
+			removeEventListener: vi.fn(),
+		};
+
+		vi.stubGlobal('HTMLElement', FakeHTMLElement);
+		vi.stubGlobal('document', fakeDoc);
+		vi.stubGlobal('getComputedStyle', () => ({ visibility: 'visible' }));
+
+		const { dialog, initialButton, selectControl } = createFakeDialog(true);
+		Object.setPrototypeOf(initialButton, FakeHTMLElement.prototype);
+		Object.setPrototypeOf(selectControl, FakeHTMLElement.prototype);
+		dialog.showModal = vi.fn(() => {
+			dialog.open = true;
+			fakeDoc.activeElement = initialButton;
+		});
+		dialog.close = vi.fn(() => {
+			callOrder.push('dialog.close');
+			dialog.open = false;
+		});
+
+		const action = attachModalDialog(dialog as unknown as HTMLDialogElement, {
+			fallback: () => [nextCardButton as unknown as HTMLElement, '[data-view-heading]'],
+		});
+
+		// Reset callOrder from initial focus inside showModal/modalFocus mount
+		callOrder.length = 0;
+		opener.isConnected = false;
+
+		action.destroy();
+
+		expect(dialog.close).toHaveBeenCalledTimes(1);
+		expect(opener.focus).not.toHaveBeenCalled();
+		expect(nextCardButton.focus).toHaveBeenCalledTimes(1);
+		expect(nextCardButton.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(callOrder).toEqual(['dialog.close', 'focus-after-close']);
+
+		// Also verify update() forwards updated fallback / restoreFocus options
+		const secondOpener = new FakeHTMLElement();
+		fakeDoc.activeElement = secondOpener;
+		const secondDialog = createFakeDialog(true);
+		Object.setPrototypeOf(secondDialog.initialButton, FakeHTMLElement.prototype);
+		Object.setPrototypeOf(secondDialog.selectControl, FakeHTMLElement.prototype);
+		secondDialog.dialog.showModal = vi.fn(() => {
+			secondDialog.dialog.open = true;
+			fakeDoc.activeElement = secondDialog.initialButton;
+		});
+
+		const secondAction = attachModalDialog(
+			secondDialog.dialog as unknown as HTMLDialogElement,
+			{ fallback: nextCardButton as unknown as HTMLElement },
+		);
+		secondOpener.inert = true;
+		nextCardButton.inert = true;
+		secondAction.update({ fallback: '[data-view-heading]' });
+		secondAction.destroy();
+
+		expect(headingFallback.focus).toHaveBeenCalledTimes(1);
+		expect(fakeDoc.activeElement).toBe(headingFallback);
+	});
+
 	it('activates z-60 fixed modal fallback and bubble Escape/outside-pointerdown when showModal is absent', () => {
 		const docListeners = new Map<string, Set<Listener>>();
 		const { dialog, attributes } = createFakeDialog(false);

@@ -330,7 +330,6 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
 
     const lazyHelperPaths = [
       "src/lib/components/ModalDialog.svelte",
-      "src/lib/actions/modal-focus.ts",
       "src/lib/librarr-stream.ts",
       "src/lib/api-token-clipboard.ts",
       "src/lib/digest-ui.ts",

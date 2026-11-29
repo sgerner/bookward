@@ -219,6 +219,8 @@
 
 <section class="mb-6 min-w-0 max-w-2xl">
   <h1
+    tabindex="-1"
+    data-view-heading
     class="text-reflow text-4xl font-semibold tracking-tight text-surface-950-50 sm:text-5xl"
   >
     Choose your sources.

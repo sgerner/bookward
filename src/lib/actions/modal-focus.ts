@@ -10,8 +10,8 @@ export type FocusTarget =
   | readonly FocusTarget[];
 
 export type ModalFocusOptions = {
-  opener?: Element | null;
   fallback?: FocusTarget | readonly FocusTarget[];
+  opener?: Element | null;
   restoreFocus?: boolean;
 };
 
@@ -95,9 +95,9 @@ function isFocusTargetArray(value: unknown): value is readonly FocusTarget[] {
   return Array.isArray(value);
 }
 
-function resolveFocusTarget(
+export function resolveFocusTarget(
   targets: FocusTarget | readonly FocusTarget[],
-  root: ParentNode | undefined,
+  root: ParentNode | undefined = typeof document !== "undefined" ? document : undefined,
 ): HTMLElement | null {
   const queue: FocusTarget[] = isFocusTargetArray(targets) ? [...targets] : [targets];
 
@@ -153,8 +153,8 @@ export function modalFocus(
     };
   }
 
-  let previousFocus =
-    currentOptions.opener !== undefined ? currentOptions.opener : doc.activeElement;
+  const initialOpener =
+    options.opener !== undefined ? options.opener : doc.activeElement;
   const lockedBody = doc.body?.style ? doc.body : null;
   let released = false;
 
@@ -215,8 +215,10 @@ export function modalFocus(
     if (currentOptions.restoreFocus === false) {
       return;
     }
-    if (isFocusableTarget(previousFocus)) {
-      previousFocus.focus({ preventScroll: true });
+    const opener =
+      currentOptions.opener !== undefined ? currentOptions.opener : initialOpener;
+    if (isFocusableTarget(opener)) {
+      opener.focus({ preventScroll: true });
       return;
     }
     if (currentOptions.fallback !== undefined) {
@@ -239,8 +241,13 @@ export function modalFocus(
         return;
       }
     }
-    if (previousFocus instanceof HTMLElement && previousFocus.isConnected) {
-      previousFocus.focus({ preventScroll: true });
+    if (
+      opener instanceof HTMLElement &&
+      opener !== doc.body &&
+      opener !== doc.documentElement &&
+      opener.isConnected
+    ) {
+      opener.focus({ preventScroll: true });
     }
   };
 
@@ -319,9 +326,6 @@ export function modalFocus(
   return {
     update(nextOptions: ModalFocusOptions = {}) {
       currentOptions = nextOptions;
-      if (nextOptions.opener !== undefined) {
-        previousFocus = nextOptions.opener;
-      }
     },
     destroy() {
       releaseModal();
