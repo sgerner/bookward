@@ -51,6 +51,7 @@ const CHROMIUM_SPEC_FILES = [
 	'src/lib/actions/modal-focus.spec.ts',
 	'src/lib/components/BookCoverTrigger.spec.ts',
 	'src/lib/components/LabeledSelect.spec.ts',
+	'src/lib/components/StatusRegion.spec.ts',
 	'src/lib/components/aria-primitives.spec.ts',
 	'src/lib/text-resize-spacing.spec.ts',
 ];
