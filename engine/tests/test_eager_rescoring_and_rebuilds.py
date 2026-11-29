@@ -776,13 +776,18 @@ def test_update_settings_offloads_sqlite_and_followup_enqueue_off_event_loop_thr
     def tracked_private_settings(connection=None):
         tid = threading.get_ident()
         lock = database_lock()
-        recorded_threads.append(("private_settings", tid, lock.is_locked() or True))
+        recorded_threads.append(
+            ("private_settings", tid, connection is not None and lock.is_locked() or True)
+        )
         return orig_private_settings(connection)
 
-    def tracked_enqueue_followup(kind: str):
+    enqueue_connections: list[object] = []
+
+    def tracked_enqueue_followup(kind: str, connection=None):
         tid = threading.get_ident()
-        recorded_threads.append(("enqueue_followup_job", tid, True))
-        return orig_enqueue_followup(kind)
+        enqueue_connections.append(connection)
+        recorded_threads.append(("enqueue_followup_job", tid, connection is not None))
+        return orig_enqueue_followup(kind, connection=connection)
 
     monkeypatch.setattr(main_module, "private_settings", tracked_private_settings)
     monkeypatch.setattr(main_module, "enqueue_followup_job", tracked_enqueue_followup)
@@ -819,8 +824,555 @@ def test_update_settings_offloads_sqlite_and_followup_enqueue_off_event_loop_thr
         "private_settings",
         "enqueue_followup_job",
     ]
+    assert len(enqueue_connections) == 1 and enqueue_connections[0] is not None
     for name, tid, _ in recorded_threads:
         assert tid != loop_tid, f"{name} ran on the asyncio event loop thread"
+
+
+def test_put_settings_enqueues_rebuild_atomically_and_rolls_back_on_queue_failure(
+    database, monkeypatch
+):
+    monkeypatch.setattr(
+        main_module,
+        "get_embedder",
+        lambda backend, model, url, api_key: _DeterministicModelEmbedder(
+            *resolve_embedding_target(backend, model), [0.5, 0.5, 0.1]
+        ),
+    )
+
+    headers = authenticated_headers()
+
+    # 1) Simulate a SQLite failure when inserting the rebuild job inside the settings transaction.
+    with transaction() as con:
+        con.execute(
+            "CREATE TRIGGER fail_rebuild_enqueue BEFORE INSERT ON jobs "
+            "WHEN NEW.kind = 'rebuild_embeddings' "
+            "BEGIN SELECT RAISE(ABORT, 'simulated rebuild queue failure'); END;"
+        )
+
+    with TestClient(app, headers=headers, raise_server_exceptions=False) as client:
+        failed = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "ollama",
+                "embedding_model": "qwen3-embedding:0.6b",
+                "embedding_url": "http://ollama-1:11434",
+            },
+        )
+        assert failed.status_code == 500
+
+    # Settings and generation must have rolled back completely; no target is live without a rebuild.
+    after_trigger_abort = main_module.private_settings()
+    assert after_trigger_abort.get("embedding_backend", "local") == "local"
+    assert after_trigger_abort.get("embedding_model", "hashing-768") == "hashing-768"
+    assert after_trigger_abort.get("embedding_target_generation") is None
+    assert row("SELECT COUNT(*) AS count FROM jobs WHERE kind='rebuild_embeddings'")["count"] == 0
+
+    with transaction() as con:
+        con.execute("DROP TRIGGER fail_rebuild_enqueue")
+
+    # 2) Also verify Python-level failure in enqueue_followup_job rolls back the settings transaction.
+    orig_enqueue = main_module.enqueue_followup_job
+
+    def raising_enqueue(kind: str, connection=None):
+        assert connection is not None
+        raise sqlite3.OperationalError("simulated python enqueue error")
+
+    monkeypatch.setattr(main_module, "enqueue_followup_job", raising_enqueue)
+    with TestClient(app, headers=headers, raise_server_exceptions=False) as client:
+        failed_py = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "fastembed",
+                "embedding_model": "BAAI/bge-small-en-v1.5",
+                "embedding_url": "",
+            },
+        )
+        assert failed_py.status_code == 500
+
+    after_py_abort = main_module.private_settings()
+    assert after_py_abort.get("embedding_backend", "local") == "local"
+    assert after_py_abort.get("embedding_target_generation") is None
+    assert row("SELECT COUNT(*) AS count FROM jobs WHERE kind='rebuild_embeddings'")["count"] == 0
+
+    # 3) Restore real enqueue_followup_job and verify settings + generation + job commit atomically.
+    monkeypatch.setattr(main_module, "enqueue_followup_job", orig_enqueue)
+    with TestClient(app, headers=headers) as client:
+        ok = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "ollama",
+                "embedding_model": "qwen3-embedding:0.6b",
+                "embedding_url": "http://ollama-1:11434",
+            },
+        )
+        assert ok.status_code == 200
+        job_id = ok.json()["rebuild_job_id"]
+        assert job_id
+
+    committed = main_module.private_settings()
+    assert committed["embedding_backend"] == "ollama"
+    assert committed["embedding_model"] == "qwen3-embedding:0.6b"
+    assert committed["embedding_url"] == "http://ollama-1:11434"
+    assert committed["embedding_target_generation"] == "1"
+    queued = rows("SELECT id, status FROM jobs WHERE kind='rebuild_embeddings'")
+    assert queued == [{"id": job_id, "status": "queued"}]
+
+
+def test_two_consecutive_settings_changes_during_inflight_rebuild_dedupe_followup_and_fence_stale_writes_and_prune(
+    database, monkeypatch
+):
+    import httpx
+    from afterword_engine import profiles
+    from afterword_engine.jobs import worker_loop
+
+    profiles.initialize_auth()
+    assert asyncio.run(score_all("local", "hashing-768")) == 4
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
+            "VALUES('read',9999,'legacy','old-model',?,?,?)",
+            (b"\x00\x00\x80\x3f", 1, "legacy-sentinel"),
+        )
+    initial_batches = {
+        r["score_batch_id"] for r in rows("SELECT score_batch_id FROM candidates")
+    }
+    assert len(initial_batches) == 1 and None not in initial_batches
+
+    m1_started = asyncio.Event()
+    release_m1 = asyncio.Event()
+    m3_started = asyncio.Event()
+    release_m3 = asyncio.Event()
+
+    class _GatedEmbedder(_DeterministicModelEmbedder):
+        def __init__(
+            self,
+            backend: str,
+            model: str,
+            bias: list[float],
+            *,
+            started_event: asyncio.Event | None = None,
+            release_event: asyncio.Event | None = None,
+        ):
+            super().__init__(backend, model, bias)
+            self._started = started_event
+            self._release = release_event
+
+        async def embed(self, texts: list[str]) -> list[list[float]]:
+            # Health check passes single-item probe; rebuild embeds reads/candidates.
+            if self._started is not None and texts != ["Bookward embedding health check"]:
+                self._started.set()
+                assert self._release is not None
+                await self._release.wait()
+            return await super().embed(texts)
+
+    def fake_get_embedder(backend=None, model=None, url=None, api_key=None):
+        resolved_backend, resolved_model = resolve_embedding_target(backend, model)
+        if resolved_backend == "ollama":
+            return _GatedEmbedder(
+                "ollama",
+                resolved_model,
+                [0.95, 0.05, 0.05],
+                started_event=m1_started,
+                release_event=release_m1,
+            )
+        if resolved_backend == "fastembed":
+            return _DeterministicModelEmbedder("fastembed", resolved_model, [0.5, 0.5, 0.1])
+        if resolved_backend == "openai-compatible":
+            return _GatedEmbedder(
+                "openai-compatible",
+                resolved_model,
+                [0.05, 0.95, 0.05],
+                started_event=m3_started,
+                release_event=release_m3,
+            )
+        return _DeterministicModelEmbedder(resolved_backend, resolved_model, [0.3, 0.3, 0.3])
+
+    monkeypatch.setattr(main_module, "get_embedder", fake_get_embedder)
+    monkeypatch.setattr("afterword_engine.scoring.get_embedder", fake_get_embedder)
+
+    headers = authenticated_headers()
+
+    async def scenario():
+        stop = asyncio.Event()
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver", headers=headers
+        ) as client:
+            # Change #1 -> queues job_1 for ollama.
+            r1 = await client.put(
+                "/api/settings",
+                json={
+                    "embedding_backend": "ollama",
+                    "embedding_model": "qwen3-embedding:0.6b",
+                    "embedding_url": "http://ollama-1:11434",
+                },
+            )
+            assert r1.status_code == 200
+            job_1 = r1.json()["rebuild_job_id"]
+            assert job_1
+
+            worker = asyncio.create_task(worker_loop(main_module.handle_job, stop))
+            try:
+                await asyncio.wait_for(m1_started.wait(), timeout=3)
+                assert row("SELECT status FROM jobs WHERE id=?", (job_1,))["status"] == "running"
+
+                # Consecutive Change #2 while job_1 is running -> queues follow-up job_2.
+                r2 = await client.put(
+                    "/api/settings",
+                    json={
+                        "embedding_backend": "fastembed",
+                        "embedding_model": "BAAI/bge-small-en-v1.5",
+                        "embedding_url": "",
+                    },
+                )
+                assert r2.status_code == 200
+                job_2 = r2.json()["rebuild_job_id"]
+                assert job_2 and job_2 != job_1
+                assert row("SELECT status FROM jobs WHERE id=?", (job_2,))["status"] == "queued"
+
+                # Consecutive Change #3 while job_1 is STILL running -> deduplicates onto job_2!
+                r3 = await client.put(
+                    "/api/settings",
+                    json={
+                        "embedding_backend": "openai-compatible",
+                        "embedding_model": "text-embedding-3-small",
+                        "embedding_url": "https://api.example.com/v1",
+                        "embedding_api_key": "k-live",
+                    },
+                )
+                assert r3.status_code == 200
+                assert r3.json()["rebuild_job_id"] == job_2
+                assert (
+                    row(
+                        "SELECT COUNT(*) AS count FROM jobs "
+                        "WHERE kind='rebuild_embeddings' AND status='queued'"
+                    )["count"]
+                    == 1
+                )
+                assert main_module.private_settings()["embedding_target_generation"] == "3"
+
+                # Release M1 and hold M3 once job_2 starts so we can inspect DB state right after job_1 exits.
+                release_m1.set()
+                await asyncio.wait_for(m3_started.wait(), timeout=3)
+
+                j1_row = row("SELECT status, result, error FROM jobs WHERE id=?", (job_1,))
+                assert j1_row["status"] == "complete"
+                assert j1_row["error"] is None
+                j1_result = json.loads(j1_row["result"])
+                assert j1_result == {
+                    "embeddings": 0,
+                    "scored": 0,
+                    "skipped": "superseded_embedding_target",
+                }
+
+                # Superseded job_1 must NOT have written ollama vectors, published ollama scores, or pruned local/legacy caches.
+                assert (
+                    row("SELECT COUNT(*) AS count FROM embeddings WHERE backend='ollama'")[
+                        "count"
+                    ]
+                    == 0
+                )
+                assert (
+                    row("SELECT COUNT(*) AS count FROM embeddings WHERE backend='local'")[
+                        "count"
+                    ]
+                    == 8
+                )
+                assert (
+                    row("SELECT COUNT(*) AS count FROM embeddings WHERE backend='legacy'")[
+                        "count"
+                    ]
+                    == 1
+                )
+                assert (
+                    row(
+                        "SELECT COUNT(*) AS count FROM scoring_batches WHERE embedding_backend='ollama'"
+                    )["count"]
+                    == 0
+                )
+                assert {
+                    r["score_batch_id"] for r in rows("SELECT score_batch_id FROM candidates")
+                } == initial_batches
+
+                # Release M3 so the deduplicated follow-up job_2 completes for the latest target.
+                release_m3.set()
+                for _ in range(60):
+                    j2_row = row("SELECT status, result, error FROM jobs WHERE id=?", (job_2,))
+                    if j2_row["status"] in {"complete", "failed"}:
+                        break
+                    await asyncio.sleep(0.05)
+                assert j2_row["status"] == "complete", j2_row
+                assert json.loads(j2_row["result"]) == {"embeddings": 8, "scored": 4}
+            finally:
+                stop.set()
+                release_m1.set()
+                release_m3.set()
+                await asyncio.wait_for(worker, timeout=3)
+
+    asyncio.run(scenario())
+
+    # After job_2 completes, only openai-compatible/text-embedding-3-small vectors remain and all candidates use its batch.
+    stored_models = {
+        (r["backend"], r["model"])
+        for r in rows("SELECT DISTINCT backend, model FROM embeddings")
+    }
+    assert stored_models == {("openai-compatible", "text-embedding-3-small")}
+    assert row("SELECT COUNT(*) AS count FROM embeddings")["count"] == 8
+    final_batches = {
+        r["score_batch_id"] for r in rows("SELECT score_batch_id FROM candidates")
+    }
+    assert len(final_batches) == 1
+    final_batch_id = next(iter(final_batches))
+    assert final_batch_id not in initial_batches
+    assert row(
+        "SELECT embedding_backend, embedding_model FROM scoring_batches WHERE id=?",
+        (final_batch_id,),
+    ) == {
+        "embedding_backend": "openai-compatible",
+        "embedding_model": "text-embedding-3-small",
+    }
+
+
+def test_same_backend_model_endpoint_changes_and_aba_reverts_fence_rebuild_score_and_prune(
+    database, monkeypatch
+):
+    import httpx
+    from afterword_engine import profiles
+    from afterword_engine.embeddings import EmbeddingTargetSupersededError
+    from afterword_engine.jobs import worker_loop
+    from afterword_engine.maintenance import prune_stale_and_dismissed_embeddings
+
+    profiles.initialize_auth()
+    assert asyncio.run(score_all("local", "hashing-768")) == 4
+
+    url_a_inflight = asyncio.Event()
+    release_url_a_first = asyncio.Event()
+
+    class _EndpointAwareOllamaEmbedder(_DeterministicModelEmbedder):
+        def __init__(self, url: str, model: str, *, gate_first: bool = False):
+            bias = (
+                [0.98, 0.02, 0.01]
+                if "ollama-a" in url
+                else [0.02, 0.98, 0.01]
+            )
+            super().__init__("ollama", model, bias)
+            self.url = url.rstrip("/")
+            self._gate_first = gate_first
+
+        async def embed(self, texts: list[str]) -> list[list[float]]:
+            if self._gate_first and texts != ["Bookward embedding health check"]:
+                url_a_inflight.set()
+                await release_url_a_first.wait()
+            return await super().embed(texts)
+
+    call_counter = {"ollama_a_rebuilds": 0}
+
+    def fake_get_embedder(backend=None, model=None, url=None, api_key=None):
+        resolved_backend, resolved_model = resolve_embedding_target(backend, model)
+        resolved_url = str(url or settings.embedding_url).strip().rstrip("/")
+        if resolved_backend == "ollama":
+            gate = False
+            if "ollama-a" in resolved_url and call_counter["ollama_a_rebuilds"] == 1:
+                # call 0 is health check for save #1; call 1 is job_1's rebuild_all_embeddings!
+                gate = True
+            if "ollama-a" in resolved_url:
+                call_counter["ollama_a_rebuilds"] += 1
+            return _EndpointAwareOllamaEmbedder(resolved_url, resolved_model, gate_first=gate)
+        return _DeterministicModelEmbedder(resolved_backend, resolved_model, [0.4, 0.4, 0.2])
+
+    monkeypatch.setattr(main_module, "get_embedder", fake_get_embedder)
+    monkeypatch.setattr("afterword_engine.scoring.get_embedder", fake_get_embedder)
+
+    headers = authenticated_headers()
+
+    # Part 1: Same (backend, model) = ('ollama', 'qwen3-embedding:0.6b') with ABA URL changes:
+    # ollama-a -> ollama-b -> ollama-a while job_1 (ollama-a, gen=1) is in flight!
+    async def run_aba_endpoint_scenario():
+        stop = asyncio.Event()
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver", headers=headers
+        ) as client:
+            s1 = await client.put(
+                "/api/settings",
+                json={
+                    "embedding_backend": "ollama",
+                    "embedding_model": "qwen3-embedding:0.6b",
+                    "embedding_url": "http://ollama-a:11434",
+                },
+            )
+            assert s1.status_code == 200
+            job_1 = s1.json()["rebuild_job_id"]
+
+            worker = asyncio.create_task(worker_loop(main_module.handle_job, stop))
+            try:
+                await asyncio.wait_for(url_a_inflight.wait(), timeout=3)
+
+                # Same backend & model, different endpoint URL (ollama-b) -> queues job_2, gen=2.
+                s2 = await client.put(
+                    "/api/settings",
+                    json={
+                        "embedding_backend": "ollama",
+                        "embedding_model": "qwen3-embedding:0.6b",
+                        "embedding_url": "http://ollama-b:11434",
+                    },
+                )
+                assert s2.status_code == 200
+                job_2 = s2.json()["rebuild_job_id"]
+                assert job_2 and job_2 != job_1
+
+                # Consecutive revert BACK to ollama-a while job_1 is still in flight -> deduplicates job_2, gen=3!
+                s3 = await client.put(
+                    "/api/settings",
+                    json={
+                        "embedding_backend": "ollama",
+                        "embedding_model": "qwen3-embedding:0.6b",
+                        "embedding_url": "http://ollama-a:11434",
+                    },
+                )
+                assert s3.status_code == 200
+                assert s3.json()["rebuild_job_id"] == job_2
+                assert main_module.private_settings()["embedding_target_generation"] == "3"
+
+                release_url_a_first.set()
+                for _ in range(60):
+                    j1_done = row("SELECT status, result FROM jobs WHERE id=?", (job_1,))
+                    j2_done = row("SELECT status, result FROM jobs WHERE id=?", (job_2,))
+                    if j1_done["status"] == "complete" and j2_done["status"] == "complete":
+                        break
+                    await asyncio.sleep(0.05)
+
+                # Even though active URL returned to ollama-a, job_1 (gen=1) was superseded by gen=3!
+                assert json.loads(j1_done["result"]) == {
+                    "embeddings": 0,
+                    "scored": 0,
+                    "skipped": "superseded_embedding_target",
+                }
+                assert json.loads(j2_done["result"]) == {"embeddings": 8, "scored": 4}
+            finally:
+                stop.set()
+                release_url_a_first.set()
+                await asyncio.wait_for(worker, timeout=3)
+
+    asyncio.run(run_aba_endpoint_scenario())
+
+    # Part 2: Direct score_all, _prune_stale_embeddings, & maintenance prune fence against
+    # endpoint/generation changes inside their write transactions.
+    existing_read_id = row("SELECT id FROM reads ORDER BY id LIMIT 1")["id"]
+    stale_fence = main_module.embedding_target_fence_from_settings(
+        main_module.private_settings()
+    )
+    batches_before = row("SELECT COUNT(*) AS count FROM scoring_batches")["count"]
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
+            "VALUES('read',?,'local','hashing-768',?,?,?)",
+            (existing_read_id, b"\x00\x00\x80\x3f", 1, "keep-until-new-rebuild"),
+        )
+        # Same backend & model ('ollama', 'qwen3-embedding:0.6b'), but endpoint changed to ollama-b!
+        con.execute(
+            "UPDATE settings SET value='http://ollama-b:11434' WHERE key='embedding_url'"
+        )
+
+    with pytest.raises(EmbeddingTargetSupersededError):
+        asyncio.run(
+            score_all("ollama", "qwen3-embedding:0.6b", expected_fence=stale_fence)
+        )
+    assert row("SELECT COUNT(*) AS count FROM scoring_batches")["count"] == batches_before
+
+    with pytest.raises(EmbeddingTargetSupersededError):
+        main_module._prune_stale_embeddings(
+            "ollama", "qwen3-embedding:0.6b", expected_fence=stale_fence
+        )
+    assert (
+        row(
+            "SELECT COUNT(*) AS count FROM embeddings WHERE backend='local' AND entity_id=?",
+            (existing_read_id,),
+        )["count"]
+        == 1
+    )
+
+    # Also verify score_all fences inside its write transaction when settings change mid-scoring
+    # (after score_all starts and embeds/loads vectors, before score_batch publication).
+    mid_score_fence = main_module.embedding_target_fence_from_settings(
+        main_module.private_settings()
+    )
+    orig_embedder = fake_get_embedder(
+        "ollama", "qwen3-embedding:0.6b", "http://ollama-b:11434", ""
+    )
+
+    class _MutateSettingsDuringScoreEmbedder(_DeterministicModelEmbedder):
+        def __init__(self):
+            super().__init__("ollama", "qwen3-embedding:0.6b", [0.02, 0.98, 0.01])
+
+        async def embed(self, texts: list[str]) -> list[list[float]]:
+            vecs = await orig_embedder.embed(texts)
+            with transaction() as con:
+                con.execute(
+                    "UPDATE settings SET value='http://ollama-mid-score:11434' "
+                    "WHERE key='embedding_url'"
+                )
+            return vecs
+
+    with transaction() as con:
+        # Clear cached candidate vectors so score_all invokes embed() before its write transaction.
+        con.execute(
+            "DELETE FROM embeddings WHERE entity_type='candidate' AND backend='ollama'"
+        )
+    with pytest.raises(EmbeddingTargetSupersededError):
+        asyncio.run(
+            score_all(
+                "ollama",
+                "qwen3-embedding:0.6b",
+                embedder=_MutateSettingsDuringScoreEmbedder(),
+                expected_fence=mid_score_fence,
+            )
+        )
+    assert row("SELECT COUNT(*) AS count FROM scoring_batches")["count"] == batches_before
+
+    # Restore candidate vectors for active target so maintenance would normally prune stale models,
+    # then verify maintenance prune_stale_and_dismissed_embeddings aborts stale-model delete if
+    # target changes before the write step.
+    active_fence = main_module.embedding_target_fence_from_settings(
+        main_module.private_settings()
+    )
+    assert (
+        asyncio.run(
+            main_module.rebuild_all_embeddings(
+                "ollama",
+                "qwen3-embedding:0.6b",
+                url="http://ollama-mid-score:11434",
+                expected_fence=active_fence,
+            )
+        )["embeddings"]
+        == 8
+    )
+
+    import afterword_engine.maintenance as maintenance_module
+
+    orig_read_with_con = maintenance_module._read_with_connection
+
+    def mutating_read_with_con(connection, fn):
+        result = orig_read_with_con(connection, fn)
+        if fn is maintenance_module.read_embedding_target_fence:
+            with transaction() as writer:
+                writer.execute(
+                    "UPDATE settings SET value='http://ollama-c:11434' WHERE key='embedding_url'"
+                )
+        return result
+
+    monkeypatch.setattr(maintenance_module, "_read_with_connection", mutating_read_with_con)
+    maint = prune_stale_and_dismissed_embeddings()
+    assert maint["removed_orphan_or_virtual"] == 0
+    assert maint["removed_stale_model"] == 0
+    assert (
+        row(
+            "SELECT COUNT(*) AS count FROM embeddings WHERE backend='local' AND entity_id=?",
+            (existing_read_id,),
+        )["count"]
+        == 1
+    )
 
 
 def test_score_all_respects_decoupled_openlibrary_work_ids_and_unverified_isbns_on_saved_shelves(

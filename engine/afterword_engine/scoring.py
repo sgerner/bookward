@@ -5,11 +5,22 @@ from datetime import datetime, timezone
 
 import numpy as np
 
-from .database import fenced_async, rows, transaction, connect
-from .embeddings import get_embedder, content_hash, vector_blob
+from .database import RestoreEpochError, fenced_async, rows, transaction, connect
+from .embeddings import (
+    EmbeddingTargetFence,
+    EmbeddingTargetSupersededError,
+    active_embedding_target_fence,
+    content_hash,
+    embedding_target_fence_scope,
+    get_embedder,
+    read_embedding_target_fence,
+    vector_blob,
+    verify_embedding_target_fence,
+)
 from .ranking import normalized_vector_matrix as _normalized_vectors, rank_candidates
 from .identity import ReadIdentityIndex
 from .subjects import normalize_subjects
+from .tenancy import ProfileDeletedError
 SCORING_BATCH_SIZE = 256
 LOGGER = logging.getLogger(__name__)
 
@@ -44,6 +55,7 @@ async def cached_vectors(
     force=False,
     persist=True,
     expected_dimensions=None,
+    expected_fence: EmbeddingTargetFence | None = None,
 ):
     if expected_dimensions is not None and (
         isinstance(expected_dimensions, bool)
@@ -110,6 +122,7 @@ async def cached_vectors(
         if persist:
             cache_rows = []
             with transaction() as con:
+                verify_embedding_target_fence(con, expected_fence)
                 for (index,item,_text,digest), vector in zip(missing,generated):
                     vectors[index] = vector
                     cache_rows.append(
@@ -203,7 +216,25 @@ def _max_cosine_similarities(vectors, references, default):
     return best
 
 @fenced_async
-async def score_all(backend=None, model=None, url=None, api_key=None, embedder=None):
+async def score_all(
+    backend=None,
+    model=None,
+    url=None,
+    api_key=None,
+    embedder=None,
+    *,
+    expected_fence: EmbeddingTargetFence | None = None,
+):
+    with connect() as con:
+        fence = (
+            expected_fence
+            if expected_fence is not None
+            else active_embedding_target_fence()
+        )
+        if fence is None:
+            fence = read_embedding_target_fence(con)
+        else:
+            verify_embedding_target_fence(con, fence)
     reads = rows("SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id")
     read_history = rows("SELECT * FROM reads ORDER BY id")
     read_metadata_rows = rows(
@@ -246,6 +277,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         if not read_identity_index.matches(item)
     ]
     with transaction() as con:
+        verify_embedding_target_fence(con, fence)
         con.execute(
             """UPDATE candidates SET status='new', score=0, explanation='[]',
             score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
@@ -280,13 +312,14 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     with connect() as con:
         attach_publication_years(con, reads, candidates)
     embedder = embedder or get_embedder(backend, model, url, api_key)
-    read_vectors = await cached_vectors(embedder,"read",reads)
-    all_candidate_vectors = await cached_vectors(
-        embedder,
-        "candidate",
-        candidate_items,
-        expected_dimensions=_vector_dimensions(read_vectors),
-    )
+    with embedding_target_fence_scope(fence):
+        read_vectors = await cached_vectors(embedder, "read", reads)
+        all_candidate_vectors = await cached_vectors(
+            embedder,
+            "candidate",
+            candidate_items,
+            expected_dimensions=_vector_dimensions(read_vectors),
+        )
     vectors_by_id = {
         int(item["id"]): vector
         for item, vector in zip(candidate_items, all_candidate_vectors)
@@ -308,6 +341,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     batch_id = uuid.uuid4().hex
     captured_at = datetime.now(timezone.utc).isoformat()
     with transaction() as con:
+        verify_embedding_target_fence(con, fence)
         written = []
         to_read_written_ids: list[int] = []
         for candidate in ranked:
@@ -387,6 +421,12 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                         (batch_id, *sorted(written_ids)),
                     )
                 con.execute("RELEASE SAVEPOINT scoring_batch_evidence")
+            except (
+                RestoreEpochError,
+                ProfileDeletedError,
+                EmbeddingTargetSupersededError,
+            ):
+                raise
             except Exception:
                 try:
                     con.execute("ROLLBACK TO SAVEPOINT scoring_batch_evidence")
@@ -398,7 +438,14 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
 
 
 @fenced_async
-async def rebuild_all_embeddings(backend=None, model=None, url=None, api_key=None):
+async def rebuild_all_embeddings(
+    backend=None,
+    model=None,
+    url=None,
+    api_key=None,
+    *,
+    expected_fence: EmbeddingTargetFence | None = None,
+):
     """Generate a fresh embedding set for every stored read and candidate.
 
     Scoring intentionally embeds only rated reads and active candidates for
@@ -407,6 +454,16 @@ async def rebuild_all_embeddings(backend=None, model=None, url=None, api_key=Non
     vectors for the selected provider are replaced only after the complete
     replacement set has been generated successfully.
     """
+    with connect() as con:
+        fence = (
+            expected_fence
+            if expected_fence is not None
+            else active_embedding_target_fence()
+        )
+        if fence is None:
+            fence = read_embedding_target_fence(con)
+        else:
+            verify_embedding_target_fence(con, fence)
     embedder = get_embedder(backend, model, url, api_key)
     reads = rows("SELECT * FROM reads")
     candidates = rows("SELECT * FROM candidates")
@@ -422,6 +479,7 @@ async def rebuild_all_embeddings(backend=None, model=None, url=None, api_key=Non
         expected_dimensions=_vector_dimensions(read_vectors),
     )
     with transaction() as con:
+        verify_embedding_target_fence(con, fence)
         con.execute(
             "DELETE FROM embeddings WHERE backend=? AND model=?",
             (embedder.name, embedder.model),
@@ -443,7 +501,14 @@ async def rebuild_all_embeddings(backend=None, model=None, url=None, api_key=Non
                         content_hash(document(item)),
                     ),
                 )
-    scored = await score_all(backend, model, url, api_key, embedder=embedder)
+    with embedding_target_fence_scope(fence):
+        scored = await score_all(
+            backend,
+            model,
+            url,
+            api_key,
+            embedder=embedder,
+        )
     return {
         "embeddings": len(reads) + len(candidates),
         "scored": scored,

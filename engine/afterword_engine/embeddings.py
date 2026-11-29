@@ -2,6 +2,11 @@ import hashlib
 import os
 import time
 import asyncio
+from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any
 import httpx
 import numpy as np
 from sklearn.feature_extraction.text import HashingVectorizer
@@ -126,6 +131,101 @@ def resolve_embedding_target(backend=None, model=None) -> tuple[str, str]:
         else raw_model
     )
     return resolved_backend, resolved_model
+
+
+EMBEDDING_TARGET_GENERATION_KEY = "embedding_target_generation"
+
+
+@dataclass(frozen=True)
+class EmbeddingTargetFence:
+    backend: str
+    model: str
+    url: str
+    generation: int = 0
+
+
+class EmbeddingTargetSupersededError(RuntimeError):
+    """Raised when the active embedding configuration changed before commit."""
+
+
+_ACTIVE_EMBEDDING_TARGET_FENCE: ContextVar[EmbeddingTargetFence | None] = ContextVar(
+    "afterword_active_embedding_target_fence",
+    default=None,
+)
+
+
+def active_embedding_target_fence() -> EmbeddingTargetFence | None:
+    return _ACTIVE_EMBEDDING_TARGET_FENCE.get()
+
+
+@contextmanager
+def embedding_target_fence_scope(fence: EmbeddingTargetFence | None):
+    token = _ACTIVE_EMBEDDING_TARGET_FENCE.set(fence)
+    try:
+        yield fence
+    finally:
+        _ACTIVE_EMBEDDING_TARGET_FENCE.reset(token)
+
+
+def normalize_embedding_url(url=None) -> str:
+    return str(url or "").strip().rstrip("/")
+
+
+def resolve_embedding_target_spec(
+    cfg: Mapping[str, Any] | None = None,
+) -> tuple[str, str, str]:
+    source = cfg or {}
+    resolved_backend, resolved_model = resolve_embedding_target(
+        source.get("embedding_backend", settings.embedding_backend),
+        source.get("embedding_model", settings.embedding_model),
+    )
+    normalized_url = normalize_embedding_url(
+        source.get("embedding_url", settings.embedding_url)
+    )
+    return resolved_backend, resolved_model, normalized_url
+
+
+def embedding_target_fence_from_settings(
+    cfg: Mapping[str, Any] | None = None,
+) -> EmbeddingTargetFence:
+    backend, model, url = resolve_embedding_target_spec(cfg)
+    raw_generation = (cfg or {}).get(EMBEDDING_TARGET_GENERATION_KEY, "0")
+    try:
+        generation = max(0, int(raw_generation))
+    except (TypeError, ValueError):
+        generation = 0
+    return EmbeddingTargetFence(
+        backend=backend,
+        model=model,
+        url=url,
+        generation=generation,
+    )
+
+
+def read_embedding_target_fence(con) -> EmbeddingTargetFence:
+    stored = {
+        str(item[0]): str(item[1] or "")
+        for item in con.execute(
+            "SELECT key, value FROM settings WHERE key IN ("
+            "'embedding_backend', 'embedding_model', 'embedding_url', 'embedding_target_generation'"
+            ")"
+        ).fetchall()
+    }
+    return embedding_target_fence_from_settings(stored)
+
+
+def verify_embedding_target_fence(
+    con, expected: EmbeddingTargetFence | None = None
+) -> EmbeddingTargetFence:
+    target_fence = (
+        expected if expected is not None else active_embedding_target_fence()
+    )
+    actual = read_embedding_target_fence(con)
+    if target_fence is not None and actual != target_fence:
+        raise EmbeddingTargetSupersededError(
+            "Embedding configuration changed during operation"
+        )
+    return actual
 
 
 def get_embedder(backend=None, model=None, url=None, api_key=None):
