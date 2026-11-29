@@ -235,7 +235,7 @@ def _claim_profile_job(
                     )
                     if not recovery_throttled and cooldown > 0:
                         cutoff = (
-                            datetime.now(timezone.utc) - timedelta(seconds=cooldown)
+                            datetime.now(UTC) - timedelta(seconds=cooldown)
                         ).isoformat()
                         recovery_throttled = bool(
                             row(
