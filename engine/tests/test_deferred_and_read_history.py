@@ -1174,6 +1174,57 @@ def test_delete_reading_history_move_to_shortlist_multi_edition_suppression_and_
     assert row("SELECT status FROM candidates WHERE id=?", (multi_ed_cid,))["status"] == "recommended"
     assert multi_ed_cid in {item["id"] for item in client.get("/api/recommendations?status=recommended").json()}
 
+    # 3b. Decoupled Open Library work IDs + read_metadata match across editions while unverified v6 catalog ISBN bags do not collide.
+    from afterword_engine.ingestion import read_metadata_identity_hash
+
+    with transaction() as con:
+        decoupled_cid = _insert_accepted_candidate(
+            con,
+            title="Translated Edition Title",
+            author="Different Pen Name",
+            score=87.0,
+            status="read",
+        )
+        con.execute(
+            "UPDATE candidate_quality SET provider='google_books', work_id='gb-work-777', "
+            "openlibrary_work_id='/works/OL77777W', audit_version='candidate-quality-v6' "
+            "WHERE candidate_id=?",
+            (decoupled_cid,),
+        )
+        unverified_bag_cid = _insert_accepted_candidate(
+            con,
+            title="Unrelated Anthology",
+            author="Unrelated Editor",
+            score=81.0,
+            status="read",
+        )
+        con.execute(
+            "UPDATE candidate_quality SET isbn13='9780140449136', isbn_verified=0, "
+            "audit_version='candidate-quality-v6' WHERE candidate_id=?",
+            (unverified_bag_cid,),
+        )
+        decoupled_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,isbn,rating,source) "
+                "VALUES('Original Edition Title','Original Author','9780140449136',5,'goodreads_csv')"
+            ).lastrowid
+        )
+        decoupled_read_row = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (decoupled_read_id,)).fetchone()
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO read_metadata"
+            "(read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash) "
+            "VALUES(?,'/works/OL77777W','openlibrary','/works/OL77777W',?)",
+            (decoupled_read_id, read_metadata_identity_hash(decoupled_read_row)),
+        )
+
+    del_decoupled = client.delete(f"/api/reading-history/{decoupled_read_id}")
+    assert del_decoupled.status_code == 200
+    assert del_decoupled.json()["updated_candidate_ids"] == [decoupled_cid]
+    assert row("SELECT status FROM candidates WHERE id=?", (decoupled_cid,))["status"] == "recommended"
+    assert row("SELECT status FROM candidates WHERE id=?", (unverified_bag_cid,))["status"] == "read"
+
     # 4. Tenant isolation on DELETE (both browser session and v1 bearer token).
     with transaction() as con:
         owner_secret_read_id = int(
