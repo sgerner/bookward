@@ -2333,11 +2333,13 @@ describe("page actions", () => {
   });
 
   it("forwards historical undated Mark Read submissions and validates optional dates", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ status: "read", read_id: 12 }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }),
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ status: "read", read_id: 12 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
     );
     vi.stubGlobal("fetch", fetchMock);
     const body = new FormData();
@@ -2368,9 +2370,38 @@ describe("page actions", () => {
     expect(futureResult.status).toBe(400);
     expect(futureResult.data.message).toContain("cannot be in the future");
     expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const quarterBody = new FormData();
+    quarterBody.set("id", "42");
+    quarterBody.set("rating", "4.25");
+    const quarterResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: quarterBody }),
+    } as never);
+    expect(quarterResult).toEqual({
+      message: "Marked Read and added to your history with a 4.25-star rating.",
+    });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "http://127.0.0.1:8000/api/recommendations/42/read",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ rating: 4.25 }),
+      }),
+    );
+
+    for (const invalidRating of ["4.3", "3.33", "0", "-0.25", "5.25", "6"]) {
+      const invalidBody = new FormData();
+      invalidBody.set("id", "42");
+      invalidBody.set("rating", invalidRating);
+      const invalidResult = (await actions.markRead!({
+        request: new Request("http://afterword.test", { method: "POST", body: invalidBody }),
+      } as never)) as { status: number; data: { message: string } };
+      expect(invalidResult.status).toBe(400);
+      expect(invalidResult.data.message).toContain("0.25-star increments");
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("accepts local today in Asia/Tokyo and Pacific/Auckland across UTC day boundaries in markRead and rejects future dates", async () => {
+  it("accepts local today in Asia/Tokyo and Pacific/Auckland across UTC day boundaries in markRead (including with a quarter-star rating) and rejects future dates", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-11-26T20:30:00Z"));
     try {
@@ -2404,6 +2435,32 @@ describe("page actions", () => {
         );
       }
 
+      const combinedBody = new FormData();
+      combinedBody.set("id", "42");
+      combinedBody.set("rating", "4.25");
+      combinedBody.set("read_at", "2026-11-27");
+      combinedBody.set("timezone", "Asia/Tokyo");
+      const combinedResult = await actions.markRead!({
+        request: new Request("http://afterword.test", {
+          method: "POST",
+          body: combinedBody,
+        }),
+      } as never);
+      expect(combinedResult).toEqual({
+        message: "Marked Read and added to your history with a 4.25-star rating.",
+      });
+      expect(fetchMock).toHaveBeenLastCalledWith(
+        "http://127.0.0.1:8000/api/recommendations/42/read",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({
+            rating: 4.25,
+            read_at: "2026-11-27",
+            timezone: "Asia/Tokyo",
+          }),
+        }),
+      );
+
       const westOfUtcBody = new FormData();
       westOfUtcBody.set("id", "42");
       westOfUtcBody.set("read_at", "2026-11-27");
@@ -2429,7 +2486,7 @@ describe("page actions", () => {
       } as never)) as { status: number; data: { message: string } };
       expect(tomorrowResult.status).toBe(400);
       expect(tomorrowResult.data.message).toContain("cannot be in the future");
-      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
     } finally {
       vi.useRealTimers();
     }

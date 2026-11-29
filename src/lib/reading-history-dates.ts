@@ -11,6 +11,44 @@ export const READ_DATE_UPDATE_VALIDATION_MESSAGE =
   "Enter a valid completion date (YYYY-MM-DD), or null to clear.";
 export const FUTURE_READ_DATE_MESSAGE =
   "Completion date cannot be in the future.";
+export const QUARTER_STAR_RATING_VALIDATION_MESSAGE =
+  "Rating must be in 0.25-star increments from 0.25 to 5, or null for unrated.";
+
+export function isQuarterStarRating(value: unknown, max = 5): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= 0.25 &&
+    value <= max &&
+    Number.isInteger(value * 4)
+  );
+}
+
+export function parseStarRating(raw: unknown): ParsedValue<number | null> {
+  if (raw === null) {
+    return { ok: true, value: null };
+  }
+  if (raw === undefined || typeof raw === "boolean") {
+    return { ok: false, message: QUARTER_STAR_RATING_VALIDATION_MESSAGE };
+  }
+  if (typeof raw === "number") {
+    if (isQuarterStarRating(raw)) {
+      return { ok: true, value: raw };
+    }
+    return { ok: false, message: QUARTER_STAR_RATING_VALIDATION_MESSAGE };
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^(?:0|[1-5])(?:\.\d+)?$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (isQuarterStarRating(parsed)) {
+        return { ok: true, value: parsed };
+      }
+    }
+    return { ok: false, message: QUARTER_STAR_RATING_VALIDATION_MESSAGE };
+  }
+  return { ok: false, message: QUARTER_STAR_RATING_VALIDATION_MESSAGE };
+}
 
 const IANA_TIMEZONE_PATTERN = /^[A-Za-z0-9_+.-]+(?:\/[A-Za-z0-9_+.-]+)*$/;
 const MAX_LOCAL_OFFSET_MS = 14 * 60 * 60 * 1000;

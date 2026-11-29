@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   FUTURE_READ_DATE_MESSAGE,
+  QUARTER_STAR_RATING_VALIDATION_MESSAGE,
   READ_DATE_INPUT_VALIDATION_MESSAGE,
   READ_DATE_UPDATE_VALIDATION_MESSAGE,
   applyDateOverrides,
@@ -9,14 +10,64 @@ import {
   deriveRecentReads,
   formatHistoryDate,
   formatLocalIsoDate,
+  isQuarterStarRating,
   isReadDateSaveDisabled,
   parseOptionalReadAtInput,
   parseReadAtUpdatePayload,
+  parseStarRating,
   resolveMaxIsoDate,
   toDateInputValue,
 } from "./reading-history-dates";
 
 describe("reading-history-dates", () => {
+  it("validates 0.25-star increments from 0.25 to 5.0 and rejects non-quarter or out-of-range values", () => {
+    for (let step = 1; step <= 20; step += 1) {
+      const rating = step / 4;
+      expect(isQuarterStarRating(rating)).toBe(true);
+      expect(parseStarRating(rating)).toEqual({ ok: true, value: rating });
+      expect(parseStarRating(String(rating))).toEqual({ ok: true, value: rating });
+      expect(parseStarRating(` ${rating.toFixed(2)} `)).toEqual({
+        ok: true,
+        value: rating,
+      });
+    }
+    expect(parseStarRating("4.0")).toEqual({ ok: true, value: 4 });
+    expect(parseStarRating(null)).toEqual({ ok: true, value: null });
+
+    for (const invalid of [
+      undefined,
+      "",
+      "   ",
+      0,
+      -0.25,
+      -1,
+      5.25,
+      6,
+      4.3,
+      3.33,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      true,
+      false,
+      "0",
+      "5.25",
+      "4.3",
+      "3.33",
+      "+4",
+      "1e0",
+      ".5",
+      "4.",
+      "five",
+      {},
+      [],
+    ]) {
+      expect(parseStarRating(invalid)).toEqual({
+        ok: false,
+        message: QUARTER_STAR_RATING_VALIDATION_MESSAGE,
+      });
+    }
+  });
+
   it("formats bare calendar dates identically across UTC-12 through UTC+14 while keeping timestamps local", () => {
     const timeZones = [
       "Etc/GMT+12",

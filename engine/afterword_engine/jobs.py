@@ -292,12 +292,7 @@ def _fail_claimed_job(
 
 
 def _requeue_aborted_job(
-    profile_id: str,
-    job_id: str,
-    lease_token: str,
-    epoch: int,
-    *,
-    lease_lost: bool = False,
+    profile_id: str, job_id: str, lease_token: str, epoch: int
 ) -> bool:
     """Return a cancelled job to ``queued`` without waiting on an exclusive lock."""
 
@@ -305,35 +300,56 @@ def _requeue_aborted_job(
 
     with (
         profile_scope(profile_id),
-        database_lock().try_shared(allow_during_quiesce=not lease_lost) as acquired,
+        database_lock().try_shared(allow_during_quiesce=True) as acquired,
     ):
         if not acquired:
             return False
         with bind_restore_epoch(epoch), transaction() as con:
-            if lease_lost:
+            updated = con.execute(
+                "UPDATE jobs SET status='queued',started_at=NULL,heartbeat_at=NULL,"
+                "lease_token=NULL,attempts=CASE WHEN attempts>0 THEN attempts-1 ELSE 0 END "
+                "WHERE id=? AND status='running' AND lease_token=?",
+                (job_id, lease_token),
+            ).rowcount
+        return bool(updated)
+
+
+def _expire_aborted_job(
+    profile_id: str, job_id: str, lease_token: str, epoch: int
+) -> bool:
+    """Release an expired lease without refunding ``attempts``."""
+
+    from .tenancy import profile_scope
+
+    with (
+        profile_scope(profile_id),
+        database_lock().try_shared() as acquired,
+    ):
+        if not acquired:
+            return False
+        with bind_restore_epoch(epoch), transaction() as con:
+            current_row = con.execute(
+                "SELECT attempts FROM jobs WHERE id=? AND status='running' AND lease_token=?",
+                (job_id, lease_token),
+            ).fetchone()
+            if not current_row:
+                return False
+            if int(current_row["attempts"] or 0) >= JOB_MAX_ATTEMPTS:
                 updated = con.execute(
-                    "UPDATE jobs SET "
-                    "status=CASE WHEN COALESCE(attempts, 0) >= ? THEN 'failed' ELSE 'queued' END,"
-                    "error=CASE WHEN COALESCE(attempts, 0) >= ? THEN ? ELSE error END,"
-                    "finished_at=CASE WHEN COALESCE(attempts, 0) >= ? THEN ? ELSE finished_at END,"
-                    "started_at=CASE WHEN COALESCE(attempts, 0) >= ? THEN started_at ELSE NULL END,"
+                    "UPDATE jobs SET status='failed',error=?,finished_at=?,"
                     "heartbeat_at=NULL,lease_token=NULL "
                     "WHERE id=? AND status='running' AND lease_token=?",
                     (
-                        JOB_MAX_ATTEMPTS,
-                        JOB_MAX_ATTEMPTS,
                         "Job lease expired after maximum attempts",
-                        JOB_MAX_ATTEMPTS,
                         now(),
-                        JOB_MAX_ATTEMPTS,
                         job_id,
                         lease_token,
                     ),
                 ).rowcount
             else:
                 updated = con.execute(
-                    "UPDATE jobs SET status='queued',started_at=NULL,heartbeat_at=NULL,"
-                    "lease_token=NULL,attempts=CASE WHEN attempts>0 THEN attempts-1 ELSE 0 END "
+                    "UPDATE jobs SET status='queued',started_at=NULL,"
+                    "heartbeat_at=NULL,lease_token=NULL "
                     "WHERE id=? AND status='running' AND lease_token=?",
                     (job_id, lease_token),
                 ).rowcount
@@ -417,10 +433,12 @@ async def worker_loop(handler, stop):
                     heartbeat_stop = Event()
                     job_aborted = Event()
                     lease_lost = Event()
+                    lease_expired = Event()
                     job_token = _ACTIVE_JOB_CONTEXT.set((job["id"], lease_token, stop))
                     handler_task = asyncio.create_task(handler(job["kind"]))
 
-                    def _request_handler_cancel() -> None:
+                    def cancel_handler() -> None:
+                        job_aborted.set()
                         if get_ident() == loop_thread_id:
                             handler_task.cancel()
                             return
@@ -429,14 +447,14 @@ async def worker_loop(handler, stop):
                         except RuntimeError:
                             pass
 
-                    def cancel_handler() -> None:
-                        job_aborted.set()
-                        _request_handler_cancel()
-
-                    def cancel_lost_lease() -> None:
+                    def cancel_on_lost_lease() -> None:
                         lease_lost.set()
-                        job_aborted.set()
-                        _request_handler_cancel()
+                        cancel_handler()
+
+                    def cancel_on_lease_expired() -> None:
+                        lease_expired.set()
+                        lease_lost.set()
+                        cancel_handler()
 
                     try:
                         with lock.track_worker_job(cancel_handler, loop_thread_id):
@@ -447,11 +465,12 @@ async def worker_loop(handler, stop):
                                     job["id"],
                                     lease_token,
                                     heartbeat_stop,
-                                    cancel_lost_lease,
+                                    cancel_on_lost_lease,
                                     epoch,
                                 ),
                                 kwargs={
                                     "lease_started_monotonic": lease_started_monotonic,
+                                    "on_lease_expired": cancel_on_lease_expired,
                                 },
                                 name=f"job-heartbeat-{job['id'][:8]}",
                                 daemon=True,
@@ -483,28 +502,37 @@ async def worker_loop(handler, stop):
                                         handler_task, return_exceptions=True
                                     )
                                 reset_profile_ready(profile_id)
-                                try:
-                                    await asyncio.to_thread(
-                                        _requeue_aborted_job,
-                                        profile_id,
-                                        job["id"],
-                                        lease_token,
-                                        epoch,
-                                        lease_lost=lease_lost.is_set(),
+                                cleanup_fn = (
+                                    _expire_aborted_job
+                                    if lease_expired.is_set()
+                                    else (
+                                        _requeue_aborted_job
+                                        if not lease_lost.is_set()
+                                        else None
                                     )
-                                except ProfileDeletedError:
-                                    raise
-                                except RestoreEpochError:
-                                    pass
-                                except asyncio.CancelledError:
-                                    if not outer_cancelling:
+                                )
+                                if cleanup_fn is not None:
+                                    try:
+                                        await asyncio.to_thread(
+                                            cleanup_fn,
+                                            profile_id,
+                                            job["id"],
+                                            lease_token,
+                                            epoch,
+                                        )
+                                    except ProfileDeletedError:
                                         raise
-                                except Exception:
-                                    LOGGER.debug(
-                                        "Could not immediately requeue cancelled job %s",
-                                        job["id"],
-                                        exc_info=True,
-                                    )
+                                    except RestoreEpochError:
+                                        pass
+                                    except asyncio.CancelledError:
+                                        if not outer_cancelling:
+                                            raise
+                                    except Exception:
+                                        LOGGER.debug(
+                                            "Could not immediately requeue cancelled job %s",
+                                            job["id"],
+                                            exc_info=True,
+                                        )
                                 if not job_aborted.is_set() or outer_cancelling:
                                     raise
                             except ProfileDeletedError:
@@ -580,6 +608,7 @@ def _heartbeat(
     expected_epoch: int | None = None,
     *,
     lease_started_monotonic: float | None = None,
+    on_lease_expired=None,
 ) -> None:
     """Keep a live job leased so another worker cannot mistake it for a crash.
 
@@ -612,8 +641,13 @@ def _heartbeat(
                             "Lease expired for job %s while profile database lock was held; cancelling active handler",
                             job_id,
                         )
-                        if on_lost_lease is not None:
-                            on_lost_lease()
+                        callback = (
+                            on_lease_expired
+                            if on_lease_expired is not None
+                            else on_lost_lease
+                        )
+                        if callback is not None:
+                            callback()
                         return
                     if (
                         last_deferred_log_monotonic is None
@@ -652,8 +686,13 @@ def _heartbeat(
                     "Lease expired for job %s after renewal errors; cancelling active handler",
                     job_id,
                 )
-                if on_lost_lease is not None:
-                    on_lost_lease()
+                callback = (
+                    on_lease_expired
+                    if on_lease_expired is not None
+                    else on_lost_lease
+                )
+                if callback is not None:
+                    callback()
                 return
             LOGGER.exception("Could not renew lease for job %s", job_id)
             wait_seconds = min(

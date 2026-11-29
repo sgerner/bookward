@@ -3,6 +3,7 @@ import ipaddress
 import json
 import asyncio
 import logging
+import math
 import base64
 import hmac
 import re
@@ -2288,8 +2289,40 @@ class UndoFeedbackIn(BaseModel):
     decision_id: int = Field(gt=0)
 
 
+QUARTER_STAR_RATING_ERROR = (
+    "Rating must be in 0.25-star increments between 0.25 and 5, or null for unrated"
+)
+
+
+def _validate_quarter_star_rating(
+    value: Any, *, blank_http_400: bool = False
+) -> int | float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(QUARTER_STAR_RATING_ERROR)
+    if isinstance(value, (int, float)):
+        numeric = float(value)
+    elif isinstance(value, str):
+        trimmed = value.strip()
+        if trimmed == "":
+            if blank_http_400:
+                raise HTTPException(400, QUARTER_STAR_RATING_ERROR)
+            raise ValueError(QUARTER_STAR_RATING_ERROR)
+        if not re.fullmatch(r"(?:0|[1-5])(?:\.\d+)?", trimmed):
+            raise ValueError(QUARTER_STAR_RATING_ERROR)
+        numeric = float(trimmed)
+    else:
+        raise ValueError(QUARTER_STAR_RATING_ERROR)
+    if not math.isfinite(numeric) or numeric < 0.25 or numeric > 5.0:
+        raise ValueError(QUARTER_STAR_RATING_ERROR)
+    if not (numeric * 4.0).is_integer():
+        raise ValueError(QUARTER_STAR_RATING_ERROR)
+    return int(numeric) if numeric.is_integer() else numeric
+
+
 class MarkReadIn(BaseModel):
-    rating: int | None = Field(default=None, ge=1, le=5)
+    rating: int | float | None = None
     historical: bool = False
     read_at: str | None = Field(default=None, max_length=64)
     timezone: str | None = Field(default=None, max_length=64)
@@ -2299,6 +2332,11 @@ class MarkReadIn(BaseModel):
         max_length=128,
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
     )
+
+    @field_validator("rating", mode="before")
+    @classmethod
+    def validate_quarter_star_rating(cls, value: Any) -> int | float | None:
+        return _validate_quarter_star_rating(value, blank_http_400=True)
 
 
 class ReadingHistoryRatingIn(BaseModel):
@@ -4397,11 +4435,17 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         enqueue_job("read_metadata", dedupe=True) if read["isbn"] else None
     )
     job_id = enqueue_job("score", dedupe=True)
+    raw_rating = read["rating"]
+    normalized_rating = (
+        int(raw_rating)
+        if raw_rating is not None and float(raw_rating).is_integer()
+        else raw_rating
+    )
     return {
         "id": candidate_id,
         "read_id": int(read["id"]),
         "status": "read",
-        "rating": read["rating"],
+        "rating": normalized_rating,
         "read_at": read["read_at"],
         "source": read["source"],
         "job_id": job_id,

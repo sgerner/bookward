@@ -795,6 +795,12 @@ def test_read_date_validation_honors_caller_timezone_across_utc_day_boundary(dat
         tokyo_cid = _insert_accepted_candidate(con, title="Tokyo Midnight Read", author="Writer East")
         auckland_cid = _insert_accepted_candidate(con, title="Auckland Morning Read", author="Writer South")
         la_cid = _insert_accepted_candidate(con, title="Pacific Evening Read", author="Writer West")
+        _insert_run_and_impression(
+            con,
+            auckland_cid,
+            visible_at="2026-11-26T18:00:00Z",
+            score=91.0,
+        )
 
     client = TestClient(app, headers=headers)
 
@@ -805,11 +811,50 @@ def test_read_date_validation_honors_caller_timezone_across_utc_day_boundary(dat
     assert tokyo_res.status_code == 200
     tokyo_read_id = tokyo_res.json()["read_id"]
 
+    # Combined local calendar day across the UTC day boundary + quarter-star rating:
     auckland_res = client.post(
         f"/api/recommendations/{auckland_cid}/read",
-        json={"read_at": "2026-11-27", "timezone": "Pacific/Auckland"},
+        json={"rating": 4.25, "read_at": "2026-11-27", "timezone": "Pacific/Auckland"},
     )
     assert auckland_res.status_code == 200
+    assert auckland_res.json()["rating"] == pytest.approx(4.25)
+    assert auckland_res.json()["read_at"] == "2026-11-27"
+    auckland_read_id = auckland_res.json()["read_id"]
+    stored_auckland = row("SELECT rating,read_at,source FROM reads WHERE id=?", (auckland_read_id,))
+    assert stored_auckland["rating"] == pytest.approx(4.25)
+    assert stored_auckland["read_at"] == "2026-11-27"
+    assert stored_auckland["source"] == "manual"
+    auckland_outcome = row(
+        "SELECT label,label_kind FROM recommendation_outcomes WHERE read_id=?",
+        (auckland_read_id,),
+    )
+    assert auckland_outcome is not None
+    assert auckland_outcome["label"] == 1.0
+    assert auckland_outcome["label_kind"] == "rating_positive"
+
+    # Subsequent date-only edit preserves the stored quarter-star rating without rounding.
+    auckland_date_edit = client.put(
+        f"/api/reading-history/{auckland_read_id}",
+        json={"read_at": "2026-11-26", "timezone": "Pacific/Auckland"},
+    )
+    assert auckland_date_edit.status_code == 200
+    assert auckland_date_edit.json()["rating"] == pytest.approx(4.25)
+    assert auckland_date_edit.json()["read_at"] == "2026-11-26"
+
+    # Reject non-quarter decimals, out-of-range numbers, booleans, and blank strings on Mark Read.
+    assert (
+        client.post(
+            f"/api/recommendations/{la_cid}/read",
+            json={"rating": "", "read_at": "2026-11-26", "timezone": "America/Los_Angeles"},
+        ).status_code
+        == 400
+    )
+    for bad_rating in (4.3, 3.33, 0, -0.25, 5.25, 6, True):
+        bad_res = client.post(
+            f"/api/recommendations/{la_cid}/read",
+            json={"rating": bad_rating, "read_at": "2026-11-26", "timezone": "America/Los_Angeles"},
+        )
+        assert bad_res.status_code == 422, f"Expected 422 for {bad_rating!r}, got {bad_res.status_code}"
 
     # In America/Los_Angeles, 2026-11-26T20:30:00Z is still 2026-11-26 12:30 PST, so 2026-11-27 is future.
     la_future = client.post(
