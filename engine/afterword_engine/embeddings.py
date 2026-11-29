@@ -153,6 +153,15 @@ def resolve_embedding_target(backend=None, model=None) -> tuple[str, str]:
     return resolved_backend, resolved_model
 
 
+def resolve_embedding_target_spec(
+    backend=None, model=None, url=None
+) -> tuple[str, str, str]:
+    resolved_backend, resolved_model = resolve_embedding_target(backend, model)
+    raw_url = settings.embedding_url if url is None else url
+    normalized_url = str(raw_url or "").strip().rstrip("/")
+    return resolved_backend, resolved_model, normalized_url
+
+
 def get_embedder(backend=None, model=None, url=None, api_key=None):
     backend, model = resolve_embedding_target(backend, model)
     if backend == "local": return LocalHashingEmbedder()

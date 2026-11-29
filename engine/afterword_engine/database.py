@@ -8,10 +8,13 @@ import tempfile
 import threading
 import time
 import weakref
+from collections.abc import Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from datetime import date, datetime, timedelta, timezone
+from typing import Any
 from .config import settings
 from .covers import (
     METADATA_NORMALIZATION_VERSION,
@@ -43,6 +46,14 @@ RESTORE_QUIESCENCE_TIMEOUT_SECONDS = 5.0
 
 class RestoreEpochError(RuntimeError):
     """Raised when a pre-restore task attempts to write after profile recovery."""
+
+
+class JobClaimError(RuntimeError):
+    """Raised when a worker write stage has been cancelled or lost its job lease."""
+
+
+class SupersededEmbeddingTargetError(RuntimeError):
+    """Raised when embedding settings changed while an embedding or scoring stage was in flight."""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, secret INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -1974,6 +1985,30 @@ class _ActiveWorkerJob:
     done: threading.Event
 
 
+@dataclass(eq=False)
+class _ActiveWriteStage:
+    cancelled: threading.Event
+    done: threading.Event
+    owner_thread_id: int | None = None
+
+    def cancel(self) -> None:
+        self.cancelled.set()
+
+
+_CURRENT_WRITE_STAGE: ContextVar[_ActiveWriteStage | None] = ContextVar(
+    "afterword_current_write_stage", default=None
+)
+
+
+def current_write_stage() -> _ActiveWriteStage | None:
+    return _CURRENT_WRITE_STAGE.get()
+
+
+def _is_current_write_stage_cancelled() -> bool:
+    stage = _CURRENT_WRITE_STAGE.get()
+    return bool(stage is not None and stage.cancelled.is_set())
+
+
 TOMBSTONE_SUFFIX = ".bookward-deleted"
 
 
@@ -2090,7 +2125,23 @@ class _ProfileDatabaseLock:
         self._restoring_count = 0
         self._quiesce_deadlines: dict[int, list[float]] = {}
         self._active_jobs: set[_ActiveWorkerJob] = set()
+        self._active_write_stages: set[_ActiveWriteStage] = set()
         self._active_schedulers: set[tuple[object, int]] = set()
+
+    def notify_waiters(self) -> None:
+        with self._condition:
+            self._condition.notify_all()
+
+    def register_write_stage(self, stage: _ActiveWriteStage) -> None:
+        with self._condition:
+            if self._deleted or self._closing_for_delete or self._restoring_count > 0:
+                stage.cancel()
+            self._active_write_stages.add(stage)
+
+    def unregister_write_stage(self, stage: _ActiveWriteStage) -> None:
+        with self._condition:
+            self._active_write_stages.discard(stage)
+            self._condition.notify_all()
 
     def _mark_deleted(self) -> None:
         with self._condition:
@@ -2193,14 +2244,42 @@ class _ProfileDatabaseLock:
             self._restoring_count += 1
             self._quiesce_deadlines.setdefault(current_thread, []).append(deadline)
             jobs_to_cancel = list(self._active_jobs)
+            stages_to_cancel = list(self._active_write_stages)
         try:
+            for stage in stages_to_cancel:
+                stage.cancel()
             for job_handle in jobs_to_cancel:
                 job_handle.cancel()
+            if stages_to_cancel or jobs_to_cancel:
+                with self._condition:
+                    self._condition.notify_all()
+            for stage in stages_to_cancel:
+                if stage.owner_thread_id == current_thread:
+                    continue
+                remaining = max(0.0, deadline - time.monotonic())
+                stage.done.wait(timeout=remaining)
             for job_handle in jobs_to_cancel:
                 if job_handle.loop_thread_id == current_thread:
                     continue
                 remaining = max(0.0, deadline - time.monotonic())
                 job_handle.done.wait(timeout=remaining)
+            while True:
+                with self._condition:
+                    remaining_stages = [
+                        stage
+                        for stage in self._active_write_stages
+                        if stage.owner_thread_id != current_thread
+                    ]
+                if not remaining_stages:
+                    break
+                for stage in remaining_stages:
+                    stage.cancel()
+                with self._condition:
+                    self._condition.notify_all()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                remaining_stages[0].done.wait(timeout=max(0.0, remaining))
             with self._condition:
                 while any(
                     thread_id != current_thread
@@ -2229,8 +2308,13 @@ class _ProfileDatabaseLock:
             owns_connection = self._connections_by_thread.get(owner, 0) > 0
             if self._closing_for_delete and self._writer != owner and not owns_connection:
                 raise ProfileDeletedError("Profile has been deleted")
+            if not owns_connection and _is_current_write_stage_cancelled():
+                raise JobClaimError(
+                    "Write stage cancelled before opening database connection"
+                )
             while (
                 not self._deleted
+                and not (not owns_connection and _is_current_write_stage_cancelled())
                 and (
                     self._writer not in (None, owner)
                     or (
@@ -2245,6 +2329,10 @@ class _ProfileDatabaseLock:
                 self._closing_for_delete and self._writer != owner and not owns_connection
             ):
                 raise ProfileDeletedError("Profile has been deleted")
+            if not owns_connection and _is_current_write_stage_cancelled():
+                raise JobClaimError(
+                    "Write stage cancelled while waiting for profile lock"
+                )
             self._connections += 1
             self._connections_by_thread[owner] = (
                 self._connections_by_thread.get(owner, 0) + 1
@@ -2372,15 +2460,20 @@ class _ProfileDatabaseLock:
         owner = threading.get_ident()
         with self._condition:
             jobs_to_cancel = list(self._active_jobs)
+            stages_to_cancel = list(self._active_write_stages)
             if self._writer == owner:
                 self._write_depth += 1
                 self._closing_for_delete = True
                 self._deleted = True
+                for stage in stages_to_cancel:
+                    stage.cancel()
                 for job_handle in jobs_to_cancel:
                     job_handle.cancel()
             else:
                 self._closing_for_delete = True
                 self._waiting_writers += 1
+                for stage in stages_to_cancel:
+                    stage.cancel()
                 self._condition.notify_all()
                 try:
                     for job_handle in jobs_to_cancel:
@@ -2422,6 +2515,7 @@ _DATABASE_SETUP_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = (
 )
 _RECORDED_RESTORE_EPOCHS: dict[str, int] = {}
 _RESTORE_GENERATIONS: dict[str, int] = {}
+_EMBEDDING_TARGET_GENERATIONS: dict[str, int] = {}
 
 
 def database_lock(path: str | Path | None = None) -> _ProfileDatabaseLock:
@@ -2453,6 +2547,9 @@ def record_restore_epoch(epoch: int, path: str | Path | None = None) -> int:
         updated = max(_RECORDED_RESTORE_EPOCHS.get(key, 0), normalized)
         _RECORDED_RESTORE_EPOCHS[key] = updated
         _RESTORE_GENERATIONS[key] = _RESTORE_GENERATIONS.get(key, 0) + 1
+        _EMBEDDING_TARGET_GENERATIONS[key] = (
+            _EMBEDDING_TARGET_GENERATIONS.get(key, 0) + 1
+        )
         return updated
 
 
@@ -2460,6 +2557,20 @@ def profile_restore_generation(path: str | Path | None = None) -> int:
     key = str(Path(path) if path is not None else profile_database_path())
     with _DATABASE_LOCKS_GUARD:
         return _RESTORE_GENERATIONS.get(key, 0)
+
+
+def embedding_target_generation(path: str | Path | None = None) -> int:
+    key = str(Path(path) if path is not None else profile_database_path())
+    with _DATABASE_LOCKS_GUARD:
+        return _EMBEDDING_TARGET_GENERATIONS.get(key, 0)
+
+
+def bump_embedding_target_generation(path: str | Path | None = None) -> int:
+    key = str(Path(path) if path is not None else profile_database_path())
+    with _DATABASE_LOCKS_GUARD:
+        updated = _EMBEDDING_TARGET_GENERATIONS.get(key, 0) + 1
+        _EMBEDDING_TARGET_GENERATIONS[key] = updated
+        return updated
 
 
 def _database_setup_lock(path: Path) -> threading.RLock:
@@ -2715,6 +2826,145 @@ def verify_connection_restore_fence(
         or profile_restore_generation(resolved_path) == binding.generation
     ):
         binding.epoch = actual_epoch
+
+
+@dataclass
+class _EmbeddingTargetBinding:
+    path: str
+    generation: int | None
+    target: tuple[str, str, str] | None = None
+
+
+_EMBEDDING_TARGET_FENCE: ContextVar[_EmbeddingTargetBinding | None] = ContextVar(
+    "afterword_embedding_target_fence", default=None
+)
+
+
+def configured_embedding_target(
+    con: sqlite3.Connection | None = None,
+    *,
+    private: Mapping[str, Any] | None = None,
+) -> tuple[str, str, str]:
+    """Resolve the active ``(backend, model, normalized_url)`` target for a profile."""
+
+    from .embeddings import resolve_embedding_target_spec
+
+    if private is not None:
+        raw_backend = private.get("embedding_backend", settings.embedding_backend)
+        raw_model = private.get("embedding_model", settings.embedding_model)
+        raw_url = private.get("embedding_url", settings.embedding_url)
+        return resolve_embedding_target_spec(raw_backend, raw_model, raw_url)
+
+    if con is None:
+        with connect() as owned:
+            return configured_embedding_target(owned)
+
+    stored: dict[str, str] = {}
+    try:
+        found = con.execute(
+            "SELECT key, value, secret FROM settings "
+            "WHERE key IN ('embedding_backend', 'embedding_model', 'embedding_url')"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        found = []
+    for item in found:
+        stored[str(item["key"])] = (
+            unseal(item["value"]) if item["secret"] else str(item["value"])
+        )
+    return resolve_embedding_target_spec(
+        stored.get("embedding_backend", settings.embedding_backend),
+        stored.get("embedding_model", settings.embedding_model),
+        stored.get("embedding_url", settings.embedding_url),
+    )
+
+
+def active_embedding_target_binding(
+    path: str | Path | None = None,
+) -> _EmbeddingTargetBinding | None:
+    binding = _EMBEDDING_TARGET_FENCE.get()
+    if binding is None:
+        return None
+    resolved = str(Path(path) if path is not None else profile_database_path())
+    if binding.path != resolved:
+        return None
+    return binding
+
+
+@contextmanager
+def bind_embedding_target_fence(
+    target: tuple[str, str, str] | None = None,
+    *,
+    generation: int | None = None,
+    path: str | Path | None = None,
+):
+    resolved_path = Path(path) if path is not None else profile_database_path()
+    existing = active_embedding_target_binding(resolved_path)
+    if existing is not None and target is None and generation is None:
+        yield existing
+        return
+    resolved_generation = (
+        embedding_target_generation(resolved_path)
+        if generation is None
+        else int(generation)
+    )
+    binding = _EmbeddingTargetBinding(
+        path=str(resolved_path),
+        generation=resolved_generation,
+        target=target,
+    )
+    token = _EMBEDDING_TARGET_FENCE.set(binding)
+    try:
+        yield binding
+    finally:
+        _EMBEDDING_TARGET_FENCE.reset(token)
+
+
+def latch_connection_embedding_target_fence(
+    con: sqlite3.Connection,
+    path: str | Path | None = None,
+) -> tuple[str, str, str] | None:
+    resolved_path = Path(path) if path is not None else profile_database_path()
+    binding = active_embedding_target_binding(resolved_path)
+    if binding is None:
+        return None
+    if (
+        binding.generation is not None
+        and embedding_target_generation(resolved_path) != binding.generation
+    ):
+        raise SupersededEmbeddingTargetError(
+            "Embedding target settings changed while operation was in flight"
+        )
+    actual = configured_embedding_target(con)
+    if binding.target is not None and actual != binding.target:
+        raise SupersededEmbeddingTargetError(
+            f"Embedding target changed during operation ({binding.target} -> {actual})"
+        )
+    binding.target = actual
+    return actual
+
+
+def verify_bound_embedding_target(
+    con: sqlite3.Connection | None = None,
+    path: str | Path | None = None,
+) -> None:
+    resolved_path = Path(path) if path is not None else profile_database_path()
+    binding = active_embedding_target_binding(resolved_path)
+    if binding is None:
+        return
+    if (
+        binding.generation is not None
+        and embedding_target_generation(resolved_path) != binding.generation
+    ):
+        raise SupersededEmbeddingTargetError(
+            "Embedding target settings changed while operation was in flight"
+        )
+    if con is not None:
+        actual = configured_embedding_target(con)
+        if binding.target is not None and actual != binding.target:
+            raise SupersededEmbeddingTargetError(
+                f"Embedding target changed during operation ({binding.target} -> {actual})"
+            )
+        binding.target = actual
 
 
 def fenced_async(fn):
@@ -3848,6 +4098,7 @@ def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool
                 con.execute(
                     "UPDATE recommendation_evidence_budget SET used_bytes=0 WHERE id=1"
                 )
+            bump_embedding_target_generation(db_path)
             _vacuum_and_checkpoint_unlocked(db_path)
             _restrict_database_files()
     clear_llm_rerank_cache(selected)

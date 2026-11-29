@@ -18,6 +18,11 @@ from typing import Any
 
 import numpy as np
 
+from .database import (
+    JobClaimError,
+    RestoreEpochError,
+    SupersededEmbeddingTargetError,
+)
 from .decision_evidence import (
     MAX_STORED_EVIDENCE_BYTES,
     _canonical_json,
@@ -29,6 +34,7 @@ from .decision_evidence import (
 )
 from .embeddings import content_hash
 from .scoring import document
+from .tenancy import ProfileDeletedError
 
 
 LOGGER = logging.getLogger(__name__)
@@ -481,6 +487,13 @@ def build_scoring_batch_evidence(
             candidate_count=candidate_count,
             vector_count=vector_count,
         )
+    except (
+        RestoreEpochError,
+        ProfileDeletedError,
+        JobClaimError,
+        SupersededEmbeddingTargetError,
+    ):
+        raise
     except Exception:
         LOGGER.warning("Scoring batch evidence capture failed")
         return _incomplete(
@@ -695,6 +708,13 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
             raise _LimitError("storage_quota_exceeded")
     except _LimitError as exc:
         return _insert_incomplete(connection, batch_id=batch_id, evidence=evidence, reason=exc.reason)
+    except (
+        RestoreEpochError,
+        ProfileDeletedError,
+        JobClaimError,
+        SupersededEmbeddingTargetError,
+    ):
+        raise
     except Exception:
         LOGGER.warning("Scoring batch evidence validation failed")
         return _insert_incomplete(connection, batch_id=batch_id, evidence=evidence, reason="validation_failed")
