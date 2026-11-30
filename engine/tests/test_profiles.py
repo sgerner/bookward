@@ -1884,12 +1884,33 @@ def test_deferred_heartbeat_cancels_live_job_at_lease_expiry_before_duplicate_re
     alice_path = profile_database_path(alice["profile_id"])
     first_started = Event()
     first_cancelled = Event()
+    requeue_attempted = Event()
+    requeue_results: list[bool] = []
     lock_held = Event()
     release_lock = Event()
     stop = asyncio.Event()
     active_count = 0
     max_concurrent = 0
     attempts_seen = 0
+    real_requeue_aborted_job = jobs._requeue_aborted_job
+
+    def observe_requeue_aborted_job(
+        profile_id: str, target_job_id: str, lease_token: str, epoch: int
+    ) -> bool:
+        try:
+            requeued = real_requeue_aborted_job(
+                profile_id, target_job_id, lease_token, epoch
+            )
+        except BaseException:
+            if profile_id == alice["profile_id"] and target_job_id == job_id:
+                requeue_attempted.set()
+            raise
+        if profile_id == alice["profile_id"] and target_job_id == job_id:
+            requeue_results.append(requeued)
+            requeue_attempted.set()
+        return requeued
+
+    monkeypatch.setattr(jobs, "_requeue_aborted_job", observe_requeue_aborted_job)
 
     def hold_long_exclusive_lock():
         with database_lock(alice_path):
@@ -1922,11 +1943,14 @@ def test_deferred_heartbeat_cancels_live_job_at_lease_expiry_before_duplicate_re
             holder.start()
             assert await asyncio.to_thread(lock_held.wait, 2)
             # Hold the lock past JOB_LEASE_SECONDS (0.12s); _heartbeat must
-            # cancel the live handler before releasing the lock so the reaper
-            # can never start a second copy concurrently.
+            # cancel the live handler and the worker's immediate
+            # _requeue_aborted_job attempt must return False while the
+            # exclusive lock is still held so lease reaping recovers Attempt 2.
             assert await asyncio.to_thread(first_cancelled.wait, 2)
+            assert await asyncio.to_thread(requeue_attempted.wait, 2)
             with profile_scope(alice["profile_id"]):
                 assert database_lock(alice_path).is_locked()
+            assert requeue_results == [False]
             release_lock.set()
             await asyncio.to_thread(holder.join, 2)
             await asyncio.wait_for(worker, timeout=3)
