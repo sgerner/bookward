@@ -1,18 +1,28 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   READING_HISTORY_SCORE_BATCH_SIZE,
+  appendPagedBooks,
   applyReadingHistoryScores,
+  buildRecommendationsSearchParams,
   buildViewUrl,
+  clearReadingHistoryScores,
+  createReadingHistoryScoreController,
   createUrlNavigationController,
+  fetchRecommendationsPage,
   isSameNavigationUrl,
   mergeLoadedBooks,
+  parseReadingHistoryScoreIds,
   readUrlViewState,
   reconcileBookMutation,
   reconcilePagedBooks,
+  runPagedRecommendationsRequest,
   runReadingHistoryScoreBatches,
+  runReadingHistoryScoreIdBatches,
   sortReadingHistory,
   type DecisionFilter,
+  type ReadingHistoryScoreControllerState,
   type ReadingHistoryScorePatch,
+  type ReadingHistorySort,
   type UrlViewState,
   type View,
 } from "./page-state";
@@ -743,5 +753,917 @@ describe("batched reading-history score buffering and sorting", () => {
     expect(
       sortReadingHistory(items, "score_high", true).map((item) => item.id),
     ).toEqual([12, 11, 10, 13]);
+  });
+});
+
+describe("paged recommendation fetch, abort, and deduplication helpers", () => {
+  type TrackedTestBook = TestBook & {
+    recommendation_run_id: string;
+  };
+
+  const trackedBook = (
+    id: number,
+    status = "recommended",
+    runId = "run-abcd1234",
+  ): TrackedTestBook => ({
+    id,
+    title: `Book ${id}`,
+    status,
+    recommendation_run_id: runId,
+  });
+
+  it("builds URLSearchParams with status, limit, offset, and optional trimmed search and genre", () => {
+    expect(
+      buildRecommendationsSearchParams({
+        status: "recommended",
+        limit: 8,
+        offset: 0,
+      }).toString(),
+    ).toBe("status=recommended&limit=8&offset=0");
+
+    expect(
+      buildRecommendationsSearchParams({
+        status: "decisions",
+        limit: 24,
+        offset: 24,
+        search: "   ",
+        genre: "",
+      }).toString(),
+    ).toBe("status=decisions&limit=24&offset=24");
+
+    expect(
+      buildRecommendationsSearchParams({
+        status: "maybe_later",
+        limit: 24,
+        offset: 48,
+        search: "  solarpunk  ",
+        genre: " Science Fiction ",
+      }).toString(),
+    ).toBe(
+      "status=maybe_later&limit=24&offset=48&search=solarpunk&genre=Science+Fiction",
+    );
+  });
+
+  it("forwards profileHeaders and AbortSignal, normalizes has_more, and retains recommendation_run_id", async () => {
+    const controller = new AbortController();
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      Response.json({
+        items: [
+          trackedBook(11, "recommended", "run-discover-001"),
+          trackedBook(12, "recommended", ""),
+        ],
+        has_more: true,
+      }),
+    );
+
+    const firstPage = await fetchRecommendationsPage<TrackedTestBook>({
+      query: {
+        status: "recommended",
+        limit: 8,
+        offset: 0,
+        search: "quasar",
+        genre: "Mystery",
+      },
+      headers: { "x-bookward-profile": "profile-42" },
+      signal: controller.signal,
+      fetchFn: fetchMock,
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0&search=quasar&genre=Mystery",
+      {
+        headers: { "x-bookward-profile": "profile-42" },
+        signal: controller.signal,
+      },
+    );
+    expect(firstPage).toEqual({
+      items: [
+        {
+          id: 11,
+          title: "Book 11",
+          status: "recommended",
+          recommendation_run_id: "run-discover-001",
+        },
+        {
+          id: 12,
+          title: "Book 12",
+          status: "recommended",
+          recommendation_run_id: "",
+        },
+      ],
+      hasMore: true,
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      Response.json({
+        items: [trackedBook(13, "rejected", "")],
+        has_more: "yes",
+      }),
+    );
+    const nonBooleanHasMore = await fetchRecommendationsPage<TrackedTestBook>({
+      query: { status: "rejected", limit: 24, offset: 0 },
+      fetchFn: fetchMock,
+    });
+    expect(nonBooleanHasMore.hasMore).toBe(false);
+  });
+
+  it("parses message, detail, malformed items, and non-JSON error fallbacks via payloadErrorMessage", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+
+    fetchMock.mockResolvedValueOnce(
+      Response.json(
+        { message: "  Choose a valid recommendation page.  " },
+        { status: 400 },
+      ),
+    );
+    await expect(
+      fetchRecommendationsPage({
+        query: { status: "recommended", limit: 8, offset: 0 },
+        fetchFn: fetchMock,
+      }),
+    ).rejects.toThrow("Choose a valid recommendation page.");
+
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ detail: "  Engine unavailable  " }, { status: 503 }),
+    );
+    await expect(
+      fetchRecommendationsPage({
+        query: { status: "decisions", limit: 24, offset: 0 },
+        fallbackError: "Past decisions could not be loaded.",
+        fetchFn: fetchMock,
+      }),
+    ).rejects.toThrow("Engine unavailable");
+
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ items: "invalid", has_more: false }, { status: 200 }),
+    );
+    await expect(
+      fetchRecommendationsPage({
+        query: { status: "recommended", limit: 8, offset: 0 },
+        fallbackError: "Recommendations could not be loaded.",
+        fetchFn: fetchMock,
+      }),
+    ).rejects.toThrow("Recommendations could not be loaded.");
+
+    fetchMock.mockResolvedValueOnce(
+      new Response("Bad Gateway", {
+        status: 502,
+        headers: { "content-type": "text/plain" },
+      }),
+    );
+    await expect(
+      fetchRecommendationsPage({
+        query: { status: "rejected", limit: 24, offset: 24 },
+        fallbackError: "Past decisions could not be loaded.",
+        fetchFn: fetchMock,
+      }),
+    ).rejects.toThrow("Past decisions could not be loaded.");
+  });
+
+  it("deduplicates incoming IDs against server and client slices while advancing offset by payload.items.length", () => {
+    const serverSlice = [
+      trackedBook(1, "recommended", "run-initial"),
+      trackedBook(2, "recommended", "run-initial"),
+    ];
+    const currentPaged = [trackedBook(25, "recommended", "run-page-2")];
+    const incomingPayloadItems = [
+      trackedBook(2, "recommended", "run-page-3"),
+      trackedBook(25, "recommended", "run-page-3"),
+      trackedBook(26, "recommended", "run-page-3"),
+      trackedBook(26, "recommended", "run-duplicate"),
+      trackedBook(27, "recommended", "run-page-3"),
+    ];
+
+    const appended = appendPagedBooks({
+      current: currentPaged,
+      incoming: incomingPayloadItems,
+      offset: 24,
+      exclude: serverSlice,
+    });
+
+    expect(appended.nextOffset).toBe(29);
+    expect(appended.items).toEqual([
+      trackedBook(25, "recommended", "run-page-2"),
+      trackedBook(26, "recommended", "run-page-3"),
+      trackedBook(27, "recommended", "run-page-3"),
+    ]);
+  });
+
+  it("aborts superseded AbortControllers, keeps loading active until the latest request finishes, and suppresses stale responses", async () => {
+    let activeController: AbortController | null = null;
+    let loading = false;
+    let errorMessage = "prior error";
+    const committedKeys: string[] = [];
+    const errorCallbacks: string[] = [];
+
+    let resolveFirst!: (value: Response) => void;
+    let resolveSecond!: (value: Response) => void;
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+
+    const firstTask = runPagedRecommendationsRequest<TrackedTestBook>({
+      query: { status: "recommended", limit: 8, offset: 0, search: "du" },
+      headers: { "x-bookward-profile": "reader-1" },
+      fetchFn: fetchMock,
+      getController: () => activeController,
+      setController: (next) => {
+        activeController = next;
+      },
+      setLoading: (next) => {
+        loading = next;
+      },
+      setError: (next) => {
+        errorMessage = next;
+      },
+      onSuccess: () => {
+        committedKeys.push("du");
+      },
+      onError: (msg) => {
+        errorCallbacks.push(msg);
+      },
+    });
+
+    const firstController = activeController as AbortController | null;
+    expect(firstController).not.toBeNull();
+    expect(firstController?.signal.aborted).toBe(false);
+    expect(loading).toBe(true);
+    expect(errorMessage).toBe("");
+
+    // Supersede with a newer filter query before the first request resolves.
+    const secondTask = runPagedRecommendationsRequest<TrackedTestBook>({
+      query: { status: "recommended", limit: 8, offset: 0, search: "dune" },
+      headers: { "x-bookward-profile": "reader-1" },
+      fetchFn: fetchMock,
+      getController: () => activeController,
+      setController: (next) => {
+        activeController = next;
+      },
+      setLoading: (next) => {
+        loading = next;
+      },
+      setError: (next) => {
+        errorMessage = next;
+      },
+      onSuccess: () => {
+        committedKeys.push("dune");
+      },
+      onError: (msg) => {
+        errorCallbacks.push(msg);
+      },
+    });
+
+    expect(firstController?.signal.aborted).toBe(true);
+    expect(activeController).not.toBe(firstController);
+
+    // Even if the superseded response resolves, it is ignored and does not clear loading.
+    resolveFirst(
+      Response.json({
+        items: [trackedBook(1, "recommended", "run-stale")],
+        has_more: false,
+      }),
+    );
+    expect(await firstTask).toEqual({ status: "aborted" });
+    expect(loading).toBe(true);
+    expect(activeController).not.toBeNull();
+    expect(committedKeys).toEqual([]);
+
+    resolveSecond(
+      Response.json({
+        items: [trackedBook(2, "recommended", "run-fresh")],
+        has_more: true,
+      }),
+    );
+    const secondOutcome = await secondTask;
+    expect(secondOutcome).toEqual({
+      status: "ready",
+      items: [trackedBook(2, "recommended", "run-fresh")],
+      hasMore: true,
+    });
+    expect(committedKeys).toEqual(["dune"]);
+    expect(errorCallbacks).toEqual([]);
+    expect(loading).toBe(false);
+    expect(activeController).toBeNull();
+  });
+
+  it("suppresses AbortError rejections and stale load-more filter keys, while distinguishing initial vs load-more errors", async () => {
+    let controller: AbortController | null = null;
+    let loading = false;
+    let errorMessage = "";
+    const onError = vi.fn();
+
+    // 1. Direct AbortError rejection is suppressed without setting error state.
+    const abortError = new DOMException("The operation was aborted.", "AbortError");
+    const abortedOutcome = await runPagedRecommendationsRequest<TrackedTestBook>({
+      query: { status: "recommended", limit: 8, offset: 8 },
+      fetchFn: vi.fn<typeof fetch>().mockRejectedValueOnce(abortError),
+      getController: () => controller,
+      setController: (next) => {
+        controller = next;
+      },
+      setLoading: (next) => {
+        loading = next;
+      },
+      setError: (next) => {
+        errorMessage = next;
+      },
+      onError,
+    });
+    expect(abortedOutcome).toEqual({ status: "aborted" });
+    expect(errorMessage).toBe("");
+    expect(onError).not.toHaveBeenCalled();
+    expect(loading).toBe(false);
+    expect(controller).toBeNull();
+
+    // 2. Stale load-more key (active filter changed while request was in flight) does not commit.
+    let activeKey = "decisions\u0000mystery\u0000";
+    const expectedKey = activeKey;
+    const onStaleSuccess = vi.fn();
+    const staleOutcome = await runPagedRecommendationsRequest<TrackedTestBook>({
+      query: { status: "decisions", limit: 24, offset: 24, search: "mystery" },
+      fetchFn: vi.fn<typeof fetch>().mockImplementationOnce(async () => {
+        activeKey = "rejected\u0000mystery\u0000";
+        return Response.json({
+          items: [trackedBook(90, "rejected", "")],
+          has_more: false,
+        });
+      }),
+      getController: () => controller,
+      setController: (next) => {
+        controller = next;
+      },
+      setLoading: (next) => {
+        loading = next;
+      },
+      isCurrent: () => activeKey === expectedKey,
+      onSuccess: onStaleSuccess,
+    });
+    expect(staleOutcome).toEqual({ status: "stale" });
+    expect(onStaleSuccess).not.toHaveBeenCalled();
+    expect(loading).toBe(false);
+    expect(controller).toBeNull();
+
+    // 3. Non-aborted error invokes setError and onError with the view-specific fallback.
+    let loadedCards = [trackedBook(101, "rejected", "")];
+    const errorOutcome = await runPagedRecommendationsRequest<TrackedTestBook>({
+      query: { status: "decisions", limit: 24, offset: 24 },
+      fallbackError: "Past decisions could not be loaded.",
+      fetchFn: vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(Response.json({}, { status: 500 })),
+      getController: () => controller,
+      setController: (next) => {
+        controller = next;
+      },
+      setLoading: (next) => {
+        loading = next;
+      },
+      setError: (next) => {
+        errorMessage = next;
+      },
+    });
+    expect(errorOutcome).toEqual({
+      status: "error",
+      message: "Past decisions could not be loaded.",
+    });
+    expect(errorMessage).toBe("Past decisions could not be loaded.");
+    expect(loadedCards).toEqual([trackedBook(101, "rejected", "")]);
+    expect(loading).toBe(false);
+    expect(controller).toBeNull();
+
+    // Initial filter fetch passes onError to reset slices on non-aborted failure.
+    await runPagedRecommendationsRequest<TrackedTestBook>({
+      query: { status: "decisions", limit: 24, offset: 0, search: "fail" },
+      fallbackError: "Past decisions could not be loaded.",
+      fetchFn: vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          Response.json({ message: "Database locked" }, { status: 503 }),
+        ),
+      getController: () => controller,
+      setController: (next) => {
+        controller = next;
+      },
+      setError: (next) => {
+        errorMessage = next;
+      },
+      onError: () => {
+        loadedCards = [];
+      },
+    });
+    expect(errorMessage).toBe("Database locked");
+    expect(loadedCards).toEqual([]);
+  });
+});
+
+describe("on-demand reading-history score controller and ID batching", () => {
+  type MockReadItem = {
+    id: number;
+    title: string;
+    author: string;
+    rating: number | null;
+    read_at: string | null;
+    source: string;
+    created_at: string;
+    algorithm_score: number | null;
+    algorithm_explanation: string[];
+    metadata_confidence: number | null;
+  };
+
+  const makeReadItems = (count: number): MockReadItem[] =>
+    Array.from({ length: count }, (_, idx) => {
+      const id = count - idx;
+      return {
+        id,
+        title: `Book ${String((idx * 37) % count).padStart(4, "0")}`,
+        author: `Author ${idx % 19}`,
+        rating: (idx % 5) + 1,
+        read_at: `2026-01-${String((idx % 28) + 1).padStart(2, "0")}`,
+        source: idx % 2 === 0 ? "goodreads_csv" : "manual",
+        created_at: `2026-01-${String((idx % 28) + 1).padStart(2, "0")}T00:00:00Z`,
+        algorithm_score: null,
+        algorithm_explanation: [],
+        metadata_confidence: null,
+      };
+    });
+
+  const makeScorePatch = (
+    id: number,
+    scoreOffset = 0,
+  ): ReadingHistoryScorePatch => ({
+    id,
+    algorithm_score: Number((((id * 17 + scoreOffset) % 89) + 10).toFixed(1)),
+    algorithm_explanation: [`Affinity for ${id}`],
+    metadata_confidence: 1,
+  });
+
+  it("parses 1..200 positive integer IDs, deduplicating in order and rejecting malformed inputs", () => {
+    expect(parseReadingHistoryScoreIds(["12,4,12", "9", "4,21"])).toEqual({
+      ok: true,
+      ids: [12, 4, 9, 21],
+    });
+    const maxIds = Array.from({ length: 200 }, (_, idx) => idx + 1).join(",");
+    expect(parseReadingHistoryScoreIds([maxIds])).toEqual({
+      ok: true,
+      ids: Array.from({ length: 200 }, (_, idx) => idx + 1),
+    });
+
+    for (const bad of [
+      [],
+      [""],
+      ["0"],
+      ["-3"],
+      ["01"],
+      ["2.5"],
+      ["1,,2"],
+      ["abc"],
+      [Array.from({ length: 201 }, (_, idx) => idx + 1).join(",")],
+    ]) {
+      expect(parseReadingHistoryScoreIds(bad).ok).toBe(false);
+    }
+  });
+
+  it("steps down ID batches from 200 to 20 when the server returns HTTP 400", async () => {
+    const requestedBatches: number[][] = [];
+    const targetIds = Array.from({ length: 45 }, (_, idx) => idx + 1);
+    const outcome = await runReadingHistoryScoreIdBatches({
+      ids: targetIds,
+      fetchBatch: async (ids) => {
+        requestedBatches.push([...ids]);
+        if (ids.length > 20) {
+          return {
+            ok: false,
+            status: 400,
+            message: "Invalid reading history score IDs.",
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          scores: ids.map((id) => makeScorePatch(id)),
+        };
+      },
+    });
+
+    expect(outcome.status).toBe("ready");
+    if (outcome.status !== "ready") throw new Error("Expected ready");
+    expect(outcome.buffered.size).toBe(45);
+    expect(requestedBatches.map((batch) => batch.length)).toEqual([
+      45, 20, 20, 5,
+    ]);
+  });
+
+  it("fetches 30 visible IDs on open under recent sort, applies immediately without reordering, and fetches only newly visible IDs on Load more and filter changes", async () => {
+    let items = makeReadItems(500);
+    let isOpen = true;
+    let ready = true;
+    let sort: ReadingHistorySort = "recent";
+    let visibleCount = 30;
+    let query = "";
+    let ratingFilter = "all";
+    let sourceFilter = "all";
+    const requestedBatches: number[][] = [];
+    let scoreState: ReadingHistoryScoreControllerState = {
+      state: "idle",
+      error: "",
+      scoredCount: 0,
+      bufferedCount: 0,
+      attemptedIds: new Set(),
+    };
+
+    const getMatching = () =>
+      items.filter((item) => {
+        if (query && !item.title.toLowerCase().includes(query.toLowerCase())) {
+          return false;
+        }
+        if (ratingFilter !== "all" && String(item.rating) !== ratingFilter) {
+          return false;
+        }
+        if (sourceFilter !== "all" && item.source !== sourceFilter) {
+          return false;
+        }
+        return true;
+      });
+
+    const getSorted = () => {
+      const scoresPending =
+        (sort === "score_high" || sort === "score_low") &&
+        scoreState.state === "loading";
+      return sortReadingHistory(getMatching(), sort, scoresPending);
+    };
+
+    const getVisible = () => getSorted().slice(0, visibleCount);
+
+    const controller = createReadingHistoryScoreController<MockReadItem>({
+      getItems: () => items,
+      setItems: (next) => {
+        items = next;
+      },
+      getContext: () => ({
+        isOpen,
+        ready,
+        sort,
+        visibleItems: getVisible(),
+        matchingItems: getMatching(),
+      }),
+      fetchBatch: async (ids) => {
+        requestedBatches.push([...ids]);
+        return {
+          ok: true,
+          status: 200,
+          scores: ids.map((id) => makeScorePatch(id)),
+        };
+      },
+      onStateChange: (next) => {
+        scoreState = next;
+      },
+    });
+
+    const initialRecentOrder = getVisible().map((item) => item.id);
+    await controller.onHistoryLoaded(items);
+
+    // 1 request for the 30 visible cards only; 470 off-screen cards remain unscored.
+    expect(requestedBatches).toHaveLength(1);
+    expect(requestedBatches[0]).toHaveLength(30);
+    expect(requestedBatches[0]).toEqual(initialRecentOrder);
+    expect(scoreState.scoredCount).toBe(30);
+    expect(scoreState.bufferedCount).toBe(0);
+    expect(getVisible().map((item) => item.id)).toEqual(initialRecentOrder);
+    expect(getVisible().every((item) => item.algorithm_score !== null)).toBe(
+      true,
+    );
+    expect(items.filter((item) => item.algorithm_score !== null)).toHaveLength(
+      30,
+    );
+
+    // Clicking "Load more books" (+30) fetches only the newly revealed 30 IDs.
+    visibleCount = 60;
+    await controller.sync();
+    expect(requestedBatches).toHaveLength(2);
+    expect(requestedBatches[1]).toHaveLength(30);
+    expect(
+      requestedBatches[1].every((id) => !requestedBatches[0].includes(id)),
+    ).toBe(true);
+    expect(scoreState.scoredCount).toBe(60);
+
+    // Changing rating/source/search filters or switching non-score sorts preserves positions and fetches only unscored visible cards.
+    for (const nonScoreSort of [
+      "oldest",
+      "rating_high",
+      "title",
+    ] as ReadingHistorySort[]) {
+      sort = nonScoreSort;
+      visibleCount = 30;
+      const orderBefore = getVisible().map((item) => item.id);
+      await controller.sync();
+      expect(getVisible().map((item) => item.id)).toEqual(orderBefore);
+      expect(getVisible().every((item) => item.algorithm_score !== null)).toBe(
+        true,
+      );
+    }
+
+    sourceFilter = "manual";
+    ratingFilter = "5";
+    query = "Book";
+    visibleCount = 30;
+    const previouslyScoredIds = new Set(
+      items.filter((item) => item.algorithm_score !== null).map((i) => i.id),
+    );
+    const expectedNewFilteredIds = getVisible()
+      .filter((item) => !previouslyScoredIds.has(item.id))
+      .map((item) => item.id);
+    const batchCountBeforeFilter = requestedBatches.length;
+    await controller.sync();
+    if (expectedNewFilteredIds.length > 0) {
+      expect(requestedBatches.at(-1)).toEqual(expectedNewFilteredIds);
+      expect(requestedBatches).toHaveLength(batchCountBeforeFilter + 1);
+    }
+  });
+
+  it("holds scoresPending across 200-ID batches under score_high/score_low, tracks O(1) progress, and reorders once on completion", async () => {
+    let items = makeReadItems(500);
+    let sort: ReadingHistorySort = "recent";
+    let visibleCount = 30;
+    let setItemsCount = 0;
+    const requestedBatches: number[][] = [];
+    const observedProgress: number[] = [];
+    const observedVisibleOrdersDuringScoreSweep: number[][] = [];
+    let scoreState: ReadingHistoryScoreControllerState = {
+      state: "idle",
+      error: "",
+      scoredCount: 0,
+      bufferedCount: 0,
+      attemptedIds: new Set(),
+    };
+
+    const getSorted = () => {
+      const scoresPending =
+        (sort === "score_high" || sort === "score_low") &&
+        scoreState.state === "loading";
+      return sortReadingHistory(items, sort, scoresPending);
+    };
+
+    const controller = createReadingHistoryScoreController<MockReadItem>({
+      getItems: () => items,
+      setItems: (next) => {
+        setItemsCount += 1;
+        items = next;
+      },
+      getContext: () => ({
+        isOpen: true,
+        ready: true,
+        sort,
+        visibleItems: getSorted().slice(0, visibleCount),
+        matchingItems: items,
+      }),
+      fetchBatch: async (ids) => {
+        requestedBatches.push([...ids]);
+        if (sort === "score_high") {
+          observedVisibleOrdersDuringScoreSweep.push(
+            getSorted()
+              .slice(0, visibleCount)
+              .map((item) => item.id),
+          );
+        }
+        return {
+          ok: true,
+          status: 200,
+          scores: ids.map((id) => makeScorePatch(id)),
+        };
+      },
+      onStateChange: (next) => {
+        scoreState = next;
+        observedProgress.push(next.scoredCount);
+      },
+    });
+
+    // Initial load under "recent" scores the first 30 visible cards.
+    await controller.onHistoryLoaded(items);
+    expect(requestedBatches.map((b) => b.length)).toEqual([30]);
+    expect(scoreState.scoredCount).toBe(30);
+    const baselineChronological30 = sortReadingHistory(items, "recent")
+      .slice(0, 30)
+      .map((item) => item.id);
+
+    // Switch to score_high: 470 unscored items remain -> 200 + 200 + 70 batches.
+    setItemsCount = 0;
+    observedProgress.length = 0;
+    sort = "score_high";
+    await controller.sync();
+
+    expect(requestedBatches.map((b) => b.length)).toEqual([30, 200, 200, 70]);
+    // Progress increments in O(1) per batch: 30 (loading start) -> 230 -> 430 -> 500 -> 500 (ready).
+    expect(observedProgress).toEqual([30, 230, 430, 500, 500]);
+    // Buffered scores were committed to `items` in a single pass at completion!
+    expect(setItemsCount).toBe(1);
+    // During all three in-flight batches, cards remained in stable chronological order despite 30 items already having scores.
+    for (const snapshot of observedVisibleOrdersDuringScoreSweep) {
+      expect(snapshot).toEqual(baselineChronological30);
+    }
+    expect(scoreState.state).toBe("ready");
+
+    const topSorted = getSorted();
+    expect(topSorted[0].algorithm_score!).toBeGreaterThanOrEqual(
+      topSorted[1].algorithm_score!,
+    );
+
+    // Switching to score_low when all matching items are already scored requires 0 extra network requests.
+    sort = "score_low";
+    await controller.sync();
+    expect(requestedBatches.map((b) => b.length)).toEqual([30, 200, 200, 70]);
+    const lowSorted = getSorted();
+    expect(lowSorted[0].algorithm_score!).toBeLessThanOrEqual(
+      lowSorted[1].algorithm_score!,
+    );
+  });
+
+  it("sends zero score requests on rating edit while Reading History is closed, refreshes only visible cards when open, and ignores stale generations", async () => {
+    let items = makeReadItems(120);
+    let isOpen = true;
+    let sort: ReadingHistorySort = "recent";
+    let visibleCount = 30;
+    let scoreVersion = 0;
+    const requestedBatches: number[][] = [];
+
+    let pendingResolve:
+      | ((res: { ok: boolean; status: number; scores: ReadingHistoryScorePatch[] }) => void)
+      | null = null;
+    let holdNextBatch = false;
+
+    const controller = createReadingHistoryScoreController<MockReadItem>({
+      getItems: () => items,
+      setItems: (next) => {
+        items = next;
+      },
+      getContext: () => {
+        const sorted = sortReadingHistory(items, sort, false);
+        return {
+          isOpen,
+          ready: true,
+          sort,
+          visibleItems: sorted.slice(0, visibleCount),
+          matchingItems: items,
+        };
+      },
+      fetchBatch: async (ids) => {
+        requestedBatches.push([...ids]);
+        const currentVersion = scoreVersion;
+        if (holdNextBatch) {
+          holdNextBatch = false;
+          return await new Promise((resolve) => {
+            pendingResolve = resolve;
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          scores: ids.map((id) => makeScorePatch(id, currentVersion * 7)),
+        };
+      },
+    });
+
+    // Open Reading History, score 30 visible cards, then load more so 60 are cached.
+    await controller.onHistoryLoaded(items);
+    visibleCount = 60;
+    await controller.sync();
+    expect(items.filter((item) => item.algorithm_score !== null)).toHaveLength(
+      60,
+    );
+
+    // Close Reading History (e.g. navigate to Settings Recent reads) and edit a rating:
+    // cached scores clear immediately and ZERO /api/reading-history/scores requests fire.
+    isOpen = false;
+    visibleCount = 30;
+    requestedBatches.length = 0;
+    scoreVersion += 1;
+    await controller.invalidate();
+    expect(requestedBatches).toHaveLength(0);
+    expect(items.every((item) => item.algorithm_score === null)).toBe(true);
+
+    // Reopening Reading History fetches only the 30 visible cards.
+    isOpen = true;
+    await controller.sync();
+    expect(requestedBatches).toHaveLength(1);
+    expect(requestedBatches[0]).toHaveLength(30);
+    expect(items.filter((item) => item.algorithm_score !== null)).toHaveLength(
+      30,
+    );
+
+    // Editing a rating while Reading History is open clears stale off-screen scores and refreshes only the 30 visible cards.
+    const offscreenId = sortReadingHistory(items, sort, false)[80].id;
+    items = applyReadingHistoryScores(
+      items,
+      new Map([[offscreenId, makeScorePatch(offscreenId)]]),
+    );
+    expect(
+      items.find((item) => item.id === offscreenId)?.algorithm_score,
+    ).not.toBeNull();
+    scoreVersion += 1;
+    await controller.invalidate();
+    expect(requestedBatches).toHaveLength(2);
+    expect(requestedBatches[1]).toHaveLength(30);
+    expect(
+      items.find((item) => item.id === offscreenId)?.algorithm_score,
+    ).toBeNull();
+    expect(items.filter((item) => item.algorithm_score !== null)).toHaveLength(
+      30,
+    );
+
+    // Stale in-flight responses are ignored when invalidate() or reset() bumps generation.
+    holdNextBatch = true;
+    scoreVersion += 1;
+    const staleSync = controller.invalidate();
+    expect(pendingResolve).not.toBeNull();
+    const resolveStale = pendingResolve!;
+    pendingResolve = null;
+
+    // Newer rating edit arrives before stale response resolves.
+    scoreVersion += 1;
+    const freshPromise = controller.invalidate();
+    resolveStale({
+      ok: true,
+      status: 200,
+      scores: items.slice(0, 30).map((item) => ({
+        id: item.id,
+        algorithm_score: 1.1,
+        algorithm_explanation: ["Stale score"],
+        metadata_confidence: 1,
+      })),
+    });
+    await staleSync;
+    await freshPromise;
+    expect(items.some((item) => item.algorithm_score === 1.1)).toBe(false);
+  });
+
+  it("preserves partial progress on failed score batches and retries only remaining unscored IDs", async () => {
+    let items = makeReadItems(450);
+    const sort: ReadingHistorySort = "score_high";
+    const requestedBatches: number[][] = [];
+    let failSecondBatch = true;
+    let scoreState: ReadingHistoryScoreControllerState = {
+      state: "idle",
+      error: "",
+      scoredCount: 0,
+      bufferedCount: 0,
+      attemptedIds: new Set(),
+    };
+
+    const controller = createReadingHistoryScoreController<MockReadItem>({
+      getItems: () => items,
+      setItems: (next) => {
+        items = next;
+      },
+      getContext: () => ({
+        isOpen: true,
+        ready: true,
+        sort,
+        visibleItems: items.slice(0, 30),
+        matchingItems: items,
+      }),
+      fetchBatch: async (ids) => {
+        requestedBatches.push([...ids]);
+        if (requestedBatches.length === 2 && failSecondBatch) {
+          failSecondBatch = false;
+          return {
+            ok: false,
+            status: 502,
+            message: "Upstream batch failed.",
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          scores: ids.map((id) => makeScorePatch(id)),
+        };
+      },
+      onStateChange: (next) => {
+        scoreState = next;
+      },
+    });
+
+    await controller.onHistoryLoaded(items);
+    expect(scoreState.state).toBe("error");
+    expect(scoreState.error).toBe("Upstream batch failed.");
+    expect(scoreState.scoredCount).toBe(200);
+    expect(requestedBatches.map((b) => b.length)).toEqual([200, 200]);
+
+    // Retry scoring resumes from the remaining 250 unscored IDs without re-requesting the first 200.
+    await controller.retry();
+    expect(scoreState.state).toBe("ready");
+    expect(scoreState.scoredCount).toBe(450);
+    expect(requestedBatches.map((b) => b.length)).toEqual([200, 200, 200, 50]);
+    expect(items.every((item) => item.algorithm_score !== null)).toBe(true);
   });
 });

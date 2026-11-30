@@ -1,5 +1,8 @@
 <script module lang="ts">
-	import { modalFocus } from '#lib/actions/modal-focus.js';
+	import {
+		modalFocus,
+		type FocusTarget as ModalFocusTarget,
+	} from '#lib/actions/modal-focus.js';
 
 	/**
 	 * Native `<dialog>` modal primitive promoted to the browser Top Layer via
@@ -15,6 +18,7 @@
 		onClose?: () => void;
 		closeOnBackdrop?: boolean;
 		restoreFocus?: boolean;
+		fallback?: ModalFocusTarget | readonly ModalFocusTarget[];
 	};
 
 	type FocusTarget = {
@@ -57,7 +61,11 @@
 			typeof document !== 'undefined' &&
 			typeof HTMLElement !== 'undefined' &&
 			typeof getComputedStyle === 'function'
-				? modalFocus(node)
+				? modalFocus(node, {
+						opener: previousFocus,
+						fallback: options.fallback,
+						restoreFocus: options.restoreFocus,
+					})
 				: null;
 		node.scrollTop = 0;
 
@@ -107,6 +115,11 @@
 		return {
 			update(nextOptions: ModalDialogActionOptions = {}) {
 				options = nextOptions;
+				focusTrap?.update({
+					opener: previousFocus,
+					fallback: options.fallback,
+					restoreFocus: options.restoreFocus,
+				});
 			},
 			destroy() {
 				node.removeEventListener('cancel', handleCancel);
@@ -117,18 +130,20 @@
 						document.removeEventListener('pointerdown', handleFallbackPointerDown);
 					}
 				}
-				focusTrap?.destroy();
 				if (node.open && typeof node.close === 'function') {
 					node.close();
 				}
-				const currentActive = typeof document !== 'undefined' ? document.activeElement : null;
-				if (
-					options.restoreFocus !== false &&
-					isFocusTarget(previousFocus) &&
-					previousFocus.isConnected !== false &&
-					currentActive !== previousFocus
-				) {
-					previousFocus.focus({ preventScroll: true });
+				focusTrap?.destroy();
+				if (!focusTrap) {
+					const currentActive = typeof document !== 'undefined' ? document.activeElement : null;
+					if (
+						options.restoreFocus !== false &&
+						isFocusTarget(previousFocus) &&
+						previousFocus.isConnected !== false &&
+						currentActive !== previousFocus
+					) {
+						previousFocus.focus({ preventScroll: true });
+					}
 				}
 			},
 		};
@@ -146,6 +161,7 @@
 		ariaDescribedby = undefined,
 		closeOnBackdrop = true,
 		restoreFocus = true,
+		fallback = undefined,
 		onClose = undefined,
 		class: className = '',
 		children,
@@ -157,6 +173,7 @@
 		ariaDescribedby?: string;
 		closeOnBackdrop?: boolean;
 		restoreFocus?: boolean;
+		fallback?: ModalFocusTarget | readonly ModalFocusTarget[];
 		onClose?: () => void;
 		class?: string;
 		children: Snippet;
@@ -172,7 +189,7 @@
 
 {#if open}
 	<dialog
-		use:attachModalDialog={{ onClose, closeOnBackdrop, restoreFocus }}
+		use:attachModalDialog={{ onClose, closeOnBackdrop, restoreFocus, fallback }}
 		{id}
 		aria-label={ariaLabel}
 		aria-labelledby={ariaLabelledby}
