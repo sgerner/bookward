@@ -45,13 +45,13 @@ docker compose build
 
 ## Engine dependencies and lockfiles
 
-`engine/uv.lock` is the single canonical Python lockfile. `engine/pyproject.toml` sets `[tool.uv]` `required-version = "~=0.13.0"` to bound compatible `uv` CLI releases, while `.github/workflows/ci.yml` (`astral-sh/setup-uv`) and `engine/Dockerfile` (`ghcr.io/astral-sh/uv`) share an exact `0.13.9` `uv` pin. `engine/Dockerfile` exports SHA-256 wheel hashes from `engine/uv.lock` in an isolated stage, installs build and runtime packages with `pip install --require-hashes`, and builds the `bookward-engine` wheel offline (`--no-build-isolation --no-index`).
+`engine/uv.lock` is the single canonical Python lockfile. `engine/pyproject.toml` sets `[tool.uv]` `required-version = "~=0.13.0"` to bound compatible `uv` CLI releases, while `.github/workflows/ci.yml` (`astral-sh/setup-uv`) and `engine/Dockerfile` (`ghcr.io/astral-sh/uv`) share an exact `0.13.10` `uv` pin. `engine/Dockerfile` exports SHA-256 wheel hashes from `engine/uv.lock` in an isolated stage, installs build and runtime packages with `pip install --require-hashes`, and builds the `bookward-engine` wheel offline (`--no-build-isolation --no-index`).
 
 When modifying `engine/pyproject.toml`, `uv` tooling, or updating Python dependencies:
 
 1. Keep `[build-system].requires` and `[dependency-groups].build` identical and version-pinned.
 2. Refresh `engine/uv.lock` with `uv lock --project engine`; CI syncs with `--locked` and fails if the manifest and lockfile drift.
-3. Keep the `0.13.9` `uv` pin aligned across `.github/workflows/ci.yml` (`astral-sh/setup-uv` with `require-checksums: true`) and `engine/Dockerfile`, and compatible with `[tool.uv]` `required-version` (`~=0.13.0`).
+3. Keep the `0.13.10` `uv` pin aligned across `.github/workflows/ci.yml` (`astral-sh/setup-uv` with `require-checksums: true`, supplying `checksum` when the pinned `uv` release is newer than `setup-uv`'s bundled table) and `engine/Dockerfile`, and compatible with `[tool.uv]` `required-version` (`~=0.13.0`).
 
 ## Hygiene and security
 

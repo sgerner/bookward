@@ -204,6 +204,7 @@ def test_ci_setup_uv_steps_match_dockerfile_pin_and_pyproject_bounds():
     assert set(setup_uv_jobs) == {"engine", "smoke"}
     assert uv_cli_jobs == set(setup_uv_jobs)
 
+    checksum_values: set[str | None] = set()
     for job_id, steps in setup_uv_jobs.items():
         assert len(steps) == 1
         step = steps[0]
@@ -214,6 +215,12 @@ def test_ci_setup_uv_steps_match_dockerfile_pin_and_pyproject_bounds():
         step_with = step.get("with")
         assert isinstance(step_with, dict), f"jobs.{job_id} setup-uv step missing 'with' inputs"
         assert step_with.get("version") == dockerfile_uv_version
+        step_checksum = step_with.get("checksum")
+        if step_checksum is not None:
+            assert isinstance(step_checksum, str) and re.fullmatch(
+                r"[0-9a-f]{64}", step_checksum
+            ), f"jobs.{job_id} setup-uv checksum must be a 64-char hex SHA-256: {step_checksum!r}"
+        checksum_values.add(step_checksum)
         assert step_with.get("working-directory") == "engine"
         assert step_with.get("require-checksums") is True
         assert step_with.get("enable-cache") is True
@@ -226,6 +233,10 @@ def test_ci_setup_uv_steps_match_dockerfile_pin_and_pyproject_bounds():
         assert cache_glob == "uv.lock"
         resolved_lockfiles = sorted(working_dir.glob(cache_glob))
         assert resolved_lockfiles == [REPO_ROOT / "engine" / "uv.lock"]
+
+    assert len(checksum_values) == 1, (
+        f"setup-uv checksum inputs drifted across jobs: {sorted(str(v) for v in checksum_values)}"
+    )
 
     agents_doc = AGENTS_DOC_PATH.read_text(encoding="utf-8")
     section_match = re.search(
