@@ -86,13 +86,12 @@ export function createLiveStatusController({
         lastContextKey = contextKey;
         lastInput = message;
         clearTimer();
+        deliver("");
         if (announceOnMount && message) {
           timer = setTimeout(() => {
             timer = null;
             deliver(message);
           }, 0);
-        } else {
-          deliver("");
         }
         return;
       }
@@ -262,6 +261,26 @@ export function formatRecommendationStatus({
   }
 
   return `Showing all ${matchedCount} ${matchedCount === 1 ? "recommendation" : "recommendations"}.`;
+}
+
+export type UndoBannerStatusInput =
+  | {
+      message?: string | null;
+      undo_label?: string | null;
+    }
+  | null
+  | undefined;
+
+export function formatUndoBannerStatus(banner: UndoBannerStatusInput): string {
+  const trimmedMessage = (banner?.message ?? "").trim();
+  if (!trimmedMessage) return "";
+  const sentence = /[.!?]$/.test(trimmedMessage)
+    ? trimmedMessage
+    : `${trimmedMessage}.`;
+  const trimmedLabel = (banner?.undo_label ?? "").trim();
+  return trimmedLabel
+    ? `${sentence} Undo ${trimmedLabel} is available.`
+    : `${sentence} Undo is available.`;
 }
 
 export type ReadingHistoryStatusInput = {
