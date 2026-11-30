@@ -1,7 +1,8 @@
+import type { ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import http from "node:http";
-import net from "node:net";
 import { dirname, join, resolve } from "node:path";
+import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { compile } from "@tailwindcss/node";
@@ -20,28 +21,63 @@ function readSource(relativePath: string): string {
   return readFileSync(fileURLToPath(new URL(relativePath, import.meta.url)), "utf8");
 }
 
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = net.createServer();
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      const port = typeof address === "object" && address ? address.port : 0;
-      server.close((err) => (err ? reject(err) : resolvePort(port)));
-    });
-    server.on("error", reject);
-  });
-}
-
 class CdpClient {
-  private ws: WebSocket | null = null;
   private nextId = 1;
+  private sessionId = "";
+  private closed = false;
   private pending = new Map<
     number,
     { resolve: (value: unknown) => void; reject: (err: Error) => void }
   >();
   private terminalError: Error | null = null;
 
-  constructor(private readonly wsUrl: string) {}
+  constructor(
+    private readonly proc: ChildProcess,
+    private readonly pipeWrite: Writable,
+    pipeRead: Readable,
+  ) {
+    pipeWrite.on("error", () => {});
+    pipeRead.on("error", () => {});
+
+    let buffer = "";
+    pipeRead.setEncoding("utf8");
+    pipeRead.on("data", (chunk: string) => {
+      buffer += chunk;
+      let nullIdx = buffer.indexOf("\0");
+      while (nullIdx !== -1) {
+        const raw = buffer.slice(0, nullIdx);
+        buffer = buffer.slice(nullIdx + 1);
+        if (raw.trim()) {
+          const payload = JSON.parse(raw) as {
+            id?: number;
+            result?: unknown;
+            error?: unknown;
+          };
+          if (typeof payload.id === "number") {
+            const waiter = this.pending.get(payload.id);
+            if (waiter) {
+              this.pending.delete(payload.id);
+              if (payload.error) {
+                waiter.reject(new Error(JSON.stringify(payload.error)));
+              } else {
+                waiter.resolve(payload.result ?? {});
+              }
+            }
+          }
+        }
+        nullIdx = buffer.indexOf("\0");
+      }
+    });
+
+    proc.on("error", (err) => {
+      if (this.closed) return;
+      this.failPending(new Error(`Chrome process error: ${err.message}`));
+    });
+    proc.on("exit", () => {
+      if (this.closed) return;
+      this.failPending(new Error("Chrome process exited unexpectedly"));
+    });
+  }
 
   failPending(err: Error): void {
     this.terminalError ??= err;
@@ -51,58 +87,58 @@ class CdpClient {
     this.pending.clear();
   }
 
-  async connect(): Promise<void> {
-    const ws = new WebSocket(this.wsUrl);
-    this.ws = ws;
-    await new Promise<void>((resolveOpen, rejectOpen) => {
-      ws.addEventListener("open", () => resolveOpen(), { once: true });
-      ws.addEventListener("error", () => rejectOpen(new Error("CDP WebSocket error")), {
-        once: true,
-      });
-      ws.addEventListener(
-        "close",
-        () => rejectOpen(new Error("CDP WebSocket closed during handshake")),
-        { once: true },
-      );
-    });
-    ws.addEventListener("close", () => {
-      this.failPending(new Error("CDP WebSocket closed unexpectedly"));
-    });
-    ws.addEventListener("error", () => {
-      this.failPending(new Error("CDP WebSocket error"));
-    });
-    ws.addEventListener("message", (event) => {
-      const payload = JSON.parse(String(event.data)) as {
-        id?: number;
-        result?: unknown;
-        error?: unknown;
-      };
-      if (!payload.id) return;
-      const waiter = this.pending.get(payload.id);
-      if (!waiter) return;
-      this.pending.delete(payload.id);
-      if (payload.error) waiter.reject(new Error(JSON.stringify(payload.error)));
-      else waiter.resolve(payload.result);
-    });
+  async initPageSession(): Promise<void> {
+    const created = await this.send<{ targetId: string }>(
+      "Target.createTarget",
+      { url: "about:blank" },
+      false,
+    );
+    const attached = await this.send<{ sessionId: string }>(
+      "Target.attachToTarget",
+      { targetId: created.targetId, flatten: true },
+      false,
+    );
+    this.sessionId = String(attached.sessionId);
+    await this.send("Page.enable");
+    await this.send("Runtime.enable");
   }
 
   send<T = Record<string, unknown>>(
     method: string,
     params: Record<string, unknown> = {},
+    useSession = true,
   ): Promise<T> {
-    if (this.terminalError) {
-      return Promise.reject(this.terminalError);
-    }
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new Error("CDP WebSocket is not open"));
+    if (
+      this.terminalError ||
+      this.proc.exitCode !== null ||
+      this.proc.signalCode !== null
+    ) {
+      return Promise.reject(
+        this.terminalError ?? new Error("Chrome process exited unexpectedly"),
+      );
     }
     const id = this.nextId++;
+    const payload: Record<string, unknown> = { id, method, params };
+    if (useSession && this.sessionId) {
+      payload.sessionId = this.sessionId;
+    }
     return new Promise<T>((resolveSend, rejectSend) => {
       this.pending.set(id, {
         resolve: resolveSend as (value: unknown) => void,
         reject: rejectSend,
       });
-      this.ws?.send(JSON.stringify({ id, method, params }));
+      this.pipeWrite.write(`${JSON.stringify(payload)}\0`, (err) => {
+        if (err) {
+          const waiter = this.pending.get(id);
+          if (waiter) {
+            this.pending.delete(id);
+            waiter.reject(
+              this.terminalError ??
+                new Error(`Chrome process exited unexpectedly (${err.message})`),
+            );
+          }
+        }
+      });
     });
   }
 
@@ -122,8 +158,8 @@ class CdpClient {
   }
 
   close(): void {
+    this.closed = true;
     this.failPending(new Error("CDP client closed"));
-    this.ws?.close();
   }
 }
 
@@ -440,85 +476,27 @@ async function withHeadlessChrome<T>(
   binary: string,
   fn: (cdp: CdpClient) => Promise<T>,
 ): Promise<T> {
-  const debugPort = await getFreePort();
   const { proc, close } = spawnIsolatedChrome({
     binary,
     profilePrefix: "bookward-reflow-spec-",
     args: [
-      ...(binary.includes("chrome-headless-shell") ? [] : ["--headless=new"]),
-      "--enable-features=NetworkService,NetworkServiceInProcess",
-      `--remote-debugging-port=${debugPort}`,
+      "--headless",
+      "--disable-background-networking",
+      "--remote-debugging-pipe",
       "about:blank",
     ],
-    stdio: "ignore",
+    stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"],
   });
 
-  let cdp: CdpClient | null = null;
-  let closing = false;
-  let crashError: Error | null = null;
-  let rejectCrash: ((err: Error) => void) | null = null;
-  const crashPromise = new Promise<never>((_, reject) => {
-    rejectCrash = reject;
-  });
-  crashPromise.catch(() => {});
-
-  const onProcessFailure = (err: Error) => {
-    if (closing) return;
-    crashError ??= err;
-    cdp?.failPending(crashError);
-    rejectCrash?.(crashError);
-  };
-  proc.on("error", (err) => {
-    onProcessFailure(new Error(`Chrome process error: ${err.message}`));
-  });
-  proc.on("exit", () => {
-    onProcessFailure(new Error("Chrome process exited unexpectedly"));
-  });
+  const pipeWrite = proc.stdio[3] as Writable;
+  const pipeRead = proc.stdio[4] as Readable;
+  const cdp = new CdpClient(proc, pipeWrite, pipeRead);
 
   try {
-    let wsUrl = "";
-    for (let attempt = 0; attempt < 80; attempt++) {
-      if (crashError) throw crashError;
-      try {
-        const res = await Promise.race([
-          fetch(`http://127.0.0.1:${debugPort}/json/list`, {
-            signal: AbortSignal.timeout(500),
-          }),
-          crashPromise,
-        ]);
-        if (res.ok) {
-          const targets = (await res.json()) as Array<{
-            type: string;
-            webSocketDebuggerUrl?: string;
-          }>;
-          const page = targets.find((target) => target.type === "page");
-          if (page?.webSocketDebuggerUrl) {
-            wsUrl = page.webSocketDebuggerUrl;
-            break;
-          }
-        }
-      } catch (err) {
-        if (crashError) throw crashError;
-        if (err instanceof Error && err.message.startsWith("Chrome process ")) {
-          throw err;
-        }
-      }
-      await Promise.race([
-        new Promise<void>((r) => setTimeout(r, 50)),
-        crashPromise,
-      ]);
-    }
-    if (crashError) throw crashError;
-    if (!wsUrl) throw new Error("Timed out connecting to headless Chrome");
-
-    cdp = new CdpClient(wsUrl);
-    await Promise.race([cdp.connect(), crashPromise]);
-    await cdp.send("Page.enable");
-    await cdp.send("Runtime.enable");
+    await cdp.initPageSession();
     return await fn(cdp);
   } finally {
-    closing = true;
-    cdp?.close();
+    cdp.close();
     await close();
   }
 }
