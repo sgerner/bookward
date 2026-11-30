@@ -6,6 +6,7 @@ import {
   formatLlmCatalogStatus,
   formatReadingHistoryStatus,
   formatRecommendationStatus,
+  formatUndoBannerStatus,
 } from "./live-status";
 
 describe("live status controller", () => {
@@ -141,6 +142,54 @@ describe("live status controller", () => {
     expect(onAnnounce).toHaveBeenLastCalledWith(
       "No ebook results found. Try a title, author, or a shorter search.",
     );
+    controller.destroy();
+  });
+
+  it("clears and re-announces identical Undo messages across consecutive contextKey updates when announceOnMount is true", () => {
+    const onAnnounce = vi.fn();
+    const controller = createLiveStatusController({
+      onAnnounce,
+      announceOnMount: true,
+    });
+
+    // Initial pre-mounted empty state before any triage decision
+    controller.update("", { contextKey: undefined, immediate: true });
+    expect(onAnnounce).not.toHaveBeenCalled();
+
+    // First Pass decision mounts undo-101
+    controller.update("Book passed. Undo pass is available.", {
+      contextKey: "undo-101",
+      immediate: true,
+    });
+    expect(onAnnounce).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(0);
+    expect(onAnnounce).toHaveBeenCalledTimes(1);
+    expect(onAnnounce).toHaveBeenLastCalledWith(
+      "Book passed. Undo pass is available.",
+    );
+
+    // Consecutive Pass decision mounts undo-102 with the exact same text
+    onAnnounce.mockClear();
+    controller.update("Book passed. Undo pass is available.", {
+      contextKey: "undo-102",
+      immediate: true,
+    });
+    // Synchronously clears "" so AT detects the subsequent identical string
+    expect(onAnnounce).toHaveBeenCalledTimes(1);
+    expect(onAnnounce).toHaveBeenCalledWith("");
+
+    vi.advanceTimersByTime(0);
+    expect(onAnnounce).toHaveBeenCalledTimes(2);
+    expect(onAnnounce).toHaveBeenLastCalledWith(
+      "Book passed. Undo pass is available.",
+    );
+
+    // Dismissing or consuming Undo clears the live region immediately
+    onAnnounce.mockClear();
+    controller.update("", { contextKey: undefined, immediate: true });
+    expect(onAnnounce).toHaveBeenCalledTimes(1);
+    expect(onAnnounce).toHaveBeenCalledWith("");
+
     controller.destroy();
   });
 
@@ -425,5 +474,153 @@ describe("status message formatters", () => {
         mediaType: "ebook",
       }),
     ).toBe("No ebook results found. Try a title, author, or a shorter search.");
+  });
+
+  it("formats Undo banner status with undo_label availability across decide and shortlistBulk payloads", () => {
+    expect(formatUndoBannerStatus(null)).toBe("");
+    expect(formatUndoBannerStatus(undefined)).toBe("");
+    expect(formatUndoBannerStatus({ message: "   ", undo_label: "pass" })).toBe("");
+
+    expect(
+      formatUndoBannerStatus({
+        message: "Book saved to your shortlist.",
+        undo_label: "shortlist",
+      }),
+    ).toBe("Book saved to your shortlist. Undo shortlist is available.");
+
+    expect(
+      formatUndoBannerStatus({
+        message: "Book passed.",
+        undo_label: "pass",
+      }),
+    ).toBe("Book passed. Undo pass is available.");
+
+    expect(
+      formatUndoBannerStatus({
+        message: "Saved for maybe later.",
+        undo_label: "maybe later",
+      }),
+    ).toBe("Saved for maybe later. Undo maybe later is available.");
+
+    expect(
+      formatUndoBannerStatus({
+        message: "Book returned to Discover.",
+        undo_label: "return to Discover",
+      }),
+    ).toBe("Book returned to Discover. Undo return to Discover is available.");
+
+    expect(
+      formatUndoBannerStatus({
+        message: "Added 3 high-match books to your shortlist.",
+        undo_label: "shortlist for 3 books",
+      }),
+    ).toBe(
+      "Added 3 high-match books to your shortlist. Undo shortlist for 3 books is available.",
+    );
+
+    // Normalizes missing sentence punctuation and omitted undo_label gracefully
+    expect(
+      formatUndoBannerStatus({
+        message: "Added 1 high-match book to your shortlist",
+        undo_label: "shortlist",
+      }),
+    ).toBe("Added 1 high-match book to your shortlist. Undo shortlist is available.");
+
+    expect(
+      formatUndoBannerStatus({
+        message: "Decision saved.",
+        undo_label: null,
+      }),
+    ).toBe("Decision saved. Undo is available.");
+  });
+
+  it("announces Reading History Load more books and filter count updates once without duplicate announcements when scores arrive", () => {
+    vi.useFakeTimers();
+    try {
+      const onAnnounce = vi.fn();
+      const controller = createLiveStatusController({ onAnnounce });
+
+      // Initial mount at 30 visible of 500 read books is silent.
+      controller.update(
+        formatReadingHistoryStatus({
+          state: "ready",
+          visibleCount: 30,
+          matchedCount: 500,
+          hasActiveFilter: false,
+        }),
+        { contextKey: "decisions:read" },
+      );
+      vi.advanceTimersByTime(LIVE_STATUS_DEBOUNCE_MS * 2);
+      expect(onAnnounce).not.toHaveBeenCalled();
+
+      // Async scores arriving for the initial 30 cards do not alter status text or announce.
+      controller.update(
+        formatReadingHistoryStatus({
+          state: "ready",
+          visibleCount: 30,
+          matchedCount: 500,
+          hasActiveFilter: false,
+        }),
+        { contextKey: "decisions:read" },
+      );
+      vi.advanceTimersByTime(LIVE_STATUS_DEBOUNCE_MS * 2);
+      expect(onAnnounce).not.toHaveBeenCalled();
+
+      // Clicking "Load more books" (+30 -> 60 visible) announces immediately once.
+      controller.update(
+        formatReadingHistoryStatus({
+          state: "ready",
+          visibleCount: 60,
+          matchedCount: 500,
+          hasActiveFilter: false,
+        }),
+        { contextKey: "decisions:read", immediate: true },
+      );
+      expect(onAnnounce).toHaveBeenCalledTimes(1);
+      expect(onAnnounce).toHaveBeenLastCalledWith("Showing 60 of 500 books.");
+
+      // Subsequent async score patch for cards 31..60 keeps the same message and stays silent.
+      controller.update(
+        formatReadingHistoryStatus({
+          state: "ready",
+          visibleCount: 60,
+          matchedCount: 500,
+          hasActiveFilter: false,
+        }),
+        { contextKey: "decisions:read" },
+      );
+      vi.advanceTimersByTime(LIVE_STATUS_DEBOUNCE_MS * 2);
+      expect(onAnnounce).toHaveBeenCalledTimes(1);
+
+      // Changing search/rating/source filter announces settled count once, unaffected by score completion.
+      controller.update(
+        formatReadingHistoryStatus({
+          state: "ready",
+          visibleCount: 14,
+          matchedCount: 14,
+          hasActiveFilter: true,
+        }),
+        { contextKey: "decisions:read" },
+      );
+      vi.advanceTimersByTime(LIVE_STATUS_DEBOUNCE_MS);
+      expect(onAnnounce).toHaveBeenCalledTimes(2);
+      expect(onAnnounce).toHaveBeenLastCalledWith("Showing 14 of 14 books.");
+
+      controller.update(
+        formatReadingHistoryStatus({
+          state: "ready",
+          visibleCount: 14,
+          matchedCount: 14,
+          hasActiveFilter: true,
+        }),
+        { contextKey: "decisions:read" },
+      );
+      vi.advanceTimersByTime(LIVE_STATUS_DEBOUNCE_MS * 2);
+      expect(onAnnounce).toHaveBeenCalledTimes(2);
+
+      controller.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
