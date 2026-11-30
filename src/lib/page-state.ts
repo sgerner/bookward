@@ -1,3 +1,5 @@
+import { payloadErrorMessage } from "./client-errors.js";
+
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "maybe_later" | "rejected" | "read";
 export type ReadingHistorySort =
@@ -55,6 +57,170 @@ export type ReadingHistoryScoreBatchOutcome =
 
 export const READING_HISTORY_SCORE_BATCH_SIZE = 200;
 const LEGACY_READING_HISTORY_SCORE_BATCH_SIZE = 20;
+export const INVALID_READING_HISTORY_SCORE_IDS_MESSAGE =
+  "Invalid reading history score IDs.";
+
+export type ParsedReadingHistoryScoreIds =
+  | { ok: true; ids: number[] }
+  | { ok: false; message: string };
+
+export function parseReadingHistoryScoreIds(
+  rawValues: readonly string[],
+  maxIds = READING_HISTORY_SCORE_BATCH_SIZE,
+): ParsedReadingHistoryScoreIds {
+  const tokens: string[] = [];
+  for (const raw of rawValues) {
+    if (typeof raw !== "string") {
+      return { ok: false, message: INVALID_READING_HISTORY_SCORE_IDS_MESSAGE };
+    }
+    const parts = raw.split(",");
+    if (parts.length === 0 || parts.some((part) => !part.trim())) {
+      return { ok: false, message: INVALID_READING_HISTORY_SCORE_IDS_MESSAGE };
+    }
+    for (const part of parts) {
+      tokens.push(part.trim());
+    }
+  }
+  if (tokens.length < 1 || tokens.length > maxIds) {
+    return { ok: false, message: INVALID_READING_HISTORY_SCORE_IDS_MESSAGE };
+  }
+  const parsed: number[] = [];
+  for (const token of tokens) {
+    if (!/^[1-9]\d*$/.test(token)) {
+      return { ok: false, message: INVALID_READING_HISTORY_SCORE_IDS_MESSAGE };
+    }
+    const numeric = Number(token);
+    if (!Number.isSafeInteger(numeric) || numeric < 1) {
+      return { ok: false, message: INVALID_READING_HISTORY_SCORE_IDS_MESSAGE };
+    }
+    parsed.push(numeric);
+  }
+  return { ok: true, ids: [...new Set(parsed)] };
+}
+
+export function isScoreReadingHistorySort(sort: ReadingHistorySort): boolean {
+  return sort === "score_high" || sort === "score_low";
+}
+
+export type ReadingHistoryScoreIdBatchOutcome =
+  | { status: "stale" }
+  | {
+      status: "stopped";
+      remainingIds: number[];
+      buffered: Map<number, ReadingHistoryScorePatch>;
+    }
+  | {
+      status: "ready";
+      buffered: Map<number, ReadingHistoryScorePatch>;
+    }
+  | {
+      status: "error";
+      message: string;
+      remainingIds: number[];
+      buffered: Map<number, ReadingHistoryScorePatch>;
+    };
+
+export async function runReadingHistoryScoreIdBatches(params: {
+  ids: readonly number[];
+  initialBuffer?: ReadonlyMap<number, ReadingHistoryScorePatch>;
+  batchSize?: number;
+  isCurrent?: () => boolean;
+  shouldContinue?: () => boolean;
+  fetchBatch: (
+    ids: readonly number[],
+  ) => Promise<ReadingHistoryScoreBatchResponse>;
+  onBatch?: (progress: {
+    requestedIds: readonly number[];
+    scores: readonly ReadingHistoryScorePatch[];
+    buffered: Map<number, ReadingHistoryScorePatch>;
+  }) => void;
+}): Promise<ReadingHistoryScoreIdBatchOutcome> {
+  const targetIds = [
+    ...new Set(
+      params.ids.filter((id) => Number.isSafeInteger(id) && id > 0),
+    ),
+  ];
+  let cursor = 0;
+  let activeBatchSize = params.batchSize ?? READING_HISTORY_SCORE_BATCH_SIZE;
+  let buffered = new Map(params.initialBuffer ?? []);
+
+  while (cursor < targetIds.length) {
+    if (params.isCurrent && !params.isCurrent()) {
+      return { status: "stale" };
+    }
+    if (params.shouldContinue && !params.shouldContinue()) {
+      return {
+        status: "stopped",
+        remainingIds: targetIds.slice(cursor),
+        buffered,
+      };
+    }
+
+    const batchIds = targetIds.slice(cursor, cursor + activeBatchSize);
+    let response: ReadingHistoryScoreBatchResponse;
+    try {
+      response = await params.fetchBatch(batchIds);
+    } catch (error) {
+      if (params.isCurrent && !params.isCurrent()) {
+        return { status: "stale" };
+      }
+      return {
+        status: "error",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Reading history scores could not be loaded.",
+        remainingIds: targetIds.slice(cursor),
+        buffered,
+      };
+    }
+
+    if (params.isCurrent && !params.isCurrent()) {
+      return { status: "stale" };
+    }
+
+    if (
+      !response.ok &&
+      response.status === 400 &&
+      batchIds.length > LEGACY_READING_HISTORY_SCORE_BATCH_SIZE &&
+      activeBatchSize > LEGACY_READING_HISTORY_SCORE_BATCH_SIZE
+    ) {
+      activeBatchSize = LEGACY_READING_HISTORY_SCORE_BATCH_SIZE;
+      continue;
+    }
+
+    if (!response.ok || !Array.isArray(response.scores)) {
+      return {
+        status: "error",
+        message:
+          response.message || "Reading history scores could not be loaded.",
+        remainingIds: targetIds.slice(cursor),
+        buffered,
+      };
+    }
+
+    const nextBuffer = new Map(buffered);
+    for (const score of response.scores) {
+      nextBuffer.set(score.id, score);
+    }
+    buffered = nextBuffer;
+    cursor += batchIds.length;
+    params.onBatch?.({
+      requestedIds: batchIds,
+      scores: response.scores,
+      buffered,
+    });
+  }
+
+  if (params.isCurrent && !params.isCurrent()) {
+    return { status: "stale" };
+  }
+
+  return {
+    status: "ready",
+    buffered,
+  };
+}
 
 export async function runReadingHistoryScoreBatches(params: {
   total: number;
@@ -386,6 +552,33 @@ export function mergeLoadedBooks<T extends { id: number; status: string }>(
   return merged;
 }
 
+export function appendPagedBooks<T extends { id: number }>(params: {
+  current: readonly T[];
+  incoming: readonly T[];
+  offset: number;
+  exclude?: readonly { id: number }[];
+}): { items: T[]; nextOffset: number } {
+  const seen = new Set<number>();
+  if (params.exclude) {
+    for (const book of params.exclude) {
+      seen.add(book.id);
+    }
+  }
+  for (const book of params.current) {
+    seen.add(book.id);
+  }
+  const items = [...params.current];
+  for (const book of params.incoming) {
+    if (seen.has(book.id)) continue;
+    seen.add(book.id);
+    items.push(book);
+  }
+  return {
+    items,
+    nextOffset: params.offset + params.incoming.length,
+  };
+}
+
 export function reconcilePagedBooks<T extends { id: number; status: string }>(
   serverBooks: readonly T[],
   serverDecisions: readonly T[],
@@ -498,6 +691,161 @@ export function reconcileBookMutation<T extends { id: number; status: string }>(
   return reconciled;
 }
 
+export type RecommendationsStatus =
+  | "recommended"
+  | "saved"
+  | "imported"
+  | "all"
+  | "decisions"
+  | "rejected"
+  | "maybe_later";
+
+export type PagedRecommendationsQuery = {
+  status: RecommendationsStatus;
+  limit: number;
+  offset: number;
+  search?: string;
+  genre?: string;
+};
+
+export type PagedRecommendationsResult<T> = {
+  items: T[];
+  hasMore: boolean;
+};
+
+export type PagedRecommendationsOutcome<T> =
+  | { status: "ready"; items: T[]; hasMore: boolean }
+  | { status: "aborted" }
+  | { status: "stale" }
+  | { status: "error"; message: string };
+
+function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    (error as { name?: unknown }).name === "AbortError"
+  );
+}
+
+export function buildRecommendationsSearchParams(
+  query: PagedRecommendationsQuery,
+): URLSearchParams {
+  const params = new URLSearchParams({
+    status: query.status,
+    limit: String(query.limit),
+    offset: String(query.offset),
+  });
+  const search = query.search?.trim();
+  if (search) params.set("search", search);
+  const genre = query.genre?.trim();
+  if (genre) params.set("genre", genre);
+  return params;
+}
+
+export async function fetchRecommendationsPage<T>(params: {
+  query: PagedRecommendationsQuery;
+  headers?: HeadersInit;
+  signal?: AbortSignal;
+  fallbackError?: string;
+  fetchFn?: typeof fetch;
+}): Promise<PagedRecommendationsResult<T>> {
+  const fallbackError =
+    params.fallbackError ?? "Recommendations could not be loaded.";
+  const fetchImpl = params.fetchFn ?? fetch;
+  const searchParams = buildRecommendationsSearchParams(params.query);
+  const response = await fetchImpl(
+    `/api/recommendations?${searchParams.toString()}`,
+    {
+      headers: params.headers,
+      signal: params.signal,
+    },
+  );
+  const payload = (await response.json().catch((error: unknown) => {
+    if (isAbortError(error) || params.signal?.aborted) {
+      throw error;
+    }
+    return {};
+  })) as {
+    items?: T[];
+    has_more?: unknown;
+    message?: unknown;
+    detail?: unknown;
+  };
+  if (!response.ok || !Array.isArray(payload.items)) {
+    throw new Error(payloadErrorMessage(payload, fallbackError));
+  }
+  return {
+    items: payload.items,
+    hasMore: payload.has_more === true,
+  };
+}
+
+export async function runPagedRecommendationsRequest<T>(params: {
+  query: PagedRecommendationsQuery;
+  headers?: HeadersInit;
+  fallbackError?: string;
+  fetchFn?: typeof fetch;
+  getController: () => AbortController | null;
+  setController: (controller: AbortController | null) => void;
+  setLoading?: (loading: boolean) => void;
+  setError?: (message: string) => void;
+  isCurrent?: () => boolean;
+  onSuccess?: (result: PagedRecommendationsResult<T>) => void;
+  onError?: (message: string) => void;
+}): Promise<PagedRecommendationsOutcome<T>> {
+  const fallbackError =
+    params.fallbackError ?? "Recommendations could not be loaded.";
+  params.getController()?.abort();
+  const controller = new AbortController();
+  params.setController(controller);
+  params.setLoading?.(true);
+  params.setError?.("");
+
+  try {
+    const result = await fetchRecommendationsPage<T>({
+      query: params.query,
+      headers: params.headers,
+      signal: controller.signal,
+      fallbackError,
+      fetchFn: params.fetchFn,
+    });
+    if (controller.signal.aborted || params.getController() !== controller) {
+      return { status: "aborted" };
+    }
+    if (params.isCurrent && !params.isCurrent()) {
+      return { status: "stale" };
+    }
+    params.onSuccess?.(result);
+    return {
+      status: "ready",
+      items: result.items,
+      hasMore: result.hasMore,
+    };
+  } catch (error) {
+    if (
+      controller.signal.aborted ||
+      isAbortError(error) ||
+      params.getController() !== controller
+    ) {
+      return { status: "aborted" };
+    }
+    if (params.isCurrent && !params.isCurrent()) {
+      return { status: "stale" };
+    }
+    const message =
+      error instanceof Error && error.message ? error.message : fallbackError;
+    params.setError?.(message);
+    params.onError?.(message);
+    return { status: "error", message };
+  } finally {
+    if (params.getController() === controller) {
+      params.setController(null);
+      params.setLoading?.(false);
+    }
+  }
+}
+
 export function applyReadingHistoryScores<
   T extends {
     id: number;
@@ -521,6 +869,413 @@ export function applyReadingHistoryScores<
         }
       : item;
   });
+}
+
+export function clearReadingHistoryScores<
+  T extends {
+    algorithm_score: number | null;
+    algorithm_explanation: string[];
+    metadata_confidence: number | null;
+  },
+>(items: readonly T[]): T[] {
+  let changed = false;
+  const cleared = items.map((item) => {
+    if (
+      item.algorithm_score === null &&
+      item.algorithm_explanation.length === 0 &&
+      item.metadata_confidence === null
+    ) {
+      return item;
+    }
+    changed = true;
+    return {
+      ...item,
+      algorithm_score: null,
+      algorithm_explanation: [],
+      metadata_confidence: null,
+    };
+  });
+  return changed ? cleared : [...items];
+}
+
+export type ReadingHistoryScoreState = "idle" | "loading" | "ready" | "error";
+
+export type ReadingHistoryScorableItem = {
+  id: number;
+  algorithm_score: number | null;
+  algorithm_explanation: string[];
+  metadata_confidence: number | null;
+};
+
+export type ReadingHistoryScoreSyncContext<
+  T extends ReadingHistoryScorableItem = ReadingHistoryScorableItem,
+> = {
+  isOpen: boolean;
+  ready: boolean;
+  sort: ReadingHistorySort;
+  visibleItems: readonly T[];
+  matchingItems: readonly T[];
+};
+
+export type ReadingHistoryScoreControllerState = {
+  state: ReadingHistoryScoreState;
+  error: string;
+  scoredCount: number;
+  bufferedCount: number;
+  attemptedIds: ReadonlySet<number>;
+};
+
+export type ReadingHistoryScoreControllerOptions<
+  T extends ReadingHistoryScorableItem,
+> = {
+  getItems: () => readonly T[];
+  setItems: (next: T[]) => void;
+  getContext: () => ReadingHistoryScoreSyncContext<T>;
+  fetchBatch: (
+    ids: readonly number[],
+  ) => Promise<ReadingHistoryScoreBatchResponse>;
+  batchSize?: number;
+  onStateChange?: (state: ReadingHistoryScoreControllerState) => void;
+};
+
+export function createReadingHistoryScoreController<
+  T extends ReadingHistoryScorableItem,
+>(options: ReadingHistoryScoreControllerOptions<T>) {
+  let generation = 0;
+  let state: ReadingHistoryScoreState = "idle";
+  let error = "";
+  let appliedScoredIds = new Set<number>();
+  let attemptedIds = new Set<number>();
+  let buffered = new Map<number, ReadingHistoryScorePatch>();
+  let bufferedScoredIds = new Set<number>();
+  let activeTask: Promise<void> | null = null;
+
+  const getScoredCount = () => appliedScoredIds.size + bufferedScoredIds.size;
+
+  const emit = () => {
+    options.onStateChange?.({
+      state,
+      error,
+      scoredCount: getScoredCount(),
+      bufferedCount: buffered.size,
+      attemptedIds,
+    });
+  };
+
+  function flushBuffer(): void {
+    if (buffered.size === 0) return;
+    const nextItems = applyReadingHistoryScores(options.getItems(), buffered);
+    const nextApplied = new Set(appliedScoredIds);
+    for (const score of buffered.values()) {
+      if (score.algorithm_score !== null) {
+        nextApplied.add(score.id);
+      } else {
+        nextApplied.delete(score.id);
+      }
+    }
+    appliedScoredIds = nextApplied;
+    buffered = new Map();
+    bufferedScoredIds = new Set();
+    options.setItems(nextItems);
+  }
+
+  function applyDirectBatch(scores: readonly ReadingHistoryScorePatch[]): void {
+    if (scores.length === 0) return;
+    const patchMap = new Map<number, ReadingHistoryScorePatch>();
+    const nextApplied = new Set(appliedScoredIds);
+    let nextBuffered = buffered;
+    let nextBufferedScored = bufferedScoredIds;
+    let bufferTouched = false;
+
+    for (const score of scores) {
+      patchMap.set(score.id, score);
+      if (nextBuffered.has(score.id) || nextBufferedScored.has(score.id)) {
+        if (!bufferTouched) {
+          nextBuffered = new Map(buffered);
+          nextBufferedScored = new Set(bufferedScoredIds);
+          bufferTouched = true;
+        }
+        nextBuffered.delete(score.id);
+        nextBufferedScored.delete(score.id);
+      }
+      if (score.algorithm_score !== null) {
+        nextApplied.add(score.id);
+      } else {
+        nextApplied.delete(score.id);
+      }
+    }
+    appliedScoredIds = nextApplied;
+    if (bufferTouched) {
+      buffered = nextBuffered;
+      bufferedScoredIds = nextBufferedScored;
+    }
+    options.setItems(applyReadingHistoryScores(options.getItems(), patchMap));
+  }
+
+  function selectNeededIds(ctx: ReadingHistoryScoreSyncContext<T>): number[] {
+    if (!ctx.isOpen || !ctx.ready) return [];
+    const source = isScoreReadingHistorySort(ctx.sort)
+      ? ctx.matchingItems
+      : ctx.visibleItems;
+    const needed: number[] = [];
+    for (const item of source) {
+      if (
+        item.algorithm_score === null &&
+        !buffered.has(item.id) &&
+        !attemptedIds.has(item.id)
+      ) {
+        needed.push(item.id);
+      }
+    }
+    return needed;
+  }
+
+  function nextGeneration(): number {
+    generation += 1;
+    activeTask = null;
+    state = "idle";
+    error = "";
+    appliedScoredIds = new Set();
+    attemptedIds = new Set();
+    buffered = new Map();
+    bufferedScoredIds = new Set();
+    emit();
+    return generation;
+  }
+
+  function reset(): void {
+    nextGeneration();
+  }
+
+  function getGeneration(): number {
+    return generation;
+  }
+
+  function getState(): ReadingHistoryScoreControllerState {
+    return {
+      state,
+      error,
+      scoredCount: getScoredCount(),
+      bufferedCount: buffered.size,
+      attemptedIds,
+    };
+  }
+
+  function onHistoryLoaded(
+    items: readonly T[],
+    expectedGeneration = generation,
+  ): Promise<void> {
+    if (expectedGeneration !== generation) {
+      return Promise.resolve();
+    }
+    const initialScored = new Set<number>();
+    const initialAttempted = new Set<number>();
+    for (const item of items) {
+      if (item.algorithm_score !== null) {
+        initialScored.add(item.id);
+        initialAttempted.add(item.id);
+      }
+    }
+    appliedScoredIds = initialScored;
+    attemptedIds = initialAttempted;
+    buffered = new Map();
+    bufferedScoredIds = new Set();
+    error = "";
+    state = items.length === 0 ? "ready" : "idle";
+    emit();
+    return sync();
+  }
+
+  function sync(): Promise<void> {
+    const ctx = options.getContext();
+    if (!ctx.ready) {
+      return activeTask ?? Promise.resolve();
+    }
+
+    if (ctx.isOpen && !isScoreReadingHistorySort(ctx.sort) && buffered.size > 0) {
+      flushBuffer();
+      emit();
+    }
+
+    if (!ctx.isOpen || state === "error") {
+      return activeTask ?? Promise.resolve();
+    }
+
+    if (activeTask) {
+      return activeTask;
+    }
+
+    const initialNeeded = selectNeededIds(options.getContext());
+    if (initialNeeded.length === 0) {
+      if (isScoreReadingHistorySort(ctx.sort) && buffered.size > 0) {
+        flushBuffer();
+      }
+      if (state !== "ready") {
+        state = "ready";
+        error = "";
+        emit();
+      }
+      return Promise.resolve();
+    }
+
+    const runGeneration = generation;
+    state = "loading";
+    error = "";
+    emit();
+
+    let finished = false;
+    let task: Promise<void> | null = null;
+
+    const run = async () => {
+      try {
+        while (runGeneration === generation) {
+          const currentCtx = options.getContext();
+          if (!currentCtx.ready || !currentCtx.isOpen) {
+            state = "idle";
+            emit();
+            return;
+          }
+          const runInScoreSort = isScoreReadingHistorySort(currentCtx.sort);
+          if (!runInScoreSort && buffered.size > 0) {
+            flushBuffer();
+            emit();
+          }
+
+          const neededIds = selectNeededIds(options.getContext());
+          if (neededIds.length === 0) {
+            if (
+              isScoreReadingHistorySort(options.getContext().sort) &&
+              buffered.size > 0
+            ) {
+              flushBuffer();
+            }
+            state = "ready";
+            error = "";
+            emit();
+            return;
+          }
+
+          const outcome = await runReadingHistoryScoreIdBatches({
+            ids: neededIds,
+            initialBuffer: buffered,
+            batchSize: options.batchSize ?? READING_HISTORY_SCORE_BATCH_SIZE,
+            isCurrent: () => runGeneration === generation,
+            shouldContinue: () => {
+              const liveCtx = options.getContext();
+              if (!liveCtx.ready || !liveCtx.isOpen) return false;
+              if (runInScoreSort && !isScoreReadingHistorySort(liveCtx.sort)) {
+                return false;
+              }
+              return true;
+            },
+            fetchBatch: options.fetchBatch,
+            onBatch: ({ requestedIds, scores }) => {
+              const nextAttempted = new Set(attemptedIds);
+              for (const id of requestedIds) {
+                nextAttempted.add(id);
+              }
+              attemptedIds = nextAttempted;
+
+              const liveCtx = options.getContext();
+              if (isScoreReadingHistorySort(liveCtx.sort)) {
+                const nextBuffered = new Map(buffered);
+                const nextBufferedScored = new Set(bufferedScoredIds);
+                for (const score of scores) {
+                  nextBuffered.set(score.id, score);
+                  if (
+                    score.algorithm_score !== null &&
+                    !appliedScoredIds.has(score.id)
+                  ) {
+                    nextBufferedScored.add(score.id);
+                  } else if (score.algorithm_score === null) {
+                    nextBufferedScored.delete(score.id);
+                  }
+                }
+                buffered = nextBuffered;
+                bufferedScoredIds = nextBufferedScored;
+              } else {
+                if (buffered.size > 0) {
+                  flushBuffer();
+                }
+                applyDirectBatch(scores);
+              }
+              emit();
+            },
+          });
+
+          if (outcome.status === "stale") {
+            return;
+          }
+          if (outcome.status === "error") {
+            error = outcome.message;
+            state = "error";
+            emit();
+            return;
+          }
+        }
+      } catch (caught) {
+        if (runGeneration !== generation) return;
+        error =
+          caught instanceof Error
+            ? caught.message
+            : "Reading history scores could not be loaded.";
+        state = "error";
+        emit();
+      } finally {
+        finished = true;
+        if (task && activeTask === task) {
+          activeTask = null;
+        }
+      }
+    };
+
+    task = run();
+    if (!finished) {
+      activeTask = task;
+    }
+    return task;
+  }
+
+  function invalidate(): Promise<void> {
+    generation += 1;
+    activeTask = null;
+    appliedScoredIds = new Set();
+    attemptedIds = new Set();
+    buffered = new Map();
+    bufferedScoredIds = new Set();
+    state = "idle";
+    error = "";
+    const currentItems = options.getItems();
+    if (currentItems.length > 0) {
+      options.setItems(clearReadingHistoryScores(currentItems));
+    }
+    emit();
+    const ctx = options.getContext();
+    if (ctx.ready && ctx.isOpen) {
+      return sync();
+    }
+    return Promise.resolve();
+  }
+
+  function retry(): Promise<void> {
+    if (state === "error") {
+      state = "idle";
+      error = "";
+      emit();
+    }
+    return sync();
+  }
+
+  return {
+    getGeneration,
+    getState,
+    nextGeneration,
+    reset,
+    onHistoryLoaded,
+    sync,
+    invalidate,
+    retry,
+  };
 }
 
 export function sortReadingHistory<
@@ -563,7 +1318,7 @@ export function sortReadingHistory<
       return compareDatedChronology(left, right, true);
     }
     if (sort === "score_high" || sort === "score_low") {
-      if (scoresPending && left.algorithm_score === null && right.algorithm_score === null) {
+      if (scoresPending) {
         return compareDatedChronology(left, right, false);
       }
       if (left.algorithm_score === null) {
