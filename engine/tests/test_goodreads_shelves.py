@@ -1581,6 +1581,52 @@ def test_score_all_recovers_hidden_candidates_removed_from_currently_reading_wit
     assert second_run[205][0] == "recommended"
     assert second_run[206][:2] == ("hidden", 0.0)
 
+    # Decoupled Open Library work IDs keep active-reading works hidden without
+    # churning to 'new', while unverified v6+ catalog ISBNs do not block recovery.
+    with transaction() as con:
+        for cid, title, author in [
+            (207, "Google Books Audited Edition", "Author Seven"),
+            (208, "Unverified Bag Collision", "Author Eight"),
+        ]:
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, status, score, explanation, normalized_key) "
+                "VALUES(?, 999, ?, ?, 'hidden', 0.0, '[]', ?)",
+                (cid, title, author, normalize_key(title, author)),
+            )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', metadata_confidence=1.0, "
+            "provider='google_books', work_id='gb-777', openlibrary_work_id='/works/OL777W', "
+            "audit_version='candidate-quality-v6' WHERE candidate_id=207"
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', metadata_confidence=1.0, "
+            "provider='openlibrary', work_id='/works/OL888W', openlibrary_work_id='/works/OL888W', "
+            "isbn13='9780345538376', isbn_verified=0, audit_version='candidate-quality-v6' "
+            "WHERE candidate_id=208"
+        )
+        con.execute(
+            "UPDATE candidates SET updated_at='2020-01-01 00:00:00' WHERE id=207"
+        )
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn, openlibrary_work_id) "
+            "VALUES('currently-reading', 'goodreads_rss', ?, ?, ?, ?)",
+            [
+                ("Translated Work Variant", "Different Translator", None, "/works/OL777W"),
+                ("Unrelated Nightstand Book", "Other Author", "9780345538376", "/works/OL999W"),
+            ],
+        )
+
+    asyncio.run(score_all("local", "hashing-768"))
+    with connect() as con:
+        decoupled_run = {
+            cid: (status, score, updated_at)
+            for cid, status, score, updated_at in con.execute(
+                "SELECT id, status, score, updated_at FROM candidates WHERE id IN (207, 208) ORDER BY id"
+            ).fetchall()
+        }
+    assert decoupled_run[207] == ("hidden", 0.0, "2020-01-01 00:00:00")
+    assert decoupled_run[208][0] == "recommended" and decoupled_run[208][1] > 0
+
 
 def test_mark_recommendation_read_deletes_matching_shelves_across_all_sources_and_preserves_attribution(
     tmp_path: Path, monkeypatch

@@ -213,6 +213,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     from .ingestion import read_identity_rows_with_current_verified_work_ids
 
     from .identity import book_row_identity_match_keys
+    from .learning import _candidate_quality_attribution_projection
 
     read_identity_history = read_identity_rows_with_current_verified_work_ids(
         read_history, read_metadata_rows
@@ -228,13 +229,10 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
             initial_currently_reading_keys.update(
                 book_row_identity_match_keys(dict(srow))
             )
+        quality_projection = _candidate_quality_attribution_projection(con)
         recoverable_hidden = con.execute(
-            """SELECT c.id, c.title, c.author, c.source_url, c.isbn13, c.isbn10,
-                      CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,
-                      CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,
-                      CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider_id ELSE '' END AS quality_provider_id,
-                      CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,
-                      CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10
+            f"""SELECT c.id, c.title, c.author, c.source_url, c.isbn13, c.isbn10,
+                       {quality_projection}
                FROM candidates c
                LEFT JOIN candidate_quality q ON q.candidate_id=c.id
                WHERE c.status='hidden'

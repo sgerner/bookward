@@ -4320,11 +4320,14 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
     )
     with transaction() as con:
         candidate = con.execute(
-            "SELECT c.id,c.title,c.author,c.source_url,"
+            "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,"
             "q.openlibrary_work_id quality_openlibrary_work_id,"
             "q.work_id quality_work_id,q.provider quality_provider,"
+            "q.provider_id AS quality_provider_id,"
             "COALESCE(NULLIF(q.isbn13,''),NULLIF(c.isbn13,''),'') quality_isbn13,"
-            "COALESCE(NULLIF(q.isbn10,''),NULLIF(c.isbn10,''),'') quality_isbn10 "
+            "COALESCE(NULLIF(q.isbn10,''),NULLIF(c.isbn10,''),'') quality_isbn10,"
+            "COALESCE(q.isbn_verified,0) quality_isbn_verified,"
+            "q.quality_status quality_status,q.audit_version quality_audit_version "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.id=?",
             (candidate_id,),
