@@ -6300,6 +6300,11 @@ async def api_librarr_download(payload: LibrarrDownloadIn):
 
 
 app.include_router(api_v1)
+for _included_route in app.router.routes:
+    if hasattr(_included_route, "effective_candidates"):
+        _included_route.effective_candidates()
+    if hasattr(_included_route, "effective_low_priority_routes"):
+        _included_route.effective_low_priority_routes()
 if sys.getswitchinterval() > 0.001:
     sys.setswitchinterval(0.001)
 gc.freeze()
