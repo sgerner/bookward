@@ -3230,4 +3230,139 @@ describe("page actions", () => {
       "http://127.0.0.1:8000/api/sources/default/toggle",
     );
   });
+
+  it("scopes SSR recommendation_run_id strictly to recommended books and keeps empty run IDs when no eligible exposures exist", async () => {
+    const baseOverview = {
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+    let activeOverview: Record<string, unknown> = {
+      ...baseOverview,
+      recommendation_run_id: "run-ssr-mixed",
+      recommendations_has_more: true,
+      recommendations: [
+        {
+          id: 1,
+          title: "Recommended A",
+          author: "Writer A",
+          description: "",
+          cover_url: "",
+          source_url: "",
+          release_date: null,
+          date_kind: "unknown",
+          genres: [],
+          score: 92,
+          explanation: [],
+          status: "recommended",
+          source_name: "Feed",
+        },
+        {
+          id: 2,
+          title: "Saved B",
+          author: "Writer B",
+          description: "",
+          cover_url: "",
+          source_url: "",
+          release_date: null,
+          date_kind: "unknown",
+          genres: [],
+          score: 88,
+          explanation: [],
+          status: "saved",
+          source_name: "Feed",
+        },
+        {
+          id: 3,
+          title: "Imported C",
+          author: "Writer C",
+          description: "",
+          cover_url: "",
+          source_url: "",
+          release_date: null,
+          date_kind: "unknown",
+          genres: [],
+          score: 85,
+          explanation: [],
+          status: "imported",
+          source_name: "Feed",
+        },
+      ],
+      decisions: [],
+    };
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(activeOverview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const mixedLoad = (await load({
+      url: new URL("http://afterword.test/"),
+      locals: { user: null },
+    } as never)) as {
+      recommendation_run_id: string;
+      recommendations_has_more: boolean;
+      books: Array<{ id: number; status: string; recommendation_run_id: string }>;
+    };
+    expect(mixedLoad.recommendation_run_id).toBe("run-ssr-mixed");
+    expect(mixedLoad.recommendations_has_more).toBe(true);
+    expect(
+      mixedLoad.books.map((book) => ({
+        id: book.id,
+        status: book.status,
+        recommendation_run_id: book.recommendation_run_id,
+      })),
+    ).toEqual([
+      { id: 1, status: "recommended", recommendation_run_id: "run-ssr-mixed" },
+      { id: 2, status: "saved", recommendation_run_id: "" },
+      { id: 3, status: "imported", recommendation_run_id: "" },
+    ]);
+
+    activeOverview = {
+      ...baseOverview,
+      recommendation_run_id: "",
+      recommendations_has_more: false,
+      recommendations: [
+        {
+          id: 2,
+          title: "Saved B",
+          author: "Writer B",
+          description: "",
+          cover_url: "",
+          source_url: "",
+          release_date: null,
+          date_kind: "unknown",
+          genres: [],
+          score: 88,
+          explanation: [],
+          status: "saved",
+          source_name: "Feed",
+        },
+      ],
+      decisions: [],
+    };
+    const savedOnlyLoad = (await load({
+      url: new URL("http://afterword.test/?view=saved"),
+      locals: { user: null },
+    } as never)) as {
+      recommendation_run_id: string;
+      recommendations_has_more: boolean;
+      books: Array<{ id: number; status: string; recommendation_run_id: string }>;
+    };
+    expect(savedOnlyLoad.recommendation_run_id).toBe("");
+    expect(savedOnlyLoad.recommendations_has_more).toBe(false);
+    expect(savedOnlyLoad.books[0]?.recommendation_run_id).toBe("");
+  });
 });

@@ -202,5 +202,42 @@ describe("recommendation card presentation", () => {
     expect(body).toContain("Rank 88.6");
     expect(body).toContain("Why Bookward suggested this");
     expect(body).not.toContain("Book summary");
+    expect(body).not.toContain('name="run_id"');
+  });
+
+  it("renders hidden run_id inputs only on Discover cards with status=recommended and a non-empty recommendation_run_id", () => {
+    mockedView = "discover";
+    const discoverBody = render(Page, {
+      props: {
+        data: basePageData({
+          books: [
+            sampleBook({ id: 101, status: "recommended", recommendation_run_id: "run-discover-1" }),
+            sampleBook({ id: 102, status: "recommended", recommendation_run_id: "" }),
+          ],
+        }) as never,
+        form: null,
+      },
+    }).body;
+    expect(discoverBody).toContain('name="run_id" value="run-discover-1"');
+    expect(discoverBody).not.toContain('name="run_id" value=""');
+
+    mockedView = "saved";
+    const savedBody = render(Page, {
+      props: {
+        data: basePageData({
+          books: [
+            sampleBook({
+              id: 301,
+              title: "Saved Book",
+              status: "saved",
+              recommendation_run_id: "run-stale-should-not-render",
+            }),
+          ],
+        }) as never,
+        form: null,
+      },
+    }).body;
+    expect(savedBody).toContain("Saved Book");
+    expect(savedBody).not.toContain('name="run_id"');
   });
 });

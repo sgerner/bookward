@@ -653,7 +653,10 @@ export function reconcileBookMutation<T extends { id: number; status: string }>(
     return reconciled;
   }
 
-  const updated = { ...snapshot, status: nextStatus };
+  const updated =
+    nextStatus !== "recommended" && "recommendation_run_id" in snapshot
+      ? ({ ...snapshot, status: nextStatus, recommendation_run_id: "" } as T)
+      : { ...snapshot, status: nextStatus };
   if (nextStatus === "recommended") {
     const nextDiscover = [...reconciled.additionalDiscoverBooks];
     if (
@@ -714,10 +717,16 @@ export type PagedRecommendationsQuery = {
 export type PagedRecommendationsResult<T> = {
   items: T[];
   hasMore: boolean;
+  recommendationRunId: string;
 };
 
 export type PagedRecommendationsOutcome<T> =
-  | { status: "ready"; items: T[]; hasMore: boolean }
+  | {
+      status: "ready";
+      items: T[];
+      hasMore: boolean;
+      recommendationRunId: string;
+    }
   | { status: "aborted" }
   | { status: "stale" }
   | { status: "error"; message: string };
@@ -776,15 +785,31 @@ export async function fetchRecommendationsPage<T>(params: {
   })) as {
     items?: T[];
     has_more?: unknown;
+    recommendation_run_id?: unknown;
     message?: unknown;
     detail?: unknown;
   };
   if (!response.ok || !Array.isArray(payload.items)) {
     throw new Error(payloadErrorMessage(payload, fallbackError));
   }
+  const bodyRunId =
+    typeof payload.recommendation_run_id === "string"
+      ? payload.recommendation_run_id.trim()
+      : "";
+  const headerRunId =
+    response.headers.get("x-bookward-recommendation-run")?.trim() ?? "";
+  const recommendationRunId =
+    payload.recommendation_run_id === ""
+      ? ""
+      : bodyRunId && SEED_RUN_ID_PATTERN.test(bodyRunId)
+        ? bodyRunId
+        : headerRunId && SEED_RUN_ID_PATTERN.test(headerRunId)
+          ? headerRunId
+          : "";
   return {
     items: payload.items,
     hasMore: payload.has_more === true,
+    recommendationRunId,
   };
 }
 
@@ -828,6 +853,7 @@ export async function runPagedRecommendationsRequest<T>(params: {
       status: "ready",
       items: result.items,
       hasMore: result.hasMore,
+      recommendationRunId: result.recommendationRunId,
     };
   } catch (error) {
     if (

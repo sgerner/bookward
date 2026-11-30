@@ -49,18 +49,37 @@ export const GET: RequestHandler = async ({ url }) => {
         : hasMoreHeader === "false"
           ? false
           : items.length >= parsed.data.limit;
+    const rawRunId = headers.get("x-bookward-recommendation-run")?.trim() ?? "";
+    const mappedItems = items.slice(0, parsed.data.limit).map((item) => {
+      const pageBook = toPageBook(item);
+      return {
+        ...pageBook,
+        recommendation_run_id:
+          pageBook.status === "recommended"
+            ? pageBook.recommendation_run_id.trim() || rawRunId
+            : "",
+      };
+    });
+    const hasEligibleExposure = mappedItems.some(
+      (item) => item.status === "recommended",
+    );
+    const recommendation_run_id = hasEligibleExposure
+      ? mappedItems.find(
+          (item) => item.status === "recommended" && item.recommendation_run_id,
+        )?.recommendation_run_id || rawRunId
+      : "";
     const responseHeaders = new Headers();
     if (hasMoreHeader === "true" || hasMoreHeader === "false") {
       responseHeaders.set("X-Bookward-Has-More", hasMoreHeader);
     }
-    const runId = headers.get("x-bookward-recommendation-run")?.trim();
-    if (runId) {
-      responseHeaders.set("X-Bookward-Recommendation-Run", runId);
+    if (recommendation_run_id) {
+      responseHeaders.set("X-Bookward-Recommendation-Run", recommendation_run_id);
     }
     return Response.json(
       {
-        items: items.slice(0, parsed.data.limit).map(toPageBook),
+        items: mappedItems,
         has_more,
+        recommendation_run_id,
       },
       { headers: responseHeaders },
     );

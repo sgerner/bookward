@@ -24,8 +24,15 @@ from afterword_engine.interaction_personalization import (
     load_interaction_events,
     personalize_recommendations,
 )
-from afterword_engine.main import app, recommendation_list, tracked_recommendations
+from afterword_engine.main import (
+    app,
+    overview_payload,
+    recommendation_list,
+    tracked_recommendations,
+    tracked_recommendations_page,
+)
 from afterword_engine.scoring import score_all
+from afterword_engine.tenancy import profile_scope, session_scope
 
 
 @pytest.fixture()
@@ -1631,15 +1638,17 @@ def test_paginated_discovery_forms_stable_exploration_partition_with_exact_prope
         raise RuntimeError("simulated ranking failure")
 
     monkeypatch.setattr(main_module, "personalize_recommendations", broken_personalize)
-    fb_p0, fb_seed_run, _ = main_module.tracked_recommendations_page(
-        status="recommended", limit=24, offset=0
-    )
-    fb_p1, _, _ = main_module.tracked_recommendations_page(
-        status="recommended", limit=8, offset=24, seed_run_id=fb_seed_run
-    )
-    fb_p2, _, _ = main_module.tracked_recommendations_page(
-        status="recommended", limit=8, offset=32, seed_run_id=fb_seed_run
-    )
+    with profile_scope("legacy"), session_scope("sess:fallback0001"):
+        fb_p0, fb_seed_run, fb_has_more_0 = main_module.tracked_recommendations_page(
+            status="recommended", limit=24, offset=0
+        )
+        fb_p1, _, fb_has_more_1 = main_module.tracked_recommendations_page(
+            status="recommended", limit=8, offset=24, seed_run_id=fb_seed_run
+        )
+        fb_p2, _, fb_has_more_2 = main_module.tracked_recommendations_page(
+            status="recommended", limit=8, offset=32, seed_run_id=fb_seed_run
+        )
+    assert (fb_has_more_0, fb_has_more_1, fb_has_more_2) == (True, True, False)
     fb_ids = [item["id"] for item in [*fb_p0, *fb_p1, *fb_p2]]
     assert len(fb_ids) == 35
     assert len(set(fb_ids)) == 35
@@ -3427,30 +3436,42 @@ def test_authenticated_http_discovery_isolates_exploration_seed_per_session(
         ids_b1 = [item["id"] for item in page_b.json()]
         assert set(ids_b0).isdisjoint(ids_b1)
 
-        # An API token caller also gets its own api-token:* session_id rather
-        # than inheriting either browser session's recent seed.
-        v1_page = client.get(
-            "/api/v1/recommendations?status=recommended&limit=8&offset=24",
+        # An API token caller gets its own api-token:* session_id rather than
+        # inheriting either browser session's recent seed.
+        v1_root = client.get(
+            "/api/v1/recommendations?status=recommended&limit=24&offset=0",
             headers=v1_headers,
         )
-        assert v1_page.status_code == 200
-        run_v1 = v1_page.headers["X-Bookward-Recommendation-Run"]
+        assert v1_root.status_code == 200
+        run_v1_0 = v1_root.headers["X-Bookward-Recommendation-Run"]
+        ids_v1_0 = [item["id"] for item in v1_root.json()]
 
-        # When an API token explicitly passes seed_run_id for Session A's run,
-        # it reproduces Session A's exact partition while keeping its api-token session_id.
-        v1_seeded = client.get(
+        # When an API token explicitly passes seed_run_id for browser Session A's run,
+        # exact-session ownership rejects cross-session seed reuse and keeps the
+        # API token caller's own session_id and recent seed.
+        v1_cross = client.get(
             f"/api/v1/recommendations?status=recommended&limit=8&offset=24&seed_run_id={run_a0}",
             headers=v1_headers,
         )
+        assert v1_cross.status_code == 200
+        run_v1_cross = v1_cross.headers["X-Bookward-Recommendation-Run"]
+
+        # When the API token passes its own seed_run_id, exact-session reuse succeeds
+        # and returns a disjoint continuation slice.
+        v1_seeded = client.get(
+            f"/api/v1/recommendations?status=recommended&limit=8&offset=24&seed_run_id={run_v1_0}",
+            headers=v1_headers,
+        )
         assert v1_seeded.status_code == 200
-        assert [item["id"] for item in v1_seeded.json()] == ids_a1
+        ids_v1_1 = [item["id"] for item in v1_seeded.json()]
+        assert set(ids_v1_0).isdisjoint(ids_v1_1)
         run_v1_seeded = v1_seeded.headers["X-Bookward-Recommendation-Run"]
 
     runs_by_id = {
         item["id"]: item
         for item in rows(
-            "SELECT id, session_id, metadata FROM recommendation_runs WHERE id IN (?, ?, ?, ?, ?, ?)",
-            (run_a0, run_b0, run_a1, run_b1, run_v1, run_v1_seeded),
+            "SELECT id, session_id, metadata FROM recommendation_runs WHERE id IN (?, ?, ?, ?, ?, ?, ?)",
+            (run_a0, run_b0, run_a1, run_b1, run_v1_0, run_v1_cross, run_v1_seeded),
         )
     }
     assert runs_by_id[run_a0]["session_id"].startswith("sess:")
@@ -3458,12 +3479,623 @@ def test_authenticated_http_discovery_isolates_exploration_seed_per_session(
     assert runs_by_id[run_a0]["session_id"] != runs_by_id[run_b0]["session_id"]
     assert runs_by_id[run_a1]["session_id"] == runs_by_id[run_a0]["session_id"]
     assert runs_by_id[run_b1]["session_id"] == runs_by_id[run_b0]["session_id"]
-    assert runs_by_id[run_v1]["session_id"].startswith("api-token:")
-    assert runs_by_id[run_v1_seeded]["session_id"] == runs_by_id[run_v1]["session_id"]
+    assert runs_by_id[run_v1_0]["session_id"].startswith("api-token:")
+    assert runs_by_id[run_v1_cross]["session_id"] == runs_by_id[run_v1_0]["session_id"]
+    assert runs_by_id[run_v1_seeded]["session_id"] == runs_by_id[run_v1_0]["session_id"]
 
     meta_a1 = json.loads(runs_by_id[run_a1]["metadata"])
     meta_b1 = json.loads(runs_by_id[run_b1]["metadata"])
-    meta_v1 = json.loads(runs_by_id[run_v1]["metadata"])
+    meta_v1_0 = json.loads(runs_by_id[run_v1_0]["metadata"])
+    meta_v1_cross = json.loads(runs_by_id[run_v1_cross]["metadata"])
+    meta_v1_seeded = json.loads(runs_by_id[run_v1_seeded]["metadata"])
     assert meta_a1["exploration_seed"] == run_a0
     assert meta_b1["exploration_seed"] == run_b0
-    assert meta_v1["exploration_seed"] == run_v1
+    assert meta_v1_0["exploration_seed"] == run_v1_0
+    assert meta_v1_cross["exploration_seed"] == run_v1_cross
+    assert meta_v1_cross["exploration_seed"] != run_a0
+    assert meta_v1_seeded["exploration_seed"] == run_v1_0
+
+
+def test_mixed_pages_exclude_new_and_non_discovery_items_from_impressions_exposures_and_run_ids(
+    database,
+):
+    from afterword_engine.decision_evidence import archive_served_exposures
+    from afterword_engine.main import _slice_discovery_pool
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM candidates")
+        specs = [
+            ("Saved Top", "saved", 99.0),
+            ("New Unscored", "new", 97.0),
+            ("Recommended A", "recommended", 95.0),
+            ("Imported Mid", "imported", 93.0),
+            ("Recommended B", "recommended", 91.0),
+            ("Saved Tail", "saved", 89.0),
+        ]
+        ids_by_title: dict[str, int] = {}
+        for index, (title, status_val, score) in enumerate(specs, start=1):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,?,?,?)",
+                (title, f"Author {index}", score, status_val, source_id, f"mix-{index}"),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+                (cid,),
+            )
+            ids_by_title[title] = int(cid)
+
+    # Direct slice helper check when non-recommended rows precede recommended rows:
+    recs_mid, disc_mid, has_more_mid, exposure_offset_mid, cap_mid = (
+        _slice_discovery_pool(
+            recommended=[
+                {"id": 3, "status": "recommended"},
+                {"id": 5, "status": "recommended"},
+            ],
+            non_recommended=[
+                {"id": 1, "status": "saved"},
+                {"id": 2, "status": "new"},
+                {"id": 4, "status": "imported"},
+            ],
+            status="all",
+            limit=2,
+            offset=1,
+            recommended_limit=None,
+        )
+    )
+    assert [item["id"] for item in recs_mid] == [5, 1]
+    assert [item["id"] for item in disc_mid] == [5]
+    assert exposure_offset_mid == 1
+    assert has_more_mid is True
+    assert cap_mid == 2
+
+    headers = authenticated_headers()
+    with TestClient(app, headers=headers) as client:
+        # Pool order for status=all: [Recommended A, Recommended B, Saved Top, New Unscored, Imported Mid, Saved Tail]
+        # Page 1 (limit=1, offset=0): [Recommended A] -> rank 1
+        p1 = client.get("/api/recommendations?status=all&limit=1&offset=0")
+        assert p1.status_code == 200
+        assert p1.headers.get("X-Bookward-Has-More") == "true"
+        run_1 = p1.headers["X-Bookward-Recommendation-Run"]
+        p1_items = p1.json()
+        assert [item["status"] for item in p1_items] == ["recommended"]
+        assert [item["recommendation_run_id"] for item in p1_items] == [run_1]
+
+        # Page 2 (limit=3, offset=1): mixed page [Recommended B, Saved Top, New Unscored] -> 1 eligible exposure at rank 2!
+        p2 = client.get(
+            f"/api/recommendations?status=all&limit=3&offset=1&seed_run_id={run_1}"
+        )
+        assert p2.status_code == 200
+        assert p2.headers.get("X-Bookward-Has-More") == "true"
+        run_2 = p2.headers["X-Bookward-Recommendation-Run"]
+        p2_items = p2.json()
+        assert [item["status"] for item in p2_items] == ["recommended", "saved", "new"]
+        assert [item["recommendation_run_id"] for item in p2_items] == [run_2, "", ""]
+
+        # Page 3 (limit=2, offset=4): [Imported Mid, Saved Tail] -> zero eligible exposures, terminal exact limit=2!
+        runs_before_tail = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
+        p3 = client.get(
+            f"/api/recommendations?status=all&limit=2&offset=4&seed_run_id={run_1}"
+        )
+        assert p3.status_code == 200
+        assert p3.headers.get("X-Bookward-Has-More") == "false"
+        assert "X-Bookward-Recommendation-Run" not in p3.headers
+        p3_items = p3.json()
+        assert [item["status"] for item in p3_items] == ["imported", "saved"]
+        assert [item["recommendation_run_id"] for item in p3_items] == ["", ""]
+        assert (
+            row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
+            == runs_before_tail
+        )
+
+    p1_imps = rows(
+        "SELECT candidate_id, rank FROM recommendation_impressions WHERE run_id=?",
+        (run_1,),
+    )
+    p2_imps = rows(
+        "SELECT candidate_id, rank FROM recommendation_impressions WHERE run_id=?",
+        (run_2,),
+    )
+    assert [(r["candidate_id"], r["rank"]) for r in p1_imps] == [
+        (ids_by_title["Recommended A"], 1)
+    ]
+    assert [(r["candidate_id"], r["rank"]) for r in p2_imps] == [
+        (ids_by_title["Recommended B"], 2)
+    ]
+
+    p1_exps = rows(
+        "SELECT candidate_id, rank FROM recommendation_evidence_exposures WHERE run_id=?",
+        (run_1,),
+    )
+    p2_exps = rows(
+        "SELECT candidate_id, rank FROM recommendation_evidence_exposures WHERE run_id=?",
+        (run_2,),
+    )
+    assert [(r["candidate_id"], r["rank"]) for r in p1_exps] == [
+        (ids_by_title["Recommended A"], 1)
+    ]
+    assert [(r["candidate_id"], r["rank"]) for r in p2_exps] == [
+        (ids_by_title["Recommended B"], 2)
+    ]
+
+    for bad_status in ("new", "saved", "imported", "rejected", "maybe_later", "read", None):
+        with pytest.raises(
+            ValueError,
+            match="may not log shortlist, imported, or archived items",
+        ):
+            create_recommendation_run(
+                [{"id": ids_by_title["Recommended A"], "status": bad_status}],
+                status="recommended",
+            )
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO recommendation_runs(id,created_at,policy,policy_version,candidate_count,metadata,session_id) "
+            "VALUES('run-filter-test','2026-04-01T00:00:00+00:00','rating-neighborhood','v1',1,?,?)",
+            (json.dumps({"status": "recommended", "offset": 0}), "sess:filter"),
+        )
+        archive_served_exposures(
+            con,
+            run_id="run-filter-test",
+            presented_at="2026-04-01T00:00:00+00:00",
+            recommendations=[
+                {"id": ids_by_title["Saved Top"], "status": "saved"},
+                {"id": ids_by_title["New Unscored"], "status": "new"},
+                {"id": ids_by_title["Recommended A"], "status": "recommended"},
+            ],
+            offset=0,
+        )
+    filtered_exps = rows(
+        "SELECT candidate_id, rank FROM recommendation_evidence_exposures WHERE run_id='run-filter-test'"
+    )
+    assert [(r["candidate_id"], r["rank"]) for r in filtered_exps] == [
+        (ids_by_title["Recommended A"], 1)
+    ]
+
+
+def test_legacy_saved_only_and_mixed_new_impressions_never_receive_attribution_or_evaluation(
+    database,
+):
+    from afterword_engine.evaluation import load_rows
+    from afterword_engine.learning import sync_read_rating_in_connection
+
+    slate, valid_run_id = tracked_recommendations(status="recommended", limit=2, offset=0)
+    disc_cand_id = int(slate[0]["id"])
+    legacy_cand_id = int(slate[1]["id"])
+    valid_imp_id = int(
+        row(
+            "SELECT id FROM recommendation_impressions WHERE run_id=? AND candidate_id=?",
+            (valid_run_id, legacy_cand_id),
+        )["id"]
+    )
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO recommendation_runs(id,created_at,policy,policy_version,candidate_count,metadata,session_id) "
+            "VALUES('legacy-mixed-new','2099-01-01T00:00:00+00:00','rating-neighborhood','v1',2,?,?)",
+            (json.dumps({"status": "all"}), "sess:legacy"),
+        )
+        legacy_imp_id = int(
+            con.execute(
+                "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at) "
+                "VALUES('legacy-mixed-new',?,1,95.0,1.0,'2099-01-01T00:00:00+00:00')",
+                (legacy_cand_id,),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO recommendation_evidence_exposures("
+            "run_id,candidate_id,identity_hash,rank,score,propensity,presented_at,"
+            "candidate_snapshot_json,snapshot_status) VALUES('legacy-mixed-new',?,'hash-legacy',1,95.0,1.0,'2099-01-01T00:00:00+00:00',?,'complete')",
+            (
+                legacy_cand_id,
+                json.dumps({"id": legacy_cand_id, "status": "new"}),
+            ),
+        )
+        # Visible event against a non-discovery impression records the event without
+        # mutating visible_at on the non-discovery impression.
+        record_event_in_connection(
+            con,
+            event_key="visible:legacy-mixed-new",
+            candidate_id=legacy_cand_id,
+            event_type="visible",
+            source="ui",
+            run_id="legacy-mixed-new",
+        )
+        visible_at = con.execute(
+            "SELECT visible_at FROM recommendation_impressions WHERE id=?",
+            (legacy_imp_id,),
+        ).fetchone()["visible_at"]
+        assert visible_at is None
+
+        # Unscoped feedback falls back to valid_run_id rather than newer legacy-mixed-new.
+        matched = _find_latest_impression(con, legacy_cand_id)
+        assert matched is not None
+        assert matched["run_id"] == valid_run_id
+
+        # Read outcome attribution ignores legacy-mixed-new and attributes to valid_run_id.
+        read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source,created_at) "
+                "SELECT title, author, 5.0, '2099-02-01', 'manual_read', '2099-02-01T00:00:00+00:00' "
+                "FROM candidates WHERE id=?",
+                (legacy_cand_id,),
+            ).lastrowid
+        )
+
+    attributed = attribute_read_outcomes()
+    assert attributed["outcomes_created"] >= 1
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_outcomes WHERE impression_id=?",
+            (legacy_imp_id,),
+        )["count"]
+        == 0
+    )
+    valid_outcome = row(
+        "SELECT * FROM recommendation_outcomes WHERE impression_id=? AND read_id=?",
+        (valid_imp_id, read_id),
+    )
+    assert valid_outcome is not None
+    assert valid_outcome["label"] == pytest.approx(1.0)
+
+    with transaction() as con:
+        con.execute("UPDATE reads SET rating=2.0 WHERE id=?", (read_id,))
+        updated_read = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
+        )
+        sync_read_rating_in_connection(con, updated_read)
+
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_outcomes WHERE impression_id=?",
+            (legacy_imp_id,),
+        )["count"]
+        == 0
+    )
+    assert row(
+        "SELECT label FROM recommendation_outcomes WHERE impression_id=? AND read_id=?",
+        (valid_imp_id, read_id),
+    )["label"] == pytest.approx(0.0)
+
+    eval_rows = load_rows(Path(settings.db))
+    assert all(r["run_id"] != "legacy-mixed-new" for r in eval_rows)
+    assert any(
+        r["run_id"] == valid_run_id and r["candidate_id"] == disc_cand_id
+        for r in eval_rows
+    )
+
+
+def test_discovery_seed_reuse_requires_caller_profile_and_exact_session(
+    database, monkeypatch
+):
+    from afterword_engine import profiles
+
+    monkeypatch.setattr(settings, "exploration_enabled", True)
+    monkeypatch.setattr(settings, "exploration_epsilon", 1.0)
+    monkeypatch.setattr(settings, "exploration_stable_top_k", 3)
+
+    # Two distinct sessions for the SAME legacy profile:
+    headers_p1_s1 = authenticated_headers()
+    headers_p1_s2 = authenticated_headers()
+    assert headers_p1_s1["x-bookward-session"] != headers_p1_s2["x-bookward-session"]
+
+    # Separate account + profile + session:
+    second_account = profiles.create_account(
+        "seed-profile-two", "test-password-with-sufficient-length", role="user"
+    )
+    second_profile_id = str(second_account["profile_id"])
+    second_session, _ = profiles.create_session(second_account["id"])
+    headers_p2_s1 = {"x-bookward-session": second_session}
+
+    with TestClient(app) as client:
+        # Ensure second profile DB is initialized before seeding candidates.
+        assert client.get("/api/settings", headers=headers_p2_s1).status_code == 200
+
+        for pid in ("legacy", second_profile_id):
+            with profile_scope(pid):
+                initialize()
+                with transaction() as con:
+                    source_id = con.execute(
+                        "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+                    ).fetchone()[0]
+                    con.execute("DELETE FROM candidates")
+                    for idx in range(20):
+                        cid = con.execute(
+                            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                            "VALUES(?,?,?,'recommended',?,?)",
+                            (
+                                f"Seed Book {idx + 1}",
+                                f"Author {idx + 1}",
+                                round(95.0 - idx * 0.1, 2),
+                                source_id,
+                                f"seed-book-{idx + 1}",
+                            ),
+                        ).lastrowid
+                        con.execute(
+                            "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+                            (cid,),
+                        )
+
+        r0 = client.get(
+            "/api/recommendations?status=recommended&limit=8&offset=0",
+            headers=headers_p1_s1,
+        )
+        assert r0.status_code == 200
+        seed_p1_s1 = r0.headers["X-Bookward-Recommendation-Run"]
+        ids_r0 = [item["id"] for item in r0.json()]
+
+        # 1. Exact same profile + session reuses explicit seed_run_id.
+        same_ok = client.get(
+            f"/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id={seed_p1_s1}",
+            headers=headers_p1_s1,
+        )
+        assert same_ok.status_code == 200
+        run_same_ok = same_ok.headers["X-Bookward-Recommendation-Run"]
+        assert set(ids_r0).isdisjoint(item["id"] for item in same_ok.json())
+
+        # 2. Same profile, DIFFERENT browser session rejects explicit seed_run_id.
+        diff_sess = client.get(
+            f"/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id={seed_p1_s1}",
+            headers=headers_p1_s2,
+        )
+        assert diff_sess.status_code == 200
+        run_diff_sess = diff_sess.headers["X-Bookward-Recommendation-Run"]
+
+        # 3. Different profile rejects explicit seed_run_id.
+        diff_prof = client.get(
+            f"/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id={seed_p1_s1}",
+            headers=headers_p2_s1,
+        )
+        assert diff_prof.status_code == 200
+        run_diff_prof = diff_prof.headers["X-Bookward-Recommendation-Run"]
+
+    with profile_scope("legacy"):
+        meta_same = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (run_same_ok,))[
+                "metadata"
+            ]
+        )
+        meta_diff_sess = json.loads(
+            row(
+                "SELECT metadata FROM recommendation_runs WHERE id=?",
+                (run_diff_sess,),
+            )["metadata"]
+        )
+        assert meta_same["exploration_seed"] == seed_p1_s1
+        assert meta_same["profile_id"] == "legacy"
+        assert meta_diff_sess["exploration_seed"] == run_diff_sess
+        assert meta_diff_sess["exploration_seed"] != seed_p1_s1
+
+        # 4a. Sessionless direct Python call inside profile_scope never reuses explicit or recent seeds.
+        sessless_items, sessless_run, _ = tracked_recommendations_page(
+            status="recommended", limit=8, offset=8, seed_run_id=seed_p1_s1
+        )
+        assert len(sessless_items) == 8
+        meta_sessless = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (sessless_run,))[
+                "metadata"
+            ]
+        )
+        assert meta_sessless["exploration_seed"] == sessless_run
+        assert meta_sessless["exploration_seed"] != seed_p1_s1
+        assert meta_sessless["profile_id"] == "legacy"
+
+    # 4b. Unauthenticated / unscoped direct Python call also never reuses seeds and records empty profile_id.
+    unauth_items, unauth_run, _ = tracked_recommendations_page(
+        status="recommended", limit=8, offset=8, seed_run_id=seed_p1_s1
+    )
+    assert len(unauth_items) == 8
+    meta_unauth = json.loads(
+        row("SELECT metadata FROM recommendation_runs WHERE id=?", (unauth_run,))[
+            "metadata"
+        ]
+    )
+    assert meta_unauth["exploration_seed"] == unauth_run
+    assert meta_unauth["exploration_seed"] != seed_p1_s1
+    assert "profile_id" not in meta_unauth
+
+    with profile_scope(second_profile_id):
+        meta_diff_prof = json.loads(
+            row(
+                "SELECT metadata FROM recommendation_runs WHERE id=?",
+                (run_diff_prof,),
+            )["metadata"]
+        )
+        assert meta_diff_prof["exploration_seed"] == run_diff_prof
+        assert meta_diff_prof["exploration_seed"] != seed_p1_s1
+        assert meta_diff_prof["profile_id"] == second_profile_id
+
+
+def test_reconciled_ssr_continuation_mixed_empty_and_exact_limit_terminal_pages(
+    database, monkeypatch
+):
+    monkeypatch.setattr(settings, "exploration_enabled", True)
+    monkeypatch.setattr(settings, "exploration_epsilon", 1.0)
+    monkeypatch.setattr(settings, "exploration_stable_top_k", 4)
+    headers = authenticated_headers()
+
+    with TestClient(app, headers=headers) as client:
+        with transaction() as con:
+            source_id = con.execute(
+                "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+            ).fetchone()[0]
+            con.execute("DELETE FROM feedback")
+            con.execute("DELETE FROM candidates")
+            # 32 recommended books (24 initial SSR + 8 exact-limit terminal continuation page),
+            # plus 2 saved, 1 new, and 24 decisions (exact-limit terminal decision page).
+            for idx in range(32):
+                cid = con.execute(
+                    "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                    "VALUES(?,?,?,'recommended',?,?)",
+                    (
+                        f"Discover Exact {idx + 1}",
+                        f"Author {idx + 1}",
+                        round(98.0 - idx * 0.2, 2),
+                        source_id,
+                        f"discover-exact-{idx + 1}",
+                    ),
+                ).lastrowid
+                con.execute(
+                    "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+                    (cid,),
+                )
+            for idx in range(2):
+                cid = con.execute(
+                    "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                    "VALUES(?,?,?,'saved',?,?)",
+                    (
+                        f"Shortlist Book {idx + 1}",
+                        f"Saved Author {idx + 1}",
+                        99.5 - idx * 0.1,
+                        source_id,
+                        f"saved-book-{idx + 1}",
+                    ),
+                ).lastrowid
+                con.execute(
+                    "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+                    (cid,),
+                )
+            new_cid = con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                "VALUES('Unscored New','New Author',99.9,'new',?,'new-book-1')",
+                (source_id,),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+                (new_cid,),
+            )
+            for idx in range(24):
+                dec_status = "rejected" if idx % 2 == 0 else "maybe_later"
+                dec_action = "reject" if dec_status == "rejected" else "maybe_later"
+                cid = con.execute(
+                    "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (
+                        f"Decision Exact {idx + 1}",
+                        f"Decision Author {idx + 1}",
+                        round(70.0 - idx * 0.1, 2),
+                        dec_status,
+                        source_id,
+                        f"decision-exact-{idx + 1}",
+                    ),
+                ).lastrowid
+                con.execute(
+                    "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+                    (cid,),
+                )
+                con.execute(
+                    "INSERT INTO feedback(candidate_id, action) VALUES(?, ?)",
+                    (cid, dec_action),
+                )
+
+        # 1. Initial SSR via /api/overview: 24 recommended + 2 saved, decisions=24 exact terminal!
+        ov = client.get("/api/overview?recommendation_limit=24&decision_limit=24")
+        assert ov.status_code == 200
+        ov_json = ov.json()
+        ssr_run_id = ov_json["recommendation_run_id"]
+        assert ssr_run_id
+        assert ov_json["recommendations_has_more"] is True
+        assert ov_json["decisions_has_more"] is False
+        assert len(ov_json["decisions"]) == 24
+        assert all(item["recommendation_run_id"] == "" for item in ov_json["decisions"])
+
+        ssr_recommended = [
+            item
+            for item in ov_json["recommendations"]
+            if item["status"] == "recommended"
+        ]
+        ssr_non_recommended = [
+            item
+            for item in ov_json["recommendations"]
+            if item["status"] != "recommended"
+        ]
+        assert len(ssr_recommended) == 24
+        assert len(ssr_non_recommended) == 3
+        assert all(
+            item["recommendation_run_id"] == ssr_run_id for item in ssr_recommended
+        )
+        assert all(
+            item["recommendation_run_id"] == "" for item in ssr_non_recommended
+        )
+
+        # 2. Client continuation carrying caller-scoped seed_run_id:
+        #    offset=24, limit=8 on a 32-book pool -> terminal page that EXACTLY fills limit=8!
+        cont = client.get(
+            f"/api/recommendations?status=recommended&limit=8&offset=24&seed_run_id={ssr_run_id}"
+        )
+        assert cont.status_code == 200
+        assert cont.headers.get("X-Bookward-Has-More") == "false"
+        cont_run_id = cont.headers["X-Bookward-Recommendation-Run"]
+        cont_items = cont.json()
+        assert len(cont_items) == 8
+        assert all(
+            item["recommendation_run_id"] == cont_run_id for item in cont_items
+        )
+        combined_ids = [item["id"] for item in ssr_recommended] + [
+            item["id"] for item in cont_items
+        ]
+        assert len(combined_ids) == 32
+        assert len(set(combined_ids)) == 32
+
+        # 3. Past-the-end page without eligible exposures: zero runs created, no run header.
+        runs_before_empty = row("SELECT COUNT(*) count FROM recommendation_runs")[
+            "count"
+        ]
+        empty_tail = client.get(
+            f"/api/recommendations?status=recommended&limit=8&offset=32&seed_run_id={ssr_run_id}"
+        )
+        assert empty_tail.status_code == 200
+        assert empty_tail.headers.get("X-Bookward-Has-More") == "false"
+        assert "X-Bookward-Recommendation-Run" not in empty_tail.headers
+        assert empty_tail.json() == []
+
+        # 4. Non-personalized terminal page that EXACTLY fills limit=24:
+        decisions_page = client.get(
+            "/api/recommendations?status=decisions&limit=24&offset=0"
+        )
+        assert decisions_page.status_code == 200
+        assert decisions_page.headers.get("X-Bookward-Has-More") == "false"
+        assert "X-Bookward-Recommendation-Run" not in decisions_page.headers
+        assert len(decisions_page.json()) == 24
+        assert all(
+            item["recommendation_run_id"] == "" for item in decisions_page.json()
+        )
+
+        # 5. Non-Discover SSR overview (track_impressions=false) creates zero runs:
+        shortlist_ov = client.get(
+            "/api/overview?recommendation_limit=24&decision_limit=24&track_impressions=false"
+        )
+        assert shortlist_ov.status_code == 200
+        assert shortlist_ov.json()["recommendation_run_id"] == ""
+        assert all(
+            item["recommendation_run_id"] == ""
+            for item in shortlist_ov.json()["recommendations"]
+        )
+        assert (
+            row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
+            == runs_before_empty
+        )
+
+    ssr_meta = json.loads(
+        row("SELECT metadata FROM recommendation_runs WHERE id=?", (ssr_run_id,))[
+            "metadata"
+        ]
+    )
+    cont_meta = json.loads(
+        row("SELECT metadata FROM recommendation_runs WHERE id=?", (cont_run_id,))[
+            "metadata"
+        ]
+    )
+    assert ssr_meta["exploration_seed"] == ssr_run_id
+    assert cont_meta["exploration_seed"] == ssr_run_id
+    assert ssr_meta["profile_id"] == cont_meta["profile_id"] == "legacy"
+    cont_ranks = [
+        r["rank"]
+        for r in rows(
+            "SELECT rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
+            (cont_run_id,),
+        )
+    ]
+    assert cont_ranks == list(range(25, 33))

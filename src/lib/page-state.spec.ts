@@ -433,6 +433,20 @@ describe("paged card reconciliation past item 24", () => {
     expect(afterPass.additionalDecisionBooks.map((item) => item.id)).toEqual([
       125, 126, 26,
     ]);
+    const trackedPass = reconcileBookMutation({
+      serverBooks: [],
+      serverDecisions: [],
+      additionalDiscoverBooks: [
+        { ...book(26, "recommended"), recommendation_run_id: "run-page-2" },
+      ],
+      additionalDecisionBooks: [],
+      id: 26,
+      nextStatus: "rejected",
+      snapshot: { ...book(26, "recommended"), recommendation_run_id: "run-page-2" },
+    });
+    expect(trackedPass.additionalDecisionBooks).toEqual([
+      { ...book(26, "rejected"), recommendation_run_id: "" },
+    ]);
 
     // Undo restores item #26 back to its exact index (1) in additionalDiscoverBooks.
     const afterUndo = reconcileBookMutation({
@@ -825,13 +839,19 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
   it("forwards profileHeaders and AbortSignal, normalizes has_more, and retains recommendation_run_id", async () => {
     const controller = new AbortController();
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
-      Response.json({
-        items: [
-          trackedBook(11, "recommended", "run-discover-001"),
-          trackedBook(12, "recommended", ""),
-        ],
-        has_more: true,
-      }),
+      Response.json(
+        {
+          items: [
+            trackedBook(11, "recommended", "run-discover-001"),
+            trackedBook(12, "recommended", ""),
+          ],
+          has_more: true,
+          recommendation_run_id: "run-discover-001",
+        },
+        {
+          headers: { "x-bookward-recommendation-run": "run-discover-001" },
+        },
+      ),
     );
 
     const firstPage = await fetchRecommendationsPage<TrackedTestBook>({
@@ -870,12 +890,14 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
         },
       ],
       hasMore: true,
+      recommendationRunId: "run-discover-001",
     });
 
     fetchMock.mockResolvedValueOnce(
       Response.json({
         items: [trackedBook(13, "rejected", "")],
         has_more: "yes",
+        recommendation_run_id: "",
       }),
     );
     const nonBooleanHasMore = await fetchRecommendationsPage<TrackedTestBook>({
@@ -883,6 +905,34 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
       fetchFn: fetchMock,
     });
     expect(nonBooleanHasMore.hasMore).toBe(false);
+    expect(nonBooleanHasMore.recommendationRunId).toBe("");
+
+    // Header fallback when body omits recommendation_run_id, and exact-limit terminal page (8 items for limit=8, has_more: false).
+    fetchMock.mockResolvedValueOnce(
+      Response.json(
+        {
+          items: Array.from({ length: 8 }, (_, idx) =>
+            trackedBook(25 + idx, "recommended", "run-header-only"),
+          ),
+          has_more: false,
+        },
+        {
+          headers: { "x-bookward-recommendation-run": "run-header-only" },
+        },
+      ),
+    );
+    const exactTerminalPage = await fetchRecommendationsPage<TrackedTestBook>({
+      query: {
+        status: "recommended",
+        limit: 8,
+        offset: 24,
+        seedRunId: "run-discover-001",
+      },
+      fetchFn: fetchMock,
+    });
+    expect(exactTerminalPage.items).toHaveLength(8);
+    expect(exactTerminalPage.hasMore).toBe(false);
+    expect(exactTerminalPage.recommendationRunId).toBe("run-header-only");
   });
 
   it("parses message, detail, malformed items, and non-JSON error fallbacks via payloadErrorMessage", async () => {
@@ -1062,6 +1112,7 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
       Response.json({
         items: [trackedBook(2, "recommended", "run-fresh")],
         has_more: true,
+        recommendation_run_id: "run-fresh",
       }),
     );
     const secondOutcome = await secondTask;
@@ -1069,6 +1120,7 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
       status: "ready",
       items: [trackedBook(2, "recommended", "run-fresh")],
       hasMore: true,
+      recommendationRunId: "run-fresh",
     });
     expect(committedKeys).toEqual(["dune"]);
     expect(errorCallbacks).toEqual([]);
