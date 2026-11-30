@@ -3066,3 +3066,562 @@ def test_legacy_saved_only_and_mixed_new_impressions_never_receive_attribution_o
     # Offline evaluation loader includes only valid discovery runs and excludes legacy Shortlist runs.
     eval_rows = evaluation.load_rows(database)
     assert {item["run_id"] for item in eval_rows} == {"valid-discover-run"}
+
+
+def _seed_exploration_candidates(candidate_count: int = 20) -> list[int]:
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM recommendation_runs")
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM reads")
+        created_ids: list[int] = []
+        for idx in range(1, candidate_count + 1):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    f"Explore Book {idx:02d}",
+                    f"Unique Author {idx:02d}",
+                    float(100 - idx),
+                    "recommended",
+                    source_id,
+                    f"explore-book-{idx:02d}",
+                ),
+            ).lastrowid
+            created_ids.append(int(cid))
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score) "
+                "VALUES(?, 'accepted', 0.95)",
+                (cid,),
+            )
+    return created_ids
+
+
+def test_discovery_seed_reuse_requires_caller_profile_and_exact_session(
+    database, monkeypatch
+):
+    import hashlib
+    from afterword_engine import profiles
+    from afterword_engine.exploration import epsilon_tail_explore
+    from afterword_engine.main import (
+        _exploration_rng,
+        _prepare_tracked_recommendations,
+        tracked_recommendations_page,
+    )
+    from afterword_engine.tenancy import profile_scope, session_scope
+
+    monkeypatch.setattr(settings, "exploration_enabled", True)
+    monkeypatch.setattr(settings, "exploration_epsilon", 1.0)
+    monkeypatch.setattr(settings, "exploration_stable_top_k", 2)
+
+    profiles.initialize_auth()
+    admin = profiles.create_first_admin(
+        "seed-owner-admin", "test-password-with-sufficient-length"
+    )
+    alice = profiles.create_account(
+        "seed-alice", "test-password-with-sufficient-length"
+    )
+    bob = profiles.create_account(
+        "seed-bob", "test-password-with-sufficient-length"
+    )
+
+    session_a_raw, _ = profiles.create_session(alice["id"])
+    session_b_raw, _ = profiles.create_session(alice["id"])
+    bob_session_raw, _ = profiles.create_session(bob["id"])
+    alice_token_one = profiles.create_profile_api_token(
+        alice["profile_id"], "Alice Token One"
+    )
+    alice_token_two = profiles.create_profile_api_token(
+        alice["profile_id"], "Alice Token Two"
+    )
+
+    alice_sess_a_id = (
+        f"sess:{hashlib.sha256(session_a_raw.encode('utf-8')).hexdigest()[:24]}"
+    )
+    alice_sess_b_id = (
+        f"sess:{hashlib.sha256(session_b_raw.encode('utf-8')).hexdigest()[:24]}"
+    )
+    bob_sess_id = (
+        f"sess:{hashlib.sha256(bob_session_raw.encode('utf-8')).hexdigest()[:24]}"
+    )
+    alice_tok_one_id = f"api-token:{int(alice_token_one['id']):06d}"
+    alice_tok_two_id = f"api-token:{int(alice_token_two['id']):06d}"
+
+    with profile_scope(alice["profile_id"]):
+        initialize()
+        alice_candidate_ids = _seed_exploration_candidates(20)
+    with profile_scope(bob["profile_id"]):
+        initialize()
+        bob_candidate_ids = _seed_exploration_candidates(20)
+    assert admin["profile_id"] == "legacy"
+
+    # 1. Owned runs: same authenticated profile and exact session reuses seed
+    #    both via explicit seed_run_id and implicit offset > 0 recent_runs,
+    #    partitioning the explored discovery pool cleanly across pages.
+    with TestClient(app) as client:
+        headers_a = {"x-bookward-session": session_a_raw}
+        headers_b = {"x-bookward-session": session_b_raw}
+        headers_bob = {"x-bookward-session": bob_session_raw}
+        headers_tok_1 = {"Authorization": f"Bearer {alice_token_one['token']}"}
+        headers_tok_2 = {"Authorization": f"Bearer {alice_token_two['token']}"}
+
+        page_a1 = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 6, "offset": 0},
+            headers=headers_a,
+        )
+        assert page_a1.status_code == 200
+        run_a1 = page_a1.headers["X-Bookward-Recommendation-Run"]
+
+        page_a2 = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "limit": 6,
+                "offset": 6,
+                "seed_run_id": run_a1,
+            },
+            headers=headers_a,
+        )
+        assert page_a2.status_code == 200
+        run_a2 = page_a2.headers["X-Bookward-Recommendation-Run"]
+
+        # Implicit offset > 0 within the exact same profile + session also reuses owned seed.
+        page_a3 = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 8, "offset": 12},
+            headers=headers_a,
+        )
+        assert page_a3.status_code == 200
+        run_a3 = page_a3.headers["X-Bookward-Recommendation-Run"]
+
+        full_a = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "limit": 20,
+                "offset": 0,
+                "seed_run_id": run_a1,
+            },
+            headers=headers_a,
+        )
+        assert full_a.status_code == 200
+
+        with profile_scope(alice["profile_id"]):
+            row_a1 = row(
+                "SELECT session_id, metadata FROM recommendation_runs WHERE id=?",
+                (run_a1,),
+            )
+            row_a2 = row(
+                "SELECT session_id, metadata FROM recommendation_runs WHERE id=?",
+                (run_a2,),
+            )
+            row_a3 = row(
+                "SELECT session_id, metadata FROM recommendation_runs WHERE id=?",
+                (run_a3,),
+            )
+        meta_a1 = json.loads(row_a1["metadata"])
+        meta_a2 = json.loads(row_a2["metadata"])
+        meta_a3 = json.loads(row_a3["metadata"])
+        assert row_a1["session_id"] == alice_sess_a_id
+        assert row_a2["session_id"] == alice_sess_a_id
+        assert row_a3["session_id"] == alice_sess_a_id
+        assert meta_a1["profile_id"] == alice["profile_id"]
+        assert meta_a2["profile_id"] == alice["profile_id"]
+        assert meta_a3["profile_id"] == alice["profile_id"]
+        assert meta_a1["exploration_seed"] == run_a1
+        assert meta_a2["exploration_seed"] == run_a1
+        assert meta_a3["exploration_seed"] == run_a1
+
+        paged_ids = [
+            item["id"]
+            for item in [*page_a1.json(), *page_a2.json(), *page_a3.json()]
+        ]
+        assert paged_ids == [item["id"] for item in full_a.json()]
+        assert sorted(paged_ids) == sorted(alice_candidate_ids)
+
+        # Owned API token session on /api/v1/recommendations reuses its own seed across pages.
+        tok_p1 = client.get(
+            "/api/v1/recommendations",
+            params={"status": "recommended", "limit": 6, "offset": 0},
+            headers=headers_tok_1,
+        )
+        assert tok_p1.status_code == 200
+        run_tok_1 = tok_p1.headers["X-Bookward-Recommendation-Run"]
+        tok_p2 = client.get(
+            "/api/v1/recommendations",
+            params={
+                "status": "recommended",
+                "limit": 6,
+                "offset": 6,
+                "seed_run_id": run_tok_1,
+            },
+            headers=headers_tok_1,
+        )
+        assert tok_p2.status_code == 200
+        run_tok_2 = tok_p2.headers["X-Bookward-Recommendation-Run"]
+        with profile_scope(alice["profile_id"]):
+            tok_row_2 = row(
+                "SELECT session_id, metadata FROM recommendation_runs WHERE id=?",
+                (run_tok_2,),
+            )
+        assert tok_row_2["session_id"] == alice_tok_one_id
+        assert json.loads(tok_row_2["metadata"])["exploration_seed"] == run_tok_1
+
+        # 2. Different sessions within the SAME profile:
+        #    session_b in alice's profile MUST NOT reuse session_a's seed or scope,
+        #    nor adopt run_a1 as a fallback seed, nor reuse session_a's recent_runs.
+        cross_sess_seeded = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "limit": 20,
+                "offset": 0,
+                "seed_run_id": run_a1,
+            },
+            headers=headers_b,
+        )
+        assert cross_sess_seeded.status_code == 200
+        run_b_seeded = cross_sess_seeded.headers["X-Bookward-Recommendation-Run"]
+
+        # Remove run_b_seeded before testing offset > 0 so recent_runs in alice's DB
+        # contains ONLY session_a and token_1 runs — session_b must NOT reuse them!
+        with profile_scope(alice["profile_id"]):
+            row_b_seeded = dict(
+                row(
+                    "SELECT session_id, metadata FROM recommendation_runs WHERE id=?",
+                    (run_b_seeded,),
+                )
+            )
+            with transaction() as con:
+                con.execute(
+                    "DELETE FROM recommendation_runs WHERE id=?", (run_b_seeded,)
+                )
+        meta_b_seeded = json.loads(row_b_seeded["metadata"])
+        assert row_b_seeded["session_id"] == alice_sess_b_id
+        assert meta_b_seeded["profile_id"] == alice["profile_id"]
+        assert meta_b_seeded["exploration_seed"] == run_b_seeded
+        assert meta_b_seeded["exploration_seed"] != run_a1
+
+        # Verify session_b's served slate used caller-derived scope f"{alice_profile}:{alice_sess_b_id}"
+        # (never session_a's scope or seed).
+        base_slate = [
+            {"id": cid, "score": float(100 - idx)}
+            for idx, cid in enumerate(alice_candidate_ids, start=1)
+        ]
+        expected_b_order = [
+            item["id"]
+            for item in epsilon_tail_explore(
+                base_slate,
+                epsilon=1.0,
+                stable_top_k=2,
+                rng=_exploration_rng(
+                    f"{alice['profile_id']}:{alice_sess_b_id}",
+                    meta_b_seeded["exploration_seed"],
+                ),
+            )
+        ]
+        assert [item["id"] for item in cross_sess_seeded.json()] == expected_b_order
+        assert [item["id"] for item in cross_sess_seeded.json()] != [
+            item["id"] for item in full_a.json()
+        ]
+
+        cross_sess_offset = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 6, "offset": 6},
+            headers=headers_b,
+        )
+        assert cross_sess_offset.status_code == 200
+        run_b_offset = cross_sess_offset.headers["X-Bookward-Recommendation-Run"]
+        with profile_scope(alice["profile_id"]):
+            row_b_offset = row(
+                "SELECT session_id, metadata FROM recommendation_runs WHERE id=?",
+                (run_b_offset,),
+            )
+        meta_b_offset = json.loads(row_b_offset["metadata"])
+        assert row_b_offset["session_id"] == alice_sess_b_id
+        assert meta_b_offset["exploration_seed"] == run_b_offset
+        assert meta_b_offset["exploration_seed"] not in {run_a1, run_tok_1}
+
+        # Different API token within the same profile also rejects sibling token/session seeds.
+        cross_tok = client.get(
+            "/api/v1/recommendations",
+            params={
+                "status": "recommended",
+                "limit": 6,
+                "offset": 6,
+                "seed_run_id": run_tok_1,
+            },
+            headers=headers_tok_2,
+        )
+        assert cross_tok.status_code == 200
+        run_tok_two = cross_tok.headers["X-Bookward-Recommendation-Run"]
+        with profile_scope(alice["profile_id"]):
+            row_tok_two = row(
+                "SELECT session_id, metadata FROM recommendation_runs WHERE id=?",
+                (run_tok_two,),
+            )
+        assert row_tok_two["session_id"] == alice_tok_two_id
+        assert json.loads(row_tok_two["metadata"])["exploration_seed"] == run_tok_two
+
+        # Cross-profile reference: bob passing alice's run_a1 uses bob's caller-scoped fallback,
+        # never run_a1 or alice's scope.
+        cross_profile = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "limit": 20,
+                "offset": 0,
+                "seed_run_id": run_a1,
+            },
+            headers=headers_bob,
+        )
+        assert cross_profile.status_code == 200
+        run_bob = cross_profile.headers["X-Bookward-Recommendation-Run"]
+        with profile_scope(bob["profile_id"]):
+            row_bob = row(
+                "SELECT session_id, metadata FROM recommendation_runs WHERE id=?",
+                (run_bob,),
+            )
+        meta_bob = json.loads(row_bob["metadata"])
+        assert row_bob["session_id"] == bob_sess_id
+        assert meta_bob["profile_id"] == bob["profile_id"]
+        assert meta_bob["exploration_seed"] == run_bob
+        assert meta_bob["exploration_seed"] != run_a1
+        assert sorted(item["id"] for item in cross_profile.json()) == sorted(
+            bob_candidate_ids
+        )
+
+        # Even if a run row inside bob's DB had bob's session_id but mismatched profile_id metadata,
+        # ownership is rejected and caller-scoped fallback is used.
+        with profile_scope(bob["profile_id"]), transaction() as con:
+            con.execute(
+                "INSERT INTO recommendation_runs(id,policy,policy_version,session_id,candidate_count,metadata) "
+                "VALUES('foreign-profile-run','rating-neighborhood','v2',?,4,?)",
+                (
+                    bob_sess_id,
+                    json.dumps(
+                        {
+                            "status": "recommended",
+                            "profile_id": alice["profile_id"],
+                            "exploration_seed": "foreign-profile-seed-1234",
+                        }
+                    ),
+                ),
+            )
+        foreign_meta_resp = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "limit": 6,
+                "offset": 6,
+                "seed_run_id": "foreign-profile-run",
+            },
+            headers=headers_bob,
+        )
+        assert foreign_meta_resp.status_code == 200
+        foreign_meta_run = foreign_meta_resp.headers["X-Bookward-Recommendation-Run"]
+        with profile_scope(bob["profile_id"]):
+            foreign_meta_row = row(
+                "SELECT session_id, metadata FROM recommendation_runs WHERE id=?",
+                (foreign_meta_run,),
+            )
+        assert (
+            json.loads(foreign_meta_row["metadata"])["exploration_seed"]
+            == foreign_meta_run
+        )
+
+        # 3. Missing session metadata (stored run missing session_id AND caller missing session_id):
+        with profile_scope(alice["profile_id"]), transaction() as con:
+            con.execute("DELETE FROM recommendation_runs")
+            con.execute(
+                "INSERT INTO recommendation_runs(id,policy,policy_version,session_id,candidate_count,metadata) "
+                "VALUES('missing-sess-run','rating-neighborhood','v2','',6,?)",
+                (
+                    json.dumps(
+                        {
+                            "status": "recommended",
+                            "profile_id": alice["profile_id"],
+                            "exploration_seed": "missing-sess-seed-9999",
+                        }
+                    ),
+                ),
+            )
+
+        # 3a. Authenticated caller referencing a stored run with missing session_id ('')
+        #     via explicit seed_run_id OR via implicit offset > 0 recent_runs:
+        missing_stored_seeded = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "limit": 6,
+                "offset": 6,
+                "seed_run_id": "missing-sess-run",
+            },
+            headers=headers_a,
+        )
+        assert missing_stored_seeded.status_code == 200
+        run_after_missing_seeded = missing_stored_seeded.headers[
+            "X-Bookward-Recommendation-Run"
+        ]
+        with profile_scope(alice["profile_id"]):
+            row_after_missing_seeded = dict(
+                row(
+                    "SELECT session_id, metadata FROM recommendation_runs WHERE id=?",
+                    (run_after_missing_seeded,),
+                )
+            )
+            with transaction() as con:
+                con.execute(
+                    "DELETE FROM recommendation_runs WHERE id=?",
+                    (run_after_missing_seeded,),
+                )
+        assert row_after_missing_seeded["session_id"] == alice_sess_a_id
+        assert (
+            json.loads(row_after_missing_seeded["metadata"])["exploration_seed"]
+            == run_after_missing_seeded
+        )
+
+        missing_stored_offset = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 6, "offset": 6},
+            headers=headers_a,
+        )
+        assert missing_stored_offset.status_code == 200
+        run_after_missing_offset = missing_stored_offset.headers[
+            "X-Bookward-Recommendation-Run"
+        ]
+        with profile_scope(alice["profile_id"]):
+            row_after_missing_offset = dict(
+                row(
+                    "SELECT session_id, metadata FROM recommendation_runs WHERE id=?",
+                    (run_after_missing_offset,),
+                )
+            )
+        assert row_after_missing_offset["session_id"] == alice_sess_a_id
+        assert (
+            json.loads(row_after_missing_offset["metadata"])["exploration_seed"]
+            == run_after_missing_offset
+        )
+
+        # Non-discovery or blank-metadata runs in the same profile + session are also rejected.
+        with profile_scope(alice["profile_id"]), transaction() as con:
+            con.execute(
+                "INSERT INTO recommendation_runs(id,policy,policy_version,session_id,candidate_count,metadata) "
+                "VALUES('non-disc-owned-sess','rating-neighborhood','v2',?,4,?)",
+                (
+                    alice_sess_a_id,
+                    json.dumps(
+                        {
+                            "status": "saved",
+                            "profile_id": alice["profile_id"],
+                            "exploration_seed": "saved-seed-should-not-reuse",
+                        }
+                    ),
+                ),
+            )
+            con.execute(
+                "INSERT INTO recommendation_runs(id,policy,policy_version,session_id,candidate_count,metadata) "
+                "VALUES('blank-meta-owned-sess','rating-neighborhood','v2',?,4,'')",
+                (alice_sess_a_id,),
+            )
+        for uneligible_id in ("non-disc-owned-sess", "blank-meta-owned-sess"):
+            resp_uneligible = client.get(
+                "/api/recommendations",
+                params={
+                    "status": "recommended",
+                    "limit": 6,
+                    "offset": 6,
+                    "seed_run_id": uneligible_id,
+                },
+                headers=headers_a,
+            )
+            assert resp_uneligible.status_code == 200
+            uneligible_new_run = resp_uneligible.headers["X-Bookward-Recommendation-Run"]
+            with profile_scope(alice["profile_id"]):
+                uneligible_row = row(
+                    "SELECT metadata FROM recommendation_runs WHERE id=?",
+                    (uneligible_new_run,),
+                )
+            assert (
+                json.loads(uneligible_row["metadata"])["exploration_seed"]
+                == uneligible_new_run
+            )
+
+    # 3b. Caller missing session metadata (both against an owned-session run and against
+    #     a stored run whose session_id is also '', ensuring '' == '' never matches,
+    #     and keeping exploration_scope and run_session_id derived from the caller):
+    with profile_scope(alice["profile_id"]), session_scope(None):
+        prepared_against_owned = _prepare_tracked_recommendations(
+            status="recommended",
+            limit=6,
+            offset=6,
+            seed_run_id=run_after_missing_offset,
+        )
+        assert prepared_against_owned["run_session_id"] == ""
+        assert prepared_against_owned["exploration_scope"] == f"{alice['profile_id']}:"
+        assert (
+            prepared_against_owned["exploration_seed"]
+            == prepared_against_owned["planned_run_id"]
+        )
+
+        prepared_against_blank = _prepare_tracked_recommendations(
+            status="recommended",
+            limit=6,
+            offset=6,
+            seed_run_id="missing-sess-run",
+        )
+        assert prepared_against_blank["run_session_id"] == ""
+        assert prepared_against_blank["exploration_scope"] == f"{alice['profile_id']}:"
+        assert (
+            prepared_against_blank["exploration_seed"]
+            == prepared_against_blank["planned_run_id"]
+        )
+
+        _, unowned_run_id, _ = tracked_recommendations_page(
+            status="recommended",
+            limit=6,
+            offset=6,
+            seed_run_id=run_after_missing_offset,
+        )
+        unowned_row = row(
+            "SELECT session_id, metadata FROM recommendation_runs WHERE id=?",
+            (unowned_run_id,),
+        )
+        assert unowned_row["session_id"] == ""
+        assert (
+            json.loads(unowned_row["metadata"])["exploration_seed"] == unowned_run_id
+        )
+
+    # 3c. Caller without authenticated profile_scope or with cross-profile connection
+    #     never reuses a stored seed and keeps ranking scope derived from caller.
+    prepared_unauth = _prepare_tracked_recommendations(
+        status="recommended",
+        limit=6,
+        offset=6,
+        session_id=alice_sess_a_id,
+        seed_run_id=run_after_missing_offset,
+    )
+    assert prepared_unauth["exploration_scope"] == f"legacy:{alice_sess_a_id}"
+    assert prepared_unauth["exploration_seed"] == prepared_unauth["planned_run_id"]
+
+    with profile_scope(alice["profile_id"]), connect() as alice_con:
+        with profile_scope(bob["profile_id"]), session_scope(alice_sess_a_id):
+            prepared_cross_con = _prepare_tracked_recommendations(
+                connection=alice_con,
+                status="recommended",
+                limit=6,
+                offset=6,
+                seed_run_id=run_after_missing_offset,
+            )
+            assert (
+                prepared_cross_con["exploration_scope"]
+                == f"{bob['profile_id']}:{alice_sess_a_id}"
+            )
+            assert (
+                prepared_cross_con["exploration_seed"]
+                == prepared_cross_con["planned_run_id"]
+            )

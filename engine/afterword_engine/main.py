@@ -15,6 +15,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from contextlib import asynccontextmanager
@@ -2675,10 +2676,48 @@ def _slice_discovery_pool(
 
 
 EXPLORATION_SEED_WINDOW_SECONDS = 1800
+_EXPLORATION_PROFILE_ID_RE = re.compile(r"^(?:legacy|[0-9a-f]{32})$")
 
 
-def _extract_run_exploration_seed(raw_metadata: Any) -> str | None:
+def _connection_matches_profile(connection, profile_id: str) -> bool:
+    if not _EXPLORATION_PROFILE_ID_RE.fullmatch(profile_id):
+        return False
+    if connection is None:
+        return True
+    try:
+        expected = str(profile_database_path(profile_id).resolve())
+        for _seq, name, filename in connection.execute(
+            "PRAGMA database_list"
+        ).fetchall():
+            if name == "main":
+                if not filename:
+                    return False
+                return str(Path(filename).resolve()) == expected
+    except (OSError, sqlite3.Error, ValueError):
+        return False
+    return False
+
+
+def _extract_owned_discovery_seed(
+    run_row: Any,
+    *,
+    caller_profile_id: str,
+    caller_session_id: str,
+) -> str | None:
+    if run_row is None or not caller_profile_id or not caller_session_id:
+        return None
+    if not _EXPLORATION_PROFILE_ID_RE.fullmatch(caller_profile_id):
+        return None
+    raw_session = run_row["session_id"]
+    if not isinstance(raw_session, str):
+        return None
+    stored_session_id = raw_session.strip()
+    if not stored_session_id or stored_session_id != caller_session_id:
+        return None
+    raw_metadata = run_row["metadata"]
     if not raw_metadata or not isinstance(raw_metadata, str):
+        return None
+    if not is_discovery_run_metadata(raw_metadata):
         return None
     try:
         parsed = json.loads(raw_metadata)
@@ -2686,10 +2725,26 @@ def _extract_run_exploration_seed(raw_metadata: Any) -> str | None:
         return None
     if not isinstance(parsed, dict):
         return None
-    seed = parsed.get("exploration_seed")
-    if isinstance(seed, str) and seed:
+    if "profile_id" in parsed:
+        stored_profile = parsed.get("profile_id")
+        if (
+            not isinstance(stored_profile, str)
+            or not stored_profile.strip()
+            or stored_profile.strip() != caller_profile_id
+        ):
+            return None
+    if "exploration_seed" in parsed:
+        raw_seed = parsed.get("exploration_seed")
+        if not isinstance(raw_seed, str) or not raw_seed.strip():
+            return None
         try:
-            return _validate_identifier(seed, "exploration seed")
+            return _validate_identifier(raw_seed.strip(), "exploration seed")
+        except ValueError:
+            return None
+    raw_id = run_row["id"]
+    if isinstance(raw_id, str) and raw_id.strip():
+        try:
+            return _validate_identifier(raw_id.strip(), "recommendation run")
         except ValueError:
             return None
     return None
@@ -2701,49 +2756,86 @@ def _resolve_exploration_seed(
     planned_run_id: str,
     offset: int,
     ranking_at: datetime,
+    profile_id: str = "",
     session_id: str = "",
     seed_run_id: str | None = None,
     track_impressions: bool = True,
-) -> tuple[str, str]:
+) -> str:
+    caller_profile_id = (profile_id or current_profile_id() or "").strip()
+    caller_session_id = (session_id or "").strip()
+    if caller_session_id:
+        _validate_identifier(caller_session_id, "session identifier")
+
+    def _caller_fallback_seed() -> str:
+        if (
+            track_impressions
+            or not caller_profile_id
+            or not caller_session_id
+            or not _EXPLORATION_PROFILE_ID_RE.fullmatch(caller_profile_id)
+        ):
+            return planned_run_id
+        bucket = int(ranking_at.timestamp()) // EXPLORATION_SEED_WINDOW_SECONDS
+        return f"window:{bucket:010d}"
+
     if seed_run_id:
         validated_seed = _validate_identifier(
             seed_run_id, "seed recommendation run"
         )
-        run_row = (
-            connection.execute(
-                "SELECT session_id, metadata FROM recommendation_runs WHERE id=?",
-                (validated_seed,),
+        if (
+            not caller_profile_id
+            or not caller_session_id
+            or not _connection_matches_profile(connection, caller_profile_id)
+        ):
+            return _caller_fallback_seed()
+        if connection is not None:
+            run_row = connection.execute(
+                "SELECT id, session_id, metadata FROM recommendation_runs "
+                "WHERE id=? AND session_id=?",
+                (validated_seed, caller_session_id),
             ).fetchone()
-            if connection is not None
-            else row(
-                "SELECT session_id, metadata FROM recommendation_runs WHERE id=?",
-                (validated_seed,),
-            )
+        else:
+            with profile_scope(caller_profile_id):
+                run_row = row(
+                    "SELECT id, session_id, metadata FROM recommendation_runs "
+                    "WHERE id=? AND session_id=?",
+                    (validated_seed, caller_session_id),
+                )
+        owned_seed = _extract_owned_discovery_seed(
+            run_row,
+            caller_profile_id=caller_profile_id,
+            caller_session_id=caller_session_id,
         )
-        if run_row is not None and is_discovery_run_metadata(run_row["metadata"]):
-            resolved_session = str(run_row["session_id"] or "") or session_id
-            return (
-                _extract_run_exploration_seed(run_row["metadata"]) or validated_seed,
-                resolved_session,
-            )
-        return validated_seed, session_id
+        if owned_seed is not None:
+            return owned_seed
+        return _caller_fallback_seed()
     if int(offset) <= 0:
-        return planned_run_id, session_id
-    recent_runs = (
-        connection.execute(
-            "SELECT id,session_id,metadata,created_at FROM recommendation_runs "
-            "ORDER BY created_at DESC, rowid DESC LIMIT 20"
+        return planned_run_id
+    if (
+        not caller_profile_id
+        or not caller_session_id
+        or not _connection_matches_profile(connection, caller_profile_id)
+    ):
+        return _caller_fallback_seed()
+    if connection is not None:
+        recent_runs = connection.execute(
+            "SELECT id, session_id, metadata, created_at FROM recommendation_runs "
+            "WHERE session_id=? ORDER BY created_at DESC, rowid DESC LIMIT 20",
+            (caller_session_id,),
         ).fetchall()
-        if connection is not None
-        else rows(
-            "SELECT id,session_id,metadata,created_at FROM recommendation_runs "
-            "ORDER BY created_at DESC, rowid DESC LIMIT 20"
-        )
-    )
+    else:
+        with profile_scope(caller_profile_id):
+            recent_runs = rows(
+                "SELECT id, session_id, metadata, created_at FROM recommendation_runs "
+                "WHERE session_id=? ORDER BY created_at DESC, rowid DESC LIMIT 20",
+                (caller_session_id,),
+            )
     for candidate_run in recent_runs:
-        if not is_discovery_run_metadata(candidate_run["metadata"]):
-            continue
-        if session_id and candidate_run["session_id"] != session_id:
+        owned_seed = _extract_owned_discovery_seed(
+            candidate_run,
+            caller_profile_id=caller_profile_id,
+            caller_session_id=caller_session_id,
+        )
+        if owned_seed is None:
             continue
         created_time, _ = _read_time(candidate_run["created_at"])
         if (
@@ -2751,16 +2843,8 @@ def _resolve_exploration_seed(
             and abs((ranking_at - created_time).total_seconds())
             <= EXPLORATION_SEED_WINDOW_SECONDS
         ):
-            resolved_session = session_id or str(candidate_run["session_id"] or "")
-            return (
-                _extract_run_exploration_seed(candidate_run["metadata"])
-                or str(candidate_run["id"]),
-                resolved_session,
-            )
-    if track_impressions:
-        return planned_run_id, session_id
-    bucket = int(ranking_at.timestamp()) // EXPLORATION_SEED_WINDOW_SECONDS
-    return f"window:{bucket:010d}", session_id
+            return owned_seed
+    return _caller_fallback_seed()
 
 
 def _exploration_rng(scope: str, exploration_seed: str) -> random.Random:
@@ -2790,10 +2874,11 @@ def _prepare_tracked_recommendations(
 ) -> dict[str, Any]:
     if isinstance(status, str):
         status = status.strip()
-    effective_session_id = session_id or (current_session_id() or "")
+    effective_session_id = (current_session_id() or session_id or "").strip()
     if effective_session_id:
         _validate_identifier(effective_session_id, "session identifier")
-    profile_id = current_profile_id() or "legacy"
+    authenticated_profile_id = (current_profile_id() or "").strip()
+    profile_id = authenticated_profile_id or "legacy"
     ranking_at = datetime.now(timezone.utc)
     is_filtered = bool((search and search.strip()) or (genre and genre.strip()))
     base_pool = personalized_pool = None
@@ -2836,17 +2921,18 @@ def _prepare_tracked_recommendations(
     fallback_triggered = False
     if can_personalize:
         planned_run_id = str(uuid.uuid4())
-        exploration_seed, seed_session_id = _resolve_exploration_seed(
+        run_session_id = effective_session_id
+        exploration_scope = f"{profile_id}:{effective_session_id}"
+        exploration_seed = _resolve_exploration_seed(
             connection,
             planned_run_id=planned_run_id,
             offset=offset,
             ranking_at=ranking_at,
+            profile_id=authenticated_profile_id,
             session_id=effective_session_id,
             seed_run_id=seed_run_id,
             track_impressions=track_impressions,
         )
-        run_session_id = effective_session_id or seed_session_id
-        exploration_scope = f"{profile_id}:{seed_session_id}"
         try:
             # Score the full eligible recommendation pool before pagination so
             # a learned preference can promote a strong match from below the
@@ -3010,6 +3096,7 @@ def _prepare_tracked_recommendations(
         "read_rows": read_rows,
         "llm_events": llm_events,
         "profile_id": profile_id,
+        "authenticated_profile_id": authenticated_profile_id,
     }
 
 
@@ -3349,6 +3436,7 @@ def _complete_tracked_recommendations(
     run_id = create_recommendation_run(
         discovery_slice,
         run_id=planned_run_id or None,
+        profile_id=prepared.get("authenticated_profile_id") or None,
         session_id=run_session_id,
         exploration_seed=exploration_seed or None,
         decision_evidence=decision_evidence,

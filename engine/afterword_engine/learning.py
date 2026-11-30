@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .database import transaction
+from .tenancy import current_profile_id
 from .decision_evidence import (
     POLICY,
     POLICY_VERSION,
@@ -62,6 +63,7 @@ READ_OUTCOME_LABEL_KINDS = (
 )
 EVENT_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
+PROFILE_ID_RE = re.compile(r"^(?:legacy|[0-9a-f]{32})$")
 MAX_METADATA_BYTES = 4096
 
 
@@ -91,6 +93,12 @@ def _json_metadata(metadata: dict[str, Any] | None) -> str:
 def _validate_identifier(value: str, label: str) -> str:
     if not isinstance(value, str) or not RUN_ID_RE.fullmatch(value):
         raise ValueError(f"Invalid {label}")
+    return value
+
+
+def _validate_profile_id(value: str) -> str:
+    if not isinstance(value, str) or not PROFILE_ID_RE.fullmatch(value):
+        raise ValueError("Invalid profile identifier")
     return value
 
 
@@ -211,6 +219,7 @@ def create_recommendation_run(
     recommendations: Iterable[dict[str, Any]],
     *,
     run_id: str | None = None,
+    profile_id: str | None = None,
     session_id: str = "",
     exploration_seed: str | None = None,
     status: str | None = None,
@@ -228,6 +237,14 @@ def create_recommendation_run(
 
     if run_id is not None:
         _validate_identifier(run_id, "recommendation run")
+    raw_profile_id = (
+        profile_id.strip()
+        if isinstance(profile_id, str) and profile_id.strip()
+        else (current_profile_id() or "").strip()
+    )
+    resolved_profile_id = (
+        _validate_profile_id(raw_profile_id) if raw_profile_id else ""
+    )
     if session_id:
         _validate_identifier(session_id, "session identifier")
     if exploration_seed:
@@ -259,6 +276,8 @@ def create_recommendation_run(
     start_rank = page_offset + 1
     normalized_status = status.strip() if isinstance(status, str) else ""
     metadata: dict[str, Any] = {"status": "recommended", "offset": page_offset}
+    if resolved_profile_id:
+        metadata["profile_id"] = resolved_profile_id
     if exploration_seed:
         metadata["exploration_seed"] = exploration_seed
     if normalized_status and normalized_status != "recommended":
