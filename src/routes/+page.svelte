@@ -1,5 +1,7 @@
 <script lang="ts">
   import { applyAction, deserialize, enhance, type SubmitFunction } from "$app/forms";
+  import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
+  import type { CatalogQuality } from "#lib/catalog-quality.js";
   import { invalidateAll, pushState } from "$app/navigation";
   import { page } from "$app/state";
   import { onMount, tick, untrack } from "svelte";
@@ -782,8 +784,26 @@
   const llmProvider = $derived(llmProviderOverride ?? llmRerank.provider);
   const llmApiUrl = $derived(llmApiUrlOverride ?? llmRerank.api_url);
   const llmModel = $derived(llmModelOverride ?? llmRerank.model);
+  let fetchedBackupStatus = $state<BackupStatus | null>(null);
+  const backupStatus = $derived(data.backupStatus ?? fetchedBackupStatus);
+  $effect(() => {
+    fetchedBackupStatus = null;
+    if (activeView !== "settings" || data.backupStatus) return;
+    const controller = new AbortController();
+    void fetch("/api/backups", { headers: profileHeaders, signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Backup status unavailable");
+        const status: BackupStatus = await response.json();
+        if (!controller.signal.aborted) fetchedBackupStatus = status;
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) fetchedBackupStatus = fallbackBackupStatus;
+      });
+    return () => controller.abort();
+  });
+  let catalogPoll = $state<{ initial: CatalogQuality; current: CatalogQuality } | null>(null);
   const catalogQuality = $derived(
-    data.catalogQuality ?? {
+    (catalogPoll?.initial === data.catalogQuality ? catalogPoll?.current : data.catalogQuality) ?? {
       statuses: [],
       identifiers: { total: 0, with_isbn13: 0, with_catalog_match: 0 },
       flags: {},
@@ -836,12 +856,36 @@
             : "Catalog audit up to date.",
   );
   $effect(() => {
-    if (typeof window === "undefined") return;
-    if (activeView !== "settings" || !catalogAudit.active) return;
-    const timer = window.setInterval(() => {
-      void invalidateAll();
-    }, 4000);
-    return () => window.clearInterval(timer);
+    const initial = data.catalogQuality;
+    if (activeView !== "settings" || !initial?.audit.active) return;
+    const controller = new AbortController();
+    const headers = profileHeaders;
+    let timer: number;
+    async function poll() {
+      try {
+        const response = await fetch("/api/candidates/quality", {
+          headers,
+          signal: controller.signal,
+        });
+        if (response.ok) {
+          const current: CatalogQuality = await response.json();
+          if (controller.signal.aborted) return;
+          catalogPoll = { initial, current };
+          if (!current.audit.active) {
+            await invalidateAll();
+            return;
+          }
+        }
+      } catch {
+        // Retry transient failures while the settings view is open.
+      }
+      if (!controller.signal.aborted) timer = window.setTimeout(poll, 4000);
+    }
+    timer = window.setTimeout(poll, 4000);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
   });
   const filteredLlmProviders = $derived.by(() => {
     const q = llmProviderSearch.trim().toLowerCase();
@@ -4943,29 +4987,30 @@
             </section>
             <section class="grid min-w-0 gap-5 lg:grid-cols-2">
               <section class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2">
+                {#if backupStatus}
                 <div class="mb-5 flex items-start gap-3">
                   <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"><Database size={19} /></span>
                   <div class="min-w-0 flex-1">
                     <div class="flex flex-wrap items-center gap-3">
                       <h2 class="text-lg font-semibold text-surface-950-50">Backup &amp; recovery</h2>
-                      <span class={`badge ${data.backupStatus.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
-                        {data.backupStatus.enabled ? `Every ${data.backupStatus.interval_hours} hours` : "Scheduled backups off"}
+                      <span class={`badge ${backupStatus.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
+                        {backupStatus.enabled ? `Every ${backupStatus.interval_hours} hours` : "Scheduled backups off"}
                       </span>
                     </div>
                     <p class="mt-1 text-sm leading-6 text-surface-700-300">
-                      Last successful backup: <strong class="font-medium text-surface-950-50">{formatBackupTime(data.backupStatus.last_success_at)}</strong>.
-                      {#if data.backupStatus.enabled} Bookward keeps the latest {data.backupStatus.retention_count} snapshots in its private backup volume.{/if}
+                      Last successful backup: <strong class="font-medium text-surface-950-50">{formatBackupTime(backupStatus.last_success_at)}</strong>.
+                      {#if backupStatus.enabled} Bookward keeps the latest {backupStatus.retention_count} snapshots in its private backup volume.{/if}
                     </p>
                   </div>
                 </div>
 
                 <StatusRegion
-                  message={data.backupStatus.last_error ?? ""}
+                  message={backupStatus.last_error ?? ""}
                   immediate
                   paused={activeView !== "settings"}
                 />
-                {#if data.backupStatus.last_error}
-                  <p class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm">{data.backupStatus.last_error}</p>
+                {#if backupStatus.last_error}
+                  <p class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm">{backupStatus.last_error}</p>
                 {/if}
 
                 <p class="mb-4 border-l-2 border-warning-500/50 preset-tonal-warning p-3 text-sm leading-6 text-surface-800-200">
@@ -4976,21 +5021,21 @@
                   <div class="min-w-0">
                     <div class="flex flex-wrap items-center gap-2">
                       <span class="text-xs font-medium uppercase tracking-wider text-surface-600-400">Live database</span>
-                      <span class={`badge text-xs ${data.backupStatus.auto_vacuum_mode === "incremental" ? "preset-tonal-success" : "preset-tonal-surface"}`}>
-                        {data.backupStatus.auto_vacuum_mode === "incremental" ? "Incremental vacuum" : "Legacy layout"}
+                      <span class={`badge text-xs ${backupStatus.auto_vacuum_mode === "incremental" ? "preset-tonal-success" : "preset-tonal-surface"}`}>
+                        {backupStatus.auto_vacuum_mode === "incremental" ? "Incremental vacuum" : "Legacy layout"}
                       </span>
                     </div>
                     <p class="mt-1 text-xl font-semibold text-surface-950-50">
-                      {formatStorageSize(data.backupStatus.live_size_bytes ?? data.backupStatus.database_size_bytes)}
+                      {formatStorageSize(backupStatus.live_size_bytes ?? backupStatus.database_size_bytes)}
                     </p>
                     <p class="mt-1 text-xs leading-5 text-surface-600-400">
-                      {#if (data.backupStatus.reclaimable_bytes ?? 0) > 0}
-                        {formatStorageSize(data.backupStatus.reclaimable_bytes)} reclaimable free pages
+                      {#if (backupStatus.reclaimable_bytes ?? 0) > 0}
+                        {formatStorageSize(backupStatus.reclaimable_bytes)} reclaimable free pages
                       {:else}
                         No uncompacted free pages
                       {/if}
-                      {#if data.backupStatus.backups.length}
-                        · {formatStorageSize(data.backupStatus.backup_total_size_bytes)} across {data.backupStatus.backups.length} {data.backupStatus.backups.length === 1 ? "snapshot" : "snapshots"}
+                      {#if backupStatus.backups.length}
+                        · {formatStorageSize(backupStatus.backup_total_size_bytes)} across {backupStatus.backups.length} {backupStatus.backups.length === 1 ? "snapshot" : "snapshots"}
                       {/if}
                     </p>
                   </div>
@@ -4999,18 +5044,18 @@
                     <div>
                       <div class="flex flex-wrap items-center justify-between gap-2">
                         <span class="text-xs font-medium uppercase tracking-wider text-surface-600-400">Evidence quota</span>
-                        <span class={`badge text-xs ${data.backupStatus.evidence_status === "exceeded" ? "preset-tonal-error" : data.backupStatus.evidence_status === "warning" ? "preset-tonal-warning" : "preset-tonal-success"}`}>
-                          {data.backupStatus.evidence_status === "exceeded"
+                        <span class={`badge text-xs ${backupStatus.evidence_status === "exceeded" ? "preset-tonal-error" : backupStatus.evidence_status === "warning" ? "preset-tonal-warning" : "preset-tonal-success"}`}>
+                          {backupStatus.evidence_status === "exceeded"
                             ? "Quota reached"
-                            : data.backupStatus.evidence_status === "warning"
-                              ? data.backupStatus.evidence_rotation_enabled
+                            : backupStatus.evidence_status === "warning"
+                              ? backupStatus.evidence_rotation_enabled
                                 ? "Rotating soon"
                                 : "Near quota"
                               : "Healthy"}
                         </span>
                       </div>
                       <p class="mt-1 text-sm font-medium text-surface-950-50">
-                        {formatStorageSize(data.backupStatus.evidence_used_bytes)} <span class="font-normal text-surface-600-400">of {formatStorageSize(data.backupStatus.evidence_quota_bytes ?? 512 * 1024 * 1024)}</span>
+                        {formatStorageSize(backupStatus.evidence_used_bytes)} <span class="font-normal text-surface-600-400">of {formatStorageSize(backupStatus.evidence_quota_bytes ?? 512 * 1024 * 1024)}</span>
                       </p>
                       <div
                         class="mt-2 h-2 w-full overflow-hidden bg-surface-200-800"
@@ -5018,15 +5063,15 @@
                         aria-label="Replay evidence quota usage"
                         aria-valuemin={0}
                         aria-valuemax={100}
-                        aria-valuenow={evidencePercent(data.backupStatus.evidence_used_bytes, data.backupStatus.evidence_quota_bytes)}
+                        aria-valuenow={evidencePercent(backupStatus.evidence_used_bytes, backupStatus.evidence_quota_bytes)}
                       >
                         <div
-                          class={`h-full transition-all ${data.backupStatus.evidence_status === "exceeded" ? "bg-error-500" : data.backupStatus.evidence_status === "warning" ? "bg-warning-500" : "bg-primary-500"}`}
-                          style={`width: ${evidencePercent(data.backupStatus.evidence_used_bytes, data.backupStatus.evidence_quota_bytes)}%`}
+                          class={`h-full transition-all ${backupStatus.evidence_status === "exceeded" ? "bg-error-500" : backupStatus.evidence_status === "warning" ? "bg-warning-500" : "bg-primary-500"}`}
+                          style={`width: ${evidencePercent(backupStatus.evidence_used_bytes, backupStatus.evidence_quota_bytes)}%`}
                         ></div>
                       </div>
                       <p class="mt-1 text-xs leading-5 text-surface-600-400">
-                        {#if data.backupStatus.evidence_rotation_enabled}
+                        {#if backupStatus.evidence_rotation_enabled}
                           Auto-rotates oldest unattributed snapshots above 80% down to 65%.
                         {:else}
                           Opt-in rotation is off; new captures degrade cleanly at 100%.
@@ -5035,9 +5080,9 @@
                     </div>
                     <form method="POST" action="?/setEvidenceRotation" use:enhance={setPending("toggle-evidence-rotation")}>
                       <ProfileField profileId={data.user?.profile_id} />
-                      <input type="hidden" name="enabled" value={data.backupStatus.evidence_rotation_enabled ? "0" : "1"} />
+                      <input type="hidden" name="enabled" value={backupStatus.evidence_rotation_enabled ? "0" : "1"} />
                       <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={isPending("toggle-evidence-rotation")} aria-busy={isPending("toggle-evidence-rotation")}>
-                        {data.backupStatus.evidence_rotation_enabled ? "Pause evidence rotation" : "Enable evidence rotation"}
+                        {backupStatus.evidence_rotation_enabled ? "Pause evidence rotation" : "Enable evidence rotation"}
                       </button>
                     </form>
                   </div>
@@ -5046,12 +5091,12 @@
                     <div>
                       <div class="flex flex-wrap items-center justify-between gap-2">
                         <span class="text-xs font-medium uppercase tracking-wider text-surface-600-400">Storage hygiene</span>
-                        <span class={`badge text-xs ${data.backupStatus.retention_enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
-                          {data.backupStatus.retention_enabled ? "Retention active" : "Retention off"}
+                        <span class={`badge text-xs ${backupStatus.retention_enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
+                          {backupStatus.retention_enabled ? "Retention active" : "Retention off"}
                         </span>
                       </div>
                       <p class="mt-1 text-xs leading-5 text-surface-700-300">
-                        Compact storage reclaims unused SQLite pages and truncates the write-ahead log without deleting stored history.{#if data.backupStatus.auto_vacuum_mode && data.backupStatus.auto_vacuum_mode !== "incremental"} Compacting once upgrades this database to incremental vacuum.{/if}
+                        Compact storage reclaims unused SQLite pages and truncates the write-ahead log without deleting stored history.{#if backupStatus.auto_vacuum_mode && backupStatus.auto_vacuum_mode !== "incremental"} Compacting once upgrades this database to incremental vacuum.{/if}
                       </p>
                     </div>
                     <div class="grid min-w-0 gap-2">
@@ -5063,9 +5108,9 @@
                       </form>
                       <form method="POST" action="?/setStorageRetention" use:enhance={setPending("toggle-retention")}>
                         <ProfileField profileId={data.user?.profile_id} />
-                        <input type="hidden" name="enabled" value={data.backupStatus.retention_enabled ? "0" : "1"} />
+                        <input type="hidden" name="enabled" value={backupStatus.retention_enabled ? "0" : "1"} />
                         <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={isPending("toggle-retention")} aria-busy={isPending("toggle-retention")}>
-                          {data.backupStatus.retention_enabled ? "Pause automatic retention" : "Enable automatic retention"}
+                          {backupStatus.retention_enabled ? "Pause automatic retention" : "Enable automatic retention"}
                         </button>
                       </form>
                     </div>
@@ -5082,8 +5127,8 @@
                     </form>
                     <p class="mt-3 text-xs leading-5 text-surface-600-400">The snapshots and key recovery files are stored on the server and can be restored here.</p>
                     <div class="mt-4 space-y-2">
-                      {#if data.backupStatus.backups.length}
-                        {#each data.backupStatus.backups as backup (backup.id)}
+                      {#if backupStatus.backups.length}
+                        {#each backupStatus.backups as backup (backup.id)}
                           <div class="flex flex-wrap items-center justify-between gap-3 border-b border-surface-200-800 py-2 text-sm last:border-0">
                             <span class="min-w-0 text-surface-800-200">{formatBackupTime(backup.created_at)} <span class="text-surface-600-400">· {formatBackupSize(backup.size_bytes)}</span></span>
                           </div>
@@ -5097,11 +5142,11 @@
                   <div class="min-w-0 border border-surface-300-700/50 p-4">
                     <h3 class="font-semibold text-surface-950-50">Restore a backup</h3>
                     <p class="mt-1 text-sm leading-6 text-surface-700-300">Restoring replaces the current database. Bookward first creates a safety backup of the current state.</p>
-                    {#if data.backupStatus.backups.length}
+                    {#if backupStatus.backups.length}
                       <form class="mt-4 space-y-3" method="POST" action="?/restoreBackup" use:enhance={setPending("restore-backup")}>
                         <ProfileField profileId={data.user?.profile_id} />
                         <label class="block min-w-0 text-sm font-medium text-surface-800-200">Backup<select class="select mt-2 w-full" name="backupId" required>
-                          {#each data.backupStatus.backups as backup (backup.id)}
+                          {#each backupStatus.backups as backup (backup.id)}
                             <option value={backup.id}>{formatBackupTime(backup.created_at)} · {formatBackupSize(backup.size_bytes)}</option>
                           {/each}
                         </select></label>
@@ -5115,6 +5160,11 @@
                     {/if}
                   </div>
                 </div>
+                {:else}
+                  <h2 class="text-lg font-semibold text-surface-950-50">Backup &amp; recovery</h2>
+                  <StatusRegion message="Loading backup status…" immediate />
+                  <p class="mt-2 text-sm text-surface-700-300">Loading backup status…</p>
+                {/if}
               </section>
               <form
                 in:fly={{
