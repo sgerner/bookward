@@ -608,6 +608,24 @@ describe("page actions", () => {
     );
   });
 
+  it("looks up the existing feed without requesting a recommendation overview", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json([{ id: 7, kind: "web", url: "https://books.example/list" }]))
+      .mockResolvedValueOnce(Response.json({ count: 3 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.set("id", "7");
+    body.set("intent", "preview");
+    const result = await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(result).toMatchObject({ message: expect.stringContaining("Preview matched 3") });
+    expect(fetchMock.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      "/api/sources",
+      "/api/sources/preview",
+    ]);
+  });
+
   it("saves normalized source genre filters after previewing matches", async () => {
     const fetchMock = vi
       .fn()

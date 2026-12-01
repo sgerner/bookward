@@ -1,5 +1,6 @@
 <script lang="ts">
   import { applyAction, deserialize, enhance, type SubmitFunction } from "$app/forms";
+  import type { CatalogQuality } from "#lib/catalog-quality.js";
   import { invalidateAll, pushState } from "$app/navigation";
   import { page } from "$app/state";
   import { onMount, tick, untrack } from "svelte";
@@ -782,8 +783,9 @@
   const llmProvider = $derived(llmProviderOverride ?? llmRerank.provider);
   const llmApiUrl = $derived(llmApiUrlOverride ?? llmRerank.api_url);
   const llmModel = $derived(llmModelOverride ?? llmRerank.model);
+  let catalogPoll = $state<{ initial: CatalogQuality; current: CatalogQuality } | null>(null);
   const catalogQuality = $derived(
-    data.catalogQuality ?? {
+    (catalogPoll?.initial === data.catalogQuality ? catalogPoll?.current : data.catalogQuality) ?? {
       statuses: [],
       identifiers: { total: 0, with_isbn13: 0, with_catalog_match: 0 },
       flags: {},
@@ -836,12 +838,36 @@
             : "Catalog audit up to date.",
   );
   $effect(() => {
-    if (typeof window === "undefined") return;
-    if (activeView !== "settings" || !catalogAudit.active) return;
-    const timer = window.setInterval(() => {
-      void invalidateAll();
-    }, 4000);
-    return () => window.clearInterval(timer);
+    const initial = data.catalogQuality;
+    if (activeView !== "settings" || !initial?.audit.active) return;
+    const controller = new AbortController();
+    const headers = profileHeaders;
+    let timer: number;
+    async function poll() {
+      try {
+        const response = await fetch("/api/candidates/quality", {
+          headers,
+          signal: controller.signal,
+        });
+        if (response.ok) {
+          const current: CatalogQuality = await response.json();
+          if (controller.signal.aborted) return;
+          catalogPoll = { initial, current };
+          if (!current.audit.active) {
+            await invalidateAll();
+            return;
+          }
+        }
+      } catch {
+        // Retry transient failures while the settings view is open.
+      }
+      if (!controller.signal.aborted) timer = window.setTimeout(poll, 4000);
+    }
+    timer = window.setTimeout(poll, 4000);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
   });
   const filteredLlmProviders = $derived.by(() => {
     const q = llmProviderSearch.trim().toLowerCase();
