@@ -8,14 +8,17 @@ import {
 } from "#lib/catalog-quality.js";
 import { EngineError } from "#lib/server/engine.js";
 
-const { engineMock } = vi.hoisted(() => ({ engineMock: vi.fn() }));
+const { engineMock } = vi.hoisted(() => ({
+  engineMock: vi.fn(),
+}));
 
 vi.mock("#lib/server/engine.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("#lib/server/engine.js")>()),
   engine: engineMock,
 }));
 
-import * as qualityRoute from "./candidates/quality/+server";
+import * as qualityRoute from "./quality/+server";
+import { GET } from "./quality/+server";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -23,31 +26,30 @@ afterEach(() => {
 });
 
 describe("GET /api/candidates/quality", () => {
-  it("exposes GET only and normalizes upstream catalog quality payloads", async () => {
+  it("returns normalized catalog quality summary with private no-store caching and zero overview calls", async () => {
     expect("POST" in qualityRoute).toBe(false);
     expect("PUT" in qualityRoute).toBe(false);
     expect("DELETE" in qualityRoute).toBe(false);
 
     engineMock.mockResolvedValueOnce({
       statuses: [
-        { quality_status: "accepted", count: 140 },
-        { quality_status: "quarantine", count: 9 },
-        { quality_status: "pending", count: 35 },
+        { quality_status: "accepted", count: 120 },
+        { quality_status: "quarantine", count: 8 },
         { quality_status: 42, count: "bad" },
       ],
-      identifiers: { total: 184, with_isbn13: 150, with_catalog_match: 140 },
-      flags: { catalog_unmatched: 9, ignored_nan: Number.NaN },
+      identifiers: { total: 128, with_isbn13: 105, with_catalog_match: 118 },
+      flags: { catalog_unmatched: 10, ignored_nan: Number.NaN },
       version: "candidate-quality-v4",
       audit: {
         status: "running",
         active: true,
         mode: "full",
-        last_mode: "incremental",
+        last_mode: "full",
         batch_size: 50,
         subbatch_size: 10,
         remaining: 35.8,
-        progress: 1.4,
-        started_at: "2026-11-28 21:00:00.000000",
+        progress: 0.72,
+        started_at: "2026-11-28T10:00:00Z",
         completed_at: "",
         job_id: "job-audit-99",
         last_error: "",
@@ -55,28 +57,29 @@ describe("GET /api/candidates/quality", () => {
       },
     });
 
-    const response = await qualityRoute.GET({} as never);
+    const response = await GET({} as never);
     expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(engineMock).toHaveBeenCalledTimes(1);
     expect(engineMock).toHaveBeenCalledWith("/api/candidates/quality");
     expect(await response.json()).toEqual({
       statuses: [
-        { quality_status: "accepted", count: 140 },
-        { quality_status: "quarantine", count: 9 },
-        { quality_status: "pending", count: 35 },
+        { quality_status: "accepted", count: 120 },
+        { quality_status: "quarantine", count: 8 },
       ],
-      identifiers: { total: 184, with_isbn13: 150, with_catalog_match: 140 },
-      flags: { catalog_unmatched: 9 },
+      identifiers: { total: 128, with_isbn13: 105, with_catalog_match: 118 },
+      flags: { catalog_unmatched: 10 },
       version: "candidate-quality-v4",
       audit: {
         status: "running",
         active: true,
         mode: "full",
-        last_mode: "incremental",
+        last_mode: "full",
         batch_size: 50,
         subbatch_size: 10,
         remaining: 35,
-        progress: 1,
-        started_at: "2026-11-28 21:00:00.000000",
+        progress: 0.72,
+        started_at: "2026-11-28T10:00:00Z",
         completed_at: null,
         job_id: "job-audit-99",
         last_error: null,
@@ -88,16 +91,29 @@ describe("GET /api/candidates/quality", () => {
   it("falls back to DEFAULT_CATALOG_QUALITY when engine payload is empty or malformed", async () => {
     engineMock.mockResolvedValueOnce(null);
 
-    const response = await qualityRoute.GET({} as never);
+    const response = await GET({} as never);
     expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(await response.json()).toEqual(DEFAULT_CATALOG_QUALITY);
     expect(normalizeCatalogQuality(undefined)).toEqual(DEFAULT_CATALOG_QUALITY);
   });
 
-  it("maps upstream EngineError and network failures through engineStatus", async () => {
-    const cases: Array<{ error: unknown; expectedStatus: number; expectedMessage: string }> = [
+  it("forwards engine error status with a clean JSON message and maps upstream EngineError codes", async () => {
+    const cases: Array<{
+      error: unknown;
+      expectedStatus: number;
+      expectedMessage: string;
+    }> = [
       {
-        error: new EngineError("Authentication required. Sign in again to continue.", 401),
+        error: new EngineError("Engine temporarily unavailable.", 503, true),
+        expectedStatus: 503,
+        expectedMessage: "Engine temporarily unavailable.",
+      },
+      {
+        error: new EngineError(
+          "Authentication required. Sign in again to continue.",
+          401,
+        ),
         expectedStatus: 401,
         expectedMessage: "Authentication required. Sign in again to continue.",
       },
@@ -107,26 +123,25 @@ describe("GET /api/candidates/quality", () => {
         expectedMessage: "This page belongs to a different profile.",
       },
       {
-        error: new EngineError("Bookward's recommendation engine is unavailable.", 500),
+        error: new EngineError(
+          "Bookward's recommendation engine is unavailable.",
+          500,
+        ),
         expectedStatus: 502,
-        expectedMessage: "Bookward's recommendation engine is unavailable.",
-      },
-      {
-        error: new EngineError("Bookward's recommendation engine is unavailable.", 503, true),
-        expectedStatus: 503,
         expectedMessage: "Bookward's recommendation engine is unavailable.",
       },
       {
         error: "unexpected failure",
         expectedStatus: 503,
-        expectedMessage: "Catalog quality could not be loaded.",
+        expectedMessage: "Catalog quality status could not be loaded.",
       },
     ];
 
     for (const { error, expectedStatus, expectedMessage } of cases) {
       engineMock.mockRejectedValueOnce(error);
-      const response = await qualityRoute.GET({} as never);
+      const response = await GET({} as never);
       expect(response.status).toBe(expectedStatus);
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
       expect(await response.json()).toEqual({ message: expectedMessage });
     }
   });
@@ -139,7 +154,11 @@ describe("createCatalogQualityPoller", () => {
   ): CatalogQuality =>
     normalizeCatalogQuality({
       statuses: [{ quality_status: "accepted", count: accepted }],
-      identifiers: { total: accepted, with_isbn13: accepted, with_catalog_match: accepted },
+      identifiers: {
+        total: accepted,
+        with_isbn13: accepted,
+        with_catalog_match: accepted,
+      },
       flags: {},
       version: "candidate-quality-v4",
       audit: {
@@ -166,26 +185,28 @@ describe("createCatalogQualityPoller", () => {
     const invalidateMock = vi.fn();
     let tickCount = 0;
 
-    const fetchMock = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
-      tickCount += 1;
-      expect(init?.headers).toEqual({ "x-bookward-profile": "profile-alpha" });
-      expect(init?.signal).toBeInstanceOf(AbortSignal);
-      const active = tickCount <= 15;
-      return new Response(
-        JSON.stringify(
-          makeQualityPayload(
-            {
-              status: active ? "running" : "complete",
-              active,
-              remaining: active ? Math.max(1, 16 - tickCount) * 5 : 0,
-              progress: active ? tickCount / 16 : 1,
-            },
-            80 + tickCount,
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(async (_url: string, init?: RequestInit) => {
+        tickCount += 1;
+        expect(init?.headers).toEqual({ "x-bookward-profile": "profile-alpha" });
+        expect(init?.signal).toBeInstanceOf(AbortSignal);
+        const active = tickCount <= 15;
+        return new Response(
+          JSON.stringify(
+            makeQualityPayload(
+              {
+                status: active ? "running" : "complete",
+                active,
+                remaining: active ? Math.max(1, 16 - tickCount) * 5 : 0,
+                progress: active ? tickCount / 16 : 1,
+              },
+              80 + tickCount,
+            ),
           ),
-        ),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    });
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      });
 
     const poller = createCatalogQualityPoller({
       fetchImpl: fetchMock,
@@ -206,7 +227,9 @@ describe("createCatalogQualityPoller", () => {
     expect(fetchMock).toHaveBeenCalledTimes(15);
     expect(invalidateMock).not.toHaveBeenCalled();
     expect(overrideState?.audit.active).toBe(true);
-    expect(overrideState?.statuses).toEqual([{ quality_status: "accepted", count: 95 }]);
+    expect(overrideState?.statuses).toEqual([
+      { quality_status: "accepted", count: 95 },
+    ]);
 
     // Tick 16 transitions audit.active -> false: sets override and calls invalidateAll once.
     await vi.advanceTimersByTimeAsync(CATALOG_QUALITY_POLL_INTERVAL_MS);
@@ -223,18 +246,64 @@ describe("createCatalogQualityPoller", () => {
     cleanup();
   });
 
+  it("stops polling without calling invalidateAll when an audit transitions to failed or paused", async () => {
+    vi.useFakeTimers();
+    let overrideState = null as CatalogQuality | null;
+    const invalidateMock = vi.fn();
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify(
+          makeQualityPayload({
+            status: "failed",
+            active: false,
+            remaining: 20,
+            last_error: "Catalog upstream timeout",
+            can_retry: true,
+          }),
+        ),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+
+    const poller = createCatalogQualityPoller({
+      fetchImpl: fetchMock,
+      getProfileHeaders: () => ({ "x-bookward-profile": "profile-1" }),
+      onUpdate: (next) => {
+        overrideState = next;
+      },
+      onResetOverride: () => {
+        overrideState = null;
+      },
+      onInvalidate: invalidateMock,
+    });
+
+    const cleanup = poller.start();
+    await vi.advanceTimersByTimeAsync(3 * CATALOG_QUALITY_POLL_INTERVAL_MS);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(overrideState?.audit).toMatchObject({
+      status: "failed",
+      active: false,
+      last_error: "Catalog upstream timeout",
+      can_retry: true,
+    });
+    expect(invalidateMock).not.toHaveBeenCalled();
+    cleanup();
+  });
+
   it("skips overlapping ticks while a request is in flight and aborts active polls on stop", async () => {
     vi.useFakeTimers();
     let resolveInFlight: ((response: Response) => void) | null = null;
     let capturedSignal: AbortSignal | undefined;
     let overrideState: CatalogQuality | null = null;
 
-    const fetchMock = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
-      capturedSignal = init?.signal ?? undefined;
-      return new Promise<Response>((resolve) => {
-        resolveInFlight = resolve;
+    const fetchMock = vi
+      .fn()
+      .mockImplementation((_url: string, init?: RequestInit) => {
+        capturedSignal = init?.signal ?? undefined;
+        return new Promise<Response>((resolve) => {
+          resolveInFlight = resolve;
+        });
       });
-    });
 
     const poller = createCatalogQualityPoller({
       fetchImpl: fetchMock,
@@ -262,8 +331,8 @@ describe("createCatalogQualityPoller", () => {
     resolveInFlight!(
       new Response(JSON.stringify(makeQualityPayload({ remaining: 10 })), {
         status: 200,
-        headers: { "content-type": "application/json" },
-      }),
+        headers: { "content-type": "application/json" } },
+      ),
     );
     await Promise.resolve();
     await Promise.resolve();
@@ -273,7 +342,9 @@ describe("createCatalogQualityPoller", () => {
   it("discards stale in-flight poll responses via generation counter when reset runs on action or profile change", async () => {
     vi.useFakeTimers();
     let currentProfile = "profile-1";
-    let overrideState: CatalogQuality | null = makeQualityPayload({ remaining: 40 });
+    let overrideState: CatalogQuality | null = makeQualityPayload({
+      remaining: 40,
+    });
     let resolveStale: ((response: Response) => void) | null = null;
     let staleSignal: AbortSignal | undefined;
 
@@ -288,7 +359,9 @@ describe("createCatalogQualityPoller", () => {
       .mockImplementationOnce(async (_url: string, init?: RequestInit) => {
         expect(init?.headers).toEqual({ "x-bookward-profile": "profile-2" });
         return new Response(
-          JSON.stringify(makeQualityPayload({ mode: "full", remaining: 90 }, 120)),
+          JSON.stringify(
+            makeQualityPayload({ mode: "full", remaining: 90 }, 120),
+          ),
           { status: 200, headers: { "content-type": "application/json" } },
         );
       });
@@ -309,7 +382,7 @@ describe("createCatalogQualityPoller", () => {
     await vi.advanceTimersByTimeAsync(CATALOG_QUALITY_POLL_INTERVAL_MS);
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    // Simulate profile switch / form action updating data.catalogQuality while poll 1 is in flight.
+    // Simulate profile switch / form action updating catalogQuality while poll 1 is in flight.
     currentProfile = "profile-2";
     poller.reset();
     expect(overrideState).toBeNull();
@@ -318,7 +391,9 @@ describe("createCatalogQualityPoller", () => {
     // Resolve stale response from profile-1 (even if transport ignored abort): must be discarded.
     resolveStale!(
       new Response(
-        JSON.stringify(makeQualityPayload({ active: false, status: "complete", remaining: 0 })),
+        JSON.stringify(
+          makeQualityPayload({ active: false, status: "complete", remaining: 0 }),
+        ),
         { status: 200, headers: { "content-type": "application/json" } },
       ),
     );
@@ -331,7 +406,11 @@ describe("createCatalogQualityPoller", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(overrideState).toMatchObject({
       statuses: [{ quality_status: "accepted", count: 120 }],
-      audit: expect.objectContaining({ active: true, mode: "full", remaining: 90 }),
+      audit: expect.objectContaining({
+        active: true,
+        mode: "full",
+        remaining: 90,
+      }),
     });
 
     cleanup();
@@ -340,7 +419,10 @@ describe("createCatalogQualityPoller", () => {
   it("stops polling and calls invalidateAll once on 401 or 409 while keeping counts across transient 5xx errors", async () => {
     vi.useFakeTimers();
     for (const terminalStatus of [401, 409]) {
-      let overrideState: CatalogQuality | null = makeQualityPayload({ remaining: 30 }, 75);
+      let overrideState: CatalogQuality | null = makeQualityPayload(
+        { remaining: 30 },
+        75,
+      );
       let stopped = false;
       const invalidateMock = vi.fn();
       const fetchMock = vi
@@ -353,10 +435,13 @@ describe("createCatalogQualityPoller", () => {
         )
         .mockRejectedValueOnce(new TypeError("network hiccup"))
         .mockResolvedValueOnce(
-          new Response(JSON.stringify({ message: "Session or profile mismatch" }), {
-            status: terminalStatus,
-            headers: { "content-type": "application/json" },
-          }),
+          new Response(
+            JSON.stringify({ message: "Session or profile mismatch" }),
+            {
+              status: terminalStatus,
+              headers: { "content-type": "application/json" },
+            },
+          ),
         );
 
       const poller = createCatalogQualityPoller({
@@ -380,7 +465,9 @@ describe("createCatalogQualityPoller", () => {
       // Tick 1 (503) and Tick 2 (network error): keep existing counts, no invalidateAll.
       await vi.advanceTimersByTimeAsync(2 * CATALOG_QUALITY_POLL_INTERVAL_MS);
       expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(overrideState?.statuses).toEqual([{ quality_status: "accepted", count: 75 }]);
+      expect(overrideState?.statuses).toEqual([
+        { quality_status: "accepted", count: 75 },
+      ]);
       expect(stopped).toBe(false);
       expect(invalidateMock).not.toHaveBeenCalled();
 

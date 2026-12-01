@@ -54,6 +54,8 @@ export const DEFAULT_CATALOG_QUALITY: CatalogQuality = {
   },
 };
 
+export const EMPTY_CATALOG_QUALITY: CatalogQuality = DEFAULT_CATALOG_QUALITY;
+
 const VALID_AUDIT_STATUSES = new Set<CatalogAuditStatus["status"]>([
   "idle",
   "queued",
@@ -183,6 +185,25 @@ export function normalizeCatalogQuality(raw: unknown): CatalogQuality {
   };
 }
 
+export function shouldPollCatalogAudit(
+  activeView: string,
+  audit: Pick<CatalogAuditStatus, "active"> | null | undefined,
+): boolean {
+  return activeView === "settings" && Boolean(audit?.active);
+}
+
+export function didCatalogAuditComplete(
+  wasActive: boolean,
+  nextAudit: Pick<CatalogAuditStatus, "active" | "status"> | null | undefined,
+): boolean {
+  return Boolean(
+    wasActive &&
+      nextAudit &&
+      !nextAudit.active &&
+      (nextAudit.status === "complete" || nextAudit.status === "idle"),
+  );
+}
+
 type FetchLike = (
   input: RequestInfo | URL,
   init?: RequestInit,
@@ -294,7 +315,10 @@ export function createCatalogQualityPoller(options: CatalogQualityPollerOptions)
       options.onUpdate(normalized);
       if (!normalized.audit.active) {
         stop();
-        if (!revalidatedCompletion) {
+        if (
+          didCatalogAuditComplete(true, normalized.audit) &&
+          !revalidatedCompletion
+        ) {
           revalidatedCompletion = true;
           await options.onInvalidate();
         }
