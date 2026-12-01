@@ -3,15 +3,16 @@
   import { fly, scale } from 'svelte/transition';
   import { ArrowRight } from '@lucide/svelte';
   import bookwardMark from '#lib/assets/bookward-mark.svg';
+  import { motionDuration } from '#lib/motion.js';
+  import { isRestoreFenceMessage } from '#lib/restore-fence.js';
 
   const DEFAULT_UNAVAILABLE_MESSAGE = "Bookward's recommendation engine is unavailable.";
-
-  function motionDuration(duration: number) {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return duration;
-    return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : duration;
-  }
+  const isRestoreFence = $derived(isRestoreFenceMessage(page.error?.message));
 
   const errorMessage = $derived.by(() => {
+    if (isRestoreFence) {
+      return page.error?.message ?? '';
+    }
     const upstream = page.error?.message?.trim();
     if (page.status === 503) {
       return upstream && upstream !== DEFAULT_UNAVAILABLE_MESSAGE
@@ -37,14 +38,14 @@
   <a href="/" class="flex items-center gap-3 text-xl font-semibold"><span in:scale={{ duration: motionDuration(180) }} class="grid size-11 overflow-hidden rounded-2xl shadow-lg shadow-primary-500/20"><img src={bookwardMark} alt="" width="128" height="128" class="size-full object-cover" aria-hidden="true" /></span>Bookward</a>
   <div in:scale={{ duration: motionDuration(280) }} class="card preset-tonal-surface space-y-5 p-6 sm:p-10">
     <span in:fly={{ x: -8, duration: motionDuration(180) }} class="badge preset-tonal-warning">{page.status}</span>
-    <h1 class="h2">{page.status === 503 ? 'A short intermission' : page.status === 404 ? 'Page not found' : page.status === 413 ? 'File too large' : 'Something went wrong'}</h1>
+    <h1 class="h2">{isRestoreFence ? 'Database recovery needed' : page.status === 503 ? 'A short intermission' : page.status === 404 ? 'Page not found' : page.status === 413 ? 'File too large' : 'Something went wrong'}</h1>
     <p class="text-surface-700-300 leading-relaxed">{errorMessage}</p>
     <div class="flex flex-wrap gap-3">
-      <a class="btn btn-reflow preset-filled-primary-500 min-h-11" href={page.status === 413 ? '/?view=settings' : '/'}>{page.status === 404 ? 'Go to Bookward' : page.status === 413 ? 'Back to Settings' : 'Try again'}<ArrowRight size={16} /></a>
-      {#if page.status >= 500}
+      <a class="btn btn-reflow preset-filled-primary-500 min-h-11" href={isRestoreFence || page.status === 413 ? '/?view=settings' : '/'}>{isRestoreFence ? 'Open Settings recovery' : page.status === 404 ? 'Go to Bookward' : page.status === 413 ? 'Back to Settings' : 'Try again'}<ArrowRight size={16} /></a>
+      {#if page.status >= 500 && !isRestoreFence}
         <a class="btn btn-reflow preset-tonal-surface min-h-11" href="/?view=settings">Open Settings</a>
       {/if}
     </div>
-    {#if page.status === 503}<details class="text-sm text-surface-700-300"><summary class="cursor-pointer py-2">Server administrator?</summary><p class="pt-2">Check that the recommendation service is running and reachable from the web server.</p></details>{/if}
+    {#if page.status === 503 && !isRestoreFence}<details class="text-sm text-surface-700-300"><summary class="cursor-pointer py-2">Server administrator?</summary><p class="pt-2">Check that the recommendation service is running and reachable from the web server.</p></details>{/if}
   </div>
 </main>

@@ -1,3 +1,6 @@
+import { enhance, type SubmitFunction } from '$app/forms';
+import { tick } from 'svelte';
+
 export type FieldErrorMap = Record<string, string>;
 
 export type StructuredFormState = {
@@ -91,4 +94,50 @@ export function focusFirstInvalidControl(formElement: HTMLFormElement | null | u
 		}
 	}
 	return false;
+}
+
+type EnhanceCallback = Exclude<Awaited<ReturnType<SubmitFunction>>, void>;
+export type EnhanceResult = Parameters<EnhanceCallback>[0]['result'];
+
+export type EnhanceValidatedFormOptions = {
+	onStart?: () => void;
+	onResult?: (result: EnhanceResult) => void | Promise<void>;
+	onFinish?: () => void;
+};
+
+export function enhanceValidatedForm(
+	formElement: HTMLFormElement,
+	options: EnhanceValidatedFormOptions = {}
+) {
+	let currentOptions = options;
+	formElement.noValidate = true;
+
+	const submit: SubmitFunction = () => {
+		const activeOptions = currentOptions;
+		activeOptions.onStart?.();
+		return async ({ result, update }) => {
+			try {
+				await activeOptions.onResult?.(result);
+				await update({ reset: result.type === 'success' });
+				if (result.type === 'failure') {
+					await tick();
+					focusFirstInvalidControl(formElement);
+				}
+			} finally {
+				activeOptions.onFinish?.();
+			}
+		};
+	};
+
+	const enhanced = enhance(formElement, submit);
+
+	return {
+		update(nextOptions: EnhanceValidatedFormOptions = {}) {
+			currentOptions = nextOptions;
+		},
+		destroy() {
+			enhanced?.destroy?.();
+			formElement.noValidate = false;
+		}
+	};
 }
