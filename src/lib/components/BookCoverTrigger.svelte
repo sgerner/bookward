@@ -3,6 +3,7 @@
 	import { scale } from 'svelte/transition';
 	import { BookOpen } from '@lucide/svelte';
 	import type { MouseEventHandler } from 'svelte/elements';
+	import { motionDuration } from '#lib/motion.js';
 
 	type Props = {
 		title: string;
@@ -31,11 +32,6 @@
 	const titleId = $derived(`${baseId}-title`);
 	const actionId = $derived(`${baseId}-action`);
 	const formattedScore = $derived(Number(score).toFixed(1));
-
-	function motionDuration(duration: number) {
-		if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return duration;
-		return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : duration;
-	}
 </script>
 
 <div
@@ -61,7 +57,7 @@
 	></div>
 	<button
 		type="button"
-		class="hidden text-left focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary-500 sm:absolute sm:inset-0 sm:z-20 sm:block"
+		class="focus-ring-inset hidden rounded-[inherit] text-left sm:absolute sm:inset-0 sm:z-20 sm:block"
 		aria-labelledby={`${titleId} ${actionId}`}
 		aria-expanded={expanded}
 		{onclick}
