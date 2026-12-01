@@ -6,6 +6,7 @@ import {
   type CatalogQuality,
 } from "#lib/catalog-quality.js";
 import {
+  EngineError,
   GOODREADS_CSV_LIMIT_MESSAGE,
   GOODREADS_CSV_MAX_BYTES,
   OPML_LIMIT_MESSAGE,
@@ -14,6 +15,10 @@ import {
   engineStatus,
   isPayloadTooLarge,
 } from "#lib/server/engine.js";
+import {
+  RESTORE_FENCE_DETAIL,
+  isRestoreFenceMessage,
+} from "#lib/restore-fence.js";
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
@@ -24,7 +29,19 @@ type SourceFilters = {
 };
 
 type Overview = {
-  counts?: { reads?: number };
+  counts?: {
+    reads?: number;
+    candidates?: number;
+    sources?: number;
+    accepted_candidates?: number;
+    recommended_candidates?: number;
+    decision_candidates?: number;
+  };
+  preparation?: {
+    active?: boolean;
+    scanning?: boolean;
+    scoring?: boolean;
+  };
   recommendation_run_id?: string;
   recommendations: Array<{
     id: number;
@@ -157,11 +174,13 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   const overviewRequest = engine<Overview>(
     "/api/overview?recommendation_limit=24&decision_limit=24",
   );
+  const fetchBackupStatus = () =>
+    engine<BackupStatus>("/api/backups")
+      .then((status) => ({ ...fallbackBackupStatus, ...status }))
+      .catch(() => fallbackBackupStatus);
   const isSettings = url.searchParams.get("view") === "settings";
   const backupStatusRequest = isSettings
-    ? engine<BackupStatus>("/api/backups")
-        .then((status) => ({ ...fallbackBackupStatus, ...status }))
-        .catch(() => fallbackBackupStatus)
+    ? fetchBackupStatus()
     : Promise.resolve(null);
   const catalogQualityRequest = isSettings
     ? engine<unknown>("/api/candidates/quality").catch(() => null)
@@ -179,7 +198,91 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   let overview: Overview;
   try {
     overview = await overviewRequest;
-  } catch {
+  } catch (error) {
+    if (
+      error instanceof EngineError &&
+      error.status === 503 &&
+      isRestoreFenceMessage(error.message)
+    ) {
+      const [initialBackupStatus] = await Promise.all([
+        backupStatusRequest,
+        catalogQualityRequest,
+        digestReviewRequest,
+      ]);
+      const backupStatus = initialBackupStatus ?? (await fetchBackupStatus());
+      const defaultDigest: DigestSettings = {
+        enabled: false,
+        channels: [],
+        day: 1,
+        time: "09:00",
+        timezone: "UTC",
+        minimum_score: 70,
+        maximum_books: 5,
+        only_new: true,
+        app_url: url.origin,
+        discord_webhook_set: false,
+        email_to: "",
+        email_from: "",
+        smtp_host: "",
+        smtp_port: 587,
+        smtp_security: "starttls",
+        smtp_username_set: false,
+        smtp_password_set: false,
+        last_period: "",
+        last_delivery: null,
+      };
+      return {
+        user: locals.user,
+        restoreFenced: true,
+        restoreFenceDetail: RESTORE_FENCE_DETAIL,
+        recommendation_run_id: "",
+        books: [],
+        recommendations_has_more: false,
+        recommendation_genres: [],
+        decisions: [],
+        decisions_has_more: false,
+        decision_genres: [],
+        history: [],
+        readCount: 0,
+        backupStatus,
+        catalogQuality: normalizeCatalogQuality(null),
+        digestReview: {
+          requested: false,
+          ids: [] as number[],
+          books: [],
+        },
+        sources: [],
+        profile: {
+          goodreads_url: "",
+          goodreads_rss_last_sync_at: "",
+          goodreads_rss_last_status: "",
+          goodreads_rss_last_attempt_at: "",
+          goodreads_rss_last_error: "",
+          default_source_enabled: 1,
+          librar_url: "",
+          librar_connected: 0,
+          embedding_backend: "local",
+          embedding_model: "",
+          embedding_url: "",
+          embedding_api_key_set: false,
+          librarr_url: "",
+          librarr_api_key_set: false,
+          nyt_api_key_set: false,
+          librarr_media_type: "audiobook" as const,
+          google_books_api_key_set: false,
+          source_sync_interval_hours: 24,
+          digest: defaultDigest,
+          llm_rerank: {
+            enabled: false,
+            provider: "",
+            api_url: "",
+            model: "",
+            api_key_set: false,
+          },
+          api_tokens: [],
+        },
+      };
+    }
     throw httpError(503, "Bookward's recommendation engine is unavailable.");
   }
   const [backupStatus, rawCatalogQuality] = await Promise.all([
@@ -228,8 +331,34 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   const decisionGenres = Array.isArray(overview.decision_genres)
     ? distinctGenres([{ genres: overview.decision_genres }])
     : distinctGenres(decisions);
+  const fallbackDecisionCount =
+    books.filter((book) => book.status === "saved" || book.status === "imported")
+      .length + decisions.length;
+  const candidateCount =
+    typeof overview.counts?.candidates === "number"
+      ? overview.counts.candidates
+      : books.length + decisions.length;
+  const acceptedCandidateCount =
+    typeof overview.counts?.accepted_candidates === "number"
+      ? overview.counts.accepted_candidates
+      : books.length + decisions.length;
+  const priorDecisionCount =
+    typeof overview.counts?.decision_candidates === "number"
+      ? overview.counts.decision_candidates
+      : fallbackDecisionCount;
+  const preparationScanning = Boolean(overview.preparation?.scanning);
+  const preparationScoring = Boolean(overview.preparation?.scoring);
+  const preparation = {
+    active: Boolean(
+      overview.preparation?.active || preparationScanning || preparationScoring,
+    ),
+    scanning: preparationScanning,
+    scoring: preparationScoring,
+  };
   return {
     user: locals.user,
+    restoreFenced: false,
+    restoreFenceDetail: "",
     recommendation_run_id: runId,
     books,
     recommendations_has_more: overview.recommendations_has_more === true,
@@ -239,6 +368,10 @@ export const load: PageServerLoad = async ({ url, locals }) => {
     decision_genres: decisionGenres,
     history: overview.history,
     readCount: overview.counts?.reads ?? overview.history.length,
+    candidateCount,
+    acceptedCandidateCount,
+    priorDecisionCount,
+    preparation,
     backupStatus,
     catalogQuality,
     digestReview: {
@@ -619,12 +752,20 @@ export const actions: Actions = {
     if (formText(data, "confirm") !== "RESTORE")
       return fail(400, { message: 'Type RESTORE to confirm replacing the current database.' });
     try {
-      await engine(`/api/backups/${encodeURIComponent(id.data)}/restore`, {
+      const result = await engine<{
+        restored_backup?: string;
+        safety_backup?: { id?: string } | null;
+      }>(`/api/backups/${encodeURIComponent(id.data)}/restore`, {
         method: "POST",
         body: "{}",
       }, 10 * 60_000);
+      const recoveredWithoutSafetySnapshot =
+        Boolean(result?.restored_backup) &&
+        result?.safety_backup?.id === result?.restored_backup;
       return {
-        message: "Database restored. A safety backup of the previous database was created first.",
+        message: recoveredWithoutSafetySnapshot
+          ? "Database restored from snapshot and recovery mode cleared."
+          : "Database restored. A safety backup of the previous database was created first.",
         reloadWorkspace: true,
       };
     } catch (error) {
@@ -1610,6 +1751,31 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
+  disconnectLibrar: async () => {
+    try {
+      await engine("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          librarr_url: "",
+          librarr_api_key: "",
+          clear_librarr_api_key: true,
+        }),
+      });
+      return {
+        message: "Librarr disconnected.",
+        delta: {
+          profile: {
+            librarr_url: "",
+            librar_url: "",
+            librarr_api_key_set: false,
+            librar_connected: 0,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
   importLibrar: async ({ request }) => {
     const data = await request.formData();
     const id = idSchema.safeParse(data.get("id"));
@@ -1652,7 +1818,8 @@ export const actions: Actions = {
     if (!backend.success || !model.success)
       return fail(400, { message: "Choose an embedding backend and model." });
     const submittedUrl = String(data.get("url") || "");
-    const submittedKey = String(data.get("apiKey") || "");
+    const clearApiKey = data.get("clearApiKey") === "on";
+    const submittedKey = clearApiKey ? "" : String(data.get("apiKey") || "");
     try {
       const saved = await engine<{
         saved?: boolean;
@@ -1664,15 +1831,21 @@ export const actions: Actions = {
           embedding_url?: string;
           embedding_api_key_set?: boolean;
         };
-      }>("/api/settings", {
-        method: "PUT",
-        body: JSON.stringify({
-          embedding_backend: backend.data,
-          embedding_model: model.data,
-          embedding_url: submittedUrl,
-          embedding_api_key: submittedKey,
-        }),
-      });
+      }>(
+        "/api/settings",
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            embedding_backend: backend.data,
+            embedding_model: model.data,
+            embedding_url: submittedUrl,
+            embedding_api_key: submittedKey,
+            ...(clearApiKey ? { clear_embedding_api_key: true } : {}),
+          }),
+          ...(request.signal ? { signal: request.signal } : {}),
+        },
+        120_000,
+      );
       const resolvedModel =
         saved?.settings?.embedding_model ??
         saved?.embedding?.model ??
@@ -1680,9 +1853,11 @@ export const actions: Actions = {
       const apiKeySet =
         typeof saved?.settings?.embedding_api_key_set === "boolean"
           ? saved.settings.embedding_api_key_set
-          : submittedKey.trim()
-            ? true
-            : undefined;
+          : clearApiKey
+            ? false
+            : submittedKey.trim()
+              ? true
+              : undefined;
       return {
         message: saved?.rebuild_job_id
           ? "Embedding provider saved and checked. Embedding rebuild queued."

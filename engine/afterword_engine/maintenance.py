@@ -10,11 +10,11 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .config import settings
-from .database import connect, transaction
+from .database import connect, transaction, upsert_setting
 from .decision_evidence import (
     STORAGE_RETENTION_ENABLED_KEY,
     _unreferenced_scoring_batch_ids,
@@ -39,18 +39,18 @@ MAINTENANCE_INTERVAL_HOURS = 6
 
 
 def _utc_reference(now: datetime | None = None) -> datetime:
-    current = now or datetime.now(timezone.utc)
+    current = now or datetime.now(UTC)
     if current.tzinfo is None:
-        return current.replace(tzinfo=timezone.utc)
-    return current.astimezone(timezone.utc)
+        return current.replace(tzinfo=UTC)
+    return current.astimezone(UTC)
 
 
 def _sqlite_timestamp(moment: datetime) -> str:
-    return moment.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    return moment.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _index_upper_bound(moment: datetime) -> str:
-    return (moment.astimezone(timezone.utc) + timedelta(days=1)).strftime(
+    return (moment.astimezone(UTC) + timedelta(days=1)).strftime(
         "%Y-%m-%dT23:59:59Z"
     )
 
@@ -59,21 +59,11 @@ def set_storage_retention_enabled(enabled: bool, connection=None) -> bool:
     """Persist the per-profile storage retention opt-in/opt-out setting."""
 
     normalized = bool(enabled)
-    stored = "1" if normalized else "0"
-
-    def _write(con) -> None:
-        con.execute(
-            "INSERT INTO settings(key, value, secret) VALUES(?, ?, 0) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, secret=0, "
-            "updated_at=CURRENT_TIMESTAMP",
-            (STORAGE_RETENTION_ENABLED_KEY, stored),
-        )
-
-    if connection is not None:
-        _write(connection)
-    else:
-        with transaction() as con:
-            _write(con)
+    upsert_setting(
+        STORAGE_RETENTION_ENABLED_KEY,
+        "1" if normalized else "0",
+        connection=connection,
+    )
     return normalized
 
 
@@ -672,19 +662,11 @@ def run_storage_maintenance(
     # without hitting the time slice cap; otherwise leave due so the next
     # scheduler tick continues draining the backlog smoothly.
     if not runner.truncated:
-        def _record_last_run(con) -> None:
-            con.execute(
-                "INSERT INTO settings(key, value, secret) VALUES(?, ?, 0) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, secret=0, "
-                "updated_at=CURRENT_TIMESTAMP",
-                (MAINTENANCE_LAST_RUN_KEY, ref.isoformat()),
-            )
-
-        if connection is not None:
-            _record_last_run(connection)
-        else:
-            with transaction() as con:
-                _record_last_run(con)
+        upsert_setting(
+            MAINTENANCE_LAST_RUN_KEY,
+            ref.isoformat(),
+            connection=connection,
+        )
 
     return {
         "ran_at": ref.isoformat(),

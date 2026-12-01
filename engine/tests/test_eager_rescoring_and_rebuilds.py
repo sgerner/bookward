@@ -55,6 +55,11 @@ class _DeterministicModelEmbedder:
 def database(tmp_path: Path, monkeypatch):
     db_path = tmp_path / "eager-rescoring.db"
     monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(
+        settings,
+        "embedding_allowed_hosts",
+        "ollama,ollama-a,ollama-b,ollama-c,ollama-1,ollama-mid-score,api.example.com",
+    )
     initialize()
     return db_path
 

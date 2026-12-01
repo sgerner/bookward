@@ -1,7 +1,7 @@
 import json
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import numpy as np
 
@@ -279,6 +279,7 @@ async def score_all(
                 UNION ALL
                 SELECT f.candidate_id,f.created_at FROM feedback f
                 WHERE f.action IN ('save','reject','restore')
+                  AND f.undone_at IS NULL
                   AND NOT EXISTS (
                     SELECT 1 FROM recommendation_events e
                     WHERE e.event_key='feedback:' || f.id
@@ -323,7 +324,7 @@ async def score_all(
     ranked = rank_candidates(reads, read_vectors, candidates, candidate_vectors)
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
     batch_id = uuid.uuid4().hex
-    captured_at = datetime.now(timezone.utc).isoformat()
+    captured_at = datetime.now(UTC).isoformat()
     with transaction() as con:
         verify_embedding_target_fence(con, fence)
         written = []

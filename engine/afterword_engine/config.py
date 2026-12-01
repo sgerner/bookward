@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     embedding_max_bytes: int = 16_000_000
     llm_rerank_max_bytes: int = 2_000_000
     discord_max_bytes: int = 1_000_000
+    oidc_max_bytes: int = 1_000_000
+    oidc_cache_ttl_seconds: float = 300.0
+    oidc_jwks_refresh_cooldown_seconds: float = 10.0
     source_max_items: int = 250
     source_sync_interval_hours: int = 24
     enable_background_loops: bool = True
@@ -34,6 +37,7 @@ class Settings(BaseSettings):
     # Public origin used in digest links. It is deliberately separate from
     # the internal engine URL so Docker installs can link to the web service.
     public_url: str = "http://localhost:5173"
+    embedding_allowed_hosts: str = "ollama"
     librarr_allowed_hosts: str = "librarr"
     smtp_allowed_hosts: str = ""
     # Exploration is deliberately opt-in.  The ranking path and response
