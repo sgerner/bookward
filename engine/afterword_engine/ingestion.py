@@ -6,8 +6,9 @@ import inspect
 import io
 import ipaddress
 import json
-import re
 import math
+import re
+import sqlite3
 import unicodedata
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -71,7 +72,7 @@ from .security import (
     sanitize_pinned_error_message,
     validate_public_url,
 )
-from .subjects import normalize_subjects
+from .subjects import extract_series_subjects, normalize_subjects
 
 GOODREADS_TIP_RE = re.compile(
     r'''new\s+Tip\(\$\('(?P<id>bookCover[^']+)'\),\s*"(?P<body>(?:\\.|[^"\\])*)"\s*,''',
@@ -127,6 +128,7 @@ CANDIDATE_METADATA_COVER_RETRY_DAYS = 7
 CANDIDATE_METADATA_TRANSIENT_RETRY_HOURS = 24
 SOURCE_METADATA_ENRICHMENT_BATCH_SIZE = 50
 SOURCE_METADATA_ENRICHMENT_MAX_BATCHES = 3
+SOURCE_PREVIEW_ENRICHMENT_SAMPLE_SIZE = 5
 READ_WORK_IDENTITY_MAX_REDIRECTS = 3
 
 
@@ -192,37 +194,224 @@ def _genre_matches(wanted, available):
     return contains_phrase(wanted_words, available_words)
 
 
-def filter_source_items(items, filters):
-    """Apply optional genre filters without losing untagged source records.
+def genres_match_source_filters(
+    genres,
+    filters,
+    *,
+    allow_untagged: bool = False,
+) -> bool:
+    """Return whether ``genres`` satisfy ``filters``.
 
-    An explicit include filter requires a matching genre. Exclude-only filters
-    keep untagged records because there is no evidence that they match an
-    excluded genre.
+    When ``allow_untagged`` is False (the default used for preview counts,
+    scoring, and recommendation serving), an ``include_genres`` rule requires
+    at least one matching genre. When ``allow_untagged`` is True (used during
+    source scans), untagged items pass ``include_genres`` so background catalog
+    audits and metadata refreshes can verify their subjects.
     """
 
     configured = normalize_source_filters(filters)
     include = configured["include_genres"]
     exclude = configured["exclude_genres"]
     if not include and not exclude:
+        return True
+    raw_genres = genres or []
+    if isinstance(raw_genres, str):
+        try:
+            raw_genres = json.loads(raw_genres)
+        except (TypeError, ValueError):
+            raw_genres = [raw_genres]
+    if not isinstance(raw_genres, (list, tuple)):
+        raw_genres = []
+    cleaned_genres = [str(genre) for genre in raw_genres if str(genre).strip()]
+    if not cleaned_genres:
+        return allow_untagged if include else True
+    if include and not any(
+        _genre_matches(wanted, genre)
+        for wanted in include
+        for genre in cleaned_genres
+    ):
+        return False
+    if exclude and any(
+        _genre_matches(blocked, genre)
+        for blocked in exclude
+        for genre in cleaned_genres
+    ):
+        return False
+    return True
+
+
+def filter_source_items(items, filters, *, allow_untagged: bool = False):
+    """Apply optional per-source genre filters to parsed or candidate items."""
+
+    configured = normalize_source_filters(filters)
+    if not configured["include_genres"] and not configured["exclude_genres"]:
         return list(items)
-    filtered = []
-    for item in items:
-        genres = item.get("genres") or []
-        if isinstance(genres, str):
-            try:
-                genres = json.loads(genres)
-            except (TypeError, ValueError):
-                genres = [genres]
-        genres = [str(genre) for genre in genres if str(genre).strip()]
-        if include and not genres:
+    return [
+        item
+        for item in items
+        if genres_match_source_filters(
+            item.get("genres"),
+            configured,
+            allow_untagged=allow_untagged,
+        )
+    ]
+
+
+def has_candidate_sources_table(con=None) -> bool:
+    """Return True when ``candidate_sources`` exists on ``con`` (or the active DB)."""
+
+    sql = "SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='candidate_sources'"
+    try:
+        if con is not None:
+            return con.execute(sql).fetchone() is not None
+        return row(sql) is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def _sources_table_columns(con=None) -> set[str]:
+    sql = "PRAGMA table_info(sources)"
+    try:
+        if con is not None:
+            return {str(item["name"]) for item in con.execute(sql).fetchall()}
+        return {str(item["name"]) for item in rows(sql)}
+    except sqlite3.OperationalError:
+        return set()
+
+
+def resolve_eligible_candidate_sources(
+    candidates,
+    *,
+    con=None,
+) -> dict[int, dict]:
+    """Return the highest-priority enabled source whose filters accept each candidate.
+
+    Candidate provenance in ``candidate_sources`` and ``candidates.source_id``
+    remains untouched; scoring and serving call this helper to verify active
+    source filter eligibility and attribute shared books to an eligible source.
+    """
+
+    candidate_list = list(candidates)
+    candidate_ids = list(
+        dict.fromkeys(
+            int(item["id"])
+            for item in candidate_list
+            if item.get("id") is not None
+        )
+    )
+    if not candidate_ids:
+        return {}
+
+    has_cs = has_candidate_sources_table(con)
+    source_cols = _sources_table_columns(con)
+    weight_expr = "s.weight" if "weight" in source_cols else "1.0"
+    kind_expr = "s.kind" if "kind" in source_cols else "'web'"
+    enabled_expr = "s.enabled" if "enabled" in source_cols else "1"
+    filters_expr = "s.filters" if "filters" in source_cols else "'{}'"
+
+    def _query_batch(batch_ids: list[int]) -> list[dict]:
+        placeholders = ",".join("?" for _ in batch_ids)
+        if has_cs:
+            union_sql = (
+                "SELECT candidate_id, id, name, weight, kind, enabled, filters FROM ("
+                f"SELECT cs.candidate_id AS candidate_id, s.id, s.name, {weight_expr} AS weight, "
+                f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
+                "FROM candidate_sources cs "
+                "JOIN sources s ON s.id = cs.source_id "
+                f"WHERE cs.candidate_id IN ({placeholders}) AND {enabled_expr} = 1 "
+                "UNION "
+                f"SELECT c.id AS candidate_id, s.id, s.name, {weight_expr} AS weight, "
+                f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
+                "FROM candidates c "
+                "JOIN sources s ON s.id = c.source_id "
+                f"WHERE c.id IN ({placeholders}) AND {enabled_expr} = 1 "
+                "AND NOT EXISTS (SELECT 1 FROM candidate_sources cs2 WHERE cs2.candidate_id = c.id)"
+                ") ORDER BY candidate_id ASC, "
+                "CASE WHEN kind != 'association' THEN 1 ELSE 0 END DESC, "
+                "weight DESC, id ASC"
+            )
+            params = (*batch_ids, *batch_ids)
+            if con is not None:
+                return [dict(row_item) for row_item in con.execute(union_sql, params).fetchall()]
+            return rows(union_sql, params)
+        fallback_sql = (
+            f"SELECT c.id AS candidate_id, s.id, s.name, {weight_expr} AS weight, "
+            f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
+            "FROM candidates c "
+            "JOIN sources s ON s.id = c.source_id "
+            f"WHERE c.id IN ({placeholders}) AND {enabled_expr} = 1 "
+            "ORDER BY c.id ASC, "
+            f"CASE WHEN {kind_expr} != 'association' THEN 1 ELSE 0 END DESC, "
+            f"{weight_expr} DESC, s.id ASC"
+        )
+        if con is not None:
+            return [dict(row_item) for row_item in con.execute(fallback_sql, batch_ids).fetchall()]
+        return rows(fallback_sql, batch_ids)
+
+    sources_by_candidate: dict[int, list[dict]] = {}
+    for start in range(0, len(candidate_ids), 400):
+        batch = candidate_ids[start : start + 400]
+        for source_row in _query_batch(batch):
+            cid = int(source_row["candidate_id"])
+            sources_by_candidate.setdefault(cid, []).append(source_row)
+
+    eligible: dict[int, dict] = {}
+    for item in candidate_list:
+        raw_id = item.get("id")
+        if raw_id is None:
             continue
-        if genres:
-            if include and not any(_genre_matches(wanted, genre) for wanted in include for genre in genres):
-                continue
-            if exclude and any(_genre_matches(blocked, genre) for blocked in exclude for genre in genres):
-                continue
-        filtered.append(item)
-    return filtered
+        cid = int(raw_id)
+        if cid in eligible:
+            continue
+        for source_row in sources_by_candidate.get(cid, ()):
+            if genres_match_source_filters(
+                item.get("genres"),
+                source_row.get("filters"),
+                allow_untagged=False,
+            ):
+                eligible[cid] = source_row
+                break
+    return eligible
+
+
+def apply_eligible_source_attribution(item: dict, eligible_source: dict) -> dict:
+    """Apply an eligible owning source's identity, weight, and explanation label to ``item``."""
+
+    previous_name = str(item.get("source_name") or "").strip()
+    next_name = str(eligible_source.get("name") or "").strip()
+    item["source_id"] = int(eligible_source["id"])
+    item["source_name"] = next_name
+    raw_weight = eligible_source.get("weight")
+    item["source_weight"] = 1.0 if raw_weight is None else float(raw_weight)
+    item["source_enabled"] = 1
+    raw_explanation = item.get("explanation")
+    if next_name and raw_explanation and previous_name != next_name:
+        was_string = isinstance(raw_explanation, str)
+        parsed = raw_explanation
+        if was_string:
+            try:
+                parsed = json.loads(raw_explanation)
+            except (TypeError, ValueError):
+                parsed = None
+        if isinstance(parsed, list):
+            target_label = f"From {next_name}"
+            previous_label = f"From {previous_name}" if previous_name else ""
+            updated: list[object] = []
+            replaced = False
+            for entry in parsed:
+                text = str(entry).strip() if isinstance(entry, str) else None
+                if text is not None and previous_label and text == previous_label:
+                    if target_label not in updated:
+                        updated.append(target_label)
+                    replaced = True
+                else:
+                    if entry not in updated:
+                        updated.append(entry)
+            if replaced:
+                item["explanation"] = (
+                    json.dumps(updated) if was_string else updated
+                )
+    return item
 
 
 def _clean_text(value, limit=4000):
@@ -632,18 +821,22 @@ def _parse_open_library(payload, source_url):
         subjects = work.get("subject") or work.get("subjects") or []
         if isinstance(subjects, str):
             subjects = [subjects]
+        series_tags = extract_series_subjects(subjects)
+        parsed_item = {
+            "title": title[:500],
+            "author": author[:300],
+            "description": _clean_text(description),
+            "cover_url": safe_cover_url(f"https://covers.openlibrary.org/b/id/{int(cover_id)}-L.jpg", source_url) if str(cover_id).isdigit() else "",
+            "source_url": source,
+            "release_date": _date_value(raw_release_date),
+            "date_kind": _date_kind(raw_release_date),
+            "genres": normalize_subjects(subjects, limit=METADATA_GENRE_LIMIT),
+        }
+        if series_tags:
+            parsed_item["_series_tags"] = series_tags
         items.append(
             _with_source_isbn(
-                {
-                    "title": title[:500],
-                    "author": author[:300],
-                    "description": _clean_text(description),
-                    "cover_url": safe_cover_url(f"https://covers.openlibrary.org/b/id/{int(cover_id)}-L.jpg", source_url) if str(cover_id).isdigit() else "",
-                    "source_url": source,
-                    "release_date": _date_value(raw_release_date),
-                    "date_kind": _date_kind(raw_release_date),
-                    "genres": normalize_subjects(subjects, limit=METADATA_GENRE_LIMIT),
-                },
+                parsed_item,
                 [work.get(key) for key in ("isbn13", "isbn10", "isbn")],
             )
         )
@@ -4167,20 +4360,7 @@ def _xml_entry_description(entry) -> str:
 
 
 def _xml_entry_genres(entry) -> list[str]:
-    raw_tags = []
-    for tag in entry.get("tags") or []:
-        if isinstance(tag, dict):
-            raw_val = tag.get("term") or tag.get("label") or ""
-        else:
-            raw_val = str(tag or "")
-        cleaned_tag = _clean_xml_text(raw_val, 80)
-        if not cleaned_tag:
-            continue
-        normalized_key_str = " ".join(cleaned_tag.casefold().split())
-        if normalized_key_str in _XML_NOISE_TAGS:
-            continue
-        raw_tags.append(cleaned_tag)
-    return normalize_subjects(raw_tags, limit=METADATA_GENRE_LIMIT)
+    return _feed_entry_genres(entry)
 
 
 def _xml_entry_cover_url(entry, source_url: str, entry_source_url: str) -> str:
@@ -4470,6 +4650,37 @@ def _parse_json_feed_items(payload: dict, source_url: str) -> list[dict]:
         if len(items) >= settings.source_max_items:
             break
     return items
+
+
+def _feed_entry_genres(entry):
+    if not isinstance(entry, dict):
+        return []
+    raw_genres = []
+    for field in ("tags", "category"):
+        value = entry.get(field)
+        if not value:
+            continue
+        values = value if isinstance(value, (list, tuple)) else [value]
+        for item in values:
+            candidates = []
+            if isinstance(item, dict):
+                attrs = item.get("attributes")
+                attrs = attrs if isinstance(attrs, dict) else {}
+                for key in ("label", "term"):
+                    candidate = item.get(key) or attrs.get(key)
+                    if isinstance(candidate, str) and candidate.strip():
+                        candidates.append(candidate)
+            elif isinstance(item, str) and item.strip():
+                candidates.append(item)
+            for raw_val in candidates:
+                cleaned_tag = _clean_xml_text(raw_val, 80)
+                if not cleaned_tag:
+                    continue
+                normalized_key_str = " ".join(cleaned_tag.casefold().split())
+                if normalized_key_str in _XML_NOISE_TAGS:
+                    continue
+                raw_genres.append(cleaned_tag)
+    return normalize_subjects(raw_genres, limit=METADATA_GENRE_LIMIT)
 
 
 def parse_book_items(content: bytes, content_type: str, source_url: str):
@@ -5595,7 +5806,12 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             limit=METADATA_GENRE_LIMIT,
         )
         genres_json = json.dumps(genres, ensure_ascii=False, separators=(",", ":"))
+        source_series_tags = [
+            str(tag) for tag in (item.get("_series_tags") or []) if str(tag).strip()
+        ]
         source_fields = set(item.get("_source_provided_fields", []))
+        if source_series_tags:
+            source_fields.add("genres")
         existing_description = str(existing["description"] or "").strip() if existing else ""
         incoming_description = str(item.get("description") or "").strip()
         existing_description_providers = {
@@ -5731,14 +5947,24 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                         }
                         for field in source_fields
                     },
-                    "source_payloads": [],
+                    "source_payloads": (
+                        [
+                            {
+                                "provider": "source",
+                                "provider_id": str(source["id"]),
+                                "payload": {"series_tags": source_series_tags},
+                            }
+                        ]
+                        if source_series_tags
+                        else []
+                    ),
                 }
             }
             contributed = {
                 "description": description_added,
                 "cover_url": cover_added,
                 "release_date": release_added,
-                "genres": genres_added,
+                "genres": genres_added or bool(source_series_tags),
             }
             for field, applied in contributed.items():
                 if not applied:
@@ -5774,13 +6000,24 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                 (isbn13, isbn10, candidate["id"]),
             )
         if candidate and checked_at:
+            retry_status = (
+                _candidate_metadata_retry_status(item)
+                if _scan_item_needs_enrichment(item)
+                else ""
+            )
             con.execute(
                 """UPDATE candidate_quality SET
                     metadata_checked_at=?,
                     metadata_version=?,
+                    metadata_retry_status=?,
                     updated_at=CURRENT_TIMESTAMP
                 WHERE candidate_id=?""",
-                (checked_at, METADATA_NORMALIZATION_VERSION, candidate["id"]),
+                (
+                    checked_at,
+                    METADATA_NORMALIZATION_VERSION,
+                    retry_status,
+                    candidate["id"],
+                ),
             )
         isbn_added = bool(
             (isbn13 and not (existing["isbn13"] if existing else ""))
@@ -5798,6 +6035,15 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             )
 
 
+def _load_stored_preview_candidates(possible_keys: list[str]) -> dict[str, dict]:
+    if not possible_keys:
+        return {}
+    try:
+        return _load_stored_scan_candidates(possible_keys)
+    except sqlite3.OperationalError:
+        return {}
+
+
 async def preview_source(url, filters=None):
     params = inspect.signature(_fetch_and_parse_source).parameters
     if "include_resolved_url" in params:
@@ -5807,38 +6053,97 @@ async def preview_source(url, filters=None):
     else:
         content_type, items = await _fetch_and_parse_source(url)
         resolved_url = url
-    resolvable_items = _clean_parsed_subjects(
-        _filter_resolvable_preview_items(items, resolved_url)
-    )
+    resolvable_items = _filter_resolvable_preview_items(items, resolved_url)
+    raw_count = len(resolvable_items)
     configured_filters = normalize_source_filters(filters)
-    if configured_filters["include_genres"]:
-        filtered = [
-            item
-            for item in resolvable_items
-            if not item.get("genres")
-            or (
-                any(
-                    _genre_matches(wanted, genre)
-                    for wanted in configured_filters["include_genres"]
-                    for genre in item.get("genres", [])
-                )
-                and not any(
-                    _genre_matches(blocked, genre)
-                    for blocked in configured_filters["exclude_genres"]
-                    for genre in item.get("genres", [])
-                )
+    has_genre_filters = bool(
+        configured_filters["include_genres"] or configured_filters["exclude_genres"]
+    )
+    prepared_items = _clean_parsed_subjects(
+        [dict(item) for item in resolvable_items]
+    )
+
+    possible_keys = list(
+        dict.fromkeys(
+            normalize_key(item["title"], item.get("author", "Unknown author"))
+            for item in prepared_items
+            if item.get("title")
+        )
+    )
+    stored_candidates = (
+        await asyncio.to_thread(_load_stored_preview_candidates, possible_keys)
+        if possible_keys
+        else {}
+    )
+    for item in prepared_items:
+        stored = stored_candidates.get(
+            normalize_key(item.get("title", ""), item.get("author", "Unknown author")),
+            {},
+        )
+        if not stored:
+            continue
+        known_isbn13, known_isbn10 = isbn_parts(
+            stored.get("isbn13", ""),
+            stored.get("isbn10", ""),
+        )
+        if known_isbn13 and not item.get("isbn13"):
+            item["isbn13"] = known_isbn13
+        if known_isbn10 and not item.get("isbn10"):
+            item["isbn10"] = known_isbn10
+        stored_genres = _stored_genre_values(stored.get("genres", []))
+        if stored_genres:
+            item["genres"] = normalize_subjects(
+                stored_genres
+                + normalize_subjects(item.get("genres", []), limit=METADATA_GENRE_LIMIT),
+                limit=METADATA_GENRE_LIMIT,
             )
-        ]
-    else:
-        filtered = filter_source_items(resolvable_items, configured_filters)
-    untagged_count = sum(1 for item in filtered if not item.get("genres"))
+
+    if has_genre_filters:
+        sample_indices = [
+            index
+            for index, item in enumerate(prepared_items)
+            if not _stored_genre_values(item.get("genres"))
+        ][:SOURCE_PREVIEW_ENRICHMENT_SAMPLE_SIZE]
+        if sample_indices:
+            sample_inputs = [dict(prepared_items[index]) for index in sample_indices]
+            timeout_budget = min(
+                5.0,
+                max(0.5, float(settings.source_timeout_seconds) * 0.5),
+            )
+            try:
+                enriched_sample = await asyncio.wait_for(
+                    enrich_book_metadata(sample_inputs),
+                    timeout=timeout_budget,
+                )
+            except (asyncio.TimeoutError, httpx.HTTPError, OSError, ValueError):
+                enriched_sample = None
+            if enriched_sample:
+                cleaned_sample = _clean_parsed_subjects(enriched_sample)
+                for index, enriched_item in zip(sample_indices, cleaned_sample):
+                    prepared_items[index] = enriched_item
+
+    filtered = filter_source_items(
+        prepared_items,
+        configured_filters,
+        allow_untagged=False,
+    )
+    untagged_items = [
+        item
+        for item in prepared_items
+        if not _stored_genre_values(item.get("genres"))
+    ]
+    sample_source = (
+        filtered
+        if filtered or not configured_filters["include_genres"]
+        else untagged_items
+    )
     return {
         "url": resolved_url,
         "content_type": content_type,
         "count": len(filtered),
-        "raw_count": len(resolvable_items),
-        "untagged_count": untagged_count,
-        "sample": filtered[:5],
+        "raw_count": raw_count,
+        "untagged_count": len(untagged_items),
+        "sample": sample_source[:5],
     }
 
 def _load_stored_scan_candidates(possible_keys: list[str]) -> dict[str, dict]:
@@ -5949,28 +6254,14 @@ async def scan_source(source):
     raw_count = len(items)
     configured_filters = normalize_source_filters(source.get("filters"))
     cleaned = _clean_parsed_subjects(items)
-    if configured_filters["include_genres"]:
-        # Keep untagged rows in the candidate pool until the catalog has had a
-        # chance to supply subjects. Known non-matches can still be removed
-        # before the expensive provider pass.
-        possible = [
-            item for item in cleaned
-            if not item.get("genres")
-            or (
-                any(
-                    _genre_matches(wanted, genre)
-                    for wanted in configured_filters["include_genres"]
-                    for genre in item.get("genres", [])
-                )
-                and not any(
-                    _genre_matches(blocked, genre)
-                    for blocked in configured_filters["exclude_genres"]
-                    for genre in item.get("genres", [])
-                )
-            )
-        ]
-    else:
-        possible = filter_source_items(cleaned, configured_filters)
+    # Keep untagged rows in the candidate pool until catalog enrichment and
+    # background quality audits have had a chance to supply subjects. Known
+    # non-matches are removed before the provider pass.
+    possible = filter_source_items(
+        cleaned,
+        configured_filters,
+        allow_untagged=True,
+    )
 
     # A prior scan or quality pass may already know identifiers and catalog
     # fields that the current feed omits. Hydrate stored metadata first and
@@ -5993,7 +6284,7 @@ async def scan_source(source):
         item["_scan_enrichment_id"] = item_index
         item["_source_provided_fields"] = [
             field for field in ("description", "cover_url", "release_date", "genres")
-            if item.get(field)
+            if item.get(field) or (field == "genres" and item.get("_series_tags"))
         ]
         item["_source_provider_id"] = str(source["id"])
         stored = stored_candidates.get(
@@ -6080,6 +6371,14 @@ async def scan_source(source):
         ):
             due_for_enrichment_ids.add(item_index)
 
+    # Stored catalog genres hydrated from SQLite may already disqualify an item
+    # before spending any scan enrichment budget on it.
+    possible = filter_source_items(
+        possible,
+        configured_filters,
+        allow_untagged=True,
+    )
+
     def enrichment_priority(item):
         isbn13, isbn10 = isbn_parts_from_source(
             [item.get("isbn13"), item.get("isbn10"), item.get("isbn")],
@@ -6116,7 +6415,9 @@ async def scan_source(source):
             if enrichment_id is not None:
                 enriched_by_id[enrichment_id] = enriched_item
                 persisted_enrichment_ids.add(enrichment_id)
-        chunk_accepted = filter_source_items(cleaned_chunk, configured_filters)
+        chunk_accepted = filter_source_items(
+            cleaned_chunk, configured_filters, allow_untagged=True,
+        )
         if chunk_accepted:
             chunk_checked_at = datetime.now(UTC).isoformat(timespec="microseconds")
             chunk_to_persist = [
@@ -6141,8 +6442,16 @@ async def scan_source(source):
     ]
     for item in merged_items:
         item.pop("_scan_enrichment_id", None)
-    items = filter_source_items(_clean_parsed_subjects(merged_items), configured_filters)
-    remaining_items = filter_source_items(_clean_parsed_subjects(unpersisted_items), configured_filters)
+    items = filter_source_items(
+        _clean_parsed_subjects(merged_items),
+        configured_filters,
+        allow_untagged=True,
+    )
+    remaining_items = filter_source_items(
+        _clean_parsed_subjects(unpersisted_items),
+        configured_filters,
+        allow_untagged=True,
+    )
     await asyncio.to_thread(
         _finalize_scanned_source_items,
         source,
