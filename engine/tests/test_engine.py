@@ -2437,7 +2437,7 @@ def test_private_source_addresses_are_rejected(monkeypatch):
     with pytest.raises(ValueError, match="Private"):
         validate_public_url("https://books.example.test/list")
 
-def test_nyt_source_endpoints_reject_inline_credentials():
+def test_nyt_source_endpoints_reject_inline_credentials(database):
     url = "https://api.nytimes.com/svc/books/v3/lists/overview.json?api-key=never-store-this"
     with TestClient(app, headers=authenticated_headers()) as client:
         preview = client.post("/api/sources/preview", json={"url": url})

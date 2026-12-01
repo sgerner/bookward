@@ -1544,7 +1544,7 @@ def test_reset_profile_history_queues_score_and_immediately_promotes_accepted_ca
     seeded = _populate_profile_activity(reader["profile_id"])
     session_token, _ = profiles.create_session(reader["id"])
 
-    recent_scan_ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    recent_scan_ts = datetime.now(UTC).isoformat(timespec="seconds")
     with profile_scope(reader["profile_id"]):
         with transaction() as con:
             # Mark all sources recently scanned so the 24-hour scheduler gate would skip them.
