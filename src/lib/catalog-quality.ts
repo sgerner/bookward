@@ -1,4 +1,4 @@
-type CatalogAuditStatus = {
+export type CatalogAuditStatus = {
   status: "idle" | "queued" | "running" | "failed" | "paused" | "complete";
   active: boolean;
   mode: "incremental" | "full";
@@ -26,8 +26,11 @@ export type CatalogQuality = {
   audit: CatalogAuditStatus;
 };
 
+export const EMPTY_CATALOG_QUALITY: CatalogQuality = normalizeCatalogQuality(null);
+
 export function normalizeCatalogQuality(raw: unknown): CatalogQuality {
-  const record = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const record =
+    raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const auditRaw =
     record.audit && typeof record.audit === "object"
       ? (record.audit as Record<string, unknown>)
@@ -75,7 +78,8 @@ export function normalizeCatalogQuality(raw: unknown): CatalogQuality {
         .filter(
           (item): item is { quality_status: string; count: number } =>
             Boolean(item && typeof item === "object") &&
-            typeof (item as Record<string, unknown>).quality_status === "string" &&
+            typeof (item as Record<string, unknown>).quality_status ===
+              "string" &&
             typeof (item as Record<string, unknown>).count === "number",
         )
         .map((item) => ({
@@ -140,4 +144,23 @@ export function normalizeCatalogQuality(raw: unknown): CatalogQuality {
       can_retry: Boolean(auditRaw.can_retry || status === "failed"),
     },
   };
+}
+
+export function shouldPollCatalogAudit(
+  activeView: string,
+  audit: Pick<CatalogAuditStatus, "active"> | null | undefined,
+): boolean {
+  return activeView === "settings" && Boolean(audit?.active);
+}
+
+export function didCatalogAuditComplete(
+  wasActive: boolean,
+  nextAudit: Pick<CatalogAuditStatus, "active" | "status"> | null | undefined,
+): boolean {
+  return Boolean(
+    wasActive &&
+      nextAudit &&
+      !nextAudit.active &&
+      (nextAudit.status === "complete" || nextAudit.status === "idle"),
+  );
 }
