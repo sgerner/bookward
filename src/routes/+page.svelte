@@ -1562,9 +1562,7 @@
     const section = document.getElementById("csv-import-settings");
     if (!section) return;
     section.scrollIntoView({
-      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
-        ? "auto"
-        : "smooth",
+      behavior: motionScrollBehavior(),
       block: "start",
     });
     section.focus({ preventScroll: true });
