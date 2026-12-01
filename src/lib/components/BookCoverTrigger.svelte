@@ -57,7 +57,7 @@
 	></div>
 	<button
 		type="button"
-		class="hidden text-left focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary-500 sm:absolute sm:inset-0 sm:z-20 sm:block"
+		class="focus-ring-inset hidden rounded-[inherit] text-left sm:absolute sm:inset-0 sm:z-20 sm:block"
 		aria-labelledby={`${titleId} ${actionId}`}
 		aria-expanded={expanded}
 		{onclick}

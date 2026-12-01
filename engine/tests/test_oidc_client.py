@@ -1,0 +1,798 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from pathlib import Path
+import time
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi.testclient import TestClient
+import httpx
+import jwt
+import pytest
+import respx
+
+from afterword_engine import backups, profiles
+from afterword_engine.config import settings
+from afterword_engine.database import initialize
+from afterword_engine.main import app
+from afterword_engine.oidc import CodedHTTPException, OidcClient, clear_oidc_cache
+
+
+class CountingAsyncStream(httpx.AsyncByteStream):
+    def __init__(self, chunk: bytes, count: int) -> None:
+        self._chunk = chunk
+        self._count = count
+        self.chunks_yielded = 0
+        self.bytes_yielded = 0
+        self.closed = False
+
+    async def __aiter__(self):
+        for _ in range(self._count):
+            self.chunks_yielded += 1
+            self.bytes_yielded += len(self._chunk)
+            yield self._chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _encoded_integer(value: int) -> str:
+    raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def _make_rsa_jwk(kid: str) -> tuple[rsa.RSAPrivateKey, dict[str, str]]:
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public = private_key.public_key().public_numbers()
+    return private_key, {
+        "kty": "RSA",
+        "use": "sig",
+        "alg": "RS256",
+        "kid": kid,
+        "n": _encoded_integer(public.n),
+        "e": _encoded_integer(public.e),
+    }
+
+
+def _sign_id_token(
+    private_key: rsa.RSAPrivateKey,
+    *,
+    kid: str,
+    issuer: str = "https://identity.example",
+    client_id: str = "bookward-client",
+    subject: str = "subject-1",
+    nonce: str = "nonce-1",
+    email: str = "reader@example.test",
+    name: str = "Reader",
+    now: int | None = None,
+    extra_claims: dict[str, Any] | None = None,
+) -> str:
+    issued_at = int(time.time()) if now is None else now
+    claims: dict[str, Any] = {
+        "iss": issuer,
+        "sub": subject,
+        "aud": client_id,
+        "iat": issued_at,
+        "exp": issued_at + 600,
+        "nonce": nonce,
+        "email": email,
+        "email_verified": True,
+        "name": name,
+    }
+    if extra_claims:
+        claims.update(extra_claims)
+    return jwt.encode(claims, private_key, algorithm="RS256", headers={"kid": kid})
+
+
+@pytest.fixture()
+def oidc_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setattr(settings, "db", str(data_dir / "afterword.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+    monkeypatch.setattr(settings, "oidc_issuer", "https://identity.example")
+    monkeypatch.setattr(settings, "oidc_client_id", "bookward-client")
+    monkeypatch.setattr(settings, "oidc_client_secret", "test-client-secret")
+    monkeypatch.setattr(
+        settings, "oidc_redirect_uri", "https://bookward.example/auth/oidc/callback"
+    )
+    monkeypatch.setattr(settings, "oidc_auto_provision", False)
+    monkeypatch.setattr(settings, "oidc_max_bytes", 1_000_000)
+    monkeypatch.setattr(settings, "oidc_cache_ttl_seconds", 300.0)
+    monkeypatch.setattr(settings, "oidc_jwks_refresh_cooldown_seconds", 10.0)
+    profiles.initialize_auth()
+    if profiles.account_count() == 0:
+        profiles.create_first_admin("owner", "owner-password-with-enough-length")
+    initialize(seed_demo=False)
+    clear_oidc_cache()
+    yield data_dir
+    clear_oidc_cache()
+
+
+def _mock_standard_provider(
+    issuer: str,
+    jwk: dict[str, str],
+) -> tuple[respx.Route, respx.Route]:
+    discovery_route = respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}/authorize",
+                "token_endpoint": f"{issuer}/token",
+                "jwks_uri": f"{issuer}/jwks",
+            },
+        )
+    )
+    jwks_route = respx.get(f"{issuer}/jwks").mock(
+        return_value=httpx.Response(200, json={"keys": [jwk]})
+    )
+    return discovery_route, jwks_route
+
+
+@pytest.mark.parametrize("auto_provision", [False, True])
+@pytest.mark.parametrize("disable_mode", ["account", "profile"])
+@respx.mock
+def test_disabled_sso_account_or_profile_returns_account_disabled_code(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    auto_provision: bool,
+    disable_mode: str,
+) -> None:
+    issuer = settings.oidc_issuer
+    monkeypatch.setattr(settings, "oidc_auto_provision", auto_provision)
+    private_key, jwk = _make_rsa_jwk("disabled-key")
+    _mock_standard_provider(issuer, jwk)
+
+    account = profiles.create_oidc_account(
+        issuer, "disabled-subject", "disabled@example.test", "Disabled Reader"
+    )
+    if disable_mode == "account":
+        with profiles.auth_connect() as con:
+            con.execute("UPDATE accounts SET status='disabled' WHERE id=?", (account["id"],))
+            con.commit()
+    else:
+        with profiles.auth_connect() as con:
+            con.execute(
+                "UPDATE profiles SET status='disabled' WHERE id=?",
+                (account["profile_id"],),
+            )
+            con.commit()
+
+    nonces: dict[str, str] = {}
+
+    def issue_token(request: httpx.Request) -> httpx.Response:
+        code = parse_qs(request.content.decode())["code"][0]
+        return httpx.Response(
+            200,
+            json={
+                "id_token": _sign_id_token(
+                    private_key,
+                    kid="disabled-key",
+                    subject="disabled-subject",
+                    nonce=nonces[code],
+                )
+            },
+        )
+
+    respx.post(f"{issuer}/token").mock(side_effect=issue_token)
+
+    with TestClient(app) as client:
+        start = client.get("/auth/oidc/start")
+        assert start.status_code == 200
+        query = parse_qs(urlparse(start.json()["authorization_url"]).query)
+        nonces["code-disabled"] = query["nonce"][0]
+        callback = client.get(
+            "/auth/oidc/callback",
+            params={"code": "code-disabled", "state": query["state"][0]},
+            headers={"x-oidc-state": start.json()["csrf"]},
+        )
+
+    assert callback.status_code == 403
+    assert callback.json() == {
+        "detail": "This SSO account is disabled",
+        "code": "account_disabled",
+    }
+
+
+@respx.mock
+def test_unlinked_sso_login_returns_identity_unlinked_code_when_auto_provision_off(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    issuer = settings.oidc_issuer
+    monkeypatch.setattr(settings, "oidc_auto_provision", False)
+    private_key, jwk = _make_rsa_jwk("unlinked-key")
+    _mock_standard_provider(issuer, jwk)
+    nonces: dict[str, str] = {}
+
+    def issue_token(request: httpx.Request) -> httpx.Response:
+        code = parse_qs(request.content.decode())["code"][0]
+        return httpx.Response(
+            200,
+            json={
+                "id_token": _sign_id_token(
+                    private_key,
+                    kid="unlinked-key",
+                    subject="fresh-unlinked-subject",
+                    nonce=nonces[code],
+                )
+            },
+        )
+
+    respx.post(f"{issuer}/token").mock(side_effect=issue_token)
+
+    with TestClient(app) as client:
+        start = client.get("/auth/oidc/start")
+        query = parse_qs(urlparse(start.json()["authorization_url"]).query)
+        nonces["code-unlinked"] = query["nonce"][0]
+        callback = client.get(
+            "/auth/oidc/callback",
+            params={"code": "code-unlinked", "state": query["state"][0]},
+            headers={"x-oidc-state": start.json()["csrf"]},
+        )
+
+    assert callback.status_code == 403
+    assert callback.json() == {
+        "detail": "This SSO identity is not linked to a Bookward account",
+        "code": "identity_unlinked",
+    }
+
+
+@respx.mock
+def test_oidc_start_and_callback_emit_machine_readable_error_codes(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    issuer = settings.oidc_issuer
+    private_key, jwk = _make_rsa_jwk("typed-key")
+    _mock_standard_provider(issuer, jwk)
+
+    alice = profiles.create_account("alice", "alice-password-1234", role="admin")
+    bob = profiles.create_account("bob", "bob-password-123456")
+    profiles.link_oidc_identity(bob["id"], issuer, "bob-subject", "bob@example.test")
+    alice_session, _ = profiles.create_session(alice["id"])
+    alice_headers = {"x-bookward-session": alice_session}
+
+    with TestClient(app) as client:
+        # Unauthenticated link/enroll start -> session_required
+        unauth_link = client.get("/auth/oidc/start?intent=link")
+        assert unauth_link.status_code == 401
+        assert unauth_link.json()["code"] == "session_required"
+
+        unauth_enroll = client.get("/auth/oidc/start?intent=enroll")
+        assert unauth_enroll.status_code == 401
+        assert unauth_enroll.json()["code"] == "session_required"
+
+        # Enroll without linked identity -> no_linked_identity
+        no_identity = client.get("/auth/oidc/start?intent=enroll", headers=alice_headers)
+        assert no_identity.status_code == 400
+        assert no_identity.json()["code"] == "no_linked_identity"
+
+        # Stale authentication on link start -> reauth_required
+        stale_created_at = time.strftime(
+            "%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 1800)
+        )
+        with profiles.auth_connect() as con:
+            con.execute(
+                "UPDATE auth_sessions SET created_at=? WHERE account_id=?",
+                (stale_created_at, alice["id"]),
+            )
+            con.commit()
+        stale_link = client.get("/auth/oidc/start?intent=link", headers=alice_headers)
+        assert stale_link.status_code == 401
+        assert stale_link.json()["code"] == "reauth_required"
+
+        # Refresh Alice session and test conflict on link callback
+        fresh_session, _ = profiles.create_session(alice["id"])
+        fresh_headers = {"x-bookward-session": fresh_session}
+
+        link_start = client.get("/auth/oidc/start?intent=link", headers=fresh_headers)
+        assert link_start.status_code == 200
+        link_query = parse_qs(urlparse(link_start.json()["authorization_url"]).query)
+
+        issued_tokens: dict[str, dict[str, Any]] = {
+            "conflict-code": {
+                "subject": "bob-subject",
+                "nonce": link_query["nonce"][0],
+                "extra": {},
+            }
+        }
+
+        def issue_token(request: httpx.Request) -> httpx.Response:
+            code = parse_qs(request.content.decode())["code"][0]
+            spec = issued_tokens[code]
+            return httpx.Response(
+                200,
+                json={
+                    "id_token": _sign_id_token(
+                        private_key,
+                        kid="typed-key",
+                        subject=spec["subject"],
+                        nonce=spec["nonce"],
+                        extra_claims=spec["extra"],
+                    )
+                },
+            )
+
+        respx.post(f"{issuer}/token").mock(side_effect=issue_token)
+
+        conflict = client.get(
+            "/auth/oidc/callback",
+            params={"code": "conflict-code", "state": link_query["state"][0]},
+            headers={**fresh_headers, "x-oidc-state": link_start.json()["csrf"]},
+        )
+        assert conflict.status_code == 409
+        assert conflict.json()["code"] == "identity_conflict"
+
+        # Invalid state -> invalid_state
+        bad_state = client.get(
+            "/auth/oidc/callback",
+            params={"code": "any", "state": "expired-or-unknown"},
+            headers={**fresh_headers, "x-oidc-state": "csrf"},
+        )
+        assert bad_state.status_code == 400
+        assert bad_state.json()["code"] == "invalid_state"
+
+        # Link Alice's own identity so we can test enroll stale_auth_time and identity_mismatch
+        profiles.link_oidc_identity(alice["id"], issuer, "alice-subject", "alice@example.test")
+
+        enroll_stale = client.get("/auth/oidc/start?intent=enroll", headers=fresh_headers)
+        enroll_stale_q = parse_qs(urlparse(enroll_stale.json()["authorization_url"]).query)
+        issued_tokens["stale-auth-code"] = {
+            "subject": "alice-subject",
+            "nonce": enroll_stale_q["nonce"][0],
+            "extra": {},  # missing auth_time
+        }
+        stale_cb = client.get(
+            "/auth/oidc/callback",
+            params={"code": "stale-auth-code", "state": enroll_stale_q["state"][0]},
+            headers={**fresh_headers, "x-oidc-state": enroll_stale.json()["csrf"]},
+        )
+        assert stale_cb.status_code == 401
+        assert stale_cb.json()["code"] == "stale_auth_time"
+
+        enroll_mismatch = client.get("/auth/oidc/start?intent=enroll", headers=fresh_headers)
+        enroll_mismatch_q = parse_qs(
+            urlparse(enroll_mismatch.json()["authorization_url"]).query
+        )
+        issued_tokens["mismatch-code"] = {
+            "subject": "bob-subject",
+            "nonce": enroll_mismatch_q["nonce"][0],
+            "extra": {"auth_time": int(time.time())},
+        }
+        mismatch_cb = client.get(
+            "/auth/oidc/callback",
+            params={"code": "mismatch-code", "state": enroll_mismatch_q["state"][0]},
+            headers={**fresh_headers, "x-oidc-state": enroll_mismatch.json()["csrf"]},
+        )
+        assert mismatch_cb.status_code == 403
+        assert mismatch_cb.json()["code"] == "identity_mismatch"
+
+        # Pending transaction cap -> rate_limited
+        monkeypatch.setattr(
+            profiles,
+            "create_oidc_transaction",
+            lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("cap reached")),
+        )
+        throttled = client.get("/auth/oidc/start?intent=link", headers=fresh_headers)
+        assert throttled.status_code == 429
+        assert throttled.json()["code"] == "rate_limited"
+
+        # Configuration errors -> oidc_misconfigured / oidc_not_configured
+        monkeypatch.setattr(settings, "oidc_issuer", "http://insecure.example")
+        misconfigured = client.get("/auth/oidc/start")
+        assert misconfigured.status_code == 500
+        assert misconfigured.json()["code"] == "oidc_misconfigured"
+
+        monkeypatch.setattr(settings, "oidc_issuer", "")
+        unconfigured = client.get("/auth/oidc/start")
+        assert unconfigured.status_code == 404
+        assert unconfigured.json()["code"] == "oidc_not_configured"
+
+
+@pytest.mark.parametrize("endpoint", ["discovery", "token", "jwks"])
+@pytest.mark.parametrize(
+    ("headers", "chunk", "chunk_count", "expected_max_chunks"),
+    [
+        (
+            {"content-type": "text/html; charset=utf-8"},
+            b"<html>error</html>",
+            20,
+            0,
+        ),
+        (
+            {},
+            b'{"issuer":"https://identity.example"}',
+            10,
+            0,
+        ),
+        (
+            {"content-type": "application/json", "content-length": "5000"},
+            b"x" * 500,
+            10,
+            0,
+        ),
+        (
+            {"content-type": "application/json"},
+            b"x" * 600,
+            20,
+            4,
+        ),
+    ],
+)
+@respx.mock
+def test_oidc_client_enforces_streaming_byte_bounds_and_json_content_types(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    headers: dict[str, str],
+    chunk: bytes,
+    chunk_count: int,
+    expected_max_chunks: int,
+) -> None:
+    issuer = settings.oidc_issuer
+    monkeypatch.setattr(settings, "oidc_max_bytes", 2048)
+    private_key, jwk = _make_rsa_jwk("bounds-key")
+    stream = CountingAsyncStream(chunk, chunk_count)
+
+    discovery_doc = {
+        "issuer": issuer,
+        "authorization_endpoint": f"{issuer}/authorize",
+        "token_endpoint": f"{issuer}/token",
+        "jwks_uri": f"{issuer}/jwks",
+    }
+
+    if endpoint == "discovery":
+        respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+            side_effect=lambda req: httpx.Response(
+                200, headers=headers, stream=stream, request=req
+            )
+        )
+    else:
+        respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+            return_value=httpx.Response(200, json=discovery_doc)
+        )
+
+    if endpoint == "token":
+        respx.post(f"{issuer}/token").mock(
+            side_effect=lambda req: httpx.Response(
+                200, headers=headers, stream=stream, request=req
+            )
+        )
+    elif endpoint == "jwks":
+        respx.post(f"{issuer}/token").mock(
+            side_effect=lambda req: httpx.Response(
+                200,
+                json={
+                    "id_token": _sign_id_token(
+                        private_key,
+                        kid="bounds-key",
+                        nonce=nonces["bounds-code"],
+                    )
+                },
+                request=req,
+            )
+        )
+        respx.get(f"{issuer}/jwks").mock(
+            side_effect=lambda req: httpx.Response(
+                200, headers=headers, stream=stream, request=req
+            )
+        )
+
+    nonces: dict[str, str] = {}
+    with TestClient(app) as client:
+        if endpoint == "discovery":
+            response = client.get("/auth/oidc/start")
+        else:
+            start = client.get("/auth/oidc/start")
+            assert start.status_code == 200
+            query = parse_qs(urlparse(start.json()["authorization_url"]).query)
+            nonces["bounds-code"] = query["nonce"][0]
+            response = client.get(
+                "/auth/oidc/callback",
+                params={"code": "bounds-code", "state": query["state"][0]},
+                headers={"x-oidc-state": start.json()["csrf"]},
+            )
+
+    assert response.status_code == 502
+    assert response.json()["code"] == "oidc_provider_error"
+    assert stream.chunks_yielded <= expected_max_chunks
+    assert stream.closed is True
+
+
+def test_oidc_client_ignores_ambient_proxy_environment_variables(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # conftest.py blocks non-loopback sockets; if trust_env were True, httpx would
+    # route https://identity.example through 198.51.100.99:8888 instead of respx or
+    # expose proxy configuration on the client.
+    monkeypatch.setenv("HTTPS_PROXY", "http://198.51.100.99:8888")
+    monkeypatch.setenv("HTTP_PROXY", "http://198.51.100.99:8888")
+    monkeypatch.setenv("ALL_PROXY", "http://198.51.100.99:8888")
+
+    observed_trust_env: list[bool] = []
+    original_async_client = httpx.AsyncClient
+
+    def inspecting_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        observed_trust_env.append(bool(kwargs.get("trust_env", True)))
+        return original_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", inspecting_client)
+
+    issuer = settings.oidc_issuer
+    with respx.mock:
+        respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "issuer": issuer,
+                    "authorization_endpoint": f"{issuer}/authorize",
+                    "token_endpoint": f"{issuer}/token",
+                    "jwks_uri": f"{issuer}/jwks",
+                },
+            )
+        )
+        client = OidcClient()
+        _config, metadata = asyncio.run(client.get_discovery_metadata())
+
+    assert metadata["token_endpoint"] == f"{issuer}/token"
+    assert observed_trust_env == [False]
+
+
+@respx.mock
+def test_oidc_client_reuses_warm_discovery_and_jwks_caches_until_ttl(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    issuer = settings.oidc_issuer
+    monkeypatch.setattr(settings, "oidc_auto_provision", True)
+    monkeypatch.setattr(settings, "oidc_cache_ttl_seconds", 300.0)
+
+    clock_now = [1000.0]
+    custom_client = OidcClient(clock=lambda: clock_now[0])
+    monkeypatch.setattr("afterword_engine.main.oidc_client", custom_client)
+
+    private_key, jwk = _make_rsa_jwk("warm-key")
+    discovery_route, jwks_route = _mock_standard_provider(issuer, jwk)
+    nonces: dict[str, str] = {}
+
+    def issue_token(request: httpx.Request) -> httpx.Response:
+        code = parse_qs(request.content.decode())["code"][0]
+        return httpx.Response(
+            200,
+            json={
+                "id_token": _sign_id_token(
+                    private_key,
+                    kid="warm-key",
+                    subject="warm-subject",
+                    nonce=nonces[code],
+                )
+            },
+        )
+
+    token_route = respx.post(f"{issuer}/token").mock(side_effect=issue_token)
+
+    with TestClient(app) as client:
+        for index in range(3):
+            code = f"warm-code-{index}"
+            start = client.get("/auth/oidc/start")
+            assert start.status_code == 200
+            query = parse_qs(urlparse(start.json()["authorization_url"]).query)
+            nonces[code] = query["nonce"][0]
+            callback = client.get(
+                "/auth/oidc/callback",
+                params={"code": code, "state": query["state"][0]},
+                headers={"x-oidc-state": start.json()["csrf"]},
+            )
+            assert callback.status_code == 200
+            clock_now[0] += 30.0
+
+        # Zero extra discovery or JWKS calls across 3 complete sign-ins within TTL
+        assert discovery_route.call_count == 1
+        assert jwks_route.call_count == 1
+        assert token_route.call_count == 3
+
+        # Advance past TTL -> next sign-in refreshes discovery and JWKS once
+        clock_now[0] += 301.0
+        start = client.get("/auth/oidc/start")
+        query = parse_qs(urlparse(start.json()["authorization_url"]).query)
+        nonces["post-ttl"] = query["nonce"][0]
+        callback = client.get(
+            "/auth/oidc/callback",
+            params={"code": "post-ttl", "state": query["state"][0]},
+            headers={"x-oidc-state": start.json()["csrf"]},
+        )
+        assert callback.status_code == 200
+        assert discovery_route.call_count == 2
+        assert jwks_route.call_count == 2
+        assert token_route.call_count == 4
+
+
+def test_oidc_client_coalesces_concurrent_discovery_and_throttles_jwks_kid_miss_refreshes(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    issuer = settings.oidc_issuer
+    monkeypatch.setattr(settings, "oidc_cache_ttl_seconds", 300.0)
+    monkeypatch.setattr(settings, "oidc_jwks_refresh_cooldown_seconds", 10.0)
+
+    clock_now = [500.0]
+    client = OidcClient(clock=lambda: clock_now[0])
+
+    key_v1, jwk_v1 = _make_rsa_jwk("kid-v1")
+    key_v2, jwk_v2 = _make_rsa_jwk("kid-v2")
+    active_jwks: list[dict[str, str]] = [jwk_v1]
+    discovery_calls = 0
+    jwks_calls = 0
+
+    async def discovery_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal discovery_calls
+        discovery_calls += 1
+        await asyncio.sleep(0.02)
+        return httpx.Response(
+            200,
+            json={
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}/authorize",
+                "token_endpoint": f"{issuer}/token",
+                "jwks_uri": f"{issuer}/jwks",
+            },
+        )
+
+    async def jwks_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal jwks_calls
+        jwks_calls += 1
+        await asyncio.sleep(0.02)
+        return httpx.Response(200, json={"keys": list(active_jwks)})
+
+    def token_handler(request: httpx.Request) -> httpx.Response:
+        code = parse_qs(request.content.decode())["code"][0]
+        if code == "v1":
+            signed = _sign_id_token(key_v1, kid="kid-v1", nonce="nonce-v1")
+        elif code == "v2":
+            signed = _sign_id_token(key_v2, kid="kid-v2", nonce="nonce-v2")
+        else:
+            signed = _sign_id_token(key_v2, kid=f"forged-{code}", nonce=f"nonce-{code}")
+        return httpx.Response(200, json={"id_token": signed})
+
+    async def scenario() -> None:
+        with respx.mock:
+            respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+                side_effect=discovery_handler
+            )
+            respx.get(f"{issuer}/jwks").mock(side_effect=jwks_handler)
+            respx.post(f"{issuer}/token").mock(side_effect=token_handler)
+
+            # 8 concurrent cold discovery calls coalesce into 1 upstream fetch
+            results = await asyncio.gather(
+                *(client.get_discovery_metadata() for _ in range(8))
+            )
+            assert len(results) == 8
+            assert discovery_calls == 1
+
+            # Initial login populates JWKS cache with kid-v1
+            _iss, claims_v1 = await client.exchange_code_and_verify(
+                code="v1",
+                code_verifier="verifier",
+                expected_nonce="nonce-v1",
+                purpose="login",
+            )
+            assert claims_v1["sub"] == "subject-1"
+            assert jwks_calls == 1
+
+            # Provider rotates to kid-v2: 6 concurrent verifications with kid-v2
+            # coalesce into 1 forced JWKS refresh and all succeed.
+            active_jwks[:] = [jwk_v1, jwk_v2]
+            rotated = await asyncio.gather(
+                *(
+                    client.exchange_code_and_verify(
+                        code="v2",
+                        code_verifier="verifier",
+                        expected_nonce="nonce-v2",
+                        purpose="login",
+                    )
+                    for _ in range(6)
+                )
+            )
+            assert len(rotated) == 6
+            assert jwks_calls == 2
+
+            # Forged unknown kids within the 10s cooldown perform ZERO extra JWKS calls
+            clock_now[0] += 3.0
+            for attempt in range(4):
+                with pytest.raises(CodedHTTPException) as exc_info:
+                    await client.exchange_code_and_verify(
+                        code=f"bad-{attempt}",
+                        code_verifier="verifier",
+                        expected_nonce=f"nonce-bad-{attempt}",
+                        purpose="login",
+                    )
+                assert exc_info.value.status_code == 401
+                assert exc_info.value.code == "oidc_verification_failed"
+            assert jwks_calls == 2
+
+            # Once cooldown elapses, a single refresh is allowed, then throttled again
+            clock_now[0] += 11.0
+            for attempt in range(3):
+                with pytest.raises(CodedHTTPException):
+                    await client.exchange_code_and_verify(
+                        code=f"after-cooldown-{attempt}",
+                        code_verifier="verifier",
+                        expected_nonce=f"nonce-after-cooldown-{attempt}",
+                        purpose="login",
+                    )
+            assert jwks_calls == 3
+
+    asyncio.run(scenario())
+
+
+@respx.mock
+def test_oidc_cache_invalidates_when_auth_registry_file_identity_changes(
+    oidc_env: Path,
+) -> None:
+    issuer = settings.oidc_issuer
+    client = OidcClient()
+    _key_a, jwk_a = _make_rsa_jwk("kid-before-restore")
+    key_b, jwk_b = _make_rsa_jwk("kid-after-restore")
+    current_jwk = [jwk_a]
+
+    discovery_route = respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}/authorize",
+                "token_endpoint": f"{issuer}/token",
+                "jwks_uri": f"{issuer}/jwks",
+            },
+        )
+    )
+    jwks_route = respx.get(f"{issuer}/jwks").mock(
+        side_effect=lambda _req: httpx.Response(200, json={"keys": list(current_jwk)})
+    )
+    respx.post(f"{issuer}/token").mock(
+        side_effect=lambda _req: httpx.Response(
+            200,
+            json={
+                "id_token": _sign_id_token(
+                    key_b, kid="kid-after-restore", nonce="nonce-restored"
+                )
+            },
+        )
+    )
+
+    # Seed an auth backup, warm discovery & JWKS caches on original auth.sqlite3
+    profiles.create_account("admin", "admin-password-1234", role="admin")
+    backup = backups.create_auth_backup()
+
+    asyncio.run(client.get_discovery_metadata())
+    asyncio.run(
+        client._resolve_jwk(
+            issuer=issuer, jwks_uri=f"{issuer}/jwks", kid="kid-before-restore"
+        )
+    )
+    assert discovery_route.call_count == 1
+    assert jwks_route.call_count == 1
+
+    # Replace auth.sqlite3 via restore_auth_backup (new inode) and switch JWK
+    current_jwk[:] = [jwk_b]
+    backups.restore_auth_backup(backup["id"])
+
+    _iss, claims = asyncio.run(
+        client.exchange_code_and_verify(
+            code="restored",
+            code_verifier="verifier",
+            expected_nonce="nonce-restored",
+            purpose="login",
+        )
+    )
+    assert claims["sub"] == "subject-1"
+    assert discovery_route.call_count == 2
+    assert jwks_route.call_count == 2
