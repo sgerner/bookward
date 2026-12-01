@@ -1,8 +1,43 @@
 import type { SubmitFunction } from "$app/forms";
+import type { BackupStatus } from "#lib/backup-status.js";
+import type {
+  CatalogAuditStatus,
+  CatalogQuality,
+} from "#lib/catalog-quality.js";
+import type {
+  BookStatusDelta,
+  ReadHistoryDelta,
+  SourceToggleDelta,
+} from "#lib/page-state.js";
 import type { PageServerData } from "../../../routes/$types.js";
 
 export type ReaderPageData = PageServerData;
 export type PageBook = ReaderPageData["books"][number];
+export type PageSource = ReaderPageData["sources"][number];
+export type PageHistoryItem = ReaderPageData["history"][number];
+export type PageProfile = ReaderPageData["profile"];
+export type PageBackupStatus = BackupStatus;
+export type ApiTokenEntry = PageProfile["api_tokens"][number];
+
+export type ActionDeltaPayload = {
+  books?: BookStatusDelta[];
+  read?: ReadHistoryDelta;
+  sourceUpsert?: PageSource;
+  sourcePatch?: Partial<PageSource> & { id: number };
+  sourceToggle?: SourceToggleDelta;
+  apiTokenAdded?: ApiTokenEntry;
+  apiTokenRevokedId?: number;
+  profile?: Partial<PageProfile>;
+  backupStatus?: Partial<PageBackupStatus>;
+  catalogQuality?: CatalogQuality;
+  catalogAuditPatch?: Partial<CatalogAuditStatus>;
+};
+
+export type ActionResponseData = {
+  delta?: ActionDeltaPayload;
+  reloadWorkspace?: boolean;
+};
+
 export type MediaType = "ebook" | "audiobook";
 
 export type FormState =
@@ -33,6 +68,12 @@ export type FormState =
         rawCount: number;
         includeGenres: string;
         excludeGenres: string;
+      };
+      opmlImport?: {
+        imported: number;
+        duplicates: number;
+        skipped: number;
+        skipReasons: Array<{ url: string; reason: string }>;
       };
     }
   | null

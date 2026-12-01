@@ -1,6 +1,16 @@
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import type { ChildProcess } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
@@ -13,6 +23,11 @@ import {
   it,
   vi,
 } from "vitest";
+import {
+  findChromeBinary,
+  resolveChromeBinary,
+  spawnIsolatedChrome,
+} from "../test-chrome";
 import { modalFocus, resolveFocusTarget } from "./modal-focus";
 
 class FakeElement {
@@ -307,33 +322,92 @@ describe("modalFocus SSR safety", () => {
   });
 });
 
-function findChromeBinary(): string | null {
-  const candidates = [
-    process.env.CHROME_BIN,
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  ].filter((entry): entry is string => Boolean(entry));
+describe("test-chrome binary discovery and crash cleanup", () => {
+  it("fails closed when CHROME_BIN is missing or when CI=true has no Chrome binary, and resolves PATH and Playwright cache", () => {
+    const sandbox = mkdtempSync(join(tmpdir(), "bookward-test-chrome-unit-"));
+    try {
+      const pathDir = join(sandbox, "bin");
+      const pwRoot = join(sandbox, "ms-playwright");
+      const pwChromeDir = join(pwRoot, "chromium-1299", "chrome-linux64");
+      mkdirSync(pathDir, { recursive: true });
+      mkdirSync(pwChromeDir, { recursive: true });
 
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
+      const pathChrome = join(pathDir, "chromium");
+      writeFileSync(pathChrome, "#!/bin/sh\nexit 0\n");
+      chmodSync(pathChrome, 0o755);
 
-  for (const bin of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]) {
-    const which = spawnSync("which", [bin], { encoding: "utf8" });
-    if (which.status === 0 && which.stdout.trim()) {
-      return which.stdout.trim();
+      const pwChrome = join(pwChromeDir, "chrome");
+      writeFileSync(pwChrome, "#!/bin/sh\nexit 0\n");
+      chmodSync(pwChrome, 0o755);
+
+      expect(() =>
+        findChromeBinary({
+          env: { CHROME_BIN: join(sandbox, "missing-chrome"), PATH: pathDir },
+          fixedPaths: [pathChrome],
+          playwrightRoots: [pwRoot],
+        }),
+      ).toThrow(/CHROME_BIN/);
+
+      expect(() =>
+        findChromeBinary({
+          env: { CI: "true", PATH: "" },
+          fixedPaths: [],
+          playwrightRoots: [join(sandbox, "empty-pw")],
+        }),
+      ).toThrow(/No Chrome\/Chromium binary found in CI/);
+
+      expect(
+        findChromeBinary({
+          env: { PATH: "" },
+          fixedPaths: [],
+          playwrightRoots: [join(sandbox, "empty-pw")],
+        }),
+      ).toBeNull();
+
+      expect(
+        resolveChromeBinary({
+          env: { PATH: pathDir },
+          fixedPaths: [],
+          playwrightRoots: [],
+        }),
+      ).toBe(pathChrome);
+
+      expect(
+        resolveChromeBinary({
+          env: { PATH: "" },
+          fixedPaths: [],
+          playwrightRoots: [pwRoot],
+        }),
+      ).toBe(pwChrome);
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
     }
-  }
+  });
 
-  return null;
-}
+  it("cleans up temporary profile directories immediately when Chrome exits during startup", async () => {
+    if (!existsSync("/bin/false")) {
+      expect(existsSync("/bin/false")).toBe(false);
+      return;
+    }
+    const spawned = spawnIsolatedChrome({
+      binary: "/bin/false",
+      profilePrefix: "bookward-crash-check-",
+      args: ["--headless", "--remote-debugging-pipe", "about:blank"],
+      stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"],
+    });
+    expect(existsSync(spawned.userDataDir)).toBe(true);
+    await expect(CdpPipeSession.launch("/bin/false")).rejects.toThrow(
+      /Chrome process/,
+    );
+    await spawned.close();
+    expect(existsSync(spawned.userDataDir)).toBe(false);
+  });
+});
 
 class CdpPipeSession {
   private proc: ChildProcess;
   private toBrowser: Writable;
+  private closeProcess: () => Promise<void>;
   private nextId = 1;
   private pending = new Map<
     number,
@@ -341,11 +415,17 @@ class CdpPipeSession {
   >();
   private sessionId = "";
   private buffer = "";
+  private terminalError: Error | null = null;
 
-  private constructor(proc: ChildProcess) {
+  private constructor(proc: ChildProcess, closeProcess: () => Promise<void>) {
     this.proc = proc;
+    this.closeProcess = closeProcess;
     this.toBrowser = proc.stdio[3] as Writable;
     const fromBrowser = proc.stdio[4] as Readable;
+
+    this.toBrowser.on("error", () => {});
+    fromBrowser.on("error", () => {});
+
     fromBrowser.setEncoding("utf8");
     fromBrowser.on("data", (chunk: string) => {
       this.buffer += chunk;
@@ -374,42 +454,53 @@ class CdpPipeSession {
         nulIndex = this.buffer.indexOf("\0");
       }
     });
+
+    const rejectPending = (error: Error) => {
+      this.terminalError ??= error;
+      for (const waiter of this.pending.values()) {
+        waiter.reject(this.terminalError);
+      }
+      this.pending.clear();
+    };
+    proc.on("error", (err) => {
+      rejectPending(new Error(`Chrome process error: ${err.message}`));
+    });
+    proc.on("exit", () => {
+      rejectPending(new Error("Chrome process exited unexpectedly"));
+    });
   }
 
   static async launch(chromeBinary: string): Promise<CdpPipeSession> {
-    const proc = spawn(
-      chromeBinary,
-      [
-        "--headless",
-        "--no-sandbox",
-        "--disable-gpu",
-        "--disable-dev-shm-usage",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--remote-debugging-pipe",
-        "about:blank",
-      ],
-      { stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"] },
-    );
-    const client = new CdpPipeSession(proc);
-    const targets = (await client.sendRoot("Target.getTargets")) as {
-      targetInfos: Array<{ targetId: string; type: string }>;
-    };
-    let pageTarget = targets.targetInfos.find((info) => info.type === "page");
-    if (!pageTarget) {
-      const created = (await client.sendRoot("Target.createTarget", {
-        url: "about:blank",
-      })) as { targetId: string };
-      pageTarget = { targetId: created.targetId, type: "page" };
+    const { proc, close } = spawnIsolatedChrome({
+      binary: chromeBinary,
+      profilePrefix: "bookward-modal-focus-",
+      args: ["--headless", "--remote-debugging-pipe", "about:blank"],
+      stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"],
+    });
+    const client = new CdpPipeSession(proc, close);
+    try {
+      const targets = (await client.sendRoot("Target.getTargets")) as {
+        targetInfos: Array<{ targetId: string; type: string }>;
+      };
+      let pageTarget = targets.targetInfos.find((info) => info.type === "page");
+      if (!pageTarget) {
+        const created = (await client.sendRoot("Target.createTarget", {
+          url: "about:blank",
+        })) as { targetId: string };
+        pageTarget = { targetId: created.targetId, type: "page" };
+      }
+      const attached = (await client.sendRoot("Target.attachToTarget", {
+        targetId: pageTarget.targetId,
+        flatten: true,
+      })) as { sessionId: string };
+      client.sessionId = attached.sessionId;
+      await client.send("Page.enable");
+      await client.send("Runtime.enable");
+      return client;
+    } catch (err) {
+      await client.close();
+      throw err;
     }
-    const attached = (await client.sendRoot("Target.attachToTarget", {
-      targetId: pageTarget.targetId,
-      flatten: true,
-    })) as { sessionId: string };
-    client.sessionId = attached.sessionId;
-    await client.send("Page.enable");
-    await client.send("Runtime.enable");
-    return client;
   }
 
   private sendRoot(
@@ -424,10 +515,26 @@ class CdpPipeSession {
   }
 
   private sendMessage(payload: Record<string, unknown>): Promise<unknown> {
+    if (this.terminalError || this.proc.exitCode !== null || this.proc.signalCode !== null) {
+      return Promise.reject(
+        this.terminalError ?? new Error("Chrome process exited unexpectedly"),
+      );
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.toBrowser.write(`${JSON.stringify({ id, ...payload })}\0`);
+      this.toBrowser.write(`${JSON.stringify({ id, ...payload })}\0`, (err) => {
+        if (err) {
+          const waiter = this.pending.get(id);
+          if (waiter) {
+            this.pending.delete(id);
+            waiter.reject(
+              this.terminalError ??
+                new Error(`Chrome process exited unexpectedly (${err.message})`),
+            );
+          }
+        }
+      });
     });
   }
 
@@ -482,20 +589,12 @@ class CdpPipeSession {
   }
 
   async close(): Promise<void> {
+    this.terminalError ??= new Error("CDP session closed");
     for (const waiter of this.pending.values()) {
-      waiter.reject(new Error("CDP session closed"));
+      waiter.reject(this.terminalError);
     }
     this.pending.clear();
-    if (this.proc.exitCode === null) {
-      this.proc.kill("SIGTERM");
-      await new Promise<void>((resolve) => {
-        this.proc.once("exit", () => resolve());
-        setTimeout(() => {
-          if (this.proc.exitCode === null) this.proc.kill("SIGKILL");
-          resolve();
-        }, 1000);
-      });
-    }
+    await this.closeProcess();
   }
 }
 
@@ -509,24 +608,22 @@ function buildBrowserBundle(): string {
   return `(() => {\n${withoutExports}\nwindow.__modalFocusTest = { modalFocus, isFocusableTarget, resolveFocusTarget };\n})();`;
 }
 
-const chromeBinary = findChromeBinary();
+const shouldSkipLocalBrowserSuite =
+  !process.env.CHROME_BIN?.trim() &&
+  process.env.CI !== "true" &&
+  findChromeBinary() === null;
 
-if (process.env.CI === "true") {
-  describe("Chromium binary availability in CI", () => {
-    it("locates a real headless Chromium binary on CI runners", () => {
-      expect(chromeBinary).toBeTruthy();
+describe.skipIf(shouldSkipLocalBrowserSuite)(
+  "modalFocus in real headless Chromium DOM",
+  () => {
+    let browser: CdpPipeSession;
+    let bundleScript = "";
+
+    beforeAll(async () => {
+      const chromeBinary = resolveChromeBinary();
+      bundleScript = buildBrowserBundle();
+      browser = await CdpPipeSession.launch(chromeBinary);
     });
-  });
-}
-
-describe.skipIf(!chromeBinary)("modalFocus in real headless Chromium DOM", () => {
-  let browser: CdpPipeSession;
-  let bundleScript = "";
-
-  beforeAll(async () => {
-    bundleScript = buildBrowserBundle();
-    browser = await CdpPipeSession.launch(chromeBinary!);
-  });
 
   afterAll(async () => {
     await browser?.close();

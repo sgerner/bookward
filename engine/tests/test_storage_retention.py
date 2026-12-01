@@ -265,23 +265,84 @@ def test_impression_fatigue_query_uses_partial_visible_index(database):
         )
 
     with connect() as con:
-        plan_rows = con.execute(
-            """
-            EXPLAIN QUERY PLAN
-            SELECT i.candidate_id, COUNT(DISTINCT substr(i.visible_at, 1, 10)) AS visible_days
-            FROM recommendation_impressions i
-            JOIN candidates c ON c.id = i.candidate_id
-            WHERE c.status = 'recommended'
-              AND i.visible_at IS NOT NULL
-              AND i.visible_at >= ?
-            GROUP BY i.candidate_id
-            """,
-            ((now - timedelta(days=21)).isoformat(),),
-        ).fetchall()
-        plan_detail = " ".join(str(row["detail"]) for row in plan_rows)
-        assert "idx_recommendation_impressions_visible" in plan_detail
-        counts = load_unacted_visible_impression_counts(con, window_days=21, now=now)
+        index_names = {
+            str(row["name"])
+            for row in con.execute("PRAGMA index_list('recommendation_events')").fetchall()
+        }
+        assert "idx_recommendation_events_candidate_time" in index_names
+        assert "idx_recommendation_events_candidate_type_time" in index_names
+        applied_versions = {
+            int(row[0])
+            for row in con.execute("SELECT version FROM schema_migrations").fetchall()
+        }
+        assert 33 in applied_versions
+
+        traced_queries: list[str] = []
+        con.set_trace_callback(traced_queries.append)
+        try:
+            counts = load_unacted_visible_impression_counts(con, window_days=21, now=now)
+        finally:
+            con.set_trace_callback(None)
         assert counts == {rec_id: 1}
+
+        live_queries = [sql for sql in traced_queries if "recommendation_impressions" in sql]
+        assert len(live_queries) == 1
+        plan_rows = con.execute(f"EXPLAIN QUERY PLAN {live_queries[0]}").fetchall()
+        plan_details = [str(row["detail"]) for row in plan_rows]
+        plan_detail = " | ".join(plan_details)
+        assert (
+            "USING COVERING INDEX idx_recommendation_impressions_visible "
+            "(candidate_id=? AND visible_at>?)"
+        ) in plan_detail
+        assert (
+            "USING COVERING INDEX idx_recommendation_events_candidate_type_time "
+            "(candidate_id=? AND event_type=?)"
+        ) in plan_detail
+        assert any("MATERIALIZE" in detail for detail in plan_details)
+
+
+def test_migration_33_upgrades_pre_33_database_idempotently(tmp_path: Path, monkeypatch):
+    db_path = tmp_path / "upgrade-m33.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    pre_33 = [item for item in MIGRATIONS if item[0] < 33]
+    monkeypatch.setattr("afterword_engine.database.MIGRATIONS", pre_33)
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) "
+            "VALUES(901, 'Feed', 'https://example.com/feed.xml', 'rss', 1)"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key) "
+            "VALUES(501, 901, 'Upgrade Book', 'Upgrade Author', 'recommended', 'upgrade book|upgrade author')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key, candidate_id, event_type, source, occurred_at) "
+            "VALUES('vis:501', 501, 'visible', 'ui', '2026-11-18T10:00:00Z')"
+        )
+        con.commit()
+
+    monkeypatch.undo()
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    initialize(seed_demo=False)
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        versions = [
+            int(row[0])
+            for row in con.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
+        ]
+        assert versions == [version for version, _ in MIGRATIONS]
+        index_names = {
+            str(row["name"])
+            for row in con.execute("PRAGMA index_list('recommendation_events')").fetchall()
+        }
+        assert "idx_recommendation_events_candidate_time" in index_names
+        assert "idx_recommendation_events_candidate_type_time" in index_names
 
 
 def test_evidence_watermark_rotation_evicts_unattributed_and_protects_outcomes(

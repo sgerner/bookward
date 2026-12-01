@@ -22,6 +22,7 @@ vi.mock("$app/forms", () => ({
 }));
 
 import Page from "./+page.svelte";
+import { load } from "./+page.js";
 
 const createPageData = () => ({
   user: {
@@ -109,13 +110,17 @@ const createPageData = () => ({
 });
 
 describe("+page.svelte URL state & Read history initial render", () => {
-  it("restores ?view=decisions&filter=read with a loading state instead of a false empty state", () => {
+  it("restores ?view=decisions&filter=read with a loading state instead of a false empty state", async () => {
     mockPage.url = new URL("http://bookward.test/?view=decisions&filter=read");
     mockPage.shallow = null;
+    const data = await load({
+      url: mockPage.url,
+      data: createPageData() as never,
+    } as never);
 
     const { body } = render(Page, {
       props: {
-        data: createPageData() as never,
+        data: data as never,
         form: null,
       },
     });
@@ -125,18 +130,60 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).not.toContain("No read books yet");
   });
 
-  it("restores ?view=saved directly into the Shortlist view", () => {
+  it("restores ?view=saved directly into the Shortlist view", async () => {
     mockPage.url = new URL("http://bookward.test/?view=saved");
     mockPage.shallow = null;
+    const data = await load({
+      url: mockPage.url,
+      data: createPageData() as never,
+    } as never);
 
     const { body } = render(Page, {
       props: {
-        data: createPageData() as never,
+        data: data as never,
         form: null,
       },
     });
 
     expect(body).toContain("Your shortlist.");
     expect(body).toContain('aria-label="Search shortlist"');
+  });
+
+  it("renders OPML import, export, profile guard, and skip reasons in ?view=sources", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=sources");
+    mockPage.shallow = null;
+    const data = await load({
+      url: mockPage.url,
+      data: createPageData() as never,
+    } as never);
+
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: {
+          message:
+            "Added 2 permanent sources (1 duplicate, 1 skipped); background scan queued.",
+          opmlImport: {
+            imported: 2,
+            duplicates: 1,
+            skipped: 1,
+            skipReasons: [
+              {
+                url: "http://insecure.example/feed.xml",
+                reason: "Only public HTTPS feed URLs are allowed.",
+              },
+            ],
+          },
+        } as never,
+      },
+    });
+
+    expect(body).toContain("OPML import &amp; export");
+    expect(body).toContain('action="?/importOpml"');
+    expect(body).toContain('href="/api/sources/opml"');
+    expect(body).toContain('name="__profile_id" value="profile-1"');
+    expect(body).toContain("2 added · 1 duplicate · 1 skipped");
+    expect(body).toContain("http://insecure.example/feed.xml");
+    expect(body).toContain("Only public HTTPS feed URLs are allowed.");
   });
 });

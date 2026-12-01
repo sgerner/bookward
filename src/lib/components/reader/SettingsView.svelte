@@ -1,6 +1,5 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import { invalidateAll } from "$app/navigation";
   import { page } from "$app/state";
   import { onDestroy, tick, untrack } from "svelte";
   import { fade, fly, slide } from "svelte/transition";
@@ -21,7 +20,7 @@
     Send,
     Settings2,
     Sparkles,
-    Trash2,
+    Trash,
     TriangleAlert,
     Upload,
   } from "@lucide/svelte";
@@ -35,6 +34,17 @@
     copyApiTokenText,
     type ApiTokenCopyStatus,
   } from "#lib/api-token-clipboard.js";
+  import {
+    fallbackBackupStatus,
+    type BackupStatus,
+  } from "#lib/backup-status.js";
+  import {
+    didCatalogAuditComplete,
+    EMPTY_CATALOG_QUALITY,
+    normalizeCatalogQuality,
+    shouldPollCatalogAudit,
+    type CatalogQuality,
+  } from "#lib/catalog-quality.js";
   import { payloadErrorMessage } from "#lib/client-errors.js";
   import {
     canRunDigestNow,
@@ -53,6 +63,8 @@
   import type {
     MediaType,
     OptimisticFactory,
+    PageHistoryItem,
+    PageProfile,
     ReaderPageData,
     SetPendingFn,
   } from "./types.js";
@@ -67,6 +79,10 @@
 
   let {
     data,
+    profile,
+    history,
+    backupStatus = $bindable<BackupStatus | null>(null),
+    catalogQuality = $bindable<CatalogQuality>(EMPTY_CATALOG_QUALITY),
     activeView,
     sessionKey,
     readingHistoryCacheKey,
@@ -82,10 +98,16 @@
     go,
     announceActionSuccess,
     announceActionError,
+    onHistoryItemRated,
+    onCatalogAuditCompleted,
     motionDuration,
     motionDelay,
   }: {
     data: ReaderPageData;
+    profile: PageProfile;
+    history: PageHistoryItem[];
+    backupStatus?: BackupStatus | null;
+    catalogQuality?: CatalogQuality;
     activeView: View;
     sessionKey: object;
     readingHistoryCacheKey: object;
@@ -101,6 +123,8 @@
     go: (view: View, nextDecisionFilter?: DecisionFilter) => void;
     announceActionSuccess: (message: string) => void;
     announceActionError: (message: string) => void;
+    onHistoryItemRated?: (id: number, rating: number | null) => void;
+    onCatalogAuditCompleted: () => Promise<void> | void;
     motionDuration: (duration: number) => number;
     motionDelay: (index: number, step?: number) => number;
   } = $props();
@@ -116,6 +140,7 @@
       getProfileHeaders: () => profileHeaders,
       announceSuccess: announceActionSuccess,
       announceError: announceActionError,
+      onItemRated: onHistoryItemRated,
     });
   });
 
@@ -143,7 +168,7 @@
   });
 
   const recentReads = $derived(
-    applyRatingOverrides(data.history, historyRatingOverrides),
+    applyRatingOverrides(history, historyRatingOverrides),
   );
 
   let embeddingBackendOverride = $state<string | null>(null);
@@ -151,13 +176,13 @@
   let embeddingUrlOverride = $state<string | null>(null);
 
   const embeddingBackend = $derived(
-    embeddingBackendOverride ?? data.profile.embedding_backend,
+    embeddingBackendOverride ?? profile.embedding_backend,
   );
   const embeddingModel = $derived(
-    embeddingModelOverride ?? data.profile.embedding_model,
+    embeddingModelOverride ?? profile.embedding_model,
   );
   const embeddingUrl = $derived(
-    embeddingUrlOverride ?? data.profile.embedding_url,
+    embeddingUrlOverride ?? profile.embedding_url,
   );
 
   let llmCatalogProviders = $state<LlmCatalogProvider[]>([]);
@@ -174,7 +199,7 @@
   let llmModelOverride = $state<string | null>(null);
 
   const llmRerank = $derived(
-    data.profile.llm_rerank ?? {
+    profile.llm_rerank ?? {
       enabled: false,
       provider: "",
       api_url: "https://api.openai.com/v1/chat/completions",
@@ -267,29 +292,37 @@
     }
   }
 
-  const catalogQuality = $derived(
-    data.catalogQuality ?? {
-      statuses: [],
-      identifiers: { total: 0, with_isbn13: 0, with_catalog_match: 0 },
-      flags: {},
-      version: "",
-      audit: {
-        status: "idle" as const,
-        active: false,
-        mode: "incremental" as const,
-        last_mode: null,
-        batch_size: 50,
-        subbatch_size: 10,
-        remaining: 0,
-        progress: 0,
-        started_at: null,
-        completed_at: null,
-        job_id: null,
-        last_error: null,
-        can_retry: false,
-      },
-    },
-  );
+  $effect(() => {
+    if (activeView !== "settings" || data.backupStatus) return;
+    backupStatus = null;
+    const controller = new AbortController();
+    void fetch("/api/backups", { headers: profileHeaders, signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Backup status unavailable");
+        const status: BackupStatus = await response.json();
+        if (!controller.signal.aborted) backupStatus = status;
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) backupStatus = fallbackBackupStatus;
+      });
+    return () => controller.abort();
+  });
+
+  $effect(() => {
+    if (activeView !== "settings" || data.catalogQuality) return;
+    const controller = new AbortController();
+    void fetch("/api/candidates/quality", { headers: profileHeaders, signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) return;
+        const quality = normalizeCatalogQuality(await response.json());
+        if (!controller.signal.aborted) catalogQuality = quality;
+      })
+      .catch(() => {
+        // Settings remains usable if catalog status is temporarily unavailable.
+      });
+    return () => controller.abort();
+  });
+
   const catalogAudit = $derived(catalogQuality.audit);
   const catalogStatusCounts = $derived.by(() => {
     const counts: Record<string, number> = {};
@@ -321,16 +354,46 @@
 
   $effect(() => {
     if (typeof window === "undefined") return;
-    if (activeView !== "settings" || !catalogAudit.active) return;
-    const timer = window.setInterval(() => {
-      void invalidateAll();
+    if (!shouldPollCatalogAudit(activeView, catalogAudit)) return;
+    const expectedProfileId = data.user?.profile_id ?? "";
+    let cancelled = false;
+    let pollInFlight = false;
+    const controller = new AbortController();
+    const timer = window.setInterval(async () => {
+      if (cancelled || pollInFlight) return;
+      pollInFlight = true;
+      try {
+        const response = await fetch("/api/candidates/quality", {
+          headers: { "x-bookward-profile": expectedProfileId },
+          signal: controller.signal,
+        });
+        if (!response.ok || cancelled) return;
+        const payload = await response.json().catch(() => null);
+        if (cancelled || (data.user?.profile_id ?? "") !== expectedProfileId) {
+          return;
+        }
+        const nextQuality = normalizeCatalogQuality(payload);
+        const completed = didCatalogAuditComplete(true, nextQuality.audit);
+        catalogQuality = nextQuality;
+        if (completed) {
+          await onCatalogAuditCompleted();
+        }
+      } catch {
+        // Ignore transient poll errors; the next interval tick or manual retry can recover.
+      } finally {
+        pollInFlight = false;
+      }
     }, 4000);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      controller.abort();
+      window.clearInterval(timer);
+    };
   });
 
   let revokedApiTokenIds = $state(new Set<number>());
   const apiTokens = $derived(
-    data.profile.api_tokens.filter((token) => !revokedApiTokenIds.has(token.id)),
+    profile.api_tokens.filter((token) => !revokedApiTokenIds.has(token.id)),
   );
 
   let digestEnabledOverride = $state<boolean | null>(null);
@@ -356,7 +419,7 @@
   let digestSmtpPassword = $state("");
   let digestClearSmtpCredentials = $state(false);
 
-  const digestSettings = $derived(data.profile.digest);
+  const digestSettings = $derived(profile.digest);
   const digestEnabled = $derived(
     digestEnabledOverride ?? digestSettings.enabled,
   );
@@ -439,6 +502,17 @@
         embeddingBackendOverride = null;
         embeddingModelOverride = null;
         embeddingUrlOverride = null;
+      },
+    };
+  }
+
+  function optimisticLlmRerank() {
+    return {
+      commit: () => {
+        llmEnabledOverride = null;
+        llmProviderOverride = null;
+        llmApiUrlOverride = null;
+        llmModelOverride = null;
       },
     };
   }
@@ -598,29 +672,30 @@
 </section>
 <section class="grid min-w-0 gap-5 lg:grid-cols-2">
   <section class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2">
+    {#if backupStatus}
     <div class="mb-5 flex items-start gap-3">
       <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"><Database size={19} /></span>
       <div class="min-w-0 flex-1">
         <div class="flex flex-wrap items-center gap-3">
           <h2 class="text-lg font-semibold text-surface-950-50">Backup &amp; recovery</h2>
-          <span class={`badge ${data.backupStatus.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
-            {data.backupStatus.enabled ? `Every ${data.backupStatus.interval_hours} hours` : "Scheduled backups off"}
+          <span class={`badge ${backupStatus.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
+            {backupStatus.enabled ? `Every ${backupStatus.interval_hours} hours` : "Scheduled backups off"}
           </span>
         </div>
         <p class="mt-1 text-sm leading-6 text-surface-700-300">
-          Last successful backup: <strong class="font-medium text-surface-950-50">{formatBackupTime(data.backupStatus.last_success_at)}</strong>.
-          {#if data.backupStatus.enabled} Bookward keeps the latest {data.backupStatus.retention_count} snapshots in its private backup volume.{/if}
+          Last successful backup: <strong class="font-medium text-surface-950-50">{formatBackupTime(backupStatus.last_success_at)}</strong>.
+          {#if backupStatus.enabled} Bookward keeps the latest {backupStatus.retention_count} snapshots in its private backup volume.{/if}
         </p>
       </div>
     </div>
 
     <StatusRegion
-      message={data.backupStatus.last_error ?? ""}
+      message={backupStatus.last_error ?? ""}
       immediate
       paused={activeView !== "settings"}
     />
-    {#if data.backupStatus.last_error}
-      <p class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm">{data.backupStatus.last_error}</p>
+    {#if backupStatus.last_error}
+      <p class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm">{backupStatus.last_error}</p>
     {/if}
 
     <p class="mb-4 border-l-2 border-warning-500/50 preset-tonal-warning p-3 text-sm leading-6 text-surface-800-200">
@@ -631,21 +706,21 @@
       <div class="min-w-0">
         <div class="flex flex-wrap items-center gap-2">
           <span class="text-xs font-medium uppercase tracking-wider text-surface-600-400">Live database</span>
-          <span class={`badge text-xs ${data.backupStatus.auto_vacuum_mode === "incremental" ? "preset-tonal-success" : "preset-tonal-surface"}`}>
-            {data.backupStatus.auto_vacuum_mode === "incremental" ? "Incremental vacuum" : "Legacy layout"}
+          <span class={`badge text-xs ${backupStatus.auto_vacuum_mode === "incremental" ? "preset-tonal-success" : "preset-tonal-surface"}`}>
+            {backupStatus.auto_vacuum_mode === "incremental" ? "Incremental vacuum" : "Legacy layout"}
           </span>
         </div>
         <p class="mt-1 text-xl font-semibold text-surface-950-50">
-          {formatStorageSize(data.backupStatus.live_size_bytes ?? data.backupStatus.database_size_bytes)}
+          {formatStorageSize(backupStatus.live_size_bytes ?? backupStatus.database_size_bytes)}
         </p>
         <p class="mt-1 text-xs leading-5 text-surface-600-400">
-          {#if (data.backupStatus.reclaimable_bytes ?? 0) > 0}
-            {formatStorageSize(data.backupStatus.reclaimable_bytes)} reclaimable free pages
+          {#if (backupStatus.reclaimable_bytes ?? 0) > 0}
+            {formatStorageSize(backupStatus.reclaimable_bytes)} reclaimable free pages
           {:else}
             No uncompacted free pages
           {/if}
-          {#if data.backupStatus.backups.length}
-            · {formatStorageSize(data.backupStatus.backup_total_size_bytes)} across {data.backupStatus.backups.length} {data.backupStatus.backups.length === 1 ? "snapshot" : "snapshots"}
+          {#if backupStatus.backups.length}
+            · {formatStorageSize(backupStatus.backup_total_size_bytes)} across {backupStatus.backups.length} {backupStatus.backups.length === 1 ? "snapshot" : "snapshots"}
           {/if}
         </p>
       </div>
@@ -654,18 +729,18 @@
         <div>
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="text-xs font-medium uppercase tracking-wider text-surface-600-400">Evidence quota</span>
-            <span class={`badge text-xs ${data.backupStatus.evidence_status === "exceeded" ? "preset-tonal-error" : data.backupStatus.evidence_status === "warning" ? "preset-tonal-warning" : "preset-tonal-success"}`}>
-              {data.backupStatus.evidence_status === "exceeded"
+            <span class={`badge text-xs ${backupStatus.evidence_status === "exceeded" ? "preset-tonal-error" : backupStatus.evidence_status === "warning" ? "preset-tonal-warning" : "preset-tonal-success"}`}>
+              {backupStatus.evidence_status === "exceeded"
                 ? "Quota reached"
-                : data.backupStatus.evidence_status === "warning"
-                  ? data.backupStatus.evidence_rotation_enabled
+                : backupStatus.evidence_status === "warning"
+                  ? backupStatus.evidence_rotation_enabled
                     ? "Rotating soon"
                     : "Near quota"
                   : "Healthy"}
             </span>
           </div>
           <p class="mt-1 text-sm font-medium text-surface-950-50">
-            {formatStorageSize(data.backupStatus.evidence_used_bytes)} <span class="font-normal text-surface-600-400">of {formatStorageSize(data.backupStatus.evidence_quota_bytes ?? 512 * 1024 * 1024)}</span>
+            {formatStorageSize(backupStatus.evidence_used_bytes)} <span class="font-normal text-surface-600-400">of {formatStorageSize(backupStatus.evidence_quota_bytes ?? 512 * 1024 * 1024)}</span>
           </p>
           <div
             class="mt-2 h-2 w-full overflow-hidden bg-surface-200-800"
@@ -673,15 +748,15 @@
             aria-label="Replay evidence quota usage"
             aria-valuemin={0}
             aria-valuemax={100}
-            aria-valuenow={evidencePercent(data.backupStatus.evidence_used_bytes, data.backupStatus.evidence_quota_bytes)}
+            aria-valuenow={evidencePercent(backupStatus.evidence_used_bytes, backupStatus.evidence_quota_bytes)}
           >
             <div
-              class={`h-full transition-all ${data.backupStatus.evidence_status === "exceeded" ? "bg-error-500" : data.backupStatus.evidence_status === "warning" ? "bg-warning-500" : "bg-primary-500"}`}
-              style={`width: ${evidencePercent(data.backupStatus.evidence_used_bytes, data.backupStatus.evidence_quota_bytes)}%`}
+              class={`h-full transition-all ${backupStatus.evidence_status === "exceeded" ? "bg-error-500" : backupStatus.evidence_status === "warning" ? "bg-warning-500" : "bg-primary-500"}`}
+              style={`width: ${evidencePercent(backupStatus.evidence_used_bytes, backupStatus.evidence_quota_bytes)}%`}
             ></div>
           </div>
           <p class="mt-1 text-xs leading-5 text-surface-600-400">
-            {#if data.backupStatus.evidence_rotation_enabled}
+            {#if backupStatus.evidence_rotation_enabled}
               Auto-rotates oldest unattributed snapshots above 80% down to 65%.
             {:else}
               Opt-in rotation is off; new captures degrade cleanly at 100%.
@@ -690,9 +765,9 @@
         </div>
         <form method="POST" action="?/setEvidenceRotation" use:enhance={setPending("toggle-evidence-rotation")}>
           <ProfileField profileId={data.user?.profile_id} />
-          <input type="hidden" name="enabled" value={data.backupStatus.evidence_rotation_enabled ? "0" : "1"} />
+          <input type="hidden" name="enabled" value={backupStatus.evidence_rotation_enabled ? "0" : "1"} />
           <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={isPending("toggle-evidence-rotation")} aria-busy={isPending("toggle-evidence-rotation")}>
-            {data.backupStatus.evidence_rotation_enabled ? "Pause evidence rotation" : "Enable evidence rotation"}
+            {backupStatus.evidence_rotation_enabled ? "Pause evidence rotation" : "Enable evidence rotation"}
           </button>
         </form>
       </div>
@@ -701,12 +776,12 @@
         <div>
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="text-xs font-medium uppercase tracking-wider text-surface-600-400">Storage hygiene</span>
-            <span class={`badge text-xs ${data.backupStatus.retention_enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
-              {data.backupStatus.retention_enabled ? "Retention active" : "Retention off"}
+            <span class={`badge text-xs ${backupStatus.retention_enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
+              {backupStatus.retention_enabled ? "Retention active" : "Retention off"}
             </span>
           </div>
           <p class="mt-1 text-xs leading-5 text-surface-700-300">
-            Compact storage reclaims unused SQLite pages and truncates the write-ahead log without deleting stored history.{#if data.backupStatus.auto_vacuum_mode && data.backupStatus.auto_vacuum_mode !== "incremental"} Compacting once upgrades this database to incremental vacuum.{/if}
+            Compact storage reclaims unused SQLite pages and truncates the write-ahead log without deleting stored history.{#if backupStatus.auto_vacuum_mode && backupStatus.auto_vacuum_mode !== "incremental"} Compacting once upgrades this database to incremental vacuum.{/if}
           </p>
         </div>
         <div class="grid min-w-0 gap-2">
@@ -718,9 +793,9 @@
           </form>
           <form method="POST" action="?/setStorageRetention" use:enhance={setPending("toggle-retention")}>
             <ProfileField profileId={data.user?.profile_id} />
-            <input type="hidden" name="enabled" value={data.backupStatus.retention_enabled ? "0" : "1"} />
+            <input type="hidden" name="enabled" value={backupStatus.retention_enabled ? "0" : "1"} />
             <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={isPending("toggle-retention")} aria-busy={isPending("toggle-retention")}>
-              {data.backupStatus.retention_enabled ? "Pause automatic retention" : "Enable automatic retention"}
+              {backupStatus.retention_enabled ? "Pause automatic retention" : "Enable automatic retention"}
             </button>
           </form>
         </div>
@@ -737,8 +812,8 @@
         </form>
         <p class="mt-3 text-xs leading-5 text-surface-600-400">The snapshots and key recovery files are stored on the server and can be restored here.</p>
         <div class="mt-4 space-y-2">
-          {#if data.backupStatus.backups.length}
-            {#each data.backupStatus.backups as backup (backup.id)}
+          {#if backupStatus.backups.length}
+            {#each backupStatus.backups as backup (backup.id)}
               <div class="flex flex-wrap items-center justify-between gap-3 border-b border-surface-200-800 py-2 text-sm last:border-0">
                 <span class="min-w-0 text-surface-800-200">{formatBackupTime(backup.created_at)} <span class="text-surface-600-400">· {formatBackupSize(backup.size_bytes)}</span></span>
               </div>
@@ -752,11 +827,11 @@
       <div class="min-w-0 border border-surface-300-700/50 p-4">
         <h3 class="font-semibold text-surface-950-50">Restore a backup</h3>
         <p class="mt-1 text-sm leading-6 text-surface-700-300">Restoring replaces the current database. Bookward first creates a safety backup of the current state.</p>
-        {#if data.backupStatus.backups.length}
+        {#if backupStatus.backups.length}
           <form class="mt-4 space-y-3" method="POST" action="?/restoreBackup" use:enhance={setPending("restore-backup")}>
             <ProfileField profileId={data.user?.profile_id} />
             <label class="block min-w-0 text-sm font-medium text-surface-800-200">Backup<select class="select mt-2 w-full" name="backupId" required>
-              {#each data.backupStatus.backups as backup (backup.id)}
+              {#each backupStatus.backups as backup (backup.id)}
                 <option value={backup.id}>{formatBackupTime(backup.created_at)} · {formatBackupSize(backup.size_bytes)}</option>
               {/each}
             </select></label>
@@ -770,6 +845,11 @@
         {/if}
       </div>
     </div>
+    {:else}
+      <h2 class="text-lg font-semibold text-surface-950-50">Backup &amp; recovery</h2>
+      <StatusRegion message="Loading backup status…" immediate />
+      <p class="mt-2 text-sm text-surface-700-300">Loading backup status…</p>
+    {/if}
   </section>
   <form
     in:fly={{
@@ -803,15 +883,15 @@
       Pull recent reads from a public read-shelf feed. The saved
       link syncs automatically each night at 02:00 UTC.
     </p>
-    {#if data.profile.goodreads_rss_last_sync_at}
+    {#if profile.goodreads_rss_last_sync_at}
       <p class="mt-2 text-xs text-surface-600-400">
-        Last successful sync (UTC): {data.profile.goodreads_rss_last_sync_at}
+        Last successful sync (UTC): {profile.goodreads_rss_last_sync_at}
       </p>
     {/if}
-    {#if data.profile.goodreads_rss_last_status === "failed"}
+    {#if profile.goodreads_rss_last_status === "failed"}
       <p class="mt-3 border-l-2 border-error-500 preset-tonal-error p-3 text-sm leading-6" role="alert">
-        Goodreads RSS sync failed{#if data.profile.goodreads_rss_last_attempt_at} on <time datetime={data.profile.goodreads_rss_last_attempt_at}>{data.profile.goodreads_rss_last_attempt_at}</time> UTC{/if}.
-        {data.profile.goodreads_rss_last_error || "Try syncing the feed again."}
+        Goodreads RSS sync failed{#if profile.goodreads_rss_last_attempt_at} on <time datetime={profile.goodreads_rss_last_attempt_at}>{profile.goodreads_rss_last_attempt_at}</time> UTC{/if}.
+        {profile.goodreads_rss_last_error || "Try syncing the feed again."}
       </p>
     {/if}
     <label
@@ -820,7 +900,7 @@
         class="input mt-2"
         name="url"
         type="url"
-        value={data.profile.goodreads_url}
+        value={profile.goodreads_url}
         placeholder="https://www.goodreads.com/review/list_rss/…"
         required
       /></label
@@ -834,7 +914,7 @@
           class="animate-spin"
         />{:else}<RefreshCw size={16} />{/if} Save &amp; sync now</button
     >
-    {#if data.profile.goodreads_url}
+    {#if profile.goodreads_url}
       <button
         class="btn btn-reflow mt-2 min-h-10 w-full preset-tonal-surface"
         type="submit"
@@ -1052,7 +1132,7 @@
           class="input mt-2"
           name="apiKey"
           type="password"
-          placeholder={data.profile.embedding_api_key_set
+          placeholder={profile.embedding_api_key_set
             ? "Already configured"
             : "Optional"}
         /></label
@@ -1129,8 +1209,8 @@
         </h2>
       </div>
       <span
-        class={`badge shrink-0 ${data.profile.google_books_api_key_set ? "preset-tonal-success" : "preset-tonal-surface"}`}
-        >{data.profile.google_books_api_key_set
+        class={`badge shrink-0 ${profile.google_books_api_key_set ? "preset-tonal-success" : "preset-tonal-surface"}`}
+        >{profile.google_books_api_key_set
           ? "Configured"
           : "Optional"}</span
       >
@@ -1157,12 +1237,12 @@
           class="input mt-2"
           name="apiKey"
           type="password"
-          placeholder={data.profile.google_books_api_key_set
+          placeholder={profile.google_books_api_key_set
             ? "Already configured · leave blank to keep"
             : "AIza…"}
         /></label
       >
-      {#if data.profile.google_books_api_key_set}
+      {#if profile.google_books_api_key_set}
         <label
           class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"
           ><input class="checkbox size-6 shrink-0" type="checkbox" name="clear" />
@@ -1493,7 +1573,7 @@
       class="mt-4 space-y-4"
       method="POST"
       action="?/configureLlmRerank"
-      use:enhance={setPending("llm-rerank")}
+      use:enhance={setPending("llm-rerank", optimisticLlmRerank)}
     >
       <ProfileField profileId={data.user?.profile_id} />
       <input type="hidden" name="provider" value={llmProvider} />
@@ -1648,7 +1728,7 @@
                 <span class="badge preset-tonal-error">Revoked</span>
               {:else}
                 <details>
-                  <summary class="btn btn-sm btn-reflow min-h-9 cursor-pointer preset-tonal-error" aria-label={`Revoke API token ${token.name}`}><Trash2 size={14} /> Revoke</summary>
+                  <summary class="btn btn-sm btn-reflow min-h-9 cursor-pointer preset-tonal-error" aria-label={`Revoke API token ${token.name}`}><Trash size={14} /> Revoke</summary>
                   <form method="POST" action="?/revokeApiToken" use:enhance={setPending(`revoke-api-token-${token.id}`, optimisticRevokeToken)} class="mt-2 grid max-w-xs justify-items-start gap-2">
                     <ProfileField profileId={data.user?.profile_id} />
                     <input type="hidden" name="id" value={token.id} />

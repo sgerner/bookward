@@ -68,6 +68,7 @@ type SharedRatingSession = {
     getProfileHeaders: () => Record<string, string>;
     announceSuccess: (message: string) => void;
     announceError: (message: string) => void;
+    onItemRated?: (id: number, rating: number | null) => void;
   }) => void;
   subscribeState: (listener: RatingListener) => () => void;
   subscribeItemRating: (listener: ItemRatingListener) => () => void;
@@ -83,7 +84,12 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
   let overrides: Record<number, number | null> = {};
   let pendingIds = new Set<number>();
   let previousHistoryRef: unknown = null;
-  let handlers = {
+  let handlers: {
+    getProfileHeaders: () => Record<string, string>;
+    announceSuccess: (message: string) => void;
+    announceError: (message: string) => void;
+    onItemRated?: (id: number, rating: number | null) => void;
+  } = {
     getProfileHeaders: () => ({} as Record<string, string>),
     announceSuccess: (_message: string) => {},
     announceError: (_message: string) => {},
@@ -128,6 +134,7 @@ export function getSharedRatingSession(sessionKey: object): SharedRatingSession 
       }
     },
     onItemRatingChange: (id, rating) => {
+      handlers.onItemRated?.(id, rating);
       for (const listener of itemListeners) {
         listener(id, rating);
       }

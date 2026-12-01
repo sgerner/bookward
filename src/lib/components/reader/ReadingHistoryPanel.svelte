@@ -145,6 +145,7 @@
     profileHeaders,
     announceActionSuccess,
     announceActionError,
+    onHistoryItemRated,
   }: {
     cacheKey: object;
     sessionKey: object;
@@ -158,6 +159,7 @@
     profileHeaders: Record<string, string>;
     announceActionSuccess: (message: string) => void;
     announceActionError: (message: string) => void;
+    onHistoryItemRated?: (id: number, rating: number | null) => void;
   } = $props();
 
   const initialCache = untrack(() =>
@@ -209,6 +211,7 @@
       getProfileHeaders: () => profileHeaders,
       announceSuccess: announceActionSuccess,
       announceError: announceActionError,
+      onItemRated: onHistoryItemRated,
     });
   });
 

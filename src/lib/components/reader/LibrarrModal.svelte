@@ -1,11 +1,10 @@
 <script lang="ts">
-  import { invalidateAll } from "$app/navigation";
   import { onDestroy, untrack } from "svelte";
   import { fade, fly } from "svelte/transition";
   import {
     BookOpen,
     Check,
-    CircleHelp,
+    CircleQuestionMark,
     Library,
     RefreshCw,
     Search,
@@ -37,6 +36,7 @@
     getRunId,
     recordBookEvent,
     announceActionSuccess,
+    onBookImported,
     motionDuration,
     motionDelay,
     onClose,
@@ -54,6 +54,7 @@
       metadata?: Record<string, unknown>,
     ) => void;
     announceActionSuccess: (message: string) => void;
+    onBookImported?: (candidate?: { id?: unknown; status?: unknown }) => void;
     motionDuration: (duration: number) => number;
     motionDelay: (index: number, step?: number) => number;
     onClose: () => void;
@@ -326,17 +327,18 @@
         ),
       });
       const payload = (await response.json().catch(() => ({}))) as {
+        candidate?: { id?: unknown; status?: unknown };
         message?: string;
         detail?: string;
       };
       if (!response.ok)
         throw new Error(payloadErrorMessage(payload, "Librarr could not add that book."));
+      onBookImported?.(payload.candidate);
       if (book) recordBookEvent(book.id, "librarr_import", { result_index: index });
       librarrSearchMessage = `${resultTitle(result)} added to Librarr.`;
       if (closeAfter) {
         announceActionSuccess(`${resultTitle(result)} added to Librarr.`);
         closeModal();
-        await invalidateAll();
       }
       return true;
     } catch (error) {
@@ -376,13 +378,11 @@
         ? `${added} high-confidence match${added === 1 ? "" : "es"} added.`
         : "No high-confidence matches were added.";
       librarrSearchError = `${failed} match${failed === 1 ? "" : "es"} could not be added. Review the remaining results and try again.`;
-      if (added) await invalidateAll();
     } else if (added) {
       announceActionSuccess(
         `${added} high-confidence match${added === 1 ? "" : "es"} added to Librarr.`,
       );
       closeModal();
-      await invalidateAll();
     }
   }
 
@@ -504,7 +504,7 @@
           role="alert"
         >
           <div class="flex min-w-0 flex-1 items-start gap-2">
-            <CircleHelp size={16} class="mt-0.5 shrink-0" />
+            <CircleQuestionMark size={16} class="mt-0.5 shrink-0" />
             <span>{librarrSearchError}</span>
           </div>
           {#if canRetryLibrarrSearch(librarrSearchState, librarrQuery)}

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { applyAction, deserialize, enhance, type SubmitFunction } from "$app/forms";
+  import { fallbackBackupStatus } from "#lib/backup-status.js";
   import { invalidateAll, pushState } from "$app/navigation";
   import { page } from "$app/state";
   import { onMount, tick, untrack } from "svelte";
@@ -12,17 +13,17 @@
     Bookmark,
     Check,
     ChevronDown,
-    Clock,
-    CircleHelp,
+    CircleQuestionMark,
     CircleUserRound,
+    Clock,
     Compass,
     EllipsisVertical,
     ExternalLink,
-    History,
     KeyRound,
     Library,
     Link2,
     RefreshCw,
+    RotateCcwClock,
     Search,
     Settings2,
     Sparkles,
@@ -42,8 +43,14 @@
   import type { ApiTokenCopyStatus } from "#lib/api-token-clipboard.js";
   import { actionResultMessage } from "#lib/action-result-message.js";
   import {
+    EMPTY_CATALOG_QUALITY,
+    type CatalogQuality,
+  } from "#lib/catalog-quality.js";
+  import {
     createLogoutSubmit,
     createMarkReadSubmit,
+    createPendingActionSubmit,
+    createUndoDecisionSubmit,
   } from "#lib/reader-form-actions.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import { payloadErrorMessage } from "#lib/client-errors.js";
@@ -64,21 +71,32 @@
   import { createTelemetryClient } from "#lib/telemetry.js";
   import {
     appendPagedBooks,
+    applyBookStatusDeltas,
+    applyReadHistoryDelta,
+    applySourceEnabledToBookSlices,
     createUrlNavigationController,
     readUrlViewState,
-    reconcileBookMutation,
     reconcilePagedBooks,
     runPagedRecommendationsRequest,
+    shouldReloadForSourceToggle,
+    type BookStatusDelta,
     type DecisionFilter,
+    type ReadHistoryDelta,
     type RecommendationsStatus,
     type View,
   } from "#lib/page-state.js";
   import bookwardMark from "#lib/assets/bookward-mark.svg";
   import type {
+    ActionDeltaPayload,
+    ActionResponseData,
     FormState,
     MediaType,
     OptimisticChange,
     OptimisticFactory,
+    PageBackupStatus,
+    PageHistoryItem,
+    PageProfile,
+    PageSource,
   } from "#lib/components/reader/types.js";
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
@@ -96,6 +114,22 @@
 
   let { data, form } = $props();
   type PageBook = (typeof data.books)[number];
+  let workspaceBooks = $state<PageBook[]>(untrack(() => data.books));
+  let workspaceDecisions = $state<PageBook[]>(untrack(() => data.decisions));
+  let workspaceDigestBooks = $state<PageBook[] | undefined>(
+    untrack(() => data.digestReview.books),
+  );
+  let detachedBooks = $state(new Map<number, PageBook>());
+  let workspaceHistory = $state<PageHistoryItem[]>(untrack(() => data.history));
+  let workspaceReadCount = $state<number>(untrack(() => data.readCount));
+  let workspaceSources = $state<PageSource[]>(untrack(() => data.sources));
+  let workspaceProfile = $state<PageProfile>(untrack(() => data.profile));
+  let workspaceBackupStatus = $state<PageBackupStatus | null>(
+    untrack(() => data.backupStatus),
+  );
+  let workspaceCatalogQuality = $state<CatalogQuality>(
+    untrack(() => data.catalogQuality ?? EMPTY_CATALOG_QUALITY),
+  );
   const initialUrlState = untrack(() =>
     readUrlViewState(
       page.shallow?.url ?? page.url,
@@ -229,7 +263,7 @@
   let discoverVisibleCount = $state(DISCOVER_PAGE_SIZE);
   let additionalDiscoverBooks = $state<PageBook[]>([]);
   let unfilteredDiscoverOffset = $state(
-    untrack(() => data.books.filter((book) => book.status === "recommended").length),
+    untrack(() => workspaceBooks.filter((book) => book.status === "recommended").length),
   );
   let unfilteredDiscoverHasMore = $state(
     untrack(() => Boolean(data.recommendations_has_more)),
@@ -242,7 +276,7 @@
   let discoverFilterAbortController: AbortController | null = null;
   let discoverFilterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let additionalDecisionBooks = $state<PageBook[]>([]);
-  let unfilteredDecisionOffset = $state(untrack(() => data.decisions.length));
+  let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
   let queriedDecisionBooks = $state<PageBook[]>([]);
   let queriedDecisionOffset = $state(0);
   let queriedDecisionsHasMore = $state(false);
@@ -272,6 +306,21 @@
   let previousDataDecisions: PageBook[] | null = untrack(() => data.decisions);
   let previousDataDecisionsHasMore: boolean | null = untrack(() =>
     Boolean(data.decisions_has_more),
+  );
+  let previousDataDigestBooks: PageBook[] | undefined = untrack(
+    () => data.digestReview.books,
+  );
+  let previousDataHistory: PageHistoryItem[] | null = untrack(
+    () => data.history,
+  );
+  let previousDataReadCount: number | null = untrack(() => data.readCount);
+  let previousDataSources: PageSource[] | null = untrack(() => data.sources);
+  let previousDataProfile: PageProfile | null = untrack(() => data.profile);
+  let previousDataBackupStatus: PageBackupStatus | null = untrack(
+    () => data.backupStatus,
+  );
+  let previousDataCatalogQuality: CatalogQuality | null | undefined = untrack(
+    () => data.catalogQuality,
   );
   let previousProfileId: string | undefined = untrack(
     () => data.user?.profile_id,
@@ -328,7 +377,7 @@
       id: "decisions",
       label: "History",
       shortLabel: "History",
-      icon: History,
+      icon: RotateCcwClock,
     },
     { id: "sources", label: "Sources", shortLabel: "Sources", icon: Link2 },
     {
@@ -402,7 +451,7 @@
     if (sourceEnabledOverrides[book.source_id] !== undefined) {
       return sourceEnabledOverrides[book.source_id];
     }
-    const matchedSource = data.sources.find((source) => source.id === book.source_id);
+    const matchedSource = workspaceSources.find((source) => source.id === book.source_id);
     if (matchedSource) return sourceEnabled(matchedSource);
     return book.source_enabled !== false;
   }
@@ -412,7 +461,7 @@
       (!book.quality_status || book.quality_status === "accepted")
     );
   }
-  const digestSettings = $derived(data.profile.digest);
+  const digestSettings = $derived(workspaceProfile.digest);
   const digestVisible = $derived(
     digestMode &&
       (!(page.shallow?.url ?? page.url).searchParams.has("digest_period") ||
@@ -424,13 +473,14 @@
   const allBooks = $derived.by(() => {
     const byId = new Map<number, PageBook>();
     for (const book of [
-      ...data.books,
-      ...(data.digestReview.books ?? []),
-      ...data.decisions,
+      ...workspaceBooks,
+      ...(workspaceDigestBooks ?? []),
+      ...workspaceDecisions,
       ...additionalDiscoverBooks,
       ...filteredDiscoverBooks,
       ...additionalDecisionBooks,
       ...queriedDecisionBooks,
+      ...detachedBooks.values(),
     ]) {
       if (!byId.has(book.id)) {
         byId.set(book.id, withStatusOverride(book));
@@ -439,8 +489,8 @@
     return [...byId.values()];
   });
   const activeDigestReviewBooks = $derived.by(() => {
-    if (Array.isArray(data.digestReview.books)) {
-      return data.digestReview.books
+    if (Array.isArray(workspaceDigestBooks)) {
+      return workspaceDigestBooks
         .map(withStatusOverride)
         .filter((book) => book.status === "recommended");
     }
@@ -451,7 +501,7 @@
   const unfilteredDiscoverBooks = $derived.by(() => {
     const seen = new Set<number>();
     const items: PageBook[] = [];
-    for (const raw of [...data.books, ...additionalDiscoverBooks]) {
+    for (const raw of [...workspaceBooks, ...additionalDiscoverBooks]) {
       if (seen.has(raw.id)) continue;
       seen.add(raw.id);
       const book = withStatusOverride(raw);
@@ -529,7 +579,7 @@
   );
   const unfilteredDecisionBooks = $derived.by(() => {
     const decisionIdSet = new Set(
-      [...data.decisions, ...additionalDecisionBooks].map((book) => book.id),
+      [...workspaceDecisions, ...additionalDecisionBooks].map((book) => book.id),
     );
     const optimisticNewDecisions = allBooks.filter(
       (book) =>
@@ -538,7 +588,7 @@
     );
     const seen = new Set<number>(optimisticNewDecisions.map((book) => book.id));
     const ordered = [...optimisticNewDecisions];
-    for (const raw of [...data.decisions, ...additionalDecisionBooks]) {
+    for (const raw of [...workspaceDecisions, ...additionalDecisionBooks]) {
       if (seen.has(raw.id)) continue;
       seen.add(raw.id);
       const book = withStatusOverride(raw);
@@ -591,7 +641,7 @@
       ? []
       : mergeGenres(
           data.decision_genres ?? [],
-          ...data.decisions.map((book) => book.genres),
+          ...workspaceDecisions.map((book) => book.genres),
           ...additionalDecisionBooks.map((book) => book.genres),
           ...queriedDecisionBooks.map((book) => book.genres),
         ),
@@ -622,14 +672,14 @@
     return sharedRunId;
   });
   const defaultSourceEnabled = $derived(
-    defaultSourceEnabledOverride ?? Boolean(data.profile.default_source_enabled),
+    defaultSourceEnabledOverride ?? Boolean(workspaceProfile.default_source_enabled),
   );
-  const librarrUrl = $derived(librarrUrlOverride ?? data.profile.librar_url);
+  const librarrUrl = $derived(librarrUrlOverride ?? workspaceProfile.librar_url);
   const librarrConnected = $derived(
-    librarrConnectedOverride ?? Boolean(data.profile.librar_connected),
+    librarrConnectedOverride ?? Boolean(workspaceProfile.librar_connected),
   );
   const configuredLibrarrMediaType = $derived(
-    librarrMediaTypeOverride ?? data.profile.librarr_media_type,
+    librarrMediaTypeOverride ?? workspaceProfile.librarr_media_type,
   );
   const hasMoreDiscoverBooks = $derived(
     activeView === "discover" &&
@@ -637,7 +687,7 @@
         effectiveDiscoverHasMore),
   );
   const activeSourceCount = $derived(
-    data.sources.filter(sourceEnabled).length + (defaultSourceEnabled ? 1 : 0),
+    workspaceSources.filter(sourceEnabled).length + (defaultSourceEnabled ? 1 : 0),
   );
   const formState = $derived((form ?? null) as FormState);
   const formIsError = $derived(Boolean(transientNotice?.error));
@@ -658,7 +708,8 @@
     decisionQueryAbortController?.abort();
     decisionQueryAbortController = null;
     additionalDiscoverBooks = [];
-    unfilteredDiscoverOffset = data.books.filter(
+    detachedBooks = new Map();
+    unfilteredDiscoverOffset = workspaceBooks.filter(
       (book) => book.status === "recommended",
     ).length;
     unfilteredDiscoverHasMore = Boolean(data.recommendations_has_more);
@@ -671,7 +722,7 @@
     discoverLoadError = "";
     discoverVisibleCount = DISCOVER_PAGE_SIZE;
     additionalDecisionBooks = [];
-    unfilteredDecisionOffset = data.decisions.length;
+    unfilteredDecisionOffset = workspaceDecisions.length;
     queriedDecisionBooks = [];
     queriedDecisionOffset = 0;
     queriedDecisionsHasMore = false;
@@ -1006,104 +1057,282 @@
     });
   }
 
-  function submitUndoDecision(key: string): SubmitFunction {
-    return ({ formData, submitter }) => {
-      const restoredIds = [
-        ...new Set(
-          formData
-            .getAll("id")
-            .map((value) => Number(value))
-            .filter((id) => Number.isInteger(id)),
-        ),
-      ];
-      const preUndoSnapshot =
-        restoredIds
-          .map((id) => captureCardFocusSnapshot(undefined, id))
-          .find((item): item is CardFocusSnapshot => item !== null) ?? null;
-      withPending(key, true);
-      let change: OptimisticChange | void;
-      try {
-        change = optimisticUndoDecision(formData);
-      } catch {
-        change = undefined;
+  function commitBookStatusDeltas(
+    updates: readonly BookStatusDelta[],
+    fallbackSnapshots?: ReadonlyMap<number, PageBook>,
+  ) {
+    if (!updates.length) return;
+    const snapshots = new Map<number, PageBook>();
+    for (const [id, snap] of undoBookSnapshots.entries()) {
+      snapshots.set(id, snap.book);
+    }
+    if (fallbackSnapshots) {
+      for (const [id, book] of fallbackSnapshots.entries()) {
+        if (!snapshots.has(id)) snapshots.set(id, book);
       }
-      let optimisticFocusTarget: HTMLElement | null = null;
-      void tick().then(() => {
-        if (!isFocusLost()) return;
-        const target = resolveFocusTarget(
-          resolveUndoFocusTargets(restoredIds, preUndoSnapshot),
-        );
-        if (target) {
-          optimisticFocusTarget = target;
-          target.focus({ preventScroll: true });
-        }
-      });
-      return async ({ update, result }) => {
-        const succeeded = result.type === "success" || result.type === "redirect";
-        let failed = !succeeded;
-        const rollback = () => {
-          try {
-            change?.rollback?.();
-          } catch {
-            // A rollback must never obscure the action result.
-          }
-        };
-        try {
-          if (!succeeded) {
-            rollback();
-          }
-          if (result.type === "error") {
-            announceActionError(actionResultMessage(result));
-            return;
-          }
-          if (succeeded) {
-            notifications.clearUndoKey(key);
-          }
-          await update({ navigate: false });
-          if (succeeded) change?.commit?.();
-        } catch (error) {
-          failed = true;
-          rollback();
-          announceActionError(
-            error instanceof Error
-              ? error.message
-              : "The request could not be completed. Your change was reverted.",
-          );
-        } finally {
-          withPending(key, false);
-          await tick();
-          if (failed) {
-            if (
-              isFocusLost() ||
-              (optimisticFocusTarget !== null &&
-                typeof document !== "undefined" &&
-                document.activeElement === optimisticFocusTarget)
-            ) {
-              resolveFocusTarget([
-                submitter,
-                `[data-undo-button="${key}"]`,
-                "[data-view-heading]",
-              ])?.focus({ preventScroll: true });
-            }
-          } else if (isFocusLost()) {
-            resolveFocusTarget(
-              resolveUndoFocusTargets(restoredIds, preUndoSnapshot),
-            )?.focus({ preventScroll: true });
-          }
-        }
+    }
+    const applied = applyBookStatusDeltas(
+      {
+        serverBooks: workspaceBooks,
+        serverDecisions: workspaceDecisions,
+        digestReviewBooks: workspaceDigestBooks ?? [],
+        additionalDiscoverBooks,
+        additionalDecisionBooks,
+        filteredDiscoverBooks,
+        queriedDecisionBooks,
+        detachedBooks,
+      },
+      updates,
+      {
+        fallbackSnapshots: snapshots,
+        queriedDecisionApiStatus: activeDecisionApiStatus,
+        hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
+      },
+    );
+    workspaceBooks = applied.serverBooks;
+    workspaceDecisions = applied.serverDecisions;
+    if (Array.isArray(workspaceDigestBooks)) {
+      workspaceDigestBooks = applied.digestReviewBooks;
+    }
+    additionalDiscoverBooks = applied.additionalDiscoverBooks;
+    additionalDecisionBooks = applied.additionalDecisionBooks;
+    filteredDiscoverBooks = applied.filteredDiscoverBooks;
+    queriedDecisionBooks = applied.queriedDecisionBooks;
+    detachedBooks = applied.detachedBooks;
+    unfilteredDiscoverOffset = applied.unfilteredDiscoverOffset;
+    unfilteredDecisionOffset = applied.unfilteredDecisionOffset;
+    if (filteredDiscoverLoadedKey !== "") {
+      filteredDiscoverOffset = applied.filteredDiscoverOffset;
+    }
+    if (queriedDecisionLoadedKey !== "") {
+      queriedDecisionOffset = applied.queriedDecisionOffset;
+    }
+    const cleanedOverrides = { ...bookStatusOverrides };
+    let overridesChanged = false;
+    for (const item of updates) {
+      if (item.id in cleanedOverrides) {
+        delete cleanedOverrides[item.id];
+        overridesChanged = true;
+      }
+    }
+    if (overridesChanged) {
+      bookStatusOverrides = cleanedOverrides;
+    }
+  }
+
+  function applyActionDelta(
+    delta: ActionDeltaPayload | undefined,
+    fallbackSnapshots?: ReadonlyMap<number, PageBook>,
+  ) {
+    if (!delta) return;
+    if (delta.read) {
+      const candidateId = delta.read.candidate_id;
+      const knownBook =
+        (candidateId !== undefined
+          ? fallbackSnapshots?.get(candidateId) ??
+            allBooks.find((item) => item.id === candidateId)
+          : undefined) ?? markReadBook;
+      const resolvedRead: ReadHistoryDelta = {
+        ...delta.read,
+        title: delta.read.title || knownBook?.title || "",
+        author: delta.read.author || knownBook?.author || "",
       };
+      if (resolvedRead.title) {
+        const appliedRead = applyReadHistoryDelta({
+          history: workspaceHistory,
+          readCount: workspaceReadCount,
+          delta: resolvedRead,
+        });
+        workspaceHistory = appliedRead.history;
+        workspaceReadCount = appliedRead.readCount;
+      }
+    }
+    if (delta.books?.length) {
+      commitBookStatusDeltas(delta.books, fallbackSnapshots);
+    }
+    if (delta.sourceUpsert && !delta.sourceUpsert.is_default) {
+      const upserted = delta.sourceUpsert;
+      const exists = workspaceSources.some((source) => source.id === upserted.id);
+      workspaceSources = exists
+        ? workspaceSources.map((source) =>
+            source.id === upserted.id ? upserted : source,
+          )
+        : [...workspaceSources, upserted];
+    }
+    if (delta.sourcePatch) {
+      const patch = delta.sourcePatch;
+      workspaceSources = workspaceSources.map((source) =>
+        source.id === patch.id
+          ? {
+              ...source,
+              ...patch,
+              ...(typeof patch.name === "string" ? { label: patch.name } : {}),
+            }
+          : source,
+      );
+    }
+    if (delta.sourceToggle) {
+      const updatedSlices = applySourceEnabledToBookSlices(
+        {
+          serverBooks: workspaceBooks,
+          serverDecisions: workspaceDecisions,
+          digestReviewBooks: workspaceDigestBooks ?? [],
+          additionalDiscoverBooks,
+          additionalDecisionBooks,
+          filteredDiscoverBooks,
+          queriedDecisionBooks,
+          detachedBooks,
+        },
+        {
+          id: delta.sourceToggle.id,
+          enabled: Boolean(delta.sourceToggle.enabled),
+          isDefault: delta.sourceToggle.isDefault,
+        },
+      );
+      workspaceBooks = updatedSlices.serverBooks;
+      workspaceDecisions = updatedSlices.serverDecisions;
+      if (Array.isArray(workspaceDigestBooks)) {
+        workspaceDigestBooks = updatedSlices.digestReviewBooks;
+      }
+      additionalDiscoverBooks = updatedSlices.additionalDiscoverBooks;
+      additionalDecisionBooks = updatedSlices.additionalDecisionBooks;
+      filteredDiscoverBooks = updatedSlices.filteredDiscoverBooks;
+      queriedDecisionBooks = updatedSlices.queriedDecisionBooks;
+      detachedBooks = updatedSlices.detachedBooks;
+    }
+    if (delta.profile) {
+      workspaceProfile = {
+        ...workspaceProfile,
+        ...delta.profile,
+      };
+    }
+    if (delta.apiTokenAdded) {
+      const added = delta.apiTokenAdded;
+      workspaceProfile = {
+        ...workspaceProfile,
+        api_tokens: [
+          added,
+          ...workspaceProfile.api_tokens.filter((token) => token.id !== added.id),
+        ],
+      };
+    }
+    if (
+      typeof delta.apiTokenRevokedId === "number" &&
+      !Array.isArray(delta.profile?.api_tokens)
+    ) {
+      workspaceProfile = {
+        ...workspaceProfile,
+        api_tokens: workspaceProfile.api_tokens.filter(
+          (token) => token.id !== delta.apiTokenRevokedId,
+        ),
+      };
+    }
+    if (delta.backupStatus) {
+      workspaceBackupStatus = {
+        ...(workspaceBackupStatus ?? fallbackBackupStatus),
+        ...delta.backupStatus,
+      };
+    }
+    if (delta.catalogQuality) {
+      workspaceCatalogQuality = delta.catalogQuality;
+    } else if (delta.catalogAuditPatch) {
+      workspaceCatalogQuality = {
+        ...workspaceCatalogQuality,
+        audit: {
+          ...workspaceCatalogQuality.audit,
+          ...delta.catalogAuditPatch,
+        },
+      };
+    }
+  }
+
+  function submitUndoDecision(key: string): SubmitFunction {
+    type UndoFocusState = {
+      restoredIds: number[];
+      preUndoSnapshot: CardFocusSnapshot | null;
+      optimisticFocusTarget: HTMLElement | null;
     };
+    return createUndoDecisionSubmit<ActionResponseData, UndoFocusState>({
+      key,
+      setPending: withPending,
+      startOptimistic: optimisticUndoDecision,
+      clearUndoKey: (undoKey) => notifications.clearUndoKey(undoKey),
+      announceError: announceActionError,
+      onBeforeOptimistic: ({ formData }) => {
+        const restoredIds = [
+          ...new Set(
+            formData
+              .getAll("id")
+              .map((value) => Number(value))
+              .filter((id) => Number.isInteger(id)),
+          ),
+        ];
+        const preUndoSnapshot =
+          restoredIds
+            .map((id) => captureCardFocusSnapshot(undefined, id))
+            .find((item): item is CardFocusSnapshot => item !== null) ?? null;
+        return {
+          restoredIds,
+          preUndoSnapshot,
+          optimisticFocusTarget: null,
+        };
+      },
+      onAfterOptimistic: (state) => {
+        void tick().then(() => {
+          if (!isFocusLost()) return;
+          const target = resolveFocusTarget(
+            resolveUndoFocusTargets(state.restoredIds, state.preUndoSnapshot),
+          );
+          if (target) {
+            state.optimisticFocusTarget = target;
+            target.focus({ preventScroll: true });
+          }
+        });
+      },
+      onSuccess: (responseData) => {
+        applyActionDelta(responseData?.delta);
+      },
+      onFinally: async ({ failed, submitter, state }) => {
+        await tick();
+        if (failed) {
+          if (
+            isFocusLost() ||
+            (state.optimisticFocusTarget !== null &&
+              typeof document !== "undefined" &&
+              document.activeElement === state.optimisticFocusTarget)
+          ) {
+            resolveFocusTarget([
+              submitter,
+              `[data-undo-button="${key}"]`,
+              "[data-view-heading]",
+            ])?.focus({ preventScroll: true });
+          }
+        } else if (isFocusLost()) {
+          resolveFocusTarget(
+            resolveUndoFocusTargets(state.restoredIds, state.preUndoSnapshot),
+          )?.focus({ preventScroll: true });
+        }
+      },
+    });
   }
 
   function submitMarkRead(bookId: number): SubmitFunction {
-    return createMarkReadSubmit({
+    const fallbackBook =
+      markReadBook?.id === bookId
+        ? { ...markReadBook }
+        : allBooks.find((item) => item.id === bookId);
+    const fallbackMap = fallbackBook
+      ? new Map<number, PageBook>([[bookId, fallbackBook]])
+      : undefined;
+    return createMarkReadSubmit<ActionResponseData>({
       bookId,
       setError: (message) => {
         markReadError = message;
       },
       setPending: withPending,
       startOptimistic: optimisticShortlistRead,
-      onSuccess: () => {
+      onSuccess: (responseData) => {
+        applyActionDelta(responseData?.delta, fallbackMap);
         resetReadingHistory();
         notifications.clearUndoForBook(bookId);
       },
@@ -1122,122 +1351,110 @@
     key: string,
     optimistic?: OptimisticFactory,
   ): SubmitFunction {
-    return ({ formData, submitter }) => {
-      if (submitter instanceof HTMLButtonElement && submitter.name && !formData.has(submitter.name)) {
-        formData.set(submitter.name, submitter.value);
-      }
-      const triageKeyMatch = TRIAGE_KEY_PATTERN.exec(key);
-      const isBulkTriage = key === "shortlist-bulk";
-      const keyAction = triageKeyMatch?.[1] ?? (isBulkTriage ? "save" : null);
-      const keyBookId = triageKeyMatch ? Number(triageKeyMatch[2]) : null;
-      const cardSnapshot =
-        triageKeyMatch || isBulkTriage || submitter?.closest?.("[data-book-card]")
-          ? (() => {
-              const captured = captureCardFocusSnapshot(submitter, keyBookId);
-              return {
-                bookId: captured?.bookId ?? keyBookId,
-                cardIndex: captured?.cardIndex ?? 0,
-                action: captured?.action ?? keyAction,
-              };
-            })()
-          : null;
-      withPending(key, true);
-      let change: OptimisticChange | void;
-      try {
-        change = optimistic?.(formData);
-      } catch {
-        change = undefined;
-      }
-      let optimisticFocusTarget: HTMLElement | null = null;
-      if (cardSnapshot) {
+    type PendingFocusState = {
+      cardSnapshot: CardFocusSnapshot | null;
+      optimisticFocusTarget: HTMLElement | null;
+    };
+    return createPendingActionSubmit<ActionResponseData, PendingFocusState>({
+      key,
+      setPending: withPending,
+      startOptimistic: optimistic,
+      announceError: announceActionError,
+      onBeforeOptimistic: ({ submitter }) => {
+        const triageKeyMatch = TRIAGE_KEY_PATTERN.exec(key);
+        const isBulkTriage = key === "shortlist-bulk";
+        const keyAction = triageKeyMatch?.[1] ?? (isBulkTriage ? "save" : null);
+        const keyBookId = triageKeyMatch ? Number(triageKeyMatch[2]) : null;
+        const cardSnapshot =
+          triageKeyMatch || isBulkTriage || submitter?.closest?.("[data-book-card]")
+            ? (() => {
+                const captured = captureCardFocusSnapshot(submitter, keyBookId);
+                return {
+                  bookId: captured?.bookId ?? keyBookId,
+                  cardIndex: captured?.cardIndex ?? 0,
+                  action: captured?.action ?? keyAction,
+                };
+              })()
+            : null;
+        return {
+          cardSnapshot,
+          optimisticFocusTarget: null,
+        };
+      },
+      onAfterOptimistic: (state) => {
+        const snapshot = state.cardSnapshot;
+        if (!snapshot) return;
         void tick().then(() => {
           if (!isFocusLost()) return;
-          const target = resolveFocusTarget(resolveCardHandoffTargets(cardSnapshot));
+          const target = resolveFocusTarget(resolveCardHandoffTargets(snapshot));
           if (target) {
-            optimisticFocusTarget = target;
+            state.optimisticFocusTarget = target;
             target.focus({ preventScroll: true });
           }
         });
-      }
-      return async ({ update, result }) => {
-        const succeeded = result.type === "success" || result.type === "redirect";
-        let failed = !succeeded;
-        const rollback = () => {
-          try {
-            change?.rollback?.();
-          } catch {
-            // A rollback must never obscure the action result.
-          }
-        };
-        try {
-          if (!succeeded) {
-            rollback();
-          }
-          if (result.type === "error") {
-            announceActionError(actionResultMessage(result));
-            return;
-          }
-          await update({ navigate: false });
-          if (succeeded && key === "sync") {
-            resetClientPagination();
-          }
-          if (
-            succeeded &&
-            (key.startsWith("read-") ||
-              key.startsWith("shortlist-read-") ||
-              key === "goodreads-rss" ||
-              key === "csv-import" ||
-              key === "goodreads-csv")
-          ) {
-            resetReadingHistory();
-          }
-          if (succeeded) change?.commit?.();
-          if (
-            succeeded &&
-            (key === "sync" ||
-              key === "rebuild-embeddings" ||
-              key === "goodreads-rss" ||
-              key === "goodreads-csv" ||
-              key === "source" ||
-              key.startsWith("source-") ||
-              key.startsWith("refresh-source-"))
-          ) {
-            if (hasActiveDiscoverFilter) reloadFilteredDiscover();
-            if (isQueriedDecisionMode) reloadQueriedDecisions();
-          }
-        } catch (error) {
-          failed = true;
-          rollback();
-          announceActionError(
-            error instanceof Error
-              ? error.message
-              : "The request could not be completed. Your change was reverted.",
-          );
-        } finally {
-          withPending(key, false);
-          if (cardSnapshot) {
-            await tick();
-            if (failed) {
-              if (
-                isFocusLost() ||
-                (optimisticFocusTarget !== null &&
-                  typeof document !== "undefined" &&
-                  document.activeElement === optimisticFocusTarget)
-              ) {
-                resolveFocusTarget([
-                  submitter,
-                  ...resolveCardHandoffTargets(cardSnapshot),
-                ])?.focus({ preventScroll: true });
-              }
-            } else if (isFocusLost()) {
-              resolveFocusTarget(resolveCardHandoffTargets(cardSnapshot))?.focus({
-                preventScroll: true,
-              });
-            }
-          }
+      },
+      shouldReloadSourceToggle: (resultData) => {
+        const typed = resultData as ActionResponseData | undefined;
+        return shouldReloadForSourceToggle({
+          reloadWorkspace: typed?.reloadWorkspace,
+          toggle: typed?.delta?.sourceToggle,
+          activeBooks: [
+            ...workspaceBooks,
+            ...additionalDiscoverBooks,
+            ...filteredDiscoverBooks,
+          ],
+        });
+      },
+      onSuccess: ({ key: actionKey, data: responseData, reloadedWorkspace }) => {
+        if (!reloadedWorkspace) {
+          applyActionDelta(responseData?.delta);
+        } else if (responseData?.delta?.catalogQuality) {
+          workspaceCatalogQuality = responseData.delta.catalogQuality;
         }
-      };
-    };
+        if (actionKey === "sync") {
+          resetClientPagination();
+        }
+        if (
+          actionKey.startsWith("read-") ||
+          actionKey.startsWith("shortlist-read-") ||
+          (reloadedWorkspace && actionKey === "goodreads-rss") ||
+          actionKey === "csv-import" ||
+          actionKey === "goodreads-csv" ||
+          actionKey === "restore-backup"
+        ) {
+          resetReadingHistory();
+        }
+        if (reloadedWorkspace) {
+          if (hasActiveDiscoverFilter) reloadFilteredDiscover();
+          if (isQueriedDecisionMode) reloadQueriedDecisions();
+        }
+      },
+      onFailureData: ({ data: failureData }) => {
+        applyActionDelta(failureData?.delta);
+      },
+      onFinally: async ({ failed, submitter, state }) => {
+        const snapshot = state.cardSnapshot;
+        if (!snapshot) return;
+        await tick();
+        if (failed) {
+          if (
+            isFocusLost() ||
+            (state.optimisticFocusTarget !== null &&
+              typeof document !== "undefined" &&
+              document.activeElement === state.optimisticFocusTarget)
+          ) {
+            resolveFocusTarget([
+              submitter,
+              ...resolveCardHandoffTargets(snapshot),
+            ])?.focus({ preventScroll: true });
+          }
+        } else if (isFocusLost()) {
+          resolveFocusTarget(resolveCardHandoffTargets(snapshot))?.focus({
+            preventScroll: true,
+          });
+        }
+      },
+    });
   }
 
   function setPendingDigestBulk(): SubmitFunction {
@@ -1248,59 +1465,39 @@
     return pendingActions.has(key);
   }
 
-  function handleSourceEdited() {
+  function handleSourceEditSuccess(responseData?: ActionResponseData) {
+    applyActionDelta(responseData?.delta);
+  }
+
+  function handleHistoryItemRated(id: number, rating: number | null) {
+    workspaceHistory = workspaceHistory.map((entry) =>
+      entry.id === id ? { ...entry, rating } : entry,
+    );
+  }
+
+  async function handleCatalogAuditCompleted() {
+    await invalidateAll();
     if (hasActiveDiscoverFilter) reloadFilteredDiscover();
     if (isQueriedDecisionMode) reloadQueriedDecisions();
   }
 
-  function applyCommittedStatusToClientSlices(
-    id: number,
-    status: string,
-    fallbackBook?: PageBook,
-  ) {
-    const knownBook = allBooks.find((item) => item.id === id) ?? fallbackBook;
-    const prevFilteredDiscover = filteredDiscoverBooks.find((item) => item.id === id);
-    if (
-      prevFilteredDiscover &&
-      prevFilteredDiscover.status === "recommended" &&
-      status !== "recommended"
-    ) {
-      filteredDiscoverOffset = Math.max(0, filteredDiscoverOffset - 1);
-    } else if (
-      prevFilteredDiscover &&
-      prevFilteredDiscover.status !== "recommended" &&
-      status === "recommended"
-    ) {
-      filteredDiscoverOffset += 1;
-    }
-    const prevQueriedDecision = queriedDecisionBooks.find((item) => item.id === id);
-    const wasDecision = Boolean(
-      prevQueriedDecision &&
-        ["rejected", "maybe_later"].includes(prevQueriedDecision.status),
-    );
-    const isDecision = ["rejected", "maybe_later"].includes(status);
-    if (wasDecision && !isDecision) {
-      queriedDecisionOffset = Math.max(0, queriedDecisionOffset - 1);
-    } else if (!wasDecision && isDecision && prevQueriedDecision) {
-      queriedDecisionOffset += 1;
-    }
-    const updateSlice = (items: PageBook[]) =>
-      items.some((item) => item.id === id)
-        ? items.map((item) => (item.id === id ? { ...item, status } : item))
-        : items;
-    filteredDiscoverBooks = updateSlice(filteredDiscoverBooks);
-    if (
-      isDecision &&
-      !prevQueriedDecision &&
-      queriedDecisionLoadedKey !== "" &&
-      knownBook &&
-      (decisionFilter === "all" || decisionFilter === status) &&
-      matchesBookFilter(knownBook, decisionsSearch, decisionsGenre)
-    ) {
-      queriedDecisionBooks = [{ ...knownBook, status }, ...queriedDecisionBooks];
-      queriedDecisionOffset += 1;
-    } else {
-      queriedDecisionBooks = updateSlice(queriedDecisionBooks);
+  function handleLibrarrBookImported(candidate?: {
+    id?: unknown;
+    status?: unknown;
+  }) {
+    const candidateId =
+      typeof candidate?.id === "number" && Number.isInteger(candidate.id)
+        ? candidate.id
+        : librarrSearchBook?.id;
+    const candidateStatus =
+      typeof candidate?.status === "string" && candidate.status
+        ? candidate.status
+        : candidateId !== undefined &&
+            allBooks.find((book) => book.id === candidateId)?.status !== "read"
+          ? "imported"
+          : undefined;
+    if (candidateId !== undefined && candidateStatus) {
+      commitBookStatusDeltas([{ id: candidateId, status: candidateStatus }]);
     }
   }
 
@@ -1328,27 +1525,11 @@
     bookStatusOverrides = { ...bookStatusOverrides, [id]: status };
     return {
       commit: () => {
-        const reconciled = reconcileBookMutation({
-          serverBooks: data.books,
-          serverDecisions: data.decisions,
-          additionalDiscoverBooks,
-          additionalDecisionBooks,
-          id,
-          nextStatus: status,
-          snapshot,
-        });
-        additionalDiscoverBooks = reconciled.additionalDiscoverBooks;
-        additionalDecisionBooks = reconciled.additionalDecisionBooks;
-        unfilteredDiscoverOffset =
-          data.books.filter((item) => item.status === "recommended").length +
-          reconciled.additionalDiscoverBooks.length;
-        unfilteredDecisionOffset =
-          data.decisions.length + reconciled.additionalDecisionBooks.length;
         if (bookStatusOverrides[id] !== status) return;
-        applyCommittedStatusToClientSlices(id, status, snapshot);
-        const next = { ...bookStatusOverrides };
-        delete next[id];
-        bookStatusOverrides = next;
+        commitBookStatusDeltas(
+          [{ id, status }],
+          new Map([[id, snapshot]]),
+        );
       },
       rollback: () => {
         if (recordUndo) undoBookSnapshots.delete(id);
@@ -1395,42 +1576,18 @@
     bookStatusOverrides = nextOverrides;
     return {
       commit: () => {
-        let nextDiscover = additionalDiscoverBooks;
-        let nextDecisions = additionalDecisionBooks;
+        const pendingCommits: BookStatusDelta[] = [];
+        const fallbackMap = new Map<number, PageBook>();
         for (const entry of entries) {
-          const reconciled = reconcileBookMutation({
-            serverBooks: data.books,
-            serverDecisions: data.decisions,
-            additionalDiscoverBooks: nextDiscover,
-            additionalDecisionBooks: nextDecisions,
-            id: entry.id,
-            nextStatus: entry.restoredStatus,
-            snapshot: entry.snapshot,
-            restoreDiscoverIndex: entry.undoSnapshot?.discoverIndex,
-            restoreDecisionIndex: entry.undoSnapshot?.decisionIndex,
-          });
-          nextDiscover = reconciled.additionalDiscoverBooks;
-          nextDecisions = reconciled.additionalDecisionBooks;
-          undoBookSnapshots.delete(entry.id);
-          applyCommittedStatusToClientSlices(
-            entry.id,
-            entry.restoredStatus,
-            entry.snapshot,
-          );
-        }
-        additionalDiscoverBooks = nextDiscover;
-        additionalDecisionBooks = nextDecisions;
-        unfilteredDiscoverOffset =
-          data.books.filter((item) => item.status === "recommended").length +
-          nextDiscover.length;
-        unfilteredDecisionOffset = data.decisions.length + nextDecisions.length;
-        const cleaned = { ...bookStatusOverrides };
-        for (const entry of entries) {
-          if (cleaned[entry.id] === entry.restoredStatus) {
-            delete cleaned[entry.id];
+          if (entry.snapshot) fallbackMap.set(entry.id, entry.snapshot);
+          if (bookStatusOverrides[entry.id] === entry.restoredStatus) {
+            pendingCommits.push({ id: entry.id, status: entry.restoredStatus });
           }
+          undoBookSnapshots.delete(entry.id);
         }
-        bookStatusOverrides = cleaned;
+        if (pendingCommits.length > 0) {
+          commitBookStatusDeltas(pendingCommits, fallbackMap);
+        }
       },
       rollback: () => {
         const reverted = { ...bookStatusOverrides };
@@ -1484,7 +1641,7 @@
 
   function optimisticSourceToggle(formData: FormData) {
     const id = Number(formData.get("id"));
-    const source = data.sources.find((item) => item.id === id);
+    const source = workspaceSources.find((item) => item.id === id);
     if (!source) return;
     const previous = sourceEnabledOverrides[id];
     const nextValue = !(previous ?? Boolean(source.enabled));
@@ -1680,7 +1837,7 @@
             current: additionalDiscoverBooks,
             incoming: result.items,
             offset,
-            exclude: data.books,
+            exclude: workspaceBooks,
           });
           additionalDiscoverBooks = appended.items;
           unfilteredDiscoverOffset = appended.nextOffset;
@@ -1794,7 +1951,7 @@
             current: additionalDecisionBooks,
             incoming: result.items,
             offset,
-            exclude: data.decisions,
+            exclude: workspaceDecisions,
           });
           additionalDecisionBooks = appended.items;
           unfilteredDecisionOffset = appended.nextOffset;
@@ -1979,6 +2136,9 @@
     previousDataRecommendationsHasMore = nextRecommendationsHasMore;
     previousDataDecisions = nextDecisions;
     previousDataDecisionsHasMore = nextDecisionsHasMore;
+    workspaceBooks = nextBooks;
+    workspaceDecisions = nextDecisions;
+    detachedBooks = new Map();
     const reconciled = reconcilePagedBooks(
       nextBooks,
       nextDecisions,
@@ -2002,6 +2162,56 @@
         : null;
     discoverLoadError = "";
     decisionsLoadError = "";
+  });
+
+  $effect(() => {
+    const nextDigestBooks = data.digestReview.books;
+    if (previousDataDigestBooks === nextDigestBooks) return;
+    previousDataDigestBooks = nextDigestBooks;
+    workspaceDigestBooks = nextDigestBooks;
+  });
+
+  $effect(() => {
+    const nextHistory = data.history;
+    const nextReadCount = data.readCount;
+    if (
+      previousDataHistory === nextHistory &&
+      previousDataReadCount === nextReadCount
+    ) {
+      return;
+    }
+    previousDataHistory = nextHistory;
+    previousDataReadCount = nextReadCount;
+    workspaceHistory = nextHistory;
+    workspaceReadCount = nextReadCount;
+  });
+
+  $effect(() => {
+    const nextSources = data.sources;
+    if (previousDataSources === nextSources) return;
+    previousDataSources = nextSources;
+    workspaceSources = nextSources;
+  });
+
+  $effect(() => {
+    const nextProfile = data.profile;
+    if (previousDataProfile === nextProfile) return;
+    previousDataProfile = nextProfile;
+    workspaceProfile = nextProfile;
+  });
+
+  $effect(() => {
+    const nextBackupStatus = data.backupStatus;
+    if (previousDataBackupStatus === nextBackupStatus) return;
+    previousDataBackupStatus = nextBackupStatus;
+    workspaceBackupStatus = nextBackupStatus;
+  });
+
+  $effect(() => {
+    const nextCatalogQuality = data.catalogQuality;
+    if (previousDataCatalogQuality === nextCatalogQuality) return;
+    previousDataCatalogQuality = nextCatalogQuality;
+    workspaceCatalogQuality = nextCatalogQuality ?? EMPTY_CATALOG_QUALITY;
   });
 
   $effect(() => {
@@ -2174,18 +2384,20 @@
             annotations: { readOnlyHint: false, untrustedContentHint: false },
             async execute(input: unknown) {
               const id = Number((input as { id?: unknown })?.id);
-              if (
-                !Number.isInteger(id) ||
-                !allBooks.some(
-                  (book) => book.id === id && book.status === "recommended",
-                )
-              )
+              const targetBook = allBooks.find(
+                (book) => book.id === id && book.status === "recommended",
+              );
+              if (!Number.isInteger(id) || !targetBook)
                 throw new Error("Choose a current recommendation ID.");
               const body = new URLSearchParams({
                 id: String(id),
                 status: "saved",
-                run_id: String(allBooks.find((book) => book.id === id)?.recommendation_run_id || ""),
+                run_id: String(targetBook.recommendation_run_id || ""),
+                ...(data.user?.profile_id
+                  ? { __profile_id: data.user.profile_id }
+                  : {}),
               });
+              const snapshot = { ...targetBook };
               const change = optimisticBookStatus(id, "saved");
               try {
                 const response = await fetch("?/decide", {
@@ -2194,6 +2406,7 @@
                     accept: "application/json",
                     "content-type": "application/x-www-form-urlencoded",
                     "x-sveltekit-action": "true",
+                    ...profileHeaders,
                   },
                   body,
                 });
@@ -2201,8 +2414,28 @@
                   const payload = await response.json().catch(() => ({}));
                   throw new Error(payloadErrorMessage(payload, "Could not shortlist that book."));
                 }
-                await applyAction(deserialize(await response.text()));
-                await invalidateAll();
+                const actionResult = deserialize(await response.text());
+                if (actionResult.type === "failure" || actionResult.type === "error") {
+                  throw new Error(
+                    actionResultMessage(actionResult, "Could not shortlist that book."),
+                  );
+                }
+                await applyAction(actionResult);
+                const resultData =
+                  actionResult.type === "success"
+                    ? (actionResult.data as ActionResponseData | undefined)
+                    : undefined;
+                if (resultData?.delta) {
+                  applyActionDelta(
+                    resultData.delta,
+                    new Map([[id, snapshot]]),
+                  );
+                } else {
+                  commitBookStatusDeltas(
+                    [{ id, status: "saved" }],
+                    new Map([[id, snapshot]]),
+                  );
+                }
                 change?.commit?.();
                 go("saved");
                 return { id, status: "saved" };
@@ -2404,7 +2637,7 @@
                         aria-busy={isPending(undoBanner.key)}
                         aria-label={`Undo ${undoBanner.undo_label ?? "this decision"}`}
                       >
-                        {#if isPending(undoBanner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<History size={14} />{/if}
+                        {#if isPending(undoBanner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} />{/if}
                         Undo
                       </button>
                     </form>
@@ -2446,7 +2679,7 @@
                       class={`mt-0.5 grid size-9 shrink-0 place-items-center rounded-xl ${formIsError ? "preset-tonal-error" : "preset-tonal-success"}`}
                       aria-hidden="true"
                     >
-                      {#if formIsError}<CircleHelp size={18} />{:else}<Check size={18} />{/if}
+                      {#if formIsError}<CircleQuestionMark size={18} />{:else}<Check size={18} />{/if}
                     </span>
                     <div class="min-w-0 flex-1">
                       <p
@@ -2564,7 +2797,7 @@
               <button type="button" class={`btn btn-sm min-h-10 ${decisionFilter === "all" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "all"} onclick={() => selectDecisionFilter("all")}>All</button>
               <button type="button" class={`btn btn-sm btn-reflow min-h-10 ${decisionFilter === "maybe_later" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "maybe_later"} onclick={() => selectDecisionFilter("maybe_later")}>Maybe later</button>
               <button type="button" class={`btn btn-sm min-h-10 ${decisionFilter === "rejected" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "rejected"} onclick={() => selectDecisionFilter("rejected")}>Passed</button>
-              <button type="button" class={`btn btn-sm btn-reflow min-h-10 ${decisionFilter === "read" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "read"} onclick={() => selectDecisionFilter("read")}>Read ({data.readCount})</button>
+              <button type="button" class={`btn btn-sm btn-reflow min-h-10 ${decisionFilter === "read" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "read"} onclick={() => selectDecisionFilter("read")}>Read ({workspaceReadCount})</button>
             </div>
             {#if decisionFilter === "maybe_later" || decisionFilter === "all"}
               <p class="mt-2.5 text-xs leading-5 text-surface-700-300">
@@ -2896,6 +3129,7 @@
             {profileHeaders}
             {announceActionSuccess}
             {announceActionError}
+            onHistoryItemRated={handleHistoryItemRated}
           />
         {:else}
           <section
@@ -2954,6 +3188,8 @@
             >
               <SourcesView
                 {data}
+                sources={workspaceSources}
+                profile={workspaceProfile}
                 {formState}
                 {activeView}
                 {defaultSourceEnabled}
@@ -2965,7 +3201,7 @@
                 {withPending}
                 {isPending}
                 {announceActionError}
-                onSourceEdited={handleSourceEdited}
+                onSourceEditSuccess={handleSourceEditSuccess}
                 {motionDuration}
                 {motionDelay}
               />
@@ -2982,6 +3218,10 @@
             >
               <SettingsView
                 {data}
+                profile={workspaceProfile}
+                history={workspaceHistory}
+                bind:backupStatus={workspaceBackupStatus}
+                bind:catalogQuality={workspaceCatalogQuality}
                 {activeView}
                 {sessionKey}
                 {readingHistoryCacheKey}
@@ -2997,6 +3237,8 @@
                 {go}
                 {announceActionSuccess}
                 {announceActionError}
+                onHistoryItemRated={handleHistoryItemRated}
+                onCatalogAuditCompleted={handleCatalogAuditCompleted}
                 {motionDuration}
                 {motionDelay}
               />
@@ -3055,6 +3297,7 @@
       getRunId={getBookRunId}
       {recordBookEvent}
       {announceActionSuccess}
+      onBookImported={handleLibrarrBookImported}
       {motionDuration}
       {motionDelay}
       onClose={closeLibrarrSearch}

@@ -3,23 +3,28 @@
   import { fade, fly } from "svelte/transition";
   import {
     Check,
+    Download,
     Link2,
     RefreshCw,
     Search,
     Sparkles,
     TriangleAlert,
+    Upload,
   } from "@lucide/svelte";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import SwitchControl from "#lib/components/SwitchControl.svelte";
-  import { actionResultMessage } from "#lib/action-result-message.js";
   import type { View } from "#lib/page-state.js";
+  import { createSourceEditSubmit } from "#lib/reader-form-actions.js";
   import { formatSourceScanStatus, sourceScanTone } from "#lib/source-health.js";
   import type {
+    ActionResponseData,
     FormState,
     OptimisticChange,
     OptimisticFactory,
+    PageProfile,
+    PageSource,
     ReaderPageData,
     SetPendingFn,
   } from "./types.js";
@@ -28,6 +33,8 @@
 
   let {
     data,
+    sources,
+    profile,
     formState: formStateProp,
     activeView,
     defaultSourceEnabled,
@@ -39,11 +46,13 @@
     withPending,
     isPending,
     announceActionError,
-    onSourceEdited,
+    onSourceEditSuccess,
     motionDuration,
     motionDelay,
   }: {
     data: ReaderPageData;
+    sources: PageSource[];
+    profile: PageProfile;
     formState: FormState;
     activeView: View;
     defaultSourceEnabled: boolean;
@@ -55,7 +64,7 @@
     withPending: (key: string, add: boolean) => void;
     isPending: (key: string) => boolean;
     announceActionError: (message: string) => void;
-    onSourceEdited: () => void;
+    onSourceEditSuccess: (data?: ActionResponseData) => void;
     motionDuration: (duration: number) => number;
     motionDelay: (index: number, step?: number) => number;
   } = $props();
@@ -70,14 +79,14 @@
   let sourceScheduleOverride = $state<number | null>(null);
 
   const sourceSyncIntervalHours = $derived(
-    sourceScheduleOverride ?? data.profile.source_sync_interval_hours,
+    sourceScheduleOverride ?? profile.source_sync_interval_hours,
   );
 
   const permanentSources = $derived(
-    data.sources.filter((source) => source.lifecycle !== "one_time"),
+    sources.filter((source) => source.lifecycle !== "one_time"),
   );
   const oneTimeSources = $derived(
-    data.sources.filter((source) => source.lifecycle === "one_time"),
+    sources.filter((source) => source.lifecycle === "one_time"),
   );
   const activePermanentSourceCount = $derived(
     permanentSources.filter(sourceEnabled).length,
@@ -177,43 +186,26 @@
   }
 
   function enhanceSourceEdit(sourceId: number): SubmitFunction {
-    const key = `edit-source-${sourceId}`;
-    return ({ formData }) => {
-      withPending(key, true);
-      const submittedLabel = String(formData.get("label") ?? "");
-      const submittedUrl = String(formData.get("url") ?? "");
-      sourceEditDrafts = {
-        ...sourceEditDrafts,
-        [sourceId]: { label: submittedLabel, url: submittedUrl },
-      };
-      setSourceEditOpen(sourceId, true);
-      return async ({ update, result }) => {
-        const succeeded =
-          result.type === "success" || result.type === "redirect";
-        try {
-          if (result.type === "error") {
-            announceActionError(actionResultMessage(result));
-            return;
-          }
-          await update({ reset: false, navigate: false });
-          if (succeeded) {
-            const nextDrafts = { ...sourceEditDrafts };
-            delete nextDrafts[sourceId];
-            sourceEditDrafts = nextDrafts;
-            setSourceEditOpen(sourceId, false);
-            onSourceEdited();
-          }
-        } catch (error) {
-          announceActionError(
-            error instanceof Error
-              ? error.message
-              : "The request could not be completed.",
-          );
-        } finally {
-          withPending(key, false);
-        }
-      };
-    };
+    return createSourceEditSubmit<ActionResponseData>({
+      sourceId,
+      setPending: withPending,
+      saveDraft: (id, draft) => {
+        sourceEditDrafts = {
+          ...sourceEditDrafts,
+          [id]: draft,
+        };
+      },
+      clearDraft: (id) => {
+        const nextDrafts = { ...sourceEditDrafts };
+        delete nextDrafts[id];
+        sourceEditDrafts = nextDrafts;
+      },
+      setOpen: setSourceEditOpen,
+      announceError: announceActionError,
+      onSuccess: (responseData) => {
+        onSourceEditSuccess(responseData);
+      },
+    });
   }
 </script>
 
@@ -779,5 +771,123 @@
           />{:else}<Link2 size={16} />{/if} Add source</button
       >
     </form>
+    <section
+      in:fly={{
+        y: 12,
+        duration: motionDuration(300),
+        delay: motionDelay(3),
+      }}
+      class="card h-fit min-w-0 preset-tonal-surface p-4 sm:p-6"
+    >
+      <div class="flex items-center gap-3">
+        <span
+          class="grid size-10 shrink-0 place-items-center preset-tonal-secondary"
+          ><Upload size={18} /></span
+        >
+        <h2 class="text-reflow text-lg font-semibold text-surface-950-50">
+          OPML import &amp; export
+        </h2>
+      </div>
+      <p class="mt-3 text-sm leading-6 text-surface-700-300">
+        Upload an OPML or XML subscription file (up to 2 MB or 250
+        feeds), or export your enabled custom sources.
+      </p>
+      <form
+        class="mt-4"
+        method="POST"
+        action="?/importOpml"
+        enctype="multipart/form-data"
+        use:enhance={setPending("opml-import")}
+      >
+        <ProfileField profileId={data.user?.profile_id} />
+        <label
+          class="block min-w-0 text-sm font-medium text-surface-800-200"
+          >OPML or XML file<input
+            class="input mt-2 w-full min-w-0 max-w-full"
+            name="file"
+            type="file"
+            accept=".opml,.xml,text/x-opml,application/xml,text/xml"
+            required
+          /></label
+        ><label
+          class="mt-4 block text-sm font-medium text-surface-800-200"
+          >Source type<select
+            class="select mt-2 w-full min-w-0 max-w-full"
+            name="lifecycle"
+          >
+            <option value="permanent">Permanent feed · keep it fresh</option>
+            <option value="one_time">One-time import · scan once</option>
+          </select></label
+        ><details class="mt-4 border-l-2 border-secondary-500/30 pl-3">
+          <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-secondary-600-400 hover:text-secondary-500-300">
+            Optional filters
+          </summary>
+          <div class="mt-3 space-y-3">
+            <label class="block text-xs font-medium text-surface-800-200">
+              Include genres
+              <input
+                class="input mt-1 w-full min-w-0 max-w-full text-sm"
+                name="includeGenres"
+                placeholder="science fiction, fantasy"
+              />
+            </label>
+            <label class="block text-xs font-medium text-surface-800-200">
+              Exclude genres
+              <input
+                class="input mt-1 w-full min-w-0 max-w-full text-sm"
+                name="excludeGenres"
+                placeholder="romance, cookbook"
+              />
+            </label>
+            <p class="text-xs leading-5 text-surface-600-400">
+              Applied to every newly added source in this OPML upload.
+            </p>
+          </div>
+        </details><button
+          class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-secondary-500"
+          type="submit"
+          disabled={isPending("opml-import")}
+          aria-busy={isPending("opml-import")}
+          >{#if isPending("opml-import")}<RefreshCw
+              size={16}
+              class="animate-spin"
+            />{:else}<Upload size={16} />{/if} Import OPML</button
+        >
+      </form>
+      <StatusRegion
+        message={formState?.opmlImport
+          ? `${formState.opmlImport.imported} added, ${formState.opmlImport.duplicates} duplicate${formState.opmlImport.duplicates === 1 ? "" : "s"}, ${formState.opmlImport.skipped} skipped.`
+          : ""}
+        immediate
+        paused={activeView !== "sources"}
+      />
+      {#if formState?.opmlImport}
+        <div
+          class={`mt-4 border-l-2 p-3 text-xs leading-5 ${formState.opmlImport.skipped > 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+        >
+          <p class="text-reflow font-medium">
+            {formState.opmlImport.imported} added · {formState.opmlImport.duplicates} duplicate{formState.opmlImport.duplicates === 1 ? "" : "s"} · {formState.opmlImport.skipped} skipped
+          </p>
+          {#if formState.opmlImport.skipReasons.length > 0}
+            <ul class="mt-2 space-y-1.5">
+              {#each formState.opmlImport.skipReasons as item, idx (idx)}
+                <li class="text-reflow">
+                  {#if item.url}<span class="url-reflow font-medium">{item.url}</span>{" — "}{/if}{item.reason}
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+      {/if}
+      <div class="mt-5 border-t border-surface-200-800 pt-4">
+        <a
+          class="btn btn-reflow min-h-11 w-full preset-tonal-surface"
+          href="/api/sources/opml"
+          download="bookward-sources.opml"
+          data-sveltekit-reload
+          ><Download size={16} /> Export custom sources (.opml)</a
+        >
+      </div>
+    </section>
   </div>
 </section>

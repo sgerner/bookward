@@ -166,3 +166,81 @@ def test_report_uses_only_explicit_captured_commit_or_unknown():
 
     snapshot["runtime"] = {"git_commit": "not-a-commit"}
     assert audit._run_snapshot(snapshot)["production_commit"] == "unknown"
+
+
+def test_score_eligible_candidates_matches_live_score_all_asymmetric_and_metadata_gates():
+    from afterword_engine.identity import read_metadata_identity_hash
+
+    snapshot = fixture_snapshot()
+    verified_read = {
+        "id": 4,
+        "title": "Northern Lights",
+        "author": "Philip Pullman",
+        "rating": None,
+        "isbn": "9781407130221",
+    }
+    snapshot["reads"] = [
+        {"id": 1, "title": "The Dark Tower: The Gunslinger", "author": "Stephen King", "rating": 5},
+        {
+            "id": 2,
+            "title": "This Is How You Lose the Time War",
+            "author": "Amal El-Mohtar",
+            "additional_authors": "Max Gladstone",
+            "rating": 5,
+        },
+        verified_read,
+    ]
+    snapshot["read_metadata"] = [
+        {
+            "read_id": 4,
+            "verified_work_id": "/works/OL111W",
+            "identity_provider": "openlibrary",
+            "identity_provider_id": "/works/OL111W",
+            "identity_hash": read_metadata_identity_hash(verified_read),
+        }
+    ]
+    snapshot["candidates"] = [
+        {
+            "id": 10,
+            "title": "The Dark Tower: The Drawing of the Three",
+            "author": "Stephen King",
+            "source_id": 1,
+            "status": "recommended",
+        },
+        {
+            "id": 11,
+            "title": "This Is How You Lose the Time War",
+            "author": "Max Gladstone",
+            "source_id": 1,
+            "status": "new",
+        },
+        {
+            "id": 12,
+            "title": "The Golden Compass",
+            "author": "Philip Pullman",
+            "source_id": 1,
+            "status": "new",
+        },
+        {
+            "id": 13,
+            "title": "Deferred Candidate",
+            "author": "Fresh Author",
+            "source_id": 1,
+            "status": "maybe_later",
+        },
+    ]
+    snapshot["candidate_quality"] = [
+        {"candidate_id": 10, "quality_status": "accepted", "quality_score": 0.9},
+        {"candidate_id": 11, "quality_status": "accepted", "quality_score": 0.9},
+        {
+            "candidate_id": 12,
+            "quality_status": "accepted",
+            "quality_score": 0.9,
+            "provider": "openlibrary",
+            "work_id": "/works/OL111W",
+        },
+        {"candidate_id": 13, "quality_status": "accepted", "quality_score": 0.9},
+    ]
+    with audit._fixture_connection(snapshot) as con:
+        eligible_ids = {row["id"] for row in audit._score_eligible_candidates(con)}
+    assert eligible_ids == {10, 13}
