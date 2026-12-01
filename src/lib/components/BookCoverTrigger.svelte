@@ -3,6 +3,7 @@
 	import { scale } from 'svelte/transition';
 	import { BookOpen } from '@lucide/svelte';
 	import type { MouseEventHandler } from 'svelte/elements';
+	import { motionDuration } from '#lib/motion.js';
 
 	type Props = {
 		title: string;
@@ -31,11 +32,6 @@
 	const titleId = $derived(`${baseId}-title`);
 	const actionId = $derived(`${baseId}-action`);
 	const formattedScore = $derived(Number(score).toFixed(1));
-
-	function motionDuration(duration: number) {
-		if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return duration;
-		return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : duration;
-	}
 </script>
 
 <div

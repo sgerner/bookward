@@ -283,10 +283,4 @@
 	.login-submit:active {
 		transform: translateY(1px);
 	}
-
-	@media (prefers-reduced-motion: reduce) {
-		.login-submit {
-			transition: none;
-		}
-	}
 </style>
