@@ -1005,6 +1005,72 @@ def test_backup_scheduler_interval_and_retention(database, monkeypatch):
     assert not backups.backup_is_due(datetime.now(UTC) + timedelta(days=5))
 
 
+def test_upgrade_repairs_orphaned_quality_rows_and_backup_succeeds(database):
+    with sqlite3.connect(settings.db) as con:
+        con.execute("PRAGMA foreign_keys=OFF")
+        con.execute("DROP TRIGGER candidate_quality_after_delete")
+        con.execute("DELETE FROM schema_migrations WHERE version=36")
+        con.execute(
+            "INSERT INTO candidates(id,title,author,normalized_key) VALUES(?,?,?,?)",
+            (12345, "Retained candidate", "Author", "retained"),
+        )
+        con.execute("INSERT INTO candidate_quality(candidate_id) VALUES(12346)")
+        assert len(con.execute("PRAGMA foreign_key_check").fetchall()) == 1
+
+    initialize()
+    with sqlite3.connect(settings.db) as con:
+        assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert con.execute(
+            "SELECT candidate_id FROM candidate_quality WHERE candidate_id=12345"
+        ).fetchone() == (12345,)
+    assert backups.create_backup()["id"]
+
+    with sqlite3.connect(settings.db) as con:
+        con.execute("PRAGMA foreign_keys=OFF")
+        con.execute("DELETE FROM candidates WHERE id=12345")
+        assert con.execute(
+            "SELECT candidate_id FROM candidate_quality WHERE candidate_id=12345"
+        ).fetchone() is None
+
+
+def test_scheduler_backs_off_only_the_failed_profile(monkeypatch):
+    now = 0
+    attempts = []
+
+    def run_profile_backup(profile_id):
+        attempts.append((profile_id, now))
+        if profile_id == "legacy":
+            raise backups.BackupError("test failure")
+
+    async def run_scheduler():
+        stop = asyncio.Event()
+
+        async def advance_clock(wait, timeout):
+            nonlocal now
+            wait.close()
+            now += timeout
+            if now > 125:
+                stop.set()
+            raise TimeoutError
+
+        monkeypatch.setattr(backups.asyncio, "wait_for", advance_clock)
+        await backups.backup_scheduler_loop(stop)
+
+    monkeypatch.setattr(backups, "monotonic", lambda: now)
+    monkeypatch.setattr(backups, "BACKUP_INITIAL_DELAY_SECONDS", 5)
+    monkeypatch.setattr(backups, "BACKUP_POLL_SECONDS", 60)
+    monkeypatch.setattr(backups, "PROFILE_BACKUP_FAILURE_RETRY_SECONDS", 120)
+    monkeypatch.setattr(backups, "_run_scheduled_auth_backup", lambda: None)
+    monkeypatch.setattr(backups, "_run_scheduled_profile_backup", run_profile_backup)
+    monkeypatch.setattr(profiles, "profile_ids", lambda active_only=True: ["legacy", "other"])
+    monkeypatch.setattr(profiles, "recover_incomplete_account_erasures", lambda: None)
+    asyncio.run(run_scheduler())
+
+    assert attempts == [
+        ("legacy", 5), ("other", 5), ("other", 65), ("legacy", 125), ("other", 125),
+    ]
+
+
 def test_backup_api_lists_only_safe_metadata_and_restores_selected_snapshot(database):
     with transaction() as con:
         con.execute(
