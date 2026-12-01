@@ -37,6 +37,7 @@ from .database import (
     initialize,
     normalize_key,
     private_setting,
+    private_settings,
     purge_demo_reads,
     recompute_candidate_sources,
     reset_profile_history,
@@ -44,13 +45,14 @@ from .database import (
     rows,
     scheduler_fenced,
     transaction,
+    upsert_setting,
+    upsert_settings,
 )
 from .backups import (
     BackupError,
     RESTORE_FENCE_DETAIL,
     backup_scheduler_loop,
     backup_status,
-    clear_interrupted_restore_journal,
     compact_database,
     create_backup,
     has_pending_auth_backup_scrubs,
@@ -62,10 +64,12 @@ from .backups import (
 )
 from .decision_evidence import EVIDENCE_SCHEMA_VERSION, set_evidence_rotation_enabled
 from .maintenance import set_storage_retention_enabled
-from .embeddings import get_embedder
+from .embeddings import embedding_allowed_hosts, get_embedder
 from .covers import canonical_book_source_url, fallback_cover_url, validate_google_books_api_key
 from . import ingestion
 from .ingestion import (
+    apply_eligible_source_attribution,
+    has_candidate_sources_table,
     import_csv,
     import_goodreads_csv,
     import_goodreads_rss,
@@ -79,7 +83,9 @@ from .ingestion import (
     refresh_read_metadata,
     refresh_read_work_identities,
     refresh_missing_candidate_metadata,
+    resolve_eligible_candidate_sources,
     scan_source,
+    source_sync_context,
 )
 from .http_bounds import (
     JSON_CONTENT_TYPES,
@@ -100,7 +106,7 @@ from .opml import (
 from .jobs import enqueue_job, worker_loop
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, _vector_dimensions
 from .ranking import normalize_explanation_items, rank_candidates
-from .secrets import auth_registry_key, installation_key_path, seal, unseal
+from .secrets import auth_registry_key, installation_key_path
 from .librarr import (
     StreamingUnsupportedError,
     download as librarr_download,
@@ -181,10 +187,25 @@ from .identity import (
     book_identity_match_index,
     book_openlibrary_work_id,
     book_row_identity_match_keys,
+    derive_series_label,
 )
 from .isbn import isbn_parts
+from .subjects import normalize_subjects
 from . import profiles as identity_store
-from .tenancy import ProfileDeletedError, current_profile_id, profile_database_path, profile_scope
+from .oidc import (
+    CodedHTTPException,
+    build_authorization_url,
+    oidc_client,
+    resolve_oidc_config,
+    valid_oidc_url,
+)
+from .tenancy import (
+    ProfileDeletedError,
+    current_profile_id,
+    profile_database_path,
+    profile_scope,
+    unbind_restore_epoch,
+)
 import jwt
 
 SOURCE_SYNC_MIN_HOURS = 0
@@ -193,6 +214,7 @@ SOURCE_SYNC_ERROR_RETRY_SECONDS = 6 * 60 * 60
 GOODREADS_RSS_MAX_ATTEMPTS = 3
 SCHEDULER_INITIAL_DELAY_SECONDS = 5
 SCHEDULER_POLL_SECONDS = 60
+LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS = 20.0
 ENRICHMENT_RETRY_POLL_SECONDS = 300
 QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS = 120.0
 QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY = "candidate_quality_recovery_chain_started_at"
@@ -254,10 +276,49 @@ class CandidateAuditIn(BaseModel):
     limit: int | None = Field(default=None, ge=1, le=500)
 
 
-def _ensure_profile_database(profile_id: str):
+def _profile_needs_initial_sync() -> bool:
+    if source_sync_interval_hours() <= 0:
+        return False
+    with connect() as con:
+        already_initialized = con.execute(
+            """
+            SELECT
+                EXISTS(
+                    SELECT 1 FROM sources
+                    WHERE kind NOT IN ('builtin', 'association')
+                      AND (last_scanned_at IS NOT NULL OR last_attempted_at IS NOT NULL)
+                )
+                OR EXISTS(SELECT 1 FROM candidates)
+                OR EXISTS(
+                    SELECT 1 FROM jobs
+                    WHERE (kind IN ('sync', 'sync_due') OR kind LIKE 'source:%')
+                      AND status IN ('complete', 'done', 'failed')
+                )
+            """
+        ).fetchone()[0]
+        if already_initialized:
+            return False
+        has_enabled_source = con.execute(
+            """
+            SELECT EXISTS(
+                SELECT 1 FROM sources
+                WHERE enabled = 1 AND kind NOT IN ('builtin', 'association')
+            )
+            """
+        ).fetchone()[0]
+        return bool(has_enabled_source)
+
+
+def _ensure_profile_database(profile_id: str, *, queue_initial_sync: bool = True):
     with profile_scope(profile_id):
         recover_interrupted_restore()
         initialize(seed_demo=profile_id == "legacy")
+        if (
+            queue_initial_sync
+            and profile_id != "legacy"
+            and _profile_needs_initial_sync()
+        ):
+            enqueue_job("sync", dedupe=True)
 
 
 def _principal(request):
@@ -296,6 +357,47 @@ def _request_client_ip(request: Request) -> str:
     if resolved:
         return resolved
     return _verified_client_ip(request)
+
+
+def _request_client_label(request: Request) -> str:
+    if getattr(request.state, "service_authenticated", False):
+        forwarded = request.headers.get("x-bookward-client-label")
+        if forwarded and forwarded.strip() in identity_store.ALLOWED_CLIENT_LABELS:
+            return identity_store.normalize_client_label(forwarded)
+    return identity_store.parse_client_label(request.headers.get("user-agent"))
+
+
+def _trusted_session_ip_prefix(request: Request) -> str:
+    if not getattr(request.state, "service_authenticated", False):
+        return ""
+    forwarded = _normalize_ip(request.headers.get("x-bookward-client-ip"))
+    if not forwarded:
+        return ""
+    return identity_store.mask_session_ip_prefix(forwarded)
+
+
+def _issue_session(
+    account_id: str,
+    request: Request,
+    *,
+    auth_method: Literal["password", "oidc"],
+) -> tuple[str, dict]:
+    return identity_store.create_session(
+        account_id,
+        client_label=_request_client_label(request),
+        auth_method=auth_method,
+        ip_prefix=_trusted_session_ip_prefix(request),
+    )
+
+
+def _session_token_hash(account: dict, request: Request) -> str:
+    stored = account.get("session_token_hash")
+    if isinstance(stored, str) and stored:
+        return stored
+    raw = request.headers.get("x-bookward-session") or ""
+    if not raw:
+        return ""
+    return hashlib.sha256(raw.encode()).hexdigest()
 
 
 def _require_admin(request):
@@ -406,7 +508,8 @@ def source_sync_due_sources(now=None):
         now = now.replace(tzinfo=UTC)
     sources = rows(
         "SELECT * FROM sources WHERE enabled=1 "
-        "AND kind NOT IN ('builtin','association') AND lifecycle='permanent'"
+        "AND kind NOT IN ('builtin','association') AND lifecycle='permanent' "
+        "ORDER BY id ASC"
     )
     due = []
     for source in sources:
@@ -490,15 +593,7 @@ def _get_quality_recovery_setting_float(key: str) -> float | None:
 
 
 def _set_quality_recovery_settings(**values: str) -> None:
-    if not values:
-        return
-    with transaction() as con:
-        for key, value in values.items():
-            con.execute(
-                "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
-                (key, value),
-            )
+    upsert_settings(values)
 
 
 def _is_quality_recovery_deferred(now: float | None = None) -> bool:
@@ -715,11 +810,7 @@ def queue_goodreads_rss_if_due(current_time=None):
             "INSERT INTO jobs(id,kind,status) VALUES(?,'goodreads_rss','queued')",
             (job_id,),
         )
-        con.execute(
-            "INSERT INTO settings(key,value,secret) VALUES('goodreads_rss_last_scheduled_date',?,0) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
-            (sync_date,),
-        )
+        upsert_setting("goodreads_rss_last_scheduled_date", sync_date, connection=con)
         return job_id
 
 
@@ -805,6 +896,7 @@ def _load_association_job_inputs() -> tuple[dict[str, Any], list[dict[str, Any]]
 def _enqueue_post_audit_jobs(*, check_followup: bool = True) -> None:
     if check_followup:
         _enqueue_candidate_quality_followup()
+    _enqueue_metadata_if_remaining()
     enqueue_job("read_work_identities", dedupe=True)
 
 
@@ -858,6 +950,7 @@ def _finish_candidate_quality_batch_job(
         else None
     )
     if quality.get("audited") or is_final_batch:
+        _enqueue_metadata_if_remaining()
         enqueue_job("read_work_identities", dedupe=True)
     return {
         **quality,
@@ -923,6 +1016,7 @@ def _finish_candidate_quality_recovery_job(
             }
         )
     if quality.get("audited", 0) > 0:
+        _enqueue_metadata_if_remaining()
         enqueue_job("read_work_identities", dedupe=True)
     pool_changed = bool(
         quality.get("status_changed", 0) > 0
@@ -1248,19 +1342,45 @@ async def handle_job(kind: str):
                 "AND (lifecycle='permanent' OR ("
                 "lifecycle='one_time' AND last_scanned_at IS NULL "
                 "AND NOT (last_attempted_at IS NOT NULL AND COALESCE(last_status,'') IN ('empty:0','filtered:0'))"
-                "))",
+                ")) "
+                "ORDER BY id ASC",
             )
-        for source in sources:
-            try:
-                total += await scan_source(source)
-            except RestoreEpochError:
-                raise
-            except Exception as exc:
-                message = safe_error_message(exc)
-                await asyncio.to_thread(
-                    _record_source_scan_error, source["id"], message
-                )
-                errors.append({"id": source["id"], "name": source["name"], "error": message})
+        if sources:
+            async with source_sync_context(len(sources)) as sync_batch:
+                async def _scan_synced_source(index: int, source: dict[str, Any]):
+                    async with sync_batch.source_slot(index) as commit_gate:
+                        try:
+                            return await scan_source(source), None
+                        except RestoreEpochError:
+                            raise
+                        except Exception as exc:
+                            message = safe_error_message(exc)
+                            await commit_gate.wait()
+                            await asyncio.to_thread(
+                                _record_source_scan_error, source["id"], message
+                            )
+                            return 0, {
+                                "id": source["id"],
+                                "name": source["name"],
+                                "error": message,
+                            }
+
+                tasks = [
+                    asyncio.create_task(_scan_synced_source(index, source))
+                    for index, source in enumerate(sources)
+                ]
+                try:
+                    results = await asyncio.gather(*tasks)
+                except BaseException:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+            for collected, error in results:
+                total += collected
+                if error is not None:
+                    errors.append(error)
         if kind == "sync_due" and len(errors) == len(sources):
             return {"collected": total, "errors": errors, "skipped": "all_sources_failed"}
         metadata = await refresh_missing_candidate_metadata()
@@ -1302,7 +1422,7 @@ async def lifespan(app):
     for profile_id in identity_store.profile_ids():
         if profile_id != "legacy":
             try:
-                _ensure_profile_database(profile_id)
+                _ensure_profile_database(profile_id, queue_initial_sync=False)
                 ready_profiles.add(profile_id)
             except Exception:
                 # A broken profile must not prevent the rest of the installation
@@ -1317,6 +1437,13 @@ async def lifespan(app):
     digest_scheduler = asyncio.create_task(digest_scheduler_loop(stop))
     goodreads_scheduler = asyncio.create_task(goodreads_rss_scheduler_loop(stop))
     backup_scheduler = asyncio.create_task(backup_scheduler_loop(stop))
+    background_tasks = (
+        scheduler,
+        digest_scheduler,
+        goodreads_scheduler,
+        backup_scheduler,
+        worker,
+    )
     # Backfill older rows in the worker so catalog lookups never delay API
     # startup. The dedupe flag keeps restarts from creating duplicate work.
     for profile_id in identity_store.profile_ids():
@@ -1339,11 +1466,39 @@ async def lifespan(app):
         yield
     finally:
         stop.set()
-        await scheduler
-        await digest_scheduler
-        await goodreads_scheduler
-        await backup_scheduler
-        await worker
+        try:
+            done, pending = await asyncio.wait(
+                background_tasks,
+                timeout=max(0.0, float(LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS)),
+            )
+        except asyncio.CancelledError:
+            for task in background_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*background_tasks, return_exceptions=True)
+            raise
+        if pending:
+            LOGGER.warning(
+                "Cancelling %d background loop(s) after %.1fs shutdown drain window",
+                len(pending),
+                LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS,
+            )
+            for task in pending:
+                task.cancel()
+            pending_results = await asyncio.gather(*pending, return_exceptions=True)
+            for result in pending_results:
+                if isinstance(result, Exception) and not isinstance(
+                    result, asyncio.CancelledError
+                ):
+                    LOGGER.error(
+                        "Background loop raised during forced shutdown",
+                        exc_info=result,
+                    )
+        for task in done:
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    raise exc
 
 app = FastAPI(title="Bookward Engine", version="0.1.0", lifespan=lifespan)
 
@@ -1368,6 +1523,15 @@ async def handle_password_hasher_busy_error(
             "Cache-Control": "no-store",
             "Retry-After": str(exc.retry_after_seconds),
         },
+    )
+
+
+@app.exception_handler(CodedHTTPException)
+async def handle_coded_http_exception(_request: Request, exc: CodedHTTPException):
+    return JSONResponse(
+        {"detail": exc.detail, "code": exc.code},
+        status_code=exc.status_code,
+        headers=exc.headers,
     )
 
 
@@ -1419,12 +1583,13 @@ def _recover_profile_for_request(profile_id: str) -> None:
     with profile_scope(profile_id):
         recovered = recover_interrupted_restore()
     if recovered:
-        _ensure_profile_database(profile_id)
+        _ensure_profile_database(profile_id, queue_initial_sync=False)
 
 
 @app.middleware("http")
 async def authenticate_engine_request(request: Request, call_next):
     """Select a profile only from a verified session or profile-owned API token."""
+    request.state.is_client_disconnected = request.is_disconnected
     path = request.url.path
     if request.method == "OPTIONS" or path == "/api/health":
         return await call_next(request)
@@ -1438,6 +1603,7 @@ async def authenticate_engine_request(request: Request, call_next):
                 headers={"cache-control": "no-store"},
             )
         service_authenticated = True
+    request.state.service_authenticated = service_authenticated
     request.state.client_ip = _verified_client_ip(
         request, service_authenticated=service_authenticated
     )
@@ -1546,6 +1712,11 @@ async def authenticate_engine_request(request: Request, call_next):
         identity_store.resolve_session, request.headers.get("x-bookward-session")
     )
     if not account:
+        if path == "/auth/oidc/start":
+            return JSONResponse(
+                {"detail": "Authentication required", "code": "session_required"},
+                status_code=401,
+            )
         return JSONResponse({"detail": "Authentication required"}, status_code=401)
     request.state.account = account
     is_restore_route = (
@@ -1621,16 +1792,20 @@ async def local_login(payload: LocalLoginIn, request: Request):
         ) from exc
     if not account:
         raise HTTPException(401, "Username or password is incorrect")
-    raw, account = await asyncio.to_thread(identity_store.create_session, account["id"])
+    raw, account = await asyncio.to_thread(
+        _issue_session, account["id"], request, auth_method="password"
+    )
     return {"session_token": raw, "max_age": identity_store.SESSION_IDLE_HOURS * 3600, "account": account}
 
 
 @app.post("/auth/setup")
-async def initial_admin_setup(payload: InitialAdminIn):
+async def initial_admin_setup(payload: InitialAdminIn, request: Request):
     try:
         account = await identity_store.create_first_admin_async(payload.username, payload.password)
         await asyncio.to_thread(_ensure_profile_database, "legacy")
-        raw, account = await asyncio.to_thread(identity_store.create_session, account["id"])
+        raw, account = await asyncio.to_thread(
+            _issue_session, account["id"], request, auth_method="password"
+        )
         return {"session_token": raw, "max_age": identity_store.SESSION_IDLE_HOURS * 3600, "account": account}
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
@@ -1659,6 +1834,54 @@ def auth_me(request: Request):
 def auth_logout(request: Request):
     identity_store.revoke_session(request.headers.get("x-bookward-session"))
     return {"logged_out": True}
+
+
+@app.get("/auth/sessions")
+def auth_list_sessions(request: Request):
+    account = _principal(request)
+    token_hash = _session_token_hash(account, request)
+    if not token_hash:
+        raise HTTPException(401, "Authentication required")
+    return {
+        "sessions": identity_store.list_account_sessions(
+            account["id"], current_token_hash=token_hash
+        )
+    }
+
+
+@app.post("/auth/sessions/revoke-others")
+@app.delete("/auth/sessions")
+def auth_revoke_other_sessions(request: Request):
+    account = _principal(request)
+    token_hash = _session_token_hash(account, request)
+    if not token_hash:
+        raise HTTPException(401, "Authentication required")
+    try:
+        revoked_count = identity_store.revoke_other_sessions(
+            account["id"], current_token_hash=token_hash
+        )
+    except PermissionError as exc:
+        raise HTTPException(401, str(exc)) from exc
+    return {"revoked": True, "revoked_count": revoked_count}
+
+
+@app.delete("/auth/sessions/{session_id}")
+def auth_revoke_session(session_id: str, request: Request):
+    account = _principal(request)
+    token_hash = _session_token_hash(account, request)
+    if not token_hash:
+        raise HTTPException(401, "Authentication required")
+    try:
+        identity_store.revoke_account_session(
+            account["id"], session_id, current_token_hash=token_hash
+        )
+    except PermissionError as exc:
+        raise HTTPException(401, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"revoked": True, "session_id": session_id.strip()}
 
 
 @app.post("/auth/password/change")
@@ -1696,7 +1919,9 @@ async def change_password(payload: PasswordChangeIn, request: Request):
         raise HTTPException(400, str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
-    raw, updated = await asyncio.to_thread(identity_store.create_session, account["id"])
+    raw, updated = await asyncio.to_thread(
+        _issue_session, account["id"], request, auth_method="password"
+    )
     return {
         "changed": True,
         "session_token": raw,
@@ -1741,7 +1966,20 @@ async def auth_reset_history(
             await asyncio.to_thread(_recover_profile_for_request, account["profile_id"])
         except Exception as exc:
             raise HTTPException(503, RESTORE_FENCE_DETAIL) from exc
-    return await asyncio.to_thread(reset_profile_history, account["profile_id"])
+    def _reset_and_enqueue_score(profile_id: str) -> dict:
+        result = reset_profile_history(profile_id)
+        job_id = result["score_job_id"]
+        if job_id is None:
+            with profile_scope(profile_id), unbind_restore_epoch():
+                job_id = enqueue_job("score", dedupe=True)
+        return {**result, "job_id": job_id}
+
+    try:
+        return await asyncio.to_thread(_reset_and_enqueue_score, account["profile_id"])
+    except BackupError as exc:
+        raise HTTPException(
+            503, "Your Bookward profile is temporarily unavailable. Please try again."
+        ) from exc
 
 
 @app.delete("/auth/account")
@@ -1775,7 +2013,19 @@ async def auth_delete_account(
 @app.get("/admin/accounts")
 def admin_accounts(request: Request):
     _require_admin(request)
-    return {"accounts": identity_store.accounts_list()}
+    accounts = identity_store.accounts_list()
+    profiles_summary = identity_store.profiles_journal_summary()
+    fenced_profiles = [
+        item for item in profiles_summary if item["has_restore_journal"]
+    ]
+    unattached_fenced_profiles = [
+        item for item in fenced_profiles if not item["account_id"]
+    ]
+    return {
+        "accounts": accounts,
+        "fenced_profiles": fenced_profiles,
+        "unattached_fenced_profiles": unattached_fenced_profiles,
+    }
 
 
 @app.post("/admin/accounts")
@@ -1839,7 +2089,7 @@ def admin_set_account_status(account_id: str, payload: dict, request: Request):
         # any migrations accumulated while this account was disabled before
         # making its data available to a new session.
         try:
-            _ensure_profile_database(found["profile_id"])
+            _ensure_profile_database(found["profile_id"], queue_initial_sync=False)
         except ProfileDeletedError as exc:
             raise HTTPException(
                 400, "Account deletion is incomplete; retry deleting this account"
@@ -1917,96 +2167,53 @@ async def admin_delete_account(
         ) from exc
 
 
-@app.delete("/admin/profiles/{profile_id}/restore-journal")
-def admin_delete_restore_journal(profile_id: str, request: Request):
-    _require_admin(request)
-    if (
-        profile_id != "legacy"
-        and profile_id not in identity_store.profile_ids(active_only=False)
-    ):
-        raise HTTPException(404, "Profile not found")
-    try:
-        with profile_scope(profile_id):
-            cleared = clear_interrupted_restore_journal()
-    except ProfileDeletedError as exc:
-        raise HTTPException(
-            400, "Account deletion is incomplete; retry deleting this account"
-        ) from exc
-    return {"cleared": cleared, "profile_id": profile_id}
-
-
 def _valid_oidc_url(value: str, *, allow_local_http: bool = False) -> bool:
-    if any(character.isspace() for character in value):
-        return False
-    try:
-        parsed = urlparse(value)
-        hostname = parsed.hostname
-        parsed.port
-    except ValueError:
-        return False
-    secure = parsed.scheme == "https" or (
-        allow_local_http and parsed.scheme == "http" and hostname in {"localhost", "127.0.0.1"}
-    )
-    return bool(
-        parsed.netloc and hostname and secure and parsed.username is None
-        and parsed.password is None and "#" not in value
-    )
+    return valid_oidc_url(value, allow_local_http=allow_local_http)
 
 
 def _oidc_config():
-    if not (settings.oidc_issuer and settings.oidc_client_id and settings.oidc_client_secret):
-        raise HTTPException(404, "Single sign-on is not configured")
-    issuer = settings.oidc_issuer
-    if not _valid_oidc_url(issuer, allow_local_http=True):
-        raise HTTPException(500, "The configured SSO issuer must use HTTPS")
-    parsed_issuer = urlparse(issuer)
-    if "?" in issuer:
-        raise HTTPException(500, "The configured SSO issuer must use HTTPS")
-    allow_local_http = (
-        parsed_issuer.scheme == "http"
-        and parsed_issuer.hostname in {"localhost", "127.0.0.1"}
-    )
-    discovery_url = f"{issuer.rstrip('/')}/.well-known/openid-configuration"
-    redirect_uri = settings.oidc_redirect_uri or f"{settings.public_url.rstrip('/')}/auth/oidc/callback"
-    if not _valid_oidc_url(redirect_uri, allow_local_http=True):
-        raise HTTPException(500, "The SSO callback URL must use HTTPS")
-    return issuer, discovery_url, redirect_uri, allow_local_http
+    config = resolve_oidc_config()
+    return config.issuer, config.discovery_url, config.redirect_uri, config.allow_local_http
 
 
 async def _oidc_metadata():
-    issuer, discovery_url, redirect_uri, allow_local_http = _oidc_config()
-    try:
-        async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
-            response = await client.get(discovery_url)
-            response.raise_for_status()
-            metadata = response.json()
-    except Exception as exc:
-        raise HTTPException(502, "The SSO provider could not be reached") from exc
-    if not isinstance(metadata, dict) or metadata.get("issuer") != issuer or not all(
-        isinstance(metadata.get(field), str) and metadata[field]
-        for field in ("authorization_endpoint", "token_endpoint", "jwks_uri")
-    ):
-        raise HTTPException(502, "The SSO provider returned invalid discovery metadata")
-    for field in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
-        if not _valid_oidc_url(metadata[field], allow_local_http=allow_local_http):
-            raise HTTPException(502, "The SSO provider returned an insecure endpoint")
-    return issuer, redirect_uri, metadata
+    config, metadata = await oidc_client.get_discovery_metadata()
+    return config.issuer, config.redirect_uri, metadata
 
 
 @app.get("/auth/oidc/start")
 async def oidc_start(request: Request, intent: Literal["login", "link", "enroll"] = "login"):
     account = getattr(request.state, "account", None)
     if intent == "link" and not account:
-        raise HTTPException(401, "Sign in before linking an SSO identity")
+        raise CodedHTTPException(
+            401,
+            "Sign in before linking an SSO identity",
+            code="session_required",
+        )
     if intent == "enroll" and not account:
-        raise HTTPException(401, "Sign in before confirming single sign-on")
+        raise CodedHTTPException(
+            401,
+            "Sign in before confirming single sign-on",
+            code="session_required",
+        )
     if intent == "link":
-        _require_recent_authentication(account)
+        try:
+            _require_recent_authentication(account)
+        except HTTPException as exc:
+            raise CodedHTTPException(
+                exc.status_code,
+                str(exc.detail),
+                code="reauth_required",
+            ) from exc
     if intent == "enroll":
         methods = identity_store.auth_methods(account["id"])
         if not methods["oidc_identities"]:
-            raise HTTPException(400, "Link a single sign-on identity before confirming with SSO")
-    issuer, redirect_uri, metadata = await _oidc_metadata()
+            raise CodedHTTPException(
+                400,
+                "Link a single sign-on identity before confirming with SSO",
+                code="no_linked_identity",
+            )
+    config, metadata = await oidc_client.get_discovery_metadata()
     state = secrets.token_urlsafe(32)
     csrf = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
@@ -2020,25 +2227,19 @@ async def oidc_start(request: Request, intent: Literal["login", "link", "enroll"
             session_token=request.headers.get("x-bookward-session") if session_bound else None,
         )
     except RuntimeError as exc:
-        raise HTTPException(429, "Too many pending SSO sign-ins. Try again shortly.") from exc
-    query_values = {
-        "client_id": settings.oidc_client_id,
-        "response_type": "code",
-        "scope": "openid profile email",
-        "redirect_uri": redirect_uri,
-        "state": state,
-        "nonce": nonce,
-        "code_challenge": challenge,
-        "code_challenge_method": "S256",
-    }
-    if intent == "enroll":
-        query_values["prompt"] = "login"
-        query_values["max_age"] = str(identity_store.ENROLLMENT_VERIFICATION_MINUTES * 60)
-    authorization_endpoint = urlparse(metadata["authorization_endpoint"])
-    query = urlencode(
-        {**dict(parse_qsl(authorization_endpoint.query, keep_blank_values=True)), **query_values}
+        raise CodedHTTPException(
+            429,
+            "Too many pending SSO sign-ins. Try again shortly.",
+            code="rate_limited",
+        ) from exc
+    authorization_url = build_authorization_url(
+        metadata["authorization_endpoint"],
+        redirect_uri=config.redirect_uri,
+        state=state,
+        nonce=nonce,
+        code_challenge=challenge,
+        intent=intent,
     )
-    authorization_url = urlunparse(authorization_endpoint._replace(query=query))
     return {"authorization_url": authorization_url, "csrf": csrf}
 
 
@@ -2050,76 +2251,18 @@ async def oidc_callback(request: Request, code: str = Query(min_length=1, max_le
         state, x_oidc_state or "", request.headers.get("x-bookward-session")
     )
     if not transaction_record:
-        raise HTTPException(400, "The SSO sign-in expired or could not be verified. Please try again.")
-    issuer, redirect_uri, metadata = await _oidc_metadata()
-    auth_methods = metadata.get("token_endpoint_auth_methods_supported", ["client_secret_basic"])
-    if not isinstance(auth_methods, list) or not all(isinstance(method, str) for method in auth_methods):
-        raise HTTPException(502, "The SSO provider returned invalid token authentication metadata")
-    if "client_secret_basic" in auth_methods:
-        token_auth = (settings.oidc_client_id, settings.oidc_client_secret)
-        token_client_fields = {}
-    elif "client_secret_post" in auth_methods:
-        token_auth = None
-        token_client_fields = {
-            "client_id": settings.oidc_client_id,
-            "client_secret": settings.oidc_client_secret,
-        }
-    else:
-        raise HTTPException(502, "The SSO provider does not support a configured client authentication method")
-    try:
-        async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
-            token_response = await client.post(
-                metadata["token_endpoint"],
-                data={
-                    "grant_type": "authorization_code", "code": code,
-                    "redirect_uri": redirect_uri,
-                    "code_verifier": transaction_record["code_verifier"],
-                    **token_client_fields,
-                },
-                auth=token_auth,
-            )
-            token_response.raise_for_status()
-            tokens = token_response.json()
-            id_token = tokens.get("id_token", "")
-            header = jwt.get_unverified_header(id_token)
-            keys_response = await client.get(metadata["jwks_uri"])
-            keys_response.raise_for_status()
-            jwks = keys_response.json().get("keys", [])
-        jwk = next((key for key in jwks if key.get("kid") == header.get("kid")), None)
-        if not jwk:
-            raise ValueError("Unknown signing key")
-        signing_key = jwt.PyJWK.from_dict(jwk).key
-        claims = jwt.decode(
-            id_token, signing_key, algorithms=["RS256", "ES256", "PS256", "EdDSA"],
-            audience=settings.oidc_client_id, issuer=issuer, leeway=60,
-            options={"require": ["exp", "iat", "iss", "sub", "aud", "nonce"]},
+        raise CodedHTTPException(
+            400,
+            "The SSO sign-in expired or could not be verified. Please try again.",
+            code="invalid_state",
         )
-        if not hmac.compare_digest(str(claims.get("nonce", "")), transaction_record["nonce"]):
-            raise ValueError("Invalid nonce")
-        audience = claims.get("aud")
-        authorized_party = claims.get("azp")
-        if authorized_party is not None and authorized_party != settings.oidc_client_id:
-            raise ValueError("Invalid authorized party")
-        if isinstance(audience, list) and len(audience) > 1 and authorized_party != settings.oidc_client_id:
-            raise ValueError("Invalid authorized party")
-        subject = claims.get("sub")
-        if not isinstance(subject, str) or not subject or len(subject) > 255:
-            raise ValueError("Invalid subject")
-        if transaction_record["purpose"] == "enroll":
-            auth_time = claims.get("auth_time")
-            now_epoch = time.time()
-            max_age_seconds = identity_store.ENROLLMENT_VERIFICATION_MINUTES * 60 + 60
-            if (
-                auth_time is None
-                or isinstance(auth_time, bool)
-                or not isinstance(auth_time, (int, float))
-                or not (now_epoch - max_age_seconds <= auth_time <= now_epoch + 60)
-            ):
-                raise ValueError("Missing or stale authentication time")
-    except Exception as exc:
-        LOGGER.info("Rejected OIDC callback: %s", type(exc).__name__)
-        raise HTTPException(401, "The SSO provider could not verify this sign-in") from exc
-
+    issuer, claims = await oidc_client.exchange_code_and_verify(
+        code=code,
+        code_verifier=transaction_record["code_verifier"],
+        expected_nonce=transaction_record["nonce"],
+        purpose=transaction_record["purpose"],
+    )
+    subject = claims["sub"]
     email_claim = claims.get("email")
     email = email_claim[:320] if isinstance(email_claim, str) else ""
     name_claim = claims.get("name") or claims.get("preferred_username")
@@ -2127,37 +2270,76 @@ async def oidc_callback(request: Request, code: str = Query(min_length=1, max_le
     if transaction_record["purpose"] == "link":
         current = getattr(request.state, "account", None)
         if not current or current["id"] != transaction_record["account_id"]:
-            raise HTTPException(401, "Sign in again before linking this identity")
+            raise CodedHTTPException(
+                401,
+                "Sign in again before linking this identity",
+                code="session_required",
+            )
         try:
             identity_store.link_oidc_identity(current["id"], issuer, subject, email)
         except PermissionError as exc:
-            raise HTTPException(409, str(exc)) from exc
+            raise CodedHTTPException(409, str(exc), code="identity_conflict") from exc
         return {"linked": True, "account": current}
     if transaction_record["purpose"] == "enroll":
         current = getattr(request.state, "account", None)
         if not current or current["id"] != transaction_record["account_id"]:
-            raise HTTPException(401, "Sign in again before confirming single sign-on")
-        matched = identity_store.account_for_oidc_identity(issuer, subject)
-        if not matched or matched["id"] != current["id"]:
-            raise HTTPException(403, "Sign in with an SSO identity already linked to this account")
+            raise CodedHTTPException(
+                401,
+                "Sign in again before confirming single sign-on",
+                code="session_required",
+            )
+        resolution = identity_store.resolve_oidc_identity(issuer, subject)
+        if (
+            resolution.status != "active"
+            or not resolution.account
+            or resolution.account["id"] != current["id"]
+        ):
+            raise CodedHTTPException(
+                403,
+                "Sign in with an SSO identity already linked to this account",
+                code="identity_mismatch",
+            )
         if not identity_store.mark_session_enrollment_verified(request.headers.get("x-bookward-session")):
-            raise HTTPException(401, "Sign in again before confirming single sign-on")
+            raise CodedHTTPException(
+                401,
+                "Sign in again before confirming single sign-on",
+                code="session_required",
+            )
         return {"enroll_verified": True, "account": current}
 
-    account = identity_store.account_for_oidc_identity(issuer, subject)
+    resolution = identity_store.resolve_oidc_identity(issuer, subject)
+    if resolution.status == "disabled":
+        raise CodedHTTPException(
+            403,
+            "This SSO account is disabled",
+            code="account_disabled",
+        )
+    account = resolution.account
     if not account and settings.oidc_auto_provision:
         try:
             account = identity_store.create_oidc_account(issuer, subject, email, name)
         except PermissionError as exc:
-            raise HTTPException(403, "This SSO account is disabled") from exc
+            raise CodedHTTPException(
+                403,
+                "This SSO account is disabled",
+                code="account_disabled",
+            ) from exc
     if not account:
-        raise HTTPException(403, "This SSO identity is not linked to a Bookward account")
+        raise CodedHTTPException(
+            403,
+            "This SSO identity is not linked to a Bookward account",
+            code="identity_unlinked",
+        )
     try:
         _ensure_profile_database(account["profile_id"])
     except Exception as exc:
         LOGGER.exception("Could not initialize OIDC profile %s", account["profile_id"])
-        raise HTTPException(503, "Your Bookward profile is temporarily unavailable. Please try again.") from exc
-    raw, account = identity_store.create_session(account["id"])
+        raise CodedHTTPException(
+            503,
+            "Your Bookward profile is temporarily unavailable. Please try again.",
+            code="profile_unavailable",
+        ) from exc
+    raw, account = _issue_session(account["id"], request, auth_method="oidc")
     return {"session_token": raw, "max_age": identity_store.SESSION_IDLE_HOURS * 3600, "account": account}
 
 
@@ -2433,8 +2615,10 @@ class EngineSettings(BaseModel):
     embedding_model: str = "hashing-768"
     embedding_url: str = ""
     embedding_api_key: str = ""
+    clear_embedding_api_key: bool = False
     librarr_url: str = ""
     librarr_api_key: str = ""
+    clear_librarr_api_key: bool = False
     librarr_media_type: str = "audiobook"
 
     def validate_values(
@@ -2442,6 +2626,7 @@ class EngineSettings(BaseModel):
         *,
         validate_embedding: bool = True,
         validate_librarr: bool = True,
+        check_embedding_host: bool = True,
         check_librarr_host: bool = True,
     ):
         if validate_embedding:
@@ -2450,6 +2635,8 @@ class EngineSettings(BaseModel):
             if parsed and parsed.scheme not in {"http","https"}: raise ValueError("embedding URL must use HTTP or HTTPS")
             if parsed and (parsed.username or parsed.password or parsed.query or parsed.fragment): raise ValueError("embedding URL cannot contain credentials, query parameters, or fragments")
             if self.embedding_backend in {"ollama","openai-compatible"} and not self.embedding_url: raise ValueError("Remote embedding providers require an endpoint URL")
+            if check_embedding_host and self.embedding_url:
+                validate_service_url(self.embedding_url, embedding_allowed_hosts())
         if validate_librarr:
             parsed = urlparse(self.librarr_url) if self.librarr_url else None
             if parsed and parsed.scheme not in {"http","https"}: raise ValueError("Librarr URL must use HTTP or HTTPS")
@@ -2515,10 +2702,50 @@ def _parse_json_list(raw: Any) -> list[Any]:
         return []
 
 
+def _load_candidate_provenance_series_tags(
+    candidate_ids: Sequence[int], connection=None
+) -> dict[int, list[str]]:
+    ids = sorted({int(cid) for cid in candidate_ids if cid is not None})
+    if not ids:
+        return {}
+    fetch = (
+        (lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()])
+        if connection is not None
+        else rows
+    )
+    out: dict[int, list[str]] = {}
+    for start in range(0, len(ids), 500):
+        batch = ids[start : start + 500]
+        placeholders = ",".join("?" for _ in batch)
+        try:
+            prov_rows = fetch(
+                "SELECT entity_id,source_payload FROM metadata_field_provenance "
+                f"WHERE entity_type='candidate' AND field='genres' AND entity_id IN ({placeholders}) "
+                "ORDER BY id",
+                batch,
+            )
+        except sqlite3.OperationalError:
+            return out
+        for prov in prov_rows:
+            try:
+                decoded = json.loads(prov.get("source_payload") or "{}")
+            except (TypeError, ValueError):
+                continue
+            payload = decoded.get("payload") if isinstance(decoded, dict) else None
+            tags = payload.get("series_tags") if isinstance(payload, dict) else None
+            if isinstance(tags, list) and tags:
+                bucket = out.setdefault(int(prov["entity_id"]), [])
+                for tag in tags:
+                    tag_str = str(tag).strip()
+                    if tag_str and tag_str not in bucket:
+                        bucket.append(tag_str)
+    return out
+
+
 def _distinct_genres(items: list[dict[str, Any]]) -> list[str]:
     seen: dict[str, str] = {}
     for item in items:
-        for genre in _parse_json_list(item.get("genres")):
+        for genre in normalize_subjects(_parse_json_list(item.get("genres")), limit=8):
             cleaned = str(genre).strip()
             if cleaned:
                 seen.setdefault(cleaned.casefold(), cleaned)
@@ -2535,12 +2762,14 @@ def _matches_recommendation_filter(
     genre_norm = (genre or "").strip().casefold()
     if not search_norm and not genre_norm:
         return True
-    genres = [str(value).strip() for value in _parse_json_list(item.get("genres")) if str(value).strip()]
+    raw_genres = _parse_json_list(item.get("genres"))
+    genres = normalize_subjects(raw_genres, limit=8)
     if genre_norm and not any(value.casefold() == genre_norm for value in genres):
         return False
     if search_norm:
+        series_label = item.get("series_label") or derive_series_label(item.get("title"), raw_genres) or ""
         haystack = (
-            f"{item.get('title', '')} {item.get('author', '')} "
+            f"{item.get('title', '')} {item.get('author', '')} {series_label} "
             f"{' '.join(genres)} {item.get('description', '')}"
         ).casefold()
         if search_norm not in haystack:
@@ -2549,11 +2778,19 @@ def _matches_recommendation_filter(
 
 
 def _format_recommendation_item(
-    item: dict[str, Any], *, format_urls: bool = True
+    item: dict[str, Any],
+    *,
+    format_urls: bool = True,
+    provenance_series_tags: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     formatted = dict(item)
     formatted["source_enabled"] = bool(formatted.get("source_enabled", 1))
-    formatted["genres"] = _parse_json_list(formatted.get("genres"))
+    raw_genres = _parse_json_list(formatted.get("genres"))
+    series_inputs = [*raw_genres, *(provenance_series_tags or ())]
+    formatted["series_label"] = formatted.get("series_label") or derive_series_label(
+        formatted.get("title"), series_inputs
+    )
+    formatted["genres"] = normalize_subjects(raw_genres, limit=8)
     formatted["explanation"] = normalize_explanation_items(
         _parse_json_list(formatted.get("explanation")),
         genres=formatted["genres"],
@@ -3190,6 +3427,68 @@ def overview_payload(
             name: connection.execute(f"SELECT COUNT(*) count FROM {name}").fetchone()["count"]
             for name in ("reads", "candidates", "sources")
         }
+        counts["accepted_candidates"] = connection.execute(
+            """
+            SELECT COUNT(*) count
+            FROM candidates c
+            JOIN candidate_quality q ON q.candidate_id = c.id
+            WHERE q.quality_status = 'accepted'
+            """
+        ).fetchone()["count"]
+        counts["recommended_candidates"] = connection.execute(
+            """
+            SELECT COUNT(*) count
+            FROM candidates c
+            JOIN candidate_quality q ON q.candidate_id = c.id
+            JOIN sources s ON s.id = c.source_id
+            WHERE c.status = 'recommended'
+              AND q.quality_status = 'accepted'
+              AND s.enabled = 1
+            """
+        ).fetchone()["count"]
+        counts["decision_candidates"] = connection.execute(
+            """
+            SELECT COUNT(*) count
+            FROM candidates c
+            WHERE c.status IN ('saved', 'imported', 'maybe_later')
+               OR (
+                   c.status = 'rejected'
+                   AND EXISTS (
+                       SELECT 1 FROM feedback f
+                       WHERE f.candidate_id = c.id
+                         AND f.action = 'reject'
+                         AND f.undone_at IS NULL
+                   )
+               )
+            """
+        ).fetchone()["count"]
+        prep_row = connection.execute(
+            """
+            SELECT
+                EXISTS(
+                    SELECT 1 FROM jobs
+                    WHERE status IN ('queued', 'running')
+                      AND (kind IN ('sync', 'sync_due') OR kind LIKE 'source:%')
+                ) AS scanning,
+                EXISTS(
+                    SELECT 1 FROM jobs
+                    WHERE status IN ('queued', 'running')
+                      AND kind IN (
+                          'score',
+                          'rebuild_embeddings',
+                          'candidate_quality',
+                          'candidate_quality_recovery'
+                      )
+                ) AS scoring
+            """
+        ).fetchone()
+        scanning_active = bool(prep_row["scanning"])
+        scoring_active = bool(prep_row["scoring"])
+        preparation = {
+            "active": scanning_active or scoring_active,
+            "scanning": scanning_active,
+            "scoring": scoring_active,
+        }
         identity_context = _recommendation_identity_context(connection)
         private = private_settings(connection)
         prepared = _prepare_tracked_recommendations(
@@ -3251,6 +3550,7 @@ def overview_payload(
     recommendation_genres = list(pool_summary.get("recommendation_genres") or [])
     return {
         "counts": counts,
+        "preparation": preparation,
         "recommendations": recommendations,
         "recommendations_has_more": recommendations_has_more,
         "recommendation_genres": recommendation_genres,
@@ -3774,10 +4074,22 @@ def _recommendation_rows(
     if is_decision_archive:
         clauses = []
     else:
+        cs_enabled_clause = (
+            "OR EXISTS ("
+            "    SELECT 1 FROM candidate_sources cs "
+            "    JOIN sources s2 ON s2.id=cs.source_id "
+            "    WHERE cs.candidate_id=c.id AND s2.enabled=1"
+            ")"
+            if has_candidate_sources_table(connection)
+            else ""
+        )
         clauses = [
             "c.status NOT IN ('rejected','maybe_later')",
             "(c.status IN ('saved','imported') OR q.quality_status='accepted')",
-            "(c.status IN ('saved','imported') OR s.enabled=1)",
+            "("
+            "c.status IN ('saved','imported') "
+            f"OR COALESCE(s.enabled, 0)=1 {cs_enabled_clause}"
+            ")",
         ]
     params: list[object] = []
     if statuses:
@@ -3829,6 +4141,18 @@ def _recommendation_rows(
         if connection is not None
         else rows(query, params)
     )
+    eligible_sources = (
+        {}
+        if is_decision_archive
+        else resolve_eligible_candidate_sources(
+            [
+                item
+                for item in result
+                if item["status"] not in {"saved", "imported"}
+            ],
+            con=connection,
+        )
+    )
     if identity_context is None:
         identity_context = _recommendation_identity_context(connection)
     read_identity_index, shortlisted_keys = identity_context
@@ -3847,6 +4171,11 @@ def _recommendation_rows(
                 continue
             visible.append(item)
             continue
+        if not is_decision_archive:
+            eligible_source = eligible_sources.get(int(item["id"]))
+            if eligible_source is None:
+                continue
+            item = apply_eligible_source_attribution(item, eligible_source)
         if read_identity_index.matches(item) or keys & shortlisted_keys:
             continue
         if item["status"] == "recommended" and keys & seen_recommendation_keys:
@@ -3936,9 +4265,18 @@ def recommendation_list(
             identity_context=identity_context,
             include_imported=effective_include_imported,
         )
+    provenance_series_map = _load_candidate_provenance_series_tags(
+        [int(item["id"]) for item in result if item.get("id") is not None],
+        connection,
+    )
     for item in result:
         item["source_enabled"] = bool(item.get("source_enabled", 1))
-        item["genres"] = _parse_json_list(item.get("genres"))
+        raw_genres = _parse_json_list(item.get("genres"))
+        prov_tags = provenance_series_map.get(int(item["id"]), []) if item.get("id") is not None else []
+        item["series_label"] = item.get("series_label") or derive_series_label(
+            item.get("title"), [*raw_genres, *prov_tags]
+        )
+        item["genres"] = normalize_subjects(raw_genres, limit=8)
         item["explanation"] = normalize_explanation_items(
             _parse_json_list(item.get("explanation")),
             genres=item["genres"],
@@ -4154,20 +4492,47 @@ def _mark_candidate_read_in_connection(
     return read, already_present
 
 
-def _ensure_candidate_restorable(candidate) -> None:
-    if not int(candidate["source_enabled"]):
-        source_label = str(candidate["source_name"] or "its source").strip()
+def _ensure_candidate_restorable(candidate, *, con=None) -> None:
+    candidate_dict = dict(candidate)
+    has_enabled_source = bool(int(candidate_dict.get("source_enabled") or 0))
+    if (
+        not has_enabled_source
+        and candidate_dict.get("id") is not None
+        and has_candidate_sources_table(con)
+    ):
+        query_sql = (
+            "SELECT 1 FROM candidate_sources cs "
+            "JOIN sources s ON s.id=cs.source_id "
+            "WHERE cs.candidate_id=? AND s.enabled=1 LIMIT 1"
+        )
+        enabled_row = (
+            con.execute(query_sql, (int(candidate_dict["id"]),)).fetchone()
+            if con is not None
+            else row(query_sql, (int(candidate_dict["id"]),))
+        )
+        has_enabled_source = bool(enabled_row)
+    if not has_enabled_source:
+        source_label = str(candidate_dict.get("source_name") or "its source").strip()
         raise HTTPException(
             409,
             f"Cannot return this book to Discover while {source_label} is disabled. "
             "Re-enable the source in Sources, or Shortlist or Mark Read from History.",
         )
-    if str(candidate["quality_status"]) != "accepted":
+    if str(candidate_dict.get("quality_status")) != "accepted":
         raise HTTPException(
             409,
             "Cannot return this book to Discover because it has not passed catalog quality checks. "
             "You can still Shortlist or Mark Read from History.",
         )
+    if candidate_dict.get("id") is not None:
+        eligible = resolve_eligible_candidate_sources([candidate_dict], con=con)
+        if int(candidate_dict["id"]) not in eligible:
+            source_label = str(candidate_dict.get("source_name") or "its source").strip()
+            raise HTTPException(
+                409,
+                f"Cannot return this book to Discover while {source_label} filters exclude its genres. "
+                "Update the source filters in Sources, or Shortlist or Mark Read from History.",
+            )
 
 
 def _clear_explicit_feedback_outcomes(
@@ -4221,7 +4586,7 @@ def feedback(candidate_id: int, payload: FeedbackIn):
     }[payload.action]
     with transaction() as con:
         candidate = con.execute(
-            "SELECT c.status, COALESCE(s.enabled, 0) AS source_enabled, "
+            "SELECT c.id, c.genres, c.source_id, c.status, COALESCE(s.enabled, 0) AS source_enabled, "
             "s.name AS source_name, COALESCE(q.quality_status, 'pending') AS quality_status "
             "FROM candidates c "
             "LEFT JOIN sources s ON s.id=c.source_id "
@@ -4232,7 +4597,7 @@ def feedback(candidate_id: int, payload: FeedbackIn):
         if not candidate:
             raise HTTPException(404, "Recommendation not found")
         if payload.action == "restore":
-            _ensure_candidate_restorable(candidate)
+            _ensure_candidate_restorable(candidate, con=con)
         previous_status = str(candidate["status"])
         con.execute("UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (status,candidate_id))
         feedback_id = con.execute(
@@ -4797,31 +5162,23 @@ async def _sync_goodreads_rss(url: str):
     except Exception as exc:
         attempted_at = datetime.now(UTC).isoformat(timespec="seconds")
         message = safe_error_message(exc, limit=300)
-        with transaction() as con:
-            for key, value in (
-                ("goodreads_rss_last_status", "failed"),
-                ("goodreads_rss_last_attempt_at", attempted_at),
-                ("goodreads_rss_last_error", message),
-            ):
-                con.execute(
-                    "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
-                    (key, value),
-                )
+        upsert_settings(
+            {
+                "goodreads_rss_last_status": "failed",
+                "goodreads_rss_last_attempt_at": attempted_at,
+                "goodreads_rss_last_error": message,
+            }
+        )
         raise
     synced_at = datetime.now(UTC).isoformat(timespec="seconds")
-    with transaction() as con:
-        for key, value in (
-            ("goodreads_rss_last_sync_at", synced_at),
-            ("goodreads_rss_last_status", "succeeded"),
-            ("goodreads_rss_last_attempt_at", synced_at),
-            ("goodreads_rss_last_error", ""),
-        ):
-            con.execute(
-                "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
-                (key, value),
-            )
+    upsert_settings(
+        {
+            "goodreads_rss_last_sync_at": synced_at,
+            "goodreads_rss_last_status": "succeeded",
+            "goodreads_rss_last_attempt_at": synced_at,
+            "goodreads_rss_last_error": "",
+        }
+    )
     return {"imported": count, "shelves": shelves, "synced_at": synced_at}
 
 
@@ -4834,24 +5191,13 @@ def update_goodreads_rss_settings(payload: GoodreadsRSSSettingsIn):
         except ValueError as exc:
             raise HTTPException(400, safe_error_message(exc)) from exc
     with transaction() as con:
-        existing_row = con.execute(
-            "SELECT value,secret FROM settings WHERE key='goodreads_rss_url'"
-        ).fetchone()
-        previous_url = ""
-        if existing_row and existing_row["value"]:
-            try:
-                previous_url = (
-                    unseal(existing_row["value"])
-                    if existing_row["secret"]
-                    else str(existing_row["value"])
-                ).strip()
-            except Exception:
-                previous_url = ""
-        con.execute(
-            "INSERT INTO settings(key,value,secret) VALUES('goodreads_rss_url',?,1) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=1,updated_at=CURRENT_TIMESTAMP",
-            (seal(url) if url else "",),
-        )
+        try:
+            previous_url = str(
+                private_setting("goodreads_rss_url", "", connection=con) or ""
+            ).strip()
+        except Exception:
+            previous_url = ""
+        upsert_setting("goodreads_rss_url", url, connection=con)
         if not url or (previous_url and previous_url != url):
             previous_rss_shelves = [
                 dict(row)
@@ -4865,22 +5211,19 @@ def update_goodreads_rss_settings(payload: GoodreadsRSSSettingsIn):
             )
             ingestion.purge_deleted_shelf_evidence(con, previous_rss_shelves)
             if not url:
-                for key, value in (
-                    ("goodreads_rss_last_sync_at", ""),
-                    ("goodreads_rss_last_status", ""),
-                    ("goodreads_rss_last_attempt_at", ""),
-                    ("goodreads_rss_last_error", ""),
-                    ("goodreads_rss_last_scheduled_date", ""),
-                ):
-                    con.execute(
-                        "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
-                        (key, value),
-                    )
+                upsert_settings(
+                    {
+                        "goodreads_rss_last_sync_at": "",
+                        "goodreads_rss_last_status": "",
+                        "goodreads_rss_last_attempt_at": "",
+                        "goodreads_rss_last_error": "",
+                        "goodreads_rss_last_scheduled_date": "",
+                    },
+                    connection=con,
+                )
             else:
-                con.execute(
-                    "INSERT INTO settings(key,value,secret) VALUES('goodreads_rss_last_scheduled_date','',0) "
-                    "ON CONFLICT(key) DO UPDATE SET value='',secret=0,updated_at=CURRENT_TIMESTAMP"
+                upsert_setting(
+                    "goodreads_rss_last_scheduled_date", "", connection=con
                 )
     return {"saved": True, "configured": bool(url)}
 
@@ -5146,6 +5489,10 @@ def _is_builtin_demo_source(source) -> bool:
     return source["url"] == "builtin://upcoming" or source["kind"] == "builtin"
 
 
+def _completed_one_time_snapshot(source) -> bool:
+    return source["lifecycle"] == "one_time" and bool(source["last_scanned_at"])
+
+
 def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int, int, int]:
     became_enabled = not source["enabled"]
     purged_demo = 0
@@ -5160,8 +5507,8 @@ def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int, int, int
         )
     con.execute(
         "UPDATE sources SET enabled=1-enabled, "
-        "last_scanned_at=CASE WHEN enabled=0 AND lifecycle='one_time' THEN NULL ELSE last_scanned_at END, "
-        "last_attempted_at=CASE WHEN enabled=0 AND lifecycle='one_time' THEN NULL ELSE last_attempted_at END "
+        "last_attempted_at=CASE WHEN enabled=0 AND lifecycle='one_time' "
+        "AND last_scanned_at IS NULL THEN NULL ELSE last_attempted_at END "
         "WHERE id=?",
         (source_id,),
     )
@@ -5182,6 +5529,8 @@ def _source_toggle_job_id(
     source_id: int, source, became_enabled: bool, purged_demo: int
 ) -> int | None:
     if became_enabled and source["kind"] not in {"builtin", "association"}:
+        if _completed_one_time_snapshot(source):
+            return enqueue_job("score", dedupe=True)
         return enqueue_job(f"source:{source_id}", dedupe=True)
     if _is_builtin_demo_source(source) and (purged_demo > 0 or became_enabled):
         return enqueue_job("score", dedupe=True)
@@ -5192,7 +5541,7 @@ def _source_toggle_job_id(
 def toggle_default_source():
     with transaction() as con:
         source = con.execute(
-            "SELECT id,url,enabled,kind,lifecycle FROM sources WHERE is_default=1 ORDER BY name,id LIMIT 1"
+            "SELECT id,url,enabled,kind,lifecycle,last_scanned_at FROM sources WHERE is_default=1 ORDER BY name,id LIMIT 1"
         ).fetchone()
         if not source:
             raise HTTPException(404, "Default source not found.")
@@ -5221,7 +5570,7 @@ def toggle_default_source():
 @app.put("/api/sources/{source_id}/toggle")
 def toggle_source(source_id:int):
     with transaction() as con:
-        source = con.execute("SELECT url,enabled,kind,lifecycle FROM sources WHERE id=?", (source_id,)).fetchone()
+        source = con.execute("SELECT url,enabled,kind,lifecycle,last_scanned_at FROM sources WHERE id=?", (source_id,)).fetchone()
         if not source: raise HTTPException(404,"Source not found")
         (
             became_enabled,
@@ -5233,8 +5582,11 @@ def toggle_source(source_id:int):
             "SELECT * FROM sources WHERE id=?", (source_id,)
         ).fetchone()
     if became_enabled and source["kind"] not in {"builtin", "association"}:
-        _bump_source_scan_generation(source_id)
-        job_id = enqueue_followup_job(f"source:{source_id}")
+        if _completed_one_time_snapshot(source):
+            job_id = enqueue_job("score", dedupe=True)
+        else:
+            _bump_source_scan_generation(source_id)
+            job_id = enqueue_followup_job(f"source:{source_id}")
     elif _is_builtin_demo_source(source) and (purged_demo > 0 or became_enabled):
         job_id = enqueue_job("score", dedupe=True)
     else:
@@ -5252,12 +5604,7 @@ def toggle_source(source_id:int):
 
 @app.put("/api/sources/schedule")
 def update_source_schedule(payload: SourceScheduleIn):
-    with transaction() as con:
-        con.execute(
-            "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
-            ("source_sync_interval_hours", str(payload.interval_hours)),
-        )
+    upsert_setting("source_sync_interval_hours", str(payload.interval_hours))
     return {"saved": True, "interval_hours": payload.interval_hours}
 
 
@@ -5270,14 +5617,7 @@ def nyt_settings():
 def update_nyt_settings(payload: NYTApiKeyIn):
     current = private_settings().get("nyt_api_key", "")
     api_key = current if payload.api_key is None else payload.api_key.strip()
-    stored = seal(api_key) if api_key else ""
-    with transaction() as con:
-        con.execute(
-            "INSERT INTO settings(key,value,secret) VALUES('nyt_api_key',?,1) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=1,"
-            "updated_at=CURRENT_TIMESTAMP",
-            (stored,),
-        )
+    upsert_setting("nyt_api_key", api_key)
     return {"saved": True, "api_key_set": bool(api_key)}
 
 
@@ -5389,15 +5729,9 @@ async def update_google_books_settings(payload: GoogleBooksKeyIn):
             validation = await validate_google_books_api_key(api_key)
         except ValueError as exc:
             raise HTTPException(400, safe_error_message(exc)) from exc
-    stored = seal(api_key) if api_key else ""
     requeued_quality = False
     with transaction() as con:
-        con.execute(
-            "INSERT INTO settings(key,value,secret) VALUES('association_google_books_api_key',?,1) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=1,"
-            "updated_at=CURRENT_TIMESTAMP",
-            (stored,),
-        )
+        upsert_setting("association_google_books_api_key", api_key, connection=con)
         if submitted_new_key:
             requeued_quality = _clear_google_books_metadata_lockouts(con)
     job_ids = (
@@ -5460,15 +5794,7 @@ def update_llm_rerank_settings(payload: LLMRerankSettingsIn):
         "llm_rerank_model": payload.model.strip(),
         "llm_rerank_api_key": profile_api_key,
     }
-    with transaction() as con:
-        for key, value in values.items():
-            secret = key == "llm_rerank_api_key"
-            stored = seal(value) if secret and value else value
-            con.execute(
-                "INSERT INTO settings(key,value,secret) VALUES(?,?,?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret,updated_at=CURRENT_TIMESTAMP",
-                (key, stored, 1 if secret else 0),
-            )
+    upsert_settings(values)
     clear_llm_rerank_cache(current_profile_id() or "legacy")
     return {"saved": True, "llm_rerank": safe_llm_rerank_settings()}
 
@@ -5706,6 +6032,10 @@ def update_source(source_id: int, payload: SourceUpdateIn):
     ):
         _bump_source_scan_generation(source_id)
         job_id = enqueue_followup_job(f"source:{source_id}")
+        if payload.filters is not None:
+            enqueue_job("score", dedupe=True)
+    elif payload.filters is not None:
+        job_id = enqueue_job("score", dedupe=True)
     updated_source = row("SELECT * FROM sources WHERE id=?", (source_id,))
     return {
         "id": source_id,
@@ -5785,16 +6115,7 @@ def _save_digest_settings(updates: dict):
         "digest_smtp_username": merged["smtp_username"],
         "digest_smtp_password": merged["smtp_password"],
     }
-    secret_keys = {"digest_discord_webhook_url", "digest_smtp_username", "digest_smtp_password"}
-    with transaction() as con:
-        for key, value in storage.items():
-            is_secret = key in secret_keys
-            stored = seal(value) if is_secret and value else value
-            con.execute(
-                "INSERT INTO settings(key,value,secret) VALUES(?,?,?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret,updated_at=CURRENT_TIMESTAMP",
-                (key, stored, 1 if is_secret else 0),
-            )
+    upsert_settings(storage)
     return safe_digest_settings(private_settings())
 
 
@@ -5856,21 +6177,42 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
         items: list[dict[str, Any]] = []
         if ids:
             placeholders = ",".join("?" for _ in ids)
+            cs_delivery_clause = (
+                "    OR EXISTS ("
+                "        SELECT 1 FROM candidate_sources cs "
+                "        JOIN sources s2 ON s2.id=cs.source_id "
+                "        WHERE cs.candidate_id=c.id AND s2.enabled=1"
+                "    )"
+                if has_candidate_sources_table(connection)
+                else ""
+            )
             projection = _candidate_quality_identity_projection(connection)
-            candidate_rows = {
-                int(item["id"]): dict(item)
+            raw_delivery_rows = [
+                dict(item)
                 for item in connection.execute(
-                    f"SELECT c.*,s.name source_name,COALESCE(s.enabled,1) source_enabled,"
+                    f"SELECT c.*,s.name source_name,COALESCE(s.enabled,0) source_enabled,"
                     f"q.metadata_confidence,{projection} "
                     "FROM candidates c "
-                    "JOIN sources s ON s.id=c.source_id "
+                    "LEFT JOIN sources s ON s.id=c.source_id "
                     "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                     f"WHERE c.id IN ({placeholders}) "
                     "AND c.status='recommended' "
                     "AND q.quality_status='accepted' "
-                    "AND s.enabled=1",
+                    "AND ("
+                    f"    COALESCE(s.enabled, 0)=1 {cs_delivery_clause}"
+                    ")",
                     ids,
                 ).fetchall()
+            ]
+            eligible_delivery_sources = resolve_eligible_candidate_sources(
+                raw_delivery_rows, con=connection
+            )
+            candidate_rows = {
+                int(item["id"]): apply_eligible_source_attribution(
+                    item, eligible_delivery_sources[int(item["id"])]
+                )
+                for item in raw_delivery_rows
+                if int(item["id"]) in eligible_delivery_sources
             }
             read_identity_index, shortlisted_keys = _recommendation_identity_context(
                 connection
@@ -6071,14 +6413,7 @@ async def update_association_settings(payload: AssociationSettingsIn):
             raise HTTPException(400, safe_error_message(exc)) from exc
     requeued_quality = False
     with transaction() as con:
-        for key, value in values.items():
-            secret = key.endswith("api_key")
-            stored = seal(value) if secret and value else value
-            con.execute(
-                "INSERT INTO settings(key,value,secret) VALUES(?,?,?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret,updated_at=CURRENT_TIMESTAMP",
-                (key, stored, 1 if secret else 0),
-            )
+        upsert_settings(values, connection=con)
         if submitted_new_google_key:
             requeued_quality = _clear_google_books_metadata_lockouts(con)
     if submitted_new_google_key:
@@ -6166,14 +6501,6 @@ def association_runs(limit: int = Query(default=20, ge=1, le=100)):
             ("librarything_multirecommendations",),
         )[0]["count"],
     }
-
-def private_settings(connection=None):
-    items = connection.execute("SELECT key,value,secret FROM settings").fetchall() if connection is not None else rows("SELECT key,value,secret FROM settings")
-    return {
-        item["key"]: unseal(item["value"]) if item["secret"] else item["value"]
-        for item in items
-    }
-
 
 def safe_association_settings(connection=None, private=None):
     if private is None:
@@ -6294,19 +6621,33 @@ def delete_api_token(token_id: int):
 def revoke_api_token(token_id: int):
     return _revoke_api_token(token_id)
 
+EMBEDDING_VERIFICATION_TIMEOUT_SECONDS = 90.0
+
+
 @app.put("/api/settings")
 @fenced_async
-async def update_settings(payload: EngineSettings):
+async def update_settings(payload: EngineSettings, request: Request):
     embedding_fields = (
         "embedding_backend", "embedding_model", "embedding_url", "embedding_api_key"
     )
     librarr_fields = (
         "librarr_url", "librarr_api_key", "librarr_media_type"
     )
-    updates = payload.model_dump(exclude_unset=True)
-    for key in ("embedding_api_key", "librarr_api_key"):
+    updates = payload.model_dump(
+        exclude_unset=True,
+        exclude={"clear_embedding_api_key", "clear_librarr_api_key"},
+    )
+    for key in ("embedding_url", "embedding_api_key", "librarr_url", "librarr_api_key"):
         if key in updates:
             updates[key] = updates[key].strip()
+    if payload.clear_embedding_api_key:
+        updates["embedding_api_key"] = ""
+    if payload.clear_librarr_api_key:
+        updates["librarr_api_key"] = ""
+    clear_flags = {
+        "embedding_api_key": payload.clear_embedding_api_key,
+        "librarr_api_key": payload.clear_librarr_api_key,
+    }
 
     def _merge_settings(stored: dict) -> tuple[dict, dict]:
         base = {
@@ -6320,41 +6661,70 @@ async def update_settings(payload: EngineSettings):
         }
         merged = {**base, **updates}
         for key in ("embedding_api_key", "librarr_api_key"):
-            if not merged[key]:
+            if not merged[key] and not clear_flags[key]:
                 merged[key] = stored.get(key, "")
         return base, merged
 
-    current = private_settings()
+    current = await asyncio.to_thread(private_settings)
     current_values, values = _merge_settings(current)
-    has_embedding_fields = any(key in payload.model_fields_set for key in embedding_fields)
-    has_librarr_fields = any(key in payload.model_fields_set for key in librarr_fields)
+    effective_fields_set = set(payload.model_fields_set)
+    if payload.clear_embedding_api_key:
+        effective_fields_set.add("embedding_api_key")
+    if payload.clear_librarr_api_key:
+        effective_fields_set.add("librarr_api_key")
+    has_embedding_fields = any(key in effective_fields_set for key in embedding_fields)
+    has_librarr_fields = any(key in effective_fields_set for key in librarr_fields)
     try:
-        EngineSettings(**values).validate_values(
-            validate_embedding=has_embedding_fields or not payload.model_fields_set,
-            validate_librarr=has_librarr_fields or not payload.model_fields_set,
-            check_librarr_host="librarr_url" in payload.model_fields_set,
+        await asyncio.to_thread(
+            lambda: EngineSettings(**values).validate_values(
+                validate_embedding=has_embedding_fields or not effective_fields_set,
+                validate_librarr=has_librarr_fields or not effective_fields_set,
+                check_embedding_host=(
+                    "embedding_url" in effective_fields_set
+                    or values["embedding_backend"] in {"ollama", "openai-compatible"}
+                ),
+                check_librarr_host="librarr_url" in effective_fields_set,
+            )
         )
     except ValueError as exc:
-        raise HTTPException(400, safe_error_message(exc))
+        raise HTTPException(400, safe_error_message(exc)) from exc
     if (
-        "librarr_url" in payload.model_fields_set
+        not payload.clear_librarr_api_key
+        and "librarr_url" in effective_fields_set
         and values["librarr_url"].strip()
         and not values["librarr_api_key"].strip()
     ):
         raise HTTPException(400, "Enter a Librarr API key for the first connection.")
     embedding_changed = any(
-        key in payload.model_fields_set and values[key] != current_values[key]
+        key in effective_fields_set and values[key] != current_values[key]
         for key in embedding_fields
     )
     if embedding_changed:
-        test = await asyncio.to_thread(
-            get_embedder,
-            values["embedding_backend"],
-            values["embedding_model"],
-            values["embedding_url"],
-            values["embedding_api_key"],
-        )
-        health = await test.health()
+        async def _verify_embedding_provider():
+            embedder = await asyncio.to_thread(
+                get_embedder,
+                values["embedding_backend"],
+                values["embedding_model"],
+                values["embedding_url"],
+                values["embedding_api_key"],
+            )
+            return embedder, await embedder.health()
+
+        try:
+            test, health = await asyncio.wait_for(
+                _verify_embedding_provider(),
+                timeout=EMBEDDING_VERIFICATION_TIMEOUT_SECONDS,
+            )
+        except TimeoutError as exc:
+            raise HTTPException(
+                400,
+                "Embedding provider check failed: verification timed out after 90 seconds",
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                400,
+                f"Embedding provider check failed: {safe_error_message(exc)}",
+            ) from exc
         if not health.get("ok"):
             raise HTTPException(
                 400,
@@ -6364,18 +6734,29 @@ async def update_settings(payload: EngineSettings):
         values["embedding_model"] = test.model
     else:
         health = {"ok": True, "checked": False, "model": values["embedding_model"]}
-    with transaction() as con:
-        _, final_values = _merge_settings(private_settings(con))
-        if (
-            "librarr_url" in payload.model_fields_set
-            and final_values["librarr_url"].strip()
-            and not final_values["librarr_api_key"].strip()
-        ):
-            raise HTTPException(400, "Enter a Librarr API key for the first connection.")
-        for key, value in final_values.items():
-            secret = key.endswith("api_key")
-            stored = seal(value) if secret and value else value
-            con.execute("INSERT INTO settings(key,value,secret) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret,updated_at=CURRENT_TIMESTAMP",(key,stored,1 if secret else 0))
+    is_client_disconnected = getattr(request.state, "is_client_disconnected", None)
+    disconnected = (
+        await is_client_disconnected()
+        if is_client_disconnected is not None
+        else await request.is_disconnected()
+    )
+    if disconnected or await request.is_disconnected():
+        return JSONResponse({"saved": False}, status_code=499)
+
+    def _commit_settings():
+        with transaction() as con:
+            _, final_values = _merge_settings(private_settings(con))
+            if (
+                not payload.clear_librarr_api_key
+                and "librarr_url" in effective_fields_set
+                and final_values["librarr_url"].strip()
+                and not final_values["librarr_api_key"].strip()
+            ):
+                raise HTTPException(400, "Enter a Librarr API key for the first connection.")
+            upsert_settings(final_values, connection=con)
+            return final_values
+
+    final_values = await asyncio.to_thread(_commit_settings)
     return {
         "saved": True,
         "embedding": health,

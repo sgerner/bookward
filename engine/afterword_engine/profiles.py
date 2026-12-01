@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -166,6 +167,7 @@ CREATE TABLE IF NOT EXISTS oidc_identities (
 );
 CREATE TABLE IF NOT EXISTS auth_sessions (
     token_hash TEXT PRIMARY KEY,
+    session_id TEXT,
     account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     auth_version INTEGER NOT NULL,
     created_at TEXT NOT NULL,
@@ -173,7 +175,10 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     idle_expires_at TEXT NOT NULL,
     absolute_expires_at TEXT NOT NULL,
     revoked_at TEXT,
-    enrollment_verified_at TEXT
+    enrollment_verified_at TEXT,
+    client_label TEXT NOT NULL DEFAULT 'Web browser',
+    auth_method TEXT NOT NULL DEFAULT 'password',
+    ip_prefix TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_auth_sessions_account ON auth_sessions(account_id, revoked_at);
 CREATE TABLE IF NOT EXISTS auth_transactions (
@@ -326,6 +331,11 @@ def _registry_file_identity(path: Path | None = None) -> tuple[str, int, int] | 
     return (os.path.abspath(target), st.st_dev, st.st_ino)
 
 
+def registry_file_identity(path: Path | None = None) -> tuple[str, int, int] | None:
+    """Return the (abspath, st_dev, st_ino) identity of the active auth registry file."""
+    return _registry_file_identity(path)
+
+
 def _sync_cache_registry_identity_unlocked() -> None:
     global _CACHE_REGISTRY_IDENTITY
     identity = _registry_file_identity()
@@ -453,6 +463,96 @@ def is_enrollment_verified(value: str | None, *, now: datetime | None = None) ->
     return timedelta(seconds=-60) <= age <= timedelta(minutes=ENROLLMENT_VERIFICATION_MINUTES)
 
 
+DEFAULT_CLIENT_LABEL = "Web browser"
+ALLOWED_AUTH_METHODS: frozenset[str] = frozenset({"password", "oidc"})
+_EREADER_LABELS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bKobo\b", re.IGNORECASE), "Kobo e-reader"),
+    (re.compile(r"\b(?:Kindle|Silk|KF[A-Z]{2,})\b", re.IGNORECASE), "Kindle"),
+    (re.compile(r"\bPocketBook\b", re.IGNORECASE), "PocketBook e-reader"),
+    (re.compile(r"\bTolino\b", re.IGNORECASE), "Tolino e-reader"),
+    (re.compile(r"\b(?:BOOX|Onyx)\b", re.IGNORECASE), "Boox e-reader"),
+    (re.compile(r"\b(?:Ebook|eReader)\b", re.IGNORECASE), "e-Reader"),
+)
+_BROWSER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:Edg|EdgiOS|EdgA|Edge)/", re.IGNORECASE), "Edge"),
+    (re.compile(r"\b(?:OPR|Opera)/", re.IGNORECASE), "Opera"),
+    (re.compile(r"\bVivaldi/", re.IGNORECASE), "Vivaldi"),
+    (re.compile(r"\bSamsungBrowser/", re.IGNORECASE), "Samsung Internet"),
+    (re.compile(r"\b(?:Firefox|FxiOS)/", re.IGNORECASE), "Firefox"),
+    (re.compile(r"\b(?:CriOS|Chrome|Chromium)/", re.IGNORECASE), "Chrome"),
+    (re.compile(r"\bSafari/", re.IGNORECASE), "Safari"),
+)
+_PLATFORM_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:iPhone|iPod)\b", re.IGNORECASE), "iPhone"),
+    (re.compile(r"\biPad\b", re.IGNORECASE), "iPad"),
+    (re.compile(r"\bAndroid\b", re.IGNORECASE), "Android"),
+    (re.compile(r"\bCrOS\b", re.IGNORECASE), "ChromeOS"),
+    (re.compile(r"\b(?:Macintosh|Mac OS X)\b", re.IGNORECASE), "macOS"),
+    (re.compile(r"\bWindows\b", re.IGNORECASE), "Windows"),
+    (re.compile(r"\bLinux\b", re.IGNORECASE), "Linux"),
+)
+ALLOWED_CLIENT_LABELS: frozenset[str] = frozenset(
+    {
+        DEFAULT_CLIENT_LABEL,
+        *(label for _, label in _EREADER_LABELS),
+        *(browser for _, browser in _BROWSER_PATTERNS),
+        *(f"Browser on {platform}" for _, platform in _PLATFORM_PATTERNS),
+        *(
+            f"{browser} on {platform}"
+            for _, browser in _BROWSER_PATTERNS
+            for _, platform in _PLATFORM_PATTERNS
+        ),
+    }
+)
+_CANONICAL_LABELS: dict[str, str] = {label: label for label in ALLOWED_CLIENT_LABELS}
+
+
+def normalize_client_label(value: str | None) -> str:
+    if not value:
+        return DEFAULT_CLIENT_LABEL
+    return _CANONICAL_LABELS.get(value.strip(), DEFAULT_CLIENT_LABEL)
+
+
+def parse_client_label(user_agent: str | None) -> str:
+    if not user_agent:
+        return DEFAULT_CLIENT_LABEL
+    direct = _CANONICAL_LABELS.get(user_agent.strip())
+    if direct is not None:
+        return direct
+    bounded = user_agent[:512]
+    for pattern, label in _EREADER_LABELS:
+        if pattern.search(bounded):
+            return label
+    browser = ""
+    for pattern, candidate in _BROWSER_PATTERNS:
+        if pattern.search(bounded):
+            browser = candidate
+            break
+    platform = ""
+    for pattern, candidate in _PLATFORM_PATTERNS:
+        if pattern.search(bounded):
+            platform = candidate
+            break
+    if browser and platform:
+        return _CANONICAL_LABELS[f"{browser} on {platform}"]
+    if browser:
+        return _CANONICAL_LABELS[browser]
+    if platform:
+        return _CANONICAL_LABELS[f"Browser on {platform}"]
+    return DEFAULT_CLIENT_LABEL
+
+
+def _backfill_session_ids(con) -> None:
+    missing = con.execute(
+        "SELECT rowid FROM auth_sessions WHERE session_id IS NULL OR session_id = ''"
+    ).fetchall()
+    for item in missing:
+        con.execute(
+            "UPDATE auth_sessions SET session_id=? WHERE rowid=?",
+            (uuid.uuid4().hex, item["rowid"]),
+        )
+
+
 def _backfill_has_local_username(con) -> None:
     candidates = con.execute(
         "SELECT id,normalized_username,password_hash FROM accounts WHERE normalized_username LIKE 'oidc:%'"
@@ -515,6 +615,30 @@ def initialize_auth() -> None:
         session_columns = {row[1] for row in con.execute("PRAGMA table_info(auth_sessions)")}
         if "enrollment_verified_at" not in session_columns:
             con.execute("ALTER TABLE auth_sessions ADD COLUMN enrollment_verified_at TEXT")
+        if "session_id" not in session_columns:
+            con.execute("ALTER TABLE auth_sessions ADD COLUMN session_id TEXT")
+        if "client_label" not in session_columns:
+            con.execute(
+                "ALTER TABLE auth_sessions ADD COLUMN client_label TEXT NOT NULL DEFAULT 'Web browser'"
+            )
+        if "auth_method" not in session_columns:
+            con.execute(
+                "ALTER TABLE auth_sessions ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'password'"
+            )
+            con.execute(
+                "UPDATE auth_sessions SET auth_method='oidc' "
+                "WHERE account_id IN (SELECT id FROM accounts WHERE password_hash IS NULL)"
+            )
+        if "ip_prefix" not in session_columns:
+            con.execute(
+                "ALTER TABLE auth_sessions ADD COLUMN ip_prefix TEXT NOT NULL DEFAULT ''"
+            )
+        # Idempotent; runs every start so a crash between ALTER and backfill self-heals.
+        _backfill_session_ids(con)
+        con.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_auth_sessions_session_id "
+            "ON auth_sessions(session_id)"
+        )
         attempt_columns = {row[1] for row in con.execute("PRAGMA table_info(login_attempts)")}
         if "session_bucket" not in attempt_columns:
             con.execute("ALTER TABLE login_attempts ADD COLUMN session_bucket TEXT")
@@ -707,158 +831,225 @@ async def create_account_async(
     return await asyncio.to_thread(_commit_create_account, clean, display, role, password_hash)
 
 
-def _precheck_update_password(account_id: str, password: str, username: str | None = None) -> tuple[str, str]:
+def _resolve_password_target(
+    con,
+    account_id: str,
+    *,
+    raw_username: str = "",
+    allow_enrollment: bool,
+) -> tuple[sqlite3.Row, str | None]:
+    current = con.execute(
+        "SELECT username,normalized_username,has_local_username,status FROM accounts WHERE id=?",
+        (account_id,),
+    ).fetchone()
+    if not current or current["status"] != "active":
+        raise LookupError("Account not found.")
+    if _row_has_local_username(current):
+        if raw_username and normalize_username(raw_username) != normalize_username(
+            current["username"]
+        ):
+            raise ValueError("Username cannot be changed once set.")
+        return current, None
+    if not allow_enrollment:
+        raise ValueError(
+            "SSO-only accounts must choose a local username before a password can be reset."
+        )
+    if not raw_username:
+        raise ValueError("Choose a username for local sign-in.")
+    return current, validate_username(raw_username)
+
+
+def _precheck_account_password(
+    account_id: str,
+    password: str,
+    *,
+    username: str | None = None,
+    allow_enrollment: bool,
+) -> str:
     _validate_password_length(password)
     raw_username = username.strip() if username is not None else ""
     with auth_connect() as con:
-        current = con.execute(
-            "SELECT username,has_local_username,status FROM accounts WHERE id=?", (account_id,)
-        ).fetchone()
-        if not current or current["status"] != "active":
-            raise LookupError("Account not found.")
-        currently_local = _row_has_local_username(current)
-        if currently_local:
-            if raw_username and normalize_username(raw_username) != normalize_username(current["username"]):
-                raise ValueError("Username cannot be changed once set.")
-            claimed_username = ""
-        else:
-            if not raw_username:
-                raise ValueError("Choose a username for local sign-in.")
-            claimed_username = validate_username(raw_username)
-            if con.execute(
-                "SELECT 1 FROM accounts WHERE normalized_username=? AND id<>?",
-                (normalize_username(claimed_username), account_id),
-            ).fetchone():
-                raise sqlite3.IntegrityError("UNIQUE constraint failed: accounts.normalized_username")
-    return raw_username, claimed_username
+        _, claimed_username = _resolve_password_target(
+            con,
+            account_id,
+            raw_username=raw_username,
+            allow_enrollment=allow_enrollment,
+        )
+        if claimed_username is not None and con.execute(
+            "SELECT 1 FROM accounts WHERE normalized_username=? AND id<>?",
+            (normalize_username(claimed_username), account_id),
+        ).fetchone():
+            raise sqlite3.IntegrityError("UNIQUE constraint failed: accounts.normalized_username")
+    return raw_username
 
 
-def _commit_update_password(
-    account_id: str, password_hash: str, raw_username: str, claimed_username: str
+def _commit_account_password(
+    account_id: str,
+    password_hash: str,
+    *,
+    raw_username: str,
+    must_change_password: bool,
+    allow_enrollment: bool,
+    password_change_only: bool,
 ) -> None:
+    must_change_flag = int(must_change_password)
     now_iso = iso(utc_now())
     with auth_connect() as con:
         con.execute("BEGIN IMMEDIATE")
         try:
-            current = con.execute(
-                "SELECT username,normalized_username,has_local_username,status FROM accounts WHERE id=?",
-                (account_id,),
-            ).fetchone()
-            if not current or current["status"] != "active":
-                raise LookupError("Account not found.")
-            if _row_has_local_username(current):
-                if raw_username and normalize_username(raw_username) != normalize_username(current["username"]):
-                    raise ValueError("Username cannot be changed once set.")
+            current, claimed_username = _resolve_password_target(
+                con,
+                account_id,
+                raw_username=raw_username,
+                allow_enrollment=allow_enrollment,
+            )
+            if claimed_username is None:
                 con.execute(
-                    "UPDATE accounts SET password_hash=?,must_change_password=0,auth_version=auth_version+1,updated_at=CURRENT_TIMESTAMP "
+                    "UPDATE accounts SET password_hash=?,must_change_password=?,auth_version=auth_version+1,updated_at=CURRENT_TIMESTAMP "
                     "WHERE id=? AND status='active'",
-                    (password_hash, account_id),
+                    (password_hash, must_change_flag, account_id),
                 )
                 cleared_usernames = [current["normalized_username"]]
             else:
-                if not raw_username:
-                    raise ValueError("Choose a username for local sign-in.")
-                claimed_username = claimed_username or validate_username(raw_username)
                 claimed_normalized = normalize_username(claimed_username)
                 con.execute(
-                    "UPDATE accounts SET username=?,normalized_username=?,has_local_username=1,password_hash=?,must_change_password=0,auth_version=auth_version+1,updated_at=CURRENT_TIMESTAMP "
+                    "UPDATE accounts SET username=?,normalized_username=?,has_local_username=1,password_hash=?,must_change_password=?,auth_version=auth_version+1,updated_at=CURRENT_TIMESTAMP "
                     "WHERE id=? AND status='active'",
-                    (claimed_username, claimed_normalized, password_hash, account_id),
+                    (
+                        claimed_username,
+                        claimed_normalized,
+                        password_hash,
+                        must_change_flag,
+                        account_id,
+                    ),
                 )
-                cleared_usernames = list(dict.fromkeys([current["normalized_username"], claimed_normalized]))
+                cleared_usernames = list(
+                    dict.fromkeys([current["normalized_username"], claimed_normalized])
+                )
             con.execute(
                 "UPDATE auth_sessions SET revoked_at=? WHERE account_id=? AND revoked_at IS NULL",
                 (now_iso, account_id),
             )
             for norm_username in cleared_usernames:
-                con.execute(
-                    "DELETE FROM login_attempts WHERE normalized_username=? AND ("
-                    "session_bucket IS NOT NULL OR "
-                    "(remote_address>='session:' AND remote_address<'session;') OR "
-                    "(remote_address>='pwchange:' AND remote_address<'pwchange;')"
-                    ") AND succeeded=0",
-                    (norm_username,),
+                if password_change_only:
+                    con.execute(
+                        "DELETE FROM login_attempts WHERE normalized_username=? AND ("
+                        "session_bucket IS NOT NULL OR "
+                        "(remote_address>='session:' AND remote_address<'session;') OR "
+                        "(remote_address>='pwchange:' AND remote_address<'pwchange;')"
+                        ") AND succeeded=0",
+                        (norm_username,),
+                    )
+                else:
+                    con.execute(
+                        "DELETE FROM login_attempts WHERE normalized_username=? AND succeeded=0",
+                        (norm_username,),
+                    )
+                _clear_account_lockout_notices(
+                    con, norm_username, password_change_only=password_change_only
                 )
-                _clear_account_lockout_notices(con, norm_username, password_change_only=True)
         except Exception:
             con.rollback()
             raise
     invalidate_auth_caches(account_id=account_id)
 
 
-def update_password(account_id: str, password: str, username: str | None = None) -> None:
-    raw_username, claimed_username = _precheck_update_password(account_id, password, username)
+def _set_account_password(
+    account_id: str,
+    password: str,
+    *,
+    username: str | None = None,
+    must_change_password: bool,
+    allow_enrollment: bool,
+    password_change_only: bool,
+) -> None:
+    raw_username = _precheck_account_password(
+        account_id,
+        password,
+        username=username,
+        allow_enrollment=allow_enrollment,
+    )
     password_hash = _hash_password_sync(password)
-    _commit_update_password(account_id, password_hash, raw_username, claimed_username)
+    _commit_account_password(
+        account_id,
+        password_hash,
+        raw_username=raw_username,
+        must_change_password=must_change_password,
+        allow_enrollment=allow_enrollment,
+        password_change_only=password_change_only,
+    )
+
+
+async def _set_account_password_async(
+    account_id: str,
+    password: str,
+    *,
+    username: str | None = None,
+    must_change_password: bool,
+    allow_enrollment: bool,
+    password_change_only: bool,
+) -> None:
+    raw_username = await asyncio.to_thread(
+        _precheck_account_password,
+        account_id,
+        password,
+        username=username,
+        allow_enrollment=allow_enrollment,
+    )
+    password_hash = await _run_password_hasher(_hash_password_sync, password)
+    await asyncio.to_thread(
+        _commit_account_password,
+        account_id,
+        password_hash,
+        raw_username=raw_username,
+        must_change_password=must_change_password,
+        allow_enrollment=allow_enrollment,
+        password_change_only=password_change_only,
+    )
+
+
+def update_password(account_id: str, password: str, username: str | None = None) -> None:
+    _set_account_password(
+        account_id,
+        password,
+        username=username,
+        must_change_password=False,
+        allow_enrollment=True,
+        password_change_only=True,
+    )
 
 
 async def update_password_async(
     account_id: str, password: str, username: str | None = None
 ) -> None:
-    raw_username, claimed_username = await asyncio.to_thread(
-        _precheck_update_password, account_id, password, username
+    await _set_account_password_async(
+        account_id,
+        password,
+        username=username,
+        must_change_password=False,
+        allow_enrollment=True,
+        password_change_only=True,
     )
-    password_hash = await _run_password_hasher(_hash_password_sync, password)
-    await asyncio.to_thread(
-        _commit_update_password, account_id, password_hash, raw_username, claimed_username
-    )
-
-
-def _precheck_reset_password(account_id: str, password: str) -> None:
-    _validate_password_length(password)
-    with auth_connect() as con:
-        target = con.execute(
-            "SELECT username,has_local_username,status FROM accounts WHERE id=?", (account_id,)
-        ).fetchone()
-        if not target or target["status"] != "active":
-            raise LookupError("Account not found.")
-        if not _row_has_local_username(target):
-            raise ValueError("SSO-only accounts must choose a local username before a password can be reset.")
-
-
-def _commit_reset_password(account_id: str, password_hash: str) -> None:
-    now_iso = iso(utc_now())
-    with auth_connect() as con:
-        con.execute("BEGIN IMMEDIATE")
-        try:
-            target = con.execute(
-                "SELECT username,normalized_username,has_local_username,status FROM accounts WHERE id=?",
-                (account_id,),
-            ).fetchone()
-            if not target or target["status"] != "active":
-                raise LookupError("Account not found.")
-            if not _row_has_local_username(target):
-                raise ValueError("SSO-only accounts must choose a local username before a password can be reset.")
-            con.execute(
-                "UPDATE accounts SET password_hash=?,must_change_password=1,auth_version=auth_version+1,updated_at=CURRENT_TIMESTAMP "
-                "WHERE id=? AND status='active'",
-                (password_hash, account_id),
-            )
-            con.execute(
-                "UPDATE auth_sessions SET revoked_at=? WHERE account_id=? AND revoked_at IS NULL",
-                (now_iso, account_id),
-            )
-            con.execute(
-                "DELETE FROM login_attempts WHERE normalized_username=? AND succeeded=0",
-                (target["normalized_username"],),
-            )
-            _clear_account_lockout_notices(con, target["normalized_username"])
-        except Exception:
-            con.rollback()
-            raise
-    invalidate_auth_caches(account_id=account_id)
 
 
 def reset_password(account_id: str, password: str) -> None:
-    _precheck_reset_password(account_id, password)
-    password_hash = _hash_password_sync(password)
-    _commit_reset_password(account_id, password_hash)
+    _set_account_password(
+        account_id,
+        password,
+        must_change_password=True,
+        allow_enrollment=False,
+        password_change_only=False,
+    )
 
 
 async def reset_password_async(account_id: str, password: str) -> None:
-    await asyncio.to_thread(_precheck_reset_password, account_id, password)
-    password_hash = await _run_password_hasher(_hash_password_sync, password)
-    await asyncio.to_thread(_commit_reset_password, account_id, password_hash)
+    await _set_account_password_async(
+        account_id,
+        password,
+        must_change_password=True,
+        allow_enrollment=False,
+        password_change_only=False,
+    )
 
 
 _DEFAULT_VALIDATE_CREDENTIALS = validate_credentials
@@ -975,6 +1166,30 @@ def _redact_ip_for_log(raw_address: str) -> str:
     if isinstance(parsed, ipaddress.IPv4Address):
         return str(ipaddress.ip_network(f"{parsed}/24", strict=False))
     return str(ipaddress.ip_network(f"{parsed}/48", strict=False))
+
+
+def mask_session_ip_prefix(raw_address: str | None) -> str:
+    cleaned = (raw_address or "").strip()
+    if not cleaned or len(cleaned) > 80:
+        return ""
+    if "/" in cleaned:
+        try:
+            net = ipaddress.ip_network(cleaned, strict=False)
+        except ValueError:
+            return ""
+        if isinstance(net, ipaddress.IPv4Network) and net.prefixlen == 24:
+            return str(ipaddress.ip_network(f"{net.network_address}/24", strict=False))
+        if isinstance(net, ipaddress.IPv6Network) and net.prefixlen == 48:
+            if net.network_address.ipv4_mapped is not None:
+                return str(
+                    ipaddress.ip_network(f"{net.network_address.ipv4_mapped}/24", strict=False)
+                )
+            return str(ipaddress.ip_network(f"{net.network_address}/48", strict=False))
+        return ""
+    redacted = _redact_ip_for_log(cleaned)
+    if redacted in {"unknown", "non-ip-peer"}:
+        return ""
+    return redacted
 
 
 def _emit_rate_limit_warning(
@@ -1100,6 +1315,15 @@ def _attempt_ip_matches_filter(
     return parsed_ip == ip_filter
 
 
+def _safe_has_restore_journal(profile_id: str) -> bool:
+    from . import backups
+
+    try:
+        return backups.has_restore_journal(profile_id)
+    except ValueError:
+        return False
+
+
 def accounts_list():
     now_dt = utc_now()
     cutoff = iso(now_dt - LOGIN_LOCKOUT_WINDOW)
@@ -1152,6 +1376,7 @@ def accounts_list():
         item["recent_failed_attempts"] = total_by_user.get(uname, 0)
         item["locked_bucket_count"] = locked_count
         item["lockout_retry_after_seconds"] = max_retry_after
+        item["has_restore_journal"] = _safe_has_restore_journal(str(item["profile_id"]))
         result.append(item)
     return result
 
@@ -1690,24 +1915,49 @@ async def authenticate_local_async(
     )
 
 
-def create_session(account_id: str) -> tuple[str, dict]:
+def create_session(
+    account_id: str,
+    *,
+    client_label: str = DEFAULT_CLIENT_LABEL,
+    auth_method: Literal["password", "oidc"] = "password",
+    client_address: str = "",
+    ip_prefix: str = "",
+) -> tuple[str, dict]:
     raw = secrets.token_urlsafe(48)
+    session_id = uuid.uuid4().hex
+    safe_label = parse_client_label(client_label)
+    safe_method = auth_method if auth_method in ALLOWED_AUTH_METHODS else "password"
+    safe_ip_prefix = (
+        mask_session_ip_prefix(ip_prefix)
+        if ip_prefix
+        else mask_session_ip_prefix(client_address)
+    )
     now = utc_now()
     with auth_connect() as con:
         found = con.execute(
             "SELECT a.* FROM accounts a JOIN profiles p ON p.id=a.profile_id "
-            "WHERE a.id=? AND a.status='active' AND p.status='active'", (account_id,)
+            "WHERE a.id=? AND a.status='active' AND p.status='active'",
+            (account_id,),
         ).fetchone()
         if not found:
             raise LookupError("Account is unavailable.")
         con.execute(
-            "INSERT INTO auth_sessions(token_hash,account_id,auth_version,created_at,last_seen_at,idle_expires_at,absolute_expires_at) "
-            "VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO auth_sessions("
+            "token_hash,session_id,account_id,auth_version,created_at,last_seen_at,"
+            "idle_expires_at,absolute_expires_at,client_label,auth_method,ip_prefix"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (
-                hashlib.sha256(raw.encode()).hexdigest(), account_id,
-                found["auth_version"], iso(now), iso(now),
+                hashlib.sha256(raw.encode()).hexdigest(),
+                session_id,
+                account_id,
+                found["auth_version"],
+                iso(now),
+                iso(now),
                 iso(now + timedelta(hours=SESSION_IDLE_HOURS)),
                 iso(now + timedelta(days=SESSION_ABSOLUTE_DAYS)),
+                safe_label,
+                safe_method,
+                safe_ip_prefix,
             ),
         )
         return raw, _account(found)
@@ -1718,7 +1968,7 @@ def resolve_session(raw: str | None):
         return None
     digest = hashlib.sha256(raw.encode()).hexdigest()
     query = (
-        "SELECT a.*,s.token_hash,s.created_at session_created_at,s.last_seen_at,s.idle_expires_at,"
+        "SELECT a.*,s.token_hash,s.session_id,s.created_at session_created_at,s.last_seen_at,s.idle_expires_at,"
         "s.absolute_expires_at,s.auth_version session_auth_version,s.enrollment_verified_at "
         "FROM auth_sessions s JOIN accounts a ON a.id=s.account_id "
         "JOIN profiles p ON p.id=a.profile_id "
@@ -1732,24 +1982,151 @@ def resolve_session(raw: str | None):
             now = utc_now()
             if now.isoformat() >= min(found["idle_expires_at"], found["absolute_expires_at"]):
                 return None
-            if now - datetime.fromisoformat(found["last_seen_at"]) < SESSION_RENEWAL_INTERVAL:
+            session_id = found["session_id"]
+            if session_id and now - datetime.fromisoformat(found["last_seen_at"]) < SESSION_RENEWAL_INTERVAL:
                 break
             if not con.in_transaction:
                 con.execute("BEGIN IMMEDIATE")
                 # Recheck after waiting for another writer to finish.
                 continue
+            session_id = session_id or uuid.uuid4().hex
             absolute_expiry = datetime.fromisoformat(found["absolute_expires_at"])
             con.execute(
-                "UPDATE auth_sessions SET last_seen_at=?,idle_expires_at=? WHERE token_hash=?",
-                (iso(now), iso(min(now + timedelta(hours=SESSION_IDLE_HOURS), absolute_expiry)), digest),
+                "UPDATE auth_sessions SET session_id=?,last_seen_at=?,idle_expires_at=? WHERE token_hash=?",
+                (session_id, iso(now), iso(min(now + timedelta(hours=SESSION_IDLE_HOURS), absolute_expiry)), digest),
             )
             break
         account = _account(found)
+        account["session_id"] = session_id
         account["session_created_at"] = found["session_created_at"]
         account["session_token_hash"] = found["token_hash"]
         account["enrollment_verified_at"] = found["enrollment_verified_at"]
         account["enrollment_verified"] = is_enrollment_verified(found["enrollment_verified_at"], now=now)
         return account
+
+
+def _session_timestamp_active(raw_expiry: str | None, now: datetime) -> bool:
+    if not raw_expiry:
+        return False
+    try:
+        parsed = datetime.fromisoformat(str(raw_expiry).replace(" ", "T").replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return now < parsed
+
+
+def list_account_sessions(account_id: str, *, current_token_hash: str | None = None) -> list[dict]:
+    now = utc_now()
+    with auth_connect() as con:
+        rows = con.execute(
+            "SELECT s.token_hash,s.session_id,s.created_at,s.last_seen_at,"
+            "s.idle_expires_at,s.absolute_expires_at,s.client_label,s.auth_method,s.ip_prefix "
+            "FROM auth_sessions s "
+            "JOIN accounts a ON a.id=s.account_id "
+            "JOIN profiles p ON p.id=a.profile_id "
+            "WHERE s.account_id=? AND s.revoked_at IS NULL "
+            "AND s.auth_version=a.auth_version AND a.status='active' AND p.status='active' "
+            "ORDER BY s.last_seen_at DESC,s.created_at DESC",
+            (account_id,),
+        ).fetchall()
+    active: list[dict] = []
+    for item in rows:
+        if not item["session_id"]:
+            continue
+        if not _session_timestamp_active(item["idle_expires_at"], now):
+            continue
+        if not _session_timestamp_active(item["absolute_expires_at"], now):
+            continue
+        is_current = bool(
+            current_token_hash and hmac.compare_digest(item["token_hash"], current_token_hash)
+        )
+        method = item["auth_method"] if item["auth_method"] in ALLOWED_AUTH_METHODS else "password"
+        active.append(
+            {
+                "session_id": str(item["session_id"]),
+                "client_label": normalize_client_label(item["client_label"]),
+                "auth_method": method,
+                "ip_prefix": mask_session_ip_prefix(item["ip_prefix"]),
+                "created_at": str(item["created_at"]),
+                "last_seen_at": str(item["last_seen_at"]),
+                "idle_expires_at": str(item["idle_expires_at"]),
+                "absolute_expires_at": str(item["absolute_expires_at"]),
+                "is_current": is_current,
+            }
+        )
+    active.sort(key=lambda entry: (0 if entry["is_current"] else 1))
+    return active
+
+
+def revoke_account_session(
+    account_id: str, session_id: str, *, current_token_hash: str
+) -> None:
+    if not current_token_hash:
+        raise PermissionError("Authentication required.")
+    clean_id = (session_id or "").strip()
+    if not clean_id or len(clean_id) > 128 or any(ord(ch) < 32 for ch in clean_id):
+        raise LookupError("Session not found.")
+    now = iso(utc_now())
+    with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        target = con.execute(
+            "SELECT token_hash,client_label FROM auth_sessions "
+            "WHERE account_id=? AND session_id=?",
+            (account_id, clean_id),
+        ).fetchone()
+        if not target:
+            con.rollback()
+            raise LookupError("Session not found.")
+        if hmac.compare_digest(target["token_hash"], current_token_hash):
+            con.rollback()
+            raise ValueError("Use Sign out to end your current session.")
+        con.execute(
+            "UPDATE auth_sessions SET revoked_at=COALESCE(revoked_at,?) "
+            "WHERE account_id=? AND session_id=?",
+            (now, account_id, clean_id),
+        )
+        con.commit()
+    LOGGER.info(
+        "audit action=revoke_session account_id=%s client=%s",
+        _sanitize_log_field(account_id),
+        _sanitize_log_field(normalize_client_label(target["client_label"])),
+    )
+
+
+def revoke_other_sessions(account_id: str, *, current_token_hash: str) -> int:
+    if not current_token_hash:
+        raise PermissionError("Authentication required.")
+    now_dt = utc_now()
+    now = iso(now_dt)
+    with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        candidates = con.execute(
+            "SELECT s.idle_expires_at,s.absolute_expires_at,s.auth_version,a.auth_version AS current_auth_version "
+            "FROM auth_sessions s JOIN accounts a ON a.id=s.account_id "
+            "WHERE s.account_id=? AND s.token_hash!=? AND s.revoked_at IS NULL",
+            (account_id, current_token_hash),
+        ).fetchall()
+        active_count = sum(
+            1
+            for item in candidates
+            if item["auth_version"] == item["current_auth_version"]
+            and _session_timestamp_active(item["idle_expires_at"], now_dt)
+            and _session_timestamp_active(item["absolute_expires_at"], now_dt)
+        )
+        con.execute(
+            "UPDATE auth_sessions SET revoked_at=? "
+            "WHERE account_id=? AND token_hash!=? AND revoked_at IS NULL",
+            (now, account_id, current_token_hash),
+        )
+        con.commit()
+    LOGGER.info(
+        "audit action=revoke_other_sessions account_id=%s revoked_count=%d",
+        _sanitize_log_field(account_id),
+        int(active_count),
+    )
+    return int(active_count)
 
 
 def mark_session_enrollment_verified(raw: str | None) -> bool:
@@ -2116,15 +2493,31 @@ def unlink_oidc_identity(account_id: str, identity_id: int):
         con.execute("DELETE FROM oidc_identities WHERE id=? AND account_id=?", (identity_id, account_id))
 
 
-def account_for_oidc_identity(issuer: str, subject: str):
+@dataclass(frozen=True)
+class OidcIdentityResolution:
+    status: str  # "active" | "disabled" | "unlinked"
+    account: dict | None = None
+
+
+def resolve_oidc_identity(issuer: str, subject: str) -> OidcIdentityResolution:
     with auth_connect() as con:
         found = con.execute(
-            "SELECT a.* FROM oidc_identities i JOIN accounts a ON a.id=i.account_id "
-            "JOIN profiles p ON p.id=a.profile_id WHERE i.issuer=? AND i.subject=? "
-            "AND a.status='active' AND p.status='active'",
+            "SELECT a.*, p.status AS profile_status FROM oidc_identities i "
+            "JOIN accounts a ON a.id=i.account_id "
+            "JOIN profiles p ON p.id=a.profile_id "
+            "WHERE i.issuer=? AND i.subject=?",
             (issuer, subject),
         ).fetchone()
-        return _account(found) if found else None
+        if not found:
+            return OidcIdentityResolution(status="unlinked", account=None)
+        if found["status"] != "active" or found["profile_status"] != "active":
+            return OidcIdentityResolution(status="disabled", account=None)
+        return OidcIdentityResolution(status="active", account=_account(found))
+
+
+def account_for_oidc_identity(issuer: str, subject: str):
+    resolution = resolve_oidc_identity(issuer, subject)
+    return resolution.account if resolution.status == "active" else None
 
 
 def create_oidc_account(issuer: str, subject: str, email: str = "", display_name: str = ""):
@@ -2411,3 +2804,57 @@ def profile_ids(active_only: bool = True) -> list[str]:
     with auth_connect() as con:
         where = "WHERE status='active'" if active_only else ""
         return [row[0] for row in con.execute(f"SELECT id FROM profiles {where} ORDER BY created_at,id")]
+
+
+def profiles_journal_summary() -> list[dict]:
+    from .database import is_profile_tombstoned
+
+    rows: list[dict] = []
+    seen_ids: set[str] = set()
+    if auth_path().is_file():
+        with auth_connect() as con:
+            query_rows = con.execute(
+                "SELECT p.id AS profile_id, p.display_name AS profile_display_name, p.status AS profile_status, "
+                "a.id AS account_id, a.username AS username, a.display_name AS account_display_name, a.status AS account_status "
+                "FROM profiles p LEFT JOIN accounts a ON a.profile_id = p.id "
+                "ORDER BY CASE WHEN p.id='legacy' THEN 0 ELSE 1 END, p.created_at, p.id"
+            ).fetchall()
+        for row in query_rows:
+            pid = str(row["profile_id"])
+            if pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+            if row["profile_status"] == "deleted":
+                continue
+            try:
+                if pid != "legacy" and is_profile_tombstoned(pid):
+                    continue
+            except ValueError:
+                pass
+            rows.append(
+                {
+                    "profile_id": pid,
+                    "profile_display_name": str(row["profile_display_name"] or ""),
+                    "profile_status": str(row["profile_status"] or "active"),
+                    "account_id": str(row["account_id"]) if row["account_id"] else None,
+                    "username": str(row["username"]) if row["username"] else None,
+                    "account_display_name": str(row["account_display_name"]) if row["account_display_name"] else None,
+                    "account_status": str(row["account_status"]) if row["account_status"] else None,
+                    "has_restore_journal": _safe_has_restore_journal(pid),
+                }
+            )
+    if "legacy" not in seen_ids:
+        rows.insert(
+            0,
+            {
+                "profile_id": "legacy",
+                "profile_display_name": "My profile",
+                "profile_status": "active",
+                "account_id": None,
+                "username": None,
+                "account_display_name": None,
+                "account_status": None,
+                "has_restore_journal": _safe_has_restore_journal("legacy"),
+            },
+        )
+    return rows
