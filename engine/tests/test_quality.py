@@ -793,9 +793,9 @@ def test_unverified_title_search_box_set_isbn_keeps_unread_sequels_eligible(data
     assert row("SELECT status FROM candidates WHERE id=?", (second_sequel_id,))["status"] == "new"
 
     assert dup_q["isbn_verified"] == 1
-    assert dup_q["quality_status"] == "quarantine"
+    assert dup_q["quality_status"] == "rejected"
     assert "read_overlap" in json.loads(dup_q["flags_json"])
-    assert row("SELECT status FROM candidates WHERE id=?", (verified_duplicate_id,))["status"] == "hidden"
+    assert row("SELECT status FROM candidates WHERE id=?", (verified_duplicate_id,))["status"] == "rejected"
 
 
 @respx.mock
@@ -3973,7 +3973,7 @@ def test_reversible_overlap_reconciliation_across_undo_source_toggle_and_serving
     assert row("SELECT status FROM candidates WHERE id=?", (w3_b,))["status"] == "hidden"
 
 
-def test_migration_36_recovers_prior_overlap_rejections_without_exposing_malformed_or_user_passed_rows(
+def test_migration_37_recovers_prior_overlap_rejections_without_exposing_malformed_or_user_passed_rows(
     tmp_path, monkeypatch
 ):
     from afterword_engine.config import settings
@@ -3985,7 +3985,7 @@ def test_migration_36_recovers_prior_overlap_rejections_without_exposing_malform
     )
     from afterword_engine.learning import create_recommendation_run
 
-    monkeypatch.setattr(settings, "db", str(tmp_path / "migration_36.db"))
+    monkeypatch.setattr(settings, "db", str(tmp_path / "migration_37.db"))
     initialize(seed_demo=False)
 
     with transaction() as con:
@@ -4135,9 +4135,9 @@ def test_migration_36_recovers_prior_overlap_rejections_without_exposing_malform
 
     run_id = create_recommendation_run([active_cand_dict], decision_evidence=evidence)
     with transaction() as con:
-        con.execute("DELETE FROM schema_migrations WHERE version >= 36")
+        con.execute("DELETE FROM schema_migrations WHERE version >= 37")
 
-    # Run Migration 36 twice to verify both correctness and idempotency.
+    # Run Migration 37 twice to verify both correctness and idempotency.
     initialize(seed_demo=False)
     initialize(seed_demo=False)
 
@@ -4201,3 +4201,120 @@ def test_migration_36_recovers_prior_overlap_rejections_without_exposing_malform
         "SELECT quality_status FROM candidate_quality WHERE candidate_id=?",
         (user_maybe_later,),
     )["quality_status"] == "accepted"
+
+
+def test_title_similarity_blocks_cross_volume_matches_and_preserves_same_volume_variants():
+    from afterword_engine.quality import _title_similarity
+
+    assert _title_similarity("Heartstopper: Volume 1", "Heartstopper: Volume 2") < 0.82
+    assert _title_similarity("Heartstopper (Heartstopper, #2)", "Heartstopper") < 0.82
+    assert _title_similarity("Heartstopper (Vol. 2)", "Heartstopper, Volume 1") < 0.82
+    assert _title_similarity("Foundation: Book 2", "Foundation: Book 3") < 0.82
+    assert _title_similarity("The Expanse: Books, Book 2 (Unabridged)", "The Expanse") < 0.82
+    assert _title_similarity("Heartstopper (Heartstopper, #2)", "Heartstopper, Volume 2") >= 0.82
+    assert _title_similarity("Caliban's War (The Expanse, #2)", "Caliban's War") >= 0.82
+
+
+def test_catalog_search_queries_preserve_volume_tokens_and_strip_format_noise():
+    ol_queries: list[str] = []
+    gb_queries: list[str] = []
+    apple_queries: list[str] = []
+
+    def ol_handler(request: httpx.Request) -> httpx.Response:
+        ol_queries.append(request.url.params.get("title", ""))
+        return httpx.Response(200, json={"docs": []})
+
+    def gb_handler(request: httpx.Request) -> httpx.Response:
+        gb_queries.append(request.url.params.get("q", ""))
+        return httpx.Response(200, json={"items": []})
+
+    def apple_handler(request: httpx.Request) -> httpx.Response:
+        apple_queries.append(request.url.params.get("term", ""))
+        return httpx.Response(200, json={"results": []})
+
+    async def run():
+        title = "Heartstopper (Heartstopper, #2) (Unabridged)"
+        author = "Alice Oseman"
+        async with httpx.AsyncClient(transport=httpx.MockTransport(ol_handler)) as client:
+            await _open_library_match(title, author, client)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(gb_handler)) as client:
+            await _google_books_match(title, author, client)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(apple_handler)) as client:
+            await _apple_books_match(title, author, client)
+
+    asyncio.run(run())
+    assert ol_queries and "2" in ol_queries[0] and "Unabridged" not in ol_queries[0]
+    assert gb_queries and "2" in gb_queries[0] and "Unabridged" not in gb_queries[0]
+    assert apple_queries and "2" in apple_queries[0] and "Unabridged" not in apple_queries[0]
+
+
+@respx.mock
+def test_local_audit_rejects_bundles_and_derivatives_without_network_and_keeps_shortlist_visible(
+    database,
+):
+    from afterword_engine.main import recommendation_list
+    from afterword_engine.quality import local_flags
+
+    cases = [
+        ("A Court of Thorns and Roses Box Set", "Sarah J. Maas", "box_set"),
+        ("The Poppy War Omnibus", "R. F. Kuang", "omnibus"),
+        ("Summary of Atomic Habits", "QuickRead Press", "summary"),
+        ("Fourth Wing: A Study Guide", "SuperSummary", "study_guide"),
+        ("Atomic Habits Workbook", "Companion Press", "workbook"),
+        ("The Unofficial Companion to Project Hail Mary", "Fan Guide", "unofficial_companion"),
+    ]
+    for title, author, expected_flag in cases:
+        flags = local_flags({"title": title, "author": author})
+        assert expected_flag in flags, f"Expected {expected_flag} in {flags} for {title}"
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='rejected',audit_version=?",
+            (QUALITY_VERSION,),
+        )
+
+    rec_ids = [add_candidate(title, author, status="recommended") for title, author, _ in cases]
+    saved_bundle_id = add_candidate(
+        "The Expanse Collector's Boxed Set", "James S. A. Corey", status="saved"
+    )
+    imported_guide_id = add_candidate(
+        "Workbook for Deep Work", "Study Press", status="imported"
+    )
+    with transaction() as con:
+        con.executemany(
+            "UPDATE candidate_quality SET quality_status='pending',audit_version='candidate-quality-v1' "
+            "WHERE candidate_id=?",
+            [(cid,) for cid in [*rec_ids, saved_bundle_id, imported_guide_id]],
+        )
+
+    ol_route = respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(500, json={"error": "should not be called"})
+    )
+    gb_route = respx.get(GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(500, json={"error": "should not be called"})
+    )
+    apple_route = respx.get(APPLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(500, json={"error": "should not be called"})
+    )
+
+    result = asyncio.run(audit_candidates(only_pending=True, limit=50))
+    assert result["audited"] == len(rec_ids) + 2
+    assert result["rejected"] == len(rec_ids) + 2
+    assert ol_route.call_count == 0
+    assert gb_route.call_count == 0
+    assert apple_route.call_count == 0
+
+    for cid in rec_ids:
+        cand = row("SELECT status FROM candidates WHERE id=?", (cid,))
+        qual = row(
+            "SELECT quality_status,quality_score FROM candidate_quality WHERE candidate_id=?",
+            (cid,),
+        )
+        assert cand["status"] == "rejected"
+        assert qual["quality_status"] == "rejected"
+        assert qual["quality_score"] == 0.0
+
+    assert recommendation_list(status="recommended", limit=None) == []
+    shortlist_ids = {item["id"] for item in recommendation_list(status="saved", limit=None)}
+    assert {saved_bundle_id, imported_guide_id} <= shortlist_ids
