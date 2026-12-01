@@ -1769,14 +1769,20 @@ def test_backup_scheduler_prunes_unregistered_orphan_backups_and_removes_empty_f
     snapshots[1].with_suffix(".secret.key").rename(orphan_backup_dir / f"{recent_id}.secret.key")
     snapshots[1].rename(orphan_backup_dir / f"{recent_id}.sqlite3")
 
+    class _SingleTickStopEvent(asyncio.Event):
+        def __init__(self) -> None:
+            super().__init__()
+            self._wait_calls = 0
+
+        async def wait(self) -> bool:
+            self._wait_calls += 1
+            if self._wait_calls >= 2:
+                self.set()
+            return await super().wait()
+
     async def run_scheduler_tick():
-        stop = asyncio.Event()
-
-        async def stop_soon():
-            await asyncio.sleep(0.03)
-            stop.set()
-
-        await asyncio.gather(stop_soon(), backups.backup_scheduler_loop(stop))
+        stop = _SingleTickStopEvent()
+        await asyncio.wait_for(backups.backup_scheduler_loop(stop), timeout=10)
 
     # Fail-closed check: if profile_ids(False) errors, registered backups are not misclassified.
     with monkeypatch.context() as m:

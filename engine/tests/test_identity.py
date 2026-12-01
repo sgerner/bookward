@@ -628,6 +628,128 @@ def test_read_identity_matches_canonical_number_title_aliases(database):
     assert status == "rejected"
 
 
+def test_work_match_keys_collect_across_fields_and_reject_openlibrary_editions():
+    candidate = {
+        "title": "Different Title",
+        "author": "Different Author",
+        "openlibrary_work_id": "OL101W",
+        "quality_openlibrary_work_id": "/works/OL202W",
+        "quality_work_id": "gb-volume-999",
+        "quality_provider": "google_books",
+        "work_id": "/works/OL303W",
+        "source_url": "https://openlibrary.org/works/OL404W/Some_Book?edition=key%3A/books/OL999M",
+    }
+    keys = book_row_identity_match_keys(candidate)
+    assert ("work", "openlibrary", "OL101W") in keys
+    assert ("work", "openlibrary", "OL202W") in keys
+    assert ("work", "openlibrary", "OL303W") in keys
+    assert ("work", "openlibrary", "OL404W") in keys
+
+    edition_row = {
+        "title": "Edition Only",
+        "author": "Some Author",
+        "openlibrary_work_id": "/books/OL7353617M",
+        "quality_openlibrary_work_id": "OL7353617M",
+        "quality_work_id": "/books/OL7353617M",
+        "quality_provider": "openlibrary",
+        "work_id": "https://openlibrary.org/books/OL7353617M/Title",
+        "source_url": "https://openlibrary.org/books/OL7353617M/Title",
+    }
+    edition_work_keys = {
+        key for key in book_row_identity_match_keys(edition_row) if key[0] == "work"
+    }
+    assert edition_work_keys == set()
+
+
+def test_isbn_match_keys_gate_v6_unverified_quality_isbns_and_keep_pre_v6_legacy_dedupe(database):
+    read_keys = book_identity_match_index(
+        [{"title": "Read Book", "author": "Read Author", "isbn": "9780345538376"}]
+    )
+
+    v6_unverified = {
+        "title": "Unread Sequel",
+        "author": "Read Author",
+        "quality_status": "accepted",
+        "quality_audit_version": "candidate-quality-v6",
+        "quality_isbn13": "9780345538376",
+        "quality_isbn10": "0345538374",
+        "quality_isbn_verified": 0,
+    }
+    assert not (book_row_identity_match_keys(v6_unverified) & read_keys)
+
+    pending_requeued = {
+        **v6_unverified,
+        "quality_status": "pending",
+        "quality_audit_version": "candidate-quality-v4",
+    }
+    assert not (book_row_identity_match_keys(pending_requeued) & read_keys)
+
+    pre_v6_legacy = {
+        **v6_unverified,
+        "quality_status": "accepted",
+        "quality_audit_version": "candidate-quality-v4",
+    }
+    assert book_row_identity_match_keys(pre_v6_legacy) & read_keys
+
+    v6_verified = {
+        **v6_unverified,
+        "quality_isbn_verified": 1,
+    }
+    assert book_row_identity_match_keys(v6_verified) & read_keys
+
+    # 978 cross-format, 979 direct vs non-equivalent ISBN-10, and lowercase-x ISBN-10
+    isbn_979_keys = book_identity_match_index(
+        [{"title": "French Edition", "author": "Author", "isbn": "9791032305690"}]
+    )
+    assert book_row_identity_match_keys(
+        {"title": "Alt Title", "author": "Alt Author", "isbn13": "9791032305690"}
+    ) & isbn_979_keys
+    # 979 ISBN-13 sharing digits 4..12 with a 978/ISBN-10 stem must never collide
+    isbn_10_keys = book_identity_match_index(
+        [{"title": "978 Book", "author": "Author", "isbn": "0307474275"}]
+    )
+    assert not (
+        book_row_identity_match_keys(
+            {"title": "979 Book", "author": "Other", "isbn13": "9790307474277"}
+        )
+        & isbn_10_keys
+    )
+    # Lowercase-x ISBN-10 matches uppercase-X ISBN-10 and equivalent 978 ISBN-13
+    lowercase_x_keys = book_identity_match_index(
+        [{"title": "X Checksum Book", "author": "Author", "isbn": "043942089x"}]
+    )
+    assert book_row_identity_match_keys(
+        {"title": "Upper X", "author": "Other", "isbn10": "043942089X"}
+    ) & lowercase_x_keys
+    assert book_row_identity_match_keys(
+        {"title": "978 Equivalent", "author": "Other", "isbn13": "9780439420891"}
+    ) & lowercase_x_keys
+
+    # End-to-end DB check: pre-v6 accepted row with catalog-only ISBN stays hidden until v6 re-audit
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute(
+            "INSERT INTO reads(title,author,rating,isbn,source) VALUES(?,?,5,?,'goodreads_csv')",
+            ("Translated Read Title", "Translated Author", "9780307474278"),
+        )
+    legacy_cid = add_candidate("Original Edition Title", "Original Author", score=95)
+    v6_unverified_cid = add_candidate("Unread Companion Volume", "Original Author", score=94)
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version='candidate-quality-v4',"
+            "isbn13='9780307474278',isbn_verified=0 WHERE candidate_id=?",
+            (legacy_cid,),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version='candidate-quality-v6',"
+            "isbn13='9780307474278',isbn_verified=0 WHERE candidate_id=?",
+            (v6_unverified_cid,),
+        )
+    visible_ids = {item["id"] for item in recommendation_list(status="recommended", limit=None)}
+    assert legacy_cid not in visible_ids
+    assert v6_unverified_cid in visible_ids
+
+
 def test_serving_and_dedupe_match_apple_books_provider_id_when_work_id_empty(database):
     from afterword_engine.quality import _dedupe_and_hide
 
@@ -1165,3 +1287,129 @@ def test_article_led_subtitle_sequels_do_not_match_each_other(database):
         gunslinger_cid: "rejected",
         drawing_cid: "recommended",
     }
+
+
+def test_asymmetric_identity_lookup_rejects_sequel_prefix_collisions_and_keeps_bare_matches():
+    from afterword_engine.identity import (
+        AsymmetricIdentityLookup,
+        book_rows_match_asymmetrically,
+    )
+
+    gunslinger = {
+        "id": 1,
+        "title": "The Dark Tower: The Gunslinger",
+        "author": "Stephen King",
+    }
+    drawing = {
+        "id": 2,
+        "title": "The Dark Tower: The Drawing of the Three",
+        "author": "Stephen King",
+    }
+    bare = {
+        "id": 3,
+        "title": "The Dark Tower",
+        "author": "Stephen King",
+    }
+    coauthored = {
+        "id": 4,
+        "title": "This Is How You Lose the Time War",
+        "author": "Amal El-Mohtar",
+        "additional_authors": "Max Gladstone",
+    }
+    apple_cand = {
+        "id": 5,
+        "title": "Localized Apple Title",
+        "author": "Catalog Byline",
+        "quality_provider": "apple_books",
+        "quality_work_id": "",
+        "quality_provider_id": "1440858654",
+    }
+
+    assert not book_rows_match_asymmetrically(gunslinger, drawing)
+    assert not book_rows_match_asymmetrically(drawing, gunslinger)
+    assert book_rows_match_asymmetrically(bare, gunslinger)
+    assert book_rows_match_asymmetrically(gunslinger, bare)
+
+    lookup = AsymmetricIdentityLookup.from_rows([gunslinger, coauthored, apple_cand])
+    assert lookup.matches(bare)
+    assert not lookup.matches(drawing)
+    assert [row["id"] for row in lookup.matching_rows(bare)] == [1]
+    assert lookup.matching_rows(drawing) == []
+    assert [
+        row["id"]
+        for row in lookup.matching_rows(
+            {"title": "This Is How You Lose the Time War", "author": "Max Gladstone"}
+        )
+    ] == [4]
+    assert [
+        row["id"]
+        for row in lookup.matching_rows(
+            {
+                "title": "Different Read Title",
+                "author": "Different Read Author",
+                "quality_provider": "apple_books",
+                "quality_work_id": "",
+                "quality_provider_id": "1440858654",
+            }
+        )
+    ] == [5]
+
+
+def test_score_all_shelf_boost_and_currently_reading_do_not_collide_across_series_sequels(
+    database,
+):
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM goodreads_shelf_items")
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,5,'goodreads_csv')",
+            ("Anchor Novel", "Anchor Author"),
+        )
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author) VALUES(?,?,?,?)",
+            [
+                ("to-read", "goodreads_rss", "The Dark Tower: The Gunslinger", "Stephen King"),
+                (
+                    "currently-reading",
+                    "goodreads_rss",
+                    "The Broken Earth: The Stone Sky",
+                    "N. K. Jemisin",
+                ),
+            ],
+        )
+
+    drawing_cid = add_candidate(
+        "The Dark Tower: The Drawing of the Three",
+        "Stephen King",
+        status="new",
+    )
+    obelisk_cid = add_candidate(
+        "The Broken Earth: The Obelisk Gate",
+        "N. K. Jemisin",
+        status="new",
+    )
+    with transaction() as con:
+        con.executemany(
+            "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+            [(drawing_cid,), (obelisk_cid,)],
+        )
+
+    class FakeEmbedder:
+        name, model = "test", "shelf-sequel-isolation"
+
+        async def embed(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    assert asyncio.run(score_all(embedder=FakeEmbedder())) == 2
+    with transaction() as con:
+        rows_by_id = {
+            row["id"]: dict(row)
+            for row in con.execute(
+                "SELECT id, status, explanation FROM candidates WHERE id IN (?,?)",
+                (drawing_cid, obelisk_cid),
+            ).fetchall()
+        }
+    assert rows_by_id[drawing_cid]["status"] == "recommended"
+    assert "On your Goodreads to-read shelf" not in rows_by_id[drawing_cid]["explanation"]
+    assert rows_by_id[obelisk_cid]["status"] == "recommended"
