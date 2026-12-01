@@ -7,6 +7,7 @@ All prior labels were inspected; no result is independent confirmation.
 import json
 import os
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from dataclasses import replace
 import numpy as np
@@ -79,7 +80,7 @@ def run(feature_path, manifest_path, output):
     folds = tail.development_folds_from_manifest(artifact,manifest)
     n = len(artifact.ratings)
     # Registration is written before fitting or looking at outcome metrics.
-    protocol = {'created_at':__import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat(),
+    protocol = {'created_at':datetime.now(UTC).isoformat(),
                 'primary':'mean fold top8 favorite precision', 'guardrails':['top8 dislike inclusion','balanced high/low AUC'],
                 'tie_break':'read_id ascending', 'c_grid':[.1,1.,10.],
                 'arms':['current','old_pairwise','top_weighted_pairwise','cluster3'],
