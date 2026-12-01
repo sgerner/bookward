@@ -744,11 +744,12 @@ def test_librarr_json_and_sse_stream_enforce_byte_caps(database, monkeypatch) ->
 
 @respx.mock
 def test_embeddings_rerankers_and_discord_enforce_byte_caps(database, monkeypatch) -> None:
+    pin_public_dns(monkeypatch)
     # 1. 64-item embedding batch succeeds under 16 MB while oversized stream aborts early.
     vectors_64 = [{"index": idx, "embedding": [0.125] * 64} for idx in range(64)]
     oversized_embed = CountingAsyncStream(b"v" * 100_000, 20)
 
-    respx.post("https://embed.example.test/v1/embeddings").mock(
+    respx.post(f"https://{PINNED_IP}/v1/embeddings").mock(
         side_effect=[
             httpx.Response(200, json={"data": vectors_64}),
             httpx.Response(200, headers={"content-type": "application/json"}, stream=oversized_embed),
@@ -765,7 +766,6 @@ def test_embeddings_rerankers_and_discord_enforce_byte_caps(database, monkeypatc
     assert oversized_embed.closed is True
 
     # 2. Sync LLM reranker closes redirect streams without reading bodies and aborts oversized streams.
-    pin_public_dns(monkeypatch)
     llm_reranker.clear_llm_rerank_cache()
     monkeypatch.setattr(settings, "llm_rerank_max_bytes", 150_000)
     sync_redirect_stream = CountingSyncStream(b"r" * 40_000, 5)

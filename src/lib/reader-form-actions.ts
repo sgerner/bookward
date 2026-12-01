@@ -228,7 +228,10 @@ export function createPendingActionSubmit<
 >(options: {
 	key: string;
 	setPending: (key: string, pending: boolean) => void;
-	startOptimistic?: (formData: FormData) => OptimisticChange | void;
+	startOptimistic?: (
+		formData: FormData,
+		context: { action: URL; submitter: HTMLElement | null }
+	) => OptimisticChange | void;
 	announceError: (message: string) => void;
 	shouldReloadSourceToggle?: (resultData?: Record<string, unknown>, formData?: FormData) => boolean;
 	onSuccess?: (params: {
@@ -275,7 +278,7 @@ export function createPendingActionSubmit<
 		let change: OptimisticChange | void;
 		if (!isLlmTest) {
 			try {
-				change = options.startOptimistic?.(formData);
+				change = options.startOptimistic?.(formData, { action, submitter: resolvedSubmitter });
 			} catch {
 				change = undefined;
 			}
