@@ -12,8 +12,8 @@ vi.mock("$app/state", () => ({
 }));
 
 vi.mock("$app/navigation", () => ({
-  invalidateAll: vi.fn(),
-  pushState: vi.fn(),
+  goto: vi.fn(),
+  refreshAll: vi.fn(),
 }));
 
 vi.mock("$app/forms", () => ({
