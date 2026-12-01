@@ -14,7 +14,7 @@ import time
 import unicodedata
 import weakref
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 import xml.etree.ElementTree as ET
@@ -1607,7 +1607,7 @@ def _select_read_work_identity_batch(
                 (candidate, candidate_keys)
             )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     retry_before = now - timedelta(days=READ_WORK_IDENTITY_RETRY_DAYS)
     targets: dict[int, tuple[float, dict]] = {}
     for read in reads:
@@ -1622,7 +1622,7 @@ def _select_read_work_identity_batch(
             except ValueError:
                 attempted = retry_before - timedelta(seconds=1)
             if attempted.tzinfo is None:
-                attempted = attempted.replace(tzinfo=timezone.utc)
+                attempted = attempted.replace(tzinfo=UTC)
             if attempted > retry_before:
                 continue
 
@@ -1710,7 +1710,7 @@ async def refresh_read_work_identities(
             updates.append(
                 (
                     work_id,
-                    datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                    datetime.now(UTC).isoformat(timespec="microseconds"),
                     int(read["id"]),
                 )
             )
@@ -1845,7 +1845,7 @@ def _read_metadata_attempt_is_due(read, retry_before):
     except ValueError:
         return True
     if attempted.tzinfo is None:
-        attempted = attempted.replace(tzinfo=timezone.utc)
+        attempted = attempted.replace(tzinfo=UTC)
     try:
         provenance = json.loads(read.get("cached_metadata_provenance") or "{}")
     except (TypeError, ValueError, json.JSONDecodeError):
@@ -1867,7 +1867,7 @@ def _read_metadata_attempt_is_due(read, retry_before):
         and any(isinstance(trace, dict) and trace.get("status") in transient_statuses for trace in traces)
     )
     if transient:
-        transient_retry_before = datetime.now(timezone.utc) - timedelta(hours=READ_METADATA_TRANSIENT_RETRY_HOURS)
+        transient_retry_before = datetime.now(UTC) - timedelta(hours=READ_METADATA_TRANSIENT_RETRY_HOURS)
         return attempted <= transient_retry_before
     return attempted <= retry_before
 
@@ -2080,7 +2080,7 @@ def _read_metadata_attempt_provenance(provenance, *, status, error_type=""):
                 safe_traces.append(item)
     fetched_at = provenance.get("fetched_at") if isinstance(provenance, dict) else ""
     result = {
-        "fetched_at": str(fetched_at or datetime.now(timezone.utc).isoformat(timespec="seconds"))[:40],
+        "fetched_at": str(fetched_at or datetime.now(UTC).isoformat(timespec="seconds"))[:40],
         "attempt_status": str(status)[:60],
         "fetch_trace": safe_traces,
         "source_payloads": [],
@@ -2095,7 +2095,7 @@ def read_metadata_refresh_remaining(
 ) -> int:
     """Count ISBN-bearing reads due for bounded metadata enrichment."""
 
-    retry_before = datetime.now(timezone.utc) - timedelta(days=max(1, int(retry_days)))
+    retry_before = datetime.now(UTC) - timedelta(days=max(1, int(retry_days)))
     return sum(
         1 for read in _read_metadata_rows()
         if _read_metadata_attempt_is_due(read, retry_before)
@@ -2230,7 +2230,7 @@ def _read_metadata_provenance_for_storage(existing, attempt, fields_added, verif
 
 
 def _load_due_read_metadata_batch(limit: int) -> tuple[list[dict], str]:
-    retry_before = datetime.now(timezone.utc) - timedelta(days=READ_METADATA_RETRY_DAYS)
+    retry_before = datetime.now(UTC) - timedelta(days=READ_METADATA_RETRY_DAYS)
     due = [
         read for read in _read_metadata_rows()
         if _read_metadata_attempt_is_due(read, retry_before)
@@ -2399,7 +2399,7 @@ async def refresh_read_metadata(
     if not batch:
         return {"checked": 0, "updated": 0, "lookup_failures": 0, "remaining": 0}
 
-    checked_at = lambda: datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    checked_at = lambda: datetime.now(UTC).isoformat(timespec="microseconds")
     updated = 0
     lookup_failures = 0
     async with metadata_client() as client:
@@ -4467,7 +4467,7 @@ async def enrich_penguin_random_house_items(items):
                 enriched["_description_provider_id"] = provider_id
                 enriched["_metadata_provenance"] = {
                     **provenance,
-                    "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "fetched_at": datetime.now(UTC).isoformat(timespec="seconds"),
                     "fields": fields,
                     "source_payloads": payloads,
                 }
@@ -4754,9 +4754,9 @@ def candidate_metadata_refresh_remaining(
 ) -> int:
     """Count accepted candidates due for a sparse-field or version refresh."""
 
-    reference_time = now or datetime.now(timezone.utc)
+    reference_time = now or datetime.now(UTC)
     if reference_time.tzinfo is None:
-        reference_time = reference_time.replace(tzinfo=timezone.utc)
+        reference_time = reference_time.replace(tzinfo=UTC)
     retry_before = (
         reference_time - timedelta(days=max(1, int(retry_days)))
     ).isoformat(timespec="seconds")
@@ -5011,9 +5011,9 @@ def _persist_missing_candidate_metadata(
 async def refresh_missing_candidate_metadata(*, now: datetime | None = None):
     """Backfill sparse metadata for catalog-accepted candidates only."""
 
-    reference_time = now or datetime.now(timezone.utc)
+    reference_time = now or datetime.now(UTC)
     if reference_time.tzinfo is None:
-        reference_time = reference_time.replace(tzinfo=timezone.utc)
+        reference_time = reference_time.replace(tzinfo=UTC)
     repaired_ids, candidates, inputs = await asyncio.to_thread(
         _prepare_missing_candidate_metadata_inputs, reference_time
     )
@@ -5040,8 +5040,8 @@ def _parse_utc_timestamp(value) -> datetime | None:
     except ValueError:
         return None
     if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def _scan_item_needs_enrichment(item):
@@ -5071,7 +5071,7 @@ def _scan_item_due_for_enrichment(
     checked_at = _parse_utc_timestamp(stored.get("metadata_checked_at"))
     if checked_at is None:
         return True
-    reference_now = now or datetime.now(timezone.utc)
+    reference_now = now or datetime.now(UTC)
     cover_url = str(item.get("cover_url") or "")
     has_cover = bool(cover_url and not is_weak_cover_url(cover_url))
     retry_days = (
@@ -5453,7 +5453,7 @@ async def scan_source(source):
     # A prior scan or quality pass may already know identifiers and catalog
     # fields that the current feed omits. Hydrate stored metadata first and
     # skip recently checked items so warm scans do not repeat sparse lookups.
-    scan_started_at = datetime.now(timezone.utc)
+    scan_started_at = datetime.now(UTC)
     possible_keys = list(
         dict.fromkeys(
             normalize_key(item["title"], item.get("author", "Unknown author"))
@@ -5595,7 +5595,7 @@ async def scan_source(source):
                 persisted_enrichment_ids.add(enrichment_id)
         chunk_accepted = filter_source_items(cleaned_chunk, configured_filters)
         if chunk_accepted:
-            chunk_checked_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+            chunk_checked_at = datetime.now(UTC).isoformat(timespec="microseconds")
             chunk_to_persist = [
                 {k: v for k, v in item.items() if k != "_scan_enrichment_id"}
                 for item in chunk_accepted
