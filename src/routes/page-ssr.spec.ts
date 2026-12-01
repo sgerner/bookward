@@ -238,13 +238,47 @@ describe("+page.svelte URL state & Read history initial render", () => {
 
     expect(source).toContain('use:enhance={setPending("restore-backup")}');
     expect(source).toMatch(
-      /if\s*\(\s*succeeded\s*&&\s*\(key\s*===\s*"sync"\s*\|\|\s*key\s*===\s*"restore-backup"\)\s*\)\s*\{\s*resetClientPagination\(\);/s,
+      /if\s*\(\s*actionKey\s*===\s*"sync"\s*\|\|\s*actionKey\s*===\s*"restore-backup"\s*\)\s*\{\s*resetClientPagination\(\);/s,
     );
     expect(source).toMatch(
-      /key\s*===\s*"restore-backup"\)\s*\)\s*\{\s*resetReadingHistory\(\);/s,
+      /actionKey\s*===\s*"restore-backup"\s*\)\s*\{\s*resetReadingHistory\(\);/s,
     );
     expect(source).toMatch(
-      /function resetReadingHistory\(\)\s*\{[\s\S]*?readingHistory\s*=\s*\[\];[\s\S]*?readingHistoryState\s*=\s*"idle";[\s\S]*?readingHistoryScoreState\s*=\s*"idle";/,
+      /function resetReadingHistory\(\)\s*\{[\s\S]*?readingHistoryScoreController\.reset\(\);[\s\S]*?readingHistory\s*=\s*\[\];[\s\S]*?readingHistoryState\s*=\s*"idle";/,
     );
+  });
+
+  it("renders OPML import, export, profile guard, and skip reasons in ?view=sources", () => {
+    mockPage.url = new URL("http://bookward.test/?view=sources");
+    mockPage.shallow = null;
+
+    const { body } = render(Page, {
+      props: {
+        data: createPageData() as never,
+        form: {
+          message:
+            "Added 2 permanent sources (1 duplicate, 1 skipped); background scan queued.",
+          opmlImport: {
+            imported: 2,
+            duplicates: 1,
+            skipped: 1,
+            skipReasons: [
+              {
+                url: "http://insecure.example/feed.xml",
+                reason: "Only public HTTPS feed URLs are allowed.",
+              },
+            ],
+          },
+        } as never,
+      },
+    });
+
+    expect(body).toContain("OPML import &amp; export");
+    expect(body).toContain('action="?/importOpml"');
+    expect(body).toContain('href="/api/sources/opml"');
+    expect(body).toContain('name="__profile_id" value="profile-1"');
+    expect(body).toContain("2 added · 1 duplicate · 1 skipped");
+    expect(body).toContain("http://insecure.example/feed.xml");
+    expect(body).toContain("Only public HTTPS feed URLs are allowed.");
   });
 });
