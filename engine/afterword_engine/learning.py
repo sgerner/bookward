@@ -16,7 +16,7 @@ import sqlite3
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from .database import transaction
@@ -67,7 +67,7 @@ MAX_METADATA_BYTES = 4096
 
 
 def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _json_metadata(metadata: dict[str, Any] | None) -> str:
@@ -569,14 +569,14 @@ def _read_time(value: Any):
                 parsed = datetime.fromisoformat(raw)
             except ValueError:
                 parsed = datetime.strptime(raw, "%Y/%m/%d")
-            return parsed.replace(tzinfo=timezone.utc), True
+            return parsed.replace(tzinfo=UTC), True
         try:
             parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
             parsed = datetime.strptime(raw, "%Y/%m/%d")
     except (TypeError, ValueError):
         return None, False
-    return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).astimezone(timezone.utc), False
+    return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC), False
 
 
 def _impression_precedes(impression, read_time: datetime, day_precision: bool) -> bool:
@@ -628,7 +628,7 @@ def _impression_sort_key(impression) -> tuple[datetime, int]:
     raw_time = impression["visible_at"] or impression["presented_at"]
     parsed, _ = _read_time(raw_time)
     if parsed is None:
-        parsed = datetime.min.replace(tzinfo=timezone.utc)
+        parsed = datetime.min.replace(tzinfo=UTC)
     return (parsed, int(impression["id"]))
 
 
@@ -824,7 +824,7 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
             imp_sort = (
                 _impression_sort_key(imp)
                 if imp is not None
-                else (datetime.min.replace(tzinfo=timezone.utc), 0)
+                else (datetime.min.replace(tzinfo=UTC), 0)
             )
             return (
                 1 if book_identity(item["title"], item["author"]) == exact_identity else 0,

@@ -10,8 +10,10 @@ import re
 import math
 import unicodedata
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timedelta, timezone
+from contextvars import ContextVar
+from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from typing import NamedTuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 import xml.etree.ElementTree as ET
 import feedparser
@@ -1332,6 +1334,23 @@ def import_csv(
 def import_goodreads_csv(content: bytes):
     return int(import_csv(content)["imported"])
 
+SOURCE_SYNC_CONCURRENCY = 8
+
+
+class _SourceSyncSlot(NamedTuple):
+    client: httpx.AsyncClient
+    fetch_semaphore: asyncio.Semaphore
+    commit_gate: asyncio.Event
+
+
+_ACTIVE_SOURCE_CLIENT: ContextVar[httpx.AsyncClient | None] = ContextVar(
+    "bookward_active_source_client", default=None
+)
+_ACTIVE_SOURCE_SYNC_SLOT: ContextVar[_SourceSyncSlot | None] = ContextVar(
+    "bookward_active_source_sync_slot", default=None
+)
+
+
 def _source_client():
     return httpx.AsyncClient(
         timeout=settings.source_timeout_seconds,
@@ -1342,6 +1361,81 @@ def _source_client():
             "Accept-Encoding": "identity",
         },
     )
+
+
+class _SourceSyncBatch:
+    def __init__(
+        self,
+        client: httpx.AsyncClient | None,
+        fetch_semaphore: asyncio.Semaphore,
+        commit_gates: list[asyncio.Event],
+    ) -> None:
+        self.client = client
+        self.fetch_semaphore = fetch_semaphore
+        self._commit_gates = commit_gates
+
+    @asynccontextmanager
+    async def source_slot(self, index: int):
+        if self.client is None:
+            raise RuntimeError("Source sync batch has no active HTTP client")
+        commit_gate = self._commit_gates[index]
+        next_gate = self._commit_gates[index + 1]
+        slot = _SourceSyncSlot(
+            client=self.client,
+            fetch_semaphore=self.fetch_semaphore,
+            commit_gate=commit_gate,
+        )
+        token = _ACTIVE_SOURCE_SYNC_SLOT.set(slot)
+        try:
+            yield commit_gate
+        finally:
+            _ACTIVE_SOURCE_SYNC_SLOT.reset(token)
+            next_gate.set()
+
+
+@asynccontextmanager
+async def source_sync_context(
+    source_count: int, *, concurrency: int = SOURCE_SYNC_CONCURRENCY
+):
+    max_in_flight = max(1, int(concurrency))
+    semaphore = asyncio.Semaphore(max_in_flight)
+    gates = [asyncio.Event() for _ in range(max(0, int(source_count)) + 1)]
+    gates[0].set()
+    if source_count <= 0:
+        yield _SourceSyncBatch(None, semaphore, gates)
+        return
+    async with _source_client() as client:
+        yield _SourceSyncBatch(client, semaphore, gates)
+
+
+@asynccontextmanager
+async def _shared_or_owned_source_client():
+    shared_client = _ACTIVE_SOURCE_CLIENT.get()
+    if shared_client is not None:
+        yield shared_client
+        return
+    async with _source_client() as owned_client:
+        yield owned_client
+
+
+@asynccontextmanager
+async def _source_sync_fetch_scope():
+    slot = _ACTIVE_SOURCE_SYNC_SLOT.get()
+    if slot is None:
+        yield
+        return
+    async with slot.fetch_semaphore:
+        token = _ACTIVE_SOURCE_CLIENT.set(slot.client)
+        try:
+            yield
+        finally:
+            _ACTIVE_SOURCE_CLIENT.reset(token)
+
+
+async def _wait_for_source_commit_gate() -> None:
+    slot = _ACTIVE_SOURCE_SYNC_SLOT.get()
+    if slot is not None:
+        await slot.commit_gate.wait()
 
 
 @asynccontextmanager
@@ -1489,7 +1583,7 @@ def _select_read_work_identity_batch(
                 (candidate, candidate_keys)
             )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     retry_before = now - timedelta(days=READ_WORK_IDENTITY_RETRY_DAYS)
     targets: dict[int, tuple[float, dict]] = {}
     for read in reads:
@@ -1504,7 +1598,7 @@ def _select_read_work_identity_batch(
             except ValueError:
                 attempted = retry_before - timedelta(seconds=1)
             if attempted.tzinfo is None:
-                attempted = attempted.replace(tzinfo=timezone.utc)
+                attempted = attempted.replace(tzinfo=UTC)
             if attempted > retry_before:
                 continue
 
@@ -1592,7 +1686,7 @@ async def refresh_read_work_identities(
             updates.append(
                 (
                     work_id,
-                    datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                    datetime.now(UTC).isoformat(timespec="microseconds"),
                     int(read["id"]),
                 )
             )
@@ -1721,7 +1815,7 @@ def _read_metadata_attempt_is_due(read, retry_before):
     except ValueError:
         return True
     if attempted.tzinfo is None:
-        attempted = attempted.replace(tzinfo=timezone.utc)
+        attempted = attempted.replace(tzinfo=UTC)
     try:
         provenance = json.loads(read.get("cached_metadata_provenance") or "{}")
     except (TypeError, ValueError, json.JSONDecodeError):
@@ -1743,7 +1837,7 @@ def _read_metadata_attempt_is_due(read, retry_before):
         and any(isinstance(trace, dict) and trace.get("status") in transient_statuses for trace in traces)
     )
     if transient:
-        transient_retry_before = datetime.now(timezone.utc) - timedelta(hours=READ_METADATA_TRANSIENT_RETRY_HOURS)
+        transient_retry_before = datetime.now(UTC) - timedelta(hours=READ_METADATA_TRANSIENT_RETRY_HOURS)
         return attempted <= transient_retry_before
     return attempted <= retry_before
 
@@ -1956,7 +2050,7 @@ def _read_metadata_attempt_provenance(provenance, *, status, error_type=""):
                 safe_traces.append(item)
     fetched_at = provenance.get("fetched_at") if isinstance(provenance, dict) else ""
     result = {
-        "fetched_at": str(fetched_at or datetime.now(timezone.utc).isoformat(timespec="seconds"))[:40],
+        "fetched_at": str(fetched_at or datetime.now(UTC).isoformat(timespec="seconds"))[:40],
         "attempt_status": str(status)[:60],
         "fetch_trace": safe_traces,
         "source_payloads": [],
@@ -1971,7 +2065,7 @@ def read_metadata_refresh_remaining(
 ) -> int:
     """Count ISBN-bearing reads due for bounded metadata enrichment."""
 
-    retry_before = datetime.now(timezone.utc) - timedelta(days=max(1, int(retry_days)))
+    retry_before = datetime.now(UTC) - timedelta(days=max(1, int(retry_days)))
     return sum(
         1 for read in _read_metadata_rows()
         if _read_metadata_attempt_is_due(read, retry_before)
@@ -2106,7 +2200,7 @@ def _read_metadata_provenance_for_storage(existing, attempt, fields_added, verif
 
 
 def _load_due_read_metadata_batch(limit: int) -> tuple[list[dict], str]:
-    retry_before = datetime.now(timezone.utc) - timedelta(days=READ_METADATA_RETRY_DAYS)
+    retry_before = datetime.now(UTC) - timedelta(days=READ_METADATA_RETRY_DAYS)
     due = [
         read for read in _read_metadata_rows()
         if _read_metadata_attempt_is_due(read, retry_before)
@@ -2275,7 +2369,7 @@ async def refresh_read_metadata(
     if not batch:
         return {"checked": 0, "updated": 0, "lookup_failures": 0, "remaining": 0}
 
-    checked_at = lambda: datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    checked_at = lambda: datetime.now(UTC).isoformat(timespec="microseconds")
     updated = 0
     lookup_failures = 0
     async with metadata_client() as client:
@@ -2436,9 +2530,10 @@ async def _fetch_bytes_with_client(
 
 
 async def fetch_bytes(url: str, allow_goodreads_http=False, client=None, *, return_url=False):
-    if client is not None:
+    active_client = client if client is not None else _ACTIVE_SOURCE_CLIENT.get()
+    if active_client is not None:
         return await _fetch_bytes_with_client(
-            client, url, allow_goodreads_http, return_url=return_url
+            active_client, url, allow_goodreads_http, return_url=return_url
         )
     async with _source_client() as owned_client:
         return await _fetch_bytes_with_client(
@@ -2614,7 +2709,7 @@ async def _fetch_and_parse_source(url, *, include_resolved_url=False):
         candidates = discover_feed_urls(content, page_url, original_url=url)
         if candidates:
             fetched_feeds = 0
-            async with _source_client() as client:
+            async with _shared_or_owned_source_client() as client:
                 for candidate_url in candidates[:SOURCE_MAX_DISCOVERED_CANDIDATES]:
                     if fetched_feeds >= SOURCE_MAX_DISCOVERED_FEEDS:
                         break
@@ -4174,7 +4269,7 @@ async def enrich_penguin_random_house_items(items):
                 enriched["_description_provider_id"] = provider_id
                 enriched["_metadata_provenance"] = {
                     **provenance,
-                    "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "fetched_at": datetime.now(UTC).isoformat(timespec="seconds"),
                     "fields": fields,
                     "source_payloads": payloads,
                 }
@@ -4461,9 +4556,9 @@ def candidate_metadata_refresh_remaining(
 ) -> int:
     """Count accepted candidates due for a sparse-field or version refresh."""
 
-    reference_time = now or datetime.now(timezone.utc)
+    reference_time = now or datetime.now(UTC)
     if reference_time.tzinfo is None:
-        reference_time = reference_time.replace(tzinfo=timezone.utc)
+        reference_time = reference_time.replace(tzinfo=UTC)
     retry_before = (
         reference_time - timedelta(days=max(1, int(retry_days)))
     ).isoformat(timespec="seconds")
@@ -4718,9 +4813,9 @@ def _persist_missing_candidate_metadata(
 async def refresh_missing_candidate_metadata(*, now: datetime | None = None):
     """Backfill sparse metadata for catalog-accepted candidates only."""
 
-    reference_time = now or datetime.now(timezone.utc)
+    reference_time = now or datetime.now(UTC)
     if reference_time.tzinfo is None:
-        reference_time = reference_time.replace(tzinfo=timezone.utc)
+        reference_time = reference_time.replace(tzinfo=UTC)
     repaired_ids, candidates, inputs = await asyncio.to_thread(
         _prepare_missing_candidate_metadata_inputs, reference_time
     )
@@ -4747,8 +4842,8 @@ def _parse_utc_timestamp(value) -> datetime | None:
     except ValueError:
         return None
     if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def _scan_item_needs_enrichment(item):
@@ -4778,7 +4873,7 @@ def _scan_item_due_for_enrichment(
     checked_at = _parse_utc_timestamp(stored.get("metadata_checked_at"))
     if checked_at is None:
         return True
-    reference_now = now or datetime.now(timezone.utc)
+    reference_now = now or datetime.now(UTC)
     cover_url = str(item.get("cover_url") or "")
     has_cover = bool(cover_url and not is_weak_cover_url(cover_url))
     retry_days = (
@@ -5130,7 +5225,8 @@ def _finalize_scanned_source_items(
 
 
 async def scan_source(source):
-    _, items = await _fetch_and_parse_source(source["url"])
+    async with _source_sync_fetch_scope():
+        _, items = await _fetch_and_parse_source(source["url"])
     raw_count = len(items)
     configured_filters = normalize_source_filters(source.get("filters"))
     cleaned = _clean_parsed_subjects(items)
@@ -5160,7 +5256,8 @@ async def scan_source(source):
     # A prior scan or quality pass may already know identifiers and catalog
     # fields that the current feed omits. Hydrate stored metadata first and
     # skip recently checked items so warm scans do not repeat sparse lookups.
-    scan_started_at = datetime.now(timezone.utc)
+    await _wait_for_source_commit_gate()
+    scan_started_at = datetime.now(UTC)
     possible_keys = list(
         dict.fromkeys(
             normalize_key(item["title"], item.get("author", "Unknown author"))
@@ -5302,7 +5399,7 @@ async def scan_source(source):
                 persisted_enrichment_ids.add(enrichment_id)
         chunk_accepted = filter_source_items(cleaned_chunk, configured_filters)
         if chunk_accepted:
-            chunk_checked_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+            chunk_checked_at = datetime.now(UTC).isoformat(timespec="microseconds")
             chunk_to_persist = [
                 {k: v for k, v in item.items() if k != "_scan_enrichment_id"}
                 for item in chunk_accepted

@@ -21,6 +21,7 @@ services:
   engine:
     build: ./engine
     restart: unless-stopped
+    stop_grace_period: 60s
     environment:
       AFTERWORD_DB: /data/afterword.db
       AFTERWORD_AUTH_USERNAME: ${AFTERWORD_AUTH_USERNAME:-bookward}
@@ -43,6 +44,7 @@ services:
       AFTERWORD_BACKUP_RETENTION_COUNT: ${BACKUP_RETENTION_COUNT:-7}
       AFTERWORD_RETENTION_ENABLED: ${RETENTION_ENABLED:-false}
       AFTERWORD_EVIDENCE_ROTATION_ENABLED: ${EVIDENCE_ROTATION_ENABLED:-false}
+      AFTERWORD_EMBEDDING_ALLOWED_HOSTS: ${EMBEDDING_ALLOWED_HOSTS:-ollama}
       AFTERWORD_LIBRARR_ALLOWED_HOSTS: ${LIBRARR_ALLOWED_HOSTS:-librarr}
       AFTERWORD_SMTP_ALLOWED_HOSTS: ${SMTP_ALLOWED_HOSTS:-}
       AFTERWORD_EXPLORATION_ENABLED: ${EXPLORATION_ENABLED:-false}
@@ -59,7 +61,7 @@ services:
     networks: ["books"]
 
   ollama:
-    image: ollama/ollama:0.40.18@sha256:1cabd20e1762a7a8444bf4a7110b346d923cd77ab6c97c984434140638c913ec
+    image: ollama/ollama:0.40.19@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4
     profiles: ["ollama"]
     restart: unless-stopped
     volumes: ["ollama-models:/root/.ollama"]

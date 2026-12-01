@@ -248,12 +248,21 @@ html:has([data-sticky-shell]) {
 /* Two-color focus indicator (SC 2.4.7, G195, C40) paired with CSS outline fallback. */
 :where(input, select, textarea):is(.input, .select, .textarea):not(:disabled):focus-visible,
 .input:has(.input-ghost:focus),
-.checkbox:not(:disabled):focus-visible {
+.checkbox:not(:disabled):focus-visible,
+.focus-ring:not(:disabled):focus-visible {
 	outline: 2px solid var(--focus-ring-outer);
 	outline-offset: 2px;
 	box-shadow:
 		0 0 0 2px var(--focus-ring-inner),
 		0 0 0 4px var(--focus-ring-outer);
+}
+
+.focus-ring-inset:not(:disabled):focus-visible {
+	outline: 2px solid var(--focus-ring-outer);
+	outline-offset: -2px;
+	box-shadow:
+		inset 0 0 0 2px var(--focus-ring-outer),
+		inset 0 0 0 4px var(--focus-ring-inner);
 }
 
 :where(input, select, textarea):is(.input, .select, .textarea):not(:disabled):focus-visible,
@@ -279,8 +288,18 @@ html:has([data-sticky-shell]) {
 
 	:where(input, select, textarea):is(.input, .select, .textarea):not(:disabled):focus-visible,
 	.input:has(.input-ghost:focus),
-	.checkbox:not(:disabled):focus-visible {
+	.checkbox:not(:disabled):focus-visible,
+	.focus-ring:not(:disabled):focus-visible {
 		outline: 2px solid Highlight;
 		outline-offset: 2px;
+	}
+
+	.focus-ring-inset:not(:disabled):focus-visible {
+		forced-color-adjust: none;
+		outline: 2px solid Highlight;
+		outline-offset: -2px;
+		box-shadow:
+			inset 0 0 0 2px Highlight,
+			inset 0 0 0 4px Canvas;
 	}
 }
