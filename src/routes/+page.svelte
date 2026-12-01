@@ -5162,7 +5162,8 @@
                 </div>
                 {:else}
                   <h2 class="text-lg font-semibold text-surface-950-50">Backup &amp; recovery</h2>
-                  <p class="mt-2 text-sm text-surface-700-300" role="status">Loading backup status…</p>
+                  <StatusRegion message="Loading backup status…" immediate />
+                  <p class="mt-2 text-sm text-surface-700-300">Loading backup status…</p>
                 {/if}
               </section>
               <form
