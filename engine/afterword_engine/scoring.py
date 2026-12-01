@@ -381,14 +381,28 @@ def _load_scoring_inputs_stage():
         "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
         "FROM read_metadata WHERE verified_work_id!=''"
     )
-    from .ingestion import read_identity_rows_with_current_verified_work_ids
+    from .ingestion import (
+        apply_eligible_source_attribution,
+        has_candidate_sources_table,
+        read_identity_rows_with_current_verified_work_ids,
+        resolve_eligible_candidate_sources,
+    )
 
     read_identity_history = read_identity_rows_with_current_verified_work_ids(
         read_history, read_metadata_rows
     )
     read_identity_index = ReadIdentityIndex.from_reads(read_identity_history)
+    cs_enabled_clause = (
+        "    OR EXISTS ("
+        "        SELECT 1 FROM candidate_sources cs "
+        "        JOIN sources s2 ON s2.id=cs.source_id "
+        "        WHERE cs.candidate_id=c.id AND s2.enabled=1"
+        "    )"
+        if has_candidate_sources_table()
+        else ""
+    )
     candidates = rows(
-        "SELECT c.*, s.name source_name, s.weight source_weight, "
+        "SELECT c.*, s.name source_name, COALESCE(s.weight, 1.0) source_weight, "
         "q.openlibrary_work_id quality_openlibrary_work_id,"
         "q.work_id quality_work_id,q.provider quality_provider,"
         "q.provider_id AS quality_provider_id,"
@@ -397,26 +411,40 @@ def _load_scoring_inputs_stage():
         "q.quality_status quality_status,q.audit_version quality_audit_version,"
         "CASE WHEN q.quality_score>0 THEN q.quality_score "
         "WHEN q.quality_status='accepted' THEN 0.85 ELSE 0 END AS catalog_confidence "
-        "FROM candidates c JOIN sources s ON s.id=c.source_id "
+        "FROM candidates c LEFT JOIN sources s ON s.id=c.source_id "
         "JOIN candidate_quality q ON q.candidate_id=c.id "
         "WHERE c.status IN ('new','recommended','maybe_later') AND q.quality_status='accepted' "
-        "AND s.enabled=1"
+        "AND ("
+        f"    COALESCE(s.enabled, 0)=1 {cs_enabled_clause}"
+        ")"
     )
-    candidates = [
-        item for item in candidates
-        if not read_identity_index.matches(item)
+    eligible_sources = resolve_eligible_candidate_sources(candidates)
+    eligible_ids = set(eligible_sources.keys())
+    demote_ids = [
+        int(item["id"])
+        for item in rows("SELECT id FROM candidates WHERE status='recommended'")
+        if int(item["id"]) not in eligible_ids
     ]
-    with fenced_write_transaction(check_embedding_target=True) as con:
-        con.execute(
-            """UPDATE candidates SET status='new', score=0, explanation='[]',
-            score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
-            WHERE status='recommended' AND id IN (
-                SELECT c.id FROM candidates c
-                LEFT JOIN sources s ON s.id=c.source_id
-                LEFT JOIN candidate_quality q ON q.candidate_id=c.id
-                WHERE COALESCE(s.enabled, 0)=0 OR COALESCE(q.quality_status, 'pending')!='accepted'
-            )"""
+    if demote_ids:
+        with fenced_write_transaction(check_embedding_target=True) as con:
+            for start in range(0, len(demote_ids), 400):
+                batch = demote_ids[start : start + 400]
+                placeholders = ",".join("?" for _ in batch)
+                con.execute(
+                    f"""UPDATE candidates SET status='new', score=0, explanation='[]',
+                    score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
+                    WHERE status='recommended' AND id IN ({placeholders})""",
+                    batch,
+                )
+    eligible_candidates = []
+    for item in candidates:
+        eligible_source = eligible_sources.get(int(item["id"]))
+        if eligible_source is None or read_identity_index.matches(item):
+            continue
+        eligible_candidates.append(
+            apply_eligible_source_attribution(dict(item), eligible_source)
         )
+    candidates = eligible_candidates
     if not candidates:
         return None
     interaction_candidates = rows(
@@ -427,6 +455,7 @@ def _load_scoring_inputs_stage():
                 UNION ALL
                 SELECT f.candidate_id,f.created_at FROM feedback f
                 WHERE f.action IN ('save','reject','restore')
+                  AND f.undone_at IS NULL
                   AND NOT EXISTS (
                     SELECT 1 FROM recommendation_events e
                     WHERE e.event_key='feedback:' || f.id

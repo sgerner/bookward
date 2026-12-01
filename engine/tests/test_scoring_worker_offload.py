@@ -305,6 +305,7 @@ def test_local_hashing_embedder_runs_off_event_loop_and_matches_vectorizer(
 def test_local_and_async_http_embedders_pass_cached_vectors_score_and_rebuild_without_holding_connections(
     isolated_env, monkeypatch
 ):
+    monkeypatch.setattr(settings, "embedding_allowed_hosts", "ollama,vllm")
     acct = profiles.create_account("providers-user", _fresh_cred())
     _seed_profile_catalog(acct["profile_id"], 8, 12, seed_offset=3)
     profile_path = profile_database_path(acct["profile_id"])
@@ -386,32 +387,32 @@ def test_local_and_async_http_embedders_pass_cached_vectors_score_and_rebuild_wi
                         },
                     )
 
-                router.post("http://127.0.0.1:11434/api/embed").mock(
+                router.post("http://ollama:11434/api/embed").mock(
                     side_effect=ollama_handler
                 )
-                router.post("http://127.0.0.1:8080/v1/embeddings").mock(
+                router.post("http://vllm:8080/v1/embeddings").mock(
                     side_effect=openai_handler
                 )
 
-                ollama_emb = OllamaEmbedder("http://127.0.0.1:11434", "nomic-test")
+                ollama_emb = OllamaEmbedder("http://ollama:11434", "nomic-test")
                 ollama_vecs = await scoring.cached_vectors(
                     ollama_emb, "read", sample_reads
                 )
                 assert len(ollama_vecs) == 4 and len(ollama_vecs[0]) == 16
                 assert (
                     await scoring.score_all(
-                        "ollama", "nomic-test", "http://127.0.0.1:11434"
+                        "ollama", "nomic-test", "http://ollama:11434"
                     )
                     == 12
                 )
                 rebuilt_ollama = await scoring.rebuild_all_embeddings(
-                    "ollama", "nomic-test", "http://127.0.0.1:11434"
+                    "ollama", "nomic-test", "http://ollama:11434"
                 )
                 assert rebuilt_ollama["embeddings"] == 20
                 assert rebuilt_ollama["scored"] == 12
 
                 openai_emb = OpenAICompatibleEmbedder(
-                    "http://127.0.0.1:8080/v1", "text-emb-test", ""
+                    "http://vllm:8080/v1", "text-emb-test", ""
                 )
                 openai_vecs = await scoring.cached_vectors(
                     openai_emb, "read", sample_reads
@@ -421,7 +422,7 @@ def test_local_and_async_http_embedders_pass_cached_vectors_score_and_rebuild_wi
                     await scoring.score_all(
                         "openai-compatible",
                         "text-emb-test",
-                        "http://127.0.0.1:8080/v1",
+                        "http://vllm:8080/v1",
                         "",
                     )
                     == 12
@@ -429,7 +430,7 @@ def test_local_and_async_http_embedders_pass_cached_vectors_score_and_rebuild_wi
                 rebuilt_openai = await scoring.rebuild_all_embeddings(
                     "openai-compatible",
                     "text-emb-test",
-                    "http://127.0.0.1:8080/v1",
+                    "http://vllm:8080/v1",
                     "",
                 )
                 assert rebuilt_openai["embeddings"] == 20
@@ -471,12 +472,12 @@ def test_rebuild_embeddings_persists_replacement_before_removing_prior_vectors(
                     "INSERT OR REPLACE INTO settings(key,value,secret) VALUES"
                     "('embedding_backend','ollama',0),"
                     "('embedding_model','next-model',0),"
-                    "('embedding_url','http://127.0.0.1:11434',0)"
+                    "('embedding_url','http://ollama:11434',0)"
                 )
 
             # A failing remote rebuild must leave both prior-model and local caches untouched.
             with respx.mock(assert_all_called=True) as router:
-                router.post("http://127.0.0.1:11434/api/embed").mock(
+                router.post("http://ollama:11434/api/embed").mock(
                     return_value=httpx.Response(503, json={"error": "unavailable"})
                 )
                 with pytest.raises(Exception):
@@ -508,7 +509,7 @@ def test_rebuild_embeddings_persists_replacement_before_removing_prior_vectors(
             monkeypatch.setattr(main, "_prune_stale_embeddings", spy_prune)
 
             with respx.mock(assert_all_called=True) as router:
-                router.post("http://127.0.0.1:11434/api/embed").mock(
+                router.post("http://ollama:11434/api/embed").mock(
                     side_effect=lambda req: httpx.Response(
                         200,
                         json={
@@ -1097,7 +1098,7 @@ def test_cancelled_started_write_threads_do_not_publish_and_drain_before_requeue
                     "INSERT OR REPLACE INTO settings(key,value,secret) VALUES"
                     "('embedding_backend','ollama',0),"
                     "('embedding_model','rebuild-cancel-model',0),"
-                    "('embedding_url','http://127.0.0.1:11434',0)"
+                    "('embedding_url','http://ollama:11434',0)"
                 )
             rebuild_job_id = enqueue_job("rebuild_embeddings")
 
@@ -1119,7 +1120,7 @@ def test_cancelled_started_write_threads_do_not_publish_and_drain_before_requeue
         )
 
         with respx.mock(assert_all_called=False) as router:
-            router.post("http://127.0.0.1:11434/api/embed").mock(
+            router.post("http://ollama:11434/api/embed").mock(
                 side_effect=lambda req: httpx.Response(
                     200,
                     json={
@@ -1185,7 +1186,7 @@ def test_cancelled_started_write_threads_do_not_publish_and_drain_before_requeue
         monkeypatch.setattr(main, "_prune_stale_embeddings", gated_prune)
 
         with respx.mock(assert_all_called=False) as router:
-            router.post("http://127.0.0.1:11434/api/embed").mock(
+            router.post("http://ollama:11434/api/embed").mock(
                 side_effect=lambda req: httpx.Response(
                     200,
                     json={
@@ -1341,7 +1342,7 @@ def test_stale_job_cannot_publish_or_prune_after_lease_is_lost_in_same_restore_e
                     "INSERT OR REPLACE INTO settings(key,value,secret) VALUES"
                     "('embedding_backend','ollama',0),"
                     "('embedding_model','lost-lease-model',0),"
-                    "('embedding_url','http://127.0.0.1:11434',0)"
+                    "('embedding_url','http://ollama:11434',0)"
                 )
             rebuild_job_1 = enqueue_job("rebuild_embeddings")
 
@@ -1357,7 +1358,7 @@ def test_stale_job_cannot_publish_or_prune_after_lease_is_lost_in_same_restore_e
             scoring, "_persist_rebuilt_embeddings_stage", steal_on_rebuild_persist
         )
         with respx.mock(assert_all_called=False) as router:
-            router.post("http://127.0.0.1:11434/api/embed").mock(
+            router.post("http://ollama:11434/api/embed").mock(
                 side_effect=lambda req: httpx.Response(
                     200,
                     json={
@@ -1413,7 +1414,7 @@ def test_stale_job_cannot_publish_or_prune_after_lease_is_lost_in_same_restore_e
 
         monkeypatch.setattr(main, "_prune_stale_embeddings", steal_on_prune)
         with respx.mock(assert_all_called=False) as router:
-            router.post("http://127.0.0.1:11434/api/embed").mock(
+            router.post("http://ollama:11434/api/embed").mock(
                 side_effect=lambda req: httpx.Response(
                     200,
                     json={
@@ -1494,7 +1495,7 @@ def test_settings_supersession_fences_in_flight_rebuild_and_pruning_across_model
                     "INSERT OR REPLACE INTO settings(key,value,secret) VALUES"
                     "('embedding_backend','ollama',0),"
                     "('embedding_model','model-v1',0),"
-                    "('embedding_url','http://127.0.0.1:11401',0)"
+                    "('embedding_url','http://ollama:11401',0)"
                 )
             first_rebuild_id = enqueue_job("rebuild_embeddings")
 
@@ -1538,7 +1539,7 @@ def test_settings_supersession_fences_in_flight_rebuild_and_pruning_across_model
         transport = httpx.ASGITransport(app=main.app)
         with respx.mock(assert_all_called=False) as router:
             for port in vectors_by_port:
-                router.post(f"http://127.0.0.1:{port}/api/embed").mock(
+                router.post(f"http://ollama:{port}/api/embed").mock(
                     side_effect=mock_ollama
                 )
 
@@ -1556,14 +1557,14 @@ def test_settings_supersession_fences_in_flight_rebuild_and_pruning_across_model
                     client,
                     backend="ollama",
                     model="model-v2",
-                    url="http://127.0.0.1:11402",
+                    url="http://ollama:11402",
                     queue_followup=True,
                 )
                 await save_embedding_settings(
                     client,
                     backend="ollama",
                     model="model-v3",
-                    url="http://127.0.0.1:11403",
+                    url="http://ollama:11403",
                     queue_followup=True,
                 )
 
@@ -1680,7 +1681,7 @@ def test_settings_supersession_fences_in_flight_rebuild_and_pruning_across_model
                     client,
                     backend="ollama",
                     model="model-v3",
-                    url="http://127.0.0.1:11404",
+                    url="http://ollama:11404",
                 )
                 stop_url_1.set()
                 release_url_persist.set()
@@ -1807,7 +1808,7 @@ def test_settings_supersession_fences_in_flight_rebuild_and_pruning_across_model
                     client,
                     backend="ollama",
                     model="model-v2",
-                    url="http://127.0.0.1:11402",
+                    url="http://ollama:11402",
                 )
                 await save_embedding_settings(
                     client,
@@ -1856,7 +1857,7 @@ def test_settings_supersession_fences_in_flight_rebuild_and_pruning_across_model
                     client,
                     backend="ollama",
                     model="model-v3",
-                    url="http://127.0.0.1:11403",
+                    url="http://ollama:11403",
                 )
                 release_rh.set()
                 rh_resp = await asyncio.wait_for(rh_task, timeout=5.0)
