@@ -12,7 +12,7 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -2620,6 +2620,31 @@ def _load_llm_rerank_inputs(connection, interaction_events: list[dict[str, Any]]
     return read_rows, llm_events
 
 
+STAGE_POOL_FIELDS = (
+    "id",
+    "score",
+    "explanation",
+    "fatigue_penalty",
+    "propensity",
+)
+
+
+def _project_stage_pool(items: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    projected: list[dict[str, Any]] = []
+    for item in items:
+        entry: dict[str, Any] = {}
+        for key in STAGE_POOL_FIELDS:
+            if key in item:
+                value = item[key]
+                entry[key] = (
+                    list(value)
+                    if key == "explanation" and isinstance(value, list)
+                    else value
+                )
+        projected.append(entry)
+    return projected
+
+
 def _prepare_tracked_recommendations(
     *,
     status: str | None = None,
@@ -2641,6 +2666,11 @@ def _prepare_tracked_recommendations(
     recommendations = None
     interaction_events: list[dict[str, Any]] = []
     cached_vectors: dict[int, Any] = {}
+    document_hashes: dict[int, str] | None = None
+    embedding_backend: str | None = None
+    embedding_model: str | None = None
+    embedding_rows: dict[int, tuple[str, int]] | None = None
+    queried_embedding_ids: frozenset[int] | None = None
     visible_day_counts: dict[int, int] = {}
     fatigue_settings = {
         "enabled": bool(settings.impression_fatigue_enabled),
@@ -2694,6 +2724,11 @@ def _prepare_tracked_recommendations(
             cached_vectors = load_cached_candidate_vectors(
                 [*ranked, *cache_events], connection
             )
+            document_hashes = getattr(cached_vectors, "document_hashes", None)
+            embedding_backend = getattr(cached_vectors, "embedding_backend", None)
+            embedding_model = getattr(cached_vectors, "embedding_model", None)
+            embedding_rows = getattr(cached_vectors, "embedding_rows", None)
+            queried_embedding_ids = getattr(cached_vectors, "queried_ids", None)
             interaction_vectors = {
                 int(event["candidate_id"]): cached_vectors[int(event["candidate_id"])]
                 for event in interaction_events
@@ -2721,7 +2756,7 @@ def _prepare_tracked_recommendations(
                 )
                 diagnostics["impression_fatigue"] = fatigue_diagnostics
             if not is_filtered:
-                personalized_pool = [dict(item) for item in ranked]
+                personalized_pool = _project_stage_pool(ranked)
             learning_metadata.update(diagnostics)
             has_recommended = any(item.get("status") == "recommended" for item in ranked)
             if not is_filtered and has_recommended:
@@ -2749,6 +2784,11 @@ def _prepare_tracked_recommendations(
             fallback_triggered = True
             base_pool = personalized_pool = None
             ranked = None
+            document_hashes = None
+            embedding_backend = None
+            embedding_model = None
+            embedding_rows = None
+            queried_embedding_ids = None
             visible_day_counts = {}
             llm_cfg = {}
             llm_active = False
@@ -2819,6 +2859,11 @@ def _prepare_tracked_recommendations(
         "recommendations": recommendations,
         "interaction_events": interaction_events,
         "cached_vectors": cached_vectors,
+        "document_hashes": document_hashes,
+        "embedding_backend": embedding_backend,
+        "embedding_model": embedding_model,
+        "embedding_rows": embedding_rows,
+        "queried_embedding_ids": queried_embedding_ids,
         "visible_day_counts": visible_day_counts,
         "fatigue_settings": fatigue_settings,
         "learning_metadata": learning_metadata,
@@ -2915,7 +2960,7 @@ def _complete_tracked_recommendations(
                 pool_summary["recommended_total"] = len(all_recommended)
                 pool_summary["recommendation_genres"] = _distinct_genres(all_recommended)
             if not is_filtered:
-                final_pool = [dict(item) for item in ranked]
+                final_pool = _project_stage_pool(ranked)
             else:
                 ranked = [
                     item
@@ -3024,6 +3069,11 @@ def _complete_tracked_recommendations(
             impression_fatigue_settings=fatigue_settings,
             llm_rerank_settings=llm_cfg,
             llm_rerank_output=llm_rerank_output,
+            document_hashes=prepared.get("document_hashes"),
+            embedding_backend=prepared.get("embedding_backend"),
+            embedding_model=prepared.get("embedding_model"),
+            embedding_rows=prepared.get("embedding_rows"),
+            queried_embedding_ids=prepared.get("queried_embedding_ids"),
         )
     else:
         decision_evidence = {
