@@ -2,7 +2,7 @@ import json
 import sqlite3
 import statistics
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import numpy as np
 import afterword_engine.interaction_personalization as ip
@@ -13,7 +13,7 @@ from afterword_engine.interaction_personalization import (
 )
 
 
-NOW = datetime(2026, 9, 24, 12, tzinfo=timezone.utc)
+NOW = datetime(2026, 9, 24, 12, tzinfo=UTC)
 
 
 def interaction(number, event_type, subject, *, value=None, days_ago=0):
@@ -1295,7 +1295,7 @@ def test_same_day_read_end_of_day_override_and_next_day_restore():
     ]
 
     observations = _latest_observations(
-        events, now=datetime(2026, 9, 25, 0, 0, tzinfo=timezone.utc)
+        events, now=datetime(2026, 9, 25, 0, 0, tzinfo=UTC)
     )
     by_candidate = {item["candidate_id"]: item for item in observations}
 

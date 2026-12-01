@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
 
@@ -549,7 +549,7 @@ def test_rapid_rating_edits_coalesce_and_running_score_queues_single_followup(da
 
 def test_rating_edits_preserve_cached_metadata_and_embeddings_without_lookup_jobs(database):
     headers = authenticated_headers()
-    checked_at = datetime.now(timezone.utc).isoformat()
+    checked_at = datetime.now(UTC).isoformat()
     client = TestClient(app, headers=headers)
     with transaction() as con:
         con.execute("DELETE FROM jobs")
@@ -651,7 +651,7 @@ def test_inline_rating_sets_rated_at_preserves_across_date_edits_and_keeps_base_
 
     headers = authenticated_headers()
     client = TestClient(app, headers=headers)
-    now_utc = datetime.now(timezone.utc)
+    now_utc = datetime.now(UTC)
     today_iso = now_utc.date().isoformat()
     same_day_iso = (now_utc.date() - timedelta(days=1)).isoformat()
     afternoon_iso = f"{same_day_iso}T14:00:00Z"
@@ -760,7 +760,7 @@ def test_inline_rating_sets_rated_at_preserves_across_date_edits_and_keeps_base_
     # Live observations retain 2017 (5-star), 2018 (4-star), and same-day 1-star override (label 0.0)
     with transaction() as con:
         loaded_events = load_interaction_events(con)
-    obs = _latest_observations(loaded_events, now=datetime.now(timezone.utc))
+    obs = _latest_observations(loaded_events, now=datetime.now(UTC))
     obs_by_cid = {int(item["candidate_id"]): item for item in obs}
     assert obs_by_cid[int(cand_2017)]["label"] == pytest.approx(1.0)
     assert obs_by_cid[int(cand_2017)]["weight"] >= 0.05
