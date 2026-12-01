@@ -480,3 +480,279 @@ def test_separates_completion_and_rating_enjoyment_cohorts(
         "hit_at_24": 2,
         "mrr": round((1.0 / 20.0 + 1.0 / 4.0) / 2.0, 4),
     }
+
+
+def test_asymmetric_matching_excludes_unread_series_sequels_while_keeping_bare_editions(
+    tmp_path: Path, monkeypatch
+) -> None:
+    db_path = _init_db(tmp_path, monkeypatch, "sequels.db")
+
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) "
+            "VALUES(999, 'Feed', 'https://example.com/feed', 'rss', 1)"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, normalized_key, created_at) "
+            "VALUES(10, 999, 'The Dark Tower: The Drawing of the Three', 'Stephen King', 'dt2|king', '2026-09-22 00:00:00')"
+        )
+        _accept_candidate(con, 10)
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, normalized_key, created_at) "
+            "VALUES(11, 999, 'The Broken Earth', 'N. K. Jemisin', 'be|jemisin', '2026-09-22 00:00:00')"
+        )
+        _accept_candidate(con, 11)
+
+        con.execute(
+            "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+            "VALUES('run-1', 'default', '1', 2, '2026-09-25T00:00:00Z')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id, candidate_id, rank, score, propensity, presented_at) "
+            "VALUES('run-1', 10, 1, 95.0, 1.0, '2026-09-25T00:00:00Z')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id, candidate_id, rank, score, propensity, presented_at) "
+            "VALUES('run-1', 11, 3, 88.0, 1.0, '2026-09-25T00:00:00Z')"
+        )
+
+        # Read volume 1 ("The Gunslinger") must NOT falsely match volume 2 ("The Drawing of the Three").
+        con.execute(
+            "INSERT INTO reads(id, title, author, rating, read_at, source, created_at) "
+            "VALUES(1, 'The Dark Tower: The Gunslinger', 'Stephen King', 5, '2026-10-05', 'goodreads_rss', '2026-10-05 20:00:00')"
+        )
+        # Subtitled read ("The Broken Earth: The Obelisk Gate") still matches bare edition ("The Broken Earth").
+        con.execute(
+            "INSERT INTO reads(id, title, author, rating, read_at, source, created_at) "
+            "VALUES(2, 'The Broken Earth: The Obelisk Gate', 'N. K. Jemisin', 5, '2026-10-05', 'goodreads_rss', '2026-10-05 20:00:00')"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    report = evaluate_organic_reads(db_path, since="2026-09-21")
+    by_title = {item["title"]: item for item in report["reads"]}
+    assert by_title["The Dark Tower: The Gunslinger"]["in_pool"] is False
+    assert by_title["The Dark Tower: The Gunslinger"]["pre_read_rank"] is None
+    assert by_title["The Broken Earth: The Obelisk Gate"]["in_pool"] is True
+    assert by_title["The Broken Earth: The Obelisk Gate"]["pre_read_rank"] == 3
+
+
+def test_recovers_next_day_nightly_rss_sync_hits_and_excludes_post_midnight_or_late_syncs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    db_path = _init_db(tmp_path, monkeypatch, "nightly_rss_cutoff.db")
+
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) "
+            "VALUES(999, 'Feed', 'https://example.com/feed', 'rss', 1)"
+        )
+        # Candidate 10 discovered on read day (2026-10-10 14:00:00 UTC) and served on 2026-10-10 19:30:00 UTC,
+        # then served again post-midnight on 2026-10-11 01:15:00 UTC right before the 02:00 UTC Goodreads RSS sync.
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, normalized_key, created_at) "
+            "VALUES(10, 999, 'Nightly RSS Synced Book', 'Author N', 'nightly|authorn', '2026-10-10 14:00:00')"
+        )
+        _accept_candidate(con, 10)
+        # Candidate 11 discovered earlier, read on 2026-10-10, but synced outside the nightly window (2026-10-11 14:00:00).
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, normalized_key, created_at) "
+            "VALUES(11, 999, 'Afternoon Synced Book', 'Author A', 'afternoon|authora', '2026-10-08 08:00:00')"
+        )
+        _accept_candidate(con, 11)
+
+        con.execute(
+            "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+            "VALUES('run-prior-day', 'default', '1', 2, '2026-10-09T20:00:00Z')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+            "VALUES('run-read-day', 'default', '1', 2, '2026-10-10T19:30:00Z')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+            "VALUES('run-post-midnight', 'default', '1', 2, '2026-10-11T01:15:00Z')"
+        )
+
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id, candidate_id, rank, score, propensity, presented_at) "
+            "VALUES('run-read-day', 10, 5, 86.0, 1.0, '2026-10-10T19:30:00Z')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id, candidate_id, rank, score, propensity, presented_at) "
+            "VALUES('run-post-midnight', 10, 1, 96.0, 1.0, '2026-10-11T01:15:00Z')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id, candidate_id, rank, score, propensity, presented_at) "
+            "VALUES('run-prior-day', 11, 9, 77.0, 1.0, '2026-10-09T20:00:00Z')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id, candidate_id, rank, score, propensity, presented_at) "
+            "VALUES('run-read-day', 11, 2, 91.0, 1.0, '2026-10-10T19:30:00Z')"
+        )
+
+        con.execute(
+            "INSERT INTO reads(id, title, author, rating, read_at, source, created_at) "
+            "VALUES(1, 'Nightly RSS Synced Book', 'Author N', 5, 'Sat, 10 Oct 2026 00:00:00 +0000', 'goodreads_rss', '2026-10-11 02:05:00')"
+        )
+        con.execute(
+            "INSERT INTO reads(id, title, author, rating, read_at, source, created_at) "
+            "VALUES(2, 'Afternoon Synced Book', 'Author A', 4, '2026-10-10', 'goodreads_rss', '2026-10-11 14:00:00')"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    report = evaluate_organic_reads(db_path, since="2026-09-21")
+    by_title = {item["title"]: item for item in report["reads"]}
+    assert by_title["Nightly RSS Synced Book"]["in_pool"] is True
+    assert by_title["Nightly RSS Synced Book"]["pre_read_rank"] == 5
+    assert by_title["Afternoon Synced Book"]["in_pool"] is True
+    assert by_title["Afternoon Synced Book"]["pre_read_rank"] == 9
+
+
+def test_recovers_rotated_sources_one_time_scans_coauthors_and_apple_books_ids(
+    tmp_path: Path, monkeypatch
+) -> None:
+    db_path = _init_db(tmp_path, monkeypatch, "recovered_hits.db")
+
+    con = sqlite3.connect(db_path)
+    con.row_factory = sqlite3.Row
+    try:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled, lifecycle) "
+            "VALUES(999, 'Active Feed', 'https://example.com/active', 'rss', 1, 'permanent')"
+        )
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled, lifecycle) "
+            "VALUES(998, 'Disabled Association', 'association://seed', 'web', 0, 'permanent')"
+        )
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled, lifecycle) "
+            "VALUES(997, 'Completed One-Time Scan', 'onetime://scan', 'web', 0, 'one_time')"
+        )
+
+        # 1. Rotated candidate whose source_id became NULL after feed rotation.
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key, created_at) "
+            "VALUES(30, NULL, 'Rotated Feed Book', 'Author Rot', 'new', 'rot|authorrot', '2026-09-22 00:00:00')"
+        )
+        _accept_candidate(con, 30)
+
+        # 2. Candidate demoted onto disabled secondary source (998) after being served in a prior run.
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key, created_at) "
+            "VALUES(31, 998, 'Served Before Rotation Book', 'Author Dem', 'new', 'dem|authordem', '2026-09-22 00:00:00')"
+        )
+        _accept_candidate(con, 31)
+
+        # 3. Unserved 'new' candidate from disabled permanent source (998) -> must remain excluded.
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key, created_at) "
+            "VALUES(32, 998, 'Never Active Disabled Book', 'Author Dis', 'new', 'dis|authordis', '2026-09-22 00:00:00')"
+        )
+        _accept_candidate(con, 32)
+
+        # 4. Candidate from completed one_time scan (enabled=0, lifecycle='one_time', status='new').
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key, created_at) "
+            "VALUES(33, 997, 'One Time Scan Discovery', 'Author OneTime', 'new', 'ot|authorot', '2026-09-22 00:00:00')"
+        )
+        _accept_candidate(con, 33)
+
+        # 5. Single-byline candidate matched against co-authored read via reads.additional_authors.
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key, created_at) "
+            "VALUES(34, 999, 'This Is How You Lose the Time War', 'Max Gladstone', 'recommended', 'timewar|gladstone', '2026-09-22 00:00:00')"
+        )
+        _accept_candidate(con, 34)
+
+        # 6. Apple Books candidate with empty work_id and provider_id='1440858654'.
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key, created_at) "
+            "VALUES(35, 999, 'Catalog Apple Edition', 'Catalog Apple Author', 'recommended', 'apple|cat', '2026-09-22 00:00:00')"
+        )
+        con.execute(
+            "UPDATE candidate_quality "
+            "SET quality_status = 'accepted', provider = 'apple_books', work_id = '', provider_id = '1440858654' "
+            "WHERE candidate_id = 35"
+        )
+
+        # 7. Stale Apple Books metadata hash -> must NOT match.
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key, created_at) "
+            "VALUES(36, 999, 'Stale Apple Candidate', 'Stale Apple Author', 'recommended', 'apple|stale', '2026-09-22 00:00:00')"
+        )
+        con.execute(
+            "UPDATE candidate_quality "
+            "SET quality_status = 'accepted', provider = 'apple_books', work_id = '', provider_id = '9999999999' "
+            "WHERE candidate_id = 36"
+        )
+
+        con.execute(
+            "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+            "VALUES('run-pre', 'default', '1', 4, '2026-09-25T00:00:00Z')"
+        )
+        for cid, rank in ((30, 3), (31, 6), (34, 2), (35, 4)):
+            con.execute(
+                "INSERT INTO recommendation_impressions(run_id, candidate_id, rank, score, propensity, presented_at) "
+                "VALUES('run-pre', ?, ?, 85.0, 1.0, '2026-09-25T00:00:00Z')",
+                (cid, rank),
+            )
+
+        con.execute(
+            "INSERT INTO reads(id, title, author, rating, read_at, source, created_at) "
+            "VALUES(1, 'Rotated Feed Book', 'Author Rot', 5, '2026-10-05', 'goodreads_rss', '2026-10-05 18:00:00')"
+        )
+        con.execute(
+            "INSERT INTO reads(id, title, author, rating, read_at, source, created_at) "
+            "VALUES(2, 'Served Before Rotation Book', 'Author Dem', 4, '2026-10-05', 'goodreads_rss', '2026-10-05 18:00:00')"
+        )
+        con.execute(
+            "INSERT INTO reads(id, title, author, rating, read_at, source, created_at) "
+            "VALUES(3, 'Never Active Disabled Book', 'Author Dis', 5, '2026-10-05', 'goodreads_rss', '2026-10-05 18:00:00')"
+        )
+        con.execute(
+            "INSERT INTO reads(id, title, author, rating, read_at, source, created_at) "
+            "VALUES(4, 'One Time Scan Discovery', 'Author OneTime', 4, '2026-10-05', 'goodreads_rss', '2026-10-05 18:00:00')"
+        )
+        con.execute(
+            "INSERT INTO reads(id, title, author, additional_authors, rating, read_at, source, created_at) "
+            "VALUES(5, 'This Is How You Lose the Time War', 'Amal El-Mohtar', 'Max Gladstone', 5, '2026-10-05', 'goodreads_rss', '2026-10-05 18:00:00')"
+        )
+        con.execute(
+            "INSERT INTO reads(id, title, author, rating, read_at, isbn, source, created_at) "
+            "VALUES(6, 'Apple Verified Read', 'Real Apple Author', 5, '2026-10-05', '9780525559474', 'goodreads_rss', '2026-10-05 18:00:00')"
+        )
+        apple_read = dict(con.execute("SELECT * FROM reads WHERE id = 6").fetchone())
+        con.execute(
+            "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, identity_provider_id, identity_hash) "
+            "VALUES(6, '', 'apple_books', '1440858654', ?)",
+            (read_metadata_identity_hash(apple_read),),
+        )
+        con.execute(
+            "INSERT INTO reads(id, title, author, rating, read_at, source, created_at) "
+            "VALUES(7, 'Stale Apple Metadata Read', 'Other Apple Author', 4, '2026-10-05', 'goodreads_rss', '2026-10-05 18:00:00')"
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, identity_provider_id, identity_hash) "
+            "VALUES(7, '', 'apple_books', '9999999999', 'stale-hash')"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    report = evaluate_organic_reads(db_path, since="2026-09-21")
+    by_title = {item["title"]: (item["in_pool"], item["pre_read_rank"]) for item in report["reads"]}
+    assert by_title == {
+        "Rotated Feed Book": (True, 3),
+        "Served Before Rotation Book": (True, 6),
+        "Never Active Disabled Book": (False, None),
+        "One Time Scan Discovery": (True, None),
+        "This Is How You Lose the Time War": (True, 2),
+        "Apple Verified Read": (True, 4),
+        "Stale Apple Metadata Read": (False, None),
+    }
