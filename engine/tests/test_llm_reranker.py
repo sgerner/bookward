@@ -316,9 +316,9 @@ def test_reader_neutral_prompt_and_distinct_signals_across_opposite_profiles() -
 
 
 def test_prompt_retains_15_newest_active_items_and_collapses_per_work_decisions() -> None:
-    from datetime import datetime, timedelta, timezone
+    from datetime import UTC, datetime, timedelta
 
-    base_time = datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc)
+    base_time = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
     events_asc = []
     event_id = 1
 

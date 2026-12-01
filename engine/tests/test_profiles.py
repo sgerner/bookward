@@ -2464,11 +2464,11 @@ def test_heartbeat_defers_lease_renewal_while_profile_database_lock_is_held(
 def test_live_profile_restore_fences_and_quiesces_without_blocking_other_tenants(
     identity_store,
 ):
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
 
     alice = profiles.create_account("tenant-alice", "tenant-alice-password-long")
     bob = profiles.create_account("tenant-bob", "tenant-bob-password-long")
-    sync_time = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
+    sync_time = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
 
     for account, rss_url in (
         (alice, "https://www.goodreads.com/review/list_rss/alice"),

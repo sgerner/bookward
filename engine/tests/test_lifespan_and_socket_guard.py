@@ -428,7 +428,7 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
     import subprocess
     import sys
     import uuid
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
 
     db_path = tmp_path / "sigterm-engine.db"
     backup_dir = tmp_path / "backups"
@@ -478,7 +478,7 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
         )
         ollama_thread.start()
 
-        fresh_now = datetime.now(timezone.utc).isoformat()
+        fresh_now = datetime.now(UTC).isoformat()
         foreign_job_id = str(uuid.uuid4())
         with profile_scope("legacy"):
             initialize(seed_demo=False)
