@@ -1,6 +1,16 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+const { enhanceMock } = vi.hoisted(() => ({
+	enhanceMock: vi.fn()
+}));
+
+vi.mock('$app/forms', () => ({
+	enhance: enhanceMock
+}));
+
 import {
 	conciseFieldErrorToast,
+	enhanceValidatedForm,
 	fieldError,
 	formErrorBanner,
 	formSuccessBanner,
@@ -72,5 +82,73 @@ describe('form-errors utilities', () => {
 		expect(formErrorBanner(credential, 'login')).toBe('Username or password is incorrect.');
 		expect(formValue(single, 'login', 'username')).toBe('reader');
 		expect(formValue(single, 'setup', 'username')).toBeUndefined();
+	});
+
+	it('progressively sets noValidate on mount, focuses invalid controls on failure, and restores noValidate on destroy', async () => {
+		let capturedSubmit: ((input: unknown) => (outcome: unknown) => Promise<void>) | undefined;
+		const destroySpy = vi.fn();
+		enhanceMock.mockImplementationOnce((_formEl, submitFn) => {
+			capturedSubmit = submitFn;
+			return { destroy: destroySpy };
+		});
+
+		const focusSpy = vi.fn();
+		const detailsParent = { open: false, parentElement: null };
+		const invalidControl = {
+			focus: focusSpy,
+			closest: (sel: string) => (sel === 'details' ? detailsParent : null)
+		};
+		const formElement = {
+			noValidate: false,
+			querySelector: vi.fn((sel: string) =>
+				sel === '[aria-invalid="true"]:not(:disabled)' ? invalidControl : null
+			)
+		} as unknown as HTMLFormElement;
+
+		const events: string[] = [];
+		const action = enhanceValidatedForm(formElement, {
+			onStart: () => {
+				events.push('start');
+			},
+			onResult: (result) => {
+				events.push(`result:${result.type}`);
+			},
+			onFinish: () => {
+				events.push('finish');
+			}
+		});
+
+		expect(formElement.noValidate).toBe(true);
+		expect(capturedSubmit).toBeTypeOf('function');
+
+		const updateFailure = vi.fn().mockImplementation(async (opts) => {
+			events.push(`update:reset=${String(opts?.reset)}`);
+		});
+		const handleFailure = capturedSubmit!({ formElement });
+		expect(events).toEqual(['start']);
+
+		await handleFailure({
+			result: { type: 'failure', status: 400, data: { error: true } },
+			update: updateFailure
+		});
+
+		expect(events).toEqual(['start', 'result:failure', 'update:reset=false', 'finish']);
+		expect(detailsParent.open).toBe(true);
+		expect(focusSpy).toHaveBeenCalledTimes(1);
+
+		const nextFinish = vi.fn();
+		action.update({ onFinish: nextFinish });
+		const updateSuccess = vi.fn().mockResolvedValue(undefined);
+		const handleSuccess = capturedSubmit!({ formElement });
+		await handleSuccess({
+			result: { type: 'success', status: 200 },
+			update: updateSuccess
+		});
+		expect(updateSuccess).toHaveBeenCalledWith({ reset: true });
+		expect(nextFinish).toHaveBeenCalledTimes(1);
+
+		action.destroy();
+		expect(destroySpy).toHaveBeenCalledTimes(1);
+		expect(formElement.noValidate).toBe(false);
 	});
 });
