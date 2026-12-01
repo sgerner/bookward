@@ -20,7 +20,6 @@ from auth_helpers import authenticated_headers  # noqa: E402
 from afterword_engine import backups, ingestion, learning, main, profiles  # noqa: E402
 from afterword_engine.config import settings  # noqa: E402
 from afterword_engine.database import (  # noqa: E402
-    RestoreEpochError,
     current_restore_epoch,
     database_lock,
     initialize,

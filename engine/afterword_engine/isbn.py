@@ -15,17 +15,33 @@ def normalize_isbn_identifier(value: object) -> str:
     required.
     """
 
-    return re.sub(r"[^0-9Xx]", "", str(value or "")).upper()
+    if not value:
+        return ""
+    text = value if isinstance(value, str) else str(value)
+    if text.isascii() and text.isdigit():
+        return text
+    return re.sub(r"[^0-9Xx]", "", text).upper()
 
 
 def canonical_isbn(value: object) -> str:
     """Return a checksum-valid ISBN-10/13, or an empty string."""
 
     raw = normalize_isbn_identifier(value)
-    if len(raw) == 13 and raw.isdigit():
-        total = sum(
-            (1 if index % 2 == 0 else 3) * int(char)
-            for index, char in enumerate(raw)
+    if len(raw) == 13 and raw.isascii() and raw.isdigit():
+        total = (
+            (ord(raw[0]) - 48)
+            + 3 * (ord(raw[1]) - 48)
+            + (ord(raw[2]) - 48)
+            + 3 * (ord(raw[3]) - 48)
+            + (ord(raw[4]) - 48)
+            + 3 * (ord(raw[5]) - 48)
+            + (ord(raw[6]) - 48)
+            + 3 * (ord(raw[7]) - 48)
+            + (ord(raw[8]) - 48)
+            + 3 * (ord(raw[9]) - 48)
+            + (ord(raw[10]) - 48)
+            + 3 * (ord(raw[11]) - 48)
+            + (ord(raw[12]) - 48)
         )
         return raw if total % 10 == 0 else ""
     if len(raw) == 10 and re.fullmatch(r"[0-9]{9}[0-9Xx]", raw):
@@ -56,6 +72,18 @@ def isbn_parts(*values: object) -> tuple[str, str]:
     identifier.
     """
 
+    if len(values) == 1 and not isinstance(values[0], (list, tuple, set)):
+        single = values[0]
+        if not single:
+            return "", ""
+        raw = normalize_isbn_identifier(single)
+        if len(raw) == 13:
+            return (raw, "") if canonical_isbn(raw) else ("", "")
+        if len(raw) == 10:
+            c13 = canonical_isbn(raw)
+            return (c13, raw) if c13 else ("", "")
+        return "", ""
+
     isbn13 = ""
     isbn10 = ""
     pending = list(values)
@@ -65,9 +93,11 @@ def isbn_parts(*values: object) -> tuple[str, str]:
             pending[0:0] = list(value)
             continue
         raw = normalize_isbn_identifier(value)
-        if len(raw) == 10 and not isbn10 and canonical_isbn(raw):
-            isbn10 = raw.upper()
-            isbn13 = isbn13 or canonical_isbn(raw)
+        if len(raw) == 10 and not isbn10:
+            c13 = canonical_isbn(raw)
+            if c13:
+                isbn10 = raw.upper()
+                isbn13 = isbn13 or c13
         elif len(raw) == 13 and not isbn13 and canonical_isbn(raw):
             isbn13 = raw
     return isbn13, isbn10

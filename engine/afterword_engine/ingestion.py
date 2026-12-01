@@ -7,18 +7,20 @@ import inspect
 import io
 import ipaddress
 import json
-import os
-import re
 import math
+import re
+import sqlite3
 import sys
 import threading
 import time
 import unicodedata
 import weakref
 from contextlib import asynccontextmanager, contextmanager
-from datetime import date, datetime, timedelta, timezone
+from contextvars import ContextVar
+from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 import xml.etree.ElementTree as ET
 import feedparser
@@ -58,6 +60,7 @@ from .identity import (
     book_row_author_identity_keys,
     book_row_identity_match_keys,
     read_metadata_identity_hash,
+    set_import_worker_yield_hook,
 )
 from .http_bounds import (
     JSON_CONTENT_TYPES,
@@ -76,12 +79,14 @@ from .security import (
     sanitize_pinned_error_message,
     validate_public_url,
 )
-from .subjects import normalize_subjects
+from .subjects import extract_series_subjects, normalize_subjects
 from .tenancy import profile_database_path
 
 IMPORT_WORKER_CONCURRENCY = 1
-_IMPORT_WORKER_SWITCH_INTERVAL = 0.0001
+_IMPORT_WORKER_SWITCH_INTERVAL = 0.0005
 _CSV_SQLITE_BATCH_SIZE = 100
+_IMPORT_YIELD_INTERVAL = 150
+_IMPORT_YIELD_SECONDS = 0.0002
 _IMPORT_WORKER_LIMITERS: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, asyncio.Semaphore
 ] = weakref.WeakKeyDictionary()
@@ -89,41 +94,79 @@ _PROFILE_IMPORT_LOCKS: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, weakref.WeakValueDictionary[str, asyncio.Lock]
 ] = weakref.WeakKeyDictionary()
 _IMPORT_RUNTIME_GUARD = threading.Lock()
+_IMPORT_THREAD_STATE = threading.local()
 _ACTIVE_IMPORT_WORKERS = 0
 _SAVED_SWITCH_INTERVAL: float | None = None
-_SAVED_GC_ENABLED = False
+_SAVED_GC_THRESHOLD: tuple[int, int, int] | None = None
+
+
+def _import_worker_step_yield() -> None:
+    if not getattr(_IMPORT_THREAD_STATE, "active", False):
+        return
+    steps = getattr(_IMPORT_THREAD_STATE, "steps", 0) + 1
+    if steps >= _IMPORT_YIELD_INTERVAL:
+        _IMPORT_THREAD_STATE.steps = 0
+        time.sleep(_IMPORT_YIELD_SECONDS)
+    else:
+        _IMPORT_THREAD_STATE.steps = steps
+
+
+def _import_worker_batch_yield() -> None:
+    if getattr(_IMPORT_THREAD_STATE, "active", False):
+        _IMPORT_THREAD_STATE.steps = 0
+        time.sleep(_IMPORT_YIELD_SECONDS)
+    else:
+        time.sleep(0)
+
+
+def _sqlite_import_progress_yield() -> int:
+    time.sleep(0.0001)
+    return 0
+
+
+@contextmanager
+def _cooperative_import_connection(con):
+    if not getattr(_IMPORT_THREAD_STATE, "active", False):
+        yield con
+        return
+    con.set_progress_handler(_sqlite_import_progress_yield, 5000)
+    try:
+        yield con
+    finally:
+        con.set_progress_handler(None, 0)
 
 
 def _run_with_import_runtime_guard(func, args, kwargs):
     """Tighten GIL timeslicing and defer full cyclic GC scans inside worker threads."""
-    global _ACTIVE_IMPORT_WORKERS, _SAVED_SWITCH_INTERVAL, _SAVED_GC_ENABLED
+    global _ACTIVE_IMPORT_WORKERS, _SAVED_SWITCH_INTERVAL, _SAVED_GC_THRESHOLD
     with _IMPORT_RUNTIME_GUARD:
         if _ACTIVE_IMPORT_WORKERS == 0:
             _SAVED_SWITCH_INTERVAL = sys.getswitchinterval()
-            _SAVED_GC_ENABLED = gc.isenabled()
             if _SAVED_SWITCH_INTERVAL > _IMPORT_WORKER_SWITCH_INTERVAL:
                 sys.setswitchinterval(_IMPORT_WORKER_SWITCH_INTERVAL)
-            if _SAVED_GC_ENABLED:
-                gc.disable()
+            if gc.isenabled():
+                g0, g1, g2 = gc.get_threshold()
+                _SAVED_GC_THRESHOLD = (g0, g1, g2)
+                gc.set_threshold(max(g0, 2000), max(g1, 1000), max(g2, 1000))
+            set_import_worker_yield_hook(_import_worker_step_yield)
         _ACTIVE_IMPORT_WORKERS += 1
+    _IMPORT_THREAD_STATE.active = True
+    _IMPORT_THREAD_STATE.steps = 0
     try:
         return func(*args, **kwargs)
     finally:
-        should_collect_young = False
-        with _IMPORT_RUNTIME_GUARD:
-            if _ACTIVE_IMPORT_WORKERS == 1 and _SAVED_GC_ENABLED:
-                should_collect_young = True
-        if should_collect_young:
-            gc.collect(0)
+        _IMPORT_THREAD_STATE.active = False
+        _IMPORT_THREAD_STATE.steps = 0
         with _IMPORT_RUNTIME_GUARD:
             _ACTIVE_IMPORT_WORKERS = max(0, _ACTIVE_IMPORT_WORKERS - 1)
             if _ACTIVE_IMPORT_WORKERS == 0:
+                set_import_worker_yield_hook(None)
                 if _SAVED_SWITCH_INTERVAL is not None:
                     sys.setswitchinterval(_SAVED_SWITCH_INTERVAL)
                     _SAVED_SWITCH_INTERVAL = None
-                if _SAVED_GC_ENABLED:
-                    gc.enable()
-                    _SAVED_GC_ENABLED = False
+                if _SAVED_GC_THRESHOLD is not None:
+                    gc.set_threshold(*_SAVED_GC_THRESHOLD)
+                    _SAVED_GC_THRESHOLD = None
 
 
 def _import_worker_limiter() -> asyncio.Semaphore:
@@ -212,6 +255,7 @@ CANDIDATE_METADATA_COVER_RETRY_DAYS = 7
 CANDIDATE_METADATA_TRANSIENT_RETRY_HOURS = 24
 SOURCE_METADATA_ENRICHMENT_BATCH_SIZE = 50
 SOURCE_METADATA_ENRICHMENT_MAX_BATCHES = 3
+SOURCE_PREVIEW_ENRICHMENT_SAMPLE_SIZE = 5
 READ_WORK_IDENTITY_MAX_REDIRECTS = 3
 
 
@@ -277,37 +321,224 @@ def _genre_matches(wanted, available):
     return contains_phrase(wanted_words, available_words)
 
 
-def filter_source_items(items, filters):
-    """Apply optional genre filters without losing untagged source records.
+def genres_match_source_filters(
+    genres,
+    filters,
+    *,
+    allow_untagged: bool = False,
+) -> bool:
+    """Return whether ``genres`` satisfy ``filters``.
 
-    An explicit include filter requires a matching genre. Exclude-only filters
-    keep untagged records because there is no evidence that they match an
-    excluded genre.
+    When ``allow_untagged`` is False (the default used for preview counts,
+    scoring, and recommendation serving), an ``include_genres`` rule requires
+    at least one matching genre. When ``allow_untagged`` is True (used during
+    source scans), untagged items pass ``include_genres`` so background catalog
+    audits and metadata refreshes can verify their subjects.
     """
 
     configured = normalize_source_filters(filters)
     include = configured["include_genres"]
     exclude = configured["exclude_genres"]
     if not include and not exclude:
+        return True
+    raw_genres = genres or []
+    if isinstance(raw_genres, str):
+        try:
+            raw_genres = json.loads(raw_genres)
+        except (TypeError, ValueError):
+            raw_genres = [raw_genres]
+    if not isinstance(raw_genres, (list, tuple)):
+        raw_genres = []
+    cleaned_genres = [str(genre) for genre in raw_genres if str(genre).strip()]
+    if not cleaned_genres:
+        return allow_untagged if include else True
+    if include and not any(
+        _genre_matches(wanted, genre)
+        for wanted in include
+        for genre in cleaned_genres
+    ):
+        return False
+    if exclude and any(
+        _genre_matches(blocked, genre)
+        for blocked in exclude
+        for genre in cleaned_genres
+    ):
+        return False
+    return True
+
+
+def filter_source_items(items, filters, *, allow_untagged: bool = False):
+    """Apply optional per-source genre filters to parsed or candidate items."""
+
+    configured = normalize_source_filters(filters)
+    if not configured["include_genres"] and not configured["exclude_genres"]:
         return list(items)
-    filtered = []
-    for item in items:
-        genres = item.get("genres") or []
-        if isinstance(genres, str):
-            try:
-                genres = json.loads(genres)
-            except (TypeError, ValueError):
-                genres = [genres]
-        genres = [str(genre) for genre in genres if str(genre).strip()]
-        if include and not genres:
+    return [
+        item
+        for item in items
+        if genres_match_source_filters(
+            item.get("genres"),
+            configured,
+            allow_untagged=allow_untagged,
+        )
+    ]
+
+
+def has_candidate_sources_table(con=None) -> bool:
+    """Return True when ``candidate_sources`` exists on ``con`` (or the active DB)."""
+
+    sql = "SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='candidate_sources'"
+    try:
+        if con is not None:
+            return con.execute(sql).fetchone() is not None
+        return row(sql) is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def _sources_table_columns(con=None) -> set[str]:
+    sql = "PRAGMA table_info(sources)"
+    try:
+        if con is not None:
+            return {str(item["name"]) for item in con.execute(sql).fetchall()}
+        return {str(item["name"]) for item in rows(sql)}
+    except sqlite3.OperationalError:
+        return set()
+
+
+def resolve_eligible_candidate_sources(
+    candidates,
+    *,
+    con=None,
+) -> dict[int, dict]:
+    """Return the highest-priority enabled source whose filters accept each candidate.
+
+    Candidate provenance in ``candidate_sources`` and ``candidates.source_id``
+    remains untouched; scoring and serving call this helper to verify active
+    source filter eligibility and attribute shared books to an eligible source.
+    """
+
+    candidate_list = list(candidates)
+    candidate_ids = list(
+        dict.fromkeys(
+            int(item["id"])
+            for item in candidate_list
+            if item.get("id") is not None
+        )
+    )
+    if not candidate_ids:
+        return {}
+
+    has_cs = has_candidate_sources_table(con)
+    source_cols = _sources_table_columns(con)
+    weight_expr = "s.weight" if "weight" in source_cols else "1.0"
+    kind_expr = "s.kind" if "kind" in source_cols else "'web'"
+    enabled_expr = "s.enabled" if "enabled" in source_cols else "1"
+    filters_expr = "s.filters" if "filters" in source_cols else "'{}'"
+
+    def _query_batch(batch_ids: list[int]) -> list[dict]:
+        placeholders = ",".join("?" for _ in batch_ids)
+        if has_cs:
+            union_sql = (
+                "SELECT candidate_id, id, name, weight, kind, enabled, filters FROM ("
+                f"SELECT cs.candidate_id AS candidate_id, s.id, s.name, {weight_expr} AS weight, "
+                f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
+                "FROM candidate_sources cs "
+                "JOIN sources s ON s.id = cs.source_id "
+                f"WHERE cs.candidate_id IN ({placeholders}) AND {enabled_expr} = 1 "
+                "UNION "
+                f"SELECT c.id AS candidate_id, s.id, s.name, {weight_expr} AS weight, "
+                f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
+                "FROM candidates c "
+                "JOIN sources s ON s.id = c.source_id "
+                f"WHERE c.id IN ({placeholders}) AND {enabled_expr} = 1 "
+                "AND NOT EXISTS (SELECT 1 FROM candidate_sources cs2 WHERE cs2.candidate_id = c.id)"
+                ") ORDER BY candidate_id ASC, "
+                "CASE WHEN kind != 'association' THEN 1 ELSE 0 END DESC, "
+                "weight DESC, id ASC"
+            )
+            params = (*batch_ids, *batch_ids)
+            if con is not None:
+                return [dict(row_item) for row_item in con.execute(union_sql, params).fetchall()]
+            return rows(union_sql, params)
+        fallback_sql = (
+            f"SELECT c.id AS candidate_id, s.id, s.name, {weight_expr} AS weight, "
+            f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
+            "FROM candidates c "
+            "JOIN sources s ON s.id = c.source_id "
+            f"WHERE c.id IN ({placeholders}) AND {enabled_expr} = 1 "
+            "ORDER BY c.id ASC, "
+            f"CASE WHEN {kind_expr} != 'association' THEN 1 ELSE 0 END DESC, "
+            f"{weight_expr} DESC, s.id ASC"
+        )
+        if con is not None:
+            return [dict(row_item) for row_item in con.execute(fallback_sql, batch_ids).fetchall()]
+        return rows(fallback_sql, batch_ids)
+
+    sources_by_candidate: dict[int, list[dict]] = {}
+    for start in range(0, len(candidate_ids), 400):
+        batch = candidate_ids[start : start + 400]
+        for source_row in _query_batch(batch):
+            cid = int(source_row["candidate_id"])
+            sources_by_candidate.setdefault(cid, []).append(source_row)
+
+    eligible: dict[int, dict] = {}
+    for item in candidate_list:
+        raw_id = item.get("id")
+        if raw_id is None:
             continue
-        if genres:
-            if include and not any(_genre_matches(wanted, genre) for wanted in include for genre in genres):
-                continue
-            if exclude and any(_genre_matches(blocked, genre) for blocked in exclude for genre in genres):
-                continue
-        filtered.append(item)
-    return filtered
+        cid = int(raw_id)
+        if cid in eligible:
+            continue
+        for source_row in sources_by_candidate.get(cid, ()):
+            if genres_match_source_filters(
+                item.get("genres"),
+                source_row.get("filters"),
+                allow_untagged=False,
+            ):
+                eligible[cid] = source_row
+                break
+    return eligible
+
+
+def apply_eligible_source_attribution(item: dict, eligible_source: dict) -> dict:
+    """Apply an eligible owning source's identity, weight, and explanation label to ``item``."""
+
+    previous_name = str(item.get("source_name") or "").strip()
+    next_name = str(eligible_source.get("name") or "").strip()
+    item["source_id"] = int(eligible_source["id"])
+    item["source_name"] = next_name
+    raw_weight = eligible_source.get("weight")
+    item["source_weight"] = 1.0 if raw_weight is None else float(raw_weight)
+    item["source_enabled"] = 1
+    raw_explanation = item.get("explanation")
+    if next_name and raw_explanation and previous_name != next_name:
+        was_string = isinstance(raw_explanation, str)
+        parsed = raw_explanation
+        if was_string:
+            try:
+                parsed = json.loads(raw_explanation)
+            except (TypeError, ValueError):
+                parsed = None
+        if isinstance(parsed, list):
+            target_label = f"From {next_name}"
+            previous_label = f"From {previous_name}" if previous_name else ""
+            updated: list[object] = []
+            replaced = False
+            for entry in parsed:
+                text = str(entry).strip() if isinstance(entry, str) else None
+                if text is not None and previous_label and text == previous_label:
+                    if target_label not in updated:
+                        updated.append(target_label)
+                    replaced = True
+                else:
+                    if entry not in updated:
+                        updated.append(entry)
+            if replaced:
+                item["explanation"] = (
+                    json.dumps(updated) if was_string else updated
+                )
+    return item
 
 
 def _clean_text(value, limit=4000):
@@ -357,9 +588,25 @@ def _date_value(value):
 def _read_date_value(value):
     """Keep only supported completion dates; blank or malformed values are unknown."""
 
-    raw = str(value or "").strip()
+    if not value:
+        return None
+    raw = value.strip() if isinstance(value, str) else str(value).strip()
     if not raw:
         return None
+    if (
+        len(raw) == 10
+        and raw[4] in ("-", "/")
+        and raw[7] == raw[4]
+        and raw.isascii()
+        and raw[:4].isdigit()
+        and raw[5:7].isdigit()
+        and raw[8:10].isdigit()
+    ):
+        try:
+            date(int(raw[:4]), int(raw[5:7]), int(raw[8:10]))
+            return raw
+        except ValueError:
+            return None
     try:
         datetime.fromisoformat(raw.replace("Z", "+00:00"))
         return raw
@@ -717,18 +964,22 @@ def _parse_open_library(payload, source_url):
         subjects = work.get("subject") or work.get("subjects") or []
         if isinstance(subjects, str):
             subjects = [subjects]
+        series_tags = extract_series_subjects(subjects)
+        parsed_item = {
+            "title": title[:500],
+            "author": author[:300],
+            "description": _clean_text(description),
+            "cover_url": safe_cover_url(f"https://covers.openlibrary.org/b/id/{int(cover_id)}-L.jpg", source_url) if str(cover_id).isdigit() else "",
+            "source_url": source,
+            "release_date": _date_value(raw_release_date),
+            "date_kind": _date_kind(raw_release_date),
+            "genres": normalize_subjects(subjects, limit=METADATA_GENRE_LIMIT),
+        }
+        if series_tags:
+            parsed_item["_series_tags"] = series_tags
         items.append(
             _with_source_isbn(
-                {
-                    "title": title[:500],
-                    "author": author[:300],
-                    "description": _clean_text(description),
-                    "cover_url": safe_cover_url(f"https://covers.openlibrary.org/b/id/{int(cover_id)}-L.jpg", source_url) if str(cover_id).isdigit() else "",
-                    "source_url": source,
-                    "release_date": _date_value(raw_release_date),
-                    "date_kind": _date_kind(raw_release_date),
-                    "genres": normalize_subjects(subjects, limit=METADATA_GENRE_LIMIT),
-                },
+                parsed_item,
                 [work.get(key) for key in ("isbn13", "isbn10", "isbn")],
             )
         )
@@ -1079,20 +1330,35 @@ def _storygraph_primary_author(value) -> str:
 
 
 def _storygraph_isbn(value) -> str | None:
-    cleaned = str(value or "").strip().strip('="').strip()
-    if not cleaned or not _STORYGRAPH_ISBN_CANDIDATE_RE.fullmatch(cleaned):
+    if not value:
+        return None
+    cleaned = (value if isinstance(value, str) else str(value)).strip().strip('="').strip()
+    if not cleaned:
+        return None
+    if len(cleaned) == 13 and cleaned.isascii() and cleaned.isdigit():
+        return canonical_isbn(cleaned) or None
+    if not _STORYGRAPH_ISBN_CANDIDATE_RE.fullmatch(cleaned):
         return None
     return canonical_isbn(cleaned) or None
 
 
 def _goodreads_isbn(isbn13_value, isbn_value) -> str | None:
-    candidates = []
     for raw in (isbn13_value, isbn_value):
-        cleaned = str(raw or "").strip().strip('="').strip()
-        if cleaned and _STORYGRAPH_ISBN_CANDIDATE_RE.fullmatch(cleaned):
-            candidates.append(cleaned)
-    isbn13, _isbn10 = isbn_parts(candidates)
-    return isbn13 or None
+        if not raw:
+            continue
+        cleaned = (raw if isinstance(raw, str) else str(raw)).strip().strip('="').strip()
+        if not cleaned:
+            continue
+        if len(cleaned) == 13 and cleaned.isascii() and cleaned.isdigit():
+            c13 = canonical_isbn(cleaned)
+            if c13:
+                return c13
+            continue
+        if _STORYGRAPH_ISBN_CANDIDATE_RE.fullmatch(cleaned):
+            c13 = canonical_isbn(cleaned)
+            if c13:
+                return c13
+    return None
 
 
 def _is_abandoned_goodreads_shelf(shelf: str) -> bool:
@@ -1226,8 +1492,8 @@ def import_csv(content: bytes) -> dict[str, int | str]:
     try:
         for row_number, source_row in enumerate(reader, start=2):
             if row_number > 20_001: raise ValueError("CSV exceeds the 20,000-book limit")
-            if row_number % _CSV_SQLITE_BATCH_SIZE == 0:
-                time.sleep(0)
+            if row_number % _IMPORT_YIELD_INTERVAL == 0:
+                _import_worker_batch_yield()
             # DictReader uses None for fields omitted from a truncated row.
             title = str(source_row.get("Title") or "").strip()[:500]
             if source == "storygraph_csv":
@@ -1292,7 +1558,7 @@ def import_csv(content: bytes) -> dict[str, int | str]:
     from .learning import attribute_read_outcomes
     count = len(parsed_reads)
     has_shelf_rows = bool(shelf_rows)
-    with transaction() as con:
+    with transaction() as con, _cooperative_import_connection(con):
         if count > 0:
             purge_demo_reads(con)
         previous_shelf_rows: list[dict] = []
@@ -1323,7 +1589,7 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                     "updated_at=CURRENT_TIMESTAMP",
                     chunk,
                 )
-                time.sleep(0)
+                _import_worker_batch_yield()
         if parsed_reads:
             existing_by_work: dict[tuple[str, ...], dict] = {}
             existing_by_exact: dict[tuple[str, str], dict] = {}
@@ -1333,8 +1599,8 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                 ).fetchall(),
                 start=1,
             ):
-                if existing_idx % _CSV_SQLITE_BATCH_SIZE == 0:
-                    time.sleep(0)
+                if existing_idx % _IMPORT_YIELD_INTERVAL == 0:
+                    _import_worker_batch_yield()
                 existing_dict = dict(existing_row)
                 existing_by_exact[(existing_dict["title"], existing_dict["author"])] = existing_dict
                 existing_key = _csv_read_work_key(
@@ -1348,8 +1614,8 @@ def import_csv(content: bytes) -> dict[str, int | str]:
             shelf_delete_keys: list[tuple[str, str]] = list(dict.fromkeys(raw_read_keys))
             seen_delete_keys = set(shelf_delete_keys)
             for parsed_idx, (work_key, entry) in enumerate(parsed_reads.items(), start=1):
-                if parsed_idx % _CSV_SQLITE_BATCH_SIZE == 0:
-                    time.sleep(0)
+                if parsed_idx % _IMPORT_YIELD_INTERVAL == 0:
+                    _import_worker_batch_yield()
                 matched = existing_by_work.get(work_key) or existing_by_exact.get(
                     (entry["title"], entry["author"])
                 )
@@ -1390,7 +1656,7 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                     "DELETE FROM goodreads_shelf_items WHERE title=? AND author=?",
                     chunk,
                 )
-                time.sleep(0)
+                _import_worker_batch_yield()
             for offset in range(0, len(read_values), _CSV_SQLITE_BATCH_SIZE):
                 chunk = read_values[offset : offset + _CSV_SQLITE_BATCH_SIZE]
                 con.executemany(
@@ -1410,7 +1676,7 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                     "isbn=COALESCE(excluded.isbn,reads.isbn)",
                     chunk,
                 )
-                time.sleep(0)
+                _import_worker_batch_yield()
         if previous_shelf_rows:
             purge_deleted_shelf_evidence(con, previous_shelf_rows)
         # Importing a history is also the point at which naturally supplied
@@ -1424,6 +1690,23 @@ def import_csv(content: bytes) -> dict[str, int | str]:
 def import_goodreads_csv(content: bytes):
     return int(import_csv(content)["imported"])
 
+SOURCE_SYNC_CONCURRENCY = 8
+
+
+class _SourceSyncSlot(NamedTuple):
+    client: httpx.AsyncClient
+    fetch_semaphore: asyncio.Semaphore
+    commit_gate: asyncio.Event
+
+
+_ACTIVE_SOURCE_CLIENT: ContextVar[httpx.AsyncClient | None] = ContextVar(
+    "bookward_active_source_client", default=None
+)
+_ACTIVE_SOURCE_SYNC_SLOT: ContextVar[_SourceSyncSlot | None] = ContextVar(
+    "bookward_active_source_sync_slot", default=None
+)
+
+
 def _source_client():
     return httpx.AsyncClient(
         timeout=settings.source_timeout_seconds,
@@ -1434,6 +1717,81 @@ def _source_client():
             "Accept-Encoding": "identity",
         },
     )
+
+
+class _SourceSyncBatch:
+    def __init__(
+        self,
+        client: httpx.AsyncClient | None,
+        fetch_semaphore: asyncio.Semaphore,
+        commit_gates: list[asyncio.Event],
+    ) -> None:
+        self.client = client
+        self.fetch_semaphore = fetch_semaphore
+        self._commit_gates = commit_gates
+
+    @asynccontextmanager
+    async def source_slot(self, index: int):
+        if self.client is None:
+            raise RuntimeError("Source sync batch has no active HTTP client")
+        commit_gate = self._commit_gates[index]
+        next_gate = self._commit_gates[index + 1]
+        slot = _SourceSyncSlot(
+            client=self.client,
+            fetch_semaphore=self.fetch_semaphore,
+            commit_gate=commit_gate,
+        )
+        token = _ACTIVE_SOURCE_SYNC_SLOT.set(slot)
+        try:
+            yield commit_gate
+        finally:
+            _ACTIVE_SOURCE_SYNC_SLOT.reset(token)
+            next_gate.set()
+
+
+@asynccontextmanager
+async def source_sync_context(
+    source_count: int, *, concurrency: int = SOURCE_SYNC_CONCURRENCY
+):
+    max_in_flight = max(1, int(concurrency))
+    semaphore = asyncio.Semaphore(max_in_flight)
+    gates = [asyncio.Event() for _ in range(max(0, int(source_count)) + 1)]
+    gates[0].set()
+    if source_count <= 0:
+        yield _SourceSyncBatch(None, semaphore, gates)
+        return
+    async with _source_client() as client:
+        yield _SourceSyncBatch(client, semaphore, gates)
+
+
+@asynccontextmanager
+async def _shared_or_owned_source_client():
+    shared_client = _ACTIVE_SOURCE_CLIENT.get()
+    if shared_client is not None:
+        yield shared_client
+        return
+    async with _source_client() as owned_client:
+        yield owned_client
+
+
+@asynccontextmanager
+async def _source_sync_fetch_scope():
+    slot = _ACTIVE_SOURCE_SYNC_SLOT.get()
+    if slot is None:
+        yield
+        return
+    async with slot.fetch_semaphore:
+        token = _ACTIVE_SOURCE_CLIENT.set(slot.client)
+        try:
+            yield
+        finally:
+            _ACTIVE_SOURCE_CLIENT.reset(token)
+
+
+async def _wait_for_source_commit_gate() -> None:
+    slot = _ACTIVE_SOURCE_SYNC_SLOT.get()
+    if slot is not None:
+        await slot.commit_gate.wait()
 
 
 @asynccontextmanager
@@ -1581,7 +1939,7 @@ def _select_read_work_identity_batch(
                 (candidate, candidate_keys)
             )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     retry_before = now - timedelta(days=READ_WORK_IDENTITY_RETRY_DAYS)
     targets: dict[int, tuple[float, dict]] = {}
     for read in reads:
@@ -1596,7 +1954,7 @@ def _select_read_work_identity_batch(
             except ValueError:
                 attempted = retry_before - timedelta(seconds=1)
             if attempted.tzinfo is None:
-                attempted = attempted.replace(tzinfo=timezone.utc)
+                attempted = attempted.replace(tzinfo=UTC)
             if attempted > retry_before:
                 continue
 
@@ -1684,7 +2042,7 @@ async def refresh_read_work_identities(
             updates.append(
                 (
                     work_id,
-                    datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                    datetime.now(UTC).isoformat(timespec="microseconds"),
                     int(read["id"]),
                 )
             )
@@ -1813,7 +2171,7 @@ def _read_metadata_attempt_is_due(read, retry_before):
     except ValueError:
         return True
     if attempted.tzinfo is None:
-        attempted = attempted.replace(tzinfo=timezone.utc)
+        attempted = attempted.replace(tzinfo=UTC)
     try:
         provenance = json.loads(read.get("cached_metadata_provenance") or "{}")
     except (TypeError, ValueError, json.JSONDecodeError):
@@ -1835,7 +2193,7 @@ def _read_metadata_attempt_is_due(read, retry_before):
         and any(isinstance(trace, dict) and trace.get("status") in transient_statuses for trace in traces)
     )
     if transient:
-        transient_retry_before = datetime.now(timezone.utc) - timedelta(hours=READ_METADATA_TRANSIENT_RETRY_HOURS)
+        transient_retry_before = datetime.now(UTC) - timedelta(hours=READ_METADATA_TRANSIENT_RETRY_HOURS)
         return attempted <= transient_retry_before
     return attempted <= retry_before
 
@@ -2048,7 +2406,7 @@ def _read_metadata_attempt_provenance(provenance, *, status, error_type=""):
                 safe_traces.append(item)
     fetched_at = provenance.get("fetched_at") if isinstance(provenance, dict) else ""
     result = {
-        "fetched_at": str(fetched_at or datetime.now(timezone.utc).isoformat(timespec="seconds"))[:40],
+        "fetched_at": str(fetched_at or datetime.now(UTC).isoformat(timespec="seconds"))[:40],
         "attempt_status": str(status)[:60],
         "fetch_trace": safe_traces,
         "source_payloads": [],
@@ -2063,7 +2421,7 @@ def read_metadata_refresh_remaining(
 ) -> int:
     """Count ISBN-bearing reads due for bounded metadata enrichment."""
 
-    retry_before = datetime.now(timezone.utc) - timedelta(days=max(1, int(retry_days)))
+    retry_before = datetime.now(UTC) - timedelta(days=max(1, int(retry_days)))
     return sum(
         1 for read in _read_metadata_rows()
         if _read_metadata_attempt_is_due(read, retry_before)
@@ -2198,7 +2556,7 @@ def _read_metadata_provenance_for_storage(existing, attempt, fields_added, verif
 
 
 def _load_due_read_metadata_batch(limit: int) -> tuple[list[dict], str]:
-    retry_before = datetime.now(timezone.utc) - timedelta(days=READ_METADATA_RETRY_DAYS)
+    retry_before = datetime.now(UTC) - timedelta(days=READ_METADATA_RETRY_DAYS)
     due = [
         read for read in _read_metadata_rows()
         if _read_metadata_attempt_is_due(read, retry_before)
@@ -2367,7 +2725,7 @@ async def refresh_read_metadata(
     if not batch:
         return {"checked": 0, "updated": 0, "lookup_failures": 0, "remaining": 0}
 
-    checked_at = lambda: datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    checked_at = lambda: datetime.now(UTC).isoformat(timespec="microseconds")
     updated = 0
     lookup_failures = 0
     async with metadata_client() as client:
@@ -2528,9 +2886,10 @@ async def _fetch_bytes_with_client(
 
 
 async def fetch_bytes(url: str, allow_goodreads_http=False, client=None, *, return_url=False):
-    if client is not None:
+    active_client = client if client is not None else _ACTIVE_SOURCE_CLIENT.get()
+    if active_client is not None:
         return await _fetch_bytes_with_client(
-            client, url, allow_goodreads_http, return_url=return_url
+            active_client, url, allow_goodreads_http, return_url=return_url
         )
     async with _source_client() as owned_client:
         return await _fetch_bytes_with_client(
@@ -2706,7 +3065,7 @@ async def _fetch_and_parse_source(url, *, include_resolved_url=False):
         candidates = discover_feed_urls(content, page_url, original_url=url)
         if candidates:
             fetched_feeds = 0
-            async with _source_client() as client:
+            async with _shared_or_owned_source_client() as client:
                 for candidate_url in candidates[:SOURCE_MAX_DISCOVERED_CANDIDATES]:
                     if fetched_feeds >= SOURCE_MAX_DISCOVERED_FEEDS:
                         break
@@ -2894,7 +3253,7 @@ def _apply_goodreads_shelves(
     if not updated_shelves:
         return imported
 
-    with transaction() as con:
+    with transaction() as con, _cooperative_import_connection(con):
         shelf_marks = ",".join("?" for _ in updated_shelves)
         previous_rows = [
             dict(row)
@@ -2924,7 +3283,7 @@ def _apply_goodreads_shelves(
                         "updated_at=CURRENT_TIMESTAMP",
                         chunk,
                     )
-                    time.sleep(0)
+                    _import_worker_batch_yield()
             imported[shelf] = len(shelf_rows)
 
         purge_deleted_shelf_evidence(con, previous_rows)
@@ -2975,7 +3334,7 @@ def _apply_goodreads_read_rss(content: bytes) -> int:
         count += 1
     from .learning import attribute_read_outcomes
 
-    with transaction() as con:
+    with transaction() as con, _cooperative_import_connection(con):
         if count > 0:
             purge_demo_reads(con)
         # Shelf-to-read promotion intentionally preserves prior scoring batches and
@@ -3002,7 +3361,7 @@ def _apply_goodreads_read_rss(content: bytes) -> int:
                     "isbn=COALESCE(excluded.isbn,reads.isbn)",
                     chunk,
                 )
-                time.sleep(0)
+                _import_worker_batch_yield()
         attribute_read_outcomes(con)
     return count
 
@@ -3790,6 +4149,28 @@ def _parse_json_feed_items(payload: dict, source_url: str) -> list[dict]:
     return items
 
 
+def _feed_entry_genres(entry):
+    if not isinstance(entry, dict):
+        return []
+    raw_genres = []
+    for field in ("tags", "category"):
+        value = entry.get(field)
+        if not value:
+            continue
+        values = value if isinstance(value, (list, tuple)) else [value]
+        for item in values:
+            if isinstance(item, dict):
+                attrs = item.get("attributes")
+                attrs = attrs if isinstance(attrs, dict) else {}
+                for key in ("label", "term"):
+                    candidate = item.get(key) or attrs.get(key)
+                    if isinstance(candidate, str) and candidate.strip():
+                        raw_genres.append(candidate)
+            elif isinstance(item, str) and item.strip():
+                raw_genres.append(item)
+    return normalize_subjects(raw_genres, limit=METADATA_GENRE_LIMIT)
+
+
 def parse_book_items(content: bytes, content_type: str, source_url: str):
     lowered_type = str(content_type or "").lower()
     if (
@@ -3824,6 +4205,7 @@ def parse_book_items(content: bytes, content_type: str, source_url: str):
                         urljoin(source_url, str(e.get("link"))) if e.get("link") else "",
                         source_url,
                     ),
+                    "genres": _feed_entry_genres(e),
                 },
                 [e.get(key) for key in ("isbn13", "isbn10", "isbn")],
             )
@@ -4282,7 +4664,7 @@ async def enrich_penguin_random_house_items(items):
                 enriched["_description_provider_id"] = provider_id
                 enriched["_metadata_provenance"] = {
                     **provenance,
-                    "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "fetched_at": datetime.now(UTC).isoformat(timespec="seconds"),
                     "fields": fields,
                     "source_payloads": payloads,
                 }
@@ -4569,9 +4951,9 @@ def candidate_metadata_refresh_remaining(
 ) -> int:
     """Count accepted candidates due for a sparse-field or version refresh."""
 
-    reference_time = now or datetime.now(timezone.utc)
+    reference_time = now or datetime.now(UTC)
     if reference_time.tzinfo is None:
-        reference_time = reference_time.replace(tzinfo=timezone.utc)
+        reference_time = reference_time.replace(tzinfo=UTC)
     retry_before = (
         reference_time - timedelta(days=max(1, int(retry_days)))
     ).isoformat(timespec="seconds")
@@ -4826,9 +5208,9 @@ def _persist_missing_candidate_metadata(
 async def refresh_missing_candidate_metadata(*, now: datetime | None = None):
     """Backfill sparse metadata for catalog-accepted candidates only."""
 
-    reference_time = now or datetime.now(timezone.utc)
+    reference_time = now or datetime.now(UTC)
     if reference_time.tzinfo is None:
-        reference_time = reference_time.replace(tzinfo=timezone.utc)
+        reference_time = reference_time.replace(tzinfo=UTC)
     repaired_ids, candidates, inputs = await asyncio.to_thread(
         _prepare_missing_candidate_metadata_inputs, reference_time
     )
@@ -4855,8 +5237,8 @@ def _parse_utc_timestamp(value) -> datetime | None:
     except ValueError:
         return None
     if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def _scan_item_needs_enrichment(item):
@@ -4886,7 +5268,7 @@ def _scan_item_due_for_enrichment(
     checked_at = _parse_utc_timestamp(stored.get("metadata_checked_at"))
     if checked_at is None:
         return True
-    reference_now = now or datetime.now(timezone.utc)
+    reference_now = now or datetime.now(UTC)
     cover_url = str(item.get("cover_url") or "")
     has_cover = bool(cover_url and not is_weak_cover_url(cover_url))
     retry_days = (
@@ -4914,7 +5296,12 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             limit=METADATA_GENRE_LIMIT,
         )
         genres_json = json.dumps(genres, ensure_ascii=False, separators=(",", ":"))
+        source_series_tags = [
+            str(tag) for tag in (item.get("_series_tags") or []) if str(tag).strip()
+        ]
         source_fields = set(item.get("_source_provided_fields", []))
+        if source_series_tags:
+            source_fields.add("genres")
         existing_description = str(existing["description"] or "").strip() if existing else ""
         incoming_description = str(item.get("description") or "").strip()
         existing_description_providers = {
@@ -5050,14 +5437,24 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                         }
                         for field in source_fields
                     },
-                    "source_payloads": [],
+                    "source_payloads": (
+                        [
+                            {
+                                "provider": "source",
+                                "provider_id": str(source["id"]),
+                                "payload": {"series_tags": source_series_tags},
+                            }
+                        ]
+                        if source_series_tags
+                        else []
+                    ),
                 }
             }
             contributed = {
                 "description": description_added,
                 "cover_url": cover_added,
                 "release_date": release_added,
-                "genres": genres_added,
+                "genres": genres_added or bool(source_series_tags),
             }
             for field, applied in contributed.items():
                 if not applied:
@@ -5093,13 +5490,24 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                 (isbn13, isbn10, candidate["id"]),
             )
         if candidate and checked_at:
+            retry_status = (
+                _candidate_metadata_retry_status(item)
+                if _scan_item_needs_enrichment(item)
+                else ""
+            )
             con.execute(
                 """UPDATE candidate_quality SET
                     metadata_checked_at=?,
                     metadata_version=?,
+                    metadata_retry_status=?,
                     updated_at=CURRENT_TIMESTAMP
                 WHERE candidate_id=?""",
-                (checked_at, METADATA_NORMALIZATION_VERSION, candidate["id"]),
+                (
+                    checked_at,
+                    METADATA_NORMALIZATION_VERSION,
+                    retry_status,
+                    candidate["id"],
+                ),
             )
         isbn_added = bool(
             (isbn13 and not (existing["isbn13"] if existing else ""))
@@ -5117,6 +5525,15 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             )
 
 
+def _load_stored_preview_candidates(possible_keys: list[str]) -> dict[str, dict]:
+    if not possible_keys:
+        return {}
+    try:
+        return _load_stored_scan_candidates(possible_keys)
+    except sqlite3.OperationalError:
+        return {}
+
+
 async def preview_source(url, filters=None):
     params = inspect.signature(_fetch_and_parse_source).parameters
     if "include_resolved_url" in params:
@@ -5126,13 +5543,95 @@ async def preview_source(url, filters=None):
     else:
         content_type, items = await _fetch_and_parse_source(url)
         resolved_url = url
-    filtered = filter_source_items(items, filters)
+
+    raw_count = len(items)
+    configured_filters = normalize_source_filters(filters)
+    has_genre_filters = bool(
+        configured_filters["include_genres"] or configured_filters["exclude_genres"]
+    )
+    prepared_items = _clean_parsed_subjects([dict(item) for item in items])
+
+    possible_keys = list(
+        dict.fromkeys(
+            normalize_key(item["title"], item.get("author", "Unknown author"))
+            for item in prepared_items
+            if item.get("title")
+        )
+    )
+    stored_candidates = (
+        await asyncio.to_thread(_load_stored_preview_candidates, possible_keys)
+        if possible_keys
+        else {}
+    )
+    for item in prepared_items:
+        stored = stored_candidates.get(
+            normalize_key(item.get("title", ""), item.get("author", "Unknown author")),
+            {},
+        )
+        if not stored:
+            continue
+        known_isbn13, known_isbn10 = isbn_parts(
+            stored.get("isbn13", ""),
+            stored.get("isbn10", ""),
+        )
+        if known_isbn13 and not item.get("isbn13"):
+            item["isbn13"] = known_isbn13
+        if known_isbn10 and not item.get("isbn10"):
+            item["isbn10"] = known_isbn10
+        stored_genres = _stored_genre_values(stored.get("genres", []))
+        if stored_genres:
+            item["genres"] = normalize_subjects(
+                stored_genres
+                + normalize_subjects(item.get("genres", []), limit=METADATA_GENRE_LIMIT),
+                limit=METADATA_GENRE_LIMIT,
+            )
+
+    if has_genre_filters:
+        sample_indices = [
+            index
+            for index, item in enumerate(prepared_items)
+            if not _stored_genre_values(item.get("genres"))
+        ][:SOURCE_PREVIEW_ENRICHMENT_SAMPLE_SIZE]
+        if sample_indices:
+            sample_inputs = [dict(prepared_items[index]) for index in sample_indices]
+            timeout_budget = min(
+                5.0,
+                max(0.5, float(settings.source_timeout_seconds) * 0.5),
+            )
+            try:
+                enriched_sample = await asyncio.wait_for(
+                    enrich_book_metadata(sample_inputs),
+                    timeout=timeout_budget,
+                )
+            except (asyncio.TimeoutError, httpx.HTTPError, OSError, ValueError):
+                enriched_sample = None
+            if enriched_sample:
+                cleaned_sample = _clean_parsed_subjects(enriched_sample)
+                for index, enriched_item in zip(sample_indices, cleaned_sample):
+                    prepared_items[index] = enriched_item
+
+    filtered = filter_source_items(
+        prepared_items,
+        configured_filters,
+        allow_untagged=False,
+    )
+    untagged_items = [
+        item
+        for item in prepared_items
+        if not _stored_genre_values(item.get("genres"))
+    ]
+    sample_source = (
+        filtered
+        if filtered or not configured_filters["include_genres"]
+        else untagged_items
+    )
     return {
         "url": resolved_url,
         "content_type": content_type,
         "count": len(filtered),
-        "raw_count": len(items),
-        "sample": filtered[:5],
+        "raw_count": raw_count,
+        "untagged_count": len(untagged_items),
+        "sample": sample_source[:5],
     }
 
 def _load_stored_scan_candidates(possible_keys: list[str]) -> dict[str, dict]:
@@ -5238,37 +5737,25 @@ def _finalize_scanned_source_items(
 
 
 async def scan_source(source):
-    _, items = await _fetch_and_parse_source(source["url"])
+    async with _source_sync_fetch_scope():
+        _, items = await _fetch_and_parse_source(source["url"])
     raw_count = len(items)
     configured_filters = normalize_source_filters(source.get("filters"))
     cleaned = _clean_parsed_subjects(items)
-    if configured_filters["include_genres"]:
-        # Keep untagged rows in the candidate pool until the catalog has had a
-        # chance to supply subjects. Known non-matches can still be removed
-        # before the expensive provider pass.
-        possible = [
-            item for item in cleaned
-            if not item.get("genres")
-            or (
-                any(
-                    _genre_matches(wanted, genre)
-                    for wanted in configured_filters["include_genres"]
-                    for genre in item.get("genres", [])
-                )
-                and not any(
-                    _genre_matches(blocked, genre)
-                    for blocked in configured_filters["exclude_genres"]
-                    for genre in item.get("genres", [])
-                )
-            )
-        ]
-    else:
-        possible = filter_source_items(cleaned, configured_filters)
+    # Keep untagged rows in the candidate pool until catalog enrichment and
+    # background quality audits have had a chance to supply subjects. Known
+    # non-matches are removed before the provider pass.
+    possible = filter_source_items(
+        cleaned,
+        configured_filters,
+        allow_untagged=True,
+    )
 
     # A prior scan or quality pass may already know identifiers and catalog
     # fields that the current feed omits. Hydrate stored metadata first and
     # skip recently checked items so warm scans do not repeat sparse lookups.
-    scan_started_at = datetime.now(timezone.utc)
+    await _wait_for_source_commit_gate()
+    scan_started_at = datetime.now(UTC)
     possible_keys = list(
         dict.fromkeys(
             normalize_key(item["title"], item.get("author", "Unknown author"))
@@ -5285,7 +5772,7 @@ async def scan_source(source):
         item["_scan_enrichment_id"] = item_index
         item["_source_provided_fields"] = [
             field for field in ("description", "cover_url", "release_date", "genres")
-            if item.get(field)
+            if item.get(field) or (field == "genres" and item.get("_series_tags"))
         ]
         item["_source_provider_id"] = str(source["id"])
         stored = stored_candidates.get(
@@ -5372,6 +5859,14 @@ async def scan_source(source):
         ):
             due_for_enrichment_ids.add(item_index)
 
+    # Stored catalog genres hydrated from SQLite may already disqualify an item
+    # before spending any scan enrichment budget on it.
+    possible = filter_source_items(
+        possible,
+        configured_filters,
+        allow_untagged=True,
+    )
+
     def enrichment_priority(item):
         isbn13, isbn10 = isbn_parts_from_source(
             [item.get("isbn13"), item.get("isbn10"), item.get("isbn")],
@@ -5408,9 +5903,11 @@ async def scan_source(source):
             if enrichment_id is not None:
                 enriched_by_id[enrichment_id] = enriched_item
                 persisted_enrichment_ids.add(enrichment_id)
-        chunk_accepted = filter_source_items(cleaned_chunk, configured_filters)
+        chunk_accepted = filter_source_items(
+            cleaned_chunk, configured_filters, allow_untagged=True,
+        )
         if chunk_accepted:
-            chunk_checked_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+            chunk_checked_at = datetime.now(UTC).isoformat(timespec="microseconds")
             chunk_to_persist = [
                 {k: v for k, v in item.items() if k != "_scan_enrichment_id"}
                 for item in chunk_accepted
@@ -5433,8 +5930,16 @@ async def scan_source(source):
     ]
     for item in merged_items:
         item.pop("_scan_enrichment_id", None)
-    items = filter_source_items(_clean_parsed_subjects(merged_items), configured_filters)
-    remaining_items = filter_source_items(_clean_parsed_subjects(unpersisted_items), configured_filters)
+    items = filter_source_items(
+        _clean_parsed_subjects(merged_items),
+        configured_filters,
+        allow_untagged=True,
+    )
+    remaining_items = filter_source_items(
+        _clean_parsed_subjects(unpersisted_items),
+        configured_filters,
+        allow_untagged=True,
+    )
     await asyncio.to_thread(
         _finalize_scanned_source_items,
         source,
