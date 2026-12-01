@@ -1,49 +1,16 @@
-import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
-import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import tailwindcss from '@tailwindcss/vite';
 import { build, type Plugin } from 'vite';
 import { describe, expect, it } from 'vitest';
+import { findChromeBinary, spawnIsolatedChrome } from '../lib/test-chrome';
 
 const ROUTES_DIR = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(ROUTES_DIR, '../..');
-
-function findChromeBinary(): string | null {
-	const pwRoot = join(homedir(), '.cache/ms-playwright');
-	const pwHeadlessShell = existsSync(pwRoot)
-		? readdirSync(pwRoot)
-				.filter((name) => name.startsWith('chromium_headless_shell-'))
-				.sort()
-				.reverse()
-				.map((name) =>
-					join(pwRoot, name, 'chrome-headless-shell-linux64/chrome-headless-shell')
-				)
-		: [];
-	const pwCandidates = existsSync(pwRoot)
-		? readdirSync(pwRoot)
-				.filter((name) => name.startsWith('chromium-'))
-				.sort()
-				.reverse()
-				.map((name) => join(pwRoot, name, 'chrome-linux64/chrome'))
-		: [];
-	for (const candidate of [
-		process.env.CHROME_BIN,
-		...pwHeadlessShell,
-		...pwCandidates,
-		'/usr/bin/google-chrome',
-		'/usr/bin/google-chrome-stable',
-		'/usr/bin/chromium',
-		'/usr/bin/chromium-browser'
-	]) {
-		if (candidate && existsSync(candidate)) return candidate;
-	}
-	return null;
-}
 
 function getFreePort(): Promise<number> {
 	return new Promise((resolvePort, reject) => {
@@ -331,7 +298,8 @@ async function buildFormGuardHarness() {
 }
 
 describe('secondary route enhanced-form error guards', () => {
-	const chromeIt = findChromeBinary() ? it : it.skip;
+	const chromeBinary = findChromeBinary();
+	const chromeIt = chromeBinary ? it : it.skip;
 
 	chromeIt(
 		'keeps all 4 /account forms, all 5 /admin forms, and both /login forms mounted with typed input across 401, 403, 409, and 503 hook errors',
@@ -356,26 +324,24 @@ describe('secondary route enhanced-form error guards', () => {
 				server.on('error', rejectListen);
 			});
 
-			const binary = findChromeBinary()!;
-			const tempDir = mkdtempSync(join(tmpdir(), 'bookward-form-guards-'));
+			const binary = chromeBinary!;
 			const debugPort = await getFreePort();
-			let proc: ChildProcess | null = null;
+			let closeChrome: (() => Promise<void>) | null = null;
 			let cdp: CdpClient | null = null;
 
 			try {
-				proc = spawn(
+				const spawned = spawnIsolatedChrome({
 					binary,
-					[
+					profilePrefix: 'bookward-form-guards-',
+					args: [
 						...(binary.includes('chrome-headless-shell') ? [] : ['--headless=new']),
-						'--no-sandbox',
-						'--disable-gpu',
-						'--disable-dev-shm-usage',
+						'--disable-background-networking',
 						`--remote-debugging-port=${debugPort}`,
-						`--user-data-dir=${tempDir}`,
 						'about:blank'
 					],
-					{ stdio: 'ignore' }
-				);
+					stdio: 'ignore'
+				});
+				closeChrome = spawned.close;
 				let wsUrl = '';
 				for (let attempt = 0; attempt < 80; attempt++) {
 					try {
@@ -664,9 +630,7 @@ describe('secondary route enhanced-form error guards', () => {
 				});
 			} finally {
 				cdp?.close();
-				proc?.kill('SIGTERM');
-				await new Promise((r) => setTimeout(r, 100));
-				rmSync(tempDir, { recursive: true, force: true });
+				await closeChrome?.();
 				await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
 			}
 		},

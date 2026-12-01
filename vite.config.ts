@@ -54,6 +54,7 @@ const CHROMIUM_SPEC_FILES = [
 	'src/lib/components/StatusRegion.spec.ts',
 	'src/lib/components/aria-primitives.spec.ts',
 	'src/lib/text-resize-spacing.spec.ts',
+	'src/routes/secondary-form-guards.spec.ts',
 ];
 
 export default defineConfig({
