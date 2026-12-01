@@ -538,3 +538,41 @@ def test_normalize_explanation_items_names_clean_coauthor_and_preserves_section_
     ]
 
 
+def test_rank_candidates_retains_separate_ratings_for_numbered_series_volumes():
+    reads = [
+        book(1, "Heartstopper (Heartstopper, #1)", "Alice Oseman", 2),
+        book(2, "Heartstopper (Heartstopper, #2)", "Alice Oseman", 5),
+        book(3, "The Expanse: Books, Book 3", "James S. A. Corey", 5),
+    ]
+    read_vectors = [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ]
+    candidates = [
+        book(10, "Warm Graphic Romance", "Another Author"),
+    ]
+    ranked = rank_candidates(reads, read_vectors, candidates, [[0.0, 1.0, 0.0]])[0]
+    assert ranked["score"] > 50.0
+    assert any("Heartstopper (Heartstopper, #2)" in line for line in ranked["explanation"])
+
+
+def test_format_recommendation_item_emits_series_label_and_strips_raw_series_tags():
+    from afterword_engine.main import _format_recommendation_item
+
+    formatted = _format_recommendation_item(
+        {
+            "id": 92,
+            "title": "Hell Bent",
+            "author": "Leigh Bardugo",
+            "genres": '["Fantasy", "series:alex_stern", "Dark Academia"]',
+            "release_date": "2023-01-10",
+            "explanation": "[]",
+            "cover_url": "",
+            "source_url": "",
+        },
+        format_urls=False,
+    )
+    assert formatted["genres"] == ["Fantasy", "Dark Academia"]
+    assert formatted["series_label"] == "Alex Stern"
+
