@@ -3,70 +3,20 @@ import type { Actions, PageServerLoad } from "./$types";
 import {
   GOODREADS_CSV_LIMIT_MESSAGE,
   GOODREADS_CSV_MAX_BYTES,
+  OPML_LIMIT_MESSAGE,
+  OPML_MAX_BYTES,
   engine,
   engineStatus,
   isPayloadTooLarge,
 } from "#lib/server/engine.js";
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
+import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
+import { normalizeCatalogQuality } from "#lib/catalog-quality.js";
 
 type SourceFilters = {
   include_genres: string[];
   exclude_genres: string[];
-};
-
-type BackupStatus = {
-  enabled: boolean;
-  interval_hours: number;
-  retention_count: number;
-  last_success_at: string | null;
-  last_error: string | null;
-  next_backup_at: string | null;
-  backups: Array<{ id: string; created_at: string; size_bytes: number }>;
-  retention_enabled?: boolean;
-  evidence_rotation_enabled?: boolean;
-  database_size_bytes?: number;
-  wal_size_bytes?: number;
-  live_size_bytes?: number;
-  reclaimable_bytes?: number;
-  backup_total_size_bytes?: number;
-  auto_vacuum_mode?: "none" | "full" | "incremental";
-  evidence_used_bytes?: number;
-  evidence_quota_bytes?: number;
-  evidence_high_watermark_bytes?: number;
-  evidence_low_watermark_bytes?: number;
-  evidence_usage_ratio?: number;
-  evidence_status?: "healthy" | "warning" | "exceeded";
-  evidence_complete_runs?: number;
-  evidence_incomplete_runs?: number;
-};
-
-type CatalogAuditStatus = {
-  status: "idle" | "queued" | "running" | "failed" | "paused" | "complete";
-  active: boolean;
-  mode: "incremental" | "full";
-  last_mode: "incremental" | "full" | null;
-  batch_size: number;
-  subbatch_size: number;
-  remaining: number;
-  progress: number;
-  started_at: string | null;
-  completed_at: string | null;
-  job_id: string | null;
-  last_error: string | null;
-  can_retry: boolean;
-};
-
-type CatalogQuality = {
-  statuses: Array<{ quality_status: string; count: number }>;
-  identifiers: {
-    total: number;
-    with_isbn13: number;
-    with_catalog_match: number;
-  };
-  flags: Record<string, number>;
-  version: string;
-  audit: CatalogAuditStatus;
 };
 
 type Overview = {
@@ -200,37 +150,14 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   if (locals?.engineUnavailable) {
     throw httpError(503, "Bookward's recommendation engine is unavailable.");
   }
-  const fallbackBackupStatus: BackupStatus = {
-    enabled: false,
-    interval_hours: 0,
-    retention_count: 0,
-    last_success_at: null,
-    last_error: null,
-    next_backup_at: null,
-    backups: [],
-    retention_enabled: false,
-    evidence_rotation_enabled: false,
-    database_size_bytes: 0,
-    wal_size_bytes: 0,
-    live_size_bytes: 0,
-    reclaimable_bytes: 0,
-    backup_total_size_bytes: 0,
-    auto_vacuum_mode: "incremental",
-    evidence_used_bytes: 0,
-    evidence_quota_bytes: 512 * 1024 * 1024,
-    evidence_high_watermark_bytes: Math.floor(512 * 1024 * 1024 * 0.8),
-    evidence_low_watermark_bytes: Math.floor(512 * 1024 * 1024 * 0.65),
-    evidence_usage_ratio: 0,
-    evidence_status: "healthy",
-    evidence_complete_runs: 0,
-    evidence_incomplete_runs: 0,
-  };
   const overviewRequest = engine<Overview>(
     "/api/overview?recommendation_limit=24&decision_limit=24",
   );
-  const backupStatusRequest = engine<BackupStatus>("/api/backups")
-    .then((status) => ({ ...fallbackBackupStatus, ...status }))
-    .catch(() => fallbackBackupStatus);
+  const backupStatusRequest = url.searchParams.get("view") === "settings"
+    ? engine<BackupStatus>("/api/backups")
+        .then((status) => ({ ...fallbackBackupStatus, ...status }))
+        .catch(() => fallbackBackupStatus)
+    : Promise.resolve(null);
   const catalogQualityRequest = engine<unknown>("/api/candidates/quality").catch(
     () => null,
   );
@@ -450,8 +377,88 @@ async function handleCsvImport(request: Request) {
     );
     const provider =
       result.source === "storygraph_csv" ? "The StoryGraph" : "Goodreads";
-    const noun = result.imported === 1 ? "book" : "books";
+  const noun = result.imported === 1 ? "book" : "books";
     return { message: `Imported ${result.imported} ${noun} from ${provider}.` };
+  } catch (error) {
+    return fail(engineStatus(error), { message: message(error) });
+  }
+}
+type OpmlEngineResponse = {
+  imported: number;
+  duplicates: number;
+  skipped: number;
+  skip_reasons?: Array<{ url: string; reason: string }>;
+  job_id?: string | null;
+};
+async function handleOpmlImport(request: Request) {
+  let incoming: FormData;
+  try {
+    incoming = await request.formData();
+  } catch (error) {
+    if (isPayloadTooLarge(error)) {
+      return fail(413, { message: OPML_LIMIT_MESSAGE });
+    }
+    throw error;
+  }
+  const file = incoming.get("file");
+  if (!(file instanceof File) || file.size === 0) {
+    return fail(400, { message: "Choose an OPML or XML subscription file." });
+  }
+  if (file.size > OPML_MAX_BYTES) {
+    return fail(413, { message: OPML_LIMIT_MESSAGE });
+  }
+  const lifecycle = z
+    .enum(["permanent", "one_time"])
+    .catch("permanent")
+    .parse(incoming.get("lifecycle"));
+  const filters = sourceFiltersFromForm(incoming);
+  const body = new FormData();
+  body.set("file", file, file.name);
+  body.set("lifecycle", lifecycle);
+  body.set("filters", JSON.stringify(filters));
+  try {
+    const result = await engine<OpmlEngineResponse>("/api/sources/opml", {
+      method: "POST",
+      body,
+    });
+    const imported = Math.max(0, Number(result.imported ?? 0));
+    const duplicates = Math.max(0, Number(result.duplicates ?? 0));
+    const skipped = Math.max(0, Number(result.skipped ?? 0));
+    const skipReasons = Array.isArray(result.skip_reasons)
+      ? result.skip_reasons.slice(0, 25).map((entry) => ({
+          url: String(entry?.url ?? ""),
+          reason: String(entry?.reason ?? ""),
+        }))
+      : [];
+    const notes: string[] = [];
+    if (duplicates > 0) {
+      notes.push(`${duplicates} duplicate${duplicates === 1 ? "" : "s"}`);
+    }
+    if (skipped > 0) {
+      notes.push(`${skipped} skipped`);
+    }
+    const suffix = notes.length ? ` (${notes.join(", ")})` : "";
+    const noun =
+      lifecycle === "one_time"
+        ? imported === 1
+          ? "one-time import"
+          : "one-time imports"
+        : imported === 1
+          ? "permanent source"
+          : "permanent sources";
+    const summary =
+      imported > 0
+        ? `Added ${imported} ${noun}${suffix}; background scan queued.`
+        : `No new sources added${suffix}.`;
+    return {
+      message: summary,
+      opmlImport: {
+        imported,
+        duplicates,
+        skipped,
+        skipReasons,
+      },
+    };
   } catch (error) {
     return fail(engineStatus(error), { message: message(error) });
   }
@@ -763,6 +770,9 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
+  importOpml: async ({ request }) => {
+    return handleOpmlImport(request);
+  },
   editSource: async ({ request }) => {
     const data = await request.formData();
     const id = idSchema.safeParse(data.get("id"));
@@ -895,10 +905,8 @@ export const actions: Actions = {
 
     try {
       if (!targetUrl) {
-        const overview = await engine<Overview>(
-          "/api/overview?recommendation_limit=1&decision_limit=1",
-        );
-        const existing = overview.sources.find((item) => item.id === id.data);
+        const sources = await engine<Overview["sources"]>("/api/sources");
+        const existing = sources.find((item) => item.id === id.data);
         if (!existing) return fail(404, { message: "Source not found." });
         if (existing.kind === "association" || existing.kind === "builtin") {
           skipLivePreview = true;
@@ -1744,120 +1752,4 @@ function parseAuditRemaining(result: string | null): number | null {
   } catch {
     return null;
   }
-}
-
-function normalizeCatalogQuality(raw: unknown): CatalogQuality {
-  const record = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-  const auditRaw =
-    record.audit && typeof record.audit === "object"
-      ? (record.audit as Record<string, unknown>)
-      : {};
-  const validStatuses = new Set([
-    "idle",
-    "queued",
-    "running",
-    "failed",
-    "paused",
-    "complete",
-  ]);
-  const status = validStatuses.has(String(auditRaw.status ?? ""))
-    ? (String(auditRaw.status) as CatalogAuditStatus["status"])
-    : "idle";
-  const mode = auditRaw.mode === "full" ? "full" : "incremental";
-  const lastMode =
-    auditRaw.last_mode === "full" || auditRaw.last_mode === "incremental"
-      ? auditRaw.last_mode
-      : null;
-  const remaining =
-    typeof auditRaw.remaining === "number" &&
-    Number.isFinite(auditRaw.remaining) &&
-    auditRaw.remaining >= 0
-      ? Math.floor(auditRaw.remaining)
-      : 0;
-  const progress =
-    typeof auditRaw.progress === "number" && Number.isFinite(auditRaw.progress)
-      ? Math.max(0, Math.min(1, auditRaw.progress))
-      : 0;
-  const batchSize =
-    typeof auditRaw.batch_size === "number" &&
-    Number.isInteger(auditRaw.batch_size) &&
-    auditRaw.batch_size > 0
-      ? auditRaw.batch_size
-      : 50;
-  const subbatchSize =
-    typeof auditRaw.subbatch_size === "number" &&
-    Number.isInteger(auditRaw.subbatch_size) &&
-    auditRaw.subbatch_size > 0
-      ? auditRaw.subbatch_size
-      : 10;
-  const statuses = Array.isArray(record.statuses)
-    ? record.statuses
-        .filter(
-          (item): item is { quality_status: string; count: number } =>
-            Boolean(item && typeof item === "object") &&
-            typeof (item as Record<string, unknown>).quality_status === "string" &&
-            typeof (item as Record<string, unknown>).count === "number",
-        )
-        .map((item) => ({
-          quality_status: item.quality_status,
-          count: item.count,
-        }))
-    : [];
-  const identifiersRaw =
-    record.identifiers && typeof record.identifiers === "object"
-      ? (record.identifiers as Record<string, unknown>)
-      : {};
-  const flagsRaw =
-    record.flags && typeof record.flags === "object" && !Array.isArray(record.flags)
-      ? (record.flags as Record<string, unknown>)
-      : {};
-  const flags: Record<string, number> = {};
-  for (const [key, value] of Object.entries(flagsRaw)) {
-    if (typeof value === "number" && Number.isFinite(value)) {
-      flags[key] = value;
-    }
-  }
-  return {
-    statuses,
-    identifiers: {
-      total: typeof identifiersRaw.total === "number" ? identifiersRaw.total : 0,
-      with_isbn13:
-        typeof identifiersRaw.with_isbn13 === "number"
-          ? identifiersRaw.with_isbn13
-          : 0,
-      with_catalog_match:
-        typeof identifiersRaw.with_catalog_match === "number"
-          ? identifiersRaw.with_catalog_match
-          : 0,
-    },
-    flags,
-    version: typeof record.version === "string" ? record.version : "",
-    audit: {
-      status,
-      active: Boolean(auditRaw.active),
-      mode,
-      last_mode: lastMode,
-      batch_size: batchSize,
-      subbatch_size: subbatchSize,
-      remaining,
-      progress,
-      started_at:
-        typeof auditRaw.started_at === "string" && auditRaw.started_at
-          ? auditRaw.started_at
-          : null,
-      completed_at:
-        typeof auditRaw.completed_at === "string" && auditRaw.completed_at
-          ? auditRaw.completed_at
-          : null,
-      job_id:
-        typeof auditRaw.job_id === "string" && auditRaw.job_id
-          ? auditRaw.job_id
-          : null,
-      last_error:
-        typeof auditRaw.last_error === "string" && auditRaw.last_error
-          ? auditRaw.last_error
-          : null,
-      can_retry: Boolean(auditRaw.can_retry || status === "failed"),
-    },
-  };
 }

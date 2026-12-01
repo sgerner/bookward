@@ -1,5 +1,7 @@
 <script lang="ts">
   import { applyAction, deserialize, enhance, type SubmitFunction } from "$app/forms";
+  import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
+  import type { CatalogQuality } from "#lib/catalog-quality.js";
   import { invalidateAll, pushState } from "$app/navigation";
   import { page } from "$app/state";
   import { onMount, tick, untrack } from "svelte";
@@ -12,28 +14,29 @@
     Bookmark,
     Check,
     ChevronDown,
-    Clock,
-    CircleHelp,
+    CircleQuestionMark,
     CircleUserRound,
+    Clock,
     Compass,
     Copy,
     Database,
+    Download,
     EllipsisVertical,
     ExternalLink,
-    History,
     KeyRound,
     Library,
     Link2,
     Mail,
     MessageCircle,
     RefreshCw,
+    RotateCcwClock,
     Search,
     Send,
     Settings2,
     Sparkles,
     ThumbsDown,
+    Trash,
     TriangleAlert,
-    Trash2,
     Upload,
     X,
   } from "@lucide/svelte";
@@ -109,6 +112,7 @@
     shouldShowLibrarrEmptyBanner,
   } from "#lib/librarr-stream.js";
   import {
+    appendPagedBooks,
     createReadingHistoryScoreController,
     createUrlNavigationController,
     isScoreReadingHistorySort,
@@ -116,10 +120,12 @@
     readUrlViewState,
     reconcileBookMutation,
     reconcilePagedBooks,
+    runPagedRecommendationsRequest,
     sortReadingHistory,
     type DecisionFilter,
     type ReadingHistoryScorePatch,
     type ReadingHistorySort,
+    type RecommendationsStatus,
     type View,
   } from "#lib/page-state.js";
   import { formatSourceScanStatus, sourceScanTone } from "#lib/source-health.js";
@@ -159,6 +165,12 @@
       rawCount: number;
       includeGenres: string;
       excludeGenres: string;
+    };
+    opmlImport?: {
+      imported: number;
+      duplicates: number;
+      skipped: number;
+      skipReasons: Array<{ url: string; reason: string }>;
     };
   } | null | undefined;
   type MediaType = "ebook" | "audiobook";
@@ -389,7 +401,7 @@
       id: "decisions",
       label: "History",
       shortLabel: "History",
-      icon: History,
+      icon: RotateCcwClock,
     },
     { id: "sources", label: "Sources", shortLabel: "Sources", icon: Link2 },
     {
@@ -778,8 +790,26 @@
   const llmProvider = $derived(llmProviderOverride ?? llmRerank.provider);
   const llmApiUrl = $derived(llmApiUrlOverride ?? llmRerank.api_url);
   const llmModel = $derived(llmModelOverride ?? llmRerank.model);
+  let fetchedBackupStatus = $state<BackupStatus | null>(null);
+  const backupStatus = $derived(data.backupStatus ?? fetchedBackupStatus);
+  $effect(() => {
+    fetchedBackupStatus = null;
+    if (activeView !== "settings" || data.backupStatus) return;
+    const controller = new AbortController();
+    void fetch("/api/backups", { headers: profileHeaders, signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Backup status unavailable");
+        const status: BackupStatus = await response.json();
+        if (!controller.signal.aborted) fetchedBackupStatus = status;
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) fetchedBackupStatus = fallbackBackupStatus;
+      });
+    return () => controller.abort();
+  });
+  let catalogPoll = $state<{ initial: CatalogQuality; current: CatalogQuality } | null>(null);
   const catalogQuality = $derived(
-    data.catalogQuality ?? {
+    (catalogPoll?.initial === data.catalogQuality ? catalogPoll?.current : data.catalogQuality) ?? {
       statuses: [],
       identifiers: { total: 0, with_isbn13: 0, with_catalog_match: 0 },
       flags: {},
@@ -832,12 +862,36 @@
             : "Catalog audit up to date.",
   );
   $effect(() => {
-    if (typeof window === "undefined") return;
-    if (activeView !== "settings" || !catalogAudit.active) return;
-    const timer = window.setInterval(() => {
-      void invalidateAll();
-    }, 4000);
-    return () => window.clearInterval(timer);
+    const initial = data.catalogQuality;
+    if (activeView !== "settings" || !initial?.audit.active) return;
+    const controller = new AbortController();
+    const headers = profileHeaders;
+    let timer: number;
+    async function poll() {
+      try {
+        const response = await fetch("/api/candidates/quality", {
+          headers,
+          signal: controller.signal,
+        });
+        if (response.ok) {
+          const current: CatalogQuality = await response.json();
+          if (controller.signal.aborted) return;
+          catalogPoll = { initial, current };
+          if (!current.audit.active) {
+            await invalidateAll();
+            return;
+          }
+        }
+      } catch {
+        // Retry transient failures while the settings view is open.
+      }
+      if (!controller.signal.aborted) timer = window.setTimeout(poll, 4000);
+    }
+    timer = window.setTimeout(poll, 4000);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
   });
   const filteredLlmProviders = $derived.by(() => {
     const q = llmProviderSearch.trim().toLowerCase();
@@ -1760,6 +1814,7 @@
               key === "goodreads-rss" ||
               key === "goodreads-csv" ||
               key === "source" ||
+              key === "opml-import" ||
               key.startsWith("source-") ||
               key.startsWith("refresh-source-"))
           ) {
@@ -2478,57 +2533,43 @@
     searchQuery: string,
     selectedGenre: string,
   ) {
-    discoverFilterAbortController?.abort();
-    const controller = new AbortController();
-    discoverFilterAbortController = controller;
-    discoverLoading = true;
-    discoverLoadError = "";
-    try {
-      const params = new URLSearchParams({
+    await runPagedRecommendationsRequest<PageBook>({
+      query: {
         status: "recommended",
-        limit: String(DISCOVER_PAGE_SIZE),
-        offset: "0",
-      });
-      if (searchQuery) params.set("search", searchQuery);
-      if (selectedGenre) params.set("genre", selectedGenre);
-      const response = await fetch(`/api/recommendations?${params.toString()}`, {
-        headers: profileHeaders,
-        signal: controller.signal,
-      });
-      const payload = (await response.json().catch(() => ({}))) as {
-        items?: PageBook[];
-        has_more?: boolean;
-        message?: string;
-        detail?: string;
-      };
-      if (discoverFilterAbortController !== controller) return;
-      if (!response.ok || !Array.isArray(payload.items)) {
-        throw new Error(payloadErrorMessage(payload, "Recommendations could not be loaded."));
-      }
-      filteredDiscoverBooks = payload.items;
-      filteredDiscoverOffset = payload.items.length;
-      filteredDiscoverHasMore = payload.has_more === true;
-      filteredDiscoverLoadedKey = key;
-      filteredDiscoverPending = false;
-      discoverVisibleCount = DISCOVER_PAGE_SIZE;
-      recommendationsImmediate = true;
-    } catch (error) {
-      if (controller.signal.aborted || discoverFilterAbortController !== controller) return;
-      discoverLoadError =
-        error instanceof Error
-          ? error.message
-          : "Recommendations could not be loaded.";
-      filteredDiscoverBooks = [];
-      filteredDiscoverOffset = 0;
-      filteredDiscoverHasMore = false;
-      filteredDiscoverLoadedKey = key;
-      filteredDiscoverPending = false;
-    } finally {
-      if (discoverFilterAbortController === controller) {
-        discoverFilterAbortController = null;
-        discoverLoading = false;
-      }
-    }
+        limit: DISCOVER_PAGE_SIZE,
+        offset: 0,
+        search: searchQuery,
+        genre: selectedGenre,
+      },
+      headers: profileHeaders,
+      fallbackError: "Recommendations could not be loaded.",
+      getController: () => discoverFilterAbortController,
+      setController: (controller) => {
+        discoverFilterAbortController = controller;
+      },
+      setLoading: (loading) => {
+        discoverLoading = loading;
+      },
+      setError: (message) => {
+        discoverLoadError = message;
+      },
+      onSuccess: (result) => {
+        filteredDiscoverBooks = result.items;
+        filteredDiscoverOffset = result.items.length;
+        filteredDiscoverHasMore = result.hasMore;
+        filteredDiscoverLoadedKey = key;
+        filteredDiscoverPending = false;
+        discoverVisibleCount = DISCOVER_PAGE_SIZE;
+        recommendationsImmediate = true;
+      },
+      onError: () => {
+        filteredDiscoverBooks = [];
+        filteredDiscoverOffset = 0;
+        filteredDiscoverHasMore = false;
+        filteredDiscoverLoadedKey = key;
+        filteredDiscoverPending = false;
+      },
+    });
   }
 
   function reloadFilteredDiscover() {
@@ -2556,127 +2597,101 @@
 
     const filteredMode = hasActiveDiscoverFilter;
     const expectedFilterKey = activeDiscoverFilterKey;
-    const searchQuery = discoverSearch.trim();
-    const selectedGenre = discoverGenre.trim();
     const offset = filteredMode ? filteredDiscoverOffset : unfilteredDiscoverOffset;
-    const controller = new AbortController();
-    discoverFilterAbortController = controller;
-    discoverLoading = true;
-    discoverLoadError = "";
-    try {
-      const params = new URLSearchParams({
+    await runPagedRecommendationsRequest<PageBook>({
+      query: {
         status: "recommended",
-        limit: String(DISCOVER_PAGE_SIZE),
-        offset: String(offset),
-      });
-      if (filteredMode && searchQuery) params.set("search", searchQuery);
-      if (filteredMode && selectedGenre) params.set("genre", selectedGenre);
-      const response = await fetch(`/api/recommendations?${params.toString()}`, {
-        headers: profileHeaders,
-        signal: controller.signal,
-      });
-      const payload = (await response.json().catch(() => ({}))) as {
-        items?: PageBook[];
-        has_more?: boolean;
-        message?: string;
-        detail?: string;
-      };
-      if (discoverFilterAbortController !== controller) return;
-      if (!response.ok || !Array.isArray(payload.items)) {
-        throw new Error(payloadErrorMessage(payload, "Recommendations could not be loaded."));
-      }
-      if (filteredMode) {
-        if (activeDiscoverFilterKey !== expectedFilterKey) return;
-        const existing = new Set(filteredDiscoverBooks.map((book) => book.id));
-        filteredDiscoverBooks = [
-          ...filteredDiscoverBooks,
-          ...payload.items.filter((book) => !existing.has(book.id)),
-        ];
-        filteredDiscoverOffset = offset + payload.items.length;
-        filteredDiscoverHasMore = payload.has_more === true;
-      } else {
-        const existing = new Set(
-          [...data.books, ...additionalDiscoverBooks].map((book) => book.id),
-        );
-        additionalDiscoverBooks = [
-          ...additionalDiscoverBooks,
-          ...payload.items.filter((book) => !existing.has(book.id)),
-        ];
-        unfilteredDiscoverOffset = offset + payload.items.length;
-        unfilteredDiscoverHasMore = payload.has_more === true;
-      }
-      recommendationsImmediate = true;
-      discoverVisibleCount += DISCOVER_PAGE_SIZE;
-    } catch (error) {
-      if (controller.signal.aborted || discoverFilterAbortController !== controller) return;
-      discoverLoadError =
-        error instanceof Error
-          ? error.message
-          : "Recommendations could not be loaded.";
-    } finally {
-      if (discoverFilterAbortController === controller) {
-        discoverFilterAbortController = null;
-        discoverLoading = false;
-      }
-    }
+        limit: DISCOVER_PAGE_SIZE,
+        offset,
+        ...(filteredMode
+          ? {
+              search: discoverSearch.trim(),
+              genre: discoverGenre.trim(),
+            }
+          : {}),
+      },
+      headers: profileHeaders,
+      fallbackError: "Recommendations could not be loaded.",
+      getController: () => discoverFilterAbortController,
+      setController: (controller) => {
+        discoverFilterAbortController = controller;
+      },
+      setLoading: (loading) => {
+        discoverLoading = loading;
+      },
+      setError: (message) => {
+        discoverLoadError = message;
+      },
+      isCurrent: () => !filteredMode || activeDiscoverFilterKey === expectedFilterKey,
+      onSuccess: (result) => {
+        if (filteredMode) {
+          const appended = appendPagedBooks({
+            current: filteredDiscoverBooks,
+            incoming: result.items,
+            offset,
+          });
+          filteredDiscoverBooks = appended.items;
+          filteredDiscoverOffset = appended.nextOffset;
+          filteredDiscoverHasMore = result.hasMore;
+        } else {
+          const appended = appendPagedBooks({
+            current: additionalDiscoverBooks,
+            incoming: result.items,
+            offset,
+            exclude: data.books,
+          });
+          additionalDiscoverBooks = appended.items;
+          unfilteredDiscoverOffset = appended.nextOffset;
+          unfilteredDiscoverHasMore = result.hasMore;
+        }
+        recommendationsImmediate = true;
+        discoverVisibleCount += DISCOVER_PAGE_SIZE;
+      },
+    });
   }
 
   async function fetchInitialQueriedDecisions(
     key: string,
-    apiStatus: string,
+    apiStatus: RecommendationsStatus,
     searchQuery: string,
     selectedGenre: string,
   ) {
-    decisionQueryAbortController?.abort();
-    const controller = new AbortController();
-    decisionQueryAbortController = controller;
-    decisionsLoading = true;
-    decisionsLoadError = "";
-    try {
-      const params = new URLSearchParams({
+    await runPagedRecommendationsRequest<PageBook>({
+      query: {
         status: apiStatus,
-        limit: String(DECISION_PAGE_SIZE),
-        offset: "0",
-      });
-      if (searchQuery) params.set("search", searchQuery);
-      if (selectedGenre) params.set("genre", selectedGenre);
-      const response = await fetch(`/api/recommendations?${params.toString()}`, {
-        headers: profileHeaders,
-        signal: controller.signal,
-      });
-      const payload = (await response.json().catch(() => ({}))) as {
-        items?: PageBook[];
-        has_more?: boolean;
-        message?: string;
-        detail?: string;
-      };
-      if (decisionQueryAbortController !== controller) return;
-      if (!response.ok || !Array.isArray(payload.items)) {
-        throw new Error(payloadErrorMessage(payload, "Past decisions could not be loaded."));
-      }
-      queriedDecisionBooks = payload.items;
-      queriedDecisionOffset = payload.items.length;
-      queriedDecisionsHasMore = payload.has_more === true;
-      queriedDecisionLoadedKey = key;
-      queriedDecisionPending = false;
-      recommendationsImmediate = true;
-    } catch (error) {
-      if (controller.signal.aborted || decisionQueryAbortController !== controller) return;
-      decisionsLoadError =
-        error instanceof Error
-          ? error.message
-          : "Past decisions could not be loaded.";
-      queriedDecisionBooks = [];
-      queriedDecisionOffset = 0;
-      queriedDecisionsHasMore = false;
-      queriedDecisionLoadedKey = key;
-      queriedDecisionPending = false;
-    } finally {
-      if (decisionQueryAbortController === controller) {
-        decisionQueryAbortController = null;
-        decisionsLoading = false;
-      }
-    }
+        limit: DECISION_PAGE_SIZE,
+        offset: 0,
+        search: searchQuery,
+        genre: selectedGenre,
+      },
+      headers: profileHeaders,
+      fallbackError: "Past decisions could not be loaded.",
+      getController: () => decisionQueryAbortController,
+      setController: (controller) => {
+        decisionQueryAbortController = controller;
+      },
+      setLoading: (loading) => {
+        decisionsLoading = loading;
+      },
+      setError: (message) => {
+        decisionsLoadError = message;
+      },
+      onSuccess: (result) => {
+        queriedDecisionBooks = result.items;
+        queriedDecisionOffset = result.items.length;
+        queriedDecisionsHasMore = result.hasMore;
+        queriedDecisionLoadedKey = key;
+        queriedDecisionPending = false;
+        recommendationsImmediate = true;
+      },
+      onError: () => {
+        queriedDecisionBooks = [];
+        queriedDecisionOffset = 0;
+        queriedDecisionsHasMore = false;
+        queriedDecisionLoadedKey = key;
+        queriedDecisionPending = false;
+      },
+    });
   }
 
   function reloadQueriedDecisions() {
@@ -2696,67 +2711,56 @@
     const queriedMode = isQueriedDecisionMode;
     const expectedKey = activeDecisionQueryKey;
     const apiStatus = activeDecisionApiStatus;
-    const searchQuery = decisionsSearch.trim();
-    const selectedGenre = decisionsGenre.trim();
     const offset = queriedMode ? queriedDecisionOffset : unfilteredDecisionOffset;
-    const controller = new AbortController();
-    decisionQueryAbortController = controller;
-    decisionsLoading = true;
-    decisionsLoadError = "";
-    try {
-      const params = new URLSearchParams({
+    await runPagedRecommendationsRequest<PageBook>({
+      query: {
         status: apiStatus,
-        limit: String(DECISION_PAGE_SIZE),
-        offset: String(offset),
-      });
-      if (queriedMode && searchQuery) params.set("search", searchQuery);
-      if (queriedMode && selectedGenre) params.set("genre", selectedGenre);
-      const response = await fetch(`/api/recommendations?${params.toString()}`, {
-        headers: profileHeaders,
-        signal: controller.signal,
-      });
-      const payload = (await response.json().catch(() => ({}))) as {
-        items?: PageBook[];
-        has_more?: boolean;
-        message?: string;
-        detail?: string;
-      };
-      if (decisionQueryAbortController !== controller) return;
-      if (!response.ok || !Array.isArray(payload.items)) {
-        throw new Error(payloadErrorMessage(payload, "Past decisions could not be loaded."));
-      }
-      if (queriedMode) {
-        if (activeDecisionQueryKey !== expectedKey) return;
-        const existing = new Set(queriedDecisionBooks.map((book) => book.id));
-        queriedDecisionBooks = [
-          ...queriedDecisionBooks,
-          ...payload.items.filter((book) => !existing.has(book.id)),
-        ];
-        queriedDecisionOffset = offset + payload.items.length;
-        queriedDecisionsHasMore = payload.has_more === true;
-      } else {
-        const existing = new Set(
-          [...data.decisions, ...additionalDecisionBooks].map((book) => book.id),
-        );
-        additionalDecisionBooks = [
-          ...additionalDecisionBooks,
-          ...payload.items.filter((book) => !existing.has(book.id)),
-        ];
-        unfilteredDecisionOffset = offset + payload.items.length;
-        decisionsHasMoreOverride = payload.has_more === true;
-      }
-      recommendationsImmediate = true;
-    } catch (error) {
-      if (controller.signal.aborted || decisionQueryAbortController !== controller) return;
-      decisionsLoadError = error instanceof Error
-        ? error.message
-        : "Past decisions could not be loaded.";
-    } finally {
-      if (decisionQueryAbortController === controller) {
-        decisionQueryAbortController = null;
-        decisionsLoading = false;
-      }
-    }
+        limit: DECISION_PAGE_SIZE,
+        offset,
+        ...(queriedMode
+          ? {
+              search: decisionsSearch.trim(),
+              genre: decisionsGenre.trim(),
+            }
+          : {}),
+      },
+      headers: profileHeaders,
+      fallbackError: "Past decisions could not be loaded.",
+      getController: () => decisionQueryAbortController,
+      setController: (controller) => {
+        decisionQueryAbortController = controller;
+      },
+      setLoading: (loading) => {
+        decisionsLoading = loading;
+      },
+      setError: (message) => {
+        decisionsLoadError = message;
+      },
+      isCurrent: () => !queriedMode || activeDecisionQueryKey === expectedKey,
+      onSuccess: (result) => {
+        if (queriedMode) {
+          const appended = appendPagedBooks({
+            current: queriedDecisionBooks,
+            incoming: result.items,
+            offset,
+          });
+          queriedDecisionBooks = appended.items;
+          queriedDecisionOffset = appended.nextOffset;
+          queriedDecisionsHasMore = result.hasMore;
+        } else {
+          const appended = appendPagedBooks({
+            current: additionalDecisionBooks,
+            incoming: result.items,
+            offset,
+            exclude: data.decisions,
+          });
+          additionalDecisionBooks = appended.items;
+          unfilteredDecisionOffset = appended.nextOffset;
+          decisionsHasMoreOverride = result.hasMore;
+        }
+        recommendationsImmediate = true;
+      },
+    });
   }
 
   function toggleDigestBook(id: number) {
@@ -3666,7 +3670,7 @@
                         aria-busy={isPending(undoBanner.key)}
                         aria-label={`Undo ${undoBanner.undo_label ?? "this decision"}`}
                       >
-                        {#if isPending(undoBanner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<History size={14} />{/if}
+                        {#if isPending(undoBanner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} />{/if}
                         Undo
                       </button>
                     </form>
@@ -3708,7 +3712,7 @@
                       class={`mt-0.5 grid size-9 shrink-0 place-items-center rounded-xl ${formIsError ? "preset-tonal-error" : "preset-tonal-success"}`}
                       aria-hidden="true"
                     >
-                      {#if formIsError}<CircleHelp size={18} />{:else}<Check size={18} />{/if}
+                      {#if formIsError}<CircleQuestionMark size={18} />{:else}<Check size={18} />{/if}
                     </span>
                     <div class="min-w-0 flex-1">
                       <p
@@ -4963,6 +4967,124 @@
                       />{:else}<Link2 size={16} />{/if} Add source</button
                   >
                 </form>
+                <section
+                  in:fly={{
+                    y: 12,
+                    duration: motionDuration(300),
+                    delay: motionDelay(3),
+                  }}
+                  class="card h-fit min-w-0 preset-tonal-surface p-4 sm:p-6"
+                >
+                  <div class="flex items-center gap-3">
+                    <span
+                      class="grid size-10 shrink-0 place-items-center preset-tonal-secondary"
+                      ><Upload size={18} /></span
+                    >
+                    <h2 class="text-reflow text-lg font-semibold text-surface-950-50">
+                      OPML import &amp; export
+                    </h2>
+                  </div>
+                  <p class="mt-3 text-sm leading-6 text-surface-700-300">
+                    Upload an OPML or XML subscription file (up to 2 MB or 250
+                    feeds), or export your enabled custom sources.
+                  </p>
+                  <form
+                    class="mt-4"
+                    method="POST"
+                    action="?/importOpml"
+                    enctype="multipart/form-data"
+                    use:enhance={setPending("opml-import")}
+                  >
+                    <ProfileField profileId={data.user?.profile_id} />
+                    <label
+                      class="block min-w-0 text-sm font-medium text-surface-800-200"
+                      >OPML or XML file<input
+                        class="input mt-2 w-full min-w-0 max-w-full"
+                        name="file"
+                        type="file"
+                        accept=".opml,.xml,text/x-opml,application/xml,text/xml"
+                        required
+                      /></label
+                    ><label
+                      class="mt-4 block text-sm font-medium text-surface-800-200"
+                      >Source type<select
+                        class="select mt-2 w-full min-w-0 max-w-full"
+                        name="lifecycle"
+                      >
+                        <option value="permanent">Permanent feed · keep it fresh</option>
+                        <option value="one_time">One-time import · scan once</option>
+                      </select></label
+                    ><details class="mt-4 border-l-2 border-secondary-500/30 pl-3">
+                      <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-secondary-600-400 hover:text-secondary-500-300">
+                        Optional filters
+                      </summary>
+                      <div class="mt-3 space-y-3">
+                        <label class="block text-xs font-medium text-surface-800-200">
+                          Include genres
+                          <input
+                            class="input mt-1 w-full min-w-0 max-w-full text-sm"
+                            name="includeGenres"
+                            placeholder="science fiction, fantasy"
+                          />
+                        </label>
+                        <label class="block text-xs font-medium text-surface-800-200">
+                          Exclude genres
+                          <input
+                            class="input mt-1 w-full min-w-0 max-w-full text-sm"
+                            name="excludeGenres"
+                            placeholder="romance, cookbook"
+                          />
+                        </label>
+                        <p class="text-xs leading-5 text-surface-600-400">
+                          Applied to every newly added source in this OPML upload.
+                        </p>
+                      </div>
+                    </details><button
+                      class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-secondary-500"
+                      type="submit"
+                      aria-disabled={isPending("opml-import")}
+                      aria-busy={isPending("opml-import")}
+                      >{#if isPending("opml-import")}<RefreshCw
+                          size={16}
+                          class="animate-spin"
+                        />{:else}<Upload size={16} />{/if} Import OPML</button
+                    >
+                  </form>
+                  <StatusRegion
+                    message={formState?.opmlImport
+                      ? `${formState.opmlImport.imported} added, ${formState.opmlImport.duplicates} duplicate${formState.opmlImport.duplicates === 1 ? "" : "s"}, ${formState.opmlImport.skipped} skipped.`
+                      : ""}
+                    immediate
+                    paused={activeView !== "sources"}
+                  />
+                  {#if formState?.opmlImport}
+                    <div
+                      class={`mt-4 border-l-2 p-3 text-xs leading-5 ${formState.opmlImport.skipped > 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+                    >
+                      <p class="text-reflow font-medium">
+                        {formState.opmlImport.imported} added · {formState.opmlImport.duplicates} duplicate{formState.opmlImport.duplicates === 1 ? "" : "s"} · {formState.opmlImport.skipped} skipped
+                      </p>
+                      {#if formState.opmlImport.skipReasons.length > 0}
+                        <ul class="mt-2 space-y-1.5">
+                          {#each formState.opmlImport.skipReasons as item, idx (idx)}
+                            <li class="text-reflow">
+                              {#if item.url}<span class="url-reflow font-medium">{item.url}</span>{" — "}{/if}{item.reason}
+                            </li>
+                          {/each}
+                        </ul>
+                      {/if}
+                    </div>
+                  {/if}
+                  <div class="mt-5 border-t border-surface-200-800 pt-4">
+                    <a
+                      class="btn btn-reflow min-h-11 w-full preset-tonal-surface"
+                      href="/api/sources/opml"
+                      download="bookward-sources.opml"
+                      data-sveltekit-reload
+                      ><Download size={16} /> Export custom sources (.opml)</a
+                    >
+                  </div>
+                </section>
               </div>
             </section>
           </div>
@@ -4984,29 +5106,30 @@
             </section>
             <section class="grid min-w-0 gap-5 lg:grid-cols-2">
               <section class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2">
+                {#if backupStatus}
                 <div class="mb-5 flex items-start gap-3">
                   <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"><Database size={19} /></span>
                   <div class="min-w-0 flex-1">
                     <div class="flex flex-wrap items-center gap-3">
                       <h2 class="text-lg font-semibold text-surface-950-50">Backup &amp; recovery</h2>
-                      <span class={`badge ${data.backupStatus.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
-                        {data.backupStatus.enabled ? `Every ${data.backupStatus.interval_hours} hours` : "Scheduled backups off"}
+                      <span class={`badge ${backupStatus.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
+                        {backupStatus.enabled ? `Every ${backupStatus.interval_hours} hours` : "Scheduled backups off"}
                       </span>
                     </div>
                     <p class="mt-1 text-sm leading-6 text-surface-700-300">
-                      Last successful backup: <strong class="font-medium text-surface-950-50">{formatBackupTime(data.backupStatus.last_success_at)}</strong>.
-                      {#if data.backupStatus.enabled} Bookward keeps the latest {data.backupStatus.retention_count} snapshots in its private backup volume.{/if}
+                      Last successful backup: <strong class="font-medium text-surface-950-50">{formatBackupTime(backupStatus.last_success_at)}</strong>.
+                      {#if backupStatus.enabled} Bookward keeps the latest {backupStatus.retention_count} snapshots in its private backup volume.{/if}
                     </p>
                   </div>
                 </div>
 
                 <StatusRegion
-                  message={data.backupStatus.last_error ?? ""}
+                  message={backupStatus.last_error ?? ""}
                   immediate
                   paused={activeView !== "settings"}
                 />
-                {#if data.backupStatus.last_error}
-                  <p class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm">{data.backupStatus.last_error}</p>
+                {#if backupStatus.last_error}
+                  <p class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm">{backupStatus.last_error}</p>
                 {/if}
 
                 <p class="mb-4 border-l-2 border-warning-500/50 preset-tonal-warning p-3 text-sm leading-6 text-surface-800-200">
@@ -5017,21 +5140,21 @@
                   <div class="min-w-0">
                     <div class="flex flex-wrap items-center gap-2">
                       <span class="text-xs font-medium uppercase tracking-wider text-surface-600-400">Live database</span>
-                      <span class={`badge text-xs ${data.backupStatus.auto_vacuum_mode === "incremental" ? "preset-tonal-success" : "preset-tonal-surface"}`}>
-                        {data.backupStatus.auto_vacuum_mode === "incremental" ? "Incremental vacuum" : "Legacy layout"}
+                      <span class={`badge text-xs ${backupStatus.auto_vacuum_mode === "incremental" ? "preset-tonal-success" : "preset-tonal-surface"}`}>
+                        {backupStatus.auto_vacuum_mode === "incremental" ? "Incremental vacuum" : "Legacy layout"}
                       </span>
                     </div>
                     <p class="mt-1 text-xl font-semibold text-surface-950-50">
-                      {formatStorageSize(data.backupStatus.live_size_bytes ?? data.backupStatus.database_size_bytes)}
+                      {formatStorageSize(backupStatus.live_size_bytes ?? backupStatus.database_size_bytes)}
                     </p>
                     <p class="mt-1 text-xs leading-5 text-surface-600-400">
-                      {#if (data.backupStatus.reclaimable_bytes ?? 0) > 0}
-                        {formatStorageSize(data.backupStatus.reclaimable_bytes)} reclaimable free pages
+                      {#if (backupStatus.reclaimable_bytes ?? 0) > 0}
+                        {formatStorageSize(backupStatus.reclaimable_bytes)} reclaimable free pages
                       {:else}
                         No uncompacted free pages
                       {/if}
-                      {#if data.backupStatus.backups.length}
-                        · {formatStorageSize(data.backupStatus.backup_total_size_bytes)} across {data.backupStatus.backups.length} {data.backupStatus.backups.length === 1 ? "snapshot" : "snapshots"}
+                      {#if backupStatus.backups.length}
+                        · {formatStorageSize(backupStatus.backup_total_size_bytes)} across {backupStatus.backups.length} {backupStatus.backups.length === 1 ? "snapshot" : "snapshots"}
                       {/if}
                     </p>
                   </div>
@@ -5040,18 +5163,18 @@
                     <div>
                       <div class="flex flex-wrap items-center justify-between gap-2">
                         <span class="text-xs font-medium uppercase tracking-wider text-surface-600-400">Evidence quota</span>
-                        <span class={`badge text-xs ${data.backupStatus.evidence_status === "exceeded" ? "preset-tonal-error" : data.backupStatus.evidence_status === "warning" ? "preset-tonal-warning" : "preset-tonal-success"}`}>
-                          {data.backupStatus.evidence_status === "exceeded"
+                        <span class={`badge text-xs ${backupStatus.evidence_status === "exceeded" ? "preset-tonal-error" : backupStatus.evidence_status === "warning" ? "preset-tonal-warning" : "preset-tonal-success"}`}>
+                          {backupStatus.evidence_status === "exceeded"
                             ? "Quota reached"
-                            : data.backupStatus.evidence_status === "warning"
-                              ? data.backupStatus.evidence_rotation_enabled
+                            : backupStatus.evidence_status === "warning"
+                              ? backupStatus.evidence_rotation_enabled
                                 ? "Rotating soon"
                                 : "Near quota"
                               : "Healthy"}
                         </span>
                       </div>
                       <p class="mt-1 text-sm font-medium text-surface-950-50">
-                        {formatStorageSize(data.backupStatus.evidence_used_bytes)} <span class="font-normal text-surface-600-400">of {formatStorageSize(data.backupStatus.evidence_quota_bytes ?? 512 * 1024 * 1024)}</span>
+                        {formatStorageSize(backupStatus.evidence_used_bytes)} <span class="font-normal text-surface-600-400">of {formatStorageSize(backupStatus.evidence_quota_bytes ?? 512 * 1024 * 1024)}</span>
                       </p>
                       <div
                         class="mt-2 h-2 w-full overflow-hidden bg-surface-200-800"
@@ -5059,15 +5182,15 @@
                         aria-label="Replay evidence quota usage"
                         aria-valuemin={0}
                         aria-valuemax={100}
-                        aria-valuenow={evidencePercent(data.backupStatus.evidence_used_bytes, data.backupStatus.evidence_quota_bytes)}
+                        aria-valuenow={evidencePercent(backupStatus.evidence_used_bytes, backupStatus.evidence_quota_bytes)}
                       >
                         <div
-                          class={`h-full transition-all ${data.backupStatus.evidence_status === "exceeded" ? "bg-error-500" : data.backupStatus.evidence_status === "warning" ? "bg-warning-500" : "bg-primary-500"}`}
-                          style={`width: ${evidencePercent(data.backupStatus.evidence_used_bytes, data.backupStatus.evidence_quota_bytes)}%`}
+                          class={`h-full transition-all ${backupStatus.evidence_status === "exceeded" ? "bg-error-500" : backupStatus.evidence_status === "warning" ? "bg-warning-500" : "bg-primary-500"}`}
+                          style={`width: ${evidencePercent(backupStatus.evidence_used_bytes, backupStatus.evidence_quota_bytes)}%`}
                         ></div>
                       </div>
                       <p class="mt-1 text-xs leading-5 text-surface-600-400">
-                        {#if data.backupStatus.evidence_rotation_enabled}
+                        {#if backupStatus.evidence_rotation_enabled}
                           Auto-rotates oldest unattributed snapshots above 80% down to 65%.
                         {:else}
                           Opt-in rotation is off; new captures degrade cleanly at 100%.
@@ -5076,9 +5199,9 @@
                     </div>
                     <form method="POST" action="?/setEvidenceRotation" use:enhance={setPending("toggle-evidence-rotation")}>
                       <ProfileField profileId={data.user?.profile_id} />
-                      <input type="hidden" name="enabled" value={data.backupStatus.evidence_rotation_enabled ? "0" : "1"} />
+                      <input type="hidden" name="enabled" value={backupStatus.evidence_rotation_enabled ? "0" : "1"} />
                       <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" aria-disabled={isPending("toggle-evidence-rotation")} aria-busy={isPending("toggle-evidence-rotation")}>
-                        {data.backupStatus.evidence_rotation_enabled ? "Pause evidence rotation" : "Enable evidence rotation"}
+                        {backupStatus.evidence_rotation_enabled ? "Pause evidence rotation" : "Enable evidence rotation"}
                       </button>
                     </form>
                   </div>
@@ -5087,12 +5210,12 @@
                     <div>
                       <div class="flex flex-wrap items-center justify-between gap-2">
                         <span class="text-xs font-medium uppercase tracking-wider text-surface-600-400">Storage hygiene</span>
-                        <span class={`badge text-xs ${data.backupStatus.retention_enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
-                          {data.backupStatus.retention_enabled ? "Retention active" : "Retention off"}
+                        <span class={`badge text-xs ${backupStatus.retention_enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
+                          {backupStatus.retention_enabled ? "Retention active" : "Retention off"}
                         </span>
                       </div>
                       <p class="mt-1 text-xs leading-5 text-surface-700-300">
-                        Compact storage reclaims unused SQLite pages and truncates the write-ahead log without deleting stored history.{#if data.backupStatus.auto_vacuum_mode && data.backupStatus.auto_vacuum_mode !== "incremental"} Compacting once upgrades this database to incremental vacuum.{/if}
+                        Compact storage reclaims unused SQLite pages and truncates the write-ahead log without deleting stored history.{#if backupStatus.auto_vacuum_mode && backupStatus.auto_vacuum_mode !== "incremental"} Compacting once upgrades this database to incremental vacuum.{/if}
                       </p>
                     </div>
                     <div class="grid min-w-0 gap-2">
@@ -5104,9 +5227,9 @@
                       </form>
                       <form method="POST" action="?/setStorageRetention" use:enhance={setPending("toggle-retention")}>
                         <ProfileField profileId={data.user?.profile_id} />
-                        <input type="hidden" name="enabled" value={data.backupStatus.retention_enabled ? "0" : "1"} />
+                        <input type="hidden" name="enabled" value={backupStatus.retention_enabled ? "0" : "1"} />
                         <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" aria-disabled={isPending("toggle-retention")} aria-busy={isPending("toggle-retention")}>
-                          {data.backupStatus.retention_enabled ? "Pause automatic retention" : "Enable automatic retention"}
+                          {backupStatus.retention_enabled ? "Pause automatic retention" : "Enable automatic retention"}
                         </button>
                       </form>
                     </div>
@@ -5123,8 +5246,8 @@
                     </form>
                     <p class="mt-3 text-xs leading-5 text-surface-600-400">The snapshots and key recovery files are stored on the server and can be restored here.</p>
                     <div class="mt-4 space-y-2">
-                      {#if data.backupStatus.backups.length}
-                        {#each data.backupStatus.backups as backup (backup.id)}
+                      {#if backupStatus.backups.length}
+                        {#each backupStatus.backups as backup (backup.id)}
                           <div class="flex flex-wrap items-center justify-between gap-3 border-b border-surface-200-800 py-2 text-sm last:border-0">
                             <span class="min-w-0 text-surface-800-200">{formatBackupTime(backup.created_at)} <span class="text-surface-600-400">· {formatBackupSize(backup.size_bytes)}</span></span>
                           </div>
@@ -5138,11 +5261,11 @@
                   <div class="min-w-0 border border-surface-300-700/50 p-4">
                     <h3 class="font-semibold text-surface-950-50">Restore a backup</h3>
                     <p class="mt-1 text-sm leading-6 text-surface-700-300">Restoring replaces the current database. Bookward first creates a safety backup of the current state.</p>
-                    {#if data.backupStatus.backups.length}
+                    {#if backupStatus.backups.length}
                       <form class="mt-4 space-y-3" method="POST" action="?/restoreBackup" use:enhance={setPending("restore-backup")}>
                         <ProfileField profileId={data.user?.profile_id} />
                         <label class="block min-w-0 text-sm font-medium text-surface-800-200">Backup<select class="select mt-2 w-full" name="backupId" required>
-                          {#each data.backupStatus.backups as backup (backup.id)}
+                          {#each backupStatus.backups as backup (backup.id)}
                             <option value={backup.id}>{formatBackupTime(backup.created_at)} · {formatBackupSize(backup.size_bytes)}</option>
                           {/each}
                         </select></label>
@@ -5156,6 +5279,11 @@
                     {/if}
                   </div>
                 </div>
+                {:else}
+                  <h2 class="text-lg font-semibold text-surface-950-50">Backup &amp; recovery</h2>
+                  <StatusRegion message="Loading backup status…" immediate />
+                  <p class="mt-2 text-sm text-surface-700-300">Loading backup status…</p>
+                {/if}
               </section>
               <form
                 in:fly={{
@@ -6045,7 +6173,7 @@
                             <span class="badge preset-tonal-error">Revoked</span>
                           {:else}
                             <details>
-                              <summary class="btn btn-sm btn-reflow min-h-9 cursor-pointer preset-tonal-error" aria-label={`Revoke API token ${token.name}`}><Trash2 size={14} /> Revoke</summary>
+                              <summary class="btn btn-sm btn-reflow min-h-9 cursor-pointer preset-tonal-error" aria-label={`Revoke API token ${token.name}`}><Trash size={14} /> Revoke</summary>
                               <form method="POST" action="?/revokeApiToken" use:enhance={setPending(`revoke-api-token-${token.id}`, optimisticRevokeToken)} class="mt-2 grid max-w-xs justify-items-start gap-2">
                                 <ProfileField profileId={data.user?.profile_id} />
                                 <input type="hidden" name="id" value={token.id} />
@@ -6557,7 +6685,7 @@
               role="alert"
             >
               <div class="flex min-w-0 flex-1 items-start gap-2">
-                <CircleHelp size={16} class="mt-0.5 shrink-0" />
+                <CircleQuestionMark size={16} class="mt-0.5 shrink-0" />
                 <span>{librarrSearchError}</span>
               </div>
               {#if canRetryLibrarrSearch(librarrSearchState, librarrQuery)}

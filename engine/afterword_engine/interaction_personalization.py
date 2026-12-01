@@ -23,7 +23,12 @@ from .database import rows
 from .embeddings import content_hash
 from .identity import book_identity
 from .scoring import document
-from .subjects import normalize_subjects, resolve_subject_label, subject_display_map
+from .subjects import (
+    NOISE_SUBJECTS,
+    normalize_subjects,
+    resolve_subject_label,
+    subject_display_map,
+)
 
 
 MAX_INTERACTION_EVENTS = 5_000
@@ -52,14 +57,20 @@ _SEMANTIC_POSITIVE_FLOOR = 0.52
 _SEMANTIC_PRIOR_WEIGHT = 1.5
 _SEMANTIC_MATURE_PRIOR_WEIGHT = 1.0
 _SEMANTIC_MIN_OBSERVATIONS = 10
+_SEMANTIC_BATCH_SIZE = 512
 _MAX_SEMANTIC_ADJUSTMENT = 4.0
 _MAX_MATURE_SEMANTIC_ADJUSTMENT = 5.0
-_NONINFORMATIVE_SUBJECTS = {
+_NONINFORMATIVE_SUBJECTS = NOISE_SUBJECTS | {
+    "abridged",
+    "audio",
+    "audio book",
     "audio books",
     "audiobook",
     "audiobooks",
     "book",
     "books",
+    "e book",
+    "e books",
     "ebook",
     "ebooks",
     "fiction",
@@ -67,13 +78,32 @@ _NONINFORMATIVE_SUBJECTS = {
     "fiction literature",
     "general",
     "general fiction",
+    "general non fiction",
+    "general nonfiction",
+    "hardcover",
+    "juvenile fiction",
+    "juvenile non fiction",
+    "juvenile nonfiction",
+    "large print",
+    "large print books",
+    "large type",
     "large type books",
     "literary",
+    "literary collections",
     "literature",
+    "mass market",
+    "non fiction",
+    "non fiction general",
     "nonfiction",
     "nonfiction general",
     "novel",
     "novels",
+    "paperback",
+    "trade paperback",
+    "unabridged",
+    "young adult fiction",
+    "young adult non fiction",
+    "young adult nonfiction",
 }
 
 
@@ -238,7 +268,7 @@ def _event_label(event: dict[str, Any]) -> tuple[float | None, float]:
             return None, 0.0
         if rating >= 4:
             return 1.0, 1.0 if rating >= 5 else 0.85
-        if rating <= 2:
+        if 0 < rating <= 2:
             return 0.0, 1.0 if rating <= 1 else 0.85
     # Three-star and unrated reads are neutral. Opens, searches, and missing
     # actions are not satisfaction labels.
@@ -264,7 +294,7 @@ def _book_features(item: dict[str, Any]) -> set[str]:
         key = f"author:{normalized_author}"
         keys.add(key)
 
-    for subject in normalize_subjects(item.get("genres"), limit=8):
+    for subject in normalize_subjects(item.get("genres"), limit=12):
         normalized_subject = _feature_key(subject)
         if (
             not normalized_subject
@@ -481,12 +511,13 @@ def _learn_semantic_adjustments(
     ]
     if len(vector_observations) < 2:
         return {}, len(vector_observations)
-    reference = np.stack(
-        [np.asarray(item["vector"], dtype=np.float32) for item in vector_observations]
-    )
-    norms = np.linalg.norm(reference, axis=1, keepdims=True)
-    reference = np.divide(reference, norms, out=np.zeros_like(reference), where=norms != 0)
-    valid = np.linalg.norm(reference, axis=1) > 0
+    with np.errstate(over="ignore", invalid="ignore"):
+        reference = np.stack(
+            [np.asarray(item["vector"], dtype=np.float32) for item in vector_observations]
+        )
+        norms = np.linalg.norm(reference, axis=1, keepdims=True)
+        reference = np.divide(reference, norms, out=np.zeros_like(reference), where=norms != 0)
+        valid = np.linalg.norm(reference, axis=1) > 0
     reference = reference[valid]
     vector_observations = [item for item, keep in zip(vector_observations, valid) if keep]
     if len(vector_observations) < _SEMANTIC_MIN_OBSERVATIONS:
@@ -499,69 +530,114 @@ def _learn_semantic_adjustments(
         return {}, len(vector_observations)
     global_rate = float((base_weights @ labels + 1.0) / (total_weight + 2.0))
     mature_semantics = len(vector_observations) >= _MATURE_OBSERVATION_THRESHOLD
+
+    seen_ids: set[int] = set()
+    candidate_ids: list[int] = []
+    candidate_rows: list[np.ndarray] = []
+    with np.errstate(over="ignore", invalid="ignore"):
+        for candidate in recommendations:
+            if candidate.get("status") != "recommended":
+                continue
+            try:
+                candidate_id = int(candidate["id"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if candidate_id in seen_ids:
+                continue
+            seen_ids.add(candidate_id)
+            raw_vector = candidate_vectors.get(candidate_id)
+            if raw_vector is None:
+                continue
+            if isinstance(raw_vector, np.ndarray):
+                if raw_vector.ndim != 1 or raw_vector.shape[0] != dimensions:
+                    continue
+                vector = (
+                    raw_vector
+                    if raw_vector.dtype == np.float32
+                    else raw_vector.astype(np.float32)
+                )
+            else:
+                if isinstance(raw_vector, (str, bytes)):
+                    continue
+                if isinstance(raw_vector, (list, tuple)) and len(raw_vector) != dimensions:
+                    continue
+                try:
+                    vector = np.asarray(raw_vector, dtype=np.float32)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if vector.ndim != 1 or vector.shape[0] != dimensions:
+                    continue
+            candidate_ids.append(candidate_id)
+            candidate_rows.append(vector)
+
+        if not candidate_rows:
+            return {}, len(vector_observations)
+
+        candidate_matrix = np.stack(candidate_rows)
+        candidate_norms = np.linalg.norm(candidate_matrix, axis=1)
+        valid_candidates = np.isfinite(candidate_norms) & (candidate_norms > 0.0)
+        if not np.any(valid_candidates):
+            return {}, len(vector_observations)
+        if not np.all(valid_candidates):
+            candidate_matrix = candidate_matrix[valid_candidates]
+            candidate_norms = candidate_norms[valid_candidates]
+            candidate_ids = [
+                cid for cid, keep in zip(candidate_ids, valid_candidates) if keep
+            ]
+        candidate_matrix /= candidate_norms[:, None]
+
+    pos_mask = labels == 1.0
+    neg_mask = labels == 0.0
+    pos_reference_t = reference[pos_mask].T if np.any(pos_mask) else None
+    neg_reference_t = reference[neg_mask].T if np.any(neg_mask) else None
+    if pos_reference_t is None and neg_reference_t is None:
+        return {}, len(vector_observations)
+    pos_weights = base_weights[pos_mask]
+    neg_weights = base_weights[neg_mask]
+
+    if mature_semantics:
+        pos_floor = _SEMANTIC_POSITIVE_FLOOR
+        neg_floor = _SEMANTIC_SIMILARITY_FLOOR
+        prior_weight = _SEMANTIC_MATURE_PRIOR_WEIGHT
+        max_adj = _MAX_MATURE_SEMANTIC_ADJUSTMENT
+    else:
+        pos_floor = _SEMANTIC_SIMILARITY_FLOOR
+        neg_floor = _SEMANTIC_SIMILARITY_FLOOR
+        prior_weight = _SEMANTIC_PRIOR_WEIGHT
+        max_adj = _MAX_SEMANTIC_ADJUSTMENT
+
+    pos_span = 1.0 - pos_floor
+    neg_span = 1.0 - neg_floor
     adjustments: dict[int, float] = {}
-    for candidate in recommendations:
-        if candidate.get("status") != "recommended":
-            continue
-        try:
-            candidate_id = int(candidate["id"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        raw_vector = candidate_vectors.get(candidate_id)
-        if raw_vector is None:
-            continue
-        vector = np.asarray(raw_vector, dtype=np.float32)
-        if vector.size != dimensions or not np.isfinite(vector).all():
-            continue
-        norm = float(np.linalg.norm(vector))
-        if not norm:
-            continue
-        similarities = (reference @ (vector / norm)).astype(np.float64)
-        if mature_semantics:
-            pos_local = (labels == 1.0) & (similarities >= _SEMANTIC_POSITIVE_FLOOR)
-            neg_local = (labels == 0.0) & (similarities >= _SEMANTIC_SIMILARITY_FLOOR)
-            local = pos_local | neg_local
-            if not np.any(local):
-                continue
-            local_weights = np.zeros_like(similarities)
-            if np.any(pos_local):
-                pos_rel = (similarities[pos_local] - _SEMANTIC_POSITIVE_FLOOR) / (
-                    1.0 - _SEMANTIC_POSITIVE_FLOOR
-                )
-                local_weights[pos_local] = base_weights[pos_local] * (pos_rel ** 2)
-            if np.any(neg_local):
-                neg_rel = (similarities[neg_local] - _SEMANTIC_SIMILARITY_FLOOR) / (
-                    1.0 - _SEMANTIC_SIMILARITY_FLOOR
-                )
-                local_weights[neg_local] = base_weights[neg_local] * neg_rel
-            w_tot = float(local_weights[local].sum())
-            w_pos = float(local_weights[local] @ labels[local])
-            prior_weight = _SEMANTIC_MATURE_PRIOR_WEIGHT
-            max_adj = _MAX_MATURE_SEMANTIC_ADJUSTMENT
+    for start in range(0, len(candidate_ids), _SEMANTIC_BATCH_SIZE):
+        batch_slice = candidate_matrix[start : start + _SEMANTIC_BATCH_SIZE]
+        if pos_reference_t is not None:
+            pos_sim = (batch_slice @ pos_reference_t).astype(np.float64)
+            pos_rel = np.maximum(pos_sim - pos_floor, 0.0) / pos_span
+            if mature_semantics:
+                pos_rel *= pos_rel
+            w_pos = pos_rel @ pos_weights
         else:
-            local = similarities >= _SEMANTIC_SIMILARITY_FLOOR
-            if not np.any(local):
-                continue
-            rel_sim = (similarities[local] - _SEMANTIC_SIMILARITY_FLOOR) / (
-                1.0 - _SEMANTIC_SIMILARITY_FLOOR
-            )
-            local_weights = base_weights[local] * rel_sim
-            w_tot = float(local_weights.sum())
-            w_pos = float(local_weights @ labels[local])
-            prior_weight = _SEMANTIC_PRIOR_WEIGHT
-            max_adj = _MAX_SEMANTIC_ADJUSTMENT
-        if w_tot <= 0.0:
+            w_pos = np.zeros(len(batch_slice), dtype=np.float64)
+
+        if neg_reference_t is not None:
+            neg_sim = (batch_slice @ neg_reference_t).astype(np.float64)
+            neg_rel = np.maximum(neg_sim - neg_floor, 0.0) / neg_span
+            w_neg = neg_rel @ neg_weights
+        else:
+            w_neg = np.zeros(len(batch_slice), dtype=np.float64)
+
+        w_tot = w_pos + w_neg
+        active = w_tot > 0.0
+        if not np.any(active):
             continue
-        posterior_rate = (w_pos + prior_weight * global_rate) / (
-            w_tot + prior_weight
-        )
+        posterior_rate = (w_pos + prior_weight * global_rate) / (w_tot + prior_weight)
         delta = posterior_rate - global_rate
-        scaled = max(
-            -max_adj,
-            min(max_adj, max_adj * (delta / _FEATURE_RATE_SCALE)),
-        )
-        if abs(scaled) >= 0.05:
-            adjustments[candidate_id] = scaled
+        scaled = np.clip(max_adj * (delta / _FEATURE_RATE_SCALE), -max_adj, max_adj)
+        keep = active & (np.abs(scaled) >= 0.05)
+        for offset in np.flatnonzero(keep):
+            adjustments[candidate_ids[start + int(offset)]] = float(scaled[offset])
+
     return adjustments, len(vector_observations)
 
 
@@ -623,7 +699,7 @@ def personalize_recommendations(
         delta = _aggregate_feature_delta(feature_keys, effects)
         try:
             candidate_id = int(item["id"])
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             candidate_id = 0
         semantic_delta = semantic_adjustments.get(candidate_id, 0.0)
         delta += semantic_delta
@@ -667,7 +743,7 @@ def personalize_recommendations(
                     detail = "publication era"
                 else:
                     subject_key = feature.removeprefix("subject:")
-                    subject_labels = subject_display_map(item.get("genres"), limit=8)
+                    subject_labels = subject_display_map(item.get("genres"), limit=12)
                     subject_label = resolve_subject_label(subject_key, subject_labels)
                     detail = f"subject {subject_label}"
                 message += f" ({detail})"

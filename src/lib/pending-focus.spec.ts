@@ -497,6 +497,9 @@ describe('+page.svelte persistent pending attribute guardrails', () => {
 		expect(hasNativeDisabledExpr('isPending(`source-filters-${source.id}`)')).toBe(false);
 		expect(hasNativeDisabledExpr('isPending("source-schedule")')).toBe(false);
 		expect(hasNativeDisabledExpr('isPending("source")')).toBe(false);
+		expect(hasNativeDisabledExpr('isPending("opml-import")')).toBe(false);
+		expect(hasNativeDisabledExpr('isPending("toggle-evidence-rotation")')).toBe(false);
+		expect(hasNativeDisabledExpr('isPending("toggle-retention")')).toBe(false);
 		expect(hasNativeDisabledExpr('isPending("librarr")')).toBe(false);
 		expect(hasNativeDisabledExpr('isPending("embeddings")')).toBe(false);
 		expect(hasNativeDisabledExpr('isPending("rebuild-embeddings")')).toBe(false);
