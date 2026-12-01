@@ -248,12 +248,12 @@ def test_persist_skips_pre_rotation_vector_queries_and_honors_dynamic_quota_monk
             request_context={"ranking_at": "2026-11-28T00:00:00+00:00"},
         )
 
-    # Verify interaction vector descriptor omits pre-persistence digests and matches cache row.
+    # Verify interaction vector descriptor includes pre-persistence digests and matches cache row.
     by_type = {item["entity_type"]: item for item in decision_ev["_vector_artifacts"]}
     assert set(by_type) == {"candidate", "interaction"}
     assert by_type["interaction"]["source_hash_status"] == "cache_match"
-    assert "artifact_hash" not in by_type["interaction"]
-    assert "vector_sha256" not in by_type["interaction"]
+    assert len(by_type["interaction"]["artifact_hash"]) == 64
+    assert len(by_type["interaction"]["vector_sha256"]) == 64
     assert "artifact_hash" in scoring_ev["_vector_artifacts"][0]
     assert "vector_sha256" in scoring_ev["_vector_artifacts"][0]
 
