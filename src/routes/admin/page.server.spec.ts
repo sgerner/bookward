@@ -16,6 +16,11 @@ vi.mock('#lib/server/engine.js', async (importOriginal) => {
 });
 
 import { EngineError } from '#lib/server/engine.js';
+import {
+	currentClientIp,
+	currentSessionToken,
+	withSessionToken
+} from '#lib/server/request-context.js';
 import { actions, load } from './+page.server';
 import AdminPage from './+page.svelte';
 
@@ -473,6 +478,28 @@ describe('admin page load and actions', () => {
 		assertNoPasswordEcho(missingUsername, adminCandidate);
 		expect(engine).not.toHaveBeenCalled();
 
+		const bothBlank = await actions.deleteAccount!({
+			request: makeRequest({
+				account_id: 'reader-2',
+				confirm_username: '',
+				current_password: ''
+			}),
+			locals
+		} as never);
+		expect(bothBlank).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'deleteAccount-reader-2',
+				error: true,
+				message: 'Type the username to confirm deleting this account.',
+				fieldErrors: {
+					confirm_username: 'Type the username to confirm deleting this account.',
+					current_password: 'Enter your current password.'
+				}
+			}
+		});
+		expect(engine).not.toHaveBeenCalled();
+
 		engine.mockRejectedValueOnce(new EngineError('Current password is incorrect', 401));
 		const wrongPassword = await actions.deleteAccount!({
 			request: makeRequest({
@@ -495,15 +522,53 @@ describe('admin page load and actions', () => {
 		});
 		assertNoPasswordEcho(wrongPassword, wrongCandidate);
 
-		engine.mockResolvedValueOnce({ deleted: true, username: 'alice' });
-		const deleted = await actions.deleteAccount!({
+		const lockoutHeaders = vi.fn();
+		const lockoutCandidate = makeLongInput();
+		engine.mockRejectedValueOnce(new EngineError('Too many failed attempts.', 429, 840));
+		const lockedOut = await actions.deleteAccount!({
 			request: makeRequest({
 				account_id: 'reader-2',
 				confirm_username: 'alice',
-				current_password: adminCandidate
+				current_password: lockoutCandidate
 			}),
-			locals
+			locals,
+			setHeaders: lockoutHeaders,
+			getClientAddress: () => '198.51.100.91'
 		} as never);
+		expect(lockoutHeaders).toHaveBeenCalledWith({ 'retry-after': '840' });
+		expect(lockedOut).toEqual({
+			status: 429,
+			data: {
+				formId: 'deleteAccount-reader-2',
+				error: true,
+				rateLimited: true,
+				retryAfterSeconds: 840,
+				fieldErrors: {},
+				message: 'Too many password attempts. Wait 14 minutes before trying again.'
+			}
+		});
+		assertNoPasswordEcho(lockedOut, lockoutCandidate);
+
+		let seenAdminIp: string | undefined;
+		let seenAdminSession: string | undefined;
+		engine.mockImplementationOnce(async () => {
+			seenAdminIp = currentClientIp();
+			seenAdminSession = currentSessionToken();
+			return { deleted: true, username: 'alice' };
+		});
+		const deleted = await withSessionToken('admin-session-token', () =>
+			actions.deleteAccount!({
+				request: makeRequest({
+					account_id: 'reader-2',
+					confirm_username: 'alice',
+					current_password: adminCandidate
+				}),
+				locals,
+				getClientAddress: () => '198.51.100.91'
+			} as never)
+		);
+		expect(seenAdminIp).toBe('198.51.100.91');
+		expect(seenAdminSession).toBe('admin-session-token');
 		expect(engine).toHaveBeenLastCalledWith(
 			'/admin/accounts/reader-2',
 			{
@@ -565,6 +630,53 @@ describe('admin page load and actions', () => {
 			}
 		});
 		assertNoPasswordEcho(selfDelete, adminCandidate);
+
+		engine.mockRejectedValueOnce(
+			new EngineError('Use Account settings to delete your own account', 400)
+		);
+		const blankSelfDelete = await actions.deleteAccount!({
+			request: makeRequest({
+				account_id: 'admin-1',
+				confirm_username: '',
+				current_password: ''
+			}),
+			locals
+		} as never);
+		expect(blankSelfDelete).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'deleteAccount-admin-1',
+				error: true,
+				message: 'Use Account settings to delete your own account',
+				fieldErrors: {}
+			}
+		});
+
+		engine.mockRejectedValueOnce(
+			new EngineError(
+				'Account access was revoked, but profile cleanup could not complete immediately. Retry deleting this account or wait for background cleanup.',
+				503
+			)
+		);
+		const deferredCleanup = await actions.deleteAccount!({
+			request: makeRequest({
+				account_id: 'reader-2',
+				confirm_username: 'alice',
+				current_password: adminCandidate
+			}),
+			locals
+		} as never);
+		expect(deferredCleanup).toMatchObject({
+			status: 503,
+			data: {
+				formId: 'deleteAccount-reader-2',
+				error: true,
+				message:
+					'Account access was revoked, but profile cleanup could not complete immediately. Retry deleting this account or wait for background cleanup.',
+				fieldErrors: {}
+			}
+		});
+		assertNoPasswordEcho(deferredCleanup, adminCandidate);
 	});
 
 	it('maps a 404 unlock target through failure() with per-row formId, error=true, and exact status', async () => {
@@ -682,5 +794,52 @@ describe('admin page load and actions', () => {
 			formId: 'unlock-acc-sso',
 			message: 'Unlocked SSO Reader (3 failed sign-in attempts cleared).'
 		});
+	});
+
+	it('loads restore journal flags as read-only status without a clear action', async () => {
+		engine
+			.mockResolvedValueOnce({
+				accounts: [
+					{
+						id: 'admin-1',
+						profile_id: 'legacy',
+						username: 'owner',
+						has_restore_journal: false
+					},
+					{
+						id: 'reader-2',
+						profile_id: 'prof-2',
+						username: 'reader',
+						has_restore_journal: true
+					}
+				],
+				unattached_fenced_profiles: [
+					{
+						profile_id: 'legacy',
+						profile_status: 'disabled',
+						has_restore_journal: true
+					}
+				]
+			})
+			.mockResolvedValueOnce(null)
+			.mockResolvedValueOnce({ password_enabled: true });
+
+		const loaded = await load({
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } }
+		} as never);
+		expect(loaded).toMatchObject({
+			accounts: [
+				{ id: 'admin-1', has_restore_journal: false },
+				{ id: 'reader-2', has_restore_journal: true }
+			],
+			unattached_fenced_profiles: [
+				{
+					profile_id: 'legacy',
+					profile_status: 'disabled',
+					has_restore_journal: true
+				}
+			]
+		});
+		expect(actions).not.toHaveProperty('clearRestoreJournal');
 	});
 });

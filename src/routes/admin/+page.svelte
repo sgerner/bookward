@@ -5,6 +5,7 @@
 	import ProfileField from '#lib/components/ProfileField.svelte';
 	import { formatWaitDuration } from '#lib/lockout-ui.js';
 	import {
+		enhanceValidatedForm,
 		fieldError,
 		focusFirstInvalidControl,
 		formErrorBanner,
@@ -38,14 +39,15 @@
 		) {
 			return undefined;
 		}
-		const renderedInRow = data.accounts.some(
-			(account) =>
-				form.formId === `setStatus-${account.id}` ||
-				form.formId === `unlock-${account.id}` ||
-				(account.id !== data.current_user_id &&
-					(form.formId === `resetPassword-${account.id}` ||
-						form.formId === `deleteAccount-${account.id}`))
-		);
+		const renderedInRow =
+			data.accounts.some(
+				(account) =>
+					form.formId === `setStatus-${account.id}` ||
+					form.formId === `unlock-${account.id}` ||
+					(account.id !== data.current_user_id &&
+						(form.formId === `resetPassword-${account.id}` ||
+							form.formId === `deleteAccount-${account.id}`))
+			);
 		if (renderedInRow) return undefined;
 		return typeof form.message === 'string' && form.message.trim() ? form.message.trim() : undefined;
 	});
@@ -68,13 +70,13 @@
 	<a href="/" class="inline-flex min-h-11 items-center text-primary-600-400">← Bookward</a>
 	<h1 class="mt-6 text-3xl font-semibold">Manage accounts</h1>
 	<p class="mt-2 text-surface-700-300">Each account opens one private profile. Existing data stays with the original administrator profile.</p>
-	<section class="mt-8 rounded-2xl border border-surface-300-700 p-6">
-		<h2 class="text-xl font-semibold">Create an account</h2>
+	<section class="mt-8 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="admin-create-account-heading">
+		<h2 id="admin-create-account-heading" class="text-xl font-semibold">Create an account</h2>
 		<p class="mt-1 text-sm text-surface-700-300">Share the temporary password privately. The new reader must set a personal password on first sign-in.</p>
 		{#if formSuccessBanner(form, 'create')}
 			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'create')}</p>
 		{/if}
-		<form method="POST" action="?/create" use:enhance={enhanceForm} class="mt-5 grid items-start gap-4 sm:grid-cols-2">
+		<form method="POST" action="?/create" use:enhanceValidatedForm class="mt-5 grid items-start gap-4 sm:grid-cols-2">
 			<ProfileField profileId={data.user?.profile_id} />
 			<FormField
 				id="create-username"
@@ -144,8 +146,8 @@
 			<button class="btn btn-reflow preset-filled-primary-500 justify-self-start sm:col-span-2" type="submit">Create profile</button>
 		</form>
 	</section>
-	<section class="mt-8 grid gap-4">
-		<h2 class="text-xl font-semibold">Accounts</h2>
+	<section class="mt-8 grid gap-4" aria-labelledby="admin-accounts-heading">
+		<h2 id="admin-accounts-heading" class="text-xl font-semibold">Accounts</h2>
 		{#if formSuccessBanner(form, 'deleteAccount')}
 			<p class="rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'deleteAccount')}</p>
 		{/if}
@@ -156,6 +158,7 @@
 			{@const hasLocalUsername = account.has_local_username ?? !account.username.trim().toLowerCase().startsWith('oidc:')}
 			{@const loginLabel = hasLocalUsername ? account.username : 'SSO-only'}
 			{@const headingLabel = account.display_name || loginLabel}
+			{@const accountHeadingId = `account-heading-${account.id}`}
 			{@const lockedCount = account.locked_bucket_count ?? 0}
 			{@const failedCount = account.recent_failed_attempts ?? 0}
 			{@const statusFormId = `setStatus-${account.id}`}
@@ -170,11 +173,14 @@
 			{@const deleteRateLimited = Boolean(
 				form && form.formId === deleteFormId && 'rateLimited' in form && form.rateLimited
 			)}
-			<article class="rounded-2xl border border-surface-300-700 p-5">
+			<article class="rounded-2xl border border-surface-300-700 p-5" aria-labelledby={accountHeadingId}>
 				<div class="flex flex-wrap items-start justify-between gap-4">
 					<div>
 						<div class="flex flex-wrap items-center gap-2">
-							<h3 class="font-semibold">{headingLabel}</h3>
+							<h3 id={accountHeadingId} class="font-semibold">{headingLabel}</h3>
+							{#if account.has_restore_journal}
+								<span class="badge preset-tonal-warning">Restore fenced</span>
+							{/if}
 							{#if lockedCount > 0}
 								<span class="badge preset-tonal-warning">
 									Rate-limited ({lockedCount} {lockedCount === 1 ? 'source' : 'sources'} <span aria-hidden="true">·</span> {formatWaitDuration(account.lockout_retry_after_seconds)} left)
@@ -197,6 +203,7 @@
 								Unlock
 							</button>
 						</form>
+
 						{#if account.id !== data.current_user_id}
 							{@const confirmTarget = hasLocalUsername ? account.username : account.display_name.trim() || 'DELETE'}
 							<form method="POST" action="?/setStatus" use:enhance={enhanceForm}>
@@ -204,7 +211,7 @@
 							</form>
 							<details open={deleteHasError} class="max-w-full">
 								<summary class="btn btn-sm btn-reflow cursor-pointer preset-tonal-error" aria-label={`Delete account ${headingLabel}`}>Delete</summary>
-								<form method="POST" action="?/deleteAccount" use:enhance={enhanceForm} class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3">
+								<form method="POST" action="?/deleteAccount" use:enhanceValidatedForm class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3">
 									<ProfileField profileId={data.user?.profile_id} />
 									<input type="hidden" name="account_id" value={account.id} />
 									<p class="text-xs text-surface-700-300">Permanently removes this login, profile database, encryption key, and snapshots.</p>
@@ -265,7 +272,7 @@
 						<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, resetFormId)}</p>
 					{/if}
 					{#if hasLocalUsername}
-						<form method="POST" action="?/resetPassword" use:enhance={enhanceForm} class="mt-4 flex flex-wrap items-start gap-3">
+						<form method="POST" action="?/resetPassword" use:enhanceValidatedForm class="mt-4 flex flex-wrap items-start gap-3">
 							<ProfileField profileId={data.user?.profile_id} />
 							<input type="hidden" name="account_id" value={account.id} />
 							<FormField
@@ -316,10 +323,23 @@
 				{/if}
 			</article>
 		{/each}
+		{#each data.unattached_fenced_profiles ?? [] as profile}
+			<article class="rounded-2xl border border-warning-500/40 p-5">
+				<div>
+					<div class="flex flex-wrap items-center gap-2">
+						<h3 class="font-semibold">Profile {profile.profile_id}</h3>
+						<span class="badge preset-tonal-warning">Restore fenced</span>
+					</div>
+					<p class="text-sm text-surface-700-300">
+						Unattached profile <span aria-hidden="true">·</span> {profile.profile_status || 'disabled'}
+					</p>
+				</div>
+			</article>
+		{/each}
 	</section>
-	<section class="mt-8 card preset-tonal-surface p-6">
+	<section class="mt-8 card preset-tonal-surface p-6" aria-labelledby="admin-backups-heading">
 		<div class="flex flex-wrap items-center gap-3">
-			<h2 class="text-xl font-semibold">Account registry backups</h2>
+			<h2 id="admin-backups-heading" class="text-xl font-semibold">Account registry backups</h2>
 			{#if data.identityBackup}
 				{#if data.identityBackup.recovery_hold}
 					<span class="badge preset-tonal-warning">Recovery hold · backups paused</span>

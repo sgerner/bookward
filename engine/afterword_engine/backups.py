@@ -13,8 +13,11 @@ import threading
 import uuid
 import weakref
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic
+from typing import Any
 from cryptography.fernet import Fernet, InvalidToken
 
 from .config import settings
@@ -32,6 +35,7 @@ from .database import (
     recorded_restore_epoch,
     transaction,
     update_tombstone_marker,
+    upsert_setting,
 )
 from .decision_evidence import (
     EVIDENCE_HIGH_WATERMARK_RATIO,
@@ -62,6 +66,7 @@ BACKUP_ID = re.compile(r"^bookward-(\d{8}T\d{6}Z)-([0-9a-f]{8})$")
 AUTH_BACKUP_ID = re.compile(r"^bookward-auth-(\d{8}T\d{6}Z)-([0-9a-f]{8})$")
 BACKUP_INTERVAL_MAX_HOURS = 24 * 30
 BACKUP_RETENTION_MAX = 100
+PROFILE_BACKUP_FAILURE_RETRY_SECONDS = 3600
 LAST_ERROR_KEY = "backup_last_error"
 RECOVERY_HOLD_KEY = "backup_recovery_hold"
 RESTORE_JOURNAL_NAME = ".bookward-restore-in-progress.json"
@@ -81,6 +86,16 @@ RESTORE_FENCE_DETAIL = (
     "restore journal."
 )
 _RESTORE_JOURNAL_ERRORS: dict[str, str] = {}
+_ACTIVE_BACKUP_STOP: ContextVar[Any] = ContextVar(
+    "afterword_backup_stop", default=None
+)
+
+
+def _backup_stop_requested(stop: Any = None) -> bool:
+    if stop is not None:
+        return bool(stop.is_set())
+    active = _ACTIVE_BACKUP_STOP.get()
+    return bool(active is not None and active.is_set())
 
 
 def _utc_now() -> datetime:
@@ -369,13 +384,8 @@ def _set_last_error(message: str) -> None:
                     "Skipped persisting backup status while profile database is locked"
                 )
                 return
-            with unbind_restore_epoch(), transaction() as con:
-                con.execute(
-                    "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,"
-                    "updated_at=CURRENT_TIMESTAMP",
-                    (LAST_ERROR_KEY, message[:300]),
-                )
+            with unbind_restore_epoch():
+                upsert_setting(LAST_ERROR_KEY, message[:300])
     except ProfileDeletedError:
         return
     except Exception:
@@ -2587,33 +2597,21 @@ def _stage_restored_database(
             setting_columns = {
                 item[1] for item in con.execute("PRAGMA table_info(settings)")
             }
-            if "updated_at" in setting_columns:
-                con.execute(
-                    "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,"
-                    "updated_at=CURRENT_TIMESTAMP",
-                    (RESTORE_EPOCH_KEY, str(next_epoch)),
+            include_updated_at = "updated_at" in setting_columns
+            upsert_setting(
+                RESTORE_EPOCH_KEY,
+                str(next_epoch),
+                connection=con,
+                include_updated_at=include_updated_at,
+            )
+            if recovery_hold_at is not None:
+                upsert_setting(
+                    RECOVERY_HOLD_KEY,
+                    recovery_hold_at,
+                    connection=con,
+                    include_updated_at=include_updated_at,
                 )
-                if recovery_hold_at is not None:
-                    con.execute(
-                        "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,"
-                        "updated_at=CURRENT_TIMESTAMP",
-                        (RECOVERY_HOLD_KEY, recovery_hold_at),
-                    )
-            else:
-                con.execute(
-                    "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0",
-                    (RESTORE_EPOCH_KEY, str(next_epoch)),
-                )
-                if recovery_hold_at is not None:
-                    con.execute(
-                        "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0",
-                        (RECOVERY_HOLD_KEY, recovery_hold_at),
-                    )
-            if recovery_hold_at is None and not preserve_recovery_hold:
+            elif not preserve_recovery_hold:
                 con.execute(
                     "DELETE FROM settings WHERE key=?",
                     (RECOVERY_HOLD_KEY,),
@@ -2828,7 +2826,9 @@ def restore_backup(backup_id: str) -> dict:
                 _remove_sidecars(staged)
 
 
-def _run_scheduled_auth_backup() -> dict | None:
+def _run_scheduled_auth_backup(stop: Any = None) -> dict | None:
+    if _backup_stop_requested(stop):
+        return None
     scrubbed_pending = False
     if has_pending_auth_backup_scrubs():
         retry_pending_auth_backup_scrubs()
@@ -2849,12 +2849,18 @@ def _run_scheduled_auth_backup() -> dict | None:
         return None
     if scrubbed_pending:
         return None
+    if _backup_stop_requested(stop):
+        return None
     if auth_backup_is_due():
         return create_auth_backup()
     return None
 
 
-def _run_scheduled_profile_backup(profile_id: str) -> dict | None:
+def _run_scheduled_profile_backup(
+    profile_id: str, stop: Any = None
+) -> dict | None:
+    if _backup_stop_requested(stop):
+        return None
     with profile_scope(profile_id):
         live_path = profile_database_path()
         lock = database_lock(live_path)
@@ -2864,7 +2870,12 @@ def _run_scheduled_profile_backup(profile_id: str) -> dict | None:
             return None
         interval_enabled = backup_interval_hours() > 0
         with lock.scheduler_guard() as can_schedule:
-            if not can_schedule or _has_restore_journal() or lock.is_locked():
+            if (
+                not can_schedule
+                or _backup_stop_requested(stop)
+                or _has_restore_journal()
+                or lock.is_locked()
+            ):
                 return None
             profile_hold = _recovery_hold_value() if interval_enabled else None
             if isinstance(profile_hold, str):
@@ -2890,7 +2901,7 @@ def _run_scheduled_profile_backup(profile_id: str) -> dict | None:
                     "Scheduled Bookward storage maintenance failed for profile %s",
                     profile_id,
                 )
-        if not interval_enabled:
+        if not interval_enabled or _backup_stop_requested(stop):
             return None
         with _profile_backup_lock(live_path).try_acquire() as acquired:
             if not acquired:
@@ -2898,7 +2909,8 @@ def _run_scheduled_profile_backup(profile_id: str) -> dict | None:
             if lock.is_deleted:
                 raise ProfileDeletedError("Profile has been deleted")
             if (
-                _has_restore_journal()
+                _backup_stop_requested(stop)
+                or _has_restore_journal()
                 or lock.is_locked()
                 or not backup_is_due()
             ):
@@ -2955,73 +2967,86 @@ def _prune_disabled_profile_backups(
 
 
 async def backup_scheduler_loop(stop: asyncio.Event) -> None:
-    """Create hourly-polled backups without depending on host cron."""
+    """Poll for due backups and back off after a failed profile backup."""
+    profile_retry_at: dict[str, float] = {}
 
+    stop_token = _ACTIVE_BACKUP_STOP.set(stop)
     try:
-        await asyncio.wait_for(stop.wait(), timeout=BACKUP_INITIAL_DELAY_SECONDS)
-    except TimeoutError:
-        pass
-    while not stop.is_set():
-        from .profiles import profile_ids, recover_incomplete_account_erasures
-
         try:
-            await asyncio.to_thread(recover_incomplete_account_erasures)
-        except Exception:
-            LOGGER.exception("Scheduled completion of tombstoned account erasure failed")
-        try:
-            await asyncio.to_thread(_run_scheduled_auth_backup)
-        except Exception:
-            LOGGER.exception("Scheduled identity-registry backup failed")
-        try:
-            active_profiles = await asyncio.to_thread(profile_ids)
-        except Exception:
-            LOGGER.exception("Could not enumerate profiles for scheduled backups")
-            active_profiles = []
-        active_set = set(active_profiles)
-        for profile_id in active_profiles:
-            if stop.is_set():
-                break
-            try:
-                await asyncio.to_thread(_run_scheduled_profile_backup, profile_id)
-            except ProfileDeletedError:
-                continue
-            except RecoveryHoldError:
-                LOGGER.info(
-                    "Scheduled Bookward backup skipped for profile %s while recovery hold is active",
-                    profile_id,
-                )
-            except Exception:
-                LOGGER.exception("Scheduled Bookward backup failed for profile %s", profile_id)
-        try:
-            all_profiles = await asyncio.to_thread(profile_ids, False)
-        except Exception:
-            LOGGER.exception("Could not enumerate disabled profiles for backup pruning")
-            all_profiles = []
-        disabled_profiles = [
-            profile_id
-            for profile_id in all_profiles
-            if profile_id not in active_set
-        ]
-        interval = backup_interval_hours()
-        expire_before = (
-            _utc_now()
-            - timedelta(hours=interval * backup_retention_count())
-            if interval > 0
-            else None
-        )
-        for profile_id in disabled_profiles:
-            try:
-                await asyncio.to_thread(
-                    _prune_disabled_profile_backups, profile_id, expire_before
-                )
-            except ProfileDeletedError:
-                continue
-            except Exception:
-                LOGGER.exception(
-                    "Scheduled Bookward backup pruning failed for disabled profile %s",
-                    profile_id,
-                )
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=BACKUP_POLL_SECONDS)
+            await asyncio.wait_for(stop.wait(), timeout=BACKUP_INITIAL_DELAY_SECONDS)
         except TimeoutError:
             pass
+        while not stop.is_set():
+            from .profiles import profile_ids, recover_incomplete_account_erasures
+
+            try:
+                await asyncio.to_thread(recover_incomplete_account_erasures)
+            except Exception:
+                LOGGER.exception("Scheduled completion of tombstoned account erasure failed")
+            try:
+                await asyncio.to_thread(_run_scheduled_auth_backup)
+            except Exception:
+                LOGGER.exception("Scheduled identity-registry backup failed")
+            try:
+                active_profiles = await asyncio.to_thread(profile_ids)
+            except Exception:
+                LOGGER.exception("Could not enumerate profiles for scheduled backups")
+                active_profiles = []
+            active_set = set(active_profiles)
+            now = monotonic()
+            profile_retry_at = {
+                profile_id: retry_at
+                for profile_id, retry_at in profile_retry_at.items()
+                if retry_at > now
+            }
+            for profile_id in active_profiles:
+                if stop.is_set():
+                    break
+                try:
+                    if profile_id not in profile_retry_at:
+                        await asyncio.to_thread(_run_scheduled_profile_backup, profile_id)
+                except ProfileDeletedError:
+                    continue
+                except RecoveryHoldError:
+                    LOGGER.info(
+                        "Scheduled Bookward backup skipped for profile %s while recovery hold is active",
+                        profile_id,
+                    )
+                except Exception:
+                    profile_retry_at[profile_id] = monotonic() + PROFILE_BACKUP_FAILURE_RETRY_SECONDS
+                    LOGGER.exception("Scheduled Bookward backup failed for profile %s", profile_id)
+            try:
+                all_profiles = await asyncio.to_thread(profile_ids, False)
+            except Exception:
+                LOGGER.exception("Could not enumerate disabled profiles for backup pruning")
+                all_profiles = []
+            disabled_profiles = [
+                profile_id
+                for profile_id in all_profiles
+                if profile_id not in active_set
+            ]
+            interval = backup_interval_hours()
+            expire_before = (
+                _utc_now()
+                - timedelta(hours=interval * backup_retention_count())
+                if interval > 0
+                else None
+            )
+            for profile_id in disabled_profiles:
+                try:
+                    await asyncio.to_thread(
+                        _prune_disabled_profile_backups, profile_id, expire_before
+                    )
+                except ProfileDeletedError:
+                    continue
+                except Exception:
+                    LOGGER.exception(
+                        "Scheduled Bookward backup pruning failed for disabled profile %s",
+                        profile_id,
+                    )
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=BACKUP_POLL_SECONDS)
+            except TimeoutError:
+                pass
+    finally:
+        _ACTIVE_BACKUP_STOP.reset(stop_token)
