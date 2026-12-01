@@ -276,6 +276,11 @@ describe('WCAG 2.2 non-text and focus contrast across all 48 theme-mode pairs', 
 		}
 		expect(layoutCss).toContain('.input-ghost');
 		expect(layoutCss).toContain('.input:has(.input-ghost:focus)');
+		expect(layoutCss).toContain('.focus-ring:not(:disabled):focus-visible');
+		expect(layoutCss).toContain('.focus-ring-inset:not(:disabled):focus-visible');
+		expect(layoutCss).toContain('forced-color-adjust: none');
+		expect(layoutCss).toContain('inset 0 0 0 2px Highlight');
+		expect(layoutCss).toContain('inset 0 0 0 4px Canvas');
 		expect(layoutCss).not.toContain("a[href]");
 		expect(layoutCss).not.toContain('button:not(.input-ghost)');
 	});
@@ -366,7 +371,7 @@ describe('WCAG 2.2 non-text and focus contrast across all 48 theme-mode pairs', 
 	);
 
 	it.each(themeModePairs)(
-		'achieves >= 3:1 two-color focus contrast against surfaces and ThemePicker active swatches in $theme ($mode)',
+		'achieves >= 3:1 two-color focus contrast against surfaces, tonal cards, secondary chips, and ThemePicker active swatches in $theme ($mode)',
 		async ({ theme, mode }) => {
 			const vars = await loadThemeVars(theme, mode);
 			const focusInner = resolveColorExpr('var(--focus-ring-inner)', vars, mode);
@@ -379,11 +384,23 @@ describe('WCAG 2.2 non-text and focus contrast across all 48 theme-mode pairs', 
 				mode,
 			);
 			const activeSwatchFill = resolveColorExpr('var(--color-primary-500)', vars, mode);
+			const secondaryFilled = resolveColorExpr('var(--color-secondary-500)', vars, mode);
 
 			expect(contrastRatio(focusInner, focusOuter)).toBeGreaterThanOrEqual(3);
 			expect(contrastRatio(focusOuter, dialogSurface)).toBeGreaterThanOrEqual(3);
 			expect(contrastRatio(focusOuter, rootBg)).toBeGreaterThanOrEqual(3);
 			expect(contrastRatio(swatchFocusInner, activeSwatchFill)).toBeGreaterThanOrEqual(3);
+			expect(contrastRatio(focusInner, secondaryFilled)).toBeGreaterThanOrEqual(3);
+
+			for (const tonalToken of [
+				'var(--color-warning-50-950)',
+				'var(--color-error-50-950)',
+				'var(--color-success-50-950)',
+				'var(--color-secondary-50-950)',
+			] as const) {
+				const tonalBg = resolveColorExpr(tonalToken, vars, mode);
+				expect(contrastRatio(focusOuter, tonalBg)).toBeGreaterThanOrEqual(3);
+			}
 		},
 	);
 

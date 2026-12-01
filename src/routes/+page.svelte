@@ -1,7 +1,7 @@
 <script lang="ts">
   import { applyAction, deserialize, enhance, type SubmitFunction } from "$app/forms";
   import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
-  import { invalidateAll, pushState } from "$app/navigation";
+  import { goto, refreshAll } from "$app/navigation";
   import { page } from "$app/state";
   import { onMount, tick, untrack } from "svelte";
   import { flip } from "svelte/animate";
@@ -100,6 +100,7 @@
     formatReadingHistoryStatus,
     formatRecommendationStatus,
     formatUndoBannerStatus,
+    type EmptyDiscoverState,
   } from "#lib/live-status.js";
   import {
     applyRatingOverrides,
@@ -205,10 +206,21 @@
     commit?: () => void;
     rollback?: () => void;
   };
-  type OptimisticFactory = (formData: FormData) => OptimisticChange | void;
+  type OptimisticContext = {
+    action: URL;
+    submitter: HTMLElement | null;
+  };
+  type OptimisticFactory = (
+    formData: FormData,
+    context?: OptimisticContext,
+  ) => OptimisticChange | void;
 
   let { data, form } = $props();
   type PageBook = (typeof data.books)[number];
+  const restoreFenced = $derived(Boolean(data.restoreFenced));
+  const restoreFenceDetail = $derived(
+    typeof data.restoreFenceDetail === "string" ? data.restoreFenceDetail : "",
+  );
   type PageSource = (typeof data.sources)[number];
   type PageHistoryItem = (typeof data.history)[number];
   type PageProfile = typeof data.profile;
@@ -228,6 +240,7 @@
     catalogAuditPatch?: Partial<CatalogAuditStatus>;
   };
   type ActionResponseData = {
+    message?: string;
     delta?: ActionDeltaPayload;
     reloadWorkspace?: boolean;
   };
@@ -247,13 +260,18 @@
   let workspaceCatalogQuality = $state<CatalogQuality>(
     untrack(() => data.catalogQuality ?? EMPTY_CATALOG_QUALITY),
   );
+  let localScanningQueued = $state(false);
   const initialUrlState = untrack(() =>
     readUrlViewState(
       page.shallow?.url ?? page.url,
       data.digestReview.requested,
     ),
   );
-  let activeView = $state<View>(initialUrlState.view);
+  let activeView = $state<View>(
+    untrack(() => (data.restoreFenced ? "settings" : initialUrlState.view)),
+  );
+  let backupRecoverySection = $state<HTMLElement | null>(null);
+  let wasRestoreFenced = untrack(() => Boolean(data.restoreFenced));
   let markReadBook = $state<PageBook | null>(null);
   let markReadRating = $state<number | null>(0);
   let markReadHistorical = $state(false);
@@ -350,6 +368,7 @@
   let previousDataCatalogQuality: CatalogQuality | null | undefined = untrack(
     () => data.catalogQuality,
   );
+  let previousDataPreparation = untrack(() => data.preparation);
   let previousProfileId: string | undefined = untrack(
     () => data.user?.profile_id,
   );
@@ -689,6 +708,42 @@
     }
     return ordered;
   });
+  const discoverPreparation = $derived.by(() => {
+    const base = data.preparation ?? {
+      active: false,
+      scanning: false,
+      scoring: false,
+    };
+    const scanning = Boolean(base.scanning || localScanningQueued);
+    const scoring = Boolean(base.scoring || workspaceCatalogQuality.audit.active);
+    return {
+      active: Boolean(base.active || scanning || scoring),
+      scanning,
+      scoring,
+    };
+  });
+  const isPreparingDiscover = $derived(Boolean(discoverPreparation.active));
+  const isScoringOnlyDiscover = $derived(
+    Boolean(discoverPreparation.scoring) && !discoverPreparation.scanning,
+  );
+  const priorDecisionCount = $derived(
+    Math.max(
+      data.priorDecisionCount ?? 0,
+      shortlistTotalCount + unfilteredDecisionBooks.length,
+    ),
+  );
+  const hasPriorDiscoverActivity = $derived(
+    (workspaceReadCount ?? data.readCount ?? 0) > 0 || priorDecisionCount > 0,
+  );
+  const emptyDiscoverState = $derived<EmptyDiscoverState>(
+    isPreparingDiscover
+      ? isScoringOnlyDiscover
+        ? "preparing_score"
+        : "preparing_scan"
+      : hasPriorDiscoverActivity
+        ? "caught_up"
+        : "cold_start",
+  );
   const decisionBooks = $derived.by(() => {
     if (!isQueriedDecisionMode) return unfilteredDecisionBooks;
     const matchesDecisionTab = (book: PageBook) =>
@@ -869,7 +924,7 @@
     return () => controller.abort();
   });
   $effect(() => {
-    if (activeView !== "settings" || data.catalogQuality) return;
+    if (activeView !== "settings" || data.catalogQuality || restoreFenced) return;
     const controller = new AbortController();
     void fetch("/api/candidates/quality", { headers: profileHeaders, signal: controller.signal })
       .then(async (response) => {
@@ -915,7 +970,7 @@
   );
   $effect(() => {
     if (typeof window === "undefined") return;
-    if (!shouldPollCatalogAudit(activeView, catalogAudit)) return;
+    if (restoreFenced || !shouldPollCatalogAudit(activeView, catalogAudit)) return;
     const expectedProfileId = data.user?.profile_id ?? "";
     let cancelled = false;
     let pollInFlight = false;
@@ -937,7 +992,7 @@
         const completed = didCatalogAuditComplete(true, nextQuality.audit);
         workspaceCatalogQuality = nextQuality;
         if (completed) {
-          await invalidateAll();
+          await refreshAll();
           if (hasActiveDiscoverFilter) reloadFilteredDiscover();
           if (isQueriedDecisionMode) reloadQueriedDecisions();
         }
@@ -952,6 +1007,24 @@
       controller.abort();
       window.clearInterval(timer);
     };
+  });
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    if (
+      activeView !== "discover" ||
+      discoverViewVisibleBooks.length > 0 ||
+      !discoverPreparation.active
+    ) {
+      return;
+    }
+    if (untrack(() => localScanningQueued)) {
+      localScanningQueued = false;
+      void refreshAll();
+    }
+    const timer = window.setInterval(() => {
+      void refreshAll();
+    }, 4000);
+    return () => window.clearInterval(timer);
   });
   const filteredLlmProviders = $derived.by(() => {
     const q = llmProviderSearch.trim().toLowerCase();
@@ -1347,7 +1420,7 @@
     getDigestReviewRequested: () => data.digestReview.requested,
     getCurrentLocationUrl: () =>
       typeof window !== "undefined" ? new URL(window.location.href) : null,
-    pushUrl: (nextUrl) => pushState(nextUrl, {}),
+    pushUrl: (nextUrl) => void goto(nextUrl, { shallow: true }),
     scrollToTop: () => {
       if (typeof window !== "undefined") {
         window.scrollTo(0, 0);
@@ -1372,6 +1445,10 @@
     },
   });
   function syncFromUrl(url: Parameters<typeof readUrlViewState>[0]) {
+    if (restoreFenced) {
+      activeView = "settings";
+      return;
+    }
     urlNavigation.syncFromUrl(url);
   }
   function selectDecisionFilter(nextFilter: DecisionFilter) {
@@ -1440,6 +1517,10 @@
       : date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
   }
   function go(view: View, nextDecisionFilter?: DecisionFilter) {
+    if (restoreFenced && view !== "settings") {
+      activeView = "settings";
+      return;
+    }
     urlNavigation.go(view, nextDecisionFilter);
   }
   function onHomeClick(event: MouseEvent) {
@@ -1454,12 +1535,30 @@
       return;
     }
     event.preventDefault();
+    if (restoreFenced) {
+      activeView = "settings";
+      backupRecoverySection?.focus();
+      return;
+    }
     urlNavigation.goHome();
   }
   async function goToLibrarrSettings() {
     go("settings");
     await tick();
     const section = document.getElementById("librarr-settings");
+    if (!section) return;
+    section.scrollIntoView({
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        ? "auto"
+        : "smooth",
+      block: "start",
+    });
+    section.focus({ preventScroll: true });
+  }
+  async function goToCsvImportSettings() {
+    go("settings");
+    await tick();
+    const section = document.getElementById("csv-import-settings");
     if (!section) return;
     section.scrollIntoView({
       behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
@@ -1995,8 +2094,19 @@
       onSuccess: ({ key: actionKey, data: responseData, reloadedWorkspace }) => {
         if (!reloadedWorkspace) {
           applyActionDelta(responseData?.delta);
-        } else if (responseData?.delta?.catalogQuality) {
-          workspaceCatalogQuality = responseData.delta.catalogQuality;
+          if (
+            actionKey === "source" ||
+            actionKey.startsWith("refresh-source-") ||
+            (typeof responseData?.message === "string" &&
+              /\b(?:scan|refresh)\b.*\bqueued\b/i.test(responseData.message))
+          ) {
+            localScanningQueued = true;
+          }
+        } else {
+          localScanningQueued = false;
+          if (responseData?.delta?.catalogQuality) {
+            workspaceCatalogQuality = responseData.delta.catalogQuality;
+          }
         }
         if (actionKey === "llm-rerank") {
           llmEnabledOverride = null;
@@ -2110,6 +2220,12 @@
       announceError: announceActionError,
       onSuccess: (responseData) => {
         applyActionDelta(responseData?.delta);
+        if (
+          typeof responseData?.message === "string" &&
+          /\bscan\b.*\bqueued\b/i.test(responseData.message)
+        ) {
+          localScanningQueued = true;
+        }
       },
     });
   }
@@ -2377,7 +2493,43 @@
     };
   }
 
-  function optimisticLibrarr(formData: FormData) {
+  const DEFAULT_EMBEDDING_MODELS: Record<string, string> = {
+    local: "hashing-768",
+    fastembed: "BAAI/bge-small-en-v1.5",
+    ollama: "qwen3-embedding:0.6b",
+    "openai-compatible": "",
+  };
+
+  function handleEmbeddingBackendChange(event: Event) {
+    const nextBackend = (event.currentTarget as HTMLSelectElement).value;
+    if (nextBackend === workspaceProfile.embedding_backend) {
+      embeddingBackendOverride = null;
+      embeddingModelOverride = null;
+      return;
+    }
+    embeddingBackendOverride = nextBackend;
+    embeddingModelOverride = DEFAULT_EMBEDDING_MODELS[nextBackend] ?? "";
+  }
+
+  function optimisticLibrarr(formData: FormData, context?: OptimisticContext) {
+    const isDisconnect =
+      context?.action.search.includes("/disconnectLibrar") ||
+      context?.submitter?.getAttribute("formaction")?.includes("disconnectLibrar");
+    if (isDisconnect) {
+      librarrUrlOverride = "";
+      librarrConnectedOverride = false;
+      return {
+        commit: () => {
+          if (librarrUrlOverride === "") librarrUrlOverride = null;
+          librarrConnectedOverride = null;
+        },
+        rollback: () => {
+          librarrUrlOverride = null;
+          librarrConnectedOverride = null;
+          librarrMediaTypeOverride = null;
+        },
+      };
+    }
     const nextUrl = String(formData.get("url") ?? "").trim();
     const nextMediaType = String(formData.get("mediaType")) as MediaType;
     librarrUrlOverride = nextUrl;
@@ -2821,7 +2973,7 @@
       const url = new URL(window.location.href);
       url.searchParams.delete("digest");
       url.searchParams.delete("digest_period");
-      pushState(url, {});
+      void goto(url, { shallow: true });
     }
   }
 
@@ -3027,6 +3179,7 @@
     const nextProfileId = data.user?.profile_id;
     if (previousProfileId === nextProfileId) return;
     previousProfileId = nextProfileId;
+    localScanningQueued = false;
     resetClientPagination();
     resetReadingHistory();
   });
@@ -3161,6 +3314,13 @@
     if (previousDataCatalogQuality === nextCatalogQuality) return;
     previousDataCatalogQuality = nextCatalogQuality;
     workspaceCatalogQuality = nextCatalogQuality ?? EMPTY_CATALOG_QUALITY;
+  });
+
+  $effect(() => {
+    const nextPreparation = data.preparation;
+    if (previousDataPreparation === nextPreparation) return;
+    previousDataPreparation = nextPreparation;
+    localScanningQueued = false;
   });
 
   $effect(() => {
@@ -3477,7 +3637,32 @@
     }
   }
 
+  $effect(() => {
+    if (restoreFenced) {
+      if (activeView !== "settings") {
+        activeView = "settings";
+      }
+      const entering = !wasRestoreFenced;
+      wasRestoreFenced = true;
+      void tick().then(() => {
+        if (
+          entering ||
+          (typeof document !== "undefined" &&
+            document.activeElement === document.body)
+        ) {
+          backupRecoverySection?.focus();
+        }
+      });
+    } else if (wasRestoreFenced) {
+      wasRestoreFenced = false;
+      urlNavigation.syncFromUrl(page.shallow?.url ?? page.url);
+    }
+  });
+
   onMount(() => {
+    if (restoreFenced) {
+      backupRecoverySection?.focus();
+    }
     const onPopState = () => {
       syncFromUrl(new URL(window.location.href));
     };
@@ -3652,8 +3837,9 @@
         {#each navItems as item}{@const Icon = item.icon}<button
             type="button"
             data-active={activeView === item.id ? "true" : "false"}
-            class={`primary-nav-btn btn btn-sm btn-reflow relative min-h-11 ${activeView === item.id ? "font-semibold preset-filled-primary-500" : "font-normal preset-tonal-surface text-surface-700-300"}`}
+            class={`primary-nav-btn btn btn-sm btn-reflow relative min-h-11 disabled:pointer-events-none disabled:opacity-45 ${activeView === item.id ? "font-semibold preset-filled-primary-500" : "font-normal preset-tonal-surface text-surface-700-300"}`}
             aria-current={activeView === item.id ? "page" : undefined}
+            disabled={restoreFenced && item.id !== "settings"}
             onclick={() => go(item.id)}
             ><Icon size={16} strokeWidth={activeView === item.id ? 2.2 : 1.8} aria-hidden="true" /><span>{item.label}</span>{#if item.id === "saved"}<span class="badge badge-sm preset-tonal-secondary">{shortlistTotalCount}</span>{/if}{#if activeView === item.id}<span
                 in:scale={{ duration: motionDuration(150) }}
@@ -3664,7 +3850,7 @@
       >{/each}
       </nav>
       <div class="ml-auto flex shrink-0 items-center gap-2">
-        {#if activeView === "discover" || activeView === "saved" || activeView === "sources"}<form
+        {#if !restoreFenced && (activeView === "discover" || activeView === "saved" || activeView === "sources")}<form
             method="POST"
             action="?/runSync"
             use:enhance={setPending("sync")}
@@ -3879,6 +4065,7 @@
           discoverHasMore: effectiveDiscoverHasMore,
           loading: viewInitialLoading,
           hasError: Boolean(viewFilterError),
+          emptyDiscoverState,
         })}
         {@const hasActiveReadingFilter = Boolean(decisionsSearch.trim() || readingHistoryRatingFilter !== "all" || readingHistorySourceFilter !== "all")}
         {@const readingHistoryStatusMessage = formatReadingHistoryStatus({
@@ -4079,7 +4266,7 @@
                     {#if showSynopsisToggle}
                       <button
                         type="button"
-                        class="inline-flex min-h-8 items-center text-sm font-medium text-secondary-700-300 underline decoration-secondary-500/60 underline-offset-4 hover:text-secondary-900-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-secondary-500"
+                        class="focus-ring inline-flex min-h-8 items-center text-sm font-medium text-secondary-700-300 underline decoration-secondary-500/60 underline-offset-4 hover:text-secondary-900-100"
                         aria-expanded={synopsisExpanded}
                         aria-controls={`book-synopsis-${book.id}`}
                         onclick={() => toggleSynopsis(book.id)}
@@ -4245,18 +4432,49 @@
                 <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => (view === "decisions" ? reloadQueriedDecisions() : reloadFilteredDiscover())}><RefreshCw size={14} /> Try again</button>
               </div>
             {:else}<div in:scale={{ duration: motionDuration(260) }} class="card col-span-full flex min-h-72 flex-col items-center justify-center gap-4 border-dashed preset-tonal-surface p-8 text-center">
-                <span class="grid size-14 place-items-center rounded-full preset-tonal-primary"><BookOpen size={24} /></span>
+                <span class="grid size-14 place-items-center rounded-full preset-tonal-primary">
+                  {#if view === "discover" && !viewHasFilter && !digestRequested && !digestVisible && isPreparingDiscover}
+                    <RefreshCw size={24} class="animate-spin" />
+                  {:else}
+                    <BookOpen size={24} />
+                  {/if}
+                </span>
                 <div>
-                  <h2 class="text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" ? "No past decisions" : digestRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : "You are all caught up"}</h2>
-                  <p class="mt-1 max-w-sm text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : viewHasFilter ? "Change the search or genre filter to see more books." : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" ? "Books you pass on or set aside for later will appear here." : digestRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : "Refresh your sources or check back when your next set of books is ready."}</p>
+                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" ? "No past decisions" : digestRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : emptyDiscoverState === "preparing_score" ? "Preparing recommendations" : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Scanning your feeds" : "Scanning starter feeds") : emptyDiscoverState === "cold_start" ? "Set up your recommendations" : "You are all caught up"}</h2>
+                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : viewHasFilter ? "Change the search or genre filter to see more books." : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" ? "Books you pass on or set aside for later will appear here." : digestRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a Goodreads or StoryGraph CSV or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a Goodreads or StoryGraph CSV export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
                 </div>
                 {#if view === "saved" && shortlistTotalCount === 0}<button in:fly={{ y: 8, duration: motionDuration(220) }} type="button" class="btn btn-reflow preset-filled-primary-500" onclick={() => go("discover")}>Browse recommendations <ArrowRight size={16} /></button>{/if}
-                {#if view === "discover" && !viewHasFilter && !digestVisible && !effectiveDiscoverHasMore && !discoverLoadError}<form method="POST" action="?/runSync" use:enhance={setPending("sync")}>
-                  <ProfileField profileId={data.user?.profile_id} />
-                  <button type="submit" class="btn btn-reflow preset-filled-primary-500" disabled={isPending("sync")} aria-busy={isPending("sync")}>
-                    {#if isPending("sync")}<RefreshCw size={15} class="animate-spin" />{:else}<RefreshCw size={15} />{/if} Refresh recommendations
-                  </button>
-                </form>{/if}
+                {#if view === "discover" && !viewHasFilter && !digestVisible && !effectiveDiscoverHasMore && !discoverLoadError}
+                  {#if !hasPriorDiscoverActivity}
+                    <div class="flex min-w-0 max-w-full flex-wrap items-center justify-center gap-3">
+                      <button type="button" class="btn btn-reflow min-h-11 preset-filled-primary-500" onclick={goToCsvImportSettings}>
+                        <Upload size={15} /> Import reading history
+                      </button>
+                      <button type="button" class="btn btn-reflow min-h-11 preset-tonal-surface" onclick={() => go("sources")}>
+                        <Compass size={15} /> Manage sources
+                      </button>
+                      {#if !isPreparingDiscover}
+                        <form method="POST" action="?/runSync" use:enhance={setPending("sync")}>
+                          <ProfileField profileId={data.user?.profile_id} />
+                          <button type="submit" class="btn btn-reflow min-h-11 preset-tonal-surface" disabled={isPending("sync")} aria-busy={isPending("sync")}>
+                            {#if isPending("sync")}<RefreshCw size={15} class="animate-spin" />{:else}<RefreshCw size={15} />{/if} Scan feeds
+                          </button>
+                        </form>
+                      {/if}
+                    </div>
+                  {:else if isPreparingDiscover}
+                    <button type="button" class="btn btn-reflow min-h-11 preset-tonal-surface" onclick={() => go("sources")}>
+                      <Compass size={15} /> View sources
+                    </button>
+                  {:else}
+                    <form method="POST" action="?/runSync" use:enhance={setPending("sync")}>
+                      <ProfileField profileId={data.user?.profile_id} />
+                      <button type="submit" class="btn btn-reflow preset-filled-primary-500" disabled={isPending("sync")} aria-busy={isPending("sync")}>
+                        {#if isPending("sync")}<RefreshCw size={15} class="animate-spin" />{:else}<RefreshCw size={15} />{/if} Refresh recommendations
+                      </button>
+                    </form>
+                  {/if}
+                {/if}
               </div>{/if}{/each}
           {#if viewHasMoreDiscoverBooks}
             <DiscoverLoadMoreFooter
@@ -4283,6 +4501,7 @@
             {#if readingHistoryState === "ready"}
               <div class="mb-5 grid gap-3 sm:grid-cols-3" role="group" aria-label="Filter and sort read books">
                 <LabeledSelect
+                  id="reading-history-rating-filter"
                   class="block text-sm font-medium text-surface-800-200"
                   selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
                   label="Rating"
@@ -5190,13 +5409,21 @@
               </h1>
             </section>
             <section class="grid min-w-0 gap-5 lg:grid-cols-2">
-              <section class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2">
+              <section
+                id="backup-recovery"
+                bind:this={backupRecoverySection}
+                tabindex="-1"
+                class={`card preset-tonal-surface p-5 sm:p-6 lg:col-span-2 ${restoreFenced ? "border border-warning-500/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-warning-500" : ""}`}
+              >
                 {#if workspaceBackupStatus}
                 <div class="mb-5 flex items-start gap-3">
                   <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"><Database size={19} /></span>
                   <div class="min-w-0 flex-1">
                     <div class="flex flex-wrap items-center gap-3">
                       <h2 class="text-lg font-semibold text-surface-950-50">Backup &amp; recovery</h2>
+                      {#if restoreFenced}
+                        <span class="badge preset-tonal-warning">Recovery mode</span>
+                      {/if}
                       <span class={`badge ${workspaceBackupStatus.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
                         {workspaceBackupStatus.enabled ? `Every ${workspaceBackupStatus.interval_hours} hours` : "Scheduled backups off"}
                       </span>
@@ -5208,12 +5435,22 @@
                   </div>
                 </div>
 
+                {#if restoreFenced && restoreFenceDetail}
+                  <div class="mb-4 flex items-start gap-3 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm" role="alert">
+                    <TriangleAlert size={18} class="mt-0.5 shrink-0" />
+                    <div class="min-w-0 flex-1">
+                      <p class="font-semibold">Database recovery mode</p>
+                      <p class="mt-1 leading-6">{restoreFenceDetail}</p>
+                    </div>
+                  </div>
+                {/if}
+
                 <StatusRegion
                   message={workspaceBackupStatus.last_error ?? ""}
                   immediate
                   paused={activeView !== "settings"}
                 />
-                {#if workspaceBackupStatus.last_error}
+                {#if workspaceBackupStatus.last_error && (!restoreFenced || workspaceBackupStatus.last_error !== restoreFenceDetail)}
                   <p class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm">{workspaceBackupStatus.last_error}</p>
                 {/if}
 
@@ -5285,7 +5522,7 @@
                     <form method="POST" action="?/setEvidenceRotation" use:enhance={setPending("toggle-evidence-rotation")}>
                       <ProfileField profileId={data.user?.profile_id} />
                       <input type="hidden" name="enabled" value={workspaceBackupStatus.evidence_rotation_enabled ? "0" : "1"} />
-                      <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={isPending("toggle-evidence-rotation")} aria-busy={isPending("toggle-evidence-rotation")}>
+                      <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={restoreFenced || isPending("toggle-evidence-rotation")} aria-busy={isPending("toggle-evidence-rotation")}>
                         {workspaceBackupStatus.evidence_rotation_enabled ? "Pause evidence rotation" : "Enable evidence rotation"}
                       </button>
                     </form>
@@ -5306,14 +5543,14 @@
                     <div class="grid min-w-0 gap-2">
                       <form method="POST" action="?/compactStorage" use:enhance={setPending("compact-storage")}>
                         <ProfileField profileId={data.user?.profile_id} />
-                        <button class="btn btn-reflow min-h-11 w-full preset-tonal-primary" type="submit" disabled={isPending("compact-storage")} aria-busy={isPending("compact-storage")}>
+                        <button class="btn btn-reflow min-h-11 w-full preset-tonal-primary" type="submit" disabled={restoreFenced || isPending("compact-storage")} aria-busy={isPending("compact-storage")}>
                           <RefreshCw size={16} class={isPending("compact-storage") ? "animate-spin" : ""} /> Compact storage
                         </button>
                       </form>
                       <form method="POST" action="?/setStorageRetention" use:enhance={setPending("toggle-retention")}>
                         <ProfileField profileId={data.user?.profile_id} />
                         <input type="hidden" name="enabled" value={workspaceBackupStatus.retention_enabled ? "0" : "1"} />
-                        <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={isPending("toggle-retention")} aria-busy={isPending("toggle-retention")}>
+                        <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={restoreFenced || isPending("toggle-retention")} aria-busy={isPending("toggle-retention")}>
                           {workspaceBackupStatus.retention_enabled ? "Pause automatic retention" : "Enable automatic retention"}
                         </button>
                       </form>
@@ -5325,7 +5562,7 @@
                   <div class="min-w-0">
                     <form method="POST" action="?/createBackup" use:enhance={setPending("create-backup")}>
                       <ProfileField profileId={data.user?.profile_id} />
-                      <button class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500" type="submit" disabled={isPending("create-backup")} aria-busy={isPending("create-backup")}>
+                      <button class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500" type="submit" disabled={restoreFenced || isPending("create-backup")} aria-busy={isPending("create-backup")}>
                         {#if isPending("create-backup")}<RefreshCw size={16} class="animate-spin" />{:else}<Check size={16} />{/if} Create backup now
                       </button>
                     </form>
@@ -5345,7 +5582,7 @@
 
                   <div class="min-w-0 border border-surface-300-700/50 p-4">
                     <h3 class="font-semibold text-surface-950-50">Restore a backup</h3>
-                    <p class="mt-1 text-sm leading-6 text-surface-700-300">Restoring replaces the current database. Bookward first creates a safety backup of the current state.</p>
+                    <p class="mt-1 text-sm leading-6 text-surface-700-300">{restoreFenced ? "Choose a valid snapshot below to replace the interrupted database and restore full library access." : "Restoring replaces the current database. Bookward first creates a safety backup of the current state."}</p>
                     {#if workspaceBackupStatus.backups.length}
                       <form class="mt-4 space-y-3" method="POST" action="?/restoreBackup" use:enhance={setPending("restore-backup")}>
                         <ProfileField profileId={data.user?.profile_id} />
@@ -5359,6 +5596,8 @@
                           {#if isPending("restore-backup")}<RefreshCw size={16} class="animate-spin" />{:else}<RefreshCw size={16} />{/if} Restore selected backup
                         </button>
                       </form>
+                    {:else if restoreFenced}
+                      <p class="mt-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">No valid backup snapshots are available after the interrupted restore. Ask the host operator to clear the restore journal using the recovery CLI.</p>
                     {:else}
                       <p class="mt-4 text-sm text-surface-600-400">Create a backup before using restore.</p>
                     {/if}
@@ -5370,6 +5609,12 @@
                   <p class="mt-2 text-sm text-surface-700-300">Loading backup status…</p>
                 {/if}
               </section>
+              <div
+                class={`grid min-w-0 gap-5 lg:col-span-2 lg:grid-cols-2 ${restoreFenced ? "pointer-events-none opacity-50 select-none" : ""}`}
+                inert={restoreFenced || undefined}
+                aria-disabled={restoreFenced ? "true" : undefined}
+                data-recovery-locked={restoreFenced ? "true" : undefined}
+              >
               <form
                 in:fly={{
                   y: 12,
@@ -5444,12 +5689,14 @@
                 {/if}
               </form>
               <form
+                id="csv-import-settings"
+                tabindex="-1"
                 in:fly={{
                   y: 12,
                   duration: motionDuration(300),
                   delay: motionDelay(1),
                 }}
-                class="card preset-tonal-surface p-5 sm:p-6"
+                class="card scroll-mt-4 preset-tonal-surface p-5 sm:p-6"
                 method="POST"
                 action="?/importCsv"
                 enctype="multipart/form-data"
@@ -5577,6 +5824,15 @@
                       class="animate-spin"
                     />{:else}<Library size={16} />{/if} Save Librarr connection</button
                 >
+                {#if librarrConnected}
+                  <button
+                    class="btn btn-reflow mt-2 min-h-10 w-full preset-tonal-surface"
+                    type="submit"
+                    formaction="?/disconnectLibrar"
+                    formnovalidate
+                    disabled={isPending("librarr")}
+                  >Disconnect Librarr</button>
+                {/if}
               </form>
               <section
                 in:fly={{
@@ -5611,7 +5867,10 @@
                 >
                   <ProfileField profileId={data.user?.profile_id} />
                   <label class="block text-sm font-medium text-surface-800-200"
-                    >Provider<select class="select mt-2" name="backend"
+                    >Provider<select
+                      class="select mt-2"
+                      name="backend"
+                      onchange={handleEmbeddingBackendChange}
                       ><option
                         value="local"
                         selected={embeddingBackend === "local"}
@@ -5635,6 +5894,10 @@
                       class="input mt-2"
                       name="model"
                       value={embeddingModel}
+                      oninput={(event) =>
+                        (embeddingModelOverride = (
+                          event.currentTarget as HTMLInputElement
+                        ).value)}
                       placeholder="qwen3-embedding:0.6b"
                       required
                     /></label
@@ -5652,10 +5915,16 @@
                       name="apiKey"
                       type="password"
                       placeholder={workspaceProfile.embedding_api_key_set
-                        ? "Already configured"
+                        ? "Already configured · leave blank to keep"
                         : "Optional"}
                     /></label
-                  ><button
+                  >{#if workspaceProfile.embedding_api_key_set}
+                    <label
+                      class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"
+                      ><input class="checkbox size-6 shrink-0" type="checkbox" name="clearApiKey" />
+                      Clear saved embedding API key</label
+                    >
+                  {/if}<button
                     class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
                     type="submit"
                     disabled={isPending("embeddings")}
@@ -6458,7 +6727,7 @@
                     ><BookOpen size={19} /></span
                   >
                   <h2 class="text-reflow flex-1 text-lg font-semibold text-surface-950-50">Recent reads</h2>
-                  <button type="button" class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary" onclick={() => go("decisions", "read")}>View full history <ArrowRight size={14} /></button>
+                  <button id="recent-reads-view-history" type="button" class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary" onclick={() => go("decisions", "read")}>View full history <ArrowRight size={14} /></button>
                 </div>
                 {#if recentReads.length}<div
                     class="grid min-w-0 gap-2 sm:grid-cols-2 lg:grid-cols-3"
@@ -6505,6 +6774,7 @@
                     recommendations.
                   </p>{/if}
               </section>
+              </div>
             </section>
           </div>
         {/if}
@@ -6518,8 +6788,9 @@
   >
     {#each navItems as item}{@const Icon = item.icon}<button
         type="button"
-        class={`relative flex min-h-16 flex-1 flex-col items-center justify-center gap-1 px-1 py-1.5 text-xs sm:px-1.5 ${activeView === item.id ? "font-semibold text-primary-600-400" : "font-normal text-surface-700-300"}`}
+        class={`relative flex min-h-16 flex-1 flex-col items-center justify-center gap-1 px-1 py-1.5 text-xs disabled:pointer-events-none disabled:opacity-45 sm:px-1.5 ${activeView === item.id ? "font-semibold text-primary-600-400" : "font-normal text-surface-700-300"}`}
         aria-current={activeView === item.id ? "page" : undefined}
+        disabled={restoreFenced && item.id !== "settings"}
         onclick={() => go(item.id)}
         ><Icon
           size={19}

@@ -169,6 +169,75 @@ describe('rovingFocus action', () => {
 		handle.destroy();
 		expect(listenerCount('keydown')).toBe(0);
 		expect(listenerCount('focusin')).toBe(0);
+		expect(listenerCount('focusout')).toBe(0);
+	});
+
+	it('restores tabindex=0 to selectedIndex or 0 on focusout when focus leaves the container, without resetting on OS window blur', () => {
+		let docHasFocus = true;
+		const radios = Array.from({ length: 5 }, (_, idx) => createFakeRadio(idx === 3));
+		const container = createFakeContainer(radios);
+		(container.node as unknown as { ownerDocument: { hasFocus: () => boolean } }).ownerDocument = {
+			hasFocus: () => docHasFocus,
+		};
+		const onActiveIndexChange = vi.fn();
+
+		const handle = rovingFocus(container.node, {
+			columns: 1,
+			selectedIndex: 3,
+			onActiveIndexChange,
+		});
+
+		// Arrow preview moves focus from index 3 (checked) to index 1 (unchecked)
+		container.dispatch('keydown', {
+			key: 'ArrowLeft',
+			target: radios[3],
+			preventDefault: vi.fn(),
+		});
+		container.dispatch('keydown', {
+			key: 'ArrowLeft',
+			target: radios[2],
+			preventDefault: vi.fn(),
+		});
+		expect(radios.map((r) => r.getAttribute('tabindex'))).toEqual(['-1', '0', '-1', '-1', '-1']);
+
+		// Moving focus between radios inside the container keeps activeIndex on the target radio
+		container.dispatch('focusout', { target: radios[2], relatedTarget: radios[1] });
+		expect(radios[1].getAttribute('tabindex')).toBe('0');
+
+		// OS window blur (relatedTarget === null while document lacks focus) preserves roving stop
+		docHasFocus = false;
+		container.dispatch('focusout', { target: radios[1], relatedTarget: null });
+		expect(radios.map((r) => r.getAttribute('tabindex'))).toEqual(['-1', '0', '-1', '-1', '-1']);
+
+		// Tabbing out to an external element restores tabindex=0 to selectedIndex (3)
+		docHasFocus = true;
+		const externalControl = {};
+		onActiveIndexChange.mockClear();
+		container.dispatch('focusout', { target: radios[1], relatedTarget: externalControl });
+		expect(radios.map((r) => r.getAttribute('tabindex'))).toEqual(['-1', '-1', '-1', '0', '-1']);
+		expect(onActiveIndexChange).toHaveBeenCalledWith(3);
+
+		// Unrated group (selectedIndex = -1) restores tabindex=0 to index 0 on focusout
+		for (const radio of radios) radio.setAttribute('aria-checked', 'false');
+		handle.update({
+			columns: 1,
+			selectedIndex: -1,
+			onActiveIndexChange,
+		});
+		container.dispatch('keydown', {
+			key: 'ArrowRight',
+			target: radios[0],
+			preventDefault: vi.fn(),
+		});
+		expect(radios.map((r) => r.getAttribute('tabindex'))).toEqual(['-1', '0', '-1', '-1', '-1']);
+
+		onActiveIndexChange.mockClear();
+		container.dispatch('focusout', { target: radios[1], relatedTarget: null });
+		expect(radios.map((r) => r.getAttribute('tabindex'))).toEqual(['0', '-1', '-1', '-1', '-1']);
+		expect(onActiveIndexChange).toHaveBeenCalledWith(0);
+
+		handle.destroy();
+		expect(container.listenerCount('focusout')).toBe(0);
 	});
 
 	it('clears optional ratings on Backspace and Delete while keeping one focusable stop', () => {

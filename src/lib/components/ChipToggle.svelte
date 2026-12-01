@@ -15,7 +15,7 @@
 		ariaLabel,
 		activeClass = 'preset-filled-secondary-500',
 		inactiveClass = 'preset-tonal-secondary',
-		focusClass = '',
+		focusClass = 'focus-ring',
 		class: className = 'badge badge-sm min-h-8 min-w-8 px-2.5',
 		disabled = false,
 		onToggle,
