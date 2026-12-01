@@ -1,7 +1,7 @@
 import asyncio
 import json
 import socket
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -218,7 +218,7 @@ def test_source_scheduler_detects_due_permanent_feeds(database):
 
 
 def test_source_scheduler_ignores_association_provider_records(database):
-    stale = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+    stale = (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
     with transaction() as con:
         con.execute("UPDATE sources SET enabled=0")
         cursor = con.execute(
@@ -1657,7 +1657,7 @@ def test_failed_permanent_source_retries_after_error_retry_floor(database, monke
     assert source["last_attempted_at"] != good_scan_at
     assert source_sync_is_due() is False
 
-    retry_at = datetime.now(timezone.utc) - timedelta(
+    retry_at = datetime.now(UTC) - timedelta(
         seconds=SOURCE_SYNC_ERROR_RETRY_SECONDS + 1
     )
     with transaction() as con:
@@ -1669,7 +1669,7 @@ def test_failed_permanent_source_retries_after_error_retry_floor(database, monke
 
 
 def test_scheduled_sync_retries_only_failed_sources_and_stops_after_all_fail(database, monkeypatch):
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     retry_at = now - timedelta(seconds=SOURCE_SYNC_ERROR_RETRY_SECONDS + 1)
     with transaction() as con:
         con.execute("UPDATE sources SET enabled=0")
@@ -2016,7 +2016,7 @@ def test_goodreads_rss_scheduler_retries_failed_daily_job_with_a_cap(database):
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=1",
             ("https://www.goodreads.com/review/list_rss/test",),
         )
-    now = datetime.now(timezone.utc).replace(hour=3, minute=0, second=0, microsecond=0)
+    now = datetime.now(UTC).replace(hour=3, minute=0, second=0, microsecond=0)
     job_id = queue_goodreads_rss_if_due(now)
     assert job_id
     with transaction() as con:
@@ -4477,7 +4477,7 @@ def test_digest_settings_are_safe_and_bulk_feedback_is_idempotent(database):
 
 
 def test_digest_scheduler_window_and_preview(database):
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
 
     values = {
         "digest_enabled": "1",
@@ -4490,7 +4490,7 @@ def test_digest_scheduler_window_and_preview(database):
         "digest_only_new": "1",
         "digest_last_period": "",
     }
-    monday = datetime(2026, 9, 21, 10, 0, tzinfo=timezone.utc)
+    monday = datetime(2026, 9, 21, 10, 0, tzinfo=UTC)
     assert digest_is_due(values, monday)
     values["digest_last_period"] = "2026-W39"
     assert not digest_is_due(values, monday)
@@ -4646,10 +4646,10 @@ def test_digest_rejects_unknown_channels():
 
 
 def test_failed_digest_delivery_has_scheduler_backoff(database):
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
     from afterword_engine.digest import period_key
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     values = {
         "digest_enabled": "1",
         "digest_channels": "discord",
@@ -4732,10 +4732,10 @@ def test_retry_of_corrupt_delivery_is_recorded_as_a_failure(database):
 
 def _seed_demo_derived_artifacts_for_test():
     """Populate scoring batches, serving snapshots, outcomes, and stale read status from demo reads."""
-    from datetime import datetime, timedelta, timezone
+    from datetime import UTC, datetime, timedelta
     from afterword_engine.learning import attribute_read_outcomes
 
-    past_ts = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    past_ts = (datetime.now(UTC) - timedelta(days=2)).isoformat()
     with transaction() as con:
         web_source_id = con.execute(
             "SELECT id FROM sources WHERE is_default=0 AND enabled=1 LIMIT 1"
@@ -5181,11 +5181,11 @@ def test_migration_31_keeps_demo_only_reads_when_builtin_enabled(tmp_path, monke
 
 def _seed_shared_run_with_demo_and_real_data():
     """Create a serving run shared by a demo read outcome, a real read outcome, and real feedback."""
-    from datetime import datetime, timedelta, timezone
+    from datetime import UTC, datetime, timedelta
     from afterword_engine.learning import attribute_read_outcomes
 
-    past_ts = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()
-    real_read_ts = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    past_ts = (datetime.now(UTC) - timedelta(days=3)).isoformat()
+    real_read_ts = (datetime.now(UTC) - timedelta(days=1)).isoformat()
 
     with transaction() as con:
         web_source_id = con.execute(
