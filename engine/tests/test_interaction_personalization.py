@@ -1222,3 +1222,113 @@ def test_five_thousand_events_equivalence_and_speedup():
     )
     assert actual_ranked == expected_ranked
     assert actual_diag == expected_diag
+
+
+def test_lending_flags_and_bisac_umbrellas_never_occupy_subject_slots_or_explanations():
+    noisy_item = {
+        "id": 901,
+        "title": "Archive Edition",
+        "author": "Ada Author",
+        "genres": [
+            "In library",
+            "Accessible book",
+            "Protected DAISY",
+            "Borrowable",
+            "Books to borrow",
+            "Internet Archive",
+            "Hardcover Fiction",
+            "FICTION / Science Fiction / Space Opera",
+            "Young Adult Fiction",
+            "Biography",
+            "First contact",
+            "Time travel",
+        ],
+    }
+    features = ip._book_features(noisy_item)
+    subject_features = {value for value in features if value.startswith("subject:")}
+    assert subject_features == {
+        "subject:science fiction",
+        "subject:space opera",
+        "subject:biography",
+        "subject:first contact",
+    }
+
+    events = []
+    for index in range(10):
+        events.append(
+            {
+                **interaction(index + 1, "save", f"Saved Author {index}"),
+                "genres": [
+                    "In library",
+                    "Accessible book",
+                    "Protected DAISY",
+                    "Space opera",
+                ],
+            }
+        )
+    for index in range(10):
+        events.append(
+            {
+                **interaction(index + 21, "reject", f"Rejected Author {index}"),
+                "genres": [
+                    "In library",
+                    "Accessible book",
+                    "Protected DAISY",
+                    "True crime",
+                ],
+            }
+        )
+
+    candidates = [
+        {
+            **candidate(910, "Unseen", 50.0),
+            "author": "Candidate One",
+            "genres": [
+                "In library",
+                "Accessible book",
+                "Protected DAISY",
+                "FICTION / Science Fiction / Space Opera",
+            ],
+        },
+        {
+            **candidate(911, "Unseen", 50.0),
+            "author": "Candidate Two",
+            "genres": [
+                "In library",
+                "Accessible book",
+                "Protected DAISY",
+                "NONFICTION / True Crime / General",
+            ],
+        },
+        {
+            **candidate(912, "Unseen", 50.0),
+            "author": "Candidate Three",
+            "genres": [
+                "In library",
+                "Accessible book",
+                "Protected DAISY",
+                "Hardcover Fiction",
+            ],
+        },
+    ]
+
+    ranked, diagnostics = personalize_recommendations(candidates, events, now=NOW)
+    by_id = {item["id"]: item for item in ranked}
+
+    assert diagnostics["applied"] is True
+    assert by_id[910]["score"] > 50.0
+    assert by_id[911]["score"] < 50.0
+    assert by_id[912]["score"] == 50.0
+    assert any("(subject Space Opera)" in line for line in by_id[910]["explanation"])
+    assert any("(subject True Crime)" in line for line in by_id[911]["explanation"])
+    for item in ranked:
+        joined = " ".join(item.get("explanation") or []).casefold()
+        for forbidden in (
+            "in library",
+            "accessible book",
+            "protected daisy",
+            "hardcover fiction",
+            "subject fiction",
+            "subject nonfiction",
+        ):
+            assert forbidden not in joined

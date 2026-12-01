@@ -61,7 +61,7 @@ Choose the feeds that shape your recommendations. A permanent source can refresh
 
 - Start with a zero-download local hashing embedder that works on CPU-only machines.
 - Switch to FastEmbed, Ollama, or an OpenAI-compatible remote embedding endpoint when you want to experiment.
-- Add permanent feeds or one-time imports from public, HTTPS-accessible pages.
+- Add permanent feeds or one-time imports from public, HTTPS-accessible pages, or batch-import and export custom feed subscriptions as OPML.
 - Set source refresh cadence to manual-only, every 6 hours, daily, or weekly.
 - Send weekly digests to Discord, SMTP email, or both, with minimum-score and “only new books” controls.
 
@@ -100,6 +100,7 @@ The v1 API supports recommendations and feedback, source listing and management,
 - `POST /api/v1/recommendations/{id}/feedback` — send `{"action":"save"}`, `reject`, `maybe_later`, or `restore`. Only `reject` is a negative learning signal; `maybe_later` is neutral.
 - `POST /api/v1/recommendations/{id}/undo` — send `{"decision_id":123}` from a recent feedback response to undo the latest choice.
 - `GET /api/v1/sources` — list configured sources.
+- `GET /api/v1/sources/opml` and `POST /api/v1/sources/opml` — export enabled custom feeds as OPML 2.0 XML or batch-import an OPML subscription file (up to 2 MB or 250 feeds).
 - `POST /api/v1/sync` — queue a source refresh and return a job ID.
 - `GET /api/v1/jobs/{id}` — check a background job.
 
