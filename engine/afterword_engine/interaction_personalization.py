@@ -14,7 +14,7 @@ import sqlite3
 import unicodedata
 from collections import defaultdict
 from collections.abc import Iterable
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from typing import Any
 
 import numpy as np
@@ -290,7 +290,7 @@ def _parse_datetime(value: object) -> datetime | None:
                     return None
     else:
         return None
-    return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).astimezone(timezone.utc)
+    return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
 
 
 _ELIGIBLE_EVENT_TYPES = frozenset(
@@ -751,8 +751,8 @@ def personalize_recommendations(
     and stable sorting keeps the champion's order when scores tie.
     """
 
-    current_time = now or datetime.now(timezone.utc)
-    current_time = current_time.replace(tzinfo=current_time.tzinfo or timezone.utc).astimezone(timezone.utc)
+    current_time = now or datetime.now(UTC)
+    current_time = current_time.replace(tzinfo=current_time.tzinfo or UTC).astimezone(UTC)
     observations = _latest_observations(
         events,
         now=current_time,

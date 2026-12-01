@@ -11,7 +11,7 @@ import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from .config import settings
 from .covers import (
     METADATA_NORMALIZATION_VERSION,
@@ -2042,7 +2042,7 @@ def _write_tombstone_marker(db_path: Path, **fields) -> None:
     payload = {
         **existing,
         "deleted_at": existing.get("deleted_at")
-        or datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        or datetime.now(UTC).isoformat(timespec="seconds"),
         "scrub_pending": existing.get("scrub_pending", True),
         **fields,
     }
@@ -2773,7 +2773,7 @@ def persist_metadata_field_provenance(
         sources = [{"provider": default_provider, "provider_id": default_provider_id}]
 
     payloads = provenance.get("source_payloads", []) if isinstance(provenance, dict) else []
-    now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    now = datetime.now(UTC).isoformat(timespec="microseconds")
     written = 0
     seen = set()
     for source in sources:
@@ -3858,13 +3858,16 @@ def erase_profile_database(
             _restrict_database_files()
 
 
-def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool]:
+def reset_profile_history(
+    profile_id: str | None = None,
+) -> dict[str, int | bool | str | None]:
     """Purge reading history, derived scores, and recommendation evidence while keeping Shortlists and backups."""
 
     from .decision_evidence import purge_recommendation_evidence
     from .llm_reranker import clear_llm_rerank_cache
 
     selected = profile_id if profile_id is not None else (current_profile_id() or "legacy")
+    score_job_id: str | None = None
     with profile_scope(selected):
         db_path = profile_database_path()
         lock = database_lock(db_path)
@@ -3923,6 +3926,21 @@ def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool
                 con.execute(
                     "UPDATE recommendation_evidence_budget SET used_bytes=0 WHERE id=1"
                 )
+                has_scorable_candidates = (
+                    con.execute(
+                        """
+                        SELECT 1
+                        FROM candidates c
+                        JOIN candidate_quality q ON q.candidate_id=c.id
+                        JOIN sources s ON s.id=c.source_id
+                        WHERE c.status='new'
+                          AND q.quality_status='accepted'
+                          AND s.enabled=1
+                        LIMIT 1
+                        """
+                    ).fetchone()
+                    is not None
+                )
                 next_epoch = max(recorded_restore_epoch(db_path), read_restore_epoch(con)) + 1
                 con.execute(
                     "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
@@ -3932,11 +3950,16 @@ def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool
                 )
             record_restore_epoch(next_epoch, db_path)
             _vacuum_and_checkpoint_unlocked(db_path)
+            if has_scorable_candidates:
+                from .jobs import enqueue_job
+
+                score_job_id = enqueue_job("score", dedupe=True)
             _restrict_database_files()
     clear_llm_rerank_cache(selected)
     return {
         "reset": True,
         "reads_removed": max(0, int(reads_removed)),
         "candidates_reset": max(0, int(candidates_reset)),
+        "score_job_id": score_job_id,
         **purged,
     }

@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import json
 import socket
 import sqlite3
@@ -236,7 +236,7 @@ def test_pinned_request_errors_report_hostname_and_preserve_last_scanned_at(data
     assert "nyt-inline-secret" not in str(nyt_exc.value)
 
     # Despite last_scanned_at being days old, scheduling uses last_attempted_at.
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     assert [s["id"] for s in source_sync_due_sources(now)] == []
     after_retry_floor = now + timedelta(seconds=SOURCE_SYNC_ERROR_RETRY_SECONDS + 5)
     assert [s["id"] for s in source_sync_due_sources(after_retry_floor)] == [source_id]
@@ -518,7 +518,7 @@ def test_update_source_edits_url_toggles_lifecycles_both_ways_and_rescans_one_ti
 def test_sparse_candidates_and_reads_hitting_transient_catalog_errors_retry_after_24_hours(
     database, status_code, payload
 ):
-    t0 = datetime(2026, 4, 15, 12, 0, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 4, 15, 12, 0, 0, tzinfo=UTC)
     with transaction() as con:
         con.execute("DELETE FROM candidates")
         con.execute("DELETE FROM reads")
@@ -574,7 +574,7 @@ def test_sparse_candidates_and_reads_hitting_transient_catalog_errors_retry_afte
 
     # Read metadata also treats 429 / quota-403 / 503 as transient (retries after 24h)
     asyncio.run(refresh_read_metadata())
-    now_utc = datetime.now(timezone.utc)
+    now_utc = datetime.now(UTC)
     with transaction() as con:
         con.execute(
             "UPDATE read_metadata SET metadata_checked_at=? WHERE read_id=?",
@@ -644,7 +644,7 @@ def test_sparse_candidates_and_reads_hitting_transient_catalog_errors_retry_afte
 def test_permanent_and_credential_catalog_errors_do_not_retry_every_24_hours(
     database, status_code, payload, expected_retry_status
 ):
-    t0 = datetime(2026, 4, 15, 12, 0, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 4, 15, 12, 0, 0, tzinfo=UTC)
     with transaction() as con:
         con.execute("DELETE FROM candidates")
         con.execute("DELETE FROM reads")
@@ -698,7 +698,7 @@ def test_permanent_and_credential_catalog_errors_do_not_retry_every_24_hours(
     assert candidate_metadata_refresh_remaining(now=t0 + timedelta(days=31)) == 1
 
     asyncio.run(refresh_read_metadata())
-    now_utc = datetime.now(timezone.utc)
+    now_utc = datetime.now(UTC)
     with transaction() as con:
         con.execute(
             "UPDATE read_metadata SET metadata_checked_at=? WHERE read_id=?",
@@ -715,7 +715,7 @@ def test_permanent_and_credential_catalog_errors_do_not_retry_every_24_hours(
 
 @respx.mock
 def test_google_books_key_validation_scopes_lockout_clearing_and_defers_transient_failures(database):
-    locked_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    locked_at = datetime.now(UTC).isoformat(timespec="microseconds")
     with transaction() as con:
         con.execute(
             "INSERT INTO settings(key,value,secret) VALUES('association_google_books_api_key',?,1) "
