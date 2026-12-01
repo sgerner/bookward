@@ -2369,6 +2369,8 @@ describe("page actions", () => {
       locals: { user: null },
     } as never);
     expect(discover?.backupStatus).toBeNull();
+    expect(discover?.catalogQuality).toBeNull();
+    expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/api/candidates/quality"))).toBe(false);
     expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/api/backups"))).toBe(false);
 
     const loaded = (await load({

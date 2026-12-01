@@ -157,14 +157,15 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   const overviewRequest = engine<Overview>(
     "/api/overview?recommendation_limit=24&decision_limit=24",
   );
-  const backupStatusRequest = url.searchParams.get("view") === "settings"
+  const isSettings = url.searchParams.get("view") === "settings";
+  const backupStatusRequest = isSettings
     ? engine<BackupStatus>("/api/backups")
         .then((status) => ({ ...fallbackBackupStatus, ...status }))
         .catch(() => fallbackBackupStatus)
     : Promise.resolve(null);
-  const catalogQualityRequest = engine<unknown>("/api/candidates/quality").catch(
-    () => null,
-  );
+  const catalogQualityRequest = isSettings
+    ? engine<unknown>("/api/candidates/quality").catch(() => null)
+    : Promise.resolve(null);
   let digestPeriod = url.searchParams.get("digest_period");
   const digestReviewRequest = digestPeriod
     ? engine<{
@@ -185,7 +186,7 @@ export const load: PageServerLoad = async ({ url, locals }) => {
     backupStatusRequest,
     catalogQualityRequest,
   ]);
-  const catalogQuality = normalizeCatalogQuality(rawCatalogQuality);
+  const catalogQuality = isSettings ? normalizeCatalogQuality(rawCatalogQuality) : null;
   const builtIn = overview.sources.find((source) => source.is_default);
   const runId = overview.recommendation_run_id ?? "";
   const books = overview.recommendations.map((book) =>

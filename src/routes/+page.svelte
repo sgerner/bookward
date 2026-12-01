@@ -866,6 +866,20 @@
       });
     return () => controller.abort();
   });
+  $effect(() => {
+    if (activeView !== "settings" || data.catalogQuality) return;
+    const controller = new AbortController();
+    void fetch("/api/candidates/quality", { headers: profileHeaders, signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) return;
+        const quality = normalizeCatalogQuality(await response.json());
+        if (!controller.signal.aborted) workspaceCatalogQuality = quality;
+      })
+      .catch(() => {
+        // Settings remains usable if catalog status is temporarily unavailable.
+      });
+    return () => controller.abort();
+  });
   const catalogQuality = $derived(workspaceCatalogQuality);
   const catalogAudit = $derived(catalogQuality.audit);
   const catalogStatusCounts = $derived.by(() => {
