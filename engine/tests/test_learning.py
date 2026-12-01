@@ -2629,10 +2629,10 @@ def test_single_and_bulk_undo_of_restore_and_maybe_later_restore_outcomes_and_ev
 def test_undo_on_imported_and_rated_shortlist_cards_preserves_acquisition_weight_decay_and_visibility(
     database,
 ):
-    from datetime import datetime, timedelta, timezone
+    from datetime import UTC, datetime, timedelta
     from afterword_engine.interaction_personalization import _latest_observations
 
-    now_ref = datetime(2026, 11, 20, 12, tzinfo=timezone.utc)
+    now_ref = datetime(2026, 11, 20, 12, tzinfo=UTC)
     two_years_ago = (now_ref - timedelta(days=730)).isoformat()
 
     recommendations, run_id = tracked_recommendations()
