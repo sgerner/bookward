@@ -80,6 +80,7 @@ from .ingestion import (
     refresh_read_work_identities,
     refresh_missing_candidate_metadata,
     scan_source,
+    source_sync_context,
 )
 from .http_bounds import (
     JSON_CONTENT_TYPES,
@@ -254,10 +255,49 @@ class CandidateAuditIn(BaseModel):
     limit: int | None = Field(default=None, ge=1, le=500)
 
 
-def _ensure_profile_database(profile_id: str):
+def _profile_needs_initial_sync() -> bool:
+    if source_sync_interval_hours() <= 0:
+        return False
+    with connect() as con:
+        already_initialized = con.execute(
+            """
+            SELECT
+                EXISTS(
+                    SELECT 1 FROM sources
+                    WHERE kind NOT IN ('builtin', 'association')
+                      AND (last_scanned_at IS NOT NULL OR last_attempted_at IS NOT NULL)
+                )
+                OR EXISTS(SELECT 1 FROM candidates)
+                OR EXISTS(
+                    SELECT 1 FROM jobs
+                    WHERE (kind IN ('sync', 'sync_due') OR kind LIKE 'source:%')
+                      AND status IN ('complete', 'done', 'failed')
+                )
+            """
+        ).fetchone()[0]
+        if already_initialized:
+            return False
+        has_enabled_source = con.execute(
+            """
+            SELECT EXISTS(
+                SELECT 1 FROM sources
+                WHERE enabled = 1 AND kind NOT IN ('builtin', 'association')
+            )
+            """
+        ).fetchone()[0]
+        return bool(has_enabled_source)
+
+
+def _ensure_profile_database(profile_id: str, *, queue_initial_sync: bool = True):
     with profile_scope(profile_id):
         recover_interrupted_restore()
         initialize(seed_demo=profile_id == "legacy")
+        if (
+            queue_initial_sync
+            and profile_id != "legacy"
+            and _profile_needs_initial_sync()
+        ):
+            enqueue_job("sync", dedupe=True)
 
 
 def _principal(request):
@@ -422,7 +462,8 @@ def source_sync_due_sources(now=None):
         now = now.replace(tzinfo=UTC)
     sources = rows(
         "SELECT * FROM sources WHERE enabled=1 "
-        "AND kind NOT IN ('builtin','association') AND lifecycle='permanent'"
+        "AND kind NOT IN ('builtin','association') AND lifecycle='permanent' "
+        "ORDER BY id ASC"
     )
     due = []
     for source in sources:
@@ -1264,19 +1305,45 @@ async def handle_job(kind: str):
                 "AND (lifecycle='permanent' OR ("
                 "lifecycle='one_time' AND last_scanned_at IS NULL "
                 "AND NOT (last_attempted_at IS NOT NULL AND COALESCE(last_status,'') IN ('empty:0','filtered:0'))"
-                "))",
+                ")) "
+                "ORDER BY id ASC",
             )
-        for source in sources:
-            try:
-                total += await scan_source(source)
-            except RestoreEpochError:
-                raise
-            except Exception as exc:
-                message = safe_error_message(exc)
-                await asyncio.to_thread(
-                    _record_source_scan_error, source["id"], message
-                )
-                errors.append({"id": source["id"], "name": source["name"], "error": message})
+        if sources:
+            async with source_sync_context(len(sources)) as sync_batch:
+                async def _scan_synced_source(index: int, source: dict[str, Any]):
+                    async with sync_batch.source_slot(index) as commit_gate:
+                        try:
+                            return await scan_source(source), None
+                        except RestoreEpochError:
+                            raise
+                        except Exception as exc:
+                            message = safe_error_message(exc)
+                            await commit_gate.wait()
+                            await asyncio.to_thread(
+                                _record_source_scan_error, source["id"], message
+                            )
+                            return 0, {
+                                "id": source["id"],
+                                "name": source["name"],
+                                "error": message,
+                            }
+
+                tasks = [
+                    asyncio.create_task(_scan_synced_source(index, source))
+                    for index, source in enumerate(sources)
+                ]
+                try:
+                    results = await asyncio.gather(*tasks)
+                except BaseException:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+            for collected, error in results:
+                total += collected
+                if error is not None:
+                    errors.append(error)
         if kind == "sync_due" and len(errors) == len(sources):
             return {"collected": total, "errors": errors, "skipped": "all_sources_failed"}
         metadata = await refresh_missing_candidate_metadata()
@@ -1318,7 +1385,7 @@ async def lifespan(app):
     for profile_id in identity_store.profile_ids():
         if profile_id != "legacy":
             try:
-                _ensure_profile_database(profile_id)
+                _ensure_profile_database(profile_id, queue_initial_sync=False)
                 ready_profiles.add(profile_id)
             except Exception:
                 # A broken profile must not prevent the rest of the installation
@@ -1421,7 +1488,7 @@ def _recover_profile_for_request(profile_id: str) -> None:
     with profile_scope(profile_id):
         recovered = recover_interrupted_restore()
     if recovered:
-        _ensure_profile_database(profile_id)
+        _ensure_profile_database(profile_id, queue_initial_sync=False)
 
 
 @app.middleware("http")
@@ -1839,7 +1906,7 @@ def admin_set_account_status(account_id: str, payload: dict, request: Request):
         # any migrations accumulated while this account was disabled before
         # making its data available to a new session.
         try:
-            _ensure_profile_database(found["profile_id"])
+            _ensure_profile_database(found["profile_id"], queue_initial_sync=False)
         except ProfileDeletedError as exc:
             raise HTTPException(
                 400, "Account deletion is incomplete; retry deleting this account"
@@ -3188,6 +3255,68 @@ def overview_payload(
             name: connection.execute(f"SELECT COUNT(*) count FROM {name}").fetchone()["count"]
             for name in ("reads", "candidates", "sources")
         }
+        counts["accepted_candidates"] = connection.execute(
+            """
+            SELECT COUNT(*) count
+            FROM candidates c
+            JOIN candidate_quality q ON q.candidate_id = c.id
+            WHERE q.quality_status = 'accepted'
+            """
+        ).fetchone()["count"]
+        counts["recommended_candidates"] = connection.execute(
+            """
+            SELECT COUNT(*) count
+            FROM candidates c
+            JOIN candidate_quality q ON q.candidate_id = c.id
+            JOIN sources s ON s.id = c.source_id
+            WHERE c.status = 'recommended'
+              AND q.quality_status = 'accepted'
+              AND s.enabled = 1
+            """
+        ).fetchone()["count"]
+        counts["decision_candidates"] = connection.execute(
+            """
+            SELECT COUNT(*) count
+            FROM candidates c
+            WHERE c.status IN ('saved', 'imported', 'maybe_later')
+               OR (
+                   c.status = 'rejected'
+                   AND EXISTS (
+                       SELECT 1 FROM feedback f
+                       WHERE f.candidate_id = c.id
+                         AND f.action = 'reject'
+                         AND f.undone_at IS NULL
+                   )
+               )
+            """
+        ).fetchone()["count"]
+        prep_row = connection.execute(
+            """
+            SELECT
+                EXISTS(
+                    SELECT 1 FROM jobs
+                    WHERE status IN ('queued', 'running')
+                      AND (kind IN ('sync', 'sync_due') OR kind LIKE 'source:%')
+                ) AS scanning,
+                EXISTS(
+                    SELECT 1 FROM jobs
+                    WHERE status IN ('queued', 'running')
+                      AND kind IN (
+                          'score',
+                          'rebuild_embeddings',
+                          'candidate_quality',
+                          'candidate_quality_recovery'
+                      )
+                ) AS scoring
+            """
+        ).fetchone()
+        scanning_active = bool(prep_row["scanning"])
+        scoring_active = bool(prep_row["scoring"])
+        preparation = {
+            "active": scanning_active or scoring_active,
+            "scanning": scanning_active,
+            "scoring": scoring_active,
+        }
         identity_context = _recommendation_identity_context(connection)
         private = private_settings(connection)
         prepared = _prepare_tracked_recommendations(
@@ -3249,6 +3378,7 @@ def overview_payload(
     recommendation_genres = list(pool_summary.get("recommendation_genres") or [])
     return {
         "counts": counts,
+        "preparation": preparation,
         "recommendations": recommendations,
         "recommendations_has_more": recommendations_has_more,
         "recommendation_genres": recommendation_genres,
