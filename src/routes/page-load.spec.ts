@@ -21,8 +21,8 @@ vi.mock("$app/state", () => ({
 }));
 
 vi.mock("$app/navigation", () => ({
-  invalidateAll: vi.fn(),
-  pushState: vi.fn(),
+  goto: vi.fn(),
+  refreshAll: vi.fn(),
 }));
 
 vi.mock("$app/forms", () => ({
@@ -210,7 +210,7 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
       "$app/state":
         "export const page = { url: new URL('http://bookward.test/'), shallow: null };",
       "$app/navigation":
-        "export async function invalidateAll() {} export function pushState() {} export async function goto() {}",
+        "export async function refreshAll() {} export async function goto() {}",
       "$app/forms":
         "export function enhance() { return { destroy() {} }; } export async function applyAction() {} export function deserialize(t) { return JSON.parse(t); }",
     };

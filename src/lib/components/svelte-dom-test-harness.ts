@@ -24,15 +24,19 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 	`,
 	'$app/navigation': `
 		import { page } from '$app/state';
-		export async function invalidateAll() {}
-		export function pushState(url, state) {
+		export async function refreshAll() {}
+		export async function goto(url, opts = {}) {
 			if (typeof window !== 'undefined' && url) {
 				const resolved = new URL(String(url), window.location.href);
-				window.history.pushState(state ?? {}, '', resolved);
+				const state = opts?.state ?? {};
+				if (opts?.replace) {
+					window.history.replaceState(state, '', resolved);
+				} else {
+					window.history.pushState(state, '', resolved);
+				}
 				page.url = resolved;
 			}
 		}
-		export async function goto() {}
 	`,
 	'$app/forms': `
 		export function enhance() {

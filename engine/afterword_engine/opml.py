@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import format_datetime
 import json
 import re
@@ -378,7 +378,7 @@ def export_sources_opml() -> bytes:
     title_el = ET.SubElement(head_el, "title")
     title_el.text = "Bookward Sources"
     created_el = ET.SubElement(head_el, "dateCreated")
-    created_el.text = format_datetime(datetime.now(timezone.utc), usegmt=True)
+    created_el.text = format_datetime(datetime.now(UTC), usegmt=True)
 
     body_el = ET.SubElement(opml_el, "body")
     for source in custom_sources:

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -712,7 +712,7 @@ def test_all_benchmark_tail_helpers_are_order_invariant_under_boundary_ties():
 def test_expanding_history_is_default_and_frozen_prefix_is_labeled_explicitly():
     """Requirement 9: Standalone and historical evaluators default to expanding history."""
     records = []
-    origin = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    origin = datetime(2020, 1, 1, tzinfo=UTC)
     for idx in range(200):
         liked = idx % 2 == 0
         vec = _vec(1.0, 0.1) if liked else _vec(0.1, 1.0)

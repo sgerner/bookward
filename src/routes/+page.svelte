@@ -1,7 +1,7 @@
 <script lang="ts">
   import { applyAction, deserialize, enhance, type SubmitFunction } from "$app/forms";
   import { fallbackBackupStatus } from "#lib/backup-status.js";
-  import { invalidateAll, pushState } from "$app/navigation";
+  import { goto, refreshAll } from "$app/navigation";
   import { page } from "$app/state";
   import { onMount, tick, untrack } from "svelte";
   import { flip } from "svelte/animate";
@@ -762,7 +762,7 @@
     getDigestReviewRequested: () => data.digestReview.requested,
     getCurrentLocationUrl: () =>
       typeof window !== "undefined" ? new URL(window.location.href) : null,
-    pushUrl: (nextUrl) => pushState(nextUrl, {}),
+    pushUrl: (nextUrl) => void goto(nextUrl, { shallow: true }),
     scrollToTop: () => {
       if (typeof window !== "undefined") {
         window.scrollTo(0, 0);
@@ -1476,7 +1476,7 @@
   }
 
   async function handleCatalogAuditCompleted() {
-    await invalidateAll();
+    await refreshAll();
     if (hasActiveDiscoverFilter) reloadFilteredDiscover();
     if (isQueriedDecisionMode) reloadQueriedDecisions();
   }
@@ -1986,7 +1986,7 @@
       const url = new URL(window.location.href);
       url.searchParams.delete("digest");
       url.searchParams.delete("digest_period");
-      pushState(url, {});
+      void goto(url, { shallow: true });
     }
   }
 
