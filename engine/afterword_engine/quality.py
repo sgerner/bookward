@@ -71,6 +71,7 @@ from .identity import (
     book_openlibrary_work_id,
     book_row_identity_match_keys,
     canonical_part,
+    normalize_key,
     extract_series_info,
 )
 from .isbn import canonical_isbn, isbn_parts, isbn_parts_from_source
@@ -638,6 +639,11 @@ def _catalog_item_targets_work(
     )
 
 
+def _is_unknown_or_missing_author(value: object) -> bool:
+    cleaned = _text(value, 300)
+    return len(cleaned) < 2 or bool(UNKNOWN_AUTHOR_RE.fullmatch(cleaned))
+
+
 def _record_item_pollution_flags(
     pollution_flags: set[str] | None,
     *,
@@ -648,6 +654,8 @@ def _record_item_pollution_flags(
     isbn_matched: bool = False,
 ) -> None:
     if pollution_flags is None:
+        return
+    if _is_unknown_or_missing_author(requested_author):
         return
     req_deriv, req_langs = catalog_edition_markers(requested_title)
     cat_deriv, cat_langs = catalog_edition_markers(catalog_title)
@@ -746,7 +754,15 @@ def _provider_match(
     identifier_verified: bool = False,
 ) -> dict[str, Any]:
     title_match = _title_similarity(title, catalog_title)
-    author_match = _author_similarity(author, catalog_author)
+    if (
+        _is_unknown_or_missing_author(author)
+        and identifier_verified
+        and not _is_unknown_or_missing_author(catalog_author)
+        and title_match >= 0.82
+    ):
+        author_match = 1.0
+    else:
+        author_match = _author_similarity(author, catalog_author)
     confidence = min(1.0, (title_match * 0.65) + (author_match * 0.35))
     if title_match >= 0.98 and author_match >= 0.98:
         confidence = 1.0
@@ -1409,7 +1425,12 @@ async def resolve_catalog_match(
                 if trace.get("status") == "rate_limited" and trace.get("provider"):
                     rate_limited_providers.add(str(trace["provider"]))
 
-        async def _call_provider(lookup_provider, *, isbn_arg: str = ""):
+        async def _call_provider(
+            lookup_provider,
+            *,
+            isbn_arg: str = "",
+            author_override: str | None = None,
+        ):
             provider_name = "openlibrary" if lookup_provider is _open_library_match else "google_books"
             if rate_limited_providers is not None and provider_name in rate_limited_providers:
                 return None, [
@@ -1432,7 +1453,7 @@ async def resolve_catalog_match(
             provider_traces: list[dict[str, Any]] = []
             result = await lookup_provider(
                 title,
-                author,
+                author if author_override is None else author_override,
                 client,
                 isbn=isbn_arg,
                 trace=provider_traces,
@@ -1455,6 +1476,21 @@ async def resolve_catalog_match(
                 if match:
                     matches.append(match)
 
+        effective_author = author
+        if _is_unknown_or_missing_author(author):
+            resolved_stage1 = next(
+                (
+                    value
+                    for value in matches
+                    if accepted(value)
+                    and value.get("identifier_verified")
+                    and not _is_unknown_or_missing_author(value.get("catalog_author"))
+                ),
+                None,
+            )
+            if resolved_stage1 is not None:
+                effective_author = str(resolved_stage1.get("catalog_author") or "")
+
         def has_full_field_coverage(values: list[dict[str, Any]]) -> bool:
             return (
                 any(value.get("description_kind") == "synopsis" for value in values)
@@ -1463,9 +1499,12 @@ async def resolve_catalog_match(
                 and any(value.get("release_date") for value in values)
             )
 
-        if not query_isbn or (
-            not has_full_field_coverage([value for value in matches if accepted(value)])
-            and not existing_fields_complete
+        if not _is_unknown_or_missing_author(effective_author) and (
+            not query_isbn
+            or (
+                not has_full_field_coverage([value for value in matches if accepted(value)])
+                and not existing_fields_complete
+            )
         ):
             unavailable_providers = {
                 str(trace.get("provider") or "")
@@ -1484,7 +1523,10 @@ async def resolve_catalog_match(
             ]
             if stage2_providers:
                 stage2_results = await asyncio.gather(
-                    *(_call_provider(lookup_provider) for lookup_provider in stage2_providers)
+                    *(
+                        _call_provider(lookup_provider, author_override=effective_author)
+                        for lookup_provider in stage2_providers
+                    )
                 )
                 for match, provider_traces in stage2_results:
                     fetch_trace.extend(provider_traces)
@@ -1496,8 +1538,10 @@ async def resolve_catalog_match(
             and trace.get("status") in _CATALOG_PROVIDER_FAILURE_STATUSES
             for trace in fetch_trace
         )
-        if not any(accepted(value) for value in matches) and (
-            not query_isbn or primary_unavailable
+        if (
+            not _is_unknown_or_missing_author(effective_author)
+            and not any(accepted(value) for value in matches)
+            and (not query_isbn or primary_unavailable)
         ):
             if rate_limited_providers is not None and "apple_books" in rate_limited_providers:
                 fetch_trace.append(
@@ -1513,7 +1557,7 @@ async def resolve_catalog_match(
             else:
                 apple_match = await _apple_books_match(
                     title,
-                    author,
+                    effective_author,
                     client,
                     media="ebook",
                     trace=fetch_trace,
@@ -1533,7 +1577,7 @@ async def resolve_catalog_match(
                 ):
                     audio_match = await _apple_books_match(
                         title,
-                        author,
+                        effective_author,
                         client,
                         media="audiobook",
                         trace=fetch_trace,
@@ -1924,7 +1968,10 @@ async def _audit_one(
         "isbn_verified": int(bool(source_isbn13 or source_isbn10)),
         "openlibrary_work_id": source_work_id,
     }
-    if any(flag in _LOCAL_REJECTION_FLAGS for flag in flags):
+    rejection_flags = _LOCAL_REJECTION_FLAGS | {"empty_title_tokens", "invalid_source_url"}
+    if source_isbn13 or source_isbn10:
+        rejection_flags = rejection_flags - {"missing_author", "unknown_author"}
+    if rejection_flags.intersection(flags):
         return {
             "candidate_id": int(candidate["id"]),
             "quality_status": "rejected",
@@ -1991,7 +2038,17 @@ async def _audit_one(
     )
     accepted = bool(match and match.get("provider") and _is_accepted_match(match))
     if accepted and match is not None:
-        accepted_flags = list(flags)
+        resolved_catalog_author = _text(match.get("catalog_author"), 300)
+        resolved_unknown_author = (
+            resolved_catalog_author
+            if author_defect and not _is_unknown_or_missing_author(resolved_catalog_author)
+            else ""
+        )
+        accepted_flags = [
+            flag
+            for flag in flags
+            if not (resolved_unknown_author and flag in {"missing_author", "unknown_author"})
+        ]
         if match.get("provider") == "apple_books" and match.get("primary_provider_unavailable"):
             accepted_flags.append("catalog_primary_unavailable")
         if provider_failed_transiently:
@@ -2014,12 +2071,29 @@ async def _audit_one(
             "quality_status": "accepted",
             "quality_score": match["quality_score"],
             **match,
+            **({"resolved_author": resolved_unknown_author} if resolved_unknown_author else {}),
             "flags": sorted(set(accepted_flags)),
             "work_id": str(match.get("work_id") or ""),
             "openlibrary_work_id": openlibrary_work_id,
             "isbn13": final_isbn13,
             "isbn10": final_isbn10,
             "isbn_verified": isbn_verified,
+        }
+
+    if author_defect and not provider_failed_transiently:
+        failure_reason = (
+            "catalog_match_ambiguous"
+            if match and match.get("quality_score", 0)
+            else "catalog_unmatched"
+        )
+        return {
+            "candidate_id": int(candidate["id"]),
+            "quality_status": "rejected",
+            "quality_score": float(match.get("quality_score", 0) or 0) if match else 0.0,
+            "flags": sorted(
+                set(flags + [failure_reason, *(pollution_flags & _POLLUTION_FLAGS)])
+            ),
+            **source_identifiers,
         }
 
     if not match or provider_failed_transiently:
@@ -2985,6 +3059,27 @@ def _plan_store_result(con, candidate: dict[str, Any], result: dict[str, Any]) -
         merged_genres = _catalog_genres(genre_base + result_genres, limit=METADATA_GENRE_LIMIT)
     store_genres = merged_genres != normalized_existing_genres
 
+    existing_author = _text(candidate.get("author"), 300)
+    resolved_author_candidate = _text(
+        result.get("resolved_author") or result.get("catalog_author"), 300
+    )
+    store_author = False
+    next_author = existing_author
+    next_normalized_key = ""
+    if (
+        _is_unknown_or_missing_author(existing_author)
+        and not _is_unknown_or_missing_author(resolved_author_candidate)
+    ):
+        proposed_key = normalize_key(candidate.get("title", ""), resolved_author_candidate)
+        collision = con.execute(
+            "SELECT id FROM candidates WHERE normalized_key=? AND id!=?",
+            (proposed_key, candidate_id),
+        ).fetchone()
+        if collision is None:
+            store_author = True
+            next_author = resolved_author_candidate
+            next_normalized_key = proposed_key
+
     cleared_fields: list[str] = []
     if store_description and not next_description and existing_description:
         cleared_fields.append("description")
@@ -3018,8 +3113,15 @@ def _plan_store_result(con, candidate: dict[str, Any], result: dict[str, Any]) -
         "result_genres": result_genres,
         "merged_genres": merged_genres,
         "store_genres": store_genres,
+        "store_author": store_author,
+        "next_author": next_author,
+        "next_normalized_key": next_normalized_key,
         "any_candidate_change": bool(
-            store_description or store_cover or store_release_date or store_genres
+            store_description
+            or store_cover
+            or store_release_date
+            or store_genres
+            or store_author
         ),
         "cleared_fields": cleared_fields,
     }
@@ -3321,9 +3423,14 @@ def _store_result(
     )
 
     any_candidate_change = plan["any_candidate_change"]
+    store_author = bool(plan.get("store_author"))
+    next_author = str(plan.get("next_author") or candidate.get("author") or "")
+    next_normalized_key = str(plan.get("next_normalized_key") or "")
     if any_candidate_change:
         con.execute(
             """UPDATE candidates SET
+                author=CASE WHEN ?=1 THEN ? ELSE author END,
+                normalized_key=CASE WHEN ?=1 THEN ? ELSE normalized_key END,
                 description=CASE WHEN ?=1 THEN ? ELSE description END,
                 cover_url=CASE WHEN ?=1 THEN ? ELSE cover_url END,
                 release_date=CASE WHEN ?=1 THEN ? ELSE release_date END,
@@ -3331,6 +3438,8 @@ def _store_result(
                 genres=CASE WHEN ?=1 THEN ? ELSE genres END,
                 updated_at=CURRENT_TIMESTAMP WHERE id=?""",
             (
+                int(store_author), next_author,
+                int(store_author), next_normalized_key,
                 int(store_description), next_description,
                 int(store_cover), next_cover,
                 int(store_release_date), next_release_date,
