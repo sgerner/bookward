@@ -27,7 +27,11 @@ from .config import settings
 from .database import RestoreEpochError, fenced_async, row, rows, transaction, upsert_setting
 from .http_bounds import stream_bytes_async
 from .identity import BookIdentityProfile, ReadIdentityIndex
-from .ingestion import read_identity_rows_with_current_verified_work_ids
+from .ingestion import (
+    apply_eligible_source_attribution,
+    read_identity_rows_with_current_verified_work_ids,
+    resolve_eligible_candidate_sources,
+)
 from .security import BLOCKED_HOSTS, safe_error_message, validate_public_url
 
 
@@ -332,6 +336,23 @@ def digest_is_due(values: dict | None = None, at: datetime | None = None) -> boo
 
 def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
     params: list = [config["minimum_score"]]
+    try:
+        has_candidate_sources = bool(
+            row(
+                "SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='candidate_sources'"
+            )
+        )
+    except sqlite3.OperationalError:
+        has_candidate_sources = False
+    enabled_clause = (
+        "(COALESCE(s.enabled, 0)=1 OR EXISTS ("
+        "SELECT 1 FROM candidate_sources cs "
+        "JOIN sources s2 ON s2.id=cs.source_id "
+        "WHERE cs.candidate_id=c.id AND s2.enabled=1"
+        "))"
+        if has_candidate_sources
+        else "COALESCE(s.enabled, 0)=1"
+    )
     query = (
         "SELECT c.*, s.name AS source_name,"
         "q.openlibrary_work_id quality_openlibrary_work_id,"
@@ -341,15 +362,21 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
         "q.isbn10 quality_isbn10,"
         "COALESCE(q.isbn_verified,0) quality_isbn_verified,"
         "q.quality_status quality_status,q.audit_version quality_audit_version FROM candidates c "
-        "JOIN sources s ON s.id=c.source_id "
+        "LEFT JOIN sources s ON s.id=c.source_id "
         "JOIN candidate_quality q ON q.candidate_id=c.id "
         "WHERE c.status='recommended' AND q.quality_status='accepted' "
-        "AND c.score>=? AND s.enabled=1 "
+        f"AND c.score>=? AND {enabled_clause} "
     )
     if not include_seen and config["only_new"]:
         query += " AND NOT EXISTS (SELECT 1 FROM digest_items d WHERE d.candidate_id=c.id)"
     query += " ORDER BY c.score DESC, c.updated_at DESC, c.id DESC"
-    result = rows(query, params)
+    raw_result = rows(query, params)
+    eligible_sources = resolve_eligible_candidate_sources(raw_result)
+    result = [
+        apply_eligible_source_attribution(dict(item), eligible_sources[int(item["id"])])
+        for item in raw_result
+        if int(item["id"]) in eligible_sources
+    ]
     read_rows = rows("SELECT * FROM reads")
     try:
         read_metadata = rows(

@@ -26,7 +26,44 @@ export type CatalogQuality = {
   audit: CatalogAuditStatus;
 };
 
-export const EMPTY_CATALOG_QUALITY: CatalogQuality = normalizeCatalogQuality(null);
+export const CATALOG_QUALITY_POLL_INTERVAL_MS = 4000;
+
+export const DEFAULT_CATALOG_QUALITY: CatalogQuality = {
+  statuses: [],
+  identifiers: {
+    total: 0,
+    with_isbn13: 0,
+    with_catalog_match: 0,
+  },
+  flags: {},
+  version: "",
+  audit: {
+    status: "idle",
+    active: false,
+    mode: "incremental",
+    last_mode: null,
+    batch_size: 50,
+    subbatch_size: 10,
+    remaining: 0,
+    progress: 0,
+    started_at: null,
+    completed_at: null,
+    job_id: null,
+    last_error: null,
+    can_retry: false,
+  },
+};
+
+export const EMPTY_CATALOG_QUALITY: CatalogQuality = DEFAULT_CATALOG_QUALITY;
+
+const VALID_AUDIT_STATUSES = new Set<CatalogAuditStatus["status"]>([
+  "idle",
+  "queued",
+  "running",
+  "failed",
+  "paused",
+  "complete",
+]);
 
 export function normalizeCatalogQuality(raw: unknown): CatalogQuality {
   const record =
@@ -35,16 +72,11 @@ export function normalizeCatalogQuality(raw: unknown): CatalogQuality {
     record.audit && typeof record.audit === "object"
       ? (record.audit as Record<string, unknown>)
       : {};
-  const validStatuses = new Set([
-    "idle",
-    "queued",
-    "running",
-    "failed",
-    "paused",
-    "complete",
-  ]);
-  const status = validStatuses.has(String(auditRaw.status ?? ""))
-    ? (String(auditRaw.status) as CatalogAuditStatus["status"])
+  const statusCandidate = String(auditRaw.status ?? "");
+  const status = VALID_AUDIT_STATUSES.has(
+    statusCandidate as CatalogAuditStatus["status"],
+  )
+    ? (statusCandidate as CatalogAuditStatus["status"])
     : "idle";
   const mode = auditRaw.mode === "full" ? "full" : "incremental";
   const lastMode =
@@ -80,7 +112,8 @@ export function normalizeCatalogQuality(raw: unknown): CatalogQuality {
             Boolean(item && typeof item === "object") &&
             typeof (item as Record<string, unknown>).quality_status ===
               "string" &&
-            typeof (item as Record<string, unknown>).count === "number",
+            typeof (item as Record<string, unknown>).count === "number" &&
+            Number.isFinite((item as Record<string, unknown>).count),
         )
         .map((item) => ({
           quality_status: item.quality_status,
@@ -104,13 +137,19 @@ export function normalizeCatalogQuality(raw: unknown): CatalogQuality {
   return {
     statuses,
     identifiers: {
-      total: typeof identifiersRaw.total === "number" ? identifiersRaw.total : 0,
+      total:
+        typeof identifiersRaw.total === "number" &&
+        Number.isFinite(identifiersRaw.total)
+          ? identifiersRaw.total
+          : 0,
       with_isbn13:
-        typeof identifiersRaw.with_isbn13 === "number"
+        typeof identifiersRaw.with_isbn13 === "number" &&
+        Number.isFinite(identifiersRaw.with_isbn13)
           ? identifiersRaw.with_isbn13
           : 0,
       with_catalog_match:
-        typeof identifiersRaw.with_catalog_match === "number"
+        typeof identifiersRaw.with_catalog_match === "number" &&
+        Number.isFinite(identifiersRaw.with_catalog_match)
           ? identifiersRaw.with_catalog_match
           : 0,
     },
@@ -163,4 +202,153 @@ export function didCatalogAuditComplete(
       !nextAudit.active &&
       (nextAudit.status === "complete" || nextAudit.status === "idle"),
   );
+}
+
+type FetchLike = (
+  input: RequestInfo | URL,
+  init?: RequestInit,
+) => Promise<Response>;
+
+export type CatalogQualityPollerOptions = {
+  fetchImpl?: FetchLike;
+  getProfileHeaders: () => HeadersInit;
+  onUpdate: (quality: CatalogQuality) => void;
+  onResetOverride: () => void;
+  onInvalidate: () => void | Promise<void>;
+  onStop?: () => void;
+  intervalMs?: number;
+  setIntervalImpl?: (
+    handler: () => void,
+    timeoutMs: number,
+  ) => ReturnType<typeof setInterval>;
+  clearIntervalImpl?: (handle: ReturnType<typeof setInterval>) => void;
+};
+
+export function createCatalogQualityPoller(options: CatalogQualityPollerOptions) {
+  const send: FetchLike | undefined =
+    options.fetchImpl ?? globalThis.fetch?.bind(globalThis);
+  const intervalMs = options.intervalMs ?? CATALOG_QUALITY_POLL_INTERVAL_MS;
+  const setTimer =
+    options.setIntervalImpl ??
+    ((handler, timeoutMs) => globalThis.setInterval(handler, timeoutMs));
+  const clearTimer =
+    options.clearIntervalImpl ??
+    ((handle) => globalThis.clearInterval(handle));
+
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let activeController: AbortController | null = null;
+  let pollingActive = false;
+  let generation = 0;
+  let stoppedForAuthOrConflict = false;
+  let revalidatedCompletion = false;
+
+  function clearScheduledTimer() {
+    if (timer !== null) {
+      clearTimer(timer);
+      timer = null;
+    }
+  }
+
+  function scheduleTimer() {
+    clearScheduledTimer();
+    if (!pollingActive || stoppedForAuthOrConflict) return;
+    timer = setTimer(() => {
+      void pollOnce();
+    }, intervalMs);
+  }
+
+  function abortInFlight() {
+    if (!activeController) return;
+    generation += 1;
+    activeController.abort();
+    activeController = null;
+  }
+
+  function stop() {
+    pollingActive = false;
+    clearScheduledTimer();
+    abortInFlight();
+  }
+
+  function reset() {
+    generation += 1;
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
+    }
+    stoppedForAuthOrConflict = false;
+    revalidatedCompletion = false;
+    options.onResetOverride();
+    if (pollingActive) {
+      scheduleTimer();
+    }
+  }
+
+  async function pollOnce(): Promise<void> {
+    if (!send || stoppedForAuthOrConflict || activeController !== null) return;
+    const requestGeneration = ++generation;
+    const controller = new AbortController();
+    activeController = controller;
+    try {
+      const response = await send("/api/candidates/quality", {
+        headers: options.getProfileHeaders(),
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || requestGeneration !== generation) return;
+      if (response.status === 401 || response.status === 409) {
+        stoppedForAuthOrConflict = true;
+        stop();
+        options.onStop?.();
+        await options.onInvalidate();
+        return;
+      }
+      if (!response.ok) {
+        // Transient 5xx or upstream errors preserve current counts until the next tick.
+        return;
+      }
+      const raw = (await response.json()) as unknown;
+      if (controller.signal.aborted || requestGeneration !== generation) return;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw) || !("audit" in raw)) {
+        return;
+      }
+      const normalized = normalizeCatalogQuality(raw);
+      options.onUpdate(normalized);
+      if (!normalized.audit.active) {
+        stop();
+        if (
+          didCatalogAuditComplete(true, normalized.audit) &&
+          !revalidatedCompletion
+        ) {
+          revalidatedCompletion = true;
+          await options.onInvalidate();
+        }
+      }
+    } catch {
+      // Aborted requests and transient network/JSON errors keep current counts.
+    } finally {
+      if (activeController === controller) {
+        activeController = null;
+      }
+    }
+  }
+
+  function start() {
+    if (stoppedForAuthOrConflict) return () => stop();
+    pollingActive = true;
+    revalidatedCompletion = false;
+    if (timer === null) {
+      scheduleTimer();
+    }
+    return () => {
+      stop();
+    };
+  }
+
+  return {
+    start,
+    stop,
+    reset,
+    abortInFlight,
+    pollOnce,
+  };
 }
