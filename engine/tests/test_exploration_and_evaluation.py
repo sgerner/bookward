@@ -957,6 +957,10 @@ def test_load_rows_reconstructs_legacy_interest_events_and_scores_interest_facet
 
 
 def test_completion_facet_scores_all_rated_and_unrated_reads_positive_and_rejections_negative():
+    assert evaluation._read_label_from_value(0.0) == (0.75, "completed_unrated", 0.4)
+    assert evaluation._read_label_from_value(-1.0) == (0.75, "completed_unrated", 0.4)
+    assert evaluation._read_label_from_value(float("nan")) == (0.75, "completed_unrated", 0.4)
+    assert evaluation._read_label_from_value(0.25) == (0.0, "rating_negative", 1.0)
     assert set(evaluation.FACET_SIGNAL_KINDS) == {
         "interest",
         "shortlist_intent",

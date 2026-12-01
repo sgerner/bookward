@@ -764,11 +764,11 @@ def _parse_event_metadata(raw: Any) -> dict[str, Any]:
 
 def _read_label_from_value(value: Any) -> tuple[float, str, float]:
     rating = _as_float(value)
-    if rating is None:
+    if rating is None or rating <= 0:
         return 0.75, "completed_unrated", 0.4
     if rating >= 4:
         return 1.0, "rating_positive", 1.0
-    if rating <= 2:
+    if 0 < rating <= 2:
         return 0.0, "rating_negative", 1.0
     return 0.5, "rating_neutral", 0.25
 
