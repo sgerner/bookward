@@ -887,6 +887,7 @@ def _finish_candidate_quality_batch_job(
         "remaining": remaining,
         "followup_job_id": followup_job_id,
         "score_job_id": score_job_id,
+        "quality_summary": quality_summary(),
     }
 
 
@@ -1013,13 +1014,25 @@ async def handle_job(kind: str):
     if kind in {"digest:manual", "digest:force"}:
         # Manual runs bypass the time window through the job kind; the same
         # idempotent candidate/channel rules still apply to avoid duplicates.
-        return await send_digest(config)
+        result = await send_digest(config)
+        digest_summary = await asyncio.to_thread(
+            lambda: safe_digest_settings(private_settings())
+        )
+        return {**result, "digest": digest_summary}
     if kind.startswith("digest:test:"):
         channel = kind.partition(":test:")[2]
-        return await send_digest(config, test_channel=channel)
+        result = await send_digest(config, test_channel=channel)
+        digest_summary = await asyncio.to_thread(
+            lambda: safe_digest_settings(private_settings())
+        )
+        return {**result, "digest": digest_summary}
     if kind.startswith("notification_retry:"):
         delivery_id = kind.partition(":")[2]
-        return await retry_delivery(delivery_id, config)
+        result = await retry_delivery(delivery_id, config)
+        digest_summary = await asyncio.to_thread(
+            lambda: safe_digest_settings(private_settings())
+        )
+        return {**result, "digest": digest_summary}
     if kind.startswith("association:"):
         provider_name = kind.partition(":")[2]
         provider_settings, reads = await asyncio.to_thread(_load_association_job_inputs)
@@ -1117,7 +1130,13 @@ async def handle_job(kind: str):
             )
         else:
             scored = 0
-        return {**quality, "scored": scored, "followup_deferred": followup_deferred}
+        summary = await asyncio.to_thread(quality_summary)
+        return {
+            **quality,
+            "scored": scored,
+            "followup_deferred": followup_deferred,
+            "quality_summary": summary,
+        }
     if kind.startswith("source:"):
         try:
             source_id = int(kind.partition(":")[2])
@@ -2173,9 +2192,10 @@ class StorageRetentionIn(BaseModel):
 @app.post("/api/backups/compact")
 def compact_database_storage():
     try:
-        return compact_database()
+        compacted = compact_database()
     except BackupError as exc:
         raise HTTPException(400, str(exc)) from exc
+    return {**compacted, "status": backup_status()}
 
 
 @app.post("/api/backups/retention")
@@ -4768,10 +4788,13 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
     return {
         "id": candidate_id,
         "read_id": int(read["id"]),
+        "title": read["title"],
+        "author": read["author"],
         "status": "read",
         "rating": read["rating"],
         "read_at": read["read_at"],
         "source": read["source"],
+        "created_at": read["created_at"],
         "job_id": job_id,
         "read_work_identities_job_id": read_work_identities_job_id,
         "read_metadata_job_id": read_metadata_job_id,
@@ -5283,8 +5306,14 @@ def add_source(payload: SourceIn):
     with transaction() as con:
         try: cursor=con.execute("INSERT INTO sources(name,url,enabled,weight,lifecycle,filters) VALUES(?,?,?,?,?,?)",(payload.name,str(payload.url),payload.enabled,payload.weight,payload.lifecycle,json.dumps(payload.filters.model_dump())))
         except Exception as exc: raise HTTPException(409,"Source already exists") from exc
+        created = con.execute("SELECT * FROM sources WHERE id=?", (cursor.lastrowid,)).fetchone()
     job_id = enqueue_job(f"source:{cursor.lastrowid}", dedupe=True) if payload.enabled else None
-    return {"id":cursor.lastrowid, "filters": payload.filters.model_dump(), "job_id":job_id}
+    return {
+        "id": cursor.lastrowid,
+        "filters": payload.filters.model_dump(),
+        "job_id": job_id,
+        "source": _serialize_source(created) if created else None,
+    }
 
 
 def _split_genre_query_values(values: Sequence[object]) -> list[str]:
@@ -5500,9 +5529,18 @@ def _is_builtin_demo_source(source) -> bool:
     return source["url"] == "builtin://upcoming" or source["kind"] == "builtin"
 
 
-def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int]:
+def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int, int, int]:
     became_enabled = not source["enabled"]
     purged_demo = 0
+    demoted_candidates = 0
+    owned_recommended = 0
+    if not became_enabled:
+        owned_recommended = int(
+            con.execute(
+                "SELECT COUNT(*) AS count FROM candidates WHERE status='recommended' AND source_id=?",
+                (source_id,),
+            ).fetchone()["count"]
+        )
     con.execute(
         "UPDATE sources SET enabled=1-enabled, "
         "last_scanned_at=CASE WHEN enabled=0 AND lifecycle='one_time' THEN NULL ELSE last_scanned_at END, "
@@ -5512,10 +5550,15 @@ def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int]:
     )
     recompute_candidate_sources(con, source_id=source_id)
     if not became_enabled:
-        demote_orphaned_recommended_candidates(con, source_id=source_id)
+        demoted_candidates = demote_orphaned_recommended_candidates(con, source_id=source_id)
         if _is_builtin_demo_source(source):
             purged_demo = purge_demo_reads(con)
-    return became_enabled, purged_demo
+    return (
+        became_enabled,
+        purged_demo,
+        demoted_candidates,
+        max(demoted_candidates, owned_recommended),
+    )
 
 
 def _source_toggle_job_id(
@@ -5537,9 +5580,25 @@ def toggle_default_source():
         if not source:
             raise HTTPException(404, "Default source not found.")
         source_id = source["id"]
-        became_enabled, purged_demo = _toggle_source_row(con, source_id, source)
+        (
+            became_enabled,
+            purged_demo,
+            demoted_candidates,
+            affected_recommended,
+        ) = _toggle_source_row(con, source_id, source)
+        updated_source = con.execute(
+            "SELECT * FROM sources WHERE id=?", (source_id,)
+        ).fetchone()
     job_id = _source_toggle_job_id(source_id, source, became_enabled, purged_demo)
-    return {"id": source_id, "enabled": int(became_enabled), "job_id": job_id}
+    return {
+        "id": source_id,
+        "enabled": int(became_enabled),
+        "job_id": job_id,
+        "demoted_candidates": demoted_candidates,
+        "affected_recommended": affected_recommended,
+        "purged_demo": purged_demo,
+        "source": _serialize_source(updated_source) if updated_source else None,
+    }
 
 
 @app.put("/api/sources/{source_id}/toggle")
@@ -5547,7 +5606,15 @@ def toggle_source(source_id:int):
     with transaction() as con:
         source = con.execute("SELECT url,enabled,kind,lifecycle FROM sources WHERE id=?", (source_id,)).fetchone()
         if not source: raise HTTPException(404,"Source not found")
-        became_enabled, purged_demo = _toggle_source_row(con, source_id, source)
+        (
+            became_enabled,
+            purged_demo,
+            demoted_candidates,
+            affected_recommended,
+        ) = _toggle_source_row(con, source_id, source)
+        updated_source = con.execute(
+            "SELECT * FROM sources WHERE id=?", (source_id,)
+        ).fetchone()
     if became_enabled and source["kind"] not in {"builtin", "association"}:
         _bump_source_scan_generation(source_id)
         job_id = enqueue_followup_job(f"source:{source_id}")
@@ -5555,7 +5622,15 @@ def toggle_source(source_id:int):
         job_id = enqueue_job("score", dedupe=True)
     else:
         job_id = None
-    return {"id":source_id, "job_id":job_id}
+    return {
+        "id": source_id,
+        "enabled": int(became_enabled),
+        "job_id": job_id,
+        "demoted_candidates": demoted_candidates,
+        "affected_recommended": affected_recommended,
+        "purged_demo": purged_demo,
+        "source": _serialize_source(updated_source) if updated_source else None,
+    }
 
 
 @app.put("/api/sources/schedule")
@@ -6014,6 +6089,7 @@ def update_source(source_id: int, payload: SourceUpdateIn):
     ):
         _bump_source_scan_generation(source_id)
         job_id = enqueue_followup_job(f"source:{source_id}")
+    updated_source = row("SELECT * FROM sources WHERE id=?", (source_id,))
     return {
         "id": source_id,
         "name": cleaned_name if cleaned_name is not None else source["name"],
@@ -6021,6 +6097,7 @@ def update_source(source_id: int, payload: SourceUpdateIn):
         "filters": filters,
         "lifecycle": effective_lifecycle,
         "job_id": job_id,
+        "source": _serialize_source(updated_source) if updated_source else None,
     }
 
 
@@ -6044,7 +6121,12 @@ def refresh_source(source_id: int):
             )
     _bump_source_scan_generation(source_id)
     job_id = enqueue_followup_job(f"source:{source_id}")
-    return {"id": source_id, "job_id": job_id}
+    updated_source = row("SELECT * FROM sources WHERE id=?", (source_id,))
+    return {
+        "id": source_id,
+        "job_id": job_id,
+        "source": _serialize_source(updated_source) if updated_source else None,
+    }
 
 
 def _save_digest_settings(updates: dict):
@@ -6254,13 +6336,17 @@ def _queue_candidate_audit(
         if not active_job("candidate_quality_recovery"):
             settings_updates[QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY] = ""
         _set_quality_recovery_settings(**settings_updates)
-        return {
+        queued = {
             "job_id": enqueue_job("candidate_quality_recovery", dedupe=True),
             "mode": "incremental",
             "retry_quarantined": True,
             "quarantine_retry_days": CATALOG_QUARANTINE_RETRY_DAYS,
         }
-    return configure_candidate_quality_sweep(mode=effective_mode, retry=effective_retry)
+    else:
+        queued = configure_candidate_quality_sweep(
+            mode=effective_mode, retry=effective_retry
+        )
+    return {**queued, "quality_summary": quality_summary()}
 
 
 @app.post("/api/candidates/audit")
@@ -6565,7 +6651,7 @@ def _revoke_api_token(token_id: int):
         identity_store.revoke_profile_api_token(current_profile_id() or "legacy", token_id)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
-    return {"revoked": True, "id": token_id}
+    return {"revoked": True, "id": token_id, "tokens": api_token_list()}
 
 
 @app.get("/api/settings/api-tokens")
@@ -6673,7 +6759,19 @@ async def update_settings(payload: EngineSettings):
             secret = key.endswith("api_key")
             stored = seal(value) if secret and value else value
             con.execute("INSERT INTO settings(key,value,secret) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret,updated_at=CURRENT_TIMESTAMP",(key,stored,1 if secret else 0))
-    return {"saved":True,"embedding":health}
+    return {
+        "saved": True,
+        "embedding": health,
+        "settings": {
+            "embedding_backend": final_values["embedding_backend"],
+            "embedding_model": final_values["embedding_model"],
+            "embedding_url": final_values["embedding_url"],
+            "embedding_api_key_set": bool(final_values["embedding_api_key"]),
+            "librarr_url": final_values["librarr_url"],
+            "librarr_api_key_set": bool(final_values["librarr_api_key"]),
+            "librarr_media_type": final_values["librarr_media_type"],
+        },
+    }
 
 
 bearer_scheme = HTTPBearer(auto_error=False)
