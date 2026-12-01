@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from threading import Event, Lock, Thread, get_ident
 import time
 from typing import Any
@@ -40,7 +40,6 @@ QUALITY_RECOVERY_COOLDOWN_SECONDS = 60
 _ACTIVE_JOB_CONTEXT: ContextVar[tuple[str, str, Any] | None] = ContextVar(
     "afterword_active_job", default=None
 )
-
 
 @dataclass(eq=False)
 class _ActiveJobClaim:
@@ -262,7 +261,7 @@ async def _drain_job_write_stages(
             target.done.wait(timeout=max(0.0, deadline - time.monotonic()))
             raise
 
-def now(): return datetime.now(timezone.utc).isoformat()
+def now(): return datetime.now(UTC).isoformat()
 
 
 def current_job_context() -> tuple[str, str, Any] | None:
@@ -319,7 +318,7 @@ def _reap_abandoned_jobs() -> int:
     """Recover expired leases, failing jobs after bounded attempts."""
 
     stale_before = (
-        datetime.now(timezone.utc) - timedelta(seconds=JOB_LEASE_SECONDS)
+        datetime.now(UTC) - timedelta(seconds=JOB_LEASE_SECONDS)
     ).isoformat()
     running = rows(
         "SELECT id,lease_token,attempts,"
@@ -465,7 +464,7 @@ def _claim_profile_job(
                     )
                     if not recovery_throttled and cooldown > 0:
                         cutoff = (
-                            datetime.now(timezone.utc) - timedelta(seconds=cooldown)
+                            datetime.now(UTC) - timedelta(seconds=cooldown)
                         ).isoformat()
                         recovery_throttled = bool(
                             row(

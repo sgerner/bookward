@@ -13,7 +13,7 @@ import threading
 import time
 import zlib
 from collections.abc import Iterable, Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import numpy as np
@@ -107,7 +107,7 @@ def compress_scoring_batch_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _snapshot(item: Mapping[str, Any], fields: Iterable[str]) -> dict[str, Any]:

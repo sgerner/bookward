@@ -1,5 +1,5 @@
 """Meaningful invariants for the bounded combined-score evaluator."""
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import importlib.util
 import json
 from pathlib import Path
@@ -108,7 +108,7 @@ def test_cluster_bootstrap_resamples_whole_paired_groups():
 
 
 def test_calendar_blocks_are_contiguous_and_fail_closed_when_too_few():
-    origin = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    origin = datetime(2024, 1, 1, tzinfo=UTC)
     records = [(origin + timedelta(days=day), {}, np.zeros(2)) for day in (0, 15, 30, 61)]
     groups = evaluator.calendar_block_clusters(records, np.arange(4), block_days=30)
     too_few = evaluator.paired_cluster_bootstrap(
@@ -256,7 +256,7 @@ def test_joint_provenance_checks_optional_manifest_and_fresh_ess5_when_available
 
 def test_joint_followup_runs_by_explicit_id_and_emits_aggregate_only(tmp_path):
     count = 40
-    origin = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    origin = datetime(2020, 1, 1, tzinfo=UTC)
     records = [
         (origin + timedelta(days=index), {"id": index, "author": f"author-{index % 7}"}, np.zeros(2))
         for index in range(count)
@@ -308,7 +308,7 @@ def test_joint_followup_runs_by_explicit_id_and_emits_aggregate_only(tmp_path):
 
 
 def test_author_clusters_and_slices_merge_generational_suffixes_and_initials():
-    origin = datetime(2021, 1, 1, tzinfo=timezone.utc)
+    origin = datetime(2021, 1, 1, tzinfo=UTC)
     items = [
         {"id": 1, "author": "Kurt Vonnegut"},
         {"id": 2, "author": "Kurt Vonnegut Jr."},

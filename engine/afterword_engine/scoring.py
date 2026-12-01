@@ -3,7 +3,7 @@ import json
 import logging
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import numpy as np
 
@@ -774,7 +774,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         await _checkpoint_stage()
 
         batch_id = uuid.uuid4().hex
-        captured_at = datetime.now(timezone.utc).isoformat()
+        captured_at = datetime.now(UTC).isoformat()
         precompressed_evidence, planned_written_ids, evidence_failed = await asyncio.to_thread(
             lambda: _compress_scoring_evidence_stage(
                 captured_at=captured_at,
