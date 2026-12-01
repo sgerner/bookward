@@ -443,7 +443,8 @@ MIGRATIONS = [
             work_id,isbn13,isbn10,title_match,author_match,audit_version,audited_at,
             created_at,updated_at,metadata_checked_at,metadata_provider,
             metadata_provider_id,0.5
-        FROM candidate_quality_before_metadata_confidence;
+        FROM candidate_quality_before_metadata_confidence AS quality
+        WHERE EXISTS (SELECT 1 FROM candidates WHERE id=quality.candidate_id);
         DROP TABLE candidate_quality_before_metadata_confidence;
         CREATE INDEX idx_candidate_quality_status
             ON candidate_quality(quality_status, quality_score DESC);
@@ -1963,6 +1964,21 @@ MIGRATIONS = [
     ),
     (
         36,
+        """
+        DELETE FROM candidate_quality
+        WHERE NOT EXISTS (
+            SELECT 1 FROM candidates WHERE id=candidate_quality.candidate_id
+        );
+        -- Maintenance connections can have foreign key enforcement disabled.
+        CREATE TRIGGER IF NOT EXISTS candidate_quality_after_delete
+        AFTER DELETE ON candidates
+        BEGIN
+            DELETE FROM candidate_quality WHERE candidate_id=OLD.id;
+        END;
+        """,
+    ),
+    (
+        37,
         """
         ALTER TABLE scoring_batches ADD COLUMN embedding_backend TEXT NOT NULL DEFAULT '';
         ALTER TABLE scoring_batches ADD COLUMN embedding_model TEXT NOT NULL DEFAULT '';

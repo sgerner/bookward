@@ -263,23 +263,23 @@ def test_put_settings_queues_rebuild_on_target_or_endpoint_change_and_skips_unre
     assert row("SELECT COUNT(*) AS count FROM jobs WHERE kind='rebuild_embeddings'")["count"] == 1
 
 
-def test_migration_36_and_scoring_batch_columns_preserve_immutability_and_legacy_policy_fallback(
+def test_migration_37_and_scoring_batch_columns_preserve_immutability_and_legacy_policy_fallback(
     tmp_path: Path, monkeypatch
 ):
     from afterword_engine import scoring_evidence as scoring_evidence_module
     from afterword_engine.database import _execute_migration_script
 
-    upgrade_db = tmp_path / "migration-35-to-36.db"
+    upgrade_db = tmp_path / "migration-36-to-37.db"
     monkeypatch.setattr(settings, "db", str(upgrade_db))
 
-    # Build a real database through Migration 35 (simulating pre-Migration-36 main state).
+    # Build a real database through Migration 36 (simulating pre-Migration-37 main state).
     raw_con = sqlite3.connect(upgrade_db)
     try:
         raw_con.execute(
             "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
         for version, sql in MIGRATIONS:
-            if version >= 36:
+            if version >= 37:
                 continue
             _execute_migration_script(raw_con, sql)
             raw_con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
@@ -287,11 +287,11 @@ def test_migration_36_and_scoring_batch_columns_preserve_immutability_and_legacy
     finally:
         raw_con.close()
 
-    # Re-run initialize() twice to apply Migration 36 and verify idempotency + immutability.
+    # Re-run initialize() twice to apply Migration 37 and verify idempotency + immutability.
     initialize(seed_demo=False)
     initialize(seed_demo=False)
 
-    assert row("SELECT version FROM schema_migrations WHERE version=36") == {"version": 36}
+    assert row("SELECT version FROM schema_migrations WHERE version=37") == {"version": 37}
 
     with transaction() as con:
         cols = {

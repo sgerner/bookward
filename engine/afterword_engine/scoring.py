@@ -223,12 +223,26 @@ async def score_all(
         "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
         "FROM read_metadata WHERE verified_work_id!=''"
     )
-    from .ingestion import read_identity_rows_with_current_verified_work_ids
+    from .ingestion import (
+        apply_eligible_source_attribution,
+        has_candidate_sources_table,
+        read_identity_rows_with_current_verified_work_ids,
+        resolve_eligible_candidate_sources,
+    )
 
     read_identity_history = read_identity_rows_with_current_verified_work_ids(
         read_history, read_metadata_rows
     )
     read_identity_index = ReadIdentityIndex.from_reads(read_identity_history)
+    cs_enabled_clause = (
+        "    OR EXISTS ("
+        "        SELECT 1 FROM candidate_sources cs "
+        "        JOIN sources s2 ON s2.id=cs.source_id "
+        "        WHERE cs.candidate_id=c.id AND s2.enabled=1"
+        "    )"
+        if has_candidate_sources_table()
+        else ""
+    )
     candidates = rows(
         "SELECT c.*, COALESCE(s.name, '') AS source_name, "
         "COALESCE(s.weight, 1.0) AS source_weight, "
@@ -248,28 +262,56 @@ async def score_all(
         "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
         "WHERE c.status IN ('saved','imported') "
         "OR (c.status IN ('new','recommended','maybe_later') "
-        "    AND q.quality_status='accepted' AND COALESCE(s.enabled, 0)=1) "
+        "    AND q.quality_status='accepted' "
+        f"    AND (COALESCE(s.enabled, 0)=1 {cs_enabled_clause})) "
         "OR (c.status='rejected' AND q.quality_status='accepted' "
-        "    AND COALESCE(s.enabled, 0)=1 "
+        f"    AND (COALESCE(s.enabled, 0)=1 {cs_enabled_clause}) "
         "    AND EXISTS (SELECT 1 FROM feedback f WHERE f.candidate_id=c.id "
         "                AND f.action='reject' AND f.undone_at IS NULL))"
     )
-    candidates = [
-        item for item in candidates
-        if not read_identity_index.matches(item)
+    source_gated_candidates = [
+        item
+        for item in candidates
+        if item["status"] in {"new", "recommended", "maybe_later", "rejected"}
     ]
-    with transaction() as con:
-        verify_embedding_target_fence(con, fence)
-        con.execute(
-            """UPDATE candidates SET status='new', score=0, explanation='[]',
-            score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
-            WHERE status='recommended' AND id IN (
-                SELECT c.id FROM candidates c
-                LEFT JOIN sources s ON s.id=c.source_id
-                LEFT JOIN candidate_quality q ON q.candidate_id=c.id
-                WHERE COALESCE(s.enabled, 0)=0 OR COALESCE(q.quality_status, 'pending')!='accepted'
-            )"""
+    eligible_sources = resolve_eligible_candidate_sources(source_gated_candidates)
+    discover_eligible_ids = {
+        int(item["id"])
+        for item in candidates
+        if item["status"] in {"new", "recommended", "maybe_later"}
+        and int(item["id"]) in eligible_sources
+    }
+    demote_ids = [
+        int(item["id"])
+        for item in rows("SELECT id FROM candidates WHERE status='recommended'")
+        if int(item["id"]) not in discover_eligible_ids
+    ]
+    if demote_ids:
+        with transaction() as con:
+            verify_embedding_target_fence(con, fence)
+            for start in range(0, len(demote_ids), 400):
+                batch = demote_ids[start : start + 400]
+                placeholders = ",".join("?" for _ in batch)
+                con.execute(
+                    f"""UPDATE candidates SET status='new', score=0, explanation='[]',
+                    score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
+                    WHERE status='recommended' AND id IN ({placeholders})""",
+                    batch,
+                )
+    eligible_candidates = []
+    for item in candidates:
+        if read_identity_index.matches(item):
+            continue
+        if item["status"] in {"saved", "imported"}:
+            eligible_candidates.append(dict(item))
+            continue
+        eligible_source = eligible_sources.get(int(item["id"]))
+        if eligible_source is None:
+            continue
+        eligible_candidates.append(
+            apply_eligible_source_attribution(dict(item), eligible_source)
         )
+    candidates = eligible_candidates
     if not candidates: return 0
     interaction_candidates = rows(
         """SELECT DISTINCT c.* FROM candidates c WHERE c.id IN (
