@@ -217,20 +217,25 @@ def _metadata_confidence(candidate: dict[str, Any]) -> float:
     )
 
 
-def _ranked_read_recency_key(
+def _duplicate_read_sort_key(
     read: dict[str, Any],
     *,
     position: int = 0,
-) -> tuple[int, float, str, int]:
-    raw_read_at = str(read.get("read_at") or "").strip()
-    has_read_at = 1 if raw_read_at else 0
-    parsed = _parse_read_datetime(raw_read_at) if has_read_at else None
-    timestamp = parsed.timestamp() if parsed is not None else 0.0
+) -> tuple[int, int, float, int, int]:
+    day = _read_day(read.get("read_at"))
+    parsed = _parse_read_datetime(read.get("read_at")) if day is not None else None
+    raw_id = read.get("id", 0)
     try:
-        read_id = int(read.get("id") or 0)
+        read_id = int(0 if raw_id is None else raw_id)
     except (TypeError, ValueError):
         read_id = 0
-    return (has_read_at, timestamp, raw_read_at, read_id if read_id else position)
+    return (
+        0 if day is not None else 1,
+        -day.toordinal() if day is not None else 0,
+        -parsed.timestamp() if parsed is not None else 0.0,
+        read_id,
+        position,
+    )
 
 
 def rank_candidates(
@@ -245,10 +250,11 @@ def rank_candidates(
     """Rank candidates using positive/negative neighborhoods and author affinity.
 
     The returned rows contain the original candidate fields plus ``score`` and
-    ``explanation``. Duplicate read identities are deterministically reduced to
-    the most recent rated entry, which keeps repeated imports from overweighting
-    history while reflecting updated ratings. ``exclude_candidate_identity``
-    supports leave-one-out scoring for books that are already in the read history.
+    ``explanation``. Duplicate and variant read identities are deterministically
+    reduced to the newest valid completion day (falling back to the lowest read
+    id), which keeps repeated imports from overweighting history while
+    reflecting updated ratings. ``exclude_candidate_identity`` supports
+    leave-one-out scoring for books that are already in the read history.
     """
     if len(reads) != len(read_vectors) or len(candidates) != len(candidate_vectors):
         raise ValueError("items and embedding vectors must have equal lengths")
@@ -257,17 +263,17 @@ def rank_candidates(
     read_matrix = normalized_vector_matrix(read_vectors)
     dimensions = read_matrix.shape[1]
     candidate_matrix = normalized_vector_matrix(candidate_vectors, dimensions or None)
-    rated_pairs: list[tuple[tuple[int, float, str, int], dict[str, Any], np.ndarray]] = []
+    rated_pairs: list[tuple[tuple[int, int, float, int, int], dict[str, Any], np.ndarray]] = []
     for position, (read, vector) in enumerate(zip(reads, read_matrix)):
         if not 1 <= float(read.get("rating") or 0) <= 5:
             continue
         rated_pairs.append(
-            (_ranked_read_recency_key(read, position=position), read, vector)
+            (_duplicate_read_sort_key(read, position=position), read, vector)
         )
-    rated_pairs.sort(key=lambda entry: entry[0], reverse=True)
+    rated_pairs.sort(key=lambda entry: entry[0])
     kept_matcher = BookRowIdentityMatcher()
     kept_pairs: list[tuple[dict[str, Any], np.ndarray]] = []
-    for _recency_key, read, vector in rated_pairs:
+    for _sort_key, read, vector in rated_pairs:
         if kept_matcher.matches(read):
             continue
         kept_matcher.add(read)

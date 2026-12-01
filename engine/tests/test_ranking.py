@@ -1,8 +1,7 @@
 import numpy as np
 import pytest
 
-from afterword_engine.ranking import _read_day, rank_candidates
-from afterword_engine.scoring import _normalized_vectors
+from afterword_engine.ranking import _read_day, normalized_vector_matrix, rank_candidates
 from afterword_engine.embeddings import cosine
 
 
@@ -45,8 +44,44 @@ def test_batching_and_duplicate_reads_are_deterministic():
     second = rank_candidates(reads, [[1, 0], [1, 0]], candidates, vectors)
     assert [(x["id"], x["score"]) for x in first] == [(x["id"], x["score"]) for x in second]
     assert len(first) == 80
-    single = rank_candidates([reads[0]], [[1, 0]], candidates, vectors)
+    single = rank_candidates([reads[1]], [[1, 0]], candidates, vectors)
     assert [r["score"] for r in first] == [r["score"] for r in single]
+
+
+def test_duplicate_reads_prefer_newer_valid_read_day_before_lowest_id():
+    candidate = [book(10, "Candidate", "New")]
+    candidate_vectors = [[1.0, 0.0]]
+
+    older_disliked = {**book(1, "Piranesi", "Susanna Clarke", 1), "read_at": "2021-04-01"}
+    newer_loved = {
+        **book(2, "Piranesi (Unabridged)", "Susanna Clarke", 5),
+        "read_at": "2025/08/15",
+    }
+    expected_loved = rank_candidates([newer_loved], [[1.0, 0.0]], candidate, candidate_vectors)[0]["score"]
+    expected_disliked = rank_candidates([older_disliked], [[1.0, 0.0]], candidate, candidate_vectors)[0]["score"]
+    assert expected_loved > expected_disliked
+
+    for ordered_reads in ([older_disliked, newer_loved], [newer_loved, older_disliked]):
+        ranked = rank_candidates(ordered_reads, [[1.0, 0.0], [1.0, 0.0]], candidate, candidate_vectors)
+        assert ranked[0]["score"] == expected_loved
+
+    # Valid completion date wins over undated or invalid-date duplicate with lower id.
+    undated_lower_id = {**book(1, "Piranesi", "Susanna Clarke", 1), "read_at": "not-a-date"}
+    ranked_vs_undated = rank_candidates(
+        [undated_lower_id, newer_loved], [[1.0, 0.0], [1.0, 0.0]], candidate, candidate_vectors
+    )
+    assert ranked_vs_undated[0]["score"] == expected_loved
+
+    # Same completion day falls back to the lowest read id.
+    same_day_low_id = {**book(1, "Piranesi", "Susanna Clarke", 1), "read_at": "2025-08-15"}
+    same_day_high_id = {**book(2, "Piranesi", "Susanna Clarke", 5), "read_at": "2025/08/15"}
+    expected_same_day = rank_candidates(
+        [same_day_low_id], [[1.0, 0.0]], candidate, candidate_vectors
+    )[0]["score"]
+    ranked_same_day = rank_candidates(
+        [same_day_high_id, same_day_low_id], [[1.0, 0.0], [1.0, 0.0]], candidate, candidate_vectors
+    )
+    assert ranked_same_day[0]["score"] == expected_same_day
 
 
 def test_invalid_or_mismatched_vectors_fail_cleanly():
@@ -64,15 +99,15 @@ def test_large_finite_vectors_keep_direction_during_normalization():
         [[1e300, 0]],
     )
     assert ranked[0]["score"] == 97.0
-    np.testing.assert_allclose(_normalized_vectors([[1e300, 0]]), [[1, 0]])
+    np.testing.assert_allclose(normalized_vector_matrix([[1e300, 0]]), [[1, 0]])
     assert cosine([1e300, 0], [1e300, 0]) == 1.0
 
 
 def test_scoring_normalization_rejects_nonfinite_and_ragged_vectors():
     with pytest.raises(ValueError, match="finite"):
-        _normalized_vectors([[np.inf, 0]])
+        normalized_vector_matrix([[np.inf, 0]])
     with pytest.raises(ValueError, match="numeric rows"):
-        _normalized_vectors([[1, 0], [1]])
+        normalized_vector_matrix([[1, 0], [1]])
 
 
 def test_formula_parity_no_negative_neighbors_and_zero_vectors_stay_finite():
