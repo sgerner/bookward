@@ -604,6 +604,131 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
     ]
 
 
+def test_import_goodreads_csv_accepts_completed_custom_shelves_and_skips_abandoned_or_unrated(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.identity import read_metadata_identity_hash
+    from afterword_engine.ingestion import import_csv, import_goodreads_csv
+
+    db_path = tmp_path / "custom_goodreads_shelves.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('currently-reading', 'goodreads_rss', 'Book Club Pick', 'Club Author')"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    csv_data = (
+        "Title,Author,Additional Authors,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN,ISBN13\n"
+        'All-Time Favorite,"R.F. Kuang",,5,,2025/01/10,favorites,="0063250837",=""\n'
+        'Book Club Pick,Club Author,,0,2025/09/20,2025/09/01,book-club,="",="9780593135204"\n'
+        'Someday Wishlist,Wish Writer,,0,,2025/10/01,wishlist,="",=""\n'
+        'Abandoned DNF,Quit Writer,,2,2025/10/05,2025/10/01,dnf,="",=""\n'
+        'Did Not Finish Shelf,Quit Writer Two,,1,2025/10/06,2025/10/01,did-not-finish,="",=""\n'
+        'Abandoned Custom,Quit Writer Three,,3,,2025/10/01,abandoned,="",=""\n'
+        'Still Queued,Queue Writer,,4,,2025/11/01,to-read,="0441172717",=""\n'
+    ).encode("utf-8")
+
+    assert import_goodreads_csv(csv_data) == 2
+
+    con = sqlite3.connect(db_path)
+    con.row_factory = sqlite3.Row
+    try:
+        imported_reads = [
+            (r["title"], r["author"], r["rating"], r["read_at"], r["isbn"])
+            for r in con.execute("SELECT * FROM reads ORDER BY title").fetchall()
+        ]
+        shelf_rows = [
+            (r["shelf"], r["source"], r["title"], r["isbn"])
+            for r in con.execute(
+                "SELECT shelf, source, title, isbn FROM goodreads_shelf_items ORDER BY title"
+            ).fetchall()
+        ]
+
+        con.execute(
+            "UPDATE reads SET openlibrary_work_id='/works/OL777W' WHERE title='All-Time Favorite'"
+        )
+        fav_row = dict(
+            con.execute("SELECT * FROM reads WHERE title='All-Time Favorite'").fetchone()
+        )
+        initial_hash = read_metadata_identity_hash(fav_row)
+        con.execute(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,"
+            "identity_provider_id,identity_hash,description) VALUES(?,?,?,?,?,?)",
+            (
+                fav_row["id"],
+                "/works/OL777W",
+                "openlibrary",
+                "/works/OL777W",
+                initial_hash,
+                "Verified metadata preserved across StoryGraph edition re-import.",
+            ),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    assert imported_reads == [
+        ("All-Time Favorite", "R.F. Kuang", 5.0, None, "9780063250833"),
+        ("Book Club Pick", "Club Author", None, "2025/09/20", "9780593135204"),
+    ]
+    assert shelf_rows == [
+        ("to-read", "goodreads_csv", "Still Queued", "9780441172719"),
+    ]
+
+    storygraph_reimport = (
+        "Title,Authors,ISBN/UID,Read Status,Date Added,Last Date Read,Star Rating\n"
+        '"All-Time Favorite (Unabridged)","R. F. Kuang, Narrator Credit",9780008532819,read,2025/01/01,2025/02/14,\n'
+        '"Coauthored Queue","Amal El-Mohtar, Max Gladstone",9781534431003,currently-reading,2026/02/10,,\n'
+    ).encode("utf-8")
+    assert import_csv(storygraph_reimport) == {"imported": 1, "source": "storygraph_csv"}
+
+    con = sqlite3.connect(db_path)
+    con.row_factory = sqlite3.Row
+    try:
+        reconciled = dict(
+            con.execute("SELECT * FROM reads WHERE title='All-Time Favorite'").fetchone()
+        )
+        total_reads = con.execute("SELECT COUNT(*) FROM reads").fetchone()[0]
+        cached_meta = con.execute(
+            "SELECT verified_work_id, identity_hash, description FROM read_metadata WHERE read_id=?",
+            (reconciled["id"],),
+        ).fetchone()
+        sg_shelf = con.execute(
+            "SELECT shelf, title, author, additional_authors, isbn "
+            "FROM goodreads_shelf_items WHERE title='Coauthored Queue'"
+        ).fetchone()
+    finally:
+        con.close()
+
+    assert total_reads == 2
+    assert reconciled["author"] == "R.F. Kuang"
+    assert reconciled["additional_authors"] == "Narrator Credit"
+    assert reconciled["rating"] == 5.0
+    assert reconciled["read_at"] == "2025/02/14"
+    assert reconciled["isbn"] == "9780063250833"
+    assert reconciled["openlibrary_work_id"] == "/works/OL777W"
+    assert read_metadata_identity_hash(reconciled) == initial_hash
+    assert tuple(cached_meta) == (
+        "/works/OL777W",
+        initial_hash,
+        "Verified metadata preserved across StoryGraph edition re-import.",
+    )
+    assert tuple(sg_shelf) == (
+        "currently-reading",
+        "Coauthored Queue",
+        "Amal El-Mohtar",
+        "Max Gladstone",
+        "9781534431003",
+    )
+
+
 def test_migration_32_recovers_hidden_rows_preserving_user_feedback_dedupes_shelves_and_isolates_profiles(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1560,3 +1685,213 @@ def test_multi_tracker_imports_map_shelves_and_skip_abandoned_or_custom_shelves(
     ]
 
 
+def test_unrated_rss_and_csv_syncs_normalize_zero_and_preserve_existing_and_fractional_ratings(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect
+    from afterword_engine.ingestion import import_csv, import_goodreads_csv, import_goodreads_rss
+
+    db_path = tmp_path / "preserve_ratings.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    storygraph_initial = (
+        "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
+        "Piranesi,Susanna Clarke,9781635575637,read,2025/08/12,4.75\n"
+        "Quarter Star Trial,Experimental Writer,,read,2025/08/15,0.25\n"
+    ).encode("utf-8")
+    assert import_csv(storygraph_initial) == {"imported": 2, "source": "storygraph_csv"}
+
+    rss_unrated = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Piranesi</title>
+        <author_name>Susanna Clarke</author_name>
+        <user_rating>0</user_rating>
+        <user_read_at>2025/08/12</user_read_at>
+        <isbn13>9781635575637</isbn13>
+      </item>
+      <item>
+        <title>Quarter Star Trial</title>
+        <author_name>Experimental Writer</author_name>
+        <user_rating>0</user_rating>
+        <user_read_at>2025/08/15</user_read_at>
+        <isbn13>9780306406157</isbn13>
+      </item>
+      <item>
+        <title>Fresh Unrated RSS Read</title>
+        <author_name>Reader Author</author_name>
+        <user_rating>0</user_rating>
+        <user_read_at>2025/09/01</user_read_at>
+      </item>
+      <item>
+        <title>Negative RSS Read</title>
+        <author_name>Reader Author</author_name>
+        <user_rating>-1</user_rating>
+        <user_read_at>2025/09/02</user_read_at>
+      </item>
+    </channel></rss>"""
+
+    current_xml = rss_unrated
+
+    async def fake_fetch_bytes(url: str, **kwargs):
+        return current_xml, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_fetch_bytes)
+    assert (
+        asyncio.run(
+            import_goodreads_rss("https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read")
+        )
+        == 4
+    )
+
+    with connect() as con:
+        rows_after_rss = {
+            r["title"]: (r["rating"], r["isbn"])
+            for r in con.execute("SELECT title, rating, isbn FROM reads").fetchall()
+        }
+    assert rows_after_rss == {
+        "Piranesi": (4.75, "9781635575637"),
+        "Quarter Star Trial": (0.25, "9780306406157"),
+        "Fresh Unrated RSS Read": (None, None),
+        "Negative RSS Read": (None, None),
+    }
+
+    unrated_goodreads_csv = (
+        "Title,Author,Additional Authors,My Rating,Date Read,Exclusive Shelf,ISBN13\n"
+        "Piranesi,Susanna Clarke, Foreword Writer,0,2025/08/12,read,=\"9781635575637\"\n"
+        "Quarter Star Trial,Experimental Writer,,0,2025/08/15,read,=\"9780306406157\"\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(unrated_goodreads_csv) == 2
+
+    unrated_storygraph_csv = (
+        "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
+        "Piranesi,Susanna Clarke,9781635575637,read,2025/08/12,\n"
+    ).encode("utf-8")
+    assert import_csv(unrated_storygraph_csv) == {"imported": 1, "source": "storygraph_csv"}
+
+    with connect() as con:
+        rows_after_csv = {
+            r["title"]: (r["rating"], r["additional_authors"])
+            for r in con.execute("SELECT title, rating, additional_authors FROM reads").fetchall()
+        }
+    assert rows_after_csv["Piranesi"] == (4.75, "Foreword Writer")
+    assert rows_after_csv["Quarter Star Trial"] == (0.25, "")
+
+    current_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Fresh Unrated RSS Read</title>
+        <author_name>Reader Author</author_name>
+        <user_rating>5</user_rating>
+        <user_read_at>2025/09/01</user_read_at>
+      </item>
+    </channel></rss>"""
+    assert (
+        asyncio.run(
+            import_goodreads_rss("https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read")
+        )
+        == 1
+    )
+    with connect() as con:
+        updated_rating = con.execute(
+            "SELECT rating FROM reads WHERE title='Fresh Unrated RSS Read'"
+        ).fetchone()["rating"]
+    assert updated_rating == 5.0
+
+
+def test_purge_deleted_shelf_evidence_does_not_collide_with_remaining_or_read_series_sequels(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect, transaction
+    from afterword_engine.main import tracked_recommendations
+
+    db_path = tmp_path / "sequel_shelf_purge.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) "
+            "VALUES(999, 'Curated', 'https://example.com/feed', 'rss', 1)"
+        )
+        for cid, title in (
+            (201, "The Dark Tower: The Gunslinger"),
+            (202, "The Dark Tower: The Drawing of the Three"),
+        ):
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, description, genres, status, normalized_key) "
+                "VALUES(?, 999, ?, 'Stephen King', 'Dark fantasy', '[\"fantasy\"]', 'new', ?)",
+                (cid, title, normalize_key(title, "Stephen King")),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, "
+                "metadata_confidence=1.0 WHERE candidate_id=?",
+                (cid,),
+            )
+
+    csv_initial = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "The Dark Tower: The Waste Lands,Stephen King,5,2025/05/01,2025/04/01,read,\n"
+        "The Dark Tower: The Gunslinger,Stephen King,0,,2026/01/10,to-read,\n"
+        "The Dark Tower: The Drawing of the Three,Stephen King,0,,2026/01/11,to-read,\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(csv_initial) == 1
+
+    # Score & serve Gunslinger first, then score & serve Drawing of the Three separately.
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected' WHERE id=202")
+    assert asyncio.run(score_all("local", "hashing-768")) == 1
+    with connect() as con:
+        _, gunslinger_run = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        gunslinger_batch = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=201"
+        ).fetchone()[0]
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected' WHERE id=201")
+        con.execute("UPDATE candidates SET status='new', score=0.0 WHERE id=202")
+    assert asyncio.run(score_all("local", "hashing-768")) == 1
+    with connect() as con:
+        _, drawing_run = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        drawing_batch = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=202"
+        ).fetchone()[0]
+
+    # Re-import CSV dropping Gunslinger from to-read while keeping Waste Lands (read) and Drawing (to-read).
+    csv_after = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "The Dark Tower: The Waste Lands,Stephen King,5,2025/05/01,2025/04/01,read,\n"
+        "The Dark Tower: The Drawing of the Three,Stephen King,0,,2026/01/11,to-read,\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(csv_after) == 1
+
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?", (gunslinger_batch,)
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (gunslinger_run,)
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?", (drawing_batch,)
+            ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (drawing_run,)
+            ).fetchone()
+            is not None
+        )

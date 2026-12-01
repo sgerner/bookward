@@ -61,7 +61,7 @@ Choose the feeds that shape your recommendations. A permanent source can refresh
 
 - Start with a zero-download local hashing embedder that works on CPU-only machines.
 - Switch to FastEmbed, Ollama, or an OpenAI-compatible remote embedding endpoint when you want to experiment.
-- Add permanent feeds or one-time imports from public, HTTPS-accessible pages.
+- Add permanent feeds or one-time imports from public, HTTPS-accessible pages, or batch-import and export custom feed subscriptions as OPML.
 - Set source refresh cadence to manual-only, every 6 hours, daily, or weekly.
 - Send weekly digests to Discord, SMTP email, or both, with minimum-score and “only new books” controls.
 
@@ -100,6 +100,7 @@ The v1 API supports recommendations and feedback, source listing and management,
 - `POST /api/v1/recommendations/{id}/feedback` — send `{"action":"save"}`, `reject`, `maybe_later`, or `restore`. Only `reject` is a negative learning signal; `maybe_later` is neutral.
 - `POST /api/v1/recommendations/{id}/undo` — send `{"decision_id":123}` from a recent feedback response to undo the latest choice.
 - `GET /api/v1/sources` — list configured sources.
+- `GET /api/v1/sources/opml` and `POST /api/v1/sources/opml` — export enabled custom feeds as OPML 2.0 XML or batch-import an OPML subscription file (up to 2 MB or 250 feeds).
 - `POST /api/v1/sync` — queue a source refresh and return a job ID.
 - `GET /api/v1/jobs/{id}` — check a background job.
 
@@ -177,9 +178,10 @@ The first eight discovery recommendations use a bounded anti-redundancy pass to 
 
 ### Prerequisites
 
-- Node.js 24 or newer
+- Node.js 24 (24.x)
 - Python 3.12 or newer
 - [uv](https://docs.astral.sh/uv/) for the Python environment
+- Headless Chrome or Chromium for `npm test` browser specs (resolved from `CHROME_BIN`, standard OS paths, `PATH`, or `~/.cache/ms-playwright`)
 - Docker and Docker Compose are optional for local development
 
 ### 1. Install dependencies
@@ -324,7 +326,7 @@ The engine also persists source cadence and application settings in SQLite, so c
 Run the same checks used by CI before opening a pull request:
 
 ~~~
-# Frontend
+# Frontend (npm test requires headless Chrome or Chromium; set CHROME_BIN to override)
 npm run check
 npm test
 npm run build
@@ -332,21 +334,29 @@ npm run build
 # Engine
 uv sync --project engine --extra dev --locked
 uv run --project engine python -c 'import pathlib, tomllib; d = tomllib.loads(pathlib.Path("engine/pyproject.toml").read_text(encoding="utf-8")); req, grp = d["build-system"]["requires"], d["dependency-groups"]["build"]; assert req == grp, f"build-system.requires ({req}) != dependency-groups.build ({grp})"'
-uv run --project engine pytest -q engine/tests
+uv run --project engine pytest -q -n auto --dist worksteal engine/tests
 uv run --project engine python -m compileall -q engine/afterword_engine
 
 # First-run web/engine integration, with isolated temporary data (requires the web build)
 uv run --project engine python scripts/community_smoke.py
 
-# Optional container validation and disposable container smoke check
+# Optional container validation and disposable full-stack container smoke check
+# (omit BOOKWARD_SMOKE_FULL_STACK=1 for lightweight external/mock smoke checks)
 docker compose --profile ollama -f compose.yaml config --quiet
 docker compose --profile ollama -f compose.yaml -f compose.gpu.yaml config --quiet
-ORIGIN=http://127.0.0.1:3000 docker compose -p bookward-smoke up --build -d
-BOOKWARD_SMOKE_URL=http://127.0.0.1:3000 uv run --project engine python scripts/community_smoke.py
+ORIGIN=http://127.0.0.1:3000 ADDRESS_HEADER=x-forwarded-for XFF_DEPTH=1 \
+  BACKUP_INTERVAL_HOURS=0 SOURCE_SYNC_INTERVAL_HOURS=0 \
+  ENGINE_SERVICE_SECRET="$(openssl rand -hex 32)" \
+  docker compose -p bookward-smoke up --build -d --wait
+BOOKWARD_SMOKE_URL=http://127.0.0.1:3000 BOOKWARD_SMOKE_FULL_STACK=1 \
+  uv run --project engine python scripts/community_smoke.py
+test "$(docker compose -p bookward-smoke logs engine 2>&1 | grep -c 'Rate-limited login password verification')" -eq 2
 docker compose -p bookward-smoke down -v
 ~~~
 
-The frontend suite covers Svelte/type checks and unit tests; `npm run check` fails on Svelte warnings (compiler, accessibility, and CSS). The engine suite covers imports, source validation, scoring, jobs, Librarr idempotency, digest delivery, and secret handling. Engine `pytest` runs offline by default: `engine/tests/conftest.py` disables startup background loops (`settings.enable_background_loops = False` via an autouse fixture), skips Open Library rate-limit sleeps, and blocks non-loopback network sockets so unmocked external calls fail immediately while allowing loopback (`127.0.0.1`, `::1`, `localhost`), ASGI `TestClient`, and `respx` or `httpx.MockTransport` mocks. Production runs, Docker containers, and `scripts/community_smoke.py` keep `AFTERWORD_ENABLE_BACKGROUND_LOOPS=true` by default; see [AGENTS.md](AGENTS.md) for per-test overrides. The GitHub Actions workflow also runs CodeQL, dependency review, and both Docker image builds with container startup and HTTP smoke checks on pull requests.
+The frontend suite covers Svelte/type checks, Node unit tests, and real headless Chrome/Chromium DOM tests (set `CHROME_BIN` to use a specific browser binary when Chrome or Chromium is not at a standard OS path, on `PATH`, or in `~/.cache/ms-playwright`); `npm run check` fails on Svelte warnings (compiler, accessibility, and CSS).
+
+The engine suite covers imports, source validation, scoring, jobs, Librarr idempotency, digest delivery, and secret handling, and runs across CPU cores with `pytest-xdist` (`-n auto --dist worksteal`). Engine `pytest` runs offline with fast KDF fixtures by default: `engine/tests/conftest.py` disables startup background loops (`settings.enable_background_loops = False` via an autouse fixture), substitutes lightweight `Argon2id` and `PBKDF2` work factors (use `@pytest.mark.production_kdf` or the `restore_production_kdf` fixture to verify production KDF parameters and flush `_VERIFIED_TOKEN_DIGESTS`), skips Open Library rate-limit sleeps, and blocks non-loopback network sockets so unmocked external calls fail immediately while allowing loopback (`127.0.0.1`, `::1`, `localhost`), ASGI `TestClient`, and `respx` or `httpx.MockTransport` mocks. Production runs, Docker containers, and `scripts/community_smoke.py` keep `AFTERWORD_ENABLE_BACKGROUND_LOOPS=true` and full production KDF work factors by default; see [AGENTS.md](AGENTS.md) for per-test overrides. The GitHub Actions workflow also runs CodeQL, dependency review, and both Docker image builds with container startup and HTTP smoke checks on pull requests.
 
 ## Contributing
 
@@ -394,7 +404,7 @@ The default local embedder is intentionally small and predictable. FastEmbed, Ol
 
 Use a full CSV or TSV export from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing for historical data. The Goodreads RSS feed is designed for incremental refreshes of recent reads, not for reconstructing an entire library.
 
-Goodreads, BookWyrm, Calibre, Open Library, OpenReads, and LibraryThing exports also store secondary co-authors on completed reads and `to-read` / `currently-reading` shelf items for co-author matching. Upgrading an existing database adds empty `additional_authors` columns without a backfill, so previously imported reads and shelves match no secondary co-authors until you re-import your library export (Goodreads RSS feeds only include the primary author). Because `candidates` has no `additional_authors` column, structured co-author matching is read/shelf-side only: a read with `additional_authors` hides a candidate credited to that co-author, whereas a single-author read only matches a co-authored candidate when both contributors appear in `candidates.author` or the records share a valid ISBN or verified work ID. Partial contributor overlap requires an exact/genre-edition title match (intentionally matching co-credited editions of the same title while requiring the full contributor set to match before applying omitted-subtitle prefix matching).
+Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, and LibraryThing exports also store secondary co-authors on completed reads and `to-read` / `currently-reading` shelf items for co-author matching. Upgrading an existing database adds empty `additional_authors` columns without a backfill, so previously imported reads and shelves match no secondary co-authors until you re-import your library export (Goodreads RSS feeds only include the primary author). Because `candidates` has no `additional_authors` column, structured co-author matching is read/shelf-side only: a read with `additional_authors` hides a candidate credited to that co-author, whereas a single-author read only matches a co-authored candidate when both contributors appear in `candidates.author` or the records share a valid ISBN or verified work ID. Partial contributor overlap requires an exact/genre-edition title match (intentionally matching co-credited editions of the same title while requiring the full contributor set to match before applying omitted-subtitle prefix matching).
 
 CSV and TSV historical imports (Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, and LibraryThing) and manual historical imports contribute time-based read outcomes only when they include a valid completion date. Their import time is not treated as the date the book was read; current manual read marks still use their creation time when no date is supplied.
 
