@@ -90,7 +90,9 @@ describe('ChipToggle primitive', () => {
 		expect(chipSource).toContain('border: 2px solid var(--control-border-strong, currentColor)');
 		expect(chipSource).toContain('var(--focus-ring-outer)');
 		expect(chipSource).toContain('border: 2px solid Highlight');
-		expect(chipSource).toContain('prefers-reduced-motion: reduce');
+		expect(chipSource).toContain('#lib/motion.js');
+		expect(chipSource).not.toMatch(/function\s+motionDuration\b/);
+		expect(chipSource).not.toContain('prefers-reduced-motion');
 
 		const inactive = render(ChipToggle, {
 			props: {
@@ -182,7 +184,9 @@ describe('ToggleButtonGroup and SegmentedTabs primitives', () => {
 		);
 		expect(groupSource).toContain('border: 2px solid var(--control-border-strong, currentColor)');
 		expect(groupSource).toContain('border: 2px solid Highlight');
-		expect(groupSource).toContain('prefers-reduced-motion: reduce');
+		expect(groupSource).toContain('#lib/motion.js');
+		expect(groupSource).not.toMatch(/function\s+motionDuration\b/);
+		expect(groupSource).not.toContain('prefers-reduced-motion');
 
 		const rendered = render(ToggleButtonGroup, {
 			props: {
@@ -222,7 +226,9 @@ describe('ToggleButtonGroup and SegmentedTabs primitives', () => {
 		expect(tabsSource).toContain('height: 2px');
 		expect(tabsSource).toContain('border: 2px solid var(--control-border-strong, currentColor)');
 		expect(tabsSource).toContain('border: 2px solid Highlight');
-		expect(tabsSource).toContain('prefers-reduced-motion: reduce');
+		expect(tabsSource).toContain('#lib/motion.js');
+		expect(tabsSource).not.toMatch(/function\s+motionDuration\b/);
+		expect(tabsSource).not.toContain('prefers-reduced-motion');
 
 		const rendered = render(SegmentedTabs, {
 			props: {

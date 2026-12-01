@@ -11,6 +11,7 @@
 <script lang="ts" generics="Value extends string | number | boolean = string | number | boolean">
 	import { Check } from '@lucide/svelte';
 	import { fade, scale } from 'svelte/transition';
+	import { motionDuration } from '#lib/motion.js';
 
 	let {
 		options,
@@ -35,11 +36,6 @@
 		disabled?: boolean;
 		onSelect?: (nextValue: Value) => void;
 	} = $props();
-
-	function motionDuration(duration: number): number {
-		if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return duration;
-		return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : duration;
-	}
 
 	function selectOption(option: ToggleButtonOption<Value>) {
 		if (disabled || option.disabled) return;
@@ -99,12 +95,6 @@
 		box-shadow:
 			0 0 0 2px var(--focus-ring-swatch-inner),
 			0 0 0 4px var(--focus-ring-outer);
-	}
-
-	@media (prefers-reduced-motion: reduce) {
-		.toggle-group-btn {
-			transition: none;
-		}
 	}
 
 	@media (forced-colors: active) {

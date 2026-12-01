@@ -217,12 +217,6 @@
 		border: 2px solid var(--control-border-strong, currentColor);
 	}
 
-	@media (prefers-reduced-motion: reduce) {
-		.theme-picker-option {
-			transition: none;
-		}
-	}
-
 	.theme-picker-option:focus-visible {
 		position: relative;
 		z-index: 1;

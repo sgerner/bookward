@@ -7162,12 +7162,6 @@
       0 0 0 4px var(--focus-ring-outer);
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .primary-nav-btn {
-      transition: none;
-    }
-  }
-
   @media (forced-colors: active) {
     .primary-nav-btn {
       border: 1px solid ButtonText;

@@ -8,6 +8,7 @@
 	import { Check } from '@lucide/svelte';
 	import type { Snippet } from 'svelte';
 	import { fade, scale } from 'svelte/transition';
+	import { motionDuration } from '#lib/motion.js';
 
 	let {
 		pressed = $bindable(false),
@@ -32,11 +33,6 @@
 		onToggle?: (nextPressed: boolean) => void;
 		children?: Snippet;
 	} = $props();
-
-	function motionDuration(duration: number): number {
-		if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return duration;
-		return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : duration;
-	}
 
 	function handleClick() {
 		if (disabled) return;
@@ -89,12 +85,6 @@
 		box-shadow:
 			0 0 0 2px var(--focus-ring-inner),
 			0 0 0 4px var(--focus-ring-outer);
-	}
-
-	@media (prefers-reduced-motion: reduce) {
-		.chip-toggle {
-			transition: none;
-		}
 	}
 
 	@media (forced-colors: active) {

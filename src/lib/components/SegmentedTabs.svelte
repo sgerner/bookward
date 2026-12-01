@@ -10,6 +10,7 @@
 <script lang="ts" generics="Value extends string = string">
 	import { fade, scale } from 'svelte/transition';
 	import { rovingFocus } from '#lib/actions/roving-focus.js';
+	import { motionDuration } from '#lib/motion.js';
 
 	let {
 		tabs,
@@ -61,11 +62,6 @@
 			focusedIndex = null;
 		}
 	});
-
-	function motionDuration(duration: number): number {
-		if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return duration;
-		return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : duration;
-	}
 
 	function activateIndex(index: number) {
 		const entry = tabs[index];
@@ -162,12 +158,6 @@
 		box-shadow:
 			0 0 0 2px var(--focus-ring-inner),
 			0 0 0 4px var(--focus-ring-outer);
-	}
-
-	@media (prefers-reduced-motion: reduce) {
-		.segmented-tab {
-			transition: none;
-		}
 	}
 
 	@media (forced-colors: active) {
