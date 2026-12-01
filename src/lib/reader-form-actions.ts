@@ -3,7 +3,7 @@ import { tick } from 'svelte';
 import { actionResultMessage } from '#lib/action-result-message.js';
 
 export type OptimisticChange = {
-	commit?: (committedStatus?: string) => void;
+	commit?: () => void;
 	rollback?: () => void;
 };
 
@@ -11,99 +11,79 @@ export function isTerminalUndoErrorStatus(status: number | undefined): boolean {
 	return status === 404 || status === 409;
 }
 
-export type UndoFocusLifecycle = {
-	afterOptimistic?: () => void;
-	afterSettled?: (outcome: {
-		failed: boolean;
-		terminalConflict: boolean;
-	}) => Promise<void> | void;
-};
+const FULL_RELOAD_PENDING_KEYS = new Set([
+	'sync',
+	'csv-import',
+	'goodreads-csv',
+	'rebuild-embeddings',
+	'restore-backup'
+]);
 
-export function createUndoDecisionSubmit(options: {
-	key: string;
-	setPending: (key: string, pending: boolean) => void;
-	startOptimistic: (formData: FormData) => OptimisticChange | void;
-	clearUndoKey: (key: string) => void;
-	clearUndoSnapshots?: (ids: number[]) => void;
-	announceError: (message: string) => void;
-	prepareFocusHandoff?: (context: {
-		ids: number[];
-		submitter: HTMLElement | null;
-	}) => UndoFocusLifecycle | void;
-}): SubmitFunction {
-	return ({ formData, submitter }) => {
-		const ids = [
-			...new Set(
-				formData
-					.getAll('id')
-					.map((value) => Number(value))
-					.filter((id) => Number.isInteger(id))
-			)
-		];
-		const focusLifecycle = options.prepareFocusHandoff?.({
-			ids,
-			submitter: submitter ?? null
-		});
-		options.setPending(options.key, true);
-		let change: OptimisticChange | void;
-		try {
-			change = options.startOptimistic(formData);
-		} catch {
-			change = undefined;
-		}
-		focusLifecycle?.afterOptimistic?.();
-		return async ({ update, result }) => {
-			const succeeded = result.type === 'success' || result.type === 'redirect';
-			let failed = !succeeded;
-			const status =
-				'status' in result && typeof result.status === 'number' ? result.status : undefined;
-			const terminalConflict = !succeeded && isTerminalUndoErrorStatus(status);
-			const rollback = () => {
-				try {
-					change?.rollback?.();
-				} catch {
-					// A rollback must never obscure the action result.
-				}
-			};
-			try {
-				if (!succeeded) {
-					rollback();
-				}
-				if (terminalConflict) {
-					options.clearUndoSnapshots?.(ids);
-					options.clearUndoKey(options.key);
-				}
-				if (result.type === 'error') {
-					options.announceError(actionResultMessage(result));
-					return;
-				}
-				await update({ navigate: false });
-				if (succeeded) {
-					options.clearUndoKey(options.key);
-					change?.commit?.();
-				}
-			} catch (error) {
-				failed = true;
-				rollback();
-				options.announceError(
-					error instanceof Error
-						? error.message
-						: 'The request could not be completed. Your change was reverted.'
-				);
-			} finally {
-				options.setPending(options.key, false);
-				await focusLifecycle?.afterSettled?.({ failed, terminalConflict });
-			}
-		};
-	};
+const RESET_ON_SUCCESS_PENDING_KEYS = new Set([
+	'source',
+	'create-api-token',
+	'csv-import',
+	'goodreads-csv',
+	'restore-backup'
+]);
+
+export function shouldResetPendingForm(key: string): boolean {
+	return RESET_ON_SUCCESS_PENDING_KEYS.has(key);
 }
 
-export function createMarkReadSubmit(options: {
+export function shouldReloadPendingAction(params: {
+	key: string;
+	action?: URL;
+	formData: FormData;
+	resultData?: Record<string, unknown>;
+	shouldReloadSourceToggle?: (resultData?: Record<string, unknown>, formData?: FormData) => boolean;
+}): boolean {
+	const { key, action, formData, resultData } = params;
+	if (resultData && typeof resultData.reloadWorkspace === 'boolean') {
+		if (key === 'toggle-default' || key.startsWith('toggle-source-')) {
+			return (
+				resultData.reloadWorkspace ||
+				Boolean(params.shouldReloadSourceToggle?.(resultData, formData))
+			);
+		}
+		return resultData.reloadWorkspace;
+	}
+	if (FULL_RELOAD_PENDING_KEYS.has(key)) {
+		return true;
+	}
+	if (key === 'goodreads-rss') {
+		const actionQuery = action?.search ?? '';
+		if (actionQuery.includes('disconnectGoodreads')) return false;
+		return Boolean(String(formData.get('url') ?? '').trim());
+	}
+	if (key === 'toggle-default' || key.startsWith('toggle-source-')) {
+		return Boolean(params.shouldReloadSourceToggle?.(resultData, formData));
+	}
+	return false;
+}
+
+function clearTransientSecretInputs(formElement: HTMLFormElement | undefined) {
+	if (!formElement || typeof formElement.querySelectorAll !== 'function') return;
+	for (const input of formElement.querySelectorAll('input[type="password"]')) {
+		if ('value' in input) {
+			(input as HTMLInputElement).value = '';
+		}
+	}
+	for (const checkbox of formElement.querySelectorAll(
+		'input[type="checkbox"][name="clear"], input[type="checkbox"][name="clearApiKey"]'
+	)) {
+		if ('checked' in checkbox) {
+			(checkbox as HTMLInputElement).checked = false;
+		}
+	}
+}
+
+export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 	bookId: number;
 	setError: (message: string) => void;
 	setPending: (key: string, pending: boolean) => void;
 	startOptimistic: (formData: FormData) => OptimisticChange | void;
-	onSuccess: () => void;
+	onSuccess: (data?: TData, formData?: FormData) => void;
 }): SubmitFunction {
 	const key = `shortlist-read-${options.bookId}`;
 	return ({ formData, submitter }) => {
@@ -131,8 +111,10 @@ export function createMarkReadSubmit(options: {
 					options.setError(actionResultMessage(result));
 					return;
 				}
-				await update({ reset: false, navigate: false });
-				options.onSuccess();
+				await update({ reset: false, navigate: false, invalidateAll: false });
+				const payload =
+					result.type === 'success' ? (result.data as TData | undefined) : undefined;
+				options.onSuccess(payload, formData);
 				change?.commit?.();
 			} catch (error) {
 				failed = true;
@@ -156,6 +138,279 @@ export function createMarkReadSubmit(options: {
 						submitter.focus({ preventScroll: true });
 					}
 				}
+			}
+		};
+	};
+}
+
+export function createUndoDecisionSubmit<
+	TData = Record<string, unknown>,
+	TState = void
+>(options: {
+	key: string;
+	setPending: (key: string, pending: boolean) => void;
+	startOptimistic: (formData: FormData) => OptimisticChange | void;
+	clearUndoKey: (key: string) => void;
+	clearUndoSnapshots?: (ids: number[]) => void;
+	announceError: (message: string) => void;
+	onSuccess?: (data?: TData, formData?: FormData) => void;
+	onBeforeOptimistic?: (params: {
+		formData: FormData;
+		submitter: HTMLElement | null;
+		ids: number[];
+	}) => TState;
+	onAfterOptimistic?: (state: TState) => void;
+	onFinally?: (params: {
+		failed: boolean;
+		terminalConflict: boolean;
+		submitter: HTMLElement | null;
+		state: TState;
+	}) => void | Promise<void>;
+}): SubmitFunction {
+	return ({ formData, submitter }) => {
+		const resolvedSubmitter = submitter ?? null;
+		const ids = [
+			...new Set(
+				formData
+					.getAll('id')
+					.map((value) => Number(value))
+					.filter((id) => Number.isInteger(id))
+			)
+		];
+		const state = options.onBeforeOptimistic?.({
+			formData,
+			submitter: resolvedSubmitter,
+			ids
+		}) as TState;
+		options.setPending(options.key, true);
+		let change: OptimisticChange | void;
+		try {
+			change = options.startOptimistic(formData);
+		} catch {
+			change = undefined;
+		}
+		options.onAfterOptimistic?.(state);
+		return async ({ update, result }) => {
+			const succeeded = result.type === 'success' || result.type === 'redirect';
+			let failed = !succeeded;
+			const status =
+				'status' in result && typeof result.status === 'number' ? result.status : undefined;
+			const terminalConflict = !succeeded && isTerminalUndoErrorStatus(status);
+			const rollback = () => {
+				try {
+					change?.rollback?.();
+				} catch {
+					// A rollback must never obscure the action result.
+				}
+			};
+			try {
+				if (!succeeded) {
+					rollback();
+				}
+				if (terminalConflict) {
+					options.clearUndoSnapshots?.(ids);
+					options.clearUndoKey(options.key);
+				}
+				if (result.type === 'error') {
+					options.announceError(actionResultMessage(result));
+					return;
+				}
+				await update({ reset: false, navigate: false, invalidateAll: false });
+				if (succeeded) {
+					options.clearUndoKey(options.key);
+					const payload =
+						result.type === 'success' ? (result.data as TData | undefined) : undefined;
+					options.onSuccess?.(payload, formData);
+					change?.commit?.();
+				}
+			} catch (error) {
+				failed = true;
+				rollback();
+				options.announceError(
+					error instanceof Error
+						? error.message
+						: 'The request could not be completed. Your change was reverted.'
+				);
+			} finally {
+				options.setPending(options.key, false);
+				await options.onFinally?.({
+					failed,
+					terminalConflict,
+					submitter: resolvedSubmitter,
+					state
+				});
+			}
+		};
+	};
+}
+
+export function createPendingActionSubmit<
+	TData = Record<string, unknown>,
+	TState = void
+>(options: {
+	key: string;
+	setPending: (key: string, pending: boolean) => void;
+	startOptimistic?: (formData: FormData) => OptimisticChange | void;
+	announceError: (message: string) => void;
+	shouldReloadSourceToggle?: (resultData?: Record<string, unknown>, formData?: FormData) => boolean;
+	onSuccess?: (params: {
+		key: string;
+		data?: TData;
+		formData: FormData;
+		reloadedWorkspace: boolean;
+		formElement?: HTMLFormElement;
+	}) => void;
+	onFailureData?: (params: {
+		key: string;
+		data?: TData;
+		formData: FormData;
+	}) => void;
+	onBeforeOptimistic?: (params: {
+		formData: FormData;
+		submitter: HTMLElement | null;
+	}) => TState;
+	onAfterOptimistic?: (state: TState) => void;
+	onFinally?: (params: {
+		failed: boolean;
+		submitter: HTMLElement | null;
+		state: TState;
+	}) => void | Promise<void>;
+}): SubmitFunction {
+	return ({ action, formData, formElement, submitter }) => {
+		const resolvedSubmitter = submitter ?? null;
+		if (
+			typeof HTMLButtonElement !== 'undefined' &&
+			resolvedSubmitter instanceof HTMLButtonElement &&
+			resolvedSubmitter.name &&
+			!formData.has(resolvedSubmitter.name)
+		) {
+			formData.set(resolvedSubmitter.name, resolvedSubmitter.value);
+		}
+		const state = options.onBeforeOptimistic?.({
+			formData,
+			submitter: resolvedSubmitter
+		}) as TState;
+		options.setPending(options.key, true);
+		let change: OptimisticChange | void;
+		try {
+			change = options.startOptimistic?.(formData);
+		} catch {
+			change = undefined;
+		}
+		options.onAfterOptimistic?.(state);
+		return async ({ update, result }) => {
+			const succeeded = result.type === 'success' || result.type === 'redirect';
+			let failed = !succeeded;
+			const rollback = () => {
+				try {
+					change?.rollback?.();
+				} catch {
+					// A rollback must never obscure the action result.
+				}
+			};
+			try {
+				if (!succeeded) {
+					rollback();
+				}
+				if (result.type === 'error') {
+					options.announceError(actionResultMessage(result));
+					return;
+				}
+				const rawData =
+					result.type === 'success' || result.type === 'failure'
+						? (result.data as Record<string, unknown> | undefined)
+						: undefined;
+				const reloadWorkspace = succeeded
+					? shouldReloadPendingAction({
+							key: options.key,
+							action,
+							formData,
+							resultData: rawData,
+							shouldReloadSourceToggle: options.shouldReloadSourceToggle
+						})
+					: false;
+				const resetForm = succeeded && shouldResetPendingForm(options.key);
+				await update({
+					reset: resetForm,
+					navigate: false,
+					invalidateAll: reloadWorkspace
+				});
+				if (succeeded) {
+					if (!resetForm) {
+						clearTransientSecretInputs(formElement);
+					}
+					options.onSuccess?.({
+						key: options.key,
+						data: rawData as TData | undefined,
+						formData,
+						reloadedWorkspace: reloadWorkspace,
+						formElement
+					});
+					change?.commit?.();
+				} else if (result.type === 'failure' && rawData) {
+					options.onFailureData?.({
+						key: options.key,
+						data: rawData as TData | undefined,
+						formData
+					});
+				}
+			} catch (error) {
+				failed = true;
+				rollback();
+				options.announceError(
+					error instanceof Error
+						? error.message
+						: 'The request could not be completed. Your change was reverted.'
+				);
+			} finally {
+				options.setPending(options.key, false);
+				await options.onFinally?.({
+					failed,
+					submitter: resolvedSubmitter,
+					state
+				});
+			}
+		};
+	};
+}
+
+export function createSourceEditSubmit<TData = Record<string, unknown>>(options: {
+	sourceId: number;
+	setPending: (key: string, pending: boolean) => void;
+	saveDraft: (sourceId: number, draft: { label: string; url: string }) => void;
+	clearDraft: (sourceId: number) => void;
+	setOpen: (sourceId: number, open: boolean) => void;
+	announceError: (message: string) => void;
+	onSuccess?: (data?: TData, formData?: FormData) => void;
+}): SubmitFunction {
+	const key = `edit-source-${options.sourceId}`;
+	return ({ formData }) => {
+		options.setPending(key, true);
+		const submittedLabel = String(formData.get('label') ?? '');
+		const submittedUrl = String(formData.get('url') ?? '');
+		options.saveDraft(options.sourceId, { label: submittedLabel, url: submittedUrl });
+		options.setOpen(options.sourceId, true);
+		return async ({ update, result }) => {
+			const succeeded = result.type === 'success' || result.type === 'redirect';
+			try {
+				if (result.type === 'error') {
+					options.announceError(actionResultMessage(result));
+					return;
+				}
+				await update({ reset: false, navigate: false, invalidateAll: false });
+				if (succeeded) {
+					const payload =
+						result.type === 'success' ? (result.data as TData | undefined) : undefined;
+					options.clearDraft(options.sourceId);
+					options.setOpen(options.sourceId, false);
+					options.onSuccess?.(payload, formData);
+				}
+			} catch (error) {
+				options.announceError(
+					error instanceof Error ? error.message : 'The request could not be completed.'
+				);
+			} finally {
+				options.setPending(key, false);
 			}
 		};
 	};

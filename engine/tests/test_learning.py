@@ -2444,3 +2444,155 @@ def test_storygraph_csv_import_attributes_dated_fractional_rating_outcomes(datab
     assert event["occurred_at"] == "2099/01/10"
     assert outcome["label"] == 1.0
     assert outcome["label_kind"] == "rating_positive"
+
+
+def test_unrated_rss_and_csv_syncs_preserve_attributed_rating_outcomes(database, monkeypatch):
+    import afterword_engine.ingestion as ingestion_module
+    from afterword_engine.ingestion import import_csv, import_goodreads_rss
+
+    recommendations, run_id = tracked_recommendations()
+    rated_candidate = recommendations[0]
+    unrated_candidate = recommendations[1]
+    _set_candidate_exposure_time(rated_candidate["id"], run_id, "2025-05-01T10:00:00+00:00")
+    _set_candidate_exposure_time(unrated_candidate["id"], run_id, "2025-05-01T10:00:00+00:00")
+
+    storygraph_buf = io.StringIO()
+    sg_writer = csv.writer(storygraph_buf)
+    sg_writer.writerow(["Title", "Authors", "Read Status", "Last Date Read", "Star Rating"])
+    sg_writer.writerow(
+        [rated_candidate["title"], rated_candidate["author"], "read", "2025/05/10", "4.5"]
+    )
+    assert import_csv(storygraph_buf.getvalue().encode("utf-8")) == {
+        "imported": 1,
+        "source": "storygraph_csv",
+    }
+
+    rated_read = row(
+        "SELECT id, rating FROM reads WHERE title=? AND author=?",
+        (rated_candidate["title"], rated_candidate["author"]),
+    )
+    assert rated_read["rating"] == pytest.approx(4.5)
+
+    async def fake_fetch_bytes(*_args, **_kwargs):
+        return b"", "application/rss+xml"
+
+    class UnratedSyncFeed:
+        entries = [
+            {
+                "title": rated_candidate["title"],
+                "author_name": rated_candidate["author"],
+                "user_rating": "0",
+                "user_read_at": "2025/05/10",
+            },
+            {
+                "title": unrated_candidate["title"],
+                "author_name": unrated_candidate["author"],
+                "user_rating": "0",
+                "user_read_at": "2025/05/12",
+            },
+        ]
+
+    monkeypatch.setattr(ingestion_module, "fetch_bytes", fake_fetch_bytes)
+    monkeypatch.setattr(ingestion_module.feedparser, "parse", lambda _content: UnratedSyncFeed())
+
+    assert (
+        asyncio.run(
+            import_goodreads_rss("https://www.goodreads.com/review/list_rss/reader?shelf=read")
+        )
+        == 2
+    )
+
+    unrated_csv_buf = io.StringIO()
+    gr_writer = csv.writer(unrated_csv_buf)
+    gr_writer.writerow(["Title", "Author", "My Rating", "Date Read", "Exclusive Shelf"])
+    gr_writer.writerow(
+        [rated_candidate["title"], rated_candidate["author"], "0", "2025/05/10", "read"]
+    )
+    assert import_goodreads_csv(unrated_csv_buf.getvalue().encode("utf-8")) == 1
+
+    preserved_read = row("SELECT rating FROM reads WHERE id=?", (rated_read["id"],))
+    assert preserved_read["rating"] == pytest.approx(4.5)
+    preserved_event = row(
+        "SELECT id, value FROM recommendation_events WHERE event_key=?",
+        (f"read:{int(rated_read['id']):08d}",),
+    )
+    assert preserved_event["value"] == pytest.approx(4.5)
+    preserved_outcome = row(
+        "SELECT label, label_kind, confidence FROM recommendation_outcomes WHERE event_id=?",
+        (preserved_event["id"],),
+    )
+    assert preserved_outcome == {
+        "label": pytest.approx(1.0),
+        "label_kind": "rating_positive",
+        "confidence": pytest.approx(1.0),
+    }
+
+    unrated_read = row(
+        "SELECT id, rating FROM reads WHERE title=? AND author=?",
+        (unrated_candidate["title"], unrated_candidate["author"]),
+    )
+    assert unrated_read["rating"] is None
+    unrated_event = row(
+        "SELECT id, value FROM recommendation_events WHERE event_key=?",
+        (f"read:{int(unrated_read['id']):08d}",),
+    )
+    assert unrated_event["value"] is None
+    unrated_outcome = row(
+        "SELECT label, label_kind, confidence FROM recommendation_outcomes WHERE event_id=?",
+        (unrated_event["id"],),
+    )
+    assert unrated_outcome == {
+        "label": pytest.approx(0.75),
+        "label_kind": "completed_unrated",
+        "confidence": pytest.approx(0.4),
+    }
+
+
+def test_zero_ratings_are_guarded_across_learning_personalization_and_llm_reranker():
+    from afterword_engine.interaction_personalization import _event_label
+    from afterword_engine.learning import _read_label
+    from afterword_engine.llm_reranker import build_rerank_prompt
+
+    assert _read_label({"rating": 0.0}) == (0.75, "completed_unrated", 0.4)
+    assert _read_label({"rating": -1.0}) == (0.75, "completed_unrated", 0.4)
+    assert _read_label({"rating": float("nan")}) == (0.75, "completed_unrated", 0.4)
+    assert _read_label({"rating": 0.25}) == (0.0, "rating_negative", 1.0)
+    assert _read_label({"rating": 2.0}) == (0.0, "rating_negative", 1.0)
+    assert _read_label({"rating": 3.0}) == (0.5, "rating_neutral", 0.25)
+
+    assert _event_label({"event_type": "read", "value": 0.0}) == (None, 0.0)
+    assert _event_label({"event_type": "read", "value": -1.0}) == (None, 0.0)
+    assert _event_label({"event_type": "read", "value": 0.25}) == (0.0, 1.0)
+    assert _event_label({"event_type": "read", "value": 2.0}) == (0.0, 0.85)
+
+    messages = build_rerank_prompt(
+        reads=[
+            {"title": "Zero RSS Book", "author": "Author Z", "rating": 0.0},
+            {"title": "Quarter Star Disliked", "author": "Author Q", "rating": 0.25},
+            {"title": "Loved Book", "author": "Author L", "rating": 4.5},
+        ],
+        candidates=[
+            {"id": 10, "title": "Candidate A", "author": "Writer A", "genres": ["Sci-Fi"], "score": 80.0},
+        ],
+        interaction_events=[
+            {
+                "candidate_id": 500,
+                "title": "Zero Event Book",
+                "author": "Author E",
+                "event_type": "read",
+                "value": 0.0,
+            },
+            {
+                "candidate_id": 501,
+                "title": "One Star Event Book",
+                "author": "Author O",
+                "event_type": "read",
+                "value": 1.0,
+            },
+        ],
+    )
+    payload = json.loads(messages[1]["content"])
+    liked_titles = {item["title"] for item in payload["rated_reads_liked"]}
+    disliked_titles = {item["title"] for item in payload["rated_reads_disliked"]}
+    assert liked_titles == {"Loved Book"}
+    assert disliked_titles == {"Quarter Star Disliked", "One Star Event Book"}
