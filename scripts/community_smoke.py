@@ -5,6 +5,7 @@ Run locally after npm run build:
 
 Or against an already-running disposable stack:
     BOOKWARD_SMOKE_URL=http://127.0.0.1:3000 uv run --project engine python scripts/community_smoke.py
+    BOOKWARD_SMOKE_URL=http://127.0.0.1:3000 BOOKWARD_SMOKE_FULL_STACK=1 uv run --project engine python scripts/community_smoke.py
 """
 
 from dataclasses import dataclass
@@ -48,14 +49,60 @@ class FormBindings(HTMLParser):
     def handle_starttag(self, tag, attributes):
         attributes = dict(attributes)
         if tag == "form":
-            self.current = {"method": attributes.get("method", "get").lower(), "profile": ""}
+            self.current = {
+                "method": attributes.get("method", "get").lower(),
+                "action": attributes.get("action", ""),
+                "profile": "",
+                "inputs": {},
+                "submit_labels": [],
+            }
             self.forms.append(self.current)
-        elif tag == "input" and self.current is not None and attributes.get("name") == "__profile_id":
-            self.current["profile"] = attributes.get("value", "")
+        elif tag == "input" and self.current is not None:
+            name = attributes.get("name", "")
+            value = attributes.get("value", "")
+            if name:
+                self.current["inputs"][name] = value
+            if name == "__profile_id":
+                self.current["profile"] = value
+        elif (
+            tag == "button"
+            and self.current is not None
+            and attributes.get("type", "submit").lower() == "submit"
+        ):
+            aria_label = attributes.get("aria-label", "").strip()
+            if aria_label:
+                self.current["submit_labels"].append(aria_label)
 
     def handle_endtag(self, tag):
         if tag == "form":
             self.current = None
+
+
+def _find_unlock_account_id(admin_html: str, account_label: str) -> str:
+    forms = FormBindings()
+    forms.feed(admin_html)
+    expected_label = f"Unlock account {account_label}"
+    for form in forms.forms:
+        action = form["action"]
+        if (
+            form["method"] == "post"
+            and (action == "?/unlock" or action.endswith("/admin?/unlock") or action.endswith("?/unlock"))
+            and expected_label in form["submit_labels"]
+        ):
+            account_id = form["inputs"].get("account_id", "").strip()
+            if account_id:
+                return account_id
+    raise AssertionError(f"Missing unlock form for {account_label!r} on /admin")
+
+
+def _env_flag(name: str) -> bool:
+    raw = os.environ.get(name, "")
+    cleaned = raw.strip().lower()
+    if cleaned in {"", "0", "false", "no", "off"}:
+        return False
+    if cleaned in {"1", "true", "yes", "on"}:
+        return True
+    raise ValueError(f"{name} must be a boolean flag (0/1/true/false), got {raw!r}")
 
 
 def free_port():
@@ -299,7 +346,7 @@ def run_smoke_checks(
             )
             return
 
-        assert engine_port is not None
+        _ = engine_port
         # Provision a second reader who must change their temporary password on first sign-in.
         created = client.post(
             "/admin?/create",
@@ -384,15 +431,7 @@ def run_smoke_checks(
         admin_page = client.get("/admin")
         assert admin_page.status_code == 200
         assert "Rate-limited" in admin_page.text
-        admin_accounts = httpx.get(
-            f"http://127.0.0.1:{engine_port}/admin/accounts",
-            headers={
-                "x-bookward-service": "isolated-smoke-service",
-                "x-bookward-session": client.cookies["bookward_session"],
-            },
-            timeout=10,
-        ).json()["accounts"]
-        smoke_account_id = next(item["id"] for item in admin_accounts if item["username"] == "smoke-reader")
+        smoke_account_id = _find_unlock_account_id(admin_page.text, "smoke-reader")
         unlocked = client.post(
             "/admin?/unlock",
             data={
@@ -402,6 +441,7 @@ def run_smoke_checks(
             headers={"origin": origin},
         )
         assert unlocked.status_code == 200
+        assert "Rate-limited" not in unlocked.text
         with httpx.Client(
             base_url=base_url,
             timeout=15,
@@ -416,6 +456,7 @@ def run_smoke_checks(
                 headers={"origin": origin},
             )
             assert recovered.status_code == 303
+            assert unlocked_client.get("/").status_code == 200
 
         # Mandatory first-login password change succeeds on /account?force_password_change=1 during login lockout.
         with httpx.Client(
@@ -484,15 +525,16 @@ def run_smoke_checks(
             assert "Password updated." in pw_updated.text
             assert reader_client.get("/").status_code == 200
 
-        for log_file in open_files or ():
-            log_file.flush()
-        engine_log = services[0].log_path.read_text(encoding="utf-8", errors="replace")
-        lockout_warnings = [
-            line
-            for line in engine_log.splitlines()
-            if "Rate-limited login password verification" in line
-        ]
-        assert len(lockout_warnings) == 2, lockout_warnings
+        if services:
+            for log_file in open_files or ():
+                log_file.flush()
+            engine_log = services[0].log_path.read_text(encoding="utf-8", errors="replace")
+            lockout_warnings = [
+                line
+                for line in engine_log.splitlines()
+                if "Rate-limited login password verification" in line
+            ]
+            assert len(lockout_warnings) == 2, lockout_warnings
         print(
             "PASS: setup, sign-in/out, multi-IP isolation, HTTP 429 alerts, "
             "forced password rotation under lockout, admin unlock, SSR form bindings, "
@@ -516,6 +558,7 @@ def main(
                 origin,
                 ready_attempts=ready_attempts,
                 ready_interval=ready_interval,
+                full_stack=_env_flag("BOOKWARD_SMOKE_FULL_STACK"),
             )
             return
 
@@ -524,6 +567,7 @@ def main(
     while web_port == engine_port:
         web_port = free_port()
     origin = f"http://127.0.0.1:{web_port}"
+    service_id = secrets.token_hex(16)
     with tempfile.TemporaryDirectory(prefix="bookward-smoke-") as directory:
         env = dict(
             os.environ,
@@ -531,7 +575,7 @@ def main(
             AFTERWORD_BACKUP_DIR=f"{directory}/backups",
             AFTERWORD_BACKUP_INTERVAL_HOURS="0",
             AFTERWORD_AUTH_PASSWORD="",
-            AFTERWORD_SERVICE_SECRET="isolated-smoke-service",
+            AFTERWORD_SERVICE_SECRET=service_id,
             AFTERWORD_SOURCE_SYNC_INTERVAL_HOURS="0",
             AFTERWORD_EMBEDDING_BACKEND="local",
             AFTERWORD_EMBEDDING_MODEL="hashing-768",
@@ -540,7 +584,7 @@ def main(
             AFTERWORD_OIDC_ISSUER="",
             AFTERWORD_OIDC_CLIENT_ID="",
             AFTERWORD_PUBLIC_URL=origin,
-            ENGINE_SERVICE_SECRET="isolated-smoke-service",
+            ENGINE_SERVICE_SECRET=service_id,
             ENGINE_URL=f"http://127.0.0.1:{engine_port}",
             ORIGIN=origin,
             HOST="127.0.0.1",
