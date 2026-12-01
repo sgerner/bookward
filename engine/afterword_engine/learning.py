@@ -36,12 +36,12 @@ from .decision_evidence import (
     build_decision_evidence,
 )
 from .identity import (
+    AsymmetricIdentityLookup,
     _isbn_match_keys,
     _work_match_keys,
     book_author_identity_keys,
     book_identity,
-    book_row_exact_and_prefix_match_keys,
-    book_row_identity_match_keys,
+    book_rows_match_asymmetrically,
     canonical_part,
 )
 
@@ -182,11 +182,17 @@ def create_recommendation_run(
             )
         try:
             con.execute("SAVEPOINT archive_served_exposures")
+            precomputed_identities = (
+                decision_evidence.get("_identity_hashes")
+                if isinstance(decision_evidence, Mapping)
+                else None
+            )
             archive_served_exposures(
                 con,
                 run_id=run_id,
                 recommendations=items,
                 presented_at=now,
+                identity_hashes=precomputed_identities,
             )
             con.execute("RELEASE SAVEPOINT archive_served_exposures")
         except Exception:
@@ -634,9 +640,11 @@ def _read_label(read: dict[str, Any]):
         rating = float(rating)
     except (TypeError, ValueError):
         return 0.75, "completed_unrated", 0.4
+    if not math.isfinite(rating) or rating <= 0:
+        return 0.75, "completed_unrated", 0.4
     if rating >= 4:
         return 1.0, "rating_positive", 1.0
-    if rating <= 2:
+    if 0 < rating <= 2:
         return 0.0, "rating_negative", 1.0
     return 0.5, "rating_neutral", 0.25
 
@@ -709,24 +717,19 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
             "reads_attributed": 0,
         }
 
-    by_any_match_key: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
-    by_exact_match_key: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
-    for idx, item in enumerate(candidates, start=1):
-        if idx % 250 == 0:
-            time.sleep(0.0005)
-        cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(item)
-        for key in cand_exact:
-            by_exact_match_key[key].append(item)
-            by_any_match_key[key].append(item)
-        for key in cand_prefix:
-            by_any_match_key[key].append(item)
+    def _yielding_candidates():
+        for idx, item in enumerate(candidates, start=1):
+            if idx % 64 == 0:
+                time.sleep(0.0005)
+            yield item
 
+    candidate_lookup = AsymmetricIdentityLookup.from_rows(_yielding_candidates())
     candidate_2tuple_heads = {
-        key[0] for key in by_any_match_key if len(key) == 2
+        key[0] for key in candidate_lookup.any_match_keys if len(key) == 2
     }
     has_candidate_isbn = "isbn" in candidate_2tuple_heads
     has_candidate_work = any(
-        len(key) == 3 and key[0] == "work" for key in by_any_match_key
+        len(key) == 3 and key[0] == "work" for key in candidate_lookup.any_match_keys
     )
     author_keys_cache: dict[tuple[str, str], frozenset[str]] = {}
 
@@ -772,7 +775,7 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
         read_metadata_rows,
     ):
         scanned += 1
-        if scanned % 250 == 0:
+        if scanned % 64 == 0:
             time.sleep(0.0005)
         read_id = int(read["id"])
         emitted_authors = _read_emitted_author_keys(
@@ -780,21 +783,19 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
             read.get("additional_authors"),
         )
         if not emitted_authors.isdisjoint(candidate_2tuple_heads):
-            read_exact, read_prefix = book_row_exact_and_prefix_match_keys(read)
+            matched_by_id: dict[int, dict[str, Any]] = {
+                int(item["id"]): item for item in candidate_lookup.matching_rows(read)
+            }
         else:
-            read_exact = set()
-            read_prefix = set()
+            matched_by_id = {}
+            fallback_keys: set[tuple[str, ...]] = set()
             if has_candidate_isbn:
-                read_exact.update(_isbn_match_keys(read))
+                fallback_keys.update(_isbn_match_keys(read))
             if has_candidate_work:
-                read_exact.update(_work_match_keys(read))
-        matched_by_id: dict[int, dict[str, Any]] = {}
-        for key in read_exact:
-            for item in by_any_match_key.get(key, ()):
-                matched_by_id[int(item["id"])] = item
-        for key in read_prefix:
-            for item in by_exact_match_key.get(key, ()):
-                matched_by_id[int(item["id"])] = item
+                fallback_keys.update(_work_match_keys(read))
+            for key in fallback_keys:
+                for item in candidate_lookup.rows_by_any_key.get(key, ()):
+                    matched_by_id[int(item["id"])] = item
 
         read_time, day_precision = _read_time(read.get("read_at"))
         source = str(read.get("source") or "").strip().casefold()
@@ -1242,7 +1243,6 @@ def reconcile_read_outcomes_in_connection(
             chosen = None
     if candidate_id is None:
         target_identity = book_identity(read_row.get("title", ""), read_row.get("author", ""))
-        read_exact, read_prefix = book_row_exact_and_prefix_match_keys(read_row)
         quality_projection = _candidate_quality_attribution_projection(con)
         for item in con.execute(
             "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,"
@@ -1251,11 +1251,9 @@ def reconcile_read_outcomes_in_connection(
             "ORDER BY c.id ASC"
         ).fetchall():
             row_dict = dict(item)
-            cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(row_dict)
             if (
                 book_identity(row_dict["title"], row_dict["author"]) == target_identity
-                or bool(read_exact & (cand_exact | cand_prefix))
-                or bool(read_prefix & cand_exact)
+                or book_rows_match_asymmetrically(read_row, row_dict)
             ):
                 candidate_id = int(row_dict["id"])
                 event_key = f"read:{read_id:08d}"
