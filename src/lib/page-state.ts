@@ -1,3 +1,5 @@
+import { payloadErrorMessage } from "./client-errors.js";
+
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "maybe_later" | "rejected" | "read";
 export type ReadingHistorySort =
@@ -550,6 +552,33 @@ export function mergeLoadedBooks<T extends { id: number; status: string }>(
   return merged;
 }
 
+export function appendPagedBooks<T extends { id: number }>(params: {
+  current: readonly T[];
+  incoming: readonly T[];
+  offset: number;
+  exclude?: readonly { id: number }[];
+}): { items: T[]; nextOffset: number } {
+  const seen = new Set<number>();
+  if (params.exclude) {
+    for (const book of params.exclude) {
+      seen.add(book.id);
+    }
+  }
+  for (const book of params.current) {
+    seen.add(book.id);
+  }
+  const items = [...params.current];
+  for (const book of params.incoming) {
+    if (seen.has(book.id)) continue;
+    seen.add(book.id);
+    items.push(book);
+  }
+  return {
+    items,
+    nextOffset: params.offset + params.incoming.length,
+  };
+}
+
 export function reconcilePagedBooks<T extends { id: number; status: string }>(
   serverBooks: readonly T[],
   serverDecisions: readonly T[],
@@ -660,6 +689,161 @@ export function reconcileBookMutation<T extends { id: number; status: string }>(
   }
 
   return reconciled;
+}
+
+export type RecommendationsStatus =
+  | "recommended"
+  | "saved"
+  | "imported"
+  | "all"
+  | "decisions"
+  | "rejected"
+  | "maybe_later";
+
+export type PagedRecommendationsQuery = {
+  status: RecommendationsStatus;
+  limit: number;
+  offset: number;
+  search?: string;
+  genre?: string;
+};
+
+export type PagedRecommendationsResult<T> = {
+  items: T[];
+  hasMore: boolean;
+};
+
+export type PagedRecommendationsOutcome<T> =
+  | { status: "ready"; items: T[]; hasMore: boolean }
+  | { status: "aborted" }
+  | { status: "stale" }
+  | { status: "error"; message: string };
+
+function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    (error as { name?: unknown }).name === "AbortError"
+  );
+}
+
+export function buildRecommendationsSearchParams(
+  query: PagedRecommendationsQuery,
+): URLSearchParams {
+  const params = new URLSearchParams({
+    status: query.status,
+    limit: String(query.limit),
+    offset: String(query.offset),
+  });
+  const search = query.search?.trim();
+  if (search) params.set("search", search);
+  const genre = query.genre?.trim();
+  if (genre) params.set("genre", genre);
+  return params;
+}
+
+export async function fetchRecommendationsPage<T>(params: {
+  query: PagedRecommendationsQuery;
+  headers?: HeadersInit;
+  signal?: AbortSignal;
+  fallbackError?: string;
+  fetchFn?: typeof fetch;
+}): Promise<PagedRecommendationsResult<T>> {
+  const fallbackError =
+    params.fallbackError ?? "Recommendations could not be loaded.";
+  const fetchImpl = params.fetchFn ?? fetch;
+  const searchParams = buildRecommendationsSearchParams(params.query);
+  const response = await fetchImpl(
+    `/api/recommendations?${searchParams.toString()}`,
+    {
+      headers: params.headers,
+      signal: params.signal,
+    },
+  );
+  const payload = (await response.json().catch((error: unknown) => {
+    if (isAbortError(error) || params.signal?.aborted) {
+      throw error;
+    }
+    return {};
+  })) as {
+    items?: T[];
+    has_more?: unknown;
+    message?: unknown;
+    detail?: unknown;
+  };
+  if (!response.ok || !Array.isArray(payload.items)) {
+    throw new Error(payloadErrorMessage(payload, fallbackError));
+  }
+  return {
+    items: payload.items,
+    hasMore: payload.has_more === true,
+  };
+}
+
+export async function runPagedRecommendationsRequest<T>(params: {
+  query: PagedRecommendationsQuery;
+  headers?: HeadersInit;
+  fallbackError?: string;
+  fetchFn?: typeof fetch;
+  getController: () => AbortController | null;
+  setController: (controller: AbortController | null) => void;
+  setLoading?: (loading: boolean) => void;
+  setError?: (message: string) => void;
+  isCurrent?: () => boolean;
+  onSuccess?: (result: PagedRecommendationsResult<T>) => void;
+  onError?: (message: string) => void;
+}): Promise<PagedRecommendationsOutcome<T>> {
+  const fallbackError =
+    params.fallbackError ?? "Recommendations could not be loaded.";
+  params.getController()?.abort();
+  const controller = new AbortController();
+  params.setController(controller);
+  params.setLoading?.(true);
+  params.setError?.("");
+
+  try {
+    const result = await fetchRecommendationsPage<T>({
+      query: params.query,
+      headers: params.headers,
+      signal: controller.signal,
+      fallbackError,
+      fetchFn: params.fetchFn,
+    });
+    if (controller.signal.aborted || params.getController() !== controller) {
+      return { status: "aborted" };
+    }
+    if (params.isCurrent && !params.isCurrent()) {
+      return { status: "stale" };
+    }
+    params.onSuccess?.(result);
+    return {
+      status: "ready",
+      items: result.items,
+      hasMore: result.hasMore,
+    };
+  } catch (error) {
+    if (
+      controller.signal.aborted ||
+      isAbortError(error) ||
+      params.getController() !== controller
+    ) {
+      return { status: "aborted" };
+    }
+    if (params.isCurrent && !params.isCurrent()) {
+      return { status: "stale" };
+    }
+    const message =
+      error instanceof Error && error.message ? error.message : fallbackError;
+    params.setError?.(message);
+    params.onError?.(message);
+    return { status: "error", message };
+  } finally {
+    if (params.getController() === controller) {
+      params.setController(null);
+      params.setLoading?.(false);
+    }
+  }
 }
 
 export function applyReadingHistoryScores<
@@ -1155,4 +1339,358 @@ export function sortReadingHistory<
     }
     return compareDatedChronology(left, right, false);
   });
+}
+
+export type BookStatusDelta = {
+  id: number;
+  status: string;
+};
+
+export type ReadHistoryDelta = {
+  id: number;
+  candidate_id?: number;
+  title: string;
+  author: string;
+  rating: number | null;
+  read_at: string | null;
+  source?: string;
+  created_at?: string;
+  already_present?: boolean;
+};
+
+export type SourceToggleDelta = {
+  id: number;
+  enabled: number;
+  isDefault?: boolean;
+  demotedCandidates?: number;
+  affectedRecommended?: number;
+  purgedDemo?: number;
+};
+
+export type WorkspaceBookSlices<
+  T extends { id: number; status: string; score?: number },
+> = {
+  serverBooks: readonly T[];
+  serverDecisions: readonly T[];
+  digestReviewBooks: readonly T[];
+  additionalDiscoverBooks: readonly T[];
+  additionalDecisionBooks: readonly T[];
+  filteredDiscoverBooks: readonly T[];
+  queriedDecisionBooks: readonly T[];
+  detachedBooks: ReadonlyMap<number, T>;
+};
+
+export type AppliedBookStatusDeltas<
+  T extends { id: number; status: string; score?: number },
+> = {
+  serverBooks: T[];
+  serverDecisions: T[];
+  digestReviewBooks: T[];
+  additionalDiscoverBooks: T[];
+  additionalDecisionBooks: T[];
+  filteredDiscoverBooks: T[];
+  queriedDecisionBooks: T[];
+  detachedBooks: Map<number, T>;
+  unfilteredDiscoverOffset: number;
+  unfilteredDecisionOffset: number;
+  filteredDiscoverOffset: number;
+  queriedDecisionOffset: number;
+};
+
+const isDecisionStatus = (status: string) =>
+  status === "rejected" || status === "maybe_later";
+
+export function countDistinctStatusBooks<
+  T extends { id: number; status: string },
+>(
+  lists: ReadonlyArray<readonly T[]>,
+  predicate: (status: string) => boolean,
+): number {
+  const seen = new Set<number>();
+  let count = 0;
+  for (const list of lists) {
+    for (const book of list) {
+      if (seen.has(book.id)) continue;
+      seen.add(book.id);
+      if (predicate(book.status)) count += 1;
+    }
+  }
+  return count;
+}
+
+export function applyBookStatusDeltas<
+  T extends { id: number; status: string; score?: number },
+>(
+  slices: WorkspaceBookSlices<T>,
+  updates: readonly BookStatusDelta[],
+  options: {
+    fallbackSnapshots?: ReadonlyMap<number, T>;
+    queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later";
+    hasLoadedQueriedDecisions?: boolean;
+  } = {},
+): AppliedBookStatusDeltas<T> {
+  const statusById = new Map<number, string>();
+  for (const item of updates) {
+    if (Number.isInteger(item.id) && item.id > 0 && item.status) {
+      statusById.set(item.id, item.status);
+    }
+  }
+
+  const knownById = new Map<number, T>();
+  const registerKnown = (items: Iterable<T>) => {
+    for (const item of items) {
+      if (!knownById.has(item.id)) {
+        knownById.set(item.id, item);
+      }
+    }
+  };
+  registerKnown(slices.serverBooks);
+  registerKnown(slices.digestReviewBooks);
+  registerKnown(slices.serverDecisions);
+  registerKnown(slices.additionalDiscoverBooks);
+  registerKnown(slices.filteredDiscoverBooks);
+  registerKnown(slices.additionalDecisionBooks);
+  registerKnown(slices.queriedDecisionBooks);
+  registerKnown(slices.detachedBooks.values());
+  if (options.fallbackSnapshots) {
+    registerKnown(options.fallbackSnapshots.values());
+  }
+
+  const patchList = (list: readonly T[]): T[] =>
+    list.map((book) => {
+      const nextStatus = statusById.get(book.id);
+      return nextStatus === undefined || nextStatus === book.status
+        ? book
+        : { ...book, status: nextStatus };
+    });
+
+  const nextServerBooks = patchList(slices.serverBooks);
+  const nextServerDecisions = patchList(slices.serverDecisions);
+  const nextDigestBooks = patchList(slices.digestReviewBooks);
+  const nextAdditionalDiscover = patchList(slices.additionalDiscoverBooks);
+  const nextAdditionalDecisions = patchList(slices.additionalDecisionBooks);
+  const nextFilteredDiscover = patchList(slices.filteredDiscoverBooks);
+  const nextQueriedDecisions = patchList(slices.queriedDecisionBooks);
+  const nextDetachedBooks = new Map<number, T>();
+  for (const [id, book] of slices.detachedBooks.entries()) {
+    const nextStatus = statusById.get(id);
+    nextDetachedBooks.set(
+      id,
+      nextStatus === undefined || nextStatus === book.status
+        ? book
+        : { ...book, status: nextStatus },
+    );
+  }
+
+  const inDiscoverSlices = new Set<number>();
+  for (const book of nextServerBooks) inDiscoverSlices.add(book.id);
+  for (const book of nextAdditionalDiscover) inDiscoverSlices.add(book.id);
+
+  const inDecisionSlices = new Set<number>();
+  for (const book of nextServerDecisions) inDecisionSlices.add(book.id);
+  for (const book of nextAdditionalDecisions) inDecisionSlices.add(book.id);
+
+  const inQueriedDecisionSlice = new Set<number>();
+  for (const book of nextQueriedDecisions) inQueriedDecisionSlice.add(book.id);
+
+  for (const [id, nextStatus] of statusById.entries()) {
+    const known = knownById.get(id);
+    if (!known) continue;
+    const updatedBook: T =
+      known.status === nextStatus ? known : { ...known, status: nextStatus };
+
+    if (nextStatus === "read") {
+      nextDetachedBooks.delete(id);
+      continue;
+    }
+
+    if (nextStatus === "saved" || nextStatus === "imported") {
+      if (!inDiscoverSlices.has(id) && !inDecisionSlices.has(id)) {
+        nextDetachedBooks.set(id, updatedBook);
+      }
+      continue;
+    }
+
+    if (isDecisionStatus(nextStatus)) {
+      if (!inDecisionSlices.has(id)) {
+        nextServerDecisions.unshift(updatedBook);
+        inDecisionSlices.add(id);
+      }
+      if (options.hasLoadedQueriedDecisions && !inQueriedDecisionSlice.has(id)) {
+        nextQueriedDecisions.unshift(updatedBook);
+        inQueriedDecisionSlice.add(id);
+      }
+      continue;
+    }
+
+    if (nextStatus === "recommended" && !inDiscoverSlices.has(id)) {
+      const targetScore =
+        typeof updatedBook.score === "number" ? updatedBook.score : -Infinity;
+      const insertIndex = nextServerBooks.findIndex(
+        (candidate) =>
+          candidate.status === "recommended" &&
+          typeof candidate.score === "number" &&
+          candidate.score < targetScore,
+      );
+      if (insertIndex >= 0) {
+        nextServerBooks.splice(insertIndex, 0, updatedBook);
+      } else {
+        nextServerBooks.push(updatedBook);
+      }
+      inDiscoverSlices.add(id);
+    }
+  }
+
+  const queriedStatusPredicate =
+    options.queriedDecisionApiStatus === "rejected"
+      ? (status: string) => status === "rejected"
+      : options.queriedDecisionApiStatus === "maybe_later"
+        ? (status: string) => status === "maybe_later"
+        : isDecisionStatus;
+
+  return {
+    serverBooks: nextServerBooks,
+    serverDecisions: nextServerDecisions,
+    digestReviewBooks: nextDigestBooks,
+    additionalDiscoverBooks: nextAdditionalDiscover,
+    additionalDecisionBooks: nextAdditionalDecisions,
+    filteredDiscoverBooks: nextFilteredDiscover,
+    queriedDecisionBooks: nextQueriedDecisions,
+    detachedBooks: nextDetachedBooks,
+    unfilteredDiscoverOffset: countDistinctStatusBooks(
+      [nextServerBooks, nextAdditionalDiscover],
+      (status) => status === "recommended",
+    ),
+    unfilteredDecisionOffset: countDistinctStatusBooks(
+      [nextServerDecisions, nextAdditionalDecisions],
+      isDecisionStatus,
+    ),
+    filteredDiscoverOffset: countDistinctStatusBooks(
+      [nextFilteredDiscover],
+      (status) => status === "recommended",
+    ),
+    queriedDecisionOffset: countDistinctStatusBooks(
+      [nextQueriedDecisions],
+      queriedStatusPredicate,
+    ),
+  };
+}
+
+export function applySourceEnabledToBookSlices<
+  T extends {
+    id: number;
+    status: string;
+    score?: number;
+    source_id?: number | null;
+    source_enabled?: boolean;
+  },
+>(
+  slices: WorkspaceBookSlices<T>,
+  toggle: { id: number; enabled: boolean; isDefault?: boolean },
+): {
+  serverBooks: T[];
+  serverDecisions: T[];
+  digestReviewBooks: T[];
+  additionalDiscoverBooks: T[];
+  additionalDecisionBooks: T[];
+  filteredDiscoverBooks: T[];
+  queriedDecisionBooks: T[];
+  detachedBooks: Map<number, T>;
+} {
+  const matchesBook = (book: T) =>
+    toggle.isDefault
+      ? book.source_id == null || book.source_id === toggle.id
+      : book.source_id === toggle.id;
+  const patchList = (list: readonly T[]): T[] =>
+    list.map((book) =>
+      matchesBook(book) && book.source_enabled !== toggle.enabled
+        ? { ...book, source_enabled: toggle.enabled }
+        : book,
+    );
+  const nextDetached = new Map<number, T>();
+  for (const [id, book] of slices.detachedBooks.entries()) {
+    nextDetached.set(
+      id,
+      matchesBook(book) && book.source_enabled !== toggle.enabled
+        ? { ...book, source_enabled: toggle.enabled }
+        : book,
+    );
+  }
+  return {
+    serverBooks: patchList(slices.serverBooks),
+    serverDecisions: patchList(slices.serverDecisions),
+    digestReviewBooks: patchList(slices.digestReviewBooks),
+    additionalDiscoverBooks: patchList(slices.additionalDiscoverBooks),
+    additionalDecisionBooks: patchList(slices.additionalDecisionBooks),
+    filteredDiscoverBooks: patchList(slices.filteredDiscoverBooks),
+    queriedDecisionBooks: patchList(slices.queriedDecisionBooks),
+    detachedBooks: nextDetached,
+  };
+}
+
+export function applyReadHistoryDelta<
+  THistory extends {
+    id: number;
+    title: string;
+    author: string;
+    rating: number | null;
+    read_at: string | null;
+  },
+>(params: {
+  history: readonly THistory[];
+  readCount: number;
+  delta: ReadHistoryDelta;
+  maxRecent?: number;
+}): { history: THistory[]; readCount: number } {
+  const maxRecent = params.maxRecent ?? 16;
+  const existingIndex = params.history.findIndex(
+    (item) => item.id === params.delta.id,
+  );
+  const entry = {
+    ...(existingIndex >= 0 ? params.history[existingIndex] : {}),
+    id: params.delta.id,
+    title: params.delta.title,
+    author: params.delta.author,
+    rating: params.delta.rating,
+    read_at: params.delta.read_at,
+  } as THistory;
+
+  const remaining = params.history.filter((item) => item.id !== params.delta.id);
+  const nextHistory = [entry, ...remaining].slice(0, maxRecent);
+  const nextReadCount =
+    params.delta.already_present || existingIndex >= 0
+      ? params.readCount
+      : params.readCount + 1;
+
+  return {
+    history: nextHistory,
+    readCount: nextReadCount,
+  };
+}
+
+export function shouldReloadForSourceToggle<
+  T extends { status: string; source_id?: number | null },
+>(params: {
+  reloadWorkspace?: boolean;
+  toggle?: SourceToggleDelta | null;
+  activeBooks?: readonly T[];
+}): boolean {
+  if (params.reloadWorkspace === true) return true;
+  const toggle = params.toggle;
+  if (!toggle || Boolean(toggle.enabled)) return false;
+  if (
+    (toggle.demotedCandidates ?? 0) > 0 ||
+    (toggle.affectedRecommended ?? 0) > 0 ||
+    (toggle.purgedDemo ?? 0) > 0
+  ) {
+    return true;
+  }
+  if (!params.activeBooks) return false;
+  return params.activeBooks.some(
+    (book) =>
+      book.status === "recommended" &&
+      (toggle.isDefault
+        ? book.source_id == null || book.source_id === toggle.id
+        : book.source_id === toggle.id),
+  );
 }
