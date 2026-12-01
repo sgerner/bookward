@@ -7,7 +7,7 @@ import numpy as np
 
 from .database import fenced_async, rows, transaction, connect
 from .embeddings import get_embedder, content_hash, vector_blob
-from .ranking import normalized_vector_matrix as _normalized_vectors, rank_candidates
+from .ranking import rank_candidates
 from .identity import ReadIdentityIndex
 from .subjects import normalize_subjects
 SCORING_BATCH_SIZE = 256
@@ -184,24 +184,6 @@ def _provider_vector_values(vectors):
     return validated, dimensions
 
 
-def _max_cosine_similarities(vectors, references, default):
-    if not vectors:
-        return np.empty(0, dtype=np.float32)
-    if not references:
-        return np.full(len(vectors), default, dtype=np.float32)
-
-    normalized_vectors = _normalized_vectors(vectors)
-    normalized_references = _normalized_vectors(references)
-    best = np.empty(len(vectors), dtype=np.float32)
-    reference_transpose = normalized_references.T
-
-    for start in range(0, len(vectors), SCORING_BATCH_SIZE):
-        end = start + SCORING_BATCH_SIZE
-        similarities = normalized_vectors[start:end] @ reference_transpose
-        best[start:end] = similarities.max(axis=1)
-
-    return best
-
 def format_to_read_shelf_reason(*, on_goodreads: bool, on_storygraph: bool) -> str | None:
     if on_goodreads and on_storygraph:
         return "On your Goodreads and StoryGraph to-read shelves"
@@ -292,25 +274,27 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         for item, vector in zip(candidate_items, all_candidate_vectors)
     }
     candidate_vectors = [vectors_by_id[int(item["id"])] for item in candidates]
-    from .identity import book_row_identity_match_keys
+    from .identity import AsymmetricIdentityLookup
     with connect() as con:
         shelf_rows = con.execute(
             "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
             "FROM goodreads_shelf_items"
         ).fetchall()
-    goodreads_to_read_keys: set[tuple[str, ...]] = set()
-    storygraph_to_read_keys: set[tuple[str, ...]] = set()
-    suppressed_shelf_keys: set[tuple[str, ...]] = set()
+    suppressed_shelf_rows: list[dict] = []
+    goodreads_to_read_rows: list[dict] = []
+    storygraph_to_read_rows: list[dict] = []
     for srow in shelf_rows:
         sdict = dict(srow)
-        match_keys = book_row_identity_match_keys(sdict)
         if srow["shelf"] in {"currently-reading", "did-not-finish"}:
-            suppressed_shelf_keys.update(match_keys)
+            suppressed_shelf_rows.append(sdict)
         elif srow["shelf"] == "to-read":
             if sdict.get("source") == "storygraph_csv":
-                storygraph_to_read_keys.update(match_keys)
+                storygraph_to_read_rows.append(sdict)
             else:
-                goodreads_to_read_keys.update(match_keys)
+                goodreads_to_read_rows.append(sdict)
+    suppressed_shelf_lookup = AsymmetricIdentityLookup.from_rows(suppressed_shelf_rows)
+    goodreads_to_read_lookup = AsymmetricIdentityLookup.from_rows(goodreads_to_read_rows)
+    storygraph_to_read_lookup = AsymmetricIdentityLookup.from_rows(storygraph_to_read_rows)
 
     ranked = rank_candidates(reads, read_vectors, candidates, candidate_vectors)
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
@@ -322,8 +306,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         goodreads_to_read_written_ids: list[int] = []
         storygraph_to_read_written_ids: list[int] = []
         for candidate in ranked:
-            cand_keys = set(book_row_identity_match_keys(candidate))
-            if cand_keys & suppressed_shelf_keys and candidate.get("status") in {"new", "recommended"}:
+            if suppressed_shelf_lookup.matches(candidate) and candidate.get("status") in {"new", "recommended"}:
                 con.execute(
                     "UPDATE candidates SET status='hidden', score=0, explanation='[]', score_batch_id=NULL, "
                     "updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('new', 'recommended')",
@@ -331,8 +314,8 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                 )
                 continue
             base_score = float(candidate["score"])
-            on_goodreads = bool(cand_keys & goodreads_to_read_keys)
-            on_storygraph = bool(cand_keys & storygraph_to_read_keys)
+            on_goodreads = goodreads_to_read_lookup.matches(candidate)
+            on_storygraph = storygraph_to_read_lookup.matches(candidate)
             shelf_reason = format_to_read_shelf_reason(
                 on_goodreads=on_goodreads,
                 on_storygraph=on_storygraph,
