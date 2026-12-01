@@ -6,7 +6,7 @@ import argparse
 import base64
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 import hashlib
 import math
@@ -278,7 +278,7 @@ def _fixture_connection(snapshot: Mapping[str, Any]) -> sqlite3.Connection:
 
 def _as_datetime(value: Any) -> datetime:
     parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).astimezone(timezone.utc)
+    return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
 
 
 def _cache_items(

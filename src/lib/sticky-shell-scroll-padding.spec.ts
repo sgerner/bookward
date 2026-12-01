@@ -1,11 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
-import http from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import tailwindcss from "@tailwindcss/vite";
 import { parse } from "svelte/compiler";
-import { build, type Plugin } from "vite";
+import { build, type Plugin, type Rollup } from "vite";
 import { describe, expect, it } from "vitest";
 import { CdpBrowserSession } from "./components/svelte-dom-test-harness";
 import { findChromeBinary, resolveChromeBinary } from "./test-chrome";
@@ -76,16 +75,17 @@ function collectElements(node: unknown): ElementMatch[] {
   return found;
 }
 
-async function buildReaderShellHarness() {
-  const virtualEntryId = "\0virtual:scrollport-harness-entry.js";
+async function buildReaderShellBundle(): Promise<{ js: string; css: string }> {
+  const virtualEntryId = "\0virtual:scrollport-harness-entry.svelte.ts";
   const virtualPageStateId = "\0virtual:scrollport-app-state.svelte.js";
   const virtualFormsId = "\0virtual:scrollport-app-forms.js";
   const virtualNavId = "\0virtual:scrollport-app-navigation.js";
 
   const virtualKitPlugin: Plugin = {
     name: "virtual-scrollport-kit-shims",
+    enforce: "pre",
     resolveId(id) {
-      if (id === "virtual:scrollport-harness-entry.js") return virtualEntryId;
+      if (id === "virtual:scrollport-harness-entry.svelte.ts") return virtualEntryId;
       if (id === "$app/state") return virtualPageStateId;
       if (id === "$app/forms") return virtualFormsId;
       if (id === "$app/navigation") return virtualNavId;
@@ -105,7 +105,7 @@ async function buildReaderShellHarness() {
       if (id === virtualPageStateId) {
         return `
           export const page = $state({
-            url: new URL(typeof window !== 'undefined' ? window.location.href : 'http://127.0.0.1/'),
+            url: new URL('http://bookward.test/'),
             params: {},
             route: { id: '/' },
             status: 200,
@@ -116,7 +116,7 @@ async function buildReaderShellHarness() {
           });
           export const harnessProps = $state({ data: null, form: null });
           export function setHarnessPage(patch) {
-            if (patch.href) page.url = new URL(patch.href, window.location.origin);
+            if (patch.href) page.url = new URL(patch.href, 'http://bookward.test');
           }
         `;
       }
@@ -134,12 +134,17 @@ async function buildReaderShellHarness() {
       if (id === virtualNavId) {
         return `
           import { setHarnessPage } from '$app/state';
-          export function pushState(url) {
+          export async function goto(url, opts = {}) {
             const resolved = new URL(url, window.location.href);
-            window.history.replaceState({}, '', resolved);
+            const state = opts?.state ?? {};
+            if (opts?.replace) {
+              window.history.replaceState(state, '', resolved);
+            } else {
+              window.history.pushState(state, '', resolved);
+            }
             setHarnessPage({ href: resolved.href });
           }
-          export async function invalidateAll() {}
+          export async function refreshAll() {}
         `;
       }
       if (id === virtualEntryId) {
@@ -148,6 +153,68 @@ async function buildReaderShellHarness() {
           import { harnessProps, setHarnessPage } from '$app/state';
           import '${join(ROUTES_DIR, "layout.css")}';
           import HomePage from '${join(ROUTES_DIR, "+page.svelte")}';
+
+          if (!document.querySelector('meta[name="viewport"]')) {
+            const viewportMeta = document.createElement('meta');
+            viewportMeta.name = 'viewport';
+            viewportMeta.content = 'width=device-width, initial-scale=1';
+            document.head.appendChild(viewportMeta);
+          }
+          document.documentElement.dataset.theme = 'cerberus';
+          document.documentElement.dataset.mode = 'dark';
+          document.documentElement.dataset.colorScheme = 'dark';
+          document.documentElement.classList.add('dark');
+          document.body.className = 'm-0 bg-surface-50-950 text-surface-900-100';
+
+          const nativeFetch = window.fetch.bind(window);
+          window.fetch = async (input, init) => {
+            const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            const parsed = new URL(rawUrl, window.location.href);
+            if (parsed.pathname.startsWith('/api/telemetry')) {
+              return new Response(null, { status: 204 });
+            }
+            if (parsed.pathname === '/api/backups') {
+              await new Promise((r) => setTimeout(r, 30));
+              return new Response(
+                JSON.stringify({
+                  enabled: true,
+                  interval_hours: 24,
+                  retention_count: 7,
+                  last_success_at: '2026-11-28T02:00:00Z',
+                  last_error: null,
+                  next_backup_at: '2026-11-29T02:00:00Z',
+                  database_size_bytes: 524288,
+                  live_size_bytes: 524288,
+                  reclaimable_bytes: 0,
+                  auto_vacuum_mode: 'incremental',
+                  backup_total_size_bytes: 524288,
+                  evidence_used_bytes: 65536,
+                  evidence_quota_bytes: 536870912,
+                  evidence_status: 'ok',
+                  evidence_rotation_enabled: true,
+                  retention_enabled: true,
+                  backups: [
+                    {
+                      id: 'bookward-20261128T020000Z-a1b2c3d4',
+                      created_at: '2026-11-28T02:00:00Z',
+                      size_bytes: 524288,
+                    },
+                  ],
+                }),
+                { status: 200, headers: { 'content-type': 'application/json; charset=utf-8' } },
+              );
+            }
+            if (parsed.pathname === '/api/candidates/quality') {
+              return new Response(
+                JSON.stringify({
+                  statuses: [],
+                  audit: { status: 'idle', active: false, remaining: 0, progress: 1, batch_size: 25 },
+                }),
+                { status: 200, headers: { 'content-type': 'application/json; charset=utf-8' } },
+              );
+            }
+            return nativeFetch(input, init);
+          };
 
           let currentInstance = null;
 
@@ -193,12 +260,12 @@ async function buildReaderShellHarness() {
     plugins: [
       virtualKitPlugin,
       tailwindcss(),
-      svelte({
+      ...(svelte({
         compilerOptions: {
           runes: ({ filename }) =>
             filename.split(/[/\\]/).includes("node_modules") ? undefined : true,
         },
-      }),
+      }) as Plugin[]),
     ],
     build: {
       write: false,
@@ -206,60 +273,29 @@ async function buildReaderShellHarness() {
       minify: false,
       cssCodeSplit: false,
       rollupOptions: {
-        input: "virtual:scrollport-harness-entry.js",
+        input: "virtual:scrollport-harness-entry.svelte.ts",
         output: {
-          entryFileNames: "assets/entry.js",
-          chunkFileNames: "assets/[name]-[hash].js",
-          assetFileNames: "assets/[name][extname]",
+          format: "iife",
+          name: "__ScrollportShellBundle",
         },
       },
     },
   });
 
   const outputs = Array.isArray(result) ? result : [result];
-  const files = new Map<string, { body: string | Uint8Array; contentType: string }>();
-  const cssLinks: string[] = [];
-
-  for (const bundle of outputs) {
-    if (!("output" in bundle)) continue;
-    for (const item of bundle.output) {
-      const urlPath = `/${item.fileName}`;
-      if (item.type === "chunk") {
-        files.set(urlPath, {
-          body: item.code,
-          contentType: "text/javascript; charset=utf-8",
-        });
-      } else {
-        const contentType = item.fileName.endsWith(".css")
-          ? "text/css; charset=utf-8"
-          : item.fileName.endsWith(".svg")
-            ? "image/svg+xml"
-            : "application/octet-stream";
-        files.set(urlPath, { body: item.source, contentType });
-        if (item.fileName.endsWith(".css")) {
-          cssLinks.push(`<link rel="stylesheet" href="${urlPath}" />`);
-        }
+  let js = "";
+  let css = "";
+  for (const output of outputs) {
+    if (!("output" in output)) continue;
+    for (const chunk of (output as Rollup.RollupOutput).output) {
+      if (chunk.type === "chunk") {
+        js += `${chunk.code}\n`;
+      } else if (typeof chunk.fileName === "string" && chunk.fileName.endsWith(".css")) {
+        css += `${String(chunk.source)}\n`;
       }
     }
   }
-
-  files.set("/", {
-    body: `<!doctype html>
-<html lang="en" data-theme="cerberus" data-mode="dark" data-color-scheme="dark" class="dark">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  ${cssLinks.join("\n  ")}
-</head>
-<body class="m-0 bg-surface-50-950 text-surface-900-100">
-  <div id="app"></div>
-  <script type="module" src="/assets/entry.js"></script>
-</body>
-</html>`,
-    contentType: "text/html; charset=utf-8",
-  });
-
-  return files;
+  return { js, css };
 }
 
 function createFixtureData() {
@@ -296,6 +332,8 @@ function createFixtureData() {
       role: "admin",
       profile_id: "p-1",
     },
+    restoreFenced: false,
+    restoreFenceDetail: "",
     recommendation_run_id: "run-1",
     books: [...recommended, saved],
     recommendations_has_more: false,
@@ -305,7 +343,16 @@ function createFixtureData() {
     decision_genres: [],
     history: [],
     readCount: 10,
-    backupStatus: undefined,
+    candidateCount: 7,
+    acceptedCandidateCount: 7,
+    priorDecisionCount: 1,
+    preparation: {
+      active: false,
+      scanning: false,
+      scoring: false,
+    },
+    backupStatus: null,
+    catalogQuality: null,
     digestReview: { requested: false, ids: [], books: [] },
     sources: [],
     profile: {
@@ -427,6 +474,15 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
     expect(librarrClasses).toContain("scroll-mt-4");
     expect(librarrClasses).not.toContain("scroll-mt-24");
 
+    const csvImportForm = elements.find(
+      (el) => el.attributes.get("id") === "csv-import-settings",
+    );
+    expect(csvImportForm, "#csv-import-settings form should exist").toBeDefined();
+    expect(csvImportForm!.attributes.get("tabindex")).toBe("-1");
+    const csvImportClasses = (csvImportForm!.attributes.get("class") ?? "").split(/\s+/);
+    expect(csvImportClasses).toContain("scroll-mt-4");
+    expect(csvImportClasses).not.toContain("scroll-mt-24");
+
     const srOnlySwitches = elements.filter((el) => el.name === "SwitchControl");
     expect(srOnlySwitches.length).toBeGreaterThanOrEqual(4);
     for (const control of srOnlySwitches) {
@@ -474,91 +530,23 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
     "verifies in Chromium 390x844 mobile scrollport bounds, <nav> targets, undoBanner clearance on Shift+Tab and goToLibrarrSettings, and top-layer Mark Read popover focus restoration",
     async () => {
       resolveChromeBinary();
-      const files = await buildReaderShellHarness();
+      const bundle = await buildReaderShellBundle();
       const data = createFixtureData();
-      const server = http.createServer((req, res) => {
-        const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
-        if (reqUrl.pathname.startsWith("/api/telemetry")) {
-          res.writeHead(204);
-          res.end();
-          return;
-        }
-        if (reqUrl.pathname === "/api/backups") {
-          setTimeout(() => {
-            res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-            res.end(
-              JSON.stringify({
-                enabled: true,
-                interval_hours: 24,
-                retention_count: 7,
-                last_success_at: "2026-11-28T02:00:00Z",
-                last_error: null,
-                next_backup_at: "2026-11-29T02:00:00Z",
-                database_size_bytes: 524288,
-                live_size_bytes: 524288,
-                reclaimable_bytes: 0,
-                auto_vacuum_mode: "incremental",
-                backup_total_size_bytes: 524288,
-                evidence_used_bytes: 65536,
-                evidence_quota_bytes: 536870912,
-                evidence_status: "ok",
-                evidence_rotation_enabled: true,
-                retention_enabled: true,
-                backups: [
-                  {
-                    id: "bookward-20261128T020000Z-a1b2c3d4",
-                    created_at: "2026-11-28T02:00:00Z",
-                    size_bytes: 524288,
-                  },
-                ],
-              }),
-            );
-          }, 30);
-          return;
-        }
-        if (reqUrl.pathname === "/api/candidates/quality") {
-          res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ statuses: [], audit: { status: "idle", active: false, remaining: 0, progress: 1, batch_size: 25 } }));
-          return;
-        }
-        const asset = files.get(reqUrl.pathname);
-        if (!asset) {
-          res.writeHead(404);
-          res.end("Not found");
-          return;
-        }
-        res.writeHead(200, { "content-type": asset.contentType });
-        res.end(asset.body);
-      });
-
-      const port = await new Promise<number>((resolveListen, rejectListen) => {
-        server.listen(0, "127.0.0.1", () => {
-          const addr = server.address();
-          resolveListen(typeof addr === "object" && addr ? addr.port : 0);
-        });
-        server.on("error", rejectListen);
-      });
-      const baseUrl = `http://127.0.0.1:${port}`;
       let cdp: CdpBrowserSession | null = null;
 
       try {
         cdp = await CdpBrowserSession.launch({ width: 390, height: 844 });
+        await cdp.loadBundle(bundle);
         await cdp.send("Emulation.setDeviceMetricsOverride", {
           width: 390,
           height: 844,
           deviceScaleFactor: 2,
           mobile: true,
         });
-        await cdp.send("Page.navigate", { url: baseUrl });
 
-        let harnessReady = false;
-        for (let attempt = 0; attempt < 300; attempt++) {
-          harnessReady = await cdp.evaluate<boolean>(
-            "typeof window.__shellHarness?.mountHome === 'function'",
-          );
-          if (harnessReady) break;
-          await new Promise((r) => setTimeout(r, 50));
-        }
+        const harnessReady = await cdp.evaluate<boolean>(
+          "typeof window.__shellHarness?.mountHome === 'function'",
+        );
         expect(harnessReady).toBe(true);
 
         const undoForm = {
@@ -876,7 +864,6 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
         ).toBe("visible");
       } finally {
         await cdp?.close();
-        await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
       }
     },
     90_000,
