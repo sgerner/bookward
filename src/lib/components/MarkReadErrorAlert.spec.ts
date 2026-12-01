@@ -82,8 +82,15 @@ describe('MarkReadErrorAlert and createMarkReadSubmit', () => {
 			result: { type: 'success', status: 200, data: { message: 'Marked as read.' } }
 		});
 
-		expect(update).toHaveBeenCalledWith({ reset: false, navigate: false });
-		expect(onSuccess).toHaveBeenCalledTimes(1);
+		expect(update).toHaveBeenCalledWith({
+			reset: false,
+			navigate: false,
+			invalidateAll: false
+		});
+		expect(onSuccess).toHaveBeenCalledWith(
+			{ message: 'Marked as read.' },
+			expect.any(FormData)
+		);
 		expect(commit).toHaveBeenCalledTimes(1);
 		expect(rollback).not.toHaveBeenCalled();
 		expect(errors).toEqual(['']);

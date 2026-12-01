@@ -51,6 +51,24 @@ class LocalHashingEmbedder(Embedder):
             vectors.extend(row.tolist() for row in batch)
         return vectors
 
+    def _embed_numpy_sync(self, texts: list[str]) -> list[np.ndarray]:
+        if not texts:
+            return []
+        vectors: list[np.ndarray] = []
+        for start in range(0, len(texts), 32):
+            if start:
+                time.sleep(0)
+            batch = (
+                self.vectorizer.transform(texts[start : start + 32])
+                .toarray()
+                .astype("float32")
+            )
+            vectors.extend(batch[idx].copy() for idx in range(len(batch)))
+        return vectors
+
+    async def _embed_numpy(self, texts) -> list[np.ndarray]:
+        return await asyncio.to_thread(self._embed_numpy_sync, list(texts))
+
     async def embed(self, texts):
         return await asyncio.to_thread(self._embed_sync, list(texts))
 
