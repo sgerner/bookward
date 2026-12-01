@@ -3192,6 +3192,89 @@ describe("page actions", () => {
     });
   });
 
+  it("gives configureEmbeddings a 120-second proxy budget for 45-second cold warmups and surfaces 400 host rejections", async () => {
+    vi.useFakeTimers();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+    try {
+      const fetchMock = vi
+        .fn()
+        .mockImplementationOnce(
+          (_url: string, init?: RequestInit) =>
+            new Promise<Response>((resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+                once: true,
+              });
+              setTimeout(() => {
+                resolve(
+                  new Response(
+                    JSON.stringify({ saved: true, embedding: { ok: true, checked: true } }),
+                    {
+                      status: 200,
+                      headers: { "content-type": "application/json" },
+                    },
+                  ),
+                );
+              }, 45_000);
+            }),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              detail: "Private, loopback, and link-local addresses are not allowed",
+            }),
+            {
+              status: 400,
+              headers: { "content-type": "application/json" },
+            },
+          ),
+        );
+      vi.stubGlobal("fetch", fetchMock);
+
+      const coldBody = new FormData();
+      coldBody.set("backend", "fastembed");
+      coldBody.set("model", "BAAI/bge-small-en-v1.5");
+      coldBody.set("url", "http://ollama:11434");
+      coldBody.set("apiKey", "");
+
+      const pendingWarmup = actions.configureEmbeddings!({
+        request: new Request("http://afterword.test", { method: "POST", body: coldBody }),
+      } as never);
+      await vi.advanceTimersByTimeAsync(45_000);
+      const warmupResult = await pendingWarmup;
+
+      expect(warmupResult).toEqual({
+        message: "Embedding provider saved and checked.",
+        delta: {
+          profile: {
+            embedding_backend: "fastembed",
+            embedding_model: "BAAI/bge-small-en-v1.5",
+            embedding_url: "http://ollama:11434",
+          },
+        },
+      });
+      expect(timeoutSpy).toHaveBeenCalledWith(120_000);
+
+      const blockedBody = new FormData();
+      blockedBody.set("backend", "ollama");
+      blockedBody.set("model", "qwen3-embedding:0.6b");
+      blockedBody.set("url", "http://127.0.0.1:11434");
+      blockedBody.set("apiKey", "");
+
+      const rejected = (await actions.configureEmbeddings!({
+        request: new Request("http://afterword.test", { method: "POST", body: blockedBody }),
+      } as never)) as { status: number; data: { message: string; error: true } };
+
+      expect(rejected.status).toBe(400);
+      expect(rejected.data).toEqual({
+        message: "Private, loopback, and link-local addresses are not allowed",
+        error: true,
+      });
+    } finally {
+      timeoutSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("toggles the default source in one engine request and forwards 404 when absent", async () => {
     const fetchMock = vi
       .fn()

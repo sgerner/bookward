@@ -1688,16 +1688,21 @@ export const actions: Actions = {
           embedding_url?: string;
           embedding_api_key_set?: boolean;
         };
-      }>("/api/settings", {
-        method: "PUT",
-        body: JSON.stringify({
-          embedding_backend: backend.data,
-          embedding_model: model.data,
-          embedding_url: submittedUrl,
-          embedding_api_key: submittedKey,
-          ...(clearApiKey ? { clear_embedding_api_key: true } : {}),
-        }),
-      });
+      }>(
+        "/api/settings",
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            embedding_backend: backend.data,
+            embedding_model: model.data,
+            embedding_url: submittedUrl,
+            embedding_api_key: submittedKey,
+            ...(clearApiKey ? { clear_embedding_api_key: true } : {}),
+          }),
+          ...(request.signal ? { signal: request.signal } : {}),
+        },
+        120_000,
+      );
       const resolvedModel =
         saved?.settings?.embedding_model ??
         saved?.embedding?.model ??

@@ -2438,6 +2438,8 @@ def test_settings_clear_flags_wipe_keys_and_preserve_on_failed_health_check(
     import afterword_engine.main as main_module
     from afterword_engine.librarr import _service
 
+    monkeypatch.setattr(main_module.settings, "embedding_allowed_hosts", "embed.example.org")
+
     health_calls: list[tuple[str, str, str, str]] = []
     reject_keyless = False
 
@@ -4288,12 +4290,19 @@ def test_initialize_removes_retired_llm_data_from_v11_database(tmp_path):
 
 
 @respx.mock
-def test_openai_compatible_normalizes_v1_and_orders_vectors():
-    route = respx.post("https://embeddings.example/v1/embeddings").mock(return_value=httpx.Response(200, json={"data":[{"index":1,"embedding":[0,1]},{"index":0,"embedding":[1,0]}]}))
+def test_openai_compatible_normalizes_v1_and_orders_vectors(monkeypatch):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    route = respx.post("https://93.184.216.34/v1/embeddings").mock(return_value=httpx.Response(200, json={"data":[{"index":1,"embedding":[0,1]},{"index":0,"embedding":[1,0]}]}))
     embedder = get_embedder("openai-compatible", "test-model", "https://embeddings.example/v1", "secret")
     assert asyncio.run(embedder.embed(["first","second"])) == [[1,0],[0,1]]
     assert route.called
     assert route.calls[0].request.headers["authorization"] == "Bearer secret"
+    assert route.calls[0].request.headers["host"] == "embeddings.example"
+    assert route.calls[0].request.extensions["sni_hostname"] == "embeddings.example"
 
 @respx.mock
 def test_librarr_import_contract_and_idempotency(database):
