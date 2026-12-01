@@ -54,6 +54,8 @@ describe('BookCoverTrigger component and +page.svelte wiring', () => {
 		expect(body).not.toContain('aria-label=');
 		expect(body).toContain('aria-labelledby="cover-42-title cover-42-action"');
 		expect(body).toContain('aria-expanded="true"');
+		expect(body).toContain('focus-ring-inset');
+		expect(body).not.toContain('focus-visible:outline-primary-500');
 		expect(body).toContain('alt=""');
 		expect(body).toContain('pointer-events-none absolute inset-0 z-0');
 		expect(body.indexOf('The Left Hand of Darkness')).toBeLessThan(
