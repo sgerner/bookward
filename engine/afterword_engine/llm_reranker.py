@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 import hashlib
 import hmac
 import ipaddress
@@ -116,7 +116,7 @@ def _parse_datetime(value: object) -> datetime | None:
                 return None
     else:
         return None
-    return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).astimezone(timezone.utc)
+    return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
 
 
 def _safe_int(value: object, default: int = 0) -> int:
@@ -1279,7 +1279,7 @@ def trip_circuit_breaker(
     cooldown = max(1.0, float(cooldown_seconds))
     now_mono = time.monotonic()
     cooldown_until = (
-        datetime.now(timezone.utc) + timedelta(seconds=cooldown)
+        datetime.now(UTC) + timedelta(seconds=cooldown)
     ).isoformat(timespec="seconds")
     record = {
         "cfg": cfg_fp,
