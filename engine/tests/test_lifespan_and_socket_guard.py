@@ -419,6 +419,7 @@ def test_lifespan_drains_loops_concurrently_and_cancels_stragglers_after_timeout
     assert timeout_elapsed < 0.6
 
 
+@pytest.mark.production_kdf
 def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_touching_foreign_lease(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
