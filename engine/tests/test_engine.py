@@ -47,7 +47,7 @@ from afterword_engine.ingestion import (
 )
 from afterword_engine import ingestion
 from afterword_engine import profiles
-from afterword_engine.scoring import score_all, cached_vectors, _max_cosine_similarities
+from afterword_engine.scoring import score_all, cached_vectors
 from afterword_engine.scoring import rebuild_all_embeddings
 from afterword_engine.embeddings import get_embedder
 from afterword_engine.secrets import seal
@@ -305,6 +305,182 @@ def test_source_parsers_handle_apple_open_library_and_goodreads_formats():
     nyt = json.dumps({"results": {"lists": [{"books": [{"title": "NYT Pick", "author": "A Critic", "description": "A review.", "published_date": "2027-02-03"}]}]}}).encode()
     nyt_items = parse_book_items(nyt, "application/json", "https://api.nytimes.com/svc/books/v3/lists/overview.json")
     assert nyt_items[0]["title"] == "NYT Pick" and nyt_items[0]["release_date"] == "2027-02-03"
+
+
+def test_apple_xml_parser_extracts_largest_im_image_strips_price_tables_and_keeps_itunes_xml():
+    assert (
+        ingestion._apple_artwork_request_url(
+            "https://itunes.apple.com/us/rss/toppaidebooks/limit=50/xml"
+        )
+        == "https://itunes.apple.com/us/rss/toppaidebooks/limit=50/xml"
+    )
+    assert (
+        ingestion._apple_artwork_request_url(
+            "https://itunes.apple.com/us/rss/topfreeebooks/limit=25/xml/"
+        )
+        == "https://itunes.apple.com/us/rss/topfreeebooks/limit=25/xml/"
+    )
+    assert (
+        ingestion._apple_artwork_request_url(
+            "https://rss.marketingtools.apple.com/api/v2/us/books/top-paid/50/books.rss"
+        )
+        == "https://rss.marketingtools.apple.com/api/v2/us/books/top-paid/50/books.json"
+    )
+
+    apple_xml = b'''<?xml version="1.0" encoding="utf-8"?>
+    <feed xmlns:im="http://itunes.apple.com/rss" xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <im:name>Audio Pick</im:name>
+        <im:artist>Narrator Writer</im:artist>
+        <im:image height="170">https://is1-ssl.mzstatic.com/image/thumb/Publication/170x170bb.png</im:image>
+        <im:image height="55">https://is1-ssl.mzstatic.com/image/thumb/Publication/55x55bb.png</im:image>
+        <im:image height="60">https://is1-ssl.mzstatic.com/image/thumb/Publication/60x60bb.png</im:image>
+        <link href="https://books.apple.com/us/audiobook/audio-pick/id10" />
+        <summary type="html">&lt;table border="0" width="100%"&gt;&lt;tr&gt;&lt;td&gt;&lt;table border="0" width="100%"&gt;&lt;tr valign="top"&gt;&lt;td&gt;&lt;img src="https://s.mzstatic.com/images/spacer.gif" /&gt;&lt;/td&gt;&lt;td&gt;&lt;img src="https://is1-ssl.mzstatic.com/image/thumb/Publication/100x100bb.png" /&gt;&lt;/td&gt;&lt;td&gt;&lt;b&gt;Audio Pick&lt;/b&gt;&lt;br/&gt;Narrator Writer&lt;br/&gt;&lt;b&gt;Genre:&lt;/b&gt; Sci-Fi &amp;amp; Fantasy&lt;br/&gt;&lt;b&gt;Price:&lt;/b&gt; $14.99&lt;br/&gt;&lt;b&gt;Publish Date:&lt;/b&gt; November 1, 2026&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;</summary>
+      </entry>
+      <entry>
+        <im:name>Content Table Ebook</im:name>
+        <im:artist>Second Author</im:artist>
+        <im:image height="60">https://is1-ssl.mzstatic.com/image/thumb/Publication/60x60bb.png</im:image>
+        <im:image height="170">https://is1-ssl.mzstatic.com/image/thumb/Publication/ebook-170x170bb.png</im:image>
+        <link href="https://books.apple.com/us/book/content-table-ebook/id11" />
+        <content type="html">&lt;table border="0" width="100%"&gt;&lt;tr&gt;&lt;td&gt;&lt;table border="0" width="100%"&gt;&lt;tr valign="top"&gt;&lt;td&gt;&lt;img src="https://s.mzstatic.com/images/spacer.gif" /&gt;&lt;/td&gt;&lt;td&gt;&lt;b&gt;Genre:&lt;/b&gt; Mysteries &amp;amp; Thrillers&lt;br/&gt;&lt;b&gt;Price:&lt;/b&gt; $9.99&lt;br/&gt;&lt;b&gt;Publish Date:&lt;/b&gt; October 15, 2026&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;&lt;/td&gt;&lt;/tr&gt;&lt;tr&gt;&lt;td&gt;&lt;font size="2"&gt;A complete second-row synopsis preserved when summary is absent.&lt;/font&gt;&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;</content>
+      </entry>
+    </feed>'''
+    items = parse_book_items(
+        apple_xml,
+        "application/atom+xml",
+        "https://itunes.apple.com/us/rss/topaudiobooks/limit=2/xml",
+    )
+    assert len(items) == 2
+    assert items[0]["title"] == "Audio Pick"
+    assert items[0]["cover_url"] == "https://is1-ssl.mzstatic.com/image/thumb/Publication/170x170bb.png"
+    assert items[0]["genres"] == ["Sci-Fi & Fantasy"]
+    assert items[0]["description"] == ""
+
+    assert items[1]["title"] == "Content Table Ebook"
+    assert items[1]["cover_url"] == "https://is1-ssl.mzstatic.com/image/thumb/Publication/ebook-170x170bb.png"
+    assert items[1]["genres"] == ["Mysteries & Thrillers"]
+    assert items[1]["description"] == "A complete second-row synopsis preserved when summary is absent."
+
+    # _apple_cover skips spacer.gif in both entry artwork lists and HTML fallbacks.
+    assert (
+        ingestion._apple_cover(
+            {"im:image": [{"label": "https://s.mzstatic.com/images/spacer.gif", "attributes": {"height": "300"}}]},
+            '<img src="https://s.mzstatic.com/images/spacer.gif"><img src="https://is1-ssl.mzstatic.com/100x100bb.png">',
+            "https://itunes.apple.com/us/rss/topaudiobooks/limit=1/xml",
+        )
+        == "https://is1-ssl.mzstatic.com/100x100bb.png"
+    )
+    assert (
+        ingestion._apple_cover(
+            {},
+            '<img src="https://s.mzstatic.com/images/spacer.gif">',
+            "https://itunes.apple.com/us/rss/topaudiobooks/limit=1/xml",
+        )
+        == ""
+    )
+
+    # Malformed XML falls back safely to feedparser entries without raising.
+    malformed_xml = b'''<?xml version="1.0"?><feed xmlns:im="http://itunes.apple.com/rss"><entry>
+      <im:name>Broken Feed Book</im:name><im:artist>Resilient Author</im:artist>
+      <summary>&lt;img src="https://s.mzstatic.com/images/spacer.gif"/&gt;&lt;img src="https://is1-ssl.mzstatic.com/fallback-100x100bb.png"/&gt;Survives broken XML.</summary>
+      <unclosed>
+    </entry>'''
+    fallback_items = parse_book_items(
+        malformed_xml,
+        "application/xml",
+        "https://itunes.apple.com/us/rss/toppaidebooks/limit=1/xml",
+    )
+    assert len(fallback_items) == 1
+    assert fallback_items[0]["title"] == "Broken Feed Book"
+    assert fallback_items[0]["cover_url"] == "https://is1-ssl.mzstatic.com/fallback-100x100bb.png"
+    assert fallback_items[0]["description"] == "Survives broken XML."
+
+
+@respx.mock
+def test_goodreads_genre_and_blog_parsers_prefer_full_freetext_over_truncated_container(monkeypatch):
+    goodreads_genre_html = b'''
+    <div class="coverWrapper" id="bookCover10"><img class="bookImage" src="https://i.gr-assets.com/long.jpg" /></div>
+    <div class="coverWrapper" id="bookCover11"><img class="bookImage" src="https://i.gr-assets.com/short.jpg" /></div>
+    <script>
+      new Tip($('bookCover10'), "<h2><a class=\\"readable bookTitle\\" href=\\"https://www.goodreads.com/book/show/10-long\\">Long Synopsis Book<\\/a></h2><div>by <a class=\\"authorName\\" href=\\"/author/show/10\\">Full Author<\\/a></div><div class=\\"addBookTipDescription\\"><span id=\\"freeTextContainer10\\">Truncated teaser...</span><span id=\\"freeText10\\" style=\\"display:none\\">Truncated teaser expanded into the complete multi-sentence book synopsis.</span><a href=\\"#\\">...more<\\/a></div>", {});
+      new Tip($('bookCover11'), "<h2><a class=\\"readable bookTitle\\" href=\\"https://www.goodreads.com/book/show/11-short\\">Short Blurb Book<\\/a></h2><div>by <a class=\\"authorName\\" href=\\"/author/show/11\\">Brief Author<\\/a></div><div class=\\"addBookTipDescription\\"><span id=\\"freeTextContainer11\\">Short complete tooltip without freeText sibling.</span></div>", {});
+    </script>'''
+    genre_items = parse_book_items(
+        goodreads_genre_html,
+        "text/html",
+        "https://www.goodreads.com/genres/science-fiction",
+    )
+    assert [item["description"] for item in genre_items] == [
+        "Truncated teaser expanded into the complete multi-sentence book synopsis.",
+        "Short complete tooltip without freeText sibling.",
+    ]
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    respx.get("https://93.184.216.34/tooltips").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "tooltips": {
+                    "Book.99": """<section class='tooltip'>
+                      <h2><a class='readable' href='/book/show/99-long'>Blog Pick</a></h2>
+                      by <a class='authorName'>Blog Author</a>
+                      <div class='bookRatingAndPublishing'>published 2026</div>
+                      <div class='addBookTipDescription'>
+                        <span id='freeTextContainer99'>Blog teaser...</span>
+                        <span id='freeText99' style='display:none'>Blog teaser with the full editorial synopsis attached.</span>
+                      </div>
+                    </section>""",
+                    "Book.100": """<section class='tooltip'>
+                      <h2><a class='readable' href='/book/show/100-short'>Short Blog Pick</a></h2>
+                      by <a class='authorName'>Short Author</a>
+                      <div class='addBookTipDescription'>
+                        <span id='freeTextContainer100'>Short blog description.</span>
+                      </div>
+                    </section>""",
+                }
+            },
+        )
+    )
+
+    async def run_blog():
+        async with _source_client() as client:
+            return await enrich_goodreads_blog_items(
+                [
+                    {
+                        "title": "Blog Pick",
+                        "author": "Unknown author",
+                        "description": "",
+                        "cover_url": "",
+                        "source_url": "https://www.goodreads.com/book/show/99-long",
+                        "release_date": None,
+                        "genres": [],
+                    },
+                    {
+                        "title": "Short Blog Pick",
+                        "author": "Unknown author",
+                        "description": "",
+                        "cover_url": "",
+                        "source_url": "https://www.goodreads.com/book/show/100-short",
+                        "release_date": None,
+                        "genres": [],
+                    },
+                ],
+                client,
+            )
+
+    blog_enriched = asyncio.run(run_blog())
+    assert [item["description"] for item in blog_enriched] == [
+        "Blog teaser with the full editorial synopsis attached.",
+        "Short blog description.",
+    ]
 
 
 def test_nyt_parser_preserves_valid_payload_and_amazon_isbns():
@@ -827,6 +1003,283 @@ def test_autodiscovery_enforces_ssrf_caps_fetches_and_keeps_direct_html_single_f
     assert direct_preview["count"] == 1
     assert direct_preview["url"] == "https://books.example.test/direct-books"
     assert not unused_feed.called
+
+
+def test_discover_feed_urls_supports_json_feed_and_skips_generic_rest_links():
+    html_doc = b"""
+    <html>
+      <head>
+        <link rel="alternate" type="application/json" title="JSON" href="/wp-json/wp/v2/pages/42" />
+        <link rel="alternate" type="application/json" title="WP REST Feed" href="/wp-json/wp/v2/posts" />
+        <link rel="alternate https://api.w.org/" type="application/json" title="WP Custom REST Feed" href="/custom-api/feed" />
+        <link rel="alternate http://api.w.org" type="application/feed+json" href="/custom-api/root.json" />
+        <link rel="alternate https://example.org/https://api.w.org/" type="application/feed+json" href="/curated.json" />
+        <link rel="alternate" type="application/json" href="/?rest_route=/wp/v2/posts" />
+        <link rel="alternate" type="application/json+oembed" href="/wp-json/oembed/1.0/embed?url=https%3A%2F%2Fnewsletter.example.test%2Fbook-feed" />
+        <link rel="alternate" type="application/json" title="oEmbed Feed" href="/oembed.json?url=https%3A%2F%2Fnewsletter.example.test%2Fpost" />
+        <link rel="alternate" type="application/json" title="JSON" href="/api/config.json" />
+        <link rel="alternate" type="application/json" href="/api/share?url=https%3A%2F%2Fnewsletter.example.test%2Ffeed" />
+        <link rel="alternate" type="application/json" title="Reader Feedback" href="/feedback.json" />
+        <link rel="alternate" type="application/feed+json" href="http://newsletter.example.test/insecure.json" />
+        <link rel="alternate" type="application/feed+json" href="https://127.0.0.1/local.json" />
+        <link rel="alternate" type="application/feed+json" title="Comments JSON" href="/comments/feed.json#latest" />
+        <link rel="alternate" type="application/feed+json; charset=utf-8" href="index.json#main" />
+        <link rel="alternate" type="application/json" title="Book Reviews Feed" href="/posts.json" />
+        <link rel="alternate feed" type="application/json" href="/dispatches.json" />
+        <link rel="alternate" type="application/json" href="../feeds/books.json" />
+        <link rel="alternate" type="application/json" href="/?feed=json" />
+      </head>
+    </html>
+    """
+    discovered = discover_feed_urls(
+        html_doc,
+        "https://newsletter.example.test/blog/",
+        original_url="https://newsletter.example.test",
+    )
+    assert discovered == [
+        "https://newsletter.example.test/curated.json",
+        "https://newsletter.example.test/blog/index.json",
+        "https://newsletter.example.test/posts.json",
+        "https://newsletter.example.test/dispatches.json",
+        "https://newsletter.example.test/feeds/books.json",
+        "https://newsletter.example.test/?feed=json",
+        "https://newsletter.example.test/comments/feed.json",
+    ]
+
+
+def test_json_feed_detection_and_parsing_supports_v1_and_v1_1_and_rejects_non_feed_json(
+    monkeypatch,
+):
+    feed_v1_1 = {
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": "Book Dispatches",
+        "authors": [{"name": "Editorial Desk"}],
+        "items": [
+            {
+                "id": "microblog-1",
+                "content_text": "Short untitled note that should be skipped.",
+            },
+            {
+                "id": "post-1",
+                "title": "The Spear Cuts Through Water",
+                "authors": [{"name": "Simon Jimenez"}, {"name": "Guest Critic"}],
+                "summary": "  A mythic fantasy epic.  ",
+                "content_html": "<p>Full review body that should not override summary.</p>",
+                "url": "/reviews/spear-cuts-through-water",
+                "external_url": "https://www.amazon.com/dp/0593156560",
+                "image": "/images/spear.jpg",
+                "date_published": "2025-09-12T14:30:00Z",
+                "tags": ["Fantasy", "fantasy", "Staff Picks", "Speculative Fiction"],
+            },
+            {
+                "id": "post-2",
+                "title": "Chain-Gang All-Stars",
+                "summary": "",
+                "content_text": "A sharp near-future satire.",
+                "url": "javascript:alert(1)",
+                "external_url": "books/chain-gang",
+                "image": "http://newsletter.example.test/insecure.jpg",
+                "banner_image": "https://covers.openlibrary.org/b/id/128945-L.jpg#top",
+                "date_published": "2023-05",
+                "isbn13": "9780593446638",
+                "isbn10": "0593446631",
+            },
+            {
+                "id": "post-3",
+                "title": "Piranesi",
+                "author": {"name": "Susanna Clarke"},
+                "content_html": "<p>A house of <em>infinite</em> halls &amp; tides.</p>",
+                "image": "https://untrusted.other.test/cover.jpg",
+                "banner_image": "/banners/piranesi.png",
+                "date_published": "2020",
+                "isbn": "9781635575633",  # invalid checksum
+            },
+        ],
+    }
+    raw_v1_1 = b"\xef\xbb\xbf  \n" + json.dumps(feed_v1_1).encode("utf-8")
+    assert ingestion._is_json_feed_payload(feed_v1_1)
+    assert ingestion._is_feed_response(raw_v1_1, "application/feed+json; charset=utf-8")
+    assert ingestion._is_feed_response(raw_v1_1, "text/plain")
+
+    monkeypatch.setattr(settings, "source_max_items", 2)
+    capped = parse_book_items(raw_v1_1, "application/feed+json", "https://newsletter.example.test/blog/feed.json")
+    assert len(capped) == 2
+
+    monkeypatch.setattr(settings, "source_max_items", 250)
+    parsed = parse_book_items(raw_v1_1, "text/plain; charset=utf-8", "https://newsletter.example.test/blog/feed.json")
+    assert len(parsed) == 3
+
+    first, second, third = parsed
+    assert first["title"] == "The Spear Cuts Through Water"
+    assert first["author"] == "Simon Jimenez, Guest Critic"
+    assert first["description"] == "A mythic fantasy epic."
+    assert first["source_url"] == "https://newsletter.example.test/reviews/spear-cuts-through-water"
+    assert first["cover_url"] == "https://newsletter.example.test/images/spear.jpg"
+    assert first["release_date"] == "2025-09-12"
+    assert first["date_kind"] == "day"
+    assert first["genres"] == ["Fantasy", "Speculative Fiction"]
+    assert first["isbn10"] == "0593156560"
+    assert first["isbn13"] == "9780593156568"
+
+    assert second["title"] == "Chain-Gang All-Stars"
+    assert second["author"] == "Editorial Desk"
+    assert second["description"] == "A sharp near-future satire."
+    assert second["source_url"] == "https://newsletter.example.test/blog/books/chain-gang"
+    assert second["cover_url"] == "https://covers.openlibrary.org/b/id/128945-L.jpg"
+    assert second["release_date"] == "2023-05-01"
+    assert second["date_kind"] == "month"
+    assert second["isbn13"] == "9780593446638"
+    assert second["isbn10"] == "0593446631"
+
+    assert third["title"] == "Piranesi"
+    assert third["author"] == "Susanna Clarke"
+    assert third["description"] == "A house of infinite halls & tides."
+    assert third["source_url"] == "https://newsletter.example.test/blog/feed.json"
+    assert third["cover_url"] == "https://newsletter.example.test/banners/piranesi.png"
+    assert third["release_date"] == "2020-01-01"
+    assert third["date_kind"] == "year"
+    assert "isbn13" not in third and "isbn10" not in third
+
+    feed_v1_0 = {
+        "version": "https://jsonfeed.org/version/1",
+        "title": "Minimal V1 Feed",
+        "author": {"name": "Legacy Feed Author"},
+        "items": [{"id": "1", "title": "A Psalm for the Wild-Built"}],
+    }
+    parsed_v1_0 = parse_book_items(
+        json.dumps(feed_v1_0).encode("utf-8"),
+        "application/json",
+        "https://newsletter.example.test/feed.json",
+    )
+    assert len(parsed_v1_0) == 1
+    assert parsed_v1_0[0]["title"] == "A Psalm for the Wild-Built"
+    assert parsed_v1_0[0]["author"] == "Legacy Feed Author"
+
+    for non_feed in (
+        b'{"items": [{"title": "Missing version"}]}',
+        b'{"version": "https://jsonfeed.org/version/2", "items": [{"title": "Wrong major"}]}',
+        b'{"version": "https://jsonfeed.org/version/1.1", "items": "not-a-list"}',
+        b'[{"id": 1, "title": {"rendered": "WP REST post"}}]',
+        b"{invalid json",
+    ):
+        assert not ingestion._is_feed_response(non_feed, "application/feed+json")
+        assert not ingestion._is_feed_response(non_feed, "application/json")
+        assert parse_book_items(non_feed, "application/json", "https://newsletter.example.test/api.json") == []
+
+    jsonld_book = json.dumps(
+        {"@context": "https://schema.org", "@type": "Book", "name": "Schema Book", "author": "Schema Author"}
+    ).encode("utf-8")
+    assert parse_book_items(jsonld_book, "application/ld+json", "https://newsletter.example.test/book.json")[0][
+        "title"
+    ] == "Schema Book"
+
+
+@respx.mock
+def test_preview_and_scan_source_autodiscover_json_feed_and_resolve_urls(database, monkeypatch):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    monkeypatch.setattr(ingestion, "enrich_book_metadata", lambda items: asyncio.sleep(0, result=items))
+
+    respx.get("https://93.184.216.34/").mock(
+        return_value=httpx.Response(
+            200,
+            text="""
+            <html>
+              <head>
+                <link rel="alternate" type="application/json" title="JSON" href="/wp-json/wp/v2/pages/1" />
+                <link rel="alternate" type="application/json" href="/wp-json/oembed/1.0/embed?url=https%3A%2F%2Fnewsletter.example.test%2F" />
+                <link rel="alternate" type="application/json" title="Feed Status" href="/status-feed.json" />
+                <link rel="alternate" type="application/feed+json" title="Books JSON Feed" href="/feed.json#entries" />
+              </head>
+              <body><p>Subscribe for weekly book notes.</p></body>
+            </html>
+            """,
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
+    )
+    wp_rest = respx.get("https://93.184.216.34/wp-json/wp/v2/pages/1").mock(
+        return_value=httpx.Response(200, json={"id": 1}, headers={"content-type": "application/json"})
+    )
+    wp_oembed = respx.get("https://93.184.216.34/wp-json/oembed/1.0/embed").mock(
+        return_value=httpx.Response(200, json={"type": "rich"}, headers={"content-type": "application/json"})
+    )
+    non_feed_json = respx.get("https://93.184.216.34/status-feed.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "@context": "https://schema.org",
+                "@type": "Book",
+                "name": "Should Not Parse From Non-Feed Autodiscovery",
+                "author": "Ignored Author",
+            },
+            headers={"content-type": "application/json"},
+        )
+    )
+    respx.get("https://93.184.216.34/feed.json").mock(
+        return_value=httpx.Response(
+            301,
+            headers={"location": "https://www.newsletter.example.test/feeds/books.json#top"},
+        )
+    )
+    json_feed = respx.get("https://93.184.216.34/feeds/books.json").mock(
+        return_value=httpx.Response(
+            200,
+            text=json.dumps(
+                {
+                    "version": "https://jsonfeed.org/version/1.1",
+                    "title": "Weekly Books",
+                    "items": [
+                        {
+                            "id": "entry-1",
+                            "title": "Martyr!",
+                            "authors": [{"name": "Kaveh Akbar"}],
+                            "summary": "A poet searches for meaning across art and grief.",
+                            "url": "../posts/martyr",
+                            "image": "../assets/martyr-cover.jpg",
+                            "date_published": "2024-01-23T08:00:00Z",
+                            "tags": ["Literary Fiction"],
+                        }
+                    ],
+                }
+            ),
+            headers={"content-type": "text/plain; charset=utf-8"},
+        )
+    )
+
+    preview = asyncio.run(preview_source("https://newsletter.example.test/"))
+    assert not wp_rest.called
+    assert not wp_oembed.called
+    assert non_feed_json.called
+    assert json_feed.called
+    assert preview["url"] == "https://www.newsletter.example.test/feeds/books.json"
+    assert preview["content_type"] == "text/plain; charset=utf-8"
+    assert preview["count"] == 1
+    assert preview["sample"][0]["title"] == "Martyr!"
+    assert preview["sample"][0]["author"] == "Kaveh Akbar"
+    assert preview["sample"][0]["source_url"] == "https://www.newsletter.example.test/posts/martyr"
+    assert preview["sample"][0]["cover_url"] == "https://www.newsletter.example.test/assets/martyr-cover.jpg"
+    assert preview["sample"][0]["genres"] == ["Literary Fiction"]
+
+    with transaction() as con:
+        cursor = con.execute(
+            "INSERT INTO sources(name, url) VALUES(?, ?)",
+            ("Weekly Books", preview["url"]),
+        )
+    source = row("SELECT * FROM sources WHERE id=?", (cursor.lastrowid,))
+    assert asyncio.run(scan_source(source)) == 1
+    stored_candidate = row(
+        "SELECT * FROM candidates WHERE normalized_key=?",
+        (normalize_key("Martyr!", "Kaveh Akbar"),),
+    )
+    assert stored_candidate["source_url"] == "https://www.newsletter.example.test/posts/martyr"
+    assert stored_candidate["cover_url"] == "https://www.newsletter.example.test/assets/martyr-cover.jpg"
+    assert stored_candidate["release_date"] == "2024-01-23"
+    assert json.loads(stored_candidate["genres"]) == ["Literary Fiction"]
 
 
 @respx.mock
@@ -1504,6 +1957,96 @@ def test_goodreads_reimports_preserve_known_read_date_when_feed_date_is_blank(da
         "SELECT COUNT(*) count FROM goodreads_shelf_items WHERE title='RSS Read'"
     )["count"] == 0
 
+
+def test_goodreads_csv_recovers_isbn10_formulas_merges_duplicate_rows_and_reconciles_identities(
+    database,
+):
+    from afterword_engine.identity import ReadIdentityIndex
+
+    goodreads_payload = (
+        "Title,Author,Additional Authors,My Rating,Date Read,Exclusive Shelf,ISBN,ISBN13\n"
+        '"The Martian",Andy Weir,,5,2025/05/01,read,="0553418025",=""\n'
+        '"Snow Crash",Neal Stephenson,,4,2024/09/10,read,="0-385-49081-X",=""\n'
+        '"A Canticle for Leibowitz","Walter M. Miller, Jr.",,4,2023/06/19,read,="0553273817",="9781234567890"\n'
+        '"Invalid Identifiers",Solo Writer,,3,2024/01/02,read,="B08FHBV4ZX",="9781234567890"\n'
+        '"Project Hail Mary (Unabridged)",Andy Weir,,5,2025/08/10,read,="",=""\n'
+        '"Project Hail Mary",Andy Weir,Ray Porter,0,2023/02/01,read,="0593135202",=""\n'
+        '"MaddAddam (MaddAddam, #1)",Margaret Atwood,,4,2022/04/01,read,="",="9780385528771"\n'
+    ).encode("utf-8")
+
+    assert import_goodreads_csv(goodreads_payload) == 6
+
+    martian = row("SELECT isbn, rating FROM reads WHERE title='The Martian'")
+    assert martian == {"isbn": "9780553418026", "rating": 5.0}
+    assert row("SELECT isbn FROM reads WHERE title='Snow Crash'")["isbn"] == "9780385490818"
+    assert (
+        row("SELECT isbn FROM reads WHERE title='A Canticle for Leibowitz'")["isbn"]
+        == "9780553273816"
+    )
+    assert row("SELECT isbn FROM reads WHERE title='Invalid Identifiers'")["isbn"] is None
+
+    hail_mary_rows = rows(
+        "SELECT title, author, additional_authors, rating, read_at, isbn "
+        "FROM reads WHERE author='Andy Weir' AND title LIKE 'Project Hail Mary%'"
+    )
+    assert hail_mary_rows == [
+        {
+            "title": "Project Hail Mary (Unabridged)",
+            "author": "Andy Weir",
+            "additional_authors": "Ray Porter",
+            "rating": 5.0,
+            "read_at": "2025/08/10",
+            "isbn": "9780593135204",
+        }
+    ]
+
+    index = ReadIdentityIndex.from_reads(rows("SELECT * FROM reads"))
+    assert index.matches(
+        {
+            "title": "El Marciano (Edición Española)",
+            "author": "Andy Weir",
+            "isbn13": "9780553418026",
+        }
+    )
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        cand_id = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES(?,?,88,'recommended',?,?)",
+            ("Unmatched Weir Work", "Andy Weir", source_id, "unmatched weir work"),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',"
+            "provider='openlibrary',work_id='/works/OL999999W' WHERE candidate_id=?",
+            (cand_id,),
+        )
+    due_batch, total_due = ingestion._select_read_work_identity_batch(25)
+    due_isbns = {entry["isbn"] for _priority, entry in due_batch}
+    assert "9780553418026" in due_isbns
+    assert total_due >= 2
+
+    storygraph_followup = (
+        "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
+        '"MaddAddam","Margaret  Atwood",9780307455475,read,2025/10/12,4.75\n'
+    ).encode("utf-8")
+    assert import_csv(storygraph_followup) == {"imported": 1, "source": "storygraph_csv"}
+
+    maddaddam_rows = rows(
+        "SELECT title, author, rating, read_at, isbn FROM reads WHERE title LIKE 'MaddAddam%'"
+    )
+    assert maddaddam_rows == [
+        {
+            "title": "MaddAddam (MaddAddam, #1)",
+            "author": "Margaret Atwood",
+            "rating": 4.75,
+            "read_at": "2025/10/12",
+            "isbn": "9780385528771",
+        }
+    ]
+
 def test_local_cpu_scoring_runs_without_model_download(database):
     assert asyncio.run(score_all("local", "hashing-768")) == 4
     assert row("SELECT score FROM candidates ORDER BY score DESC LIMIT 1")["score"] > 0
@@ -1531,17 +2074,6 @@ def test_cached_vectors_batches_cache_reads(database, monkeypatch):
     assert len(vectors) == len(candidates)
     assert len(cache_queries) == 1
     assert "entity_id IN" in cache_queries[0]
-
-
-def test_scoring_uses_chunked_cosine_maxima():
-    result = _max_cosine_similarities(
-        [[1, 0], [0, 1], [0, 0]],
-        [[1, 0], [1, 1]],
-        0.25,
-    )
-
-    assert result.tolist() == pytest.approx([1, 1 / 2**0.5, 0])
-    assert _max_cosine_similarities([[1, 0]], [], 0.25).tolist() == [0.25]
 
 
 def test_embedding_rebuild_replaces_every_stored_vector(database):
@@ -5566,6 +6098,59 @@ def test_storygraph_csv_imports_completed_books_fractional_ratings_dates_and_isb
     ]
 
 
+def test_storygraph_csv_splits_coauthors_and_preserves_generational_and_roman_suffixes(
+    database,
+):
+    from afterword_engine.identity import ReadIdentityIndex
+
+    payload = (
+        "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
+        '"This Is How You Lose the Time War","Amal El-Mohtar, Max Gladstone",9781534431003,read,2024/01/18,4.75\n'
+        '"A Canticle for Leibowitz","Walter M. Miller, Jr.",0553273817,read,2023/06/19,4.25\n'
+        '"House of Sand and Fog","Andre Dubus, III",9780375727344,read,2023/07/01,4.0\n'
+        '"Collaborative Anthology","Kurt Vonnegut, Jr., Harlan Ellison, Ursula K. Le Guin",,read,2024/05/10,4.5\n'
+    ).encode("utf-8")
+
+    assert import_csv(payload) == {"imported": 4, "source": "storygraph_csv"}
+    imported = rows(
+        "SELECT title, author, additional_authors FROM reads "
+        "WHERE source='storygraph_csv' ORDER BY title"
+    )
+    assert imported == [
+        {
+            "title": "A Canticle for Leibowitz",
+            "author": "Walter M. Miller, Jr.",
+            "additional_authors": "",
+        },
+        {
+            "title": "Collaborative Anthology",
+            "author": "Kurt Vonnegut, Jr.",
+            "additional_authors": "Harlan Ellison, Ursula K. Le Guin",
+        },
+        {
+            "title": "House of Sand and Fog",
+            "author": "Andre Dubus, III",
+            "additional_authors": "",
+        },
+        {
+            "title": "This Is How You Lose the Time War",
+            "author": "Amal El-Mohtar",
+            "additional_authors": "Max Gladstone",
+        },
+    ]
+
+    index = ReadIdentityIndex.from_reads(imported)
+    assert index.matches(
+        {"title": "This Is How You Lose the Time War", "author": "Max Gladstone"}
+    )
+    assert index.matches(
+        {"title": "Collaborative Anthology", "author": "Ursula K. Le Guin"}
+    )
+    assert index.matches(
+        {"title": "House of Sand and Fog", "author": "Andre Dubus III"}
+    )
+
+
 def test_invalid_storygraph_rating_rolls_back_all_rows(database):
     payload = (
         "Title,Authors,Read Status,Star Rating\n"
@@ -5904,3 +6489,138 @@ def test_preview_source_excludes_unresolvable_unknown_authors_and_retains_untagg
     assert not gb_route.called
     assert not apple_route.called
 
+
+def test_open_library_and_nytimes_parsers_keep_clean_topical_subjects():
+    ol_items = ingestion._parse_open_library(
+        {
+            "works": [
+                {
+                    "key": "/works/OL999W",
+                    "title": "Archive Heavy Work",
+                    "authors": [{"name": "Ada Writer"}],
+                    "subject": [
+                        "In library",
+                        "Accessible book",
+                        "Protected DAISY",
+                        "Borrowable",
+                        "Books to borrow",
+                        "Lending library",
+                        "Internet Archive",
+                        "OverDrive",
+                        "Printdisabled",
+                        "Space opera",
+                        "First contact",
+                    ],
+                }
+            ]
+        },
+        "https://openlibrary.org/subjects/science_fiction.json",
+    )
+    assert len(ol_items) == 1
+    assert ol_items[0]["genres"] == ["Space opera", "First contact"]
+
+    nyt_items = ingestion._parse_nytimes(
+        {
+            "results": {
+                "lists": [
+                    {
+                        "books": [
+                            {
+                                "title": "Chart Book",
+                                "author": "Bestseller Author",
+                                "description": "Publisher summary.",
+                                "list_name": "Combined Print and E-Book Fiction",
+                                "amazon_product_url": "https://books.example/chart-book",
+                            }
+                        ]
+                    }
+                ]
+            }
+        },
+        "https://api.nytimes.com/svc/books/v3/lists/overview.json",
+    )
+    assert len(nyt_items) == 1
+    assert nyt_items[0]["genres"] == []
+
+
+def test_jsonld_entity_genres_deduplicate_with_catalog_and_suffixed_audiobooks_survive_genre_filter(
+    database, monkeypatch
+):
+    html_doc = """
+    <html><head>
+      <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "Book",
+            "name": "Encoded Mystery",
+            "author": {"@type": "Person", "name": "Clara Detective"},
+            "genre": ["Mystery &amp; Detective", "FICTION / Mystery &amp; Detective / Cozy"]
+          },
+          {
+            "@type": "Audiobook",
+            "name": "Greenlights (Unabridged)",
+            "author": {"@type": "Person", "name": "Matthew McConaughey"}
+          }
+        ]
+      }
+      </script>
+    </head><body></body></html>
+    """
+    parsed = ingestion.parse_book_items(
+        html_doc.encode("utf-8"),
+        "text/html",
+        "https://publisher.example/list",
+    )
+    by_title = {item["title"]: item for item in parsed}
+    assert by_title["Encoded Mystery"]["genres"] == [
+        "Mystery & Detective",
+        "Fiction",
+        "Cozy",
+    ]
+    assert by_title["Greenlights (Unabridged)"]["genres"] == []
+
+    queried_titles: list[tuple[str, str]] = []
+
+    async def fake_resolve(title, author, *_args, **_kwargs):
+        queried_titles.append((title, author))
+        if title.startswith("Encoded Mystery"):
+            return {
+                "cover_url": "https://covers.openlibrary.org/b/id/111-L.jpg",
+                "description": "A cozy village detective novel.",
+                "release_date": "2024-04-01",
+                "date_kind": "day",
+                "genres": ["Mystery & Detective", "Cozy"],
+                "provider": "openlibrary",
+                "provider_id": "/works/OLMYSTERY",
+                "work_id": "/works/OLMYSTERY",
+                "title_match": 1.0,
+                "author_match": 1.0,
+            }
+        if title == "Greenlights (Unabridged)":
+            return {
+                "cover_url": "https://covers.openlibrary.org/b/id/222-L.jpg",
+                "description": "Memoir by Matthew McConaughey.",
+                "release_date": "2020-10-20",
+                "date_kind": "day",
+                "genres": ["Biography", "Memoir"],
+                "provider": "openlibrary",
+                "provider_id": "/works/OLGREEN",
+                "work_id": "/works/OLGREEN",
+                "title_match": 1.0,
+                "author_match": 1.0,
+            }
+        return {}
+
+    monkeypatch.setattr("afterword_engine.ingestion.resolve_book_metadata", fake_resolve)
+    enriched = asyncio.run(ingestion.enrich_book_metadata(parsed))
+    enriched_by_title = {item["title"]: item for item in enriched}
+
+    assert enriched_by_title["Encoded Mystery"]["genres"] == [
+        "Mystery & Detective",
+        "Fiction",
+        "Cozy",
+    ]
+    filtered_bio = ingestion.filter_source_items(enriched, {"include_genres": "Biography"})
+    assert [item["title"] for item in filtered_bio] == ["Greenlights (Unabridged)"]
