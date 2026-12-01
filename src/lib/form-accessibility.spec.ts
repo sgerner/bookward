@@ -593,7 +593,7 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 			.map((n) => ({ role: String(n.role?.value ?? ''), name: String(n.name?.value ?? '') }));
 	}
 
-	it('exposes 4 named region landmarks, unique Current password and Confirmation names, and pattern title hints on /account', async () => {
+	it('exposes 5 named region landmarks, unique Current password and Confirmation names, and pattern title hints on /account', async () => {
 		await session.evaluate(`
 			(() => {
 				window.__setRoute('account', {
@@ -625,6 +625,7 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 		expect(regions.map((r) => r.name)).toEqual([
 			'Password',
 			'Single sign-on',
+			'Active sessions',
 			'Reset reading history',
 			'Delete account'
 		]);
