@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 import hashlib
 import json
 import logging
@@ -70,7 +70,7 @@ def _parse_datetime(value: object) -> datetime | None:
                 return None
     else:
         return None
-    return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).astimezone(timezone.utc)
+    return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
 
 
 def _safe_int(value: object, default: int = 0) -> int:

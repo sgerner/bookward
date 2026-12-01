@@ -13,7 +13,7 @@ import uuid
 import weakref
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from contextlib import asynccontextmanager
@@ -80,6 +80,7 @@ from .ingestion import (
     refresh_read_work_identities,
     refresh_missing_candidate_metadata,
     scan_source,
+    source_sync_context,
 )
 from .http_bounds import (
     JSON_CONTENT_TYPES,
@@ -256,10 +257,49 @@ class CandidateAuditIn(BaseModel):
     limit: int | None = Field(default=None, ge=1, le=500)
 
 
-def _ensure_profile_database(profile_id: str):
+def _profile_needs_initial_sync() -> bool:
+    if source_sync_interval_hours() <= 0:
+        return False
+    with connect() as con:
+        already_initialized = con.execute(
+            """
+            SELECT
+                EXISTS(
+                    SELECT 1 FROM sources
+                    WHERE kind NOT IN ('builtin', 'association')
+                      AND (last_scanned_at IS NOT NULL OR last_attempted_at IS NOT NULL)
+                )
+                OR EXISTS(SELECT 1 FROM candidates)
+                OR EXISTS(
+                    SELECT 1 FROM jobs
+                    WHERE (kind IN ('sync', 'sync_due') OR kind LIKE 'source:%')
+                      AND status IN ('complete', 'done', 'failed')
+                )
+            """
+        ).fetchone()[0]
+        if already_initialized:
+            return False
+        has_enabled_source = con.execute(
+            """
+            SELECT EXISTS(
+                SELECT 1 FROM sources
+                WHERE enabled = 1 AND kind NOT IN ('builtin', 'association')
+            )
+            """
+        ).fetchone()[0]
+        return bool(has_enabled_source)
+
+
+def _ensure_profile_database(profile_id: str, *, queue_initial_sync: bool = True):
     with profile_scope(profile_id):
         recover_interrupted_restore()
         initialize(seed_demo=profile_id == "legacy")
+        if (
+            queue_initial_sync
+            and profile_id != "legacy"
+            and _profile_needs_initial_sync()
+        ):
+            enqueue_job("sync", dedupe=True)
 
 
 def _principal(request):
@@ -334,7 +374,7 @@ def _require_recent_authentication(
         authenticated_at = datetime.fromisoformat(account.get("session_created_at", ""))
     except (TypeError, ValueError):
         raise HTTPException(401, "Sign in again to confirm this change")
-    if datetime.now(timezone.utc) - authenticated_at > timedelta(minutes=10):
+    if datetime.now(UTC) - authenticated_at > timedelta(minutes=10):
         raise HTTPException(401, message)
 
 
@@ -419,12 +459,13 @@ def source_sync_due_sources(now=None):
     interval = source_sync_interval_hours()
     if interval <= 0:
         return []
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
+        now = now.replace(tzinfo=UTC)
     sources = rows(
         "SELECT * FROM sources WHERE enabled=1 "
-        "AND kind NOT IN ('builtin','association') AND lifecycle='permanent'"
+        "AND kind NOT IN ('builtin','association') AND lifecycle='permanent' "
+        "ORDER BY id ASC"
     )
     due = []
     for source in sources:
@@ -440,7 +481,7 @@ def source_sync_due_sources(now=None):
             due.append(source)
             continue
         if last.tzinfo is None:
-            last = last.replace(tzinfo=timezone.utc)
+            last = last.replace(tzinfo=UTC)
         if str(source["last_status"] or "").startswith("error:"):
             if now - last >= timedelta(seconds=SOURCE_SYNC_ERROR_RETRY_SECONDS):
                 due.append(source)
@@ -694,10 +735,10 @@ async def digest_scheduler_loop(stop):
 def queue_goodreads_rss_if_due(current_time=None):
     """Queue the nightly Goodreads feed sync and retry failures up to three times."""
 
-    now = current_time or datetime.now(timezone.utc)
+    now = current_time or datetime.now(UTC)
     if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-    now = now.astimezone(timezone.utc)
+        now = now.replace(tzinfo=UTC)
+    now = now.astimezone(UTC)
     if now.hour < GOODREADS_RSS_SYNC_HOUR_UTC:
         return None
     if not private_settings().get("goodreads_rss_url", "").strip():
@@ -1266,19 +1307,45 @@ async def handle_job(kind: str):
                 "AND (lifecycle='permanent' OR ("
                 "lifecycle='one_time' AND last_scanned_at IS NULL "
                 "AND NOT (last_attempted_at IS NOT NULL AND COALESCE(last_status,'') IN ('empty:0','filtered:0'))"
-                "))",
+                ")) "
+                "ORDER BY id ASC",
             )
-        for source in sources:
-            try:
-                total += await scan_source(source)
-            except RestoreEpochError:
-                raise
-            except Exception as exc:
-                message = safe_error_message(exc)
-                await asyncio.to_thread(
-                    _record_source_scan_error, source["id"], message
-                )
-                errors.append({"id": source["id"], "name": source["name"], "error": message})
+        if sources:
+            async with source_sync_context(len(sources)) as sync_batch:
+                async def _scan_synced_source(index: int, source: dict[str, Any]):
+                    async with sync_batch.source_slot(index) as commit_gate:
+                        try:
+                            return await scan_source(source), None
+                        except RestoreEpochError:
+                            raise
+                        except Exception as exc:
+                            message = safe_error_message(exc)
+                            await commit_gate.wait()
+                            await asyncio.to_thread(
+                                _record_source_scan_error, source["id"], message
+                            )
+                            return 0, {
+                                "id": source["id"],
+                                "name": source["name"],
+                                "error": message,
+                            }
+
+                tasks = [
+                    asyncio.create_task(_scan_synced_source(index, source))
+                    for index, source in enumerate(sources)
+                ]
+                try:
+                    results = await asyncio.gather(*tasks)
+                except BaseException:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+            for collected, error in results:
+                total += collected
+                if error is not None:
+                    errors.append(error)
         if kind == "sync_due" and len(errors) == len(sources):
             return {"collected": total, "errors": errors, "skipped": "all_sources_failed"}
         metadata = await refresh_missing_candidate_metadata()
@@ -1320,7 +1387,7 @@ async def lifespan(app):
     for profile_id in identity_store.profile_ids():
         if profile_id != "legacy":
             try:
-                _ensure_profile_database(profile_id)
+                _ensure_profile_database(profile_id, queue_initial_sync=False)
                 ready_profiles.add(profile_id)
             except Exception:
                 # A broken profile must not prevent the rest of the installation
@@ -1423,7 +1490,7 @@ def _recover_profile_for_request(profile_id: str) -> None:
     with profile_scope(profile_id):
         recovered = recover_interrupted_restore()
     if recovered:
-        _ensure_profile_database(profile_id)
+        _ensure_profile_database(profile_id, queue_initial_sync=False)
 
 
 @app.middleware("http")
@@ -1841,7 +1908,7 @@ def admin_set_account_status(account_id: str, payload: dict, request: Request):
         # any migrations accumulated while this account was disabled before
         # making its data available to a new session.
         try:
-            _ensure_profile_database(found["profile_id"])
+            _ensure_profile_database(found["profile_id"], queue_initial_sync=False)
         except ProfileDeletedError as exc:
             raise HTTPException(
                 400, "Account deletion is incomplete; retry deleting this account"
@@ -2661,7 +2728,7 @@ def _prepare_tracked_recommendations(
     private: dict | None = None,
     pool_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    ranking_at = datetime.now(timezone.utc)
+    ranking_at = datetime.now(UTC)
     is_filtered = bool((search and search.strip()) or (genre and genre.strip()))
     base_pool = personalized_pool = None
     ranked = None
@@ -3114,7 +3181,7 @@ def _normalize_read_at_input(raw_value: str | None) -> str | None:
     parsed_day = read_day(cleaned)
     if parsed_day is None:
         raise HTTPException(400, "Enter a valid completion date (YYYY-MM-DD)")
-    now_utc = datetime.now(timezone.utc)
+    now_utc = datetime.now(UTC)
     if parsed_day > now_utc.date():
         raise HTTPException(400, "Completion date cannot be in the future")
     parsed_dt, day_precision = _read_time(cleaned)
@@ -3190,6 +3257,68 @@ def overview_payload(
             name: connection.execute(f"SELECT COUNT(*) count FROM {name}").fetchone()["count"]
             for name in ("reads", "candidates", "sources")
         }
+        counts["accepted_candidates"] = connection.execute(
+            """
+            SELECT COUNT(*) count
+            FROM candidates c
+            JOIN candidate_quality q ON q.candidate_id = c.id
+            WHERE q.quality_status = 'accepted'
+            """
+        ).fetchone()["count"]
+        counts["recommended_candidates"] = connection.execute(
+            """
+            SELECT COUNT(*) count
+            FROM candidates c
+            JOIN candidate_quality q ON q.candidate_id = c.id
+            JOIN sources s ON s.id = c.source_id
+            WHERE c.status = 'recommended'
+              AND q.quality_status = 'accepted'
+              AND s.enabled = 1
+            """
+        ).fetchone()["count"]
+        counts["decision_candidates"] = connection.execute(
+            """
+            SELECT COUNT(*) count
+            FROM candidates c
+            WHERE c.status IN ('saved', 'imported', 'maybe_later')
+               OR (
+                   c.status = 'rejected'
+                   AND EXISTS (
+                       SELECT 1 FROM feedback f
+                       WHERE f.candidate_id = c.id
+                         AND f.action = 'reject'
+                         AND f.undone_at IS NULL
+                   )
+               )
+            """
+        ).fetchone()["count"]
+        prep_row = connection.execute(
+            """
+            SELECT
+                EXISTS(
+                    SELECT 1 FROM jobs
+                    WHERE status IN ('queued', 'running')
+                      AND (kind IN ('sync', 'sync_due') OR kind LIKE 'source:%')
+                ) AS scanning,
+                EXISTS(
+                    SELECT 1 FROM jobs
+                    WHERE status IN ('queued', 'running')
+                      AND kind IN (
+                          'score',
+                          'rebuild_embeddings',
+                          'candidate_quality',
+                          'candidate_quality_recovery'
+                      )
+                ) AS scoring
+            """
+        ).fetchone()
+        scanning_active = bool(prep_row["scanning"])
+        scoring_active = bool(prep_row["scoring"])
+        preparation = {
+            "active": scanning_active or scoring_active,
+            "scanning": scanning_active,
+            "scoring": scoring_active,
+        }
         identity_context = _recommendation_identity_context(connection)
         private = private_settings(connection)
         prepared = _prepare_tracked_recommendations(
@@ -3251,6 +3380,7 @@ def overview_payload(
     recommendation_genres = list(pool_summary.get("recommendation_genres") or [])
     return {
         "counts": counts,
+        "preparation": preparation,
         "recommendations": recommendations,
         "recommendations_has_more": recommendations_has_more,
         "recommendation_genres": recommendation_genres,
@@ -3999,7 +4129,7 @@ def _mark_candidate_read_in_connection(
     already_present = existing is not None
     existing_is_real = bool(existing and existing["source"] != "demo")
     purge_demo_reads(con)
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = datetime.now(UTC).isoformat()
     openlibrary_work_id = book_openlibrary_work_id(candidate)
     isbn13, _isbn10 = isbn_parts(
         candidate["quality_isbn13"], candidate["quality_isbn10"]
@@ -4185,7 +4315,7 @@ def _clear_explicit_feedback_outcomes(
     source: str = "ui",
     event_key: str | None = None,
 ) -> None:
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     if event_key is not None:
         con.execute(
             "DELETE FROM recommendation_outcomes "
@@ -4802,7 +4932,7 @@ async def _sync_goodreads_rss(url: str):
     except RestoreEpochError:
         raise
     except Exception as exc:
-        attempted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        attempted_at = datetime.now(UTC).isoformat(timespec="seconds")
         message = safe_error_message(exc, limit=300)
         with transaction() as con:
             for key, value in (
@@ -4816,7 +4946,7 @@ async def _sync_goodreads_rss(url: str):
                     (key, value),
                 )
         raise
-    synced_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    synced_at = datetime.now(UTC).isoformat(timespec="seconds")
     with transaction() as con:
         for key, value in (
             ("goodreads_rss_last_sync_at", synced_at),
