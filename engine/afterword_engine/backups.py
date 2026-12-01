@@ -14,7 +14,7 @@ import uuid
 import weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from cryptography.fernet import Fernet, InvalidToken
@@ -95,7 +95,7 @@ def _backup_stop_requested(stop: Any = None) -> bool:
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _sha256_hex(value: object) -> str:
@@ -228,7 +228,7 @@ def _id_time(backup_id: str) -> datetime | None:
         return None
     try:
         return datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(
-            tzinfo=timezone.utc
+            tzinfo=UTC
         )
     except ValueError:
         return None
@@ -468,9 +468,9 @@ def maintenance_is_due(now: datetime | None = None) -> bool:
         raise ProfileDeletedError("Profile has been deleted")
     if not db_path.is_file() or _has_restore_journal():
         return False
-    current = now or datetime.now(timezone.utc)
+    current = now or datetime.now(UTC)
     if current.tzinfo is None:
-        current = current.replace(tzinfo=timezone.utc)
+        current = current.replace(tzinfo=UTC)
     try:
         with connect() as con:
             if not is_storage_retention_enabled(con):
@@ -483,14 +483,14 @@ def maintenance_is_due(now: datetime | None = None) -> bool:
                 return True
             last_run = datetime.fromisoformat(str(row["value"]).replace("Z", "+00:00"))
             if last_run.tzinfo is None:
-                last_run = last_run.replace(tzinfo=timezone.utc)
+                last_run = last_run.replace(tzinfo=UTC)
     except (sqlite3.Error, ValueError):
         LOGGER.warning(
             "Could not inspect storage maintenance schedule; failing closed",
             exc_info=True,
         )
         return False
-    return current.astimezone(timezone.utc) - last_run.astimezone(timezone.utc) >= timedelta(
+    return current.astimezone(UTC) - last_run.astimezone(UTC) >= timedelta(
         hours=MAINTENANCE_INTERVAL_HOURS
     )
 
@@ -503,10 +503,10 @@ def backup_is_due(now: datetime | None = None) -> bool:
     if not backups:
         return True
     latest = datetime.fromisoformat(backups[0]["created_at"])
-    current = now or datetime.now(timezone.utc)
+    current = now or datetime.now(UTC)
     if current.tzinfo is None:
-        current = current.replace(tzinfo=timezone.utc)
-    return current.astimezone(timezone.utc) - latest >= timedelta(hours=interval)
+        current = current.replace(tzinfo=UTC)
+    return current.astimezone(UTC) - latest >= timedelta(hours=interval)
 
 
 def auth_backup_is_due(now: datetime | None = None) -> bool:
@@ -522,15 +522,15 @@ def auth_backup_is_due(now: datetime | None = None) -> bool:
             continue
         match = AUTH_BACKUP_ID.fullmatch(path.stem)
         try:
-            snapshots.append(datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc))
+            snapshots.append(datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC))
         except ValueError:
             continue
     if not snapshots:
         return True
-    current = now or datetime.now(timezone.utc)
+    current = now or datetime.now(UTC)
     if current.tzinfo is None:
-        current = current.replace(tzinfo=timezone.utc)
-    return current.astimezone(timezone.utc) - max(snapshots) >= timedelta(hours=interval)
+        current = current.replace(tzinfo=UTC)
+    return current.astimezone(UTC) - max(snapshots) >= timedelta(hours=interval)
 
 
 def _record_auth_backup_state(*, attempted_at=None, success_at=None, restore_at=None, error=None) -> None:
@@ -606,7 +606,7 @@ def identity_backup_status() -> dict:
                 try:
                     created = datetime.strptime(
                         match.group(1), "%Y%m%dT%H%M%SZ"
-                    ).replace(tzinfo=timezone.utc)
+                    ).replace(tzinfo=UTC)
                     backups.append(
                         {
                             "id": path.stem,
@@ -850,10 +850,10 @@ def _create_auth_backup_unlocked(*, prune: bool = True) -> dict:
     source_path = auth_path()
     if not source_path.is_file():
         raise BackupError("The Bookward identity registry is not available for backup.")
-    attempted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    attempted_at = datetime.now(UTC).isoformat(timespec="seconds")
     _record_auth_backup_state(attempted_at=attempted_at)
     directory = auth_backup_directory()
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     backup_id = f"bookward-auth-{stamp}-{uuid.uuid4().hex[:8]}"
     destination = directory / f"{backup_id}.sqlite3"
     temporary = None
@@ -893,7 +893,7 @@ def _create_auth_backup_unlocked(*, prune: bool = True) -> dict:
             )
             for old in snapshots[retention:]:
                 old.unlink(missing_ok=True)
-        created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        created_at = datetime.now(UTC).isoformat(timespec="seconds")
         _record_auth_backup_state(success_at=created_at)
         return {"id": backup_id, "created_at": created_at, "size_bytes": destination.stat().st_size}
     except Exception as exc:
@@ -1278,7 +1278,7 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
         # the safety copy, and preserve the operator safety copy itself.
         safety_backup = create_auth_backup(prune=False) if live.is_file() else None
         _replace_auth_registry(staged, live, on_replace=mark_replaced)
-        _record_auth_backup_state(restore_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        _record_auth_backup_state(restore_at=datetime.now(UTC).isoformat(timespec="seconds"))
         return {"restored": True, "sessions_revoked": True, "api_tokens_revoked": True}
     except Exception as exc:
         if replaced and safety_backup:
@@ -1310,7 +1310,7 @@ def _create_snapshot_unlocked() -> Path:
         raise BackupError("The Bookward database is not available for backup.")
     directory = backup_directory()
     _ensure_private_directory(directory)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     backup_id = f"bookward-{stamp}-{uuid.uuid4().hex[:8]}"
     destination = directory / f"{backup_id}.sqlite3"
     descriptor, temporary_name = tempfile.mkstemp(

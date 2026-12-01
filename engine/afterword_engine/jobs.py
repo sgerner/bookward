@@ -3,7 +3,7 @@ import uuid
 import asyncio
 from contextvars import ContextVar
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from threading import Event, Thread, get_ident
 import time
 from typing import Any
@@ -33,7 +33,7 @@ _ACTIVE_JOB_CONTEXT: ContextVar[tuple[str, str, Any] | None] = ContextVar(
     "afterword_active_job", default=None
 )
 
-def now(): return datetime.now(timezone.utc).isoformat()
+def now(): return datetime.now(UTC).isoformat()
 
 
 def current_job_context() -> tuple[str, str, Any] | None:
@@ -90,7 +90,7 @@ def _reap_abandoned_jobs() -> int:
     """Recover expired leases, failing jobs after bounded attempts."""
 
     stale_before = (
-        datetime.now(timezone.utc) - timedelta(seconds=JOB_LEASE_SECONDS)
+        datetime.now(UTC) - timedelta(seconds=JOB_LEASE_SECONDS)
     ).isoformat()
     running = rows(
         "SELECT id,lease_token,attempts,"
@@ -236,7 +236,7 @@ def _claim_profile_job(
                     )
                     if not recovery_throttled and cooldown > 0:
                         cutoff = (
-                            datetime.now(timezone.utc) - timedelta(seconds=cooldown)
+                            datetime.now(UTC) - timedelta(seconds=cooldown)
                         ).isoformat()
                         recovery_throttled = bool(
                             row(

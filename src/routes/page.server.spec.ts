@@ -49,6 +49,142 @@ describe("page actions", () => {
     expect(result.profile.api_tokens).toEqual([]);
   });
 
+  it("maps overview preparation status and candidate counts with safe fallbacks", async () => {
+    const overviewWithPreparation = {
+      counts: {
+        reads: 0,
+        candidates: 18,
+        sources: 5,
+        accepted_candidates: 14,
+        recommended_candidates: 0,
+        decision_candidates: 3,
+      },
+      preparation: {
+        active: true,
+        scanning: false,
+        scoring: true,
+      },
+      recommendations: [],
+      decisions: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(overviewWithPreparation), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const explicit = (await load({
+      url: new URL("http://afterword.test/"),
+      locals: { user: null },
+    } as never)) as {
+      readCount: number;
+      candidateCount: number;
+      acceptedCandidateCount: number;
+      priorDecisionCount: number;
+      preparation: { active: boolean; scanning: boolean; scoring: boolean };
+    };
+    expect(explicit.readCount).toBe(0);
+    expect(explicit.candidateCount).toBe(18);
+    expect(explicit.acceptedCandidateCount).toBe(14);
+    expect(explicit.priorDecisionCount).toBe(3);
+    expect(explicit.preparation).toEqual({
+      active: true,
+      scanning: false,
+      scoring: true,
+    });
+
+    const minimalOverview = {
+      recommendations: [
+        {
+          id: 1,
+          title: "Saved Book",
+          author: "Author",
+          description: "",
+          cover_url: "",
+          source_url: "https://example.com/1",
+          release_date: null,
+          date_kind: "unknown",
+          genres: [],
+          score: 80,
+          metadata_confidence: 0.9,
+          explanation: [],
+          status: "saved",
+          source_name: "Feed",
+        },
+      ],
+      decisions: [
+        {
+          id: 2,
+          title: "Passed Book",
+          author: "Author",
+          description: "",
+          cover_url: "",
+          source_url: "https://example.com/2",
+          release_date: null,
+          date_kind: "unknown",
+          genres: [],
+          score: 70,
+          metadata_confidence: 0.9,
+          explanation: [],
+          status: "rejected",
+          source_name: "Feed",
+        },
+      ],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+    fetchMock.mockImplementation(
+      () =>
+        new Response(JSON.stringify(minimalOverview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    const fallback = (await load({
+      url: new URL("http://afterword.test/"),
+      locals: { user: null },
+    } as never)) as {
+      candidateCount: number;
+      acceptedCandidateCount: number;
+      priorDecisionCount: number;
+      preparation: { active: boolean; scanning: boolean; scoring: boolean };
+    };
+    expect(fallback.candidateCount).toBe(2);
+    expect(fallback.acceptedCandidateCount).toBe(2);
+    expect(fallback.priorDecisionCount).toBe(2);
+    expect(fallback.preparation).toEqual({
+      active: false,
+      scanning: false,
+      scoring: false,
+    });
+  });
+
   it("loads recommendations without creating or forwarding a device cookie", async () => {
     const pageBookKeys = [
       "author",
