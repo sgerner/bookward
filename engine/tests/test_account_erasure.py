@@ -1533,3 +1533,136 @@ def test_backup_file_unlink_error_and_interrupted_legacy_erasure_recover_on_star
         assert row("SELECT COUNT(*) AS count FROM reads")["count"] == 0
     assert b"owner" not in profiles.auth_path().read_bytes()
 
+
+def test_reset_profile_history_queues_score_and_immediately_promotes_accepted_candidates(
+    identity_store,
+):
+    from afterword_engine.main import handle_job
+
+    reader_pass = _fake_cred("rescore-001")
+    reader = profiles.create_account("rescorer", reader_pass, "Rescorer")
+    seeded = _populate_profile_activity(reader["profile_id"])
+    session_token, _ = profiles.create_session(reader["id"])
+
+    recent_scan_ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with profile_scope(reader["profile_id"]):
+        with transaction() as con:
+            # Mark all sources recently scanned so the 24-hour scheduler gate would skip them.
+            con.execute("UPDATE sources SET last_scanned_at=?", (recent_scan_ts,))
+            # Also insert a rejected-quality candidate to ensure it stays rejected and isn't promoted.
+            con.execute(
+                "INSERT INTO candidates(title,author,description,genres,source_id,status,normalized_key) "
+                "VALUES(?,?,?,?,?,'rejected',?)",
+                (
+                    "Box Set Bundle",
+                    "Various",
+                    "Collected omnibus.",
+                    '["fantasy"]',
+                    seeded["source_id"],
+                    "box set bundle various",
+                ),
+            )
+            rejected_cid = con.execute(
+                "SELECT id FROM candidates WHERE normalized_key='box set bundle various'"
+            ).fetchone()[0]
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='rejected',audit_version='test' "
+                "WHERE candidate_id=?",
+                (rejected_cid,),
+            )
+        # Seed a stale queued score job before reset to verify old queued score jobs are replaced cleanly.
+        stale_score_job_id = jobs.enqueue_job("score", dedupe=True)
+
+    with TestClient(app) as client:
+        reset_res = client.post(
+            "/auth/account/reset-history",
+            headers={"x-bookward-session": session_token},
+            json=_confirm_payload(reader_pass, "RESET"),
+        )
+        assert reset_res.status_code == 200
+        reset_payload = reset_res.json()
+        assert reset_payload["reset"] is True
+        assert reset_payload["reads_removed"] == 1
+        assert reset_payload["score_job_id"]
+        assert reset_payload["score_job_id"] != stale_score_job_id
+
+        # Immediately after reset (before worker runs), overview reports scoring preparation active.
+        pre_worker_overview = client.get(
+            "/api/overview",
+            headers={"x-bookward-session": session_token},
+        )
+        assert pre_worker_overview.status_code == 200
+        pre_overview_json = pre_worker_overview.json()
+        assert pre_overview_json["preparation"] == {
+            "active": True,
+            "scanning": False,
+            "scoring": True,
+        }
+        assert pre_overview_json["counts"]["reads"] == 0
+        assert pre_overview_json["counts"]["accepted_candidates"] == 1
+        assert pre_overview_json["counts"]["recommended_candidates"] == 0
+        assert pre_overview_json["counts"]["decision_candidates"] == 0
+        assert [
+            item["id"]
+            for item in pre_overview_json["recommendations"]
+            if item["status"] == "recommended"
+        ] == []
+
+        with profile_scope(reader["profile_id"]):
+            queued_scores = rows(
+                "SELECT id, status FROM jobs WHERE kind='score' AND status='queued'"
+            )
+            assert len(queued_scores) == 1
+            assert queued_scores[0]["id"] == reset_payload["score_job_id"]
+            assert (
+                row("SELECT status FROM candidates WHERE id=?", (seeded["candidate_id"],))[
+                    "status"
+                ]
+                == "new"
+            )
+
+            # Execute the queued score job; accepted status='new' candidates promote immediately
+            # to status='recommended' with neutral baseline scores without waiting 24 hours.
+            score_result = asyncio.run(handle_job("score"))
+            assert score_result["scored"] == 1
+            with transaction() as con:
+                con.execute(
+                    "UPDATE jobs SET status='done' WHERE id=?",
+                    (reset_payload["score_job_id"],),
+                )
+
+            promoted = row(
+                "SELECT status, score FROM candidates WHERE id=?",
+                (seeded["candidate_id"],),
+            )
+            assert promoted["status"] == "recommended"
+            assert promoted["score"] > 0
+            still_rejected = row(
+                "SELECT status FROM candidates WHERE id=?",
+                (rejected_cid,),
+            )
+            assert still_rejected["status"] == "rejected"
+
+        post_worker_overview = client.get(
+            "/api/overview",
+            headers={"x-bookward-session": session_token},
+        )
+        assert post_worker_overview.status_code == 200
+        post_json = post_worker_overview.json()
+        assert post_json["preparation"] == {
+            "active": False,
+            "scanning": False,
+            "scoring": False,
+        }
+        assert [item["id"] for item in post_json["recommendations"]] == [
+            seeded["candidate_id"]
+        ]
+
+    # Profile with zero accepted candidates does not enqueue a no-op score job on reset.
+    empty_reader = profiles.create_account("empty-rescorer", _fake_cred("empty-001"))
+    with profile_scope(empty_reader["profile_id"]):
+        initialize(seed_demo=False)
+        empty_summary = database.reset_profile_history(empty_reader["profile_id"])
+        assert empty_summary["score_job_id"] is None
+        assert row("SELECT COUNT(*) AS count FROM jobs WHERE kind='score'")["count"] == 0
+
