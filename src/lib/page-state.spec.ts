@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import {
   READING_HISTORY_SCORE_BATCH_SIZE,
   appendPagedBooks,
+  applyBookStatusDeltas,
+  applyReadHistoryDelta,
   applyReadingHistoryScores,
+  applySourceEnabledToBookSlices,
   buildRecommendationsSearchParams,
   buildViewUrl,
   clearReadingHistoryScores,
@@ -18,6 +21,7 @@ import {
   runPagedRecommendationsRequest,
   runReadingHistoryScoreBatches,
   runReadingHistoryScoreIdBatches,
+  shouldReloadForSourceToggle,
   sortReadingHistory,
   type DecisionFilter,
   type ReadingHistoryScoreControllerState,
@@ -26,6 +30,11 @@ import {
   type UrlViewState,
   type View,
 } from "./page-state";
+import {
+  didCatalogAuditComplete,
+  normalizeCatalogQuality,
+  shouldPollCatalogAudit,
+} from "./catalog-quality";
 
 type TestBook = {
   id: number;
@@ -753,6 +762,240 @@ describe("batched reading-history score buffering and sorting", () => {
     expect(
       sortReadingHistory(items, "score_high", true).map((item) => item.id),
     ).toEqual([12, 11, 10, 13]);
+  });
+});
+
+describe("action state deltas across initial, paginated, and filtered slices", () => {
+  type RankedBook = {
+    id: number;
+    title: string;
+    status: string;
+    score: number;
+    source_id?: number | null;
+    source_enabled?: boolean;
+  };
+
+  const rankedBook = (
+    id: number,
+    score: number,
+    status = "recommended",
+    sourceId: number | null = 1,
+  ): RankedBook => ({
+    id,
+    title: `Book ${id}`,
+    status,
+    score,
+    source_id: sourceId,
+    source_enabled: true,
+  });
+
+  it("persists sequential triage and out-of-order undo across initial 24-card, paginated, filtered, and detached slices while preserving rank order", () => {
+    let slices = {
+      serverBooks: Array.from({ length: 24 }, (_, idx) =>
+        rankedBook(idx + 1, 100 - idx, "recommended"),
+      ),
+      serverDecisions: [rankedBook(200, 40, "rejected")],
+      digestReviewBooks: [
+        rankedBook(3, 98, "recommended"),
+        rankedBook(50, 75, "recommended"),
+      ],
+      additionalDiscoverBooks: [
+        rankedBook(25, 74, "recommended"),
+        rankedBook(26, 73, "recommended"),
+        rankedBook(27, 72, "recommended"),
+      ],
+      additionalDecisionBooks: [rankedBook(201, 39, "maybe_later")],
+      filteredDiscoverBooks: [
+        rankedBook(5, 96, "recommended"),
+        rankedBook(26, 73, "recommended"),
+        rankedBook(88, 61, "recommended"),
+      ],
+      queriedDecisionBooks: [rankedBook(200, 40, "rejected")],
+      detachedBooks: new Map<number, RankedBook>(),
+    };
+
+    // 1. Triage card #3 (initial slice + digest), #26 (paginated + filtered), and #88 (filtered-only).
+    slices = applyBookStatusDeltas(
+      slices,
+      [
+        { id: 3, status: "saved" },
+        { id: 26, status: "rejected" },
+        { id: 88, status: "saved" },
+      ],
+      {
+        queriedDecisionApiStatus: "decisions",
+        hasLoadedQueriedDecisions: true,
+      },
+    );
+
+    // Filtered-only #88 is retained in detachedBooks so clearing filters keeps it on Shortlist!
+    expect(slices.detachedBooks.get(88)?.status).toBe("saved");
+    expect(slices.digestReviewBooks.find((b) => b.id === 3)?.status).toBe("saved");
+    expect(slices.filteredDiscoverBooks.map((b) => [b.id, b.status])).toEqual([
+      [5, "recommended"],
+      [26, "rejected"],
+      [88, "saved"],
+    ]);
+    // #26 moved into serverDecisions and queriedDecisionBooks while preserving its slot in additionalDiscoverBooks for Undo!
+    expect(slices.serverDecisions[0]).toMatchObject({ id: 26, status: "rejected" });
+    expect(slices.queriedDecisionBooks[0]).toMatchObject({ id: 26, status: "rejected" });
+
+    // 2. Sequential pass on #2 and #4 from initial 24-card slice, then undo #26 and #2 out of order.
+    slices = applyBookStatusDeltas(slices, [
+      { id: 2, status: "maybe_later" },
+      { id: 4, status: "rejected" },
+    ]);
+    slices = applyBookStatusDeltas(slices, [
+      { id: 26, status: "recommended" },
+      { id: 2, status: "recommended" },
+    ]);
+
+    const activeRecommendedIds = [
+      ...slices.serverBooks,
+      ...slices.additionalDiscoverBooks,
+    ]
+      .filter((b) => b.status === "recommended")
+      .map((b) => b.id);
+
+    // #2 is back between #1 and #5 (since #3 is saved and #4 is rejected), and #26 is back between #25 and #27!
+    expect(activeRecommendedIds.slice(0, 5)).toEqual([1, 2, 5, 6, 7]);
+    expect(activeRecommendedIds.slice(-3)).toEqual([25, 26, 27]);
+
+    // 3. Mark Read on detached #88 removes it from detachedBooks and sets status="read".
+    const afterRead = applyBookStatusDeltas(slices, [{ id: 88, status: "read" }]);
+    expect(afterRead.detachedBooks.has(88)).toBe(false);
+    expect(afterRead.filteredDiscoverBooks.find((b) => b.id === 88)?.status).toBe(
+      "read",
+    );
+    expect(afterRead.unfilteredDiscoverOffset).toBe(activeRecommendedIds.length);
+  });
+
+  it("inserts an undone external History decision into serverBooks in score rank order", () => {
+    const slices = {
+      serverBooks: [
+        rankedBook(1, 95, "recommended"),
+        rankedBook(2, 85, "recommended"),
+        rankedBook(3, 75, "recommended"),
+      ],
+      serverDecisions: [rankedBook(99, 88, "rejected")],
+      digestReviewBooks: [],
+      additionalDiscoverBooks: [],
+      additionalDecisionBooks: [],
+      filteredDiscoverBooks: [],
+      queriedDecisionBooks: [],
+      detachedBooks: new Map<number, RankedBook>(),
+    };
+
+    const next = applyBookStatusDeltas(slices, [
+      { id: 99, status: "recommended" },
+    ]);
+    expect(next.serverBooks.map((b) => b.id)).toEqual([1, 99, 2, 3]);
+  });
+
+  it("patches source_enabled across all slices and detects candidate-owning source disables", () => {
+    const slices = {
+      serverBooks: [
+        rankedBook(1, 95, "recommended", 10),
+        rankedBook(2, 90, "recommended", null),
+      ],
+      serverDecisions: [rankedBook(3, 50, "rejected", 10)],
+      digestReviewBooks: [],
+      additionalDiscoverBooks: [],
+      additionalDecisionBooks: [],
+      filteredDiscoverBooks: [],
+      queriedDecisionBooks: [],
+      detachedBooks: new Map([[4, rankedBook(4, 80, "saved", 10)]]),
+    };
+
+    const patched = applySourceEnabledToBookSlices(slices, {
+      id: 10,
+      enabled: false,
+    });
+    expect(patched.serverBooks[0].source_enabled).toBe(false);
+    expect(patched.serverBooks[1].source_enabled).toBe(true);
+    expect(patched.serverDecisions[0].source_enabled).toBe(false);
+    expect(patched.detachedBooks.get(4)?.source_enabled).toBe(false);
+
+    // Non-owning source disable does not reload; owning source disable reloads.
+    expect(
+      shouldReloadForSourceToggle({
+        reloadWorkspace: false,
+        toggle: { id: 99, enabled: 0, demotedCandidates: 0, affectedRecommended: 0 },
+        activeBooks: slices.serverBooks,
+      }),
+    ).toBe(false);
+    expect(
+      shouldReloadForSourceToggle({
+        reloadWorkspace: false,
+        toggle: { id: 10, enabled: 0, demotedCandidates: 0, affectedRecommended: 0 },
+        activeBooks: slices.serverBooks,
+      }),
+    ).toBe(true);
+    expect(
+      shouldReloadForSourceToggle({
+        reloadWorkspace: false,
+        toggle: { id: 10, enabled: 1, demotedCandidates: 0, affectedRecommended: 5 },
+        activeBooks: slices.serverBooks,
+      }),
+    ).toBe(false);
+  });
+
+  it("prepends new Mark Read entries to workspace history without double-counting existing rows", () => {
+    const initial = [
+      { id: 1, title: "Dune", author: "Frank Herbert", rating: 5, read_at: "2026-01-01" },
+    ];
+    const added = applyReadHistoryDelta({
+      history: initial,
+      readCount: 10,
+      delta: {
+        id: 2,
+        candidate_id: 42,
+        title: "Piranesi",
+        author: "Susanna Clarke",
+        rating: 5,
+        read_at: "2026-11-28",
+      },
+    });
+    expect(added.readCount).toBe(11);
+    expect(added.history.map((h) => h.id)).toEqual([2, 1]);
+
+    const updatedExisting = applyReadHistoryDelta({
+      history: added.history,
+      readCount: added.readCount,
+      delta: {
+        id: 2,
+        candidate_id: 42,
+        title: "Piranesi",
+        author: "Susanna Clarke",
+        rating: 4,
+        read_at: "2026-11-28",
+        already_present: true,
+      },
+    });
+    expect(updatedExisting.readCount).toBe(11);
+    expect(updatedExisting.history[0].rating).toBe(4);
+  });
+
+  it("polls catalog quality only on settings while audit is active and reloads once on completion", () => {
+    const activeQuality = normalizeCatalogQuality({
+      audit: { status: "running", active: true, remaining: 40, progress: 0.5 },
+    });
+    const completedQuality = normalizeCatalogQuality({
+      audit: { status: "complete", active: false, remaining: 0, progress: 1 },
+    });
+    const failedQuality = normalizeCatalogQuality({
+      audit: { status: "failed", active: false, remaining: 40, last_error: "Timeout" },
+    });
+
+    expect(shouldPollCatalogAudit("settings", activeQuality.audit)).toBe(true);
+    expect(shouldPollCatalogAudit("discover", activeQuality.audit)).toBe(false);
+    expect(shouldPollCatalogAudit("settings", completedQuality.audit)).toBe(false);
+
+    expect(didCatalogAuditComplete(true, activeQuality.audit)).toBe(false);
+    expect(didCatalogAuditComplete(true, completedQuality.audit)).toBe(true);
+    expect(didCatalogAuditComplete(true, failedQuality.audit)).toBe(false);
+    expect(didCatalogAuditComplete(false, completedQuality.audit)).toBe(false);
+    expect(failedQuality.audit.can_retry).toBe(true);
   });
 });
 
@@ -1665,5 +1908,73 @@ describe("on-demand reading-history score controller and ID batching", () => {
     expect(scoreState.scoredCount).toBe(450);
     expect(requestedBatches.map((b) => b.length)).toEqual([200, 200, 200, 50]);
     expect(items.every((item) => item.algorithm_score !== null)).toBe(true);
+  });
+});
+
+describe("applyBookStatusDeltas recommendation_run_id scoping", () => {
+  it("clears recommendation_run_id when leaving recommended and restores undo snapshot run_id", () => {
+    const initialCard = {
+      id: 7,
+      title: "Book 7",
+      status: "recommended",
+      score: 91,
+      recommendation_run_id: "run-disc-7",
+    };
+    const triaged = applyBookStatusDeltas(
+      {
+        serverBooks: [initialCard],
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [{ id: 7, status: "saved" }],
+    );
+
+    expect(triaged.serverBooks[0]).toEqual({
+      ...initialCard,
+      status: "saved",
+      recommendation_run_id: "",
+    });
+
+    const undone = applyBookStatusDeltas(
+      {
+        serverBooks: triaged.serverBooks,
+        serverDecisions: triaged.serverDecisions,
+        digestReviewBooks: triaged.digestReviewBooks,
+        additionalDiscoverBooks: triaged.additionalDiscoverBooks,
+        additionalDecisionBooks: triaged.additionalDecisionBooks,
+        filteredDiscoverBooks: triaged.filteredDiscoverBooks,
+        queriedDecisionBooks: triaged.queriedDecisionBooks,
+        detachedBooks: triaged.detachedBooks,
+      },
+      [{ id: 7, status: "recommended" }],
+      { fallbackSnapshots: new Map([[7, initialCard]]) },
+    );
+
+    expect(undone.serverBooks[0]).toEqual(initialCard);
+
+    const restoredWithoutUndo = applyBookStatusDeltas(
+      {
+        serverBooks: triaged.serverBooks,
+        serverDecisions: triaged.serverDecisions,
+        digestReviewBooks: triaged.digestReviewBooks,
+        additionalDiscoverBooks: triaged.additionalDiscoverBooks,
+        additionalDecisionBooks: triaged.additionalDecisionBooks,
+        filteredDiscoverBooks: triaged.filteredDiscoverBooks,
+        queriedDecisionBooks: triaged.queriedDecisionBooks,
+        detachedBooks: triaged.detachedBooks,
+      },
+      [{ id: 7, status: "recommended" }],
+    );
+
+    expect(restoredWithoutUndo.serverBooks[0]).toEqual({
+      ...initialCard,
+      status: "recommended",
+      recommendation_run_id: "",
+    });
   });
 });

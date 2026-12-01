@@ -72,8 +72,8 @@ describe('+page.svelte interactive Discover auto-pagination, telemetry scoping, 
 									formElement,
 									action: actionUrl,
 									result,
-									update: async () => {
-										if (typeof window.__mockFormUpdate === 'function') {
+									update: async (opts) => {
+										if (opts?.invalidateAll !== false && typeof window.__mockFormUpdate === 'function') {
 											await window.__mockFormUpdate(
 												formElement.getAttribute('action') || '',
 												Object.fromEntries(formData.entries()),
@@ -216,12 +216,18 @@ describe('+page.svelte interactive Discover auto-pagination, telemetry scoping, 
 				let nextDecisionSeq = 100;
 				window.__mockFormSubmit = async (_action, fields) => {
 					await new Promise((r) => setTimeout(r, 5));
+					const bookId = Number(fields.id);
+					const nextStatus = String(fields.status || 'saved');
 					return {
 						type: 'success',
 						status: 200,
 						data: {
 							decisionId: ++nextDecisionSeq,
-							action: fields.status || 'saved',
+							action: nextStatus,
+							delta:
+								Number.isInteger(bookId) && bookId > 0
+									? { books: [{ id: bookId, status: nextStatus }] }
+									: undefined,
 						},
 					};
 				};

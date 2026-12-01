@@ -1,5 +1,6 @@
 <script lang="ts">
   import { applyAction, deserialize, enhance, type SubmitFunction } from "$app/forms";
+  import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
   import { invalidateAll, pushState } from "$app/navigation";
   import { page } from "$app/state";
   import { onMount, tick, untrack } from "svelte";
@@ -12,28 +13,29 @@
     Bookmark,
     Check,
     ChevronDown,
-    Clock,
-    CircleHelp,
+    CircleQuestionMark,
     CircleUserRound,
+    Clock,
     Compass,
     Copy,
     Database,
+    Download,
     EllipsisVertical,
     ExternalLink,
-    History,
     KeyRound,
     Library,
     Link2,
     Mail,
     MessageCircle,
     RefreshCw,
+    RotateCcwClock,
     Search,
     Send,
     Settings2,
     Sparkles,
     ThumbsDown,
+    Trash,
     TriangleAlert,
-    Trash2,
     Upload,
     X,
   } from "@lucide/svelte";
@@ -58,8 +60,19 @@
   } from "#lib/api-token-clipboard.js";
   import { actionResultMessage } from "#lib/action-result-message.js";
   import {
+    didCatalogAuditComplete,
+    EMPTY_CATALOG_QUALITY,
+    normalizeCatalogQuality,
+    shouldPollCatalogAudit,
+    type CatalogAuditStatus,
+    type CatalogQuality,
+  } from "#lib/catalog-quality.js";
+  import {
     createLogoutSubmit,
     createMarkReadSubmit,
+    createPendingActionSubmit,
+    createSourceEditSubmit,
+    createUndoDecisionSubmit,
   } from "#lib/reader-form-actions.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import { payloadErrorMessage } from "#lib/client-errors.js";
@@ -104,19 +117,25 @@
   } from "#lib/librarr-stream.js";
   import {
     appendPagedBooks,
+    applyBookStatusDeltas,
+    applyReadHistoryDelta,
+    applySourceEnabledToBookSlices,
     createReadingHistoryScoreController,
     createUrlNavigationController,
     isScoreReadingHistorySort,
     READING_HISTORY_SCORE_BATCH_SIZE,
     readUrlViewState,
-    reconcileBookMutation,
     reconcilePagedBooks,
     runPagedRecommendationsRequest,
+    shouldReloadForSourceToggle,
     sortReadingHistory,
+    type BookStatusDelta,
     type DecisionFilter,
+    type ReadHistoryDelta,
     type ReadingHistoryScorePatch,
     type ReadingHistorySort,
     type RecommendationsStatus,
+    type SourceToggleDelta,
     type View,
   } from "#lib/page-state.js";
   import { formatSourceScanStatus, sourceScanTone } from "#lib/source-health.js";
@@ -157,6 +176,12 @@
       includeGenres: string;
       excludeGenres: string;
     };
+    opmlImport?: {
+      imported: number;
+      duplicates: number;
+      skipped: number;
+      skipReasons: Array<{ url: string; reason: string }>;
+    };
   } | null | undefined;
   type MediaType = "ebook" | "audiobook";
   type SourceFilter = "all" | "permanent" | "one_time";
@@ -182,6 +207,44 @@
 
   let { data, form } = $props();
   type PageBook = (typeof data.books)[number];
+  type PageSource = (typeof data.sources)[number];
+  type PageHistoryItem = (typeof data.history)[number];
+  type PageProfile = typeof data.profile;
+  type PageBackupStatus = BackupStatus;
+  type ApiTokenEntry = PageProfile["api_tokens"][number];
+  type ActionDeltaPayload = {
+    books?: BookStatusDelta[];
+    read?: ReadHistoryDelta;
+    sourceUpsert?: PageSource;
+    sourcePatch?: Partial<PageSource> & { id: number };
+    sourceToggle?: SourceToggleDelta;
+    apiTokenAdded?: ApiTokenEntry;
+    apiTokenRevokedId?: number;
+    profile?: Partial<PageProfile>;
+    backupStatus?: Partial<PageBackupStatus>;
+    catalogQuality?: CatalogQuality;
+    catalogAuditPatch?: Partial<CatalogAuditStatus>;
+  };
+  type ActionResponseData = {
+    delta?: ActionDeltaPayload;
+    reloadWorkspace?: boolean;
+  };
+  let workspaceBooks = $state<PageBook[]>(untrack(() => data.books));
+  let workspaceDecisions = $state<PageBook[]>(untrack(() => data.decisions));
+  let workspaceDigestBooks = $state<PageBook[] | undefined>(
+    untrack(() => data.digestReview.books),
+  );
+  let detachedBooks = $state(new Map<number, PageBook>());
+  let workspaceHistory = $state<PageHistoryItem[]>(untrack(() => data.history));
+  let workspaceReadCount = $state<number>(untrack(() => data.readCount));
+  let workspaceSources = $state<PageSource[]>(untrack(() => data.sources));
+  let workspaceProfile = $state<PageProfile>(untrack(() => data.profile));
+  let workspaceBackupStatus = $state<PageBackupStatus | null>(
+    untrack(() => data.backupStatus),
+  );
+  let workspaceCatalogQuality = $state<CatalogQuality>(
+    untrack(() => data.catalogQuality ?? EMPTY_CATALOG_QUALITY),
+  );
   const initialUrlState = untrack(() =>
     readUrlViewState(
       page.shallow?.url ?? page.url,
@@ -216,7 +279,7 @@
   let discoverVisibleCount = $state(DISCOVER_PAGE_SIZE);
   let additionalDiscoverBooks = $state<PageBook[]>([]);
   let unfilteredDiscoverOffset = $state(
-    untrack(() => data.books.filter((book) => book.status === "recommended").length),
+    untrack(() => workspaceBooks.filter((book) => book.status === "recommended").length),
   );
   let unfilteredDiscoverHasMore = $state(
     untrack(() => Boolean(data.recommendations_has_more)),
@@ -229,7 +292,7 @@
   let discoverFilterAbortController: AbortController | null = null;
   let discoverFilterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let additionalDecisionBooks = $state<PageBook[]>([]);
-  let unfilteredDecisionOffset = $state(untrack(() => data.decisions.length));
+  let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
   let queriedDecisionBooks = $state<PageBook[]>([]);
   let queriedDecisionOffset = $state(0);
   let queriedDecisionsHasMore = $state(false);
@@ -272,7 +335,19 @@
   let previousDataDecisionsHasMore: boolean | null = untrack(() =>
     Boolean(data.decisions_has_more),
   );
+  let previousDataDigestBooks: PageBook[] | undefined = untrack(
+    () => data.digestReview.books,
+  );
   let previousDataHistory: (typeof data.history) | null = null;
+  let previousDataReadCount: number | null = untrack(() => data.readCount);
+  let previousDataSources: PageSource[] | null = untrack(() => data.sources);
+  let previousDataProfile: PageProfile | null = untrack(() => data.profile);
+  let previousDataBackupStatus: PageBackupStatus | null = untrack(
+    () => data.backupStatus,
+  );
+  let previousDataCatalogQuality: CatalogQuality | null | undefined = untrack(
+    () => data.catalogQuality,
+  );
   let previousProfileId: string | undefined = untrack(
     () => data.user?.profile_id,
   );
@@ -386,7 +461,7 @@
       id: "decisions",
       label: "History",
       shortLabel: "History",
-      icon: History,
+      icon: RotateCcwClock,
     },
     { id: "sources", label: "Sources", shortLabel: "Sources", icon: Link2 },
     {
@@ -463,7 +538,7 @@
     if (sourceEnabledOverrides[book.source_id] !== undefined) {
       return sourceEnabledOverrides[book.source_id];
     }
-    const matchedSource = data.sources.find((source) => source.id === book.source_id);
+    const matchedSource = workspaceSources.find((source) => source.id === book.source_id);
     if (matchedSource) return sourceEnabled(matchedSource);
     return book.source_enabled !== false;
   }
@@ -478,7 +553,7 @@
     const match = value.trim().replace(/\//g, "-").match(/^(\d{4}-\d{2}-\d{2})/);
     return match ? match[1] : "";
   }
-  const digestSettings = $derived(data.profile.digest);
+  const digestSettings = $derived(workspaceProfile.digest);
   const digestVisible = $derived(
     digestMode &&
       (!(page.shallow?.url ?? page.url).searchParams.has("digest_period") ||
@@ -490,13 +565,14 @@
   const allBooks = $derived.by(() => {
     const byId = new Map<number, PageBook>();
     for (const book of [
-      ...data.books,
-      ...(data.digestReview.books ?? []),
-      ...data.decisions,
+      ...workspaceBooks,
+      ...(workspaceDigestBooks ?? []),
+      ...workspaceDecisions,
       ...additionalDiscoverBooks,
       ...filteredDiscoverBooks,
       ...additionalDecisionBooks,
       ...queriedDecisionBooks,
+      ...detachedBooks.values(),
     ]) {
       if (!byId.has(book.id)) {
         byId.set(book.id, withStatusOverride(book));
@@ -505,8 +581,8 @@
     return [...byId.values()];
   });
   const activeDigestReviewBooks = $derived.by(() => {
-    if (Array.isArray(data.digestReview.books)) {
-      return data.digestReview.books
+    if (Array.isArray(workspaceDigestBooks)) {
+      return workspaceDigestBooks
         .map(withStatusOverride)
         .filter((book) => book.status === "recommended");
     }
@@ -517,7 +593,7 @@
   const unfilteredDiscoverBooks = $derived.by(() => {
     const seen = new Set<number>();
     const items: PageBook[] = [];
-    for (const raw of [...data.books, ...additionalDiscoverBooks]) {
+    for (const raw of [...workspaceBooks, ...additionalDiscoverBooks]) {
       if (seen.has(raw.id)) continue;
       seen.add(raw.id);
       const book = withStatusOverride(raw);
@@ -595,7 +671,7 @@
   );
   const unfilteredDecisionBooks = $derived.by(() => {
     const decisionIdSet = new Set(
-      [...data.decisions, ...additionalDecisionBooks].map((book) => book.id),
+      [...workspaceDecisions, ...additionalDecisionBooks].map((book) => book.id),
     );
     const optimisticNewDecisions = allBooks.filter(
       (book) =>
@@ -604,7 +680,7 @@
     );
     const seen = new Set<number>(optimisticNewDecisions.map((book) => book.id));
     const ordered = [...optimisticNewDecisions];
-    for (const raw of [...data.decisions, ...additionalDecisionBooks]) {
+    for (const raw of [...workspaceDecisions, ...additionalDecisionBooks]) {
       if (seen.has(raw.id)) continue;
       seen.add(raw.id);
       const book = withStatusOverride(raw);
@@ -657,7 +733,7 @@
       ? []
       : mergeGenres(
           data.decision_genres ?? [],
-          ...data.decisions.map((book) => book.genres),
+          ...workspaceDecisions.map((book) => book.genres),
           ...additionalDecisionBooks.map((book) => book.genres),
           ...queriedDecisionBooks.map((book) => book.genres),
         ),
@@ -678,7 +754,7 @@
     applyRatingOverrides(readingHistory, historyRatingOverrides),
   );
   const recentReads = $derived(
-    applyRatingOverrides(data.history, historyRatingOverrides),
+    applyRatingOverrides(workspaceHistory, historyRatingOverrides),
   );
   const matchingReadingHistory = $derived.by(() => {
     const query = decisionsSearch.trim().toLowerCase();
@@ -744,29 +820,29 @@
     return sharedRunId;
   });
   const defaultSourceEnabled = $derived(
-    defaultSourceEnabledOverride ?? Boolean(data.profile.default_source_enabled),
+    defaultSourceEnabledOverride ?? Boolean(workspaceProfile.default_source_enabled),
   );
   const sourceSyncIntervalHours = $derived(
-    sourceScheduleOverride ?? data.profile.source_sync_interval_hours,
+    sourceScheduleOverride ?? workspaceProfile.source_sync_interval_hours,
   );
-  const librarrUrl = $derived(librarrUrlOverride ?? data.profile.librar_url);
+  const librarrUrl = $derived(librarrUrlOverride ?? workspaceProfile.librar_url);
   const librarrConnected = $derived(
-    librarrConnectedOverride ?? Boolean(data.profile.librar_connected),
+    librarrConnectedOverride ?? Boolean(workspaceProfile.librar_connected),
   );
   const configuredLibrarrMediaType = $derived(
-    librarrMediaTypeOverride ?? data.profile.librarr_media_type,
+    librarrMediaTypeOverride ?? workspaceProfile.librarr_media_type,
   );
   const embeddingBackend = $derived(
-    embeddingBackendOverride ?? data.profile.embedding_backend,
+    embeddingBackendOverride ?? workspaceProfile.embedding_backend,
   );
   const embeddingModel = $derived(
-    embeddingModelOverride ?? data.profile.embedding_model,
+    embeddingModelOverride ?? workspaceProfile.embedding_model,
   );
   const embeddingUrl = $derived(
-    embeddingUrlOverride ?? data.profile.embedding_url,
+    embeddingUrlOverride ?? workspaceProfile.embedding_url,
   );
   const llmRerank = $derived(
-    data.profile.llm_rerank ?? {
+    workspaceProfile.llm_rerank ?? {
       enabled: false,
       provider: "",
       api_url: "https://api.openai.com/v1/chat/completions",
@@ -778,29 +854,36 @@
   const llmProvider = $derived(llmProviderOverride ?? llmRerank.provider);
   const llmApiUrl = $derived(llmApiUrlOverride ?? llmRerank.api_url);
   const llmModel = $derived(llmModelOverride ?? llmRerank.model);
-  const catalogQuality = $derived(
-    data.catalogQuality ?? {
-      statuses: [],
-      identifiers: { total: 0, with_isbn13: 0, with_catalog_match: 0 },
-      flags: {},
-      version: "",
-      audit: {
-        status: "idle" as const,
-        active: false,
-        mode: "incremental" as const,
-        last_mode: null,
-        batch_size: 50,
-        subbatch_size: 10,
-        remaining: 0,
-        progress: 0,
-        started_at: null,
-        completed_at: null,
-        job_id: null,
-        last_error: null,
-        can_retry: false,
-      },
-    },
-  );
+  $effect(() => {
+    if (activeView !== "settings" || data.backupStatus) return;
+    workspaceBackupStatus = null;
+    const controller = new AbortController();
+    void fetch("/api/backups", { headers: profileHeaders, signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Backup status unavailable");
+        const status: BackupStatus = await response.json();
+        if (!controller.signal.aborted) workspaceBackupStatus = status;
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) workspaceBackupStatus = fallbackBackupStatus;
+      });
+    return () => controller.abort();
+  });
+  $effect(() => {
+    if (activeView !== "settings" || data.catalogQuality) return;
+    const controller = new AbortController();
+    void fetch("/api/candidates/quality", { headers: profileHeaders, signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) return;
+        const quality = normalizeCatalogQuality(await response.json());
+        if (!controller.signal.aborted) workspaceCatalogQuality = quality;
+      })
+      .catch(() => {
+        // Settings remains usable if catalog status is temporarily unavailable.
+      });
+    return () => controller.abort();
+  });
+  const catalogQuality = $derived(workspaceCatalogQuality);
   const catalogAudit = $derived(catalogQuality.audit);
   const catalogStatusCounts = $derived.by(() => {
     const counts: Record<string, number> = {};
@@ -833,11 +916,43 @@
   );
   $effect(() => {
     if (typeof window === "undefined") return;
-    if (activeView !== "settings" || !catalogAudit.active) return;
-    const timer = window.setInterval(() => {
-      void invalidateAll();
+    if (!shouldPollCatalogAudit(activeView, catalogAudit)) return;
+    const expectedProfileId = data.user?.profile_id ?? "";
+    let cancelled = false;
+    let pollInFlight = false;
+    const controller = new AbortController();
+    const timer = window.setInterval(async () => {
+      if (cancelled || pollInFlight) return;
+      pollInFlight = true;
+      try {
+        const response = await fetch("/api/candidates/quality", {
+          headers: { "x-bookward-profile": expectedProfileId },
+          signal: controller.signal,
+        });
+        if (!response.ok || cancelled) return;
+        const payload = await response.json().catch(() => null);
+        if (cancelled || (data.user?.profile_id ?? "") !== expectedProfileId) {
+          return;
+        }
+        const nextQuality = normalizeCatalogQuality(payload);
+        const completed = didCatalogAuditComplete(true, nextQuality.audit);
+        workspaceCatalogQuality = nextQuality;
+        if (completed) {
+          await invalidateAll();
+          if (hasActiveDiscoverFilter) reloadFilteredDiscover();
+          if (isQueriedDecisionMode) reloadQueriedDecisions();
+        }
+      } catch {
+        // Ignore transient poll errors; the next interval tick or manual retry can recover.
+      } finally {
+        pollInFlight = false;
+      }
     }, 4000);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      controller.abort();
+      window.clearInterval(timer);
+    };
   });
   const filteredLlmProviders = $derived.by(() => {
     const q = llmProviderSearch.trim().toLowerCase();
@@ -918,7 +1033,7 @@
     }
   }
   const apiTokens = $derived(
-    data.profile.api_tokens.filter((token) => !revokedApiTokenIds.has(token.id)),
+    workspaceProfile.api_tokens.filter((token) => !revokedApiTokenIds.has(token.id)),
   );
   const digestEnabled = $derived(
     digestEnabledOverride ?? digestSettings.enabled,
@@ -997,13 +1112,13 @@
     return false;
   });
   const activeSourceCount = $derived(
-    data.sources.filter(sourceEnabled).length + (defaultSourceEnabled ? 1 : 0),
+    workspaceSources.filter(sourceEnabled).length + (defaultSourceEnabled ? 1 : 0),
   );
   const permanentSources = $derived(
-    data.sources.filter((source) => source.lifecycle !== "one_time"),
+    workspaceSources.filter((source) => source.lifecycle !== "one_time"),
   );
   const oneTimeSources = $derived(
-    data.sources.filter((source) => source.lifecycle === "one_time"),
+    workspaceSources.filter((source) => source.lifecycle === "one_time"),
   );
   const activePermanentSourceCount = $derived(
     permanentSources.filter(sourceEnabled).length,
@@ -1068,7 +1183,8 @@
     decisionQueryAbortController?.abort();
     decisionQueryAbortController = null;
     additionalDiscoverBooks = [];
-    unfilteredDiscoverOffset = data.books.filter(
+    detachedBooks = new Map();
+    unfilteredDiscoverOffset = workspaceBooks.filter(
       (book) => book.status === "recommended",
     ).length;
     unfilteredDiscoverHasMore = Boolean(data.recommendations_has_more);
@@ -1081,7 +1197,7 @@
     discoverLoadError = "";
     discoverVisibleCount = DISCOVER_PAGE_SIZE;
     additionalDecisionBooks = [];
-    unfilteredDecisionOffset = data.decisions.length;
+    unfilteredDecisionOffset = workspaceDecisions.length;
     queriedDecisionBooks = [];
     queriedDecisionOffset = 0;
     queriedDecisionsHasMore = false;
@@ -1212,6 +1328,9 @@
     },
     onItemRatingChange: (id, rating) => {
       readingHistory = readingHistory.map((entry) =>
+        entry.id === id ? { ...entry, rating } : entry,
+      );
+      workspaceHistory = workspaceHistory.map((entry) =>
         entry.id === id ? { ...entry, rating } : entry,
       );
     },
@@ -1548,104 +1667,282 @@
     });
   }
 
-  function submitUndoDecision(key: string): SubmitFunction {
-    return ({ formData, submitter }) => {
-      const restoredIds = [
-        ...new Set(
-          formData
-            .getAll("id")
-            .map((value) => Number(value))
-            .filter((id) => Number.isInteger(id)),
-        ),
-      ];
-      const preUndoSnapshot =
-        restoredIds
-          .map((id) => captureCardFocusSnapshot(undefined, id))
-          .find((item): item is CardFocusSnapshot => item !== null) ?? null;
-      withPending(key, true);
-      let change: OptimisticChange | void;
-      try {
-        change = optimisticUndoDecision(formData);
-      } catch {
-        change = undefined;
+  function commitBookStatusDeltas(
+    updates: readonly BookStatusDelta[],
+    fallbackSnapshots?: ReadonlyMap<number, PageBook>,
+  ) {
+    if (!updates.length) return;
+    const snapshots = new Map<number, PageBook>();
+    for (const [id, snap] of undoBookSnapshots.entries()) {
+      snapshots.set(id, snap.book);
+    }
+    if (fallbackSnapshots) {
+      for (const [id, book] of fallbackSnapshots.entries()) {
+        if (!snapshots.has(id)) snapshots.set(id, book);
       }
-      let optimisticFocusTarget: HTMLElement | null = null;
-      void tick().then(() => {
-        if (!isFocusLost()) return;
-        const target = resolveFocusTarget(
-          resolveUndoFocusTargets(restoredIds, preUndoSnapshot),
-        );
-        if (target) {
-          optimisticFocusTarget = target;
-          target.focus({ preventScroll: true });
-        }
-      });
-      return async ({ update, result }) => {
-        const succeeded = result.type === "success" || result.type === "redirect";
-        let failed = !succeeded;
-        const rollback = () => {
-          try {
-            change?.rollback?.();
-          } catch {
-            // A rollback must never obscure the action result.
-          }
-        };
-        try {
-          if (!succeeded) {
-            rollback();
-          }
-          if (result.type === "error") {
-            announceActionError(actionResultMessage(result));
-            return;
-          }
-          if (succeeded) {
-            notifications.clearUndoKey(key);
-          }
-          await update({ navigate: false });
-          if (succeeded) change?.commit?.();
-        } catch (error) {
-          failed = true;
-          rollback();
-          announceActionError(
-            error instanceof Error
-              ? error.message
-              : "The request could not be completed. Your change was reverted.",
-          );
-        } finally {
-          withPending(key, false);
-          await tick();
-          if (failed) {
-            if (
-              isFocusLost() ||
-              (optimisticFocusTarget !== null &&
-                typeof document !== "undefined" &&
-                document.activeElement === optimisticFocusTarget)
-            ) {
-              resolveFocusTarget([
-                submitter,
-                `[data-undo-button="${key}"]`,
-                "[data-view-heading]",
-              ])?.focus({ preventScroll: true });
-            }
-          } else if (isFocusLost()) {
-            resolveFocusTarget(
-              resolveUndoFocusTargets(restoredIds, preUndoSnapshot),
-            )?.focus({ preventScroll: true });
-          }
-        }
+    }
+    const applied = applyBookStatusDeltas(
+      {
+        serverBooks: workspaceBooks,
+        serverDecisions: workspaceDecisions,
+        digestReviewBooks: workspaceDigestBooks ?? [],
+        additionalDiscoverBooks,
+        additionalDecisionBooks,
+        filteredDiscoverBooks,
+        queriedDecisionBooks,
+        detachedBooks,
+      },
+      updates,
+      {
+        fallbackSnapshots: snapshots,
+        queriedDecisionApiStatus: activeDecisionApiStatus,
+        hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
+      },
+    );
+    workspaceBooks = applied.serverBooks;
+    workspaceDecisions = applied.serverDecisions;
+    if (Array.isArray(workspaceDigestBooks)) {
+      workspaceDigestBooks = applied.digestReviewBooks;
+    }
+    additionalDiscoverBooks = applied.additionalDiscoverBooks;
+    additionalDecisionBooks = applied.additionalDecisionBooks;
+    filteredDiscoverBooks = applied.filteredDiscoverBooks;
+    queriedDecisionBooks = applied.queriedDecisionBooks;
+    detachedBooks = applied.detachedBooks;
+    unfilteredDiscoverOffset = applied.unfilteredDiscoverOffset;
+    unfilteredDecisionOffset = applied.unfilteredDecisionOffset;
+    if (filteredDiscoverLoadedKey !== "") {
+      filteredDiscoverOffset = applied.filteredDiscoverOffset;
+    }
+    if (queriedDecisionLoadedKey !== "") {
+      queriedDecisionOffset = applied.queriedDecisionOffset;
+    }
+    const cleanedOverrides = { ...bookStatusOverrides };
+    let overridesChanged = false;
+    for (const item of updates) {
+      if (item.id in cleanedOverrides) {
+        delete cleanedOverrides[item.id];
+        overridesChanged = true;
+      }
+    }
+    if (overridesChanged) {
+      bookStatusOverrides = cleanedOverrides;
+    }
+  }
+
+  function applyActionDelta(
+    delta: ActionDeltaPayload | undefined,
+    fallbackSnapshots?: ReadonlyMap<number, PageBook>,
+  ) {
+    if (!delta) return;
+    if (delta.read) {
+      const candidateId = delta.read.candidate_id;
+      const knownBook =
+        (candidateId !== undefined
+          ? fallbackSnapshots?.get(candidateId) ??
+            allBooks.find((item) => item.id === candidateId)
+          : undefined) ?? markReadBook;
+      const resolvedRead: ReadHistoryDelta = {
+        ...delta.read,
+        title: delta.read.title || knownBook?.title || "",
+        author: delta.read.author || knownBook?.author || "",
       };
+      if (resolvedRead.title) {
+        const appliedRead = applyReadHistoryDelta({
+          history: workspaceHistory,
+          readCount: workspaceReadCount,
+          delta: resolvedRead,
+        });
+        workspaceHistory = appliedRead.history;
+        workspaceReadCount = appliedRead.readCount;
+      }
+    }
+    if (delta.books?.length) {
+      commitBookStatusDeltas(delta.books, fallbackSnapshots);
+    }
+    if (delta.sourceUpsert && !delta.sourceUpsert.is_default) {
+      const upserted = delta.sourceUpsert;
+      const exists = workspaceSources.some((source) => source.id === upserted.id);
+      workspaceSources = exists
+        ? workspaceSources.map((source) =>
+            source.id === upserted.id ? upserted : source,
+          )
+        : [...workspaceSources, upserted];
+    }
+    if (delta.sourcePatch) {
+      const patch = delta.sourcePatch;
+      workspaceSources = workspaceSources.map((source) =>
+        source.id === patch.id
+          ? {
+              ...source,
+              ...patch,
+              ...(typeof patch.name === "string" ? { label: patch.name } : {}),
+            }
+          : source,
+      );
+    }
+    if (delta.sourceToggle) {
+      const updatedSlices = applySourceEnabledToBookSlices(
+        {
+          serverBooks: workspaceBooks,
+          serverDecisions: workspaceDecisions,
+          digestReviewBooks: workspaceDigestBooks ?? [],
+          additionalDiscoverBooks,
+          additionalDecisionBooks,
+          filteredDiscoverBooks,
+          queriedDecisionBooks,
+          detachedBooks,
+        },
+        {
+          id: delta.sourceToggle.id,
+          enabled: Boolean(delta.sourceToggle.enabled),
+          isDefault: delta.sourceToggle.isDefault,
+        },
+      );
+      workspaceBooks = updatedSlices.serverBooks;
+      workspaceDecisions = updatedSlices.serverDecisions;
+      if (Array.isArray(workspaceDigestBooks)) {
+        workspaceDigestBooks = updatedSlices.digestReviewBooks;
+      }
+      additionalDiscoverBooks = updatedSlices.additionalDiscoverBooks;
+      additionalDecisionBooks = updatedSlices.additionalDecisionBooks;
+      filteredDiscoverBooks = updatedSlices.filteredDiscoverBooks;
+      queriedDecisionBooks = updatedSlices.queriedDecisionBooks;
+      detachedBooks = updatedSlices.detachedBooks;
+    }
+    if (delta.profile) {
+      workspaceProfile = {
+        ...workspaceProfile,
+        ...delta.profile,
+      };
+    }
+    if (delta.apiTokenAdded) {
+      const added = delta.apiTokenAdded;
+      workspaceProfile = {
+        ...workspaceProfile,
+        api_tokens: [
+          added,
+          ...workspaceProfile.api_tokens.filter((token) => token.id !== added.id),
+        ],
+      };
+    }
+    if (
+      typeof delta.apiTokenRevokedId === "number" &&
+      !Array.isArray(delta.profile?.api_tokens)
+    ) {
+      workspaceProfile = {
+        ...workspaceProfile,
+        api_tokens: workspaceProfile.api_tokens.filter(
+          (token) => token.id !== delta.apiTokenRevokedId,
+        ),
+      };
+    }
+    if (delta.backupStatus) {
+      workspaceBackupStatus = {
+        ...(workspaceBackupStatus ?? fallbackBackupStatus),
+        ...delta.backupStatus,
+      };
+    }
+    if (delta.catalogQuality) {
+      workspaceCatalogQuality = delta.catalogQuality;
+    } else if (delta.catalogAuditPatch) {
+      workspaceCatalogQuality = {
+        ...workspaceCatalogQuality,
+        audit: {
+          ...workspaceCatalogQuality.audit,
+          ...delta.catalogAuditPatch,
+        },
+      };
+    }
+  }
+
+  function submitUndoDecision(key: string): SubmitFunction {
+    type UndoFocusState = {
+      restoredIds: number[];
+      preUndoSnapshot: CardFocusSnapshot | null;
+      optimisticFocusTarget: HTMLElement | null;
     };
+    return createUndoDecisionSubmit<ActionResponseData, UndoFocusState>({
+      key,
+      setPending: withPending,
+      startOptimistic: optimisticUndoDecision,
+      clearUndoKey: (undoKey) => notifications.clearUndoKey(undoKey),
+      announceError: announceActionError,
+      onBeforeOptimistic: ({ formData }) => {
+        const restoredIds = [
+          ...new Set(
+            formData
+              .getAll("id")
+              .map((value) => Number(value))
+              .filter((id) => Number.isInteger(id)),
+          ),
+        ];
+        const preUndoSnapshot =
+          restoredIds
+            .map((id) => captureCardFocusSnapshot(undefined, id))
+            .find((item): item is CardFocusSnapshot => item !== null) ?? null;
+        return {
+          restoredIds,
+          preUndoSnapshot,
+          optimisticFocusTarget: null,
+        };
+      },
+      onAfterOptimistic: (state) => {
+        void tick().then(() => {
+          if (!isFocusLost()) return;
+          const target = resolveFocusTarget(
+            resolveUndoFocusTargets(state.restoredIds, state.preUndoSnapshot),
+          );
+          if (target) {
+            state.optimisticFocusTarget = target;
+            target.focus({ preventScroll: true });
+          }
+        });
+      },
+      onSuccess: (responseData) => {
+        applyActionDelta(responseData?.delta);
+      },
+      onFinally: async ({ failed, submitter, state }) => {
+        await tick();
+        if (failed) {
+          if (
+            isFocusLost() ||
+            (state.optimisticFocusTarget !== null &&
+              typeof document !== "undefined" &&
+              document.activeElement === state.optimisticFocusTarget)
+          ) {
+            resolveFocusTarget([
+              submitter,
+              `[data-undo-button="${key}"]`,
+              "[data-view-heading]",
+            ])?.focus({ preventScroll: true });
+          }
+        } else if (isFocusLost()) {
+          resolveFocusTarget(
+            resolveUndoFocusTargets(state.restoredIds, state.preUndoSnapshot),
+          )?.focus({ preventScroll: true });
+        }
+      },
+    });
   }
 
   function submitMarkRead(bookId: number): SubmitFunction {
-    return createMarkReadSubmit({
+    const fallbackBook =
+      markReadBook?.id === bookId
+        ? { ...markReadBook }
+        : allBooks.find((item) => item.id === bookId);
+    const fallbackMap = fallbackBook
+      ? new Map<number, PageBook>([[bookId, fallbackBook]])
+      : undefined;
+    return createMarkReadSubmit<ActionResponseData>({
       bookId,
       setError: (message) => {
         markReadError = message;
       },
       setPending: withPending,
       startOptimistic: optimisticShortlistRead,
-      onSuccess: () => {
+      onSuccess: (responseData) => {
+        applyActionDelta(responseData?.delta, fallbackMap);
         resetReadingHistory();
         notifications.clearUndoForBook(bookId);
       },
@@ -1664,122 +1961,116 @@
     key: string,
     optimistic?: OptimisticFactory,
   ): SubmitFunction {
-    return ({ formData, submitter }) => {
-      if (submitter instanceof HTMLButtonElement && submitter.name && !formData.has(submitter.name)) {
-        formData.set(submitter.name, submitter.value);
-      }
-      const triageKeyMatch = TRIAGE_KEY_PATTERN.exec(key);
-      const isBulkTriage = key === "shortlist-bulk";
-      const keyAction = triageKeyMatch?.[1] ?? (isBulkTriage ? "save" : null);
-      const keyBookId = triageKeyMatch ? Number(triageKeyMatch[2]) : null;
-      const cardSnapshot =
-        triageKeyMatch || isBulkTriage || submitter?.closest?.("[data-book-card]")
-          ? (() => {
-              const captured = captureCardFocusSnapshot(submitter, keyBookId);
-              return {
-                bookId: captured?.bookId ?? keyBookId,
-                cardIndex: captured?.cardIndex ?? 0,
-                action: captured?.action ?? keyAction,
-              };
-            })()
-          : null;
-      withPending(key, true);
-      let change: OptimisticChange | void;
-      try {
-        change = optimistic?.(formData);
-      } catch {
-        change = undefined;
-      }
-      let optimisticFocusTarget: HTMLElement | null = null;
-      if (cardSnapshot) {
+    type PendingFocusState = {
+      cardSnapshot: CardFocusSnapshot | null;
+      optimisticFocusTarget: HTMLElement | null;
+    };
+    return createPendingActionSubmit<ActionResponseData, PendingFocusState>({
+      key,
+      setPending: withPending,
+      startOptimistic: optimistic,
+      announceError: announceActionError,
+      onBeforeOptimistic: ({ submitter }) => {
+        const triageKeyMatch = TRIAGE_KEY_PATTERN.exec(key);
+        const isBulkTriage = key === "shortlist-bulk";
+        const keyAction = triageKeyMatch?.[1] ?? (isBulkTriage ? "save" : null);
+        const keyBookId = triageKeyMatch ? Number(triageKeyMatch[2]) : null;
+        const cardSnapshot =
+          triageKeyMatch || isBulkTriage || submitter?.closest?.("[data-book-card]")
+            ? (() => {
+                const captured = captureCardFocusSnapshot(submitter, keyBookId);
+                return {
+                  bookId: captured?.bookId ?? keyBookId,
+                  cardIndex: captured?.cardIndex ?? 0,
+                  action: captured?.action ?? keyAction,
+                };
+              })()
+            : null;
+        return {
+          cardSnapshot,
+          optimisticFocusTarget: null,
+        };
+      },
+      onAfterOptimistic: (state) => {
+        const snapshot = state.cardSnapshot;
+        if (!snapshot) return;
         void tick().then(() => {
           if (!isFocusLost()) return;
-          const target = resolveFocusTarget(resolveCardHandoffTargets(cardSnapshot));
+          const target = resolveFocusTarget(resolveCardHandoffTargets(snapshot));
           if (target) {
-            optimisticFocusTarget = target;
+            state.optimisticFocusTarget = target;
             target.focus({ preventScroll: true });
           }
         });
-      }
-      return async ({ update, result }) => {
-        const succeeded = result.type === "success" || result.type === "redirect";
-        let failed = !succeeded;
-        const rollback = () => {
-          try {
-            change?.rollback?.();
-          } catch {
-            // A rollback must never obscure the action result.
-          }
-        };
-        try {
-          if (!succeeded) {
-            rollback();
-          }
-          if (result.type === "error") {
-            announceActionError(actionResultMessage(result));
-            return;
-          }
-          await update({ navigate: false });
-          if (succeeded && key === "sync") {
-            resetClientPagination();
-          }
-          if (
-            succeeded &&
-            (key.startsWith("read-") ||
-              key.startsWith("shortlist-read-") ||
-              key === "goodreads-rss" ||
-              key === "csv-import" ||
-              key === "goodreads-csv")
-          ) {
-            resetReadingHistory();
-          }
-          if (succeeded) change?.commit?.();
-          if (
-            succeeded &&
-            (key === "sync" ||
-              key === "rebuild-embeddings" ||
-              key === "goodreads-rss" ||
-              key === "goodreads-csv" ||
-              key === "source" ||
-              key.startsWith("source-") ||
-              key.startsWith("refresh-source-"))
-          ) {
-            if (hasActiveDiscoverFilter) reloadFilteredDiscover();
-            if (isQueriedDecisionMode) reloadQueriedDecisions();
-          }
-        } catch (error) {
-          failed = true;
-          rollback();
-          announceActionError(
-            error instanceof Error
-              ? error.message
-              : "The request could not be completed. Your change was reverted.",
-          );
-        } finally {
-          withPending(key, false);
-          if (cardSnapshot) {
-            await tick();
-            if (failed) {
-              if (
-                isFocusLost() ||
-                (optimisticFocusTarget !== null &&
-                  typeof document !== "undefined" &&
-                  document.activeElement === optimisticFocusTarget)
-              ) {
-                resolveFocusTarget([
-                  submitter,
-                  ...resolveCardHandoffTargets(cardSnapshot),
-                ])?.focus({ preventScroll: true });
-              }
-            } else if (isFocusLost()) {
-              resolveFocusTarget(resolveCardHandoffTargets(cardSnapshot))?.focus({
-                preventScroll: true,
-              });
-            }
-          }
+      },
+      shouldReloadSourceToggle: (resultData) => {
+        const typed = resultData as ActionResponseData | undefined;
+        return shouldReloadForSourceToggle({
+          reloadWorkspace: typed?.reloadWorkspace,
+          toggle: typed?.delta?.sourceToggle,
+          activeBooks: [
+            ...workspaceBooks,
+            ...additionalDiscoverBooks,
+            ...filteredDiscoverBooks,
+          ],
+        });
+      },
+      onSuccess: ({ key: actionKey, data: responseData, reloadedWorkspace }) => {
+        if (!reloadedWorkspace) {
+          applyActionDelta(responseData?.delta);
+        } else if (responseData?.delta?.catalogQuality) {
+          workspaceCatalogQuality = responseData.delta.catalogQuality;
         }
-      };
-    };
+        if (actionKey === "llm-rerank") {
+          llmEnabledOverride = null;
+          llmProviderOverride = null;
+          llmApiUrlOverride = null;
+          llmModelOverride = null;
+        }
+        if (actionKey === "sync") {
+          resetClientPagination();
+        }
+        if (
+          actionKey.startsWith("read-") ||
+          actionKey.startsWith("shortlist-read-") ||
+          (reloadedWorkspace && actionKey === "goodreads-rss") ||
+          actionKey === "csv-import" ||
+          actionKey === "goodreads-csv" ||
+          actionKey === "restore-backup"
+        ) {
+          resetReadingHistory();
+        }
+        if (reloadedWorkspace) {
+          if (hasActiveDiscoverFilter) reloadFilteredDiscover();
+          if (isQueriedDecisionMode) reloadQueriedDecisions();
+        }
+      },
+      onFailureData: ({ data: failureData }) => {
+        applyActionDelta(failureData?.delta);
+      },
+      onFinally: async ({ failed, submitter, state }) => {
+        const snapshot = state.cardSnapshot;
+        if (!snapshot) return;
+        await tick();
+        if (failed) {
+          if (
+            isFocusLost() ||
+            (state.optimisticFocusTarget !== null &&
+              typeof document !== "undefined" &&
+              document.activeElement === state.optimisticFocusTarget)
+          ) {
+            resolveFocusTarget([
+              submitter,
+              ...resolveCardHandoffTargets(snapshot),
+            ])?.focus({ preventScroll: true });
+          }
+        } else if (isFocusLost()) {
+          resolveFocusTarget(resolveCardHandoffTargets(snapshot))?.focus({
+            preventScroll: true,
+          });
+        }
+      },
+    });
   }
 
   function setPendingDigestBulk(): SubmitFunction {
@@ -1824,101 +2115,26 @@
   }
 
   function enhanceSourceEdit(sourceId: number): SubmitFunction {
-    const key = `edit-source-${sourceId}`;
-    return ({ formData }) => {
-      withPending(key, true);
-      const submittedLabel = String(formData.get("label") ?? "");
-      const submittedUrl = String(formData.get("url") ?? "");
-      sourceEditDrafts = {
-        ...sourceEditDrafts,
-        [sourceId]: { label: submittedLabel, url: submittedUrl },
-      };
-      setSourceEditOpen(sourceId, true);
-      return async ({ update, result }) => {
-        const succeeded = result.type === "success" || result.type === "redirect";
-        try {
-          if (result.type === "error") {
-            announceActionError(actionResultMessage(result));
-            return;
-          }
-          await update({ reset: false, navigate: false });
-          if (succeeded) {
-            const nextDrafts = { ...sourceEditDrafts };
-            delete nextDrafts[sourceId];
-            sourceEditDrafts = nextDrafts;
-            setSourceEditOpen(sourceId, false);
-            if (hasActiveDiscoverFilter) reloadFilteredDiscover();
-            if (isQueriedDecisionMode) reloadQueriedDecisions();
-          }
-        } catch (error) {
-          announceActionError(
-            error instanceof Error
-              ? error.message
-              : "The request could not be completed.",
-          );
-        } finally {
-          withPending(key, false);
-        }
-      };
-    };
-  }
-
-  function applyCommittedStatusToClientSlices(
-    id: number,
-    status: string,
-    fallbackBook?: PageBook,
-  ) {
-    const knownBook = allBooks.find((item) => item.id === id) ?? fallbackBook;
-    const prevFilteredDiscover = filteredDiscoverBooks.find((item) => item.id === id);
-    if (
-      prevFilteredDiscover &&
-      prevFilteredDiscover.status === "recommended" &&
-      status !== "recommended"
-    ) {
-      filteredDiscoverOffset = Math.max(0, filteredDiscoverOffset - 1);
-    } else if (
-      prevFilteredDiscover &&
-      prevFilteredDiscover.status !== "recommended" &&
-      status === "recommended"
-    ) {
-      filteredDiscoverOffset += 1;
-    }
-    const prevQueriedDecision = queriedDecisionBooks.find((item) => item.id === id);
-    const wasDecision = Boolean(
-      prevQueriedDecision &&
-        ["rejected", "maybe_later"].includes(prevQueriedDecision.status),
-    );
-    const isDecision = ["rejected", "maybe_later"].includes(status);
-    if (wasDecision && !isDecision) {
-      queriedDecisionOffset = Math.max(0, queriedDecisionOffset - 1);
-    } else if (!wasDecision && isDecision && prevQueriedDecision) {
-      queriedDecisionOffset += 1;
-    }
-    const nextRunPatch =
-      status === "recommended" ? {} : { recommendation_run_id: "" };
-    const updateSlice = (items: PageBook[]) =>
-      items.some((item) => item.id === id)
-        ? items.map((item) =>
-            item.id === id ? { ...item, status, ...nextRunPatch } : item,
-          )
-        : items;
-    filteredDiscoverBooks = updateSlice(filteredDiscoverBooks);
-    if (
-      isDecision &&
-      !prevQueriedDecision &&
-      queriedDecisionLoadedKey !== "" &&
-      knownBook &&
-      (decisionFilter === "all" || decisionFilter === status) &&
-      matchesBookFilter(knownBook, decisionsSearch, decisionsGenre)
-    ) {
-      queriedDecisionBooks = [
-        { ...knownBook, status, recommendation_run_id: "" },
-        ...queriedDecisionBooks,
-      ];
-      queriedDecisionOffset += 1;
-    } else {
-      queriedDecisionBooks = updateSlice(queriedDecisionBooks);
-    }
+    return createSourceEditSubmit<ActionResponseData>({
+      sourceId,
+      setPending: withPending,
+      saveDraft: (id, draft) => {
+        sourceEditDrafts = {
+          ...sourceEditDrafts,
+          [id]: draft,
+        };
+      },
+      clearDraft: (id) => {
+        const nextDrafts = { ...sourceEditDrafts };
+        delete nextDrafts[id];
+        sourceEditDrafts = nextDrafts;
+      },
+      setOpen: setSourceEditOpen,
+      announceError: announceActionError,
+      onSuccess: (responseData) => {
+        applyActionDelta(responseData?.delta);
+      },
+    });
   }
 
   function optimisticBookStatus(
@@ -1945,27 +2161,11 @@
     bookStatusOverrides = { ...bookStatusOverrides, [id]: status };
     return {
       commit: () => {
-        const reconciled = reconcileBookMutation({
-          serverBooks: data.books,
-          serverDecisions: data.decisions,
-          additionalDiscoverBooks,
-          additionalDecisionBooks,
-          id,
-          nextStatus: status,
-          snapshot,
-        });
-        additionalDiscoverBooks = reconciled.additionalDiscoverBooks;
-        additionalDecisionBooks = reconciled.additionalDecisionBooks;
-        unfilteredDiscoverOffset =
-          data.books.filter((item) => item.status === "recommended").length +
-          reconciled.additionalDiscoverBooks.length;
-        unfilteredDecisionOffset =
-          data.decisions.length + reconciled.additionalDecisionBooks.length;
         if (bookStatusOverrides[id] !== status) return;
-        applyCommittedStatusToClientSlices(id, status, snapshot);
-        const next = { ...bookStatusOverrides };
-        delete next[id];
-        bookStatusOverrides = next;
+        commitBookStatusDeltas(
+          [{ id, status }],
+          new Map([[id, snapshot]]),
+        );
       },
       rollback: () => {
         if (recordUndo) undoBookSnapshots.delete(id);
@@ -2012,42 +2212,18 @@
     bookStatusOverrides = nextOverrides;
     return {
       commit: () => {
-        let nextDiscover = additionalDiscoverBooks;
-        let nextDecisions = additionalDecisionBooks;
+        const pendingCommits: BookStatusDelta[] = [];
+        const fallbackMap = new Map<number, PageBook>();
         for (const entry of entries) {
-          const reconciled = reconcileBookMutation({
-            serverBooks: data.books,
-            serverDecisions: data.decisions,
-            additionalDiscoverBooks: nextDiscover,
-            additionalDecisionBooks: nextDecisions,
-            id: entry.id,
-            nextStatus: entry.restoredStatus,
-            snapshot: entry.snapshot,
-            restoreDiscoverIndex: entry.undoSnapshot?.discoverIndex,
-            restoreDecisionIndex: entry.undoSnapshot?.decisionIndex,
-          });
-          nextDiscover = reconciled.additionalDiscoverBooks;
-          nextDecisions = reconciled.additionalDecisionBooks;
-          undoBookSnapshots.delete(entry.id);
-          applyCommittedStatusToClientSlices(
-            entry.id,
-            entry.restoredStatus,
-            entry.snapshot,
-          );
-        }
-        additionalDiscoverBooks = nextDiscover;
-        additionalDecisionBooks = nextDecisions;
-        unfilteredDiscoverOffset =
-          data.books.filter((item) => item.status === "recommended").length +
-          nextDiscover.length;
-        unfilteredDecisionOffset = data.decisions.length + nextDecisions.length;
-        const cleaned = { ...bookStatusOverrides };
-        for (const entry of entries) {
-          if (cleaned[entry.id] === entry.restoredStatus) {
-            delete cleaned[entry.id];
+          if (entry.snapshot) fallbackMap.set(entry.id, entry.snapshot);
+          if (bookStatusOverrides[entry.id] === entry.restoredStatus) {
+            pendingCommits.push({ id: entry.id, status: entry.restoredStatus });
           }
+          undoBookSnapshots.delete(entry.id);
         }
-        bookStatusOverrides = cleaned;
+        if (pendingCommits.length > 0) {
+          commitBookStatusDeltas(pendingCommits, fallbackMap);
+        }
       },
       rollback: () => {
         const reverted = { ...bookStatusOverrides };
@@ -2174,7 +2350,7 @@
 
   function optimisticSourceToggle(formData: FormData) {
     const id = Number(formData.get("id"));
-    const source = data.sources.find((item) => item.id === id);
+    const source = workspaceSources.find((item) => item.id === id);
     if (!source) return;
     const previous = sourceEnabledOverrides[id];
     const nextValue = !(previous ?? Boolean(source.enabled));
@@ -2527,7 +2703,7 @@
             current: additionalDiscoverBooks,
             incoming: result.items,
             offset,
-            exclude: data.books,
+            exclude: workspaceBooks,
           });
           additionalDiscoverBooks = appended.items;
           unfilteredDiscoverOffset = appended.nextOffset;
@@ -2643,7 +2819,7 @@
             current: additionalDecisionBooks,
             incoming: result.items,
             offset,
-            exclude: data.decisions,
+            exclude: workspaceDecisions,
           });
           additionalDecisionBooks = appended.items;
           unfilteredDecisionOffset = appended.nextOffset;
@@ -2985,6 +3161,9 @@
     previousDataRecommendationsHasMore = nextRecommendationsHasMore;
     previousDataDecisions = nextDecisions;
     previousDataDecisionsHasMore = nextDecisionsHasMore;
+    workspaceBooks = nextBooks;
+    workspaceDecisions = nextDecisions;
+    detachedBooks = new Map();
     const reconciled = reconcilePagedBooks(
       nextBooks,
       nextDecisions,
@@ -3011,10 +3190,54 @@
   });
 
   $effect(() => {
+    const nextDigestBooks = data.digestReview.books;
+    if (previousDataDigestBooks === nextDigestBooks) return;
+    previousDataDigestBooks = nextDigestBooks;
+    workspaceDigestBooks = nextDigestBooks;
+  });
+
+  $effect(() => {
     const nextHistory = data.history;
-    if (previousDataHistory === nextHistory) return;
+    const nextReadCount = data.readCount;
+    if (previousDataHistory === nextHistory && previousDataReadCount === nextReadCount) {
+      return;
+    }
+    const historyChanged = previousDataHistory !== nextHistory;
     previousDataHistory = nextHistory;
-    untrack(() => ratingController.reconcileServerHistory());
+    previousDataReadCount = nextReadCount;
+    workspaceHistory = nextHistory;
+    workspaceReadCount = nextReadCount;
+    if (historyChanged) {
+      untrack(() => ratingController.reconcileServerHistory());
+    }
+  });
+
+  $effect(() => {
+    const nextSources = data.sources;
+    if (previousDataSources === nextSources) return;
+    previousDataSources = nextSources;
+    workspaceSources = nextSources;
+  });
+
+  $effect(() => {
+    const nextProfile = data.profile;
+    if (previousDataProfile === nextProfile) return;
+    previousDataProfile = nextProfile;
+    workspaceProfile = nextProfile;
+  });
+
+  $effect(() => {
+    const nextBackupStatus = data.backupStatus;
+    if (previousDataBackupStatus === nextBackupStatus) return;
+    previousDataBackupStatus = nextBackupStatus;
+    workspaceBackupStatus = nextBackupStatus;
+  });
+
+  $effect(() => {
+    const nextCatalogQuality = data.catalogQuality;
+    if (previousDataCatalogQuality === nextCatalogQuality) return;
+    previousDataCatalogQuality = nextCatalogQuality;
+    workspaceCatalogQuality = nextCatalogQuality ?? EMPTY_CATALOG_QUALITY;
   });
 
   $effect(() => {
@@ -3291,17 +3514,31 @@
         ),
       });
       const payload = (await response.json().catch(() => ({}))) as {
+        candidate?: { id?: unknown; status?: unknown };
         message?: string;
         detail?: string;
       };
       if (!response.ok)
         throw new Error(payloadErrorMessage(payload, "Librarr could not add that book."));
+      const candidateId =
+        typeof payload.candidate?.id === "number" && Number.isInteger(payload.candidate.id)
+          ? payload.candidate.id
+          : librarrSearchBook?.id;
+      const candidateStatus =
+        typeof payload.candidate?.status === "string" && payload.candidate.status
+          ? payload.candidate.status
+          : candidateId !== undefined &&
+              allBooks.find((book) => book.id === candidateId)?.status !== "read"
+            ? "imported"
+            : undefined;
+      if (candidateId !== undefined && candidateStatus) {
+        commitBookStatusDeltas([{ id: candidateId, status: candidateStatus }]);
+      }
       if (librarrSearchBook) recordBookEvent(librarrSearchBook.id, "librarr_import", { result_index: index });
       librarrSearchMessage = `${resultTitle(result)} added to Librarr.`;
       if (closeAfter) {
         announceActionSuccess(`${resultTitle(result)} added to Librarr.`);
         closeLibrarrSearch();
-        await invalidateAll();
       }
       return true;
     } catch (error) {
@@ -3333,11 +3570,9 @@
     if (failed) {
       librarrSearchMessage = added ? `${added} high-confidence match${added === 1 ? "" : "es"} added.` : "No high-confidence matches were added.";
       librarrSearchError = `${failed} match${failed === 1 ? "" : "es"} could not be added. Review the remaining results and try again.`;
-      if (added) await invalidateAll();
     } else if (added) {
       announceActionSuccess(`${added} high-confidence match${added === 1 ? "" : "es"} added to Librarr.`);
       closeLibrarrSearch();
-      await invalidateAll();
     }
   }
 
@@ -3390,18 +3625,20 @@
             annotations: { readOnlyHint: false, untrustedContentHint: false },
             async execute(input: unknown) {
               const id = Number((input as { id?: unknown })?.id);
-              if (
-                !Number.isInteger(id) ||
-                !allBooks.some(
-                  (book) => book.id === id && book.status === "recommended",
-                )
-              )
+              const targetBook = allBooks.find(
+                (book) => book.id === id && book.status === "recommended",
+              );
+              if (!Number.isInteger(id) || !targetBook)
                 throw new Error("Choose a current recommendation ID.");
               const body = new URLSearchParams({
                 id: String(id),
                 status: "saved",
-                run_id: String(allBooks.find((book) => book.id === id)?.recommendation_run_id || ""),
+                run_id: String(targetBook.recommendation_run_id || ""),
+                ...(data.user?.profile_id
+                  ? { __profile_id: data.user.profile_id }
+                  : {}),
               });
+              const snapshot = { ...targetBook };
               const change = optimisticBookStatus(id, "saved");
               try {
                 const response = await fetch("?/decide", {
@@ -3410,6 +3647,7 @@
                     accept: "application/json",
                     "content-type": "application/x-www-form-urlencoded",
                     "x-sveltekit-action": "true",
+                    ...profileHeaders,
                   },
                   body,
                 });
@@ -3417,8 +3655,28 @@
                   const payload = await response.json().catch(() => ({}));
                   throw new Error(payloadErrorMessage(payload, "Could not shortlist that book."));
                 }
-                await applyAction(deserialize(await response.text()));
-                await invalidateAll();
+                const actionResult = deserialize(await response.text());
+                if (actionResult.type === "failure" || actionResult.type === "error") {
+                  throw new Error(
+                    actionResultMessage(actionResult, "Could not shortlist that book."),
+                  );
+                }
+                await applyAction(actionResult);
+                const resultData =
+                  actionResult.type === "success"
+                    ? (actionResult.data as ActionResponseData | undefined)
+                    : undefined;
+                if (resultData?.delta) {
+                  applyActionDelta(
+                    resultData.delta,
+                    new Map([[id, snapshot]]),
+                  );
+                } else {
+                  commitBookStatusDeltas(
+                    [{ id, status: "saved" }],
+                    new Map([[id, snapshot]]),
+                  );
+                }
                 change?.commit?.();
                 go("saved");
                 return { id, status: "saved" };
@@ -3620,7 +3878,7 @@
                         aria-busy={isPending(undoBanner.key)}
                         aria-label={`Undo ${undoBanner.undo_label ?? "this decision"}`}
                       >
-                        {#if isPending(undoBanner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<History size={14} />{/if}
+                        {#if isPending(undoBanner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} />{/if}
                         Undo
                       </button>
                     </form>
@@ -3662,7 +3920,7 @@
                       class={`mt-0.5 grid size-9 shrink-0 place-items-center rounded-xl ${formIsError ? "preset-tonal-error" : "preset-tonal-success"}`}
                       aria-hidden="true"
                     >
-                      {#if formIsError}<CircleHelp size={18} />{:else}<Check size={18} />{/if}
+                      {#if formIsError}<CircleQuestionMark size={18} />{:else}<Check size={18} />{/if}
                     </span>
                     <div class="min-w-0 flex-1">
                       <p
@@ -3788,7 +4046,7 @@
               <button type="button" class={`btn btn-sm min-h-10 ${decisionFilter === "all" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "all"} onclick={() => selectDecisionFilter("all")}>All</button>
               <button type="button" class={`btn btn-sm btn-reflow min-h-10 ${decisionFilter === "maybe_later" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "maybe_later"} onclick={() => selectDecisionFilter("maybe_later")}>Maybe later</button>
               <button type="button" class={`btn btn-sm min-h-10 ${decisionFilter === "rejected" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "rejected"} onclick={() => selectDecisionFilter("rejected")}>Passed</button>
-              <button type="button" class={`btn btn-sm btn-reflow min-h-10 ${decisionFilter === "read" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "read"} onclick={() => selectDecisionFilter("read")}>Read ({data.readCount})</button>
+              <button type="button" class={`btn btn-sm btn-reflow min-h-10 ${decisionFilter === "read" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "read"} onclick={() => selectDecisionFilter("read")}>Read ({workspaceReadCount})</button>
             </div>
             {#if decisionFilter === "maybe_later" || decisionFilter === "all"}
               <p class="mt-2.5 text-xs leading-5 text-surface-700-300">
@@ -4912,6 +5170,124 @@
                       />{:else}<Link2 size={16} />{/if} Add source</button
                   >
                 </form>
+                <section
+                  in:fly={{
+                    y: 12,
+                    duration: motionDuration(300),
+                    delay: motionDelay(3),
+                  }}
+                  class="card h-fit min-w-0 preset-tonal-surface p-4 sm:p-6"
+                >
+                  <div class="flex items-center gap-3">
+                    <span
+                      class="grid size-10 shrink-0 place-items-center preset-tonal-secondary"
+                      ><Upload size={18} /></span
+                    >
+                    <h2 class="text-reflow text-lg font-semibold text-surface-950-50">
+                      OPML import &amp; export
+                    </h2>
+                  </div>
+                  <p class="mt-3 text-sm leading-6 text-surface-700-300">
+                    Upload an OPML or XML subscription file (up to 2 MB or 250
+                    feeds), or export your enabled custom sources.
+                  </p>
+                  <form
+                    class="mt-4"
+                    method="POST"
+                    action="?/importOpml"
+                    enctype="multipart/form-data"
+                    use:enhance={setPending("opml-import")}
+                  >
+                    <ProfileField profileId={data.user?.profile_id} />
+                    <label
+                      class="block min-w-0 text-sm font-medium text-surface-800-200"
+                      >OPML or XML file<input
+                        class="input mt-2 w-full min-w-0 max-w-full"
+                        name="file"
+                        type="file"
+                        accept=".opml,.xml,text/x-opml,application/xml,text/xml"
+                        required
+                      /></label
+                    ><label
+                      class="mt-4 block text-sm font-medium text-surface-800-200"
+                      >Source type<select
+                        class="select mt-2 w-full min-w-0 max-w-full"
+                        name="lifecycle"
+                      >
+                        <option value="permanent">Permanent feed · keep it fresh</option>
+                        <option value="one_time">One-time import · scan once</option>
+                      </select></label
+                    ><details class="mt-4 border-l-2 border-secondary-500/30 pl-3">
+                      <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-secondary-600-400 hover:text-secondary-500-300">
+                        Optional filters
+                      </summary>
+                      <div class="mt-3 space-y-3">
+                        <label class="block text-xs font-medium text-surface-800-200">
+                          Include genres
+                          <input
+                            class="input mt-1 w-full min-w-0 max-w-full text-sm"
+                            name="includeGenres"
+                            placeholder="science fiction, fantasy"
+                          />
+                        </label>
+                        <label class="block text-xs font-medium text-surface-800-200">
+                          Exclude genres
+                          <input
+                            class="input mt-1 w-full min-w-0 max-w-full text-sm"
+                            name="excludeGenres"
+                            placeholder="romance, cookbook"
+                          />
+                        </label>
+                        <p class="text-xs leading-5 text-surface-600-400">
+                          Applied to every newly added source in this OPML upload.
+                        </p>
+                      </div>
+                    </details><button
+                      class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-secondary-500"
+                      type="submit"
+                      disabled={isPending("opml-import")}
+                      aria-busy={isPending("opml-import")}
+                      >{#if isPending("opml-import")}<RefreshCw
+                          size={16}
+                          class="animate-spin"
+                        />{:else}<Upload size={16} />{/if} Import OPML</button
+                    >
+                  </form>
+                  <StatusRegion
+                    message={formState?.opmlImport
+                      ? `${formState.opmlImport.imported} added, ${formState.opmlImport.duplicates} duplicate${formState.opmlImport.duplicates === 1 ? "" : "s"}, ${formState.opmlImport.skipped} skipped.`
+                      : ""}
+                    immediate
+                    paused={activeView !== "sources"}
+                  />
+                  {#if formState?.opmlImport}
+                    <div
+                      class={`mt-4 border-l-2 p-3 text-xs leading-5 ${formState.opmlImport.skipped > 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+                    >
+                      <p class="text-reflow font-medium">
+                        {formState.opmlImport.imported} added · {formState.opmlImport.duplicates} duplicate{formState.opmlImport.duplicates === 1 ? "" : "s"} · {formState.opmlImport.skipped} skipped
+                      </p>
+                      {#if formState.opmlImport.skipReasons.length > 0}
+                        <ul class="mt-2 space-y-1.5">
+                          {#each formState.opmlImport.skipReasons as item, idx (idx)}
+                            <li class="text-reflow">
+                              {#if item.url}<span class="url-reflow font-medium">{item.url}</span>{" — "}{/if}{item.reason}
+                            </li>
+                          {/each}
+                        </ul>
+                      {/if}
+                    </div>
+                  {/if}
+                  <div class="mt-5 border-t border-surface-200-800 pt-4">
+                    <a
+                      class="btn btn-reflow min-h-11 w-full preset-tonal-surface"
+                      href="/api/sources/opml"
+                      download="bookward-sources.opml"
+                      data-sveltekit-reload
+                      ><Download size={16} /> Export custom sources (.opml)</a
+                    >
+                  </div>
+                </section>
               </div>
             </section>
           </div>
@@ -4933,29 +5309,30 @@
             </section>
             <section class="grid min-w-0 gap-5 lg:grid-cols-2">
               <section class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2">
+                {#if workspaceBackupStatus}
                 <div class="mb-5 flex items-start gap-3">
                   <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"><Database size={19} /></span>
                   <div class="min-w-0 flex-1">
                     <div class="flex flex-wrap items-center gap-3">
                       <h2 class="text-lg font-semibold text-surface-950-50">Backup &amp; recovery</h2>
-                      <span class={`badge ${data.backupStatus.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
-                        {data.backupStatus.enabled ? `Every ${data.backupStatus.interval_hours} hours` : "Scheduled backups off"}
+                      <span class={`badge ${workspaceBackupStatus.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
+                        {workspaceBackupStatus.enabled ? `Every ${workspaceBackupStatus.interval_hours} hours` : "Scheduled backups off"}
                       </span>
                     </div>
                     <p class="mt-1 text-sm leading-6 text-surface-700-300">
-                      Last successful backup: <strong class="font-medium text-surface-950-50">{formatBackupTime(data.backupStatus.last_success_at)}</strong>.
-                      {#if data.backupStatus.enabled} Bookward keeps the latest {data.backupStatus.retention_count} snapshots in its private backup volume.{/if}
+                      Last successful backup: <strong class="font-medium text-surface-950-50">{formatBackupTime(workspaceBackupStatus.last_success_at)}</strong>.
+                      {#if workspaceBackupStatus.enabled} Bookward keeps the latest {workspaceBackupStatus.retention_count} snapshots in its private backup volume.{/if}
                     </p>
                   </div>
                 </div>
 
                 <StatusRegion
-                  message={data.backupStatus.last_error ?? ""}
+                  message={workspaceBackupStatus.last_error ?? ""}
                   immediate
                   paused={activeView !== "settings"}
                 />
-                {#if data.backupStatus.last_error}
-                  <p class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm">{data.backupStatus.last_error}</p>
+                {#if workspaceBackupStatus.last_error}
+                  <p class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm">{workspaceBackupStatus.last_error}</p>
                 {/if}
 
                 <p class="mb-4 border-l-2 border-warning-500/50 preset-tonal-warning p-3 text-sm leading-6 text-surface-800-200">
@@ -4966,21 +5343,21 @@
                   <div class="min-w-0">
                     <div class="flex flex-wrap items-center gap-2">
                       <span class="text-xs font-medium uppercase tracking-wider text-surface-600-400">Live database</span>
-                      <span class={`badge text-xs ${data.backupStatus.auto_vacuum_mode === "incremental" ? "preset-tonal-success" : "preset-tonal-surface"}`}>
-                        {data.backupStatus.auto_vacuum_mode === "incremental" ? "Incremental vacuum" : "Legacy layout"}
+                      <span class={`badge text-xs ${workspaceBackupStatus.auto_vacuum_mode === "incremental" ? "preset-tonal-success" : "preset-tonal-surface"}`}>
+                        {workspaceBackupStatus.auto_vacuum_mode === "incremental" ? "Incremental vacuum" : "Legacy layout"}
                       </span>
                     </div>
                     <p class="mt-1 text-xl font-semibold text-surface-950-50">
-                      {formatStorageSize(data.backupStatus.live_size_bytes ?? data.backupStatus.database_size_bytes)}
+                      {formatStorageSize(workspaceBackupStatus.live_size_bytes ?? workspaceBackupStatus.database_size_bytes)}
                     </p>
                     <p class="mt-1 text-xs leading-5 text-surface-600-400">
-                      {#if (data.backupStatus.reclaimable_bytes ?? 0) > 0}
-                        {formatStorageSize(data.backupStatus.reclaimable_bytes)} reclaimable free pages
+                      {#if (workspaceBackupStatus.reclaimable_bytes ?? 0) > 0}
+                        {formatStorageSize(workspaceBackupStatus.reclaimable_bytes)} reclaimable free pages
                       {:else}
                         No uncompacted free pages
                       {/if}
-                      {#if data.backupStatus.backups.length}
-                        · {formatStorageSize(data.backupStatus.backup_total_size_bytes)} across {data.backupStatus.backups.length} {data.backupStatus.backups.length === 1 ? "snapshot" : "snapshots"}
+                      {#if workspaceBackupStatus.backups.length}
+                        · {formatStorageSize(workspaceBackupStatus.backup_total_size_bytes)} across {workspaceBackupStatus.backups.length} {workspaceBackupStatus.backups.length === 1 ? "snapshot" : "snapshots"}
                       {/if}
                     </p>
                   </div>
@@ -4989,18 +5366,18 @@
                     <div>
                       <div class="flex flex-wrap items-center justify-between gap-2">
                         <span class="text-xs font-medium uppercase tracking-wider text-surface-600-400">Evidence quota</span>
-                        <span class={`badge text-xs ${data.backupStatus.evidence_status === "exceeded" ? "preset-tonal-error" : data.backupStatus.evidence_status === "warning" ? "preset-tonal-warning" : "preset-tonal-success"}`}>
-                          {data.backupStatus.evidence_status === "exceeded"
+                        <span class={`badge text-xs ${workspaceBackupStatus.evidence_status === "exceeded" ? "preset-tonal-error" : workspaceBackupStatus.evidence_status === "warning" ? "preset-tonal-warning" : "preset-tonal-success"}`}>
+                          {workspaceBackupStatus.evidence_status === "exceeded"
                             ? "Quota reached"
-                            : data.backupStatus.evidence_status === "warning"
-                              ? data.backupStatus.evidence_rotation_enabled
+                            : workspaceBackupStatus.evidence_status === "warning"
+                              ? workspaceBackupStatus.evidence_rotation_enabled
                                 ? "Rotating soon"
                                 : "Near quota"
                               : "Healthy"}
                         </span>
                       </div>
                       <p class="mt-1 text-sm font-medium text-surface-950-50">
-                        {formatStorageSize(data.backupStatus.evidence_used_bytes)} <span class="font-normal text-surface-600-400">of {formatStorageSize(data.backupStatus.evidence_quota_bytes ?? 512 * 1024 * 1024)}</span>
+                        {formatStorageSize(workspaceBackupStatus.evidence_used_bytes)} <span class="font-normal text-surface-600-400">of {formatStorageSize(workspaceBackupStatus.evidence_quota_bytes ?? 512 * 1024 * 1024)}</span>
                       </p>
                       <div
                         class="mt-2 h-2 w-full overflow-hidden bg-surface-200-800"
@@ -5008,15 +5385,15 @@
                         aria-label="Replay evidence quota usage"
                         aria-valuemin={0}
                         aria-valuemax={100}
-                        aria-valuenow={evidencePercent(data.backupStatus.evidence_used_bytes, data.backupStatus.evidence_quota_bytes)}
+                        aria-valuenow={evidencePercent(workspaceBackupStatus.evidence_used_bytes, workspaceBackupStatus.evidence_quota_bytes)}
                       >
                         <div
-                          class={`h-full transition-all ${data.backupStatus.evidence_status === "exceeded" ? "bg-error-500" : data.backupStatus.evidence_status === "warning" ? "bg-warning-500" : "bg-primary-500"}`}
-                          style={`width: ${evidencePercent(data.backupStatus.evidence_used_bytes, data.backupStatus.evidence_quota_bytes)}%`}
+                          class={`h-full transition-all ${workspaceBackupStatus.evidence_status === "exceeded" ? "bg-error-500" : workspaceBackupStatus.evidence_status === "warning" ? "bg-warning-500" : "bg-primary-500"}`}
+                          style={`width: ${evidencePercent(workspaceBackupStatus.evidence_used_bytes, workspaceBackupStatus.evidence_quota_bytes)}%`}
                         ></div>
                       </div>
                       <p class="mt-1 text-xs leading-5 text-surface-600-400">
-                        {#if data.backupStatus.evidence_rotation_enabled}
+                        {#if workspaceBackupStatus.evidence_rotation_enabled}
                           Auto-rotates oldest unattributed snapshots above 80% down to 65%.
                         {:else}
                           Opt-in rotation is off; new captures degrade cleanly at 100%.
@@ -5025,9 +5402,9 @@
                     </div>
                     <form method="POST" action="?/setEvidenceRotation" use:enhance={setPending("toggle-evidence-rotation")}>
                       <ProfileField profileId={data.user?.profile_id} />
-                      <input type="hidden" name="enabled" value={data.backupStatus.evidence_rotation_enabled ? "0" : "1"} />
+                      <input type="hidden" name="enabled" value={workspaceBackupStatus.evidence_rotation_enabled ? "0" : "1"} />
                       <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={isPending("toggle-evidence-rotation")} aria-busy={isPending("toggle-evidence-rotation")}>
-                        {data.backupStatus.evidence_rotation_enabled ? "Pause evidence rotation" : "Enable evidence rotation"}
+                        {workspaceBackupStatus.evidence_rotation_enabled ? "Pause evidence rotation" : "Enable evidence rotation"}
                       </button>
                     </form>
                   </div>
@@ -5036,12 +5413,12 @@
                     <div>
                       <div class="flex flex-wrap items-center justify-between gap-2">
                         <span class="text-xs font-medium uppercase tracking-wider text-surface-600-400">Storage hygiene</span>
-                        <span class={`badge text-xs ${data.backupStatus.retention_enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
-                          {data.backupStatus.retention_enabled ? "Retention active" : "Retention off"}
+                        <span class={`badge text-xs ${workspaceBackupStatus.retention_enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
+                          {workspaceBackupStatus.retention_enabled ? "Retention active" : "Retention off"}
                         </span>
                       </div>
                       <p class="mt-1 text-xs leading-5 text-surface-700-300">
-                        Compact storage reclaims unused SQLite pages and truncates the write-ahead log without deleting stored history.{#if data.backupStatus.auto_vacuum_mode && data.backupStatus.auto_vacuum_mode !== "incremental"} Compacting once upgrades this database to incremental vacuum.{/if}
+                        Compact storage reclaims unused SQLite pages and truncates the write-ahead log without deleting stored history.{#if workspaceBackupStatus.auto_vacuum_mode && workspaceBackupStatus.auto_vacuum_mode !== "incremental"} Compacting once upgrades this database to incremental vacuum.{/if}
                       </p>
                     </div>
                     <div class="grid min-w-0 gap-2">
@@ -5053,9 +5430,9 @@
                       </form>
                       <form method="POST" action="?/setStorageRetention" use:enhance={setPending("toggle-retention")}>
                         <ProfileField profileId={data.user?.profile_id} />
-                        <input type="hidden" name="enabled" value={data.backupStatus.retention_enabled ? "0" : "1"} />
+                        <input type="hidden" name="enabled" value={workspaceBackupStatus.retention_enabled ? "0" : "1"} />
                         <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={isPending("toggle-retention")} aria-busy={isPending("toggle-retention")}>
-                          {data.backupStatus.retention_enabled ? "Pause automatic retention" : "Enable automatic retention"}
+                          {workspaceBackupStatus.retention_enabled ? "Pause automatic retention" : "Enable automatic retention"}
                         </button>
                       </form>
                     </div>
@@ -5072,8 +5449,8 @@
                     </form>
                     <p class="mt-3 text-xs leading-5 text-surface-600-400">The snapshots and key recovery files are stored on the server and can be restored here.</p>
                     <div class="mt-4 space-y-2">
-                      {#if data.backupStatus.backups.length}
-                        {#each data.backupStatus.backups as backup (backup.id)}
+                      {#if workspaceBackupStatus.backups.length}
+                        {#each workspaceBackupStatus.backups as backup (backup.id)}
                           <div class="flex flex-wrap items-center justify-between gap-3 border-b border-surface-200-800 py-2 text-sm last:border-0">
                             <span class="min-w-0 text-surface-800-200">{formatBackupTime(backup.created_at)} <span class="text-surface-600-400">· {formatBackupSize(backup.size_bytes)}</span></span>
                           </div>
@@ -5087,11 +5464,11 @@
                   <div class="min-w-0 border border-surface-300-700/50 p-4">
                     <h3 class="font-semibold text-surface-950-50">Restore a backup</h3>
                     <p class="mt-1 text-sm leading-6 text-surface-700-300">Restoring replaces the current database. Bookward first creates a safety backup of the current state.</p>
-                    {#if data.backupStatus.backups.length}
+                    {#if workspaceBackupStatus.backups.length}
                       <form class="mt-4 space-y-3" method="POST" action="?/restoreBackup" use:enhance={setPending("restore-backup")}>
                         <ProfileField profileId={data.user?.profile_id} />
                         <label class="block min-w-0 text-sm font-medium text-surface-800-200">Backup<select class="select mt-2 w-full" name="backupId" required>
-                          {#each data.backupStatus.backups as backup (backup.id)}
+                          {#each workspaceBackupStatus.backups as backup (backup.id)}
                             <option value={backup.id}>{formatBackupTime(backup.created_at)} · {formatBackupSize(backup.size_bytes)}</option>
                           {/each}
                         </select></label>
@@ -5105,6 +5482,11 @@
                     {/if}
                   </div>
                 </div>
+                {:else}
+                  <h2 class="text-lg font-semibold text-surface-950-50">Backup &amp; recovery</h2>
+                  <StatusRegion message="Loading backup status…" immediate />
+                  <p class="mt-2 text-sm text-surface-700-300">Loading backup status…</p>
+                {/if}
               </section>
               <form
                 in:fly={{
@@ -5138,15 +5520,15 @@
                   Pull recent reads from a public read-shelf feed. The saved
                   link syncs automatically each night at 02:00 UTC.
                 </p>
-                {#if data.profile.goodreads_rss_last_sync_at}
+                {#if workspaceProfile.goodreads_rss_last_sync_at}
                   <p class="mt-2 text-xs text-surface-600-400">
-                    Last successful sync (UTC): {data.profile.goodreads_rss_last_sync_at}
+                    Last successful sync (UTC): {workspaceProfile.goodreads_rss_last_sync_at}
                   </p>
                 {/if}
-                {#if data.profile.goodreads_rss_last_status === "failed"}
+                {#if workspaceProfile.goodreads_rss_last_status === "failed"}
                   <p class="mt-3 border-l-2 border-error-500 preset-tonal-error p-3 text-sm leading-6" role="alert">
-                    Goodreads RSS sync failed{#if data.profile.goodreads_rss_last_attempt_at} on <time datetime={data.profile.goodreads_rss_last_attempt_at}>{data.profile.goodreads_rss_last_attempt_at}</time> UTC{/if}.
-                    {data.profile.goodreads_rss_last_error || "Try syncing the feed again."}
+                    Goodreads RSS sync failed{#if workspaceProfile.goodreads_rss_last_attempt_at} on <time datetime={workspaceProfile.goodreads_rss_last_attempt_at}>{workspaceProfile.goodreads_rss_last_attempt_at}</time> UTC{/if}.
+                    {workspaceProfile.goodreads_rss_last_error || "Try syncing the feed again."}
                   </p>
                 {/if}
                 <label
@@ -5155,7 +5537,7 @@
                     class="input mt-2"
                     name="url"
                     type="url"
-                    value={data.profile.goodreads_url}
+                    value={workspaceProfile.goodreads_url}
                     placeholder="https://www.goodreads.com/review/list_rss/…"
                     required
                   /></label
@@ -5169,7 +5551,7 @@
                       class="animate-spin"
                     />{:else}<RefreshCw size={16} />{/if} Save &amp; sync now</button
                 >
-                {#if data.profile.goodreads_url}
+                {#if workspaceProfile.goodreads_url}
                   <button
                     class="btn btn-reflow mt-2 min-h-10 w-full preset-tonal-surface"
                     type="submit"
@@ -5387,7 +5769,7 @@
                       class="input mt-2"
                       name="apiKey"
                       type="password"
-                      placeholder={data.profile.embedding_api_key_set
+                      placeholder={workspaceProfile.embedding_api_key_set
                         ? "Already configured"
                         : "Optional"}
                     /></label
@@ -5464,8 +5846,8 @@
                     </h2>
                   </div>
                   <span
-                    class={`badge shrink-0 ${data.profile.google_books_api_key_set ? "preset-tonal-success" : "preset-tonal-surface"}`}
-                    >{data.profile.google_books_api_key_set
+                    class={`badge shrink-0 ${workspaceProfile.google_books_api_key_set ? "preset-tonal-success" : "preset-tonal-surface"}`}
+                    >{workspaceProfile.google_books_api_key_set
                       ? "Configured"
                       : "Optional"}</span
                   >
@@ -5492,12 +5874,12 @@
                       class="input mt-2"
                       name="apiKey"
                       type="password"
-                      placeholder={data.profile.google_books_api_key_set
+                      placeholder={workspaceProfile.google_books_api_key_set
                         ? "Already configured · leave blank to keep"
                         : "AIza…"}
                     /></label
                   >
-                  {#if data.profile.google_books_api_key_set}
+                  {#if workspaceProfile.google_books_api_key_set}
                     <label
                       class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"
                       ><input class="checkbox size-6 shrink-0" type="checkbox" name="clear" />
@@ -5983,7 +6365,7 @@
                             <span class="badge preset-tonal-error">Revoked</span>
                           {:else}
                             <details>
-                              <summary class="btn btn-sm btn-reflow min-h-9 cursor-pointer preset-tonal-error" aria-label={`Revoke API token ${token.name}`}><Trash2 size={14} /> Revoke</summary>
+                              <summary class="btn btn-sm btn-reflow min-h-9 cursor-pointer preset-tonal-error" aria-label={`Revoke API token ${token.name}`}><Trash size={14} /> Revoke</summary>
                               <form method="POST" action="?/revokeApiToken" use:enhance={setPending(`revoke-api-token-${token.id}`, optimisticRevokeToken)} class="mt-2 grid max-w-xs justify-items-start gap-2">
                                 <ProfileField profileId={data.user?.profile_id} />
                                 <input type="hidden" name="id" value={token.id} />
@@ -6495,7 +6877,7 @@
               role="alert"
             >
               <div class="flex min-w-0 flex-1 items-start gap-2">
-                <CircleHelp size={16} class="mt-0.5 shrink-0" />
+                <CircleQuestionMark size={16} class="mt-0.5 shrink-0" />
                 <span>{librarrSearchError}</span>
               </div>
               {#if canRetryLibrarrSearch(librarrSearchState, librarrQuery)}

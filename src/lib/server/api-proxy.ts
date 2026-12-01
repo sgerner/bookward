@@ -144,6 +144,7 @@ export async function proxyApi(event: RequestEvent) {
   }
   for (const name of [
     "cache-control",
+    "content-disposition",
     "content-type",
     "etag",
     "location",
