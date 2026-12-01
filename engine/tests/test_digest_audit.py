@@ -556,7 +556,7 @@ def test_empty_manual_run_keeps_weekly_schedule_armed_while_automatic_run_marks_
 ):
     monkeypatch.setattr(settings, "db", str(tmp_path / "empty-manual.db"))
     initialize()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     values = {
         "digest_enabled": "1",
         "digest_channels": "discord",
@@ -670,7 +670,7 @@ def test_prune_operational_history_does_not_shield_legacy_test_rows(tmp_path, mo
             )
 
     with connect() as con:
-        prune_operational_tables(con, now=datetime(2026, 11, 28, tzinfo=timezone.utc))
+        prune_operational_tables(con, now=datetime(2026, 11, 28, tzinfo=UTC))
         con.commit()
 
     remaining = rows("SELECT id, period_key FROM notification_deliveries")
