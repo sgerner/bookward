@@ -254,9 +254,9 @@ def test_attach_publication_years_coerces_none_read_fields_consistently(database
 
 
 def test_rejects_future_candidate_work_years_beyond_next_year_and_ignores_other_providers(database):
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
 
-    next_year = datetime.now(timezone.utc).date().year + 1
+    next_year = datetime.now(UTC).date().year + 1
     far_future_year = 2099
     with transaction() as con:
         near_id = _insert_candidate(

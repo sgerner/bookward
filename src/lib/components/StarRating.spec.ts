@@ -66,7 +66,10 @@ describe('shared StarRating component', () => {
 			},
 		});
 
-		expect(body).toContain('aria-busy="true"');
+		expect(body).not.toMatch(/<div[^>]*data-rating-group="recent-10"[^>]*aria-busy/);
+		expect(body).toMatch(/<div[^>]*role="radiogroup"[^>]*aria-busy="true"/);
+		expect(body).toMatch(/<button[^>]*aria-busy="true"[^>]*data-rating-clear="recent-10"/);
+		expect(body).not.toContain('aria-describedby=');
 		expect(body.match(/data-active="true"/g)).toHaveLength(4);
 		expect(body.match(/data-active="false"/g)).toHaveLength(1);
 		expect(body.match(/aria-checked="true"/g)).toHaveLength(1);
@@ -74,5 +77,37 @@ describe('shared StarRating component', () => {
 		expect(body).toContain('aria-label="1 star" aria-checked="false" tabindex="-1"');
 		expect(body).toContain('data-rating-clear="recent-10"');
 		expect(body).toContain('Clear rating');
+	});
+
+	it('rounds fractional ratings in (0, max] to a checked star, attaches an sr-only fractional description, and shows Clear rating', () => {
+		const { body } = render(StarRating, {
+			props: {
+				value: 4.5,
+				label: 'Rating for Piranesi',
+				groupKey: 'history-10',
+			},
+		});
+
+		const describedByMatch = body.match(/role="radiogroup"[^>]*aria-describedby="([^"]+)"/);
+		expect(describedByMatch).not.toBeNull();
+		const describedById = describedByMatch![1];
+		expect(body).toContain(`id="${describedById}" class="sr-only"`);
+		expect(body).toContain('4.5 out of 5 stars');
+		expect(body.match(/data-active="true"/g)).toHaveLength(5);
+		expect(body.match(/aria-checked="true"/g)).toHaveLength(1);
+		expect(body).toContain('aria-label="5 stars" aria-checked="true" tabindex="0"');
+		expect(body).toContain('data-rating-clear="history-10"');
+		expect(body).toContain('Clear rating');
+
+		const quarterStar = render(StarRating, {
+			props: {
+				value: 0.25,
+				label: 'Rating for Short Story',
+				groupKey: 'history-12',
+			},
+		}).body;
+		expect(quarterStar).toContain('0.25 out of 5 stars');
+		expect(quarterStar).toContain('aria-label="1 star" aria-checked="true" tabindex="0"');
+		expect(quarterStar).toContain('Clear rating');
 	});
 });
