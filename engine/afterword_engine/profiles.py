@@ -39,6 +39,7 @@ from .secrets import auth_registry_key
 
 LOGGER = logging.getLogger(__name__)
 SESSION_IDLE_HOURS = 24
+SESSION_RENEWAL_INTERVAL = timedelta(minutes=1)
 SESSION_ABSOLUTE_DAYS = 7
 ENROLLMENT_VERIFICATION_MINUTES = 10
 LOGIN_FAILURE_LIMIT = 10
@@ -1162,29 +1163,33 @@ def resolve_session(raw: str | None):
     if not raw or len(raw) > 256:
         return None
     digest = hashlib.sha256(raw.encode()).hexdigest()
-    now = utc_now()
+    query = (
+        "SELECT a.*,s.token_hash,s.created_at session_created_at,s.last_seen_at,s.idle_expires_at,"
+        "s.absolute_expires_at,s.auth_version session_auth_version,s.enrollment_verified_at "
+        "FROM auth_sessions s JOIN accounts a ON a.id=s.account_id "
+        "JOIN profiles p ON p.id=a.profile_id "
+        "WHERE s.token_hash=? AND s.revoked_at IS NULL AND a.status='active' AND p.status='active'"
+    )
     with auth_connect() as con:
-        con.execute("BEGIN IMMEDIATE")
-        found = con.execute(
-            "SELECT a.*,s.token_hash,s.created_at session_created_at,s.idle_expires_at,s.absolute_expires_at,"
-            "s.auth_version session_auth_version,s.enrollment_verified_at "
-            "FROM auth_sessions s JOIN accounts a ON a.id=s.account_id "
-            "JOIN profiles p ON p.id=a.profile_id "
-            "WHERE s.token_hash=? AND s.revoked_at IS NULL AND a.status='active' AND p.status='active'",
-            (digest,),
-        ).fetchone()
-        if not found or found["auth_version"] != found["session_auth_version"]:
-            con.rollback()
-            return None
-        if now.isoformat() >= found["idle_expires_at"] or now.isoformat() >= found["absolute_expires_at"]:
-            con.execute("UPDATE auth_sessions SET revoked_at=? WHERE token_hash=?", (iso(now), digest))
-            con.commit()
-            return None
-        con.execute(
-            "UPDATE auth_sessions SET last_seen_at=?,idle_expires_at=? WHERE token_hash=?",
-            (iso(now), min(now + timedelta(hours=SESSION_IDLE_HOURS), datetime.fromisoformat(found["absolute_expires_at"])).isoformat(timespec="seconds"), digest),
-        )
-        con.commit()
+        while True:
+            found = con.execute(query, (digest,)).fetchone()
+            if not found or found["auth_version"] != found["session_auth_version"]:
+                return None
+            now = utc_now()
+            if now.isoformat() >= min(found["idle_expires_at"], found["absolute_expires_at"]):
+                return None
+            if now - datetime.fromisoformat(found["last_seen_at"]) < SESSION_RENEWAL_INTERVAL:
+                break
+            if not con.in_transaction:
+                con.execute("BEGIN IMMEDIATE")
+                # Recheck after waiting for another writer to finish.
+                continue
+            absolute_expiry = datetime.fromisoformat(found["absolute_expires_at"])
+            con.execute(
+                "UPDATE auth_sessions SET last_seen_at=?,idle_expires_at=? WHERE token_hash=?",
+                (iso(now), iso(min(now + timedelta(hours=SESSION_IDLE_HOURS), absolute_expiry)), digest),
+            )
+            break
         account = _account(found)
         account["session_created_at"] = found["session_created_at"]
         account["session_token_hash"] = found["token_hash"]

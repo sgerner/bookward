@@ -22,7 +22,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 def main(argv: list[str] | None = None):
-    parser = argparse.ArgumentParser(description="Bookward account-registry and restore-journal recovery")
+    parser = argparse.ArgumentParser(description="Bookward account-registry recovery and restore-journal controls")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list", help="List identity-registry snapshots")
     unlock = commands.add_parser(
