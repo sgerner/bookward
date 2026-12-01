@@ -1228,6 +1228,80 @@ def test_delete_reading_history_move_to_shortlist_multi_edition_suppression_and_
     assert row("SELECT status FROM candidates WHERE id=?", (decoupled_cid,))["status"] == "recommended"
     assert row("SELECT status FROM candidates WHERE id=?", (unverified_bag_cid,))["status"] == "read"
 
+    # 3c. Multi-source candidate_sources (#446) and per-source genre filter exclusions (#447):
+    # - A candidate whose primary source_id is disabled still restores to 'recommended' when linked
+    #   to another enabled source in candidate_sources.
+    # - A candidate whose only enabled source now excludes its genres resets to 'new' instead of 'recommended'.
+    with transaction() as con:
+        disabled_src_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled,filters) "
+                "VALUES('Disabled Primary','https://example.com/disabled','rss',0,'{}')"
+            ).lastrowid
+        )
+        enabled_secondary_src_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled,filters) "
+                "VALUES('Enabled Secondary','https://example.com/enabled','rss',1,'{}')"
+            ).lastrowid
+        )
+        filtered_src_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled,filters) "
+                "VALUES('Filtered Source','https://example.com/filtered','rss',1,?)",
+                (json.dumps({"include_genres": [], "exclude_genres": ["Horror"]}),),
+            ).lastrowid
+        )
+        shared_cid = _insert_accepted_candidate(
+            con,
+            title="Shared Multi-Source Book",
+            author="Shared Author",
+            score=88.0,
+            status="read",
+            source_id=disabled_src_id,
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO candidate_sources(candidate_id, source_id) VALUES(?, ?), (?, ?)",
+            (shared_cid, disabled_src_id, shared_cid, enabled_secondary_src_id),
+        )
+        shared_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,source) VALUES('Shared Multi-Source Book','Shared Author',4,'manual')"
+            ).lastrowid
+        )
+        excluded_cid = _insert_accepted_candidate(
+            con,
+            title="Genre Excluded Book",
+            author="Excluded Author",
+            score=84.0,
+            status="read",
+            source_id=filtered_src_id,
+        )
+        con.execute(
+            "UPDATE candidates SET genres=? WHERE id=?",
+            (json.dumps(["Horror"]), excluded_cid),
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO candidate_sources(candidate_id, source_id) VALUES(?, ?)",
+            (excluded_cid, filtered_src_id),
+        )
+        excluded_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,source) VALUES('Genre Excluded Book','Excluded Author',4,'manual')"
+            ).lastrowid
+        )
+
+    del_shared = client.delete(f"/api/reading-history/{shared_read_id}")
+    assert del_shared.status_code == 200
+    assert del_shared.json()["restored_candidates"] == [{"id": shared_cid, "status": "recommended"}]
+    assert row("SELECT status FROM candidates WHERE id=?", (shared_cid,))["status"] == "recommended"
+    assert shared_cid in {item["id"] for item in client.get("/api/recommendations?status=recommended").json()}
+
+    del_excluded = client.delete(f"/api/reading-history/{excluded_read_id}")
+    assert del_excluded.status_code == 200
+    assert del_excluded.json()["restored_candidates"] == [{"id": excluded_cid, "status": "new"}]
+    assert row("SELECT status, score FROM candidates WHERE id=?", (excluded_cid,))["status"] == "new"
+
     # 4. Tenant isolation on DELETE (both browser session and v1 bearer token).
     with transaction() as con:
         owner_secret_read_id = int(

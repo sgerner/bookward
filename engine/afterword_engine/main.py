@@ -3945,6 +3945,14 @@ def delete_reading_history_entry(
                     "WHEN 'recommended' THEN 1 ELSE 2 END, c.score DESC, c.id DESC"
                 ).fetchall()
             ]
+            eligible_catalog_sources = resolve_eligible_candidate_sources(
+                [
+                    cand
+                    for cand in catalog_candidates
+                    if cand["status"] not in {"saved", "imported"}
+                ],
+                con=con,
+            )
             already_shortlisted = False
             best_promotable: dict[str, Any] | None = None
             for cand in catalog_candidates:
@@ -3959,7 +3967,7 @@ def delete_reading_history_entry(
                     break
                 if (
                     best_promotable is None
-                    and int(cand["source_enabled"])
+                    and cid in eligible_catalog_sources
                     and str(cand.get("quality_status") or "pending") == "accepted"
                 ):
                     best_promotable = cand
@@ -4025,6 +4033,11 @@ def delete_reading_history_entry(
         # read_metadata, metadata_field_provenance, and read embeddings.
         con.execute("DELETE FROM reads WHERE id=?", (read_id,))
 
+        eligible_discover_sources = (
+            resolve_eligible_candidate_sources(unmatched_candidates, con=con)
+            if effective_target == "discover" and unmatched_candidates
+            else {}
+        )
         for cand in unmatched_candidates:
             cid = int(cand["id"])
             previous_status = str(cand["status"])
@@ -4051,7 +4064,10 @@ def delete_reading_history_entry(
                     confidence=0.5,
                 )
             else:
-                if int(cand["source_enabled"]) and str(cand.get("quality_status") or "pending") == "accepted":
+                if (
+                    cid in eligible_discover_sources
+                    and str(cand.get("quality_status") or "pending") == "accepted"
+                ):
                     next_status = "recommended"
                     con.execute(
                         "UPDATE candidates SET status='recommended', score_batch_id=NULL, "
