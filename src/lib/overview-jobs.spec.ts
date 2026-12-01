@@ -82,6 +82,21 @@ describe("overview-jobs helpers", () => {
     expect(
       shouldPollOverviewJobs("settings", IDLE_OVERVIEW_JOBS, ["job-pending"]),
     ).toBe(false);
+    expect(
+      shouldPollOverviewJobs("discover", IDLE_OVERVIEW_JOBS, [], {
+        discoverPreparing: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldPollOverviewJobs("sources", IDLE_OVERVIEW_JOBS, [], {
+        discoverPreparing: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldPollOverviewJobs("sources", IDLE_OVERVIEW_JOBS, [], {
+        localScanningQueued: true,
+      }),
+    ).toBe(true);
   });
 
   it("formats source preview summaries separating confirmed matches from untagged books", () => {

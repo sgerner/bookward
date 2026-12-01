@@ -13,8 +13,8 @@ vi.mock("$app/state", () => ({
 }));
 
 vi.mock("$app/navigation", () => ({
-  invalidateAll: vi.fn(),
-  pushState: vi.fn(),
+  goto: vi.fn(),
+  refreshAll: vi.fn(),
 }));
 
 vi.mock("$app/forms", () => ({
@@ -172,5 +172,203 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain("2 added · 1 duplicate · 1 skipped");
     expect(body).toContain("http://insecure.example/feed.xml");
     expect(body).toContain("Only public HTTPS feed URLs are allowed.");
+  });
+
+  it("shows cold-start setup guidance with import and source actions on empty Discover when readCount is 0 and no prior decisions exist", () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+
+    const { body } = render(Page, {
+      props: {
+        data: {
+          ...createPageData(),
+          readCount: 0,
+          priorDecisionCount: 0,
+          preparation: { active: false, scanning: false, scoring: false },
+        } as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain("Set up your recommendations");
+    expect(body).toContain("Import reading history");
+    expect(body).toContain("Manage sources");
+    expect(body).toContain("Scan feeds");
+    expect(body).not.toContain("You are all caught up");
+  });
+
+  it("shows background preparation states for feed scans and catalog rescoring on empty Discover", () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+
+    const scanRender = render(Page, {
+      props: {
+        data: {
+          ...createPageData(),
+          readCount: 0,
+          priorDecisionCount: 0,
+          preparation: { active: true, scanning: true, scoring: false },
+        } as never,
+        form: null,
+      },
+    });
+    expect(scanRender.body).toContain("Scanning starter feeds");
+    expect(scanRender.body).toContain("Import reading history");
+    expect(scanRender.body).toContain("Manage sources");
+    expect(scanRender.body).not.toContain("You are all caught up");
+
+    const scoreRender = render(Page, {
+      props: {
+        data: {
+          ...createPageData(),
+          readCount: 0,
+          priorDecisionCount: 0,
+          preparation: { active: true, scanning: false, scoring: true },
+        } as never,
+        form: null,
+      },
+    });
+    expect(scoreRender.body).toContain("Preparing recommendations");
+    expect(scoreRender.body).not.toContain("You are all caught up");
+  });
+
+  it("displays 'You are all caught up' on empty Discover only when reads or prior candidate decisions exist", () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+
+    const withReads = render(Page, {
+      props: {
+        data: {
+          ...createPageData(),
+          readCount: 12,
+          priorDecisionCount: 0,
+          preparation: { active: false, scanning: false, scoring: false },
+        } as never,
+        form: null,
+      },
+    });
+    expect(withReads.body).toContain("You are all caught up");
+    expect(withReads.body).toContain("Refresh recommendations");
+
+    const withPriorDecisionsOnly = render(Page, {
+      props: {
+        data: {
+          ...createPageData(),
+          readCount: 0,
+          priorDecisionCount: 3,
+          preparation: { active: false, scanning: false, scoring: false },
+        } as never,
+        form: null,
+      },
+    });
+    expect(withPriorDecisionsOnly.body).toContain("You are all caught up");
+    expect(withPriorDecisionsOnly.body).toContain("Refresh recommendations");
+  });
+
+  it("renders #csv-import-settings in Settings without duplicating CSV or RSS import forms on Discover", () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+    const discoverRender = render(Page, {
+      props: {
+        data: {
+          ...createPageData(),
+          readCount: 0,
+          priorDecisionCount: 0,
+          preparation: { active: false, scanning: false, scoring: false },
+        } as never,
+        form: null,
+      },
+    });
+    expect(discoverRender.body).not.toContain('action="?/importCsv"');
+    expect(discoverRender.body).not.toContain('action="?/configureGoodreads"');
+
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+    const settingsRender = render(Page, {
+      props: {
+        data: createPageData() as never,
+        form: null,
+      },
+    });
+    expect(settingsRender.body).toContain('id="csv-import-settings"');
+    expect(settingsRender.body).toContain('action="?/importCsv"');
+  });
+
+  it("renders inline source scan and score indicators on Sources and derives empty Discover preparation from overviewJobs", () => {
+    mockPage.url = new URL("http://bookward.test/?view=sources");
+    mockPage.shallow = null;
+
+    const sourcesRender = render(Page, {
+      props: {
+        data: {
+          ...createPageData(),
+          sources: [
+            {
+              id: 5,
+              name: "Sci-Fi Feed",
+              label: "Sci-Fi Feed",
+              url: "https://books.example/scifi.xml",
+              enabled: 1,
+              kind: "web",
+              is_default: 0,
+              is_custom: true,
+              lifecycle: "permanent",
+              filters: { include_genres: [], exclude_genres: [] },
+              last_status: "ok:10",
+              last_scanned_at: "2026-11-28T00:00:00Z",
+              last_attempted_at: "2026-11-28T00:00:00Z",
+            },
+            {
+              id: 8,
+              name: "2026 Award Snapshot",
+              label: "2026 Award Snapshot",
+              url: "https://books.example/awards.xml",
+              enabled: 1,
+              kind: "web",
+              is_default: 0,
+              is_custom: true,
+              lifecycle: "one_time",
+              filters: { include_genres: [], exclude_genres: [] },
+              last_status: "ok:4",
+              last_scanned_at: "2026-11-28T00:00:00Z",
+              last_attempted_at: "2026-11-28T00:00:00Z",
+            },
+          ],
+          overviewJobs: {
+            active: true,
+            source_ids: [5],
+            sync: false,
+            score: true,
+            job_ids: ["job-src-5", "job-score-1"],
+          },
+        } as never,
+        form: null,
+      },
+    });
+    expect(sourcesRender.body).toContain("Scanning now…");
+    expect(sourcesRender.body).toContain("Refreshing recommendations…");
+
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+    const discoverScoreRender = render(Page, {
+      props: {
+        data: {
+          ...createPageData(),
+          readCount: 12,
+          priorDecisionCount: 0,
+          preparation: { active: false, scanning: false, scoring: false },
+          overviewJobs: {
+            active: true,
+            source_ids: [],
+            sync: false,
+            score: true,
+            job_ids: ["job-score-1"],
+          },
+        } as never,
+        form: null,
+      },
+    });
+    expect(discoverScoreRender.body).toContain("Preparing recommendations");
+    expect(discoverScoreRender.body).not.toContain("You are all caught up");
   });
 });

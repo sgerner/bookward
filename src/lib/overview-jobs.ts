@@ -71,15 +71,32 @@ export function reconcileTrackedJobIds(
   return trackedJobIds.filter((id) => activeSet.has(id));
 }
 
+export type OverviewPollingOptions = {
+  discoverPreparing?: boolean;
+  localScanningQueued?: boolean;
+};
+
 export function shouldPollOverviewJobs(
   activeView: string,
   overviewJobs: OverviewJobsState,
   trackedJobIds: readonly string[] = [],
+  options: OverviewPollingOptions = {},
 ): boolean {
-  if (activeView !== "sources" && activeView !== "discover") {
-    return false;
+  if (activeView === "sources") {
+    return (
+      overviewJobs.active ||
+      trackedJobIds.length > 0 ||
+      Boolean(options.localScanningQueued)
+    );
   }
-  return overviewJobs.active || trackedJobIds.length > 0;
+  if (activeView === "discover") {
+    return (
+      overviewJobs.active ||
+      trackedJobIds.length > 0 ||
+      Boolean(options.discoverPreparing)
+    );
+  }
+  return false;
 }
 
 export type SourcePreviewSummaryInput = {
