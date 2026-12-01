@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .config import settings
@@ -39,18 +39,18 @@ MAINTENANCE_INTERVAL_HOURS = 6
 
 
 def _utc_reference(now: datetime | None = None) -> datetime:
-    current = now or datetime.now(timezone.utc)
+    current = now or datetime.now(UTC)
     if current.tzinfo is None:
-        return current.replace(tzinfo=timezone.utc)
-    return current.astimezone(timezone.utc)
+        return current.replace(tzinfo=UTC)
+    return current.astimezone(UTC)
 
 
 def _sqlite_timestamp(moment: datetime) -> str:
-    return moment.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    return moment.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _index_upper_bound(moment: datetime) -> str:
-    return (moment.astimezone(timezone.utc) + timedelta(days=1)).strftime(
+    return (moment.astimezone(UTC) + timedelta(days=1)).strftime(
         "%Y-%m-%dT23:59:59Z"
     )
 
