@@ -44,6 +44,8 @@ const createPageData = () => ({
     enabled: false,
     interval_hours: 24,
     retention_count: 14,
+    recovery_hold: false,
+    recovery_hold_at: null,
     last_success_at: null,
     last_error: null,
     next_backup_at: null,
@@ -196,5 +198,39 @@ describe("+page.svelte URL state & Read history initial render", () => {
     );
     expect(unreadableRender.body).not.toContain("initialized a new profile database");
     expect(unreadableRender.body).not.toContain("?/dismissRecoveryHold");
+  });
+
+  it("renders OPML import, export, profile guard, and skip reasons in ?view=sources", () => {
+    mockPage.url = new URL("http://bookward.test/?view=sources");
+    mockPage.shallow = null;
+
+    const { body } = render(Page, {
+      props: {
+        data: createPageData() as never,
+        form: {
+          message:
+            "Added 2 permanent sources (1 duplicate, 1 skipped); background scan queued.",
+          opmlImport: {
+            imported: 2,
+            duplicates: 1,
+            skipped: 1,
+            skipReasons: [
+              {
+                url: "http://insecure.example/feed.xml",
+                reason: "Only public HTTPS feed URLs are allowed.",
+              },
+            ],
+          },
+        } as never,
+      },
+    });
+
+    expect(body).toContain("OPML import &amp; export");
+    expect(body).toContain('action="?/importOpml"');
+    expect(body).toContain('href="/api/sources/opml"');
+    expect(body).toContain('name="__profile_id" value="profile-1"');
+    expect(body).toContain("2 added · 1 duplicate · 1 skipped");
+    expect(body).toContain("http://insecure.example/feed.xml");
+    expect(body).toContain("Only public HTTPS feed URLs are allowed.");
   });
 });
