@@ -401,6 +401,68 @@ describe("status message formatters", () => {
         discoverHasMore: true,
       }),
     ).toBe("More matching recommendations available.");
+
+    expect(
+      formatRecommendationStatus({
+        view: "discover",
+        visibleCount: 0,
+        matchedCount: 0,
+        shortlistTotalCount: 0,
+        totalDecisionCount: 0,
+        hasActiveFilter: false,
+        decisionFilter: "all",
+        digestVisible: false,
+        discoverHasMore: false,
+        emptyDiscoverState: "preparing_scan",
+      }),
+    ).toBe("Scanning book feeds in the background.");
+
+    expect(
+      formatRecommendationStatus({
+        view: "discover",
+        visibleCount: 0,
+        matchedCount: 0,
+        shortlistTotalCount: 0,
+        totalDecisionCount: 0,
+        hasActiveFilter: false,
+        decisionFilter: "all",
+        digestVisible: false,
+        discoverHasMore: false,
+        emptyDiscoverState: "preparing_score",
+      }),
+    ).toBe("Preparing recommendations in the background.");
+
+    expect(
+      formatRecommendationStatus({
+        view: "discover",
+        visibleCount: 0,
+        matchedCount: 0,
+        shortlistTotalCount: 0,
+        totalDecisionCount: 0,
+        hasActiveFilter: false,
+        decisionFilter: "all",
+        digestVisible: false,
+        discoverHasMore: false,
+        emptyDiscoverState: "cold_start",
+      }),
+    ).toBe(
+      "No recommendations yet. Import reading history in Settings or manage sources to get started.",
+    );
+
+    expect(
+      formatRecommendationStatus({
+        view: "discover",
+        visibleCount: 0,
+        matchedCount: 0,
+        shortlistTotalCount: 1,
+        totalDecisionCount: 0,
+        hasActiveFilter: false,
+        decisionFilter: "all",
+        digestVisible: false,
+        discoverHasMore: false,
+        emptyDiscoverState: "caught_up",
+      }),
+    ).toBe("You are all caught up.");
   });
 
   it("formats Reading History loading, counts, and filtered zero-match states", () => {

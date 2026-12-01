@@ -1,7 +1,7 @@
 import asyncio
 import json
 import zlib
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
@@ -209,7 +209,7 @@ def test_scoring_job_archives_and_replays_actual_scored_inputs(database):
             cached_vectors={eligible_id: vector_map[("candidate", eligible_id)]},
             ranking_metadata={},
             discovery_slate_metadata={},
-            request_context={"ranking_at": datetime.now(timezone.utc).isoformat()},
+            request_context={"ranking_at": datetime.now(UTC).isoformat()},
         )
         base = provenance["base_score_provenance"]
         assert base["derivation_status"] == "complete"
@@ -757,7 +757,7 @@ def test_scoring_batch_archives_goodreads_shelves_and_replays_zero_drift(databas
             cached_vectors={boosted_id: vector_map[("candidate", boosted_id)]},
             ranking_metadata={},
             discovery_slate_metadata={},
-            request_context={"ranking_at": datetime.now(timezone.utc).isoformat()},
+            request_context={"ranking_at": datetime.now(UTC).isoformat()},
         )["base_score_provenance"]
         assert provenance["derivation_status"] == "complete"
         assert provenance["candidates"][0]["status"] == "replayable"

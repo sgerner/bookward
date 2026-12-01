@@ -4,7 +4,7 @@ import sqlite3
 import stat
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -846,11 +846,10 @@ def test_fenced_profile_blocks_sqlite_access_and_recovers_by_restoring_another_b
     assert private_setting("alternate_backup_secret") == "alternate-backup-key"
 
 
-def test_admin_can_delete_stuck_restore_journal_and_middleware_skips_thread_hop_when_clear(
+def test_restore_journal_clear_is_cli_only_and_middleware_skips_thread_hop_when_clear(
     database, monkeypatch
 ):
-    from afterword_engine import main as main_module
-    from afterword_engine import profiles
+    from afterword_engine import auth_admin, main as main_module, profiles
 
     admin_headers = authenticated_headers()
     reader = profiles.create_account("journal-reader", "journal-reader-password-long")
@@ -865,27 +864,25 @@ def test_admin_can_delete_stuck_restore_journal_and_middleware_skips_thread_hop_
 
     client = TestClient(app)
     assert client.get("/api/overview", headers=admin_headers).status_code == 503
-    assert (
-        client.delete(
-            "/admin/profiles/legacy/restore-journal", headers=reader_headers
-        ).status_code
-        == 403
+
+    # Browser/API admin surfaces can inspect the fence, but no HTTP route can clear it.
+    listing = client.get("/admin/accounts", headers=admin_headers)
+    assert listing.status_code == 200
+    assert any(
+        item["profile_id"] == "legacy" and item["has_restore_journal"]
+        for item in listing.json()["fenced_profiles"]
     )
+    assert "/admin/profiles/{profile_id}/restore-journal" not in app.openapi()["paths"]
+    assert client.delete(
+        "/admin/profiles/legacy/restore-journal", headers=reader_headers
+    ).status_code == 404
+    assert client.delete(
+        "/admin/profiles/legacy/restore-journal", headers=admin_headers
+    ).status_code == 404
     assert backups.has_restore_journal("legacy") is True
 
-    assert (
-        client.delete(
-            "/admin/profiles/00000000000000000000000000000000/restore-journal",
-            headers=admin_headers,
-        ).status_code
-        == 404
-    )
-
-    cleared = client.delete(
-        "/admin/profiles/legacy/restore-journal", headers=admin_headers
-    )
-    assert cleared.status_code == 200
-    assert cleared.json() == {"cleared": True, "profile_id": "legacy"}
+    # A host operator can still clear through the explicitly confirmed CLI command.
+    auth_admin.main(["clear-journal", "legacy", "--confirm"])
     assert backups.has_restore_journal("legacy") is False
 
     # When no journal exists, session and API-token requests must not hop via asyncio.to_thread.
@@ -1005,7 +1002,7 @@ def test_backup_scheduler_interval_and_retention(database, monkeypatch):
     backups.create_backup()
     assert len(backups.list_backups()) == 2
     monkeypatch.setattr(settings, "backup_interval_hours", 0)
-    assert not backups.backup_is_due(datetime.now(timezone.utc) + timedelta(days=5))
+    assert not backups.backup_is_due(datetime.now(UTC) + timedelta(days=5))
 
 
 def test_backup_api_lists_only_safe_metadata_and_restores_selected_snapshot(database):
@@ -1151,7 +1148,7 @@ def test_restore_while_rebuild_embeddings_awaits_vectors_preserves_restored_embe
 
 
 def test_restore_and_startup_recovery_preserve_queued_jobs_and_requeue_running_rows(database):
-    today = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
+    today = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
     created_iso = today.isoformat()
     with transaction() as con:
         con.execute(
@@ -1577,7 +1574,7 @@ def test_rollback_after_replace_failure_advances_epoch_migrates_schema_and_prese
     database, monkeypatch
 ):
     selected = _prepare_distinct_backup_and_live_state(database)
-    created_iso = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc).isoformat()
+    created_iso = datetime(2026, 11, 21, 12, 0, tzinfo=UTC).isoformat()
     with transaction() as con:
         con.execute(
             "INSERT INTO jobs(id,kind,status,created_at) VALUES('live-queued','sync','queued',?)",
@@ -1748,7 +1745,7 @@ def test_in_flight_api_writes_during_restore_return_conflict_without_mutating_re
                     json={
                         "embedding_backend": "ollama",
                         "embedding_model": "mxbai-embed-large",
-                        "embedding_url": "http://127.0.0.1:11434",
+                        "embedding_url": "http://ollama:11434",
                     },
                 )
             )
@@ -1777,6 +1774,69 @@ def test_in_flight_api_writes_during_restore_return_conflict_without_mutating_re
     assert private_setting("embedding_backend") == "ollama"
     assert private_setting("librarr_media_type") == "ebook"
     assert current_restore_epoch() == 1
+
+
+def test_stage_restored_database_omits_updated_at_when_column_absent(
+    database, tmp_path: Path
+):
+    import uuid
+
+    legacy_snapshot = tmp_path / "pre_migration_snapshot.sqlite3"
+    sample_nyt = f"val-{uuid.uuid4().hex[:8]}"
+    con = sqlite3.connect(legacy_snapshot)
+    try:
+        con.execute(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)"
+        )
+        con.execute("INSERT INTO schema_migrations(version) VALUES(1)")
+        con.execute(
+            "CREATE TABLE settings ("
+            "key TEXT PRIMARY KEY, value TEXT NOT NULL, "
+            "secret INTEGER NOT NULL DEFAULT 0)"
+        )
+        db_module.upsert_setting(
+            "restore_epoch", "3", connection=con, include_updated_at=False
+        )
+        db_module.upsert_settings(
+            {"librarr_media_type": "ebook", "nyt_api_key": sample_nyt},
+            connection=con,
+            include_updated_at=False,
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    staged, next_epoch = backups._stage_restored_database(
+        legacy_snapshot,
+        tmp_path,
+        minimum_epoch=5,
+        migrate=False,
+    )
+    try:
+        assert next_epoch == 6
+        check = sqlite3.connect(staged)
+        try:
+            columns = {
+                item[1] for item in check.execute("PRAGMA table_info(settings)")
+            }
+            assert "updated_at" not in columns
+            epoch_row = check.execute(
+                "SELECT value, secret FROM settings WHERE key='restore_epoch'"
+            ).fetchone()
+            assert epoch_row == ("6", 0)
+            nyt_row = check.execute(
+                "SELECT value, secret FROM settings WHERE key='nyt_api_key'"
+            ).fetchone()
+            assert nyt_row[1] == 1
+            assert nyt_row[0].startswith("fernet:")
+            assert db_module.private_setting("nyt_api_key", connection=check) == sample_nyt
+            assert (
+                db_module.private_settings(check)["librarr_media_type"] == "ebook"
+            )
+        finally:
+            check.close()
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def test_unexpected_recovery_error_returns_static_503_detail(database, monkeypatch):
@@ -2774,3 +2834,174 @@ def test_backup_scheduler_loop_runs_due_checks_off_event_loop_thread(
     assert observed_threads["profile_due"] and loop_thread_id not in observed_threads["profile_due"]
     assert alice["profile_id"] not in checked_profiles
     assert set(checked_profiles) == {"legacy", bob["profile_id"]}
+
+
+def test_scheduled_backup_skips_snapshot_when_stop_set_during_maintenance(
+    database, monkeypatch
+):
+    profiles.initialize_auth()
+    profiles.create_first_admin("sched-owner", "sched-owner-cred-long-enough")
+    from afterword_engine.tenancy import profile_scope
+
+    with profile_scope("legacy"):
+        initialize(seed_demo=False)
+
+    monkeypatch.setattr(backups, "BACKUP_INITIAL_DELAY_SECONDS", 0)
+    monkeypatch.setattr(backups, "BACKUP_POLL_SECONDS", 0.05)
+
+    stop = asyncio.Event()
+    maintenance_runs: list[str] = []
+    snapshot_calls: list[str] = []
+
+    monkeypatch.setattr(backups, "auth_backup_is_due", lambda now=None: False)
+    monkeypatch.setattr(backups, "maintenance_is_due", lambda now=None: True)
+    monkeypatch.setattr(backups, "backup_is_due", lambda now=None: True)
+
+    def maintenance_sets_stop():
+        from afterword_engine.tenancy import current_profile_id
+
+        maintenance_runs.append(current_profile_id() or "legacy")
+        stop.set()
+        return {"pruned": 0}
+
+    def unexpected_create_backup(*args, **kwargs):
+        from afterword_engine.tenancy import current_profile_id
+
+        snapshot_calls.append(current_profile_id() or "legacy")
+        return {"id": "unexpected"}
+
+    monkeypatch.setattr(backups, "run_scheduled_maintenance", maintenance_sets_stop)
+    monkeypatch.setattr(backups, "create_backup", unexpected_create_backup)
+
+    asyncio.run(asyncio.wait_for(backups.backup_scheduler_loop(stop), timeout=2.0))
+
+    assert len(maintenance_runs) == 1
+    assert snapshot_calls == []
+
+    # Direct helper calls with stop already set also skip auth and profile snapshots.
+    auth_calls: list[int] = []
+    monkeypatch.setattr(backups, "auth_backup_is_due", lambda now=None: True)
+    monkeypatch.setattr(
+        backups, "create_auth_backup", lambda *a, **kw: auth_calls.append(1)
+    )
+    assert backups._run_scheduled_auth_backup(stop=stop) is None
+    assert backups._run_scheduled_profile_backup("legacy", stop=stop) is None
+    assert auth_calls == []
+    assert snapshot_calls == []
+
+
+def test_admin_accounts_and_auth_admin_cli_list_and_clear_restore_journals(
+    database, monkeypatch, capsys, caplog
+):
+    from afterword_engine import auth_admin, profiles
+    from afterword_engine.tenancy import profile_scope
+
+    profiles.initialize_auth()
+    owner = profiles.create_first_admin("owner-admin", "owner-admin-password-long")
+    active_reader = profiles.create_account(
+        "active-fenced", "active-fenced-password-long", "Active Fenced"
+    )
+    disabled_reader = profiles.create_account(
+        "disabled-fenced", "disabled-fenced-password-long", "Disabled Fenced"
+    )
+    healthy_admin = profiles.create_account(
+        "healthy-admin", "healthy-admin-password-long", "Healthy Admin", "admin"
+    )
+    profiles.set_account_status(disabled_reader["id"], "disabled")
+
+    for pid in ("legacy", active_reader["profile_id"], disabled_reader["profile_id"]):
+        with profile_scope(pid):
+            journal = backups._restore_journal_path()
+            journal.parent.mkdir(parents=True, exist_ok=True)
+            journal.write_text(
+                '{"safety_backup": "bookward-20260101T000000Z-deadbeef"}',
+                encoding="utf-8",
+            )
+            journal.chmod(0o600)
+
+    admin_session, _ = profiles.create_session(healthy_admin["id"])
+    client = TestClient(app, headers={"x-bookward-session": admin_session})
+
+    listing = client.get("/admin/accounts")
+    assert listing.status_code == 200
+    payload = listing.json()
+    by_profile = {item["profile_id"]: item for item in payload["accounts"]}
+    assert by_profile["legacy"]["has_restore_journal"] is True
+    assert by_profile[active_reader["profile_id"]]["has_restore_journal"] is True
+    assert by_profile[disabled_reader["profile_id"]]["has_restore_journal"] is True
+    assert by_profile[healthy_admin["profile_id"]]["has_restore_journal"] is False
+    assert {item["profile_id"] for item in payload["fenced_profiles"]} == {
+        "legacy",
+        active_reader["profile_id"],
+        disabled_reader["profile_id"],
+    }
+    assert payload["unattached_fenced_profiles"] == []
+
+    # Operator CLI lists fenced profiles across legacy, active, and disabled profiles.
+    capsys.readouterr()
+    auth_admin.main(["fenced"])
+    fenced_out = capsys.readouterr().out
+    assert "legacy\tstatus=active\taccount=owner-admin\tfenced" in fenced_out
+    assert (
+        f"{active_reader['profile_id']}\tstatus=active\taccount=active-fenced\tfenced"
+        in fenced_out
+    )
+    assert (
+        f"{disabled_reader['profile_id']}\tstatus=disabled\taccount=disabled-fenced\tfenced"
+        in fenced_out
+    )
+    assert healthy_admin["profile_id"] not in fenced_out
+
+    # Clearing without --confirm fails closed and warns that automatic rollback is skipped.
+    with pytest.raises(SystemExit) as missing_confirm:
+        auth_admin.main(["clear-journal", "legacy"])
+    assert missing_confirm.value.code == 2
+    err_out = capsys.readouterr().err
+    assert "skips automatic rollback" in err_out
+    assert backups.has_restore_journal("legacy") is True
+
+    # Unknown profile fails cleanly.
+    with pytest.raises(SystemExit) as missing_profile:
+        auth_admin.main(
+            ["clear-journal", "00000000000000000000000000000000", "--confirm"]
+        )
+    assert missing_profile.value.code == 2
+
+    # Explicit --confirm clears legacy and disabled profile journals and emits audit warnings.
+    caplog.clear()
+    auth_admin.main(["clear-journal", "legacy", "--confirm"])
+    clear_legacy_out = capsys.readouterr().out
+    assert "Cleared restore journal for profile legacy." in clear_legacy_out
+    assert "automatic rollback was skipped" in clear_legacy_out
+    assert backups.has_restore_journal("legacy") is False
+
+    auth_admin.main(["clear-journal", disabled_reader["profile_id"], "--confirm"])
+    clear_disabled_out = capsys.readouterr().out
+    assert (
+        f"Cleared restore journal for profile {disabled_reader['profile_id']}."
+        in clear_disabled_out
+    )
+    assert backups.has_restore_journal(disabled_reader["profile_id"]) is False
+
+    audit_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "afterword_engine.auth_admin" and record.levelname == "WARNING"
+    ]
+    assert len(audit_messages) == 2
+
+    # If the original owner account is deleted while legacy becomes unattached and fenced,
+    # /admin/accounts still surfaces legacy under unattached_fenced_profiles.
+    profiles.delete_account(owner["id"], actor_account_id=healthy_admin["id"])
+    with profile_scope("legacy"):
+        legacy_journal = backups._restore_journal_path()
+        legacy_journal.write_text(
+            '{"safety_backup": "bookward-20260101T000000Z-deadbeef"}',
+            encoding="utf-8",
+        )
+        legacy_journal.chmod(0o600)
+
+    after_delete_listing = client.get("/admin/accounts").json()
+    assert [
+        item["profile_id"] for item in after_delete_listing["unattached_fenced_profiles"]
+    ] == ["legacy"]
