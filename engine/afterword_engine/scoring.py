@@ -7,7 +7,7 @@ import numpy as np
 
 from .database import fenced_async, rows, transaction, connect
 from .embeddings import get_embedder, content_hash, vector_blob
-from .ranking import normalized_vector_matrix as _normalized_vectors, rank_candidates
+from .ranking import rank_candidates
 from .identity import ReadIdentityIndex
 from .subjects import normalize_subjects
 SCORING_BATCH_SIZE = 256
@@ -183,24 +183,6 @@ def _provider_vector_values(vectors):
         validated.append(array.tolist())
     return validated, dimensions
 
-
-def _max_cosine_similarities(vectors, references, default):
-    if not vectors:
-        return np.empty(0, dtype=np.float32)
-    if not references:
-        return np.full(len(vectors), default, dtype=np.float32)
-
-    normalized_vectors = _normalized_vectors(vectors)
-    normalized_references = _normalized_vectors(references)
-    best = np.empty(len(vectors), dtype=np.float32)
-    reference_transpose = normalized_references.T
-
-    for start in range(0, len(vectors), SCORING_BATCH_SIZE):
-        end = start + SCORING_BATCH_SIZE
-        similarities = normalized_vectors[start:end] @ reference_transpose
-        best[start:end] = similarities.max(axis=1)
-
-    return best
 
 @fenced_async
 async def score_all(backend=None, model=None, url=None, api_key=None, embedder=None):

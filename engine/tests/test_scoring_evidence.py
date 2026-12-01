@@ -984,9 +984,14 @@ def test_goodreads_shelf_delete_and_reset_purge_evidence_while_preserving_feedba
         ).fetchone()[0]
     with transaction() as con:
         con.execute(
-            "UPDATE recommendation_impressions SET visible_at=presented_at "
+            "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
             "WHERE run_id=? AND candidate_id=?",
-            (promoted_run_id, promoted_id),
+            (
+                "2026-11-30T12:00:00+00:00",
+                "2026-11-30T12:00:00+00:00",
+                promoted_run_id,
+                promoted_id,
+            ),
         )
     assert {item["id"] for item in promoted_served} >= {promoted_id}
 
