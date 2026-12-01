@@ -374,14 +374,14 @@ def _build_rerank_prompt_data(
             continue
         seen_read_keys.update(r_keys)
         rating = _safe_float(r.get("rating"))
-        if rating is None:
+        if rating is None or rating <= 0.0:
             continue
         rated_read_keys.update(r_keys)
         author = " ".join(str(r.get("author") or "").split())[:100].strip()
         entry = {"title": title, "author": author, "rating": rating}
         if rating >= 4.0 and len(liked) < cap_items:
             liked.append(entry)
-        elif rating <= 2.0 and len(disliked) < disliked_cap:
+        elif 0.0 < rating <= 2.0 and len(disliked) < disliked_cap:
             disliked.append(entry)
 
     active_decisions = _resolve_active_discovery_decisions(interaction_events)
@@ -401,13 +401,13 @@ def _build_rerank_prompt_data(
             continue
         if event_type == "read":
             rating = decision["value"]
-            if rating is not None and not (decision["keys"] & seen_read_keys):
+            if rating is not None and rating > 0.0 and not (decision["keys"] & seen_read_keys):
                 seen_read_keys.update(decision["keys"])
                 rated_read_keys.update(decision["keys"])
                 read_entry = {"title": title, "author": author, "rating": rating}
                 if rating >= 4.0 and len(liked) < cap_items:
                     liked.append(read_entry)
-                elif rating <= 2.0 and len(disliked) < disliked_cap:
+                elif 0.0 < rating <= 2.0 and len(disliked) < disliked_cap:
                     disliked.append(read_entry)
             continue
 
