@@ -2161,6 +2161,13 @@ describe("page actions", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
+    const discover = await load({
+      url: new URL("http://afterword.test/"),
+      locals: { user: null },
+    } as never);
+    expect(discover?.backupStatus).toBeNull();
+    expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/api/backups"))).toBe(false);
+
     const loaded = (await load({
       url: new URL("http://afterword.test/?view=settings"),
       locals: { user: null },
