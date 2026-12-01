@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import weakref
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +22,7 @@ from .covers import (
 )
 from .identity import ReadIdentityIndex, book_identity, book_identity_matches, normalize_key
 from .isbn import isbn_parts_from_amazon_url
-from .secrets import installation_key_path, unseal
+from .secrets import installation_key_path, seal, unseal
 from .tenancy import (
     ProfileDeletedError,
     active_restore_epoch_binding,
@@ -32,6 +33,7 @@ from .tenancy import (
     restore_epoch_latch_scope,
     restore_epoch_scope,
     restore_fence_bypassed,
+    unbind_restore_epoch,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -39,6 +41,20 @@ METADATA_PROVENANCE_MAX_BYTES = 8192
 SEEDED_DEFAULT_SOURCES_KEY = "seeded_default_source_urls"
 RESTORE_EPOCH_KEY = "restore_epoch"
 RESTORE_QUIESCENCE_TIMEOUT_SECONDS = 5.0
+SECRET_SETTING_KEYS: frozenset[str] = frozenset(
+    {
+        "association_google_books_api_key",
+        "association_librarything_api_key",
+        "digest_discord_webhook_url",
+        "digest_smtp_password",
+        "digest_smtp_username",
+        "embedding_api_key",
+        "goodreads_rss_url",
+        "librarr_api_key",
+        "llm_rerank_api_key",
+        "nyt_api_key",
+    }
+)
 
 
 class RestoreEpochError(RuntimeError):
@@ -3374,11 +3390,7 @@ def initialize(*, seed_demo: bool = True):
                 if key == "digest_app_url"
                 else default_value
             )
-            secret = 1 if key in {
-                "digest_discord_webhook_url",
-                "digest_smtp_username",
-                "digest_smtp_password",
-            } else 0
+            secret = 1 if key in SECRET_SETTING_KEYS else 0
             con.execute(
                 "INSERT OR IGNORE INTO settings(key,value,secret) VALUES(?,?,?)",
                 (key, value, secret),
@@ -3457,13 +3469,10 @@ def initialize(*, seed_demo: bool = True):
             seeded_urls.add(url)
             seeded_changed = True
         if seeded_changed:
-            con.execute(
-                "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
-                (
-                    SEEDED_DEFAULT_SOURCES_KEY,
-                    json.dumps(sorted(seeded_urls), separators=(",", ":")),
-                ),
+            upsert_setting(
+                SEEDED_DEFAULT_SOURCES_KEY,
+                json.dumps(sorted(seeded_urls), separators=(",", ":")),
+                connection=con,
             )
         seed = Path(__file__).with_name("seed.json")
         seed_items = json.loads(seed.read_text()) if seed_demo else []
@@ -3689,13 +3698,99 @@ def rows(query: str, params=()):
         return [dict(row) for row in con.execute(query, params).fetchall()]
 
 
-def private_setting(key: str, default: str = "") -> str:
+def private_setting(key: str, default: str = "", connection=None) -> str:
     """Read one setting, decrypting it when the database marks it secret."""
 
+    if connection is not None:
+        found = connection.execute(
+            "SELECT value,secret FROM settings WHERE key=?", (key,)
+        ).fetchone()
+        if not found:
+            return default
+        if isinstance(found, Mapping):
+            value, secret = found["value"], found["secret"]
+        else:
+            value, secret = found[0], found[1]
+        return unseal(value) if secret else value
     found = row("SELECT value,secret FROM settings WHERE key=?", (key,))
     if not found:
         return default
     return unseal(found["value"]) if found["secret"] else found["value"]
+
+
+def private_settings(connection=None) -> dict[str, str]:
+    """Read all settings, decrypting rows that the database marks secret."""
+
+    if connection is not None:
+        items = connection.execute("SELECT key,value,secret FROM settings").fetchall()
+        result: dict[str, str] = {}
+        for item in items:
+            if isinstance(item, Mapping):
+                key, value, secret = item["key"], item["value"], item["secret"]
+            else:
+                key, value, secret = item[0], item[1], item[2]
+            result[key] = unseal(value) if secret else value
+        return result
+    return {
+        item["key"]: unseal(item["value"]) if item["secret"] else item["value"]
+        for item in rows("SELECT key,value,secret FROM settings")
+    }
+
+
+def _upsert_settings_on_connection(
+    con,
+    values: Mapping[str, str],
+    *,
+    include_updated_at: bool = True,
+) -> None:
+    statement = (
+        "INSERT INTO settings(key,value,secret) VALUES(?,?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret,updated_at=CURRENT_TIMESTAMP"
+        if include_updated_at
+        else "INSERT INTO settings(key,value,secret) VALUES(?,?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret"
+    )
+    for key, value in values.items():
+        is_secret = key in SECRET_SETTING_KEYS
+        stored = seal(value) if is_secret and value else value
+        con.execute(statement, (key, stored, 1 if is_secret else 0))
+
+
+def upsert_setting(
+    key: str,
+    value: str,
+    connection=None,
+    *,
+    include_updated_at: bool = True,
+) -> None:
+    """Insert or update one setting, sealing non-empty values for secret keys."""
+
+    upsert_settings(
+        {key: value},
+        connection=connection,
+        include_updated_at=include_updated_at,
+    )
+
+
+def upsert_settings(
+    values: Mapping[str, str],
+    connection=None,
+    *,
+    include_updated_at: bool = True,
+) -> None:
+    """Insert or update multiple settings atomically, sealing secret keys."""
+
+    if not values:
+        return
+    if connection is not None:
+        _upsert_settings_on_connection(
+            connection, values, include_updated_at=include_updated_at
+        )
+        return
+    with transaction() as con:
+        _upsert_settings_on_connection(
+            con, values, include_updated_at=include_updated_at
+        )
 
 def row(query: str, params=()):
     with connect() as con:
@@ -3851,7 +3946,7 @@ def erase_profile_database(
 
 
 def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool]:
-    """Purge reading history, derived scores, and recommendation evidence while keeping backups."""
+    """Purge reading history, derived scores, and recommendation evidence while keeping Shortlists and backups."""
 
     from .decision_evidence import purge_recommendation_evidence
     from .llm_reranker import clear_llm_rerank_cache
@@ -3859,17 +3954,22 @@ def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool
     selected = profile_id if profile_id is not None else (current_profile_id() or "legacy")
     with profile_scope(selected):
         db_path = profile_database_path()
-        with database_lock(db_path):
+        lock = database_lock(db_path)
+        with (
+            unbind_restore_epoch(),
+            lock.quiesce() as deadline,
+            lock.exclusive(deadline),
+        ):
             with transaction() as con:
                 con.execute("PRAGMA secure_delete=ON")
                 purged = purge_recommendation_evidence(con, clear_all_evidence=True)
+                con.execute("DELETE FROM feedback")
                 reads_removed = con.execute("DELETE FROM reads").rowcount
                 con.execute("DELETE FROM read_metadata")
                 con.execute(
                     "DELETE FROM metadata_field_provenance WHERE entity_type='read'"
                 )
                 con.execute("DELETE FROM goodreads_shelf_items")
-                con.execute("DELETE FROM librarr_imports")
                 con.execute("DELETE FROM embeddings")
                 con.execute("DELETE FROM association_evidence")
                 con.execute("DELETE FROM association_runs")
@@ -3878,11 +3978,22 @@ def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool
                 con.execute("DELETE FROM digest_items")
                 con.execute("DELETE FROM notification_deliveries")
                 con.execute(
-                    "DELETE FROM settings WHERE key='goodreads_rss_last_scheduled_date'"
+                    "DELETE FROM settings "
+                    "WHERE key IN ('digest_last_period','goodreads_rss_url') "
+                    "OR key GLOB 'goodreads_rss_last_*'"
                 )
                 con.execute(
-                    "DELETE FROM jobs WHERE status='queued' "
-                    "AND kind IN ('score','read_work_identities','read_metadata','goodreads_rss')"
+                    "DELETE FROM jobs WHERE kind='goodreads_rss' "
+                    "OR (status IN ('queued','running') AND ("
+                    "kind IN ('score','rebuild_embeddings','read_work_identities','read_metadata','digest') "
+                    "OR kind LIKE 'digest:%' OR kind LIKE 'notification_retry:%' "
+                    "OR kind LIKE 'association:%'))"
+                )
+                con.execute(
+                    "UPDATE jobs SET status='queued', started_at=NULL, "
+                    "heartbeat_at=NULL, lease_token=NULL, "
+                    "attempts=CASE WHEN COALESCE(attempts, 0) > 0 THEN attempts - 1 ELSE 0 END "
+                    "WHERE status='running'"
                 )
                 candidates_reset = con.execute(
                     """UPDATE candidates
@@ -3890,6 +4001,7 @@ def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool
                         explanation='[]',
                         score_batch_id=NULL,
                         status=CASE
+                            WHEN status IN ('saved','imported') THEN status
                             WHEN EXISTS (
                                 SELECT 1 FROM candidate_quality q
                                 WHERE q.candidate_id=candidates.id
@@ -3902,6 +4014,14 @@ def reset_profile_history(profile_id: str | None = None) -> dict[str, int | bool
                 con.execute(
                     "UPDATE recommendation_evidence_budget SET used_bytes=0 WHERE id=1"
                 )
+                next_epoch = max(recorded_restore_epoch(db_path), read_restore_epoch(con)) + 1
+                con.execute(
+                    "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,"
+                    "updated_at=CURRENT_TIMESTAMP",
+                    (RESTORE_EPOCH_KEY, str(next_epoch)),
+                )
+            record_restore_epoch(next_epoch, db_path)
             _vacuum_and_checkpoint_unlocked(db_path)
             _restrict_database_files()
     clear_llm_rerank_cache(selected)

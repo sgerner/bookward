@@ -136,7 +136,8 @@ def get_embedder(backend=None, model=None, url=None, api_key=None):
     if backend == "ollama": return OllamaEmbedder(url or settings.embedding_url, model or "qwen3-embedding:0.6b")
     if backend == "openai-compatible":
         if not url: raise ValueError("OpenAI-compatible providers require an endpoint URL")
-        return OpenAICompatibleEmbedder(url, model, api_key or settings.embedding_api_key)
+        resolved_key = settings.embedding_api_key if api_key is None else api_key
+        return OpenAICompatibleEmbedder(url, model, resolved_key)
     raise ValueError(f"Unsupported embedding backend: {backend}")
 
 def cosine(left, right):

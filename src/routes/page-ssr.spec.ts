@@ -140,6 +140,86 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain('aria-label="Search shortlist"');
   });
 
+  it("renders Librarr disconnect and embedding key clear controls only when configured and restores Set up Librarr when disconnected", () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const disconnectedSettings = render(Page, {
+      props: {
+        data: createPageData() as never,
+        form: null,
+      },
+    }).body;
+    expect(disconnectedSettings).not.toContain("Disconnect Librarr");
+    expect(disconnectedSettings).not.toContain("Clear saved embedding API key");
+
+    const configuredData = createPageData();
+    configuredData.profile.librar_url = "http://librarr:5050";
+    configuredData.profile.librar_connected = 1;
+    configuredData.profile.librarr_url = "http://librarr:5050";
+    configuredData.profile.librarr_api_key_set = true;
+    configuredData.profile.embedding_api_key_set = true;
+
+    const connectedSettings = render(Page, {
+      props: {
+        data: configuredData as never,
+        form: null,
+      },
+    }).body;
+    expect(connectedSettings).toContain('formaction="?/disconnectLibrar"');
+    expect(connectedSettings).toContain("Disconnect Librarr");
+    expect(connectedSettings).toContain("Clear saved embedding API key");
+
+    mockPage.url = new URL("http://bookward.test/?view=saved");
+    const disconnectedShortlistData = createPageData();
+    disconnectedShortlistData.books = [
+      {
+        id: 11,
+        title: "Saved Book",
+        author: "Author One",
+        synopsis: "Synopsis",
+        cover_url: "",
+        source_url: "https://example.org/saved",
+        published_on: "2026-01-01",
+        published_kind: "published",
+        genres: ["Fiction"],
+        score: 88,
+        metadata_confidence: 0.9,
+        reason: "Reason",
+        status: "saved",
+        source_name: "Feed",
+        recommendation_run_id: "run-1",
+      },
+      {
+        id: 12,
+        title: "Imported Book",
+        author: "Author Two",
+        synopsis: "Synopsis",
+        cover_url: "",
+        source_url: "https://example.org/imported",
+        published_on: "2026-01-01",
+        published_kind: "published",
+        genres: ["Fiction"],
+        score: 91,
+        metadata_confidence: 0.9,
+        reason: "Reason",
+        status: "imported",
+        source_name: "Feed",
+        recommendation_run_id: "run-1",
+      },
+    ] as never;
+
+    const disconnectedShortlist = render(Page, {
+      props: {
+        data: disconnectedShortlistData as never,
+        form: null,
+      },
+    }).body;
+    expect(disconnectedShortlist).toContain("Set up Librarr");
+    expect(disconnectedShortlist).not.toContain("Find in Librarr");
+    expect(disconnectedShortlist).toContain("Imported Book");
+  });
+
   it("renders OPML import, export, profile guard, and skip reasons in ?view=sources", () => {
     mockPage.url = new URL("http://bookward.test/?view=sources");
     mockPage.shallow = null;

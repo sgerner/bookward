@@ -1291,6 +1291,21 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
+  disconnectLibrar: async () => {
+    try {
+      await engine("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          librarr_url: "",
+          librarr_api_key: "",
+          clear_librarr_api_key: true,
+        }),
+      });
+      return { message: "Librarr disconnected." };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
   importLibrar: async ({ request }) => {
     const data = await request.formData();
     const id = idSchema.safeParse(data.get("id"));
@@ -1320,6 +1335,7 @@ export const actions: Actions = {
     const model = z.string().trim().min(2).safeParse(data.get("model"));
     if (!backend.success || !model.success)
       return fail(400, { message: "Choose an embedding backend and model." });
+    const clearApiKey = data.get("clearApiKey") === "on";
     try {
       await engine("/api/settings", {
         method: "PUT",
@@ -1327,7 +1343,8 @@ export const actions: Actions = {
           embedding_backend: backend.data,
           embedding_model: model.data,
           embedding_url: String(data.get("url") || ""),
-          embedding_api_key: String(data.get("apiKey") || ""),
+          embedding_api_key: clearApiKey ? "" : String(data.get("apiKey") || ""),
+          ...(clearApiKey ? { clear_embedding_api_key: true } : {}),
         }),
       });
       return { message: "Embedding provider saved and checked." };

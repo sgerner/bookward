@@ -2916,6 +2916,72 @@ describe("page actions", () => {
     );
   });
 
+  it("disconnects Librarr by clearing URL and setting clear_librarr_api_key", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ saved: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "Engine unavailable" }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const disconnected = await actions.disconnectLibrar!({} as never);
+    expect(disconnected).toEqual({ message: "Librarr disconnected." });
+    expect(fetchMock.mock.calls[0][0]).toBe("http://127.0.0.1:8000/api/settings");
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      librarr_url: "",
+      librarr_api_key: "",
+      clear_librarr_api_key: true,
+    });
+
+    const failed = (await actions.disconnectLibrar!({} as never)) as {
+      status: number;
+      data: { message: string; error: true };
+    };
+    expect(failed.status).toBe(503);
+    expect(failed.data).toEqual({
+      message: "Bookward's recommendation engine is unavailable.",
+      error: true,
+    });
+  });
+
+  it("forwards clear_embedding_api_key when clearApiKey is checked in configureEmbeddings", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ saved: true, embedding: { ok: true, checked: true } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const body = new FormData();
+    body.set("backend", "openai-compatible");
+    body.set("model", "bge-m3");
+    body.set("url", "http://vllm:8000/v1");
+    body.set("apiKey", "ignored-when-clearing");
+    body.set("clearApiKey", "on");
+
+    const result = await actions.configureEmbeddings!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(result).toEqual({ message: "Embedding provider saved and checked." });
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      embedding_backend: "openai-compatible",
+      embedding_model: "bge-m3",
+      embedding_url: "http://vllm:8000/v1",
+      embedding_api_key: "",
+      clear_embedding_api_key: true,
+    });
+  });
+
   it("validates OPML file presence and 2 MB size cap before calling the engine", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);

@@ -1,6 +1,14 @@
+import asyncio
+
 import pytest
 
-from afterword_engine.embeddings import _ordered_openai_embeddings
+from afterword_engine import embeddings
+from afterword_engine.config import settings
+from afterword_engine.embeddings import (
+    OpenAICompatibleEmbedder,
+    _ordered_openai_embeddings,
+    get_embedder,
+)
 
 
 def test_openai_embeddings_are_restored_to_request_order():
@@ -33,3 +41,37 @@ def test_openai_embeddings_reject_ambiguous_or_malformed_responses(
 ):
     with pytest.raises(ValueError, match=message):
         _ordered_openai_embeddings(response, expected_count)
+
+
+def test_get_embedder_respects_cleared_api_key_over_env_default(monkeypatch):
+    monkeypatch.setattr(settings, "embedding_api_key", "k-env")
+
+    default_embedder = get_embedder(
+        "openai-compatible", "bge-m3", "http://vllm:8000", None
+    )
+    assert isinstance(default_embedder, OpenAICompatibleEmbedder)
+    assert default_embedder.key == "k-env"
+
+    cleared_embedder = get_embedder(
+        "openai-compatible", "bge-m3", "http://vllm:8000", ""
+    )
+    assert isinstance(cleared_embedder, OpenAICompatibleEmbedder)
+    assert cleared_embedder.key == ""
+
+
+def test_openai_compatible_embedder_omits_bearer_header_when_key_is_blank(monkeypatch):
+    captured_headers: list[dict] = []
+
+    async def fake_stream_json_async(_client, _method, _url, *, headers, **_kwargs):
+        captured_headers.append(dict(headers))
+        return None, {"data": [{"index": 0, "embedding": [0.5, 0.5]}]}
+
+    monkeypatch.setattr(embeddings, "stream_json_async", fake_stream_json_async)
+
+    keyless = OpenAICompatibleEmbedder("http://vllm:8000/v1", "bge-m3", "")
+    assert asyncio.run(keyless.embed(["hello"])) == [[0.5, 0.5]]
+    assert captured_headers[-1] == {}
+
+    authenticated = OpenAICompatibleEmbedder("http://vllm:8000/v1", "bge-m3", "k-tok")
+    assert asyncio.run(authenticated.embed(["hello"])) == [[0.5, 0.5]]
+    assert captured_headers[-1] == {"authorization": "Bearer k-tok"}

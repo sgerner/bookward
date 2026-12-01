@@ -104,11 +104,14 @@ read/history reset must also clear
 or recompute materialized candidate scores and explanation strings derived
 from the deleted reads before those candidates are served again; purging the
 archive alone does not remove those live derived values. The current app exposes profile history reset via `POST /auth/account/reset-history`
-(under **Account → Reset reading history**), which calls
+(under **Account → Reset reading history**), which quiesces active connections
+and advances `RESTORE_EPOCH_KEY` to fence concurrent workers, calls
 `purge_recommendation_evidence(connection, clear_all_evidence=True)`, deletes
-read/import/embedding/association history, and zeroes materialized candidate
-scores and explanations while preserving the profile's backup snapshots as
-restore points. It still has no per-candidate delete endpoint. Deleting an
+`feedback`, read/shelf/embedding/association history, and Goodreads RSS polling
+settings (`goodreads_rss_url` and `goodreads_rss_last_*`), zeroes materialized
+candidate scores and explanations while keeping `saved`/`imported` Shortlist
+candidates and `librarr_imports` records, queues a fresh `score` job, and
+preserves the profile's backup snapshots as restore points. It still has no per-candidate delete endpoint. Deleting an
 account via `DELETE /auth/account` or `DELETE /admin/accounts/{account_id}`
 removes the profile database, its decision evidence, and its per-profile backup
 snapshots, scrubs the erased account from retained `auth-registry/` snapshots,
