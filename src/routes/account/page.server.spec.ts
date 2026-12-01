@@ -371,6 +371,60 @@ describe('account page server', () => {
 			enrollConfirmed: true,
 			enrollError: false
 		});
+
+		engine
+			.mockResolvedValueOnce({
+				password_enabled: true,
+				has_local_username: true,
+				enrollment_verified: false,
+				oidc_identities: []
+			})
+			.mockResolvedValueOnce({ oidc_enabled: true });
+		const conflictLoaded = await load({
+			locals: {
+				user: {
+					id: 'local-1',
+					profile_id: 'local-profile',
+					username: 'reader',
+					has_local_username: true,
+					display_name: 'Reader',
+					role: 'user',
+					must_change_password: false
+				}
+			},
+			url: new URL('https://bookward.test/account?link_error=conflict&enroll_error=stale_auth')
+		} as never);
+		expect(conflictLoaded).toMatchObject({
+			linkError: 'conflict',
+			enrollError: 'stale_auth'
+		});
+
+		engine
+			.mockResolvedValueOnce({
+				password_enabled: true,
+				has_local_username: true,
+				enrollment_verified: false,
+				oidc_identities: []
+			})
+			.mockResolvedValueOnce({ oidc_enabled: true });
+		const fallbackLoaded = await load({
+			locals: {
+				user: {
+					id: 'local-1',
+					profile_id: 'local-profile',
+					username: 'reader',
+					has_local_username: true,
+					display_name: 'Reader',
+					role: 'user',
+					must_change_password: false
+				}
+			},
+			url: new URL('https://bookward.test/account?link_error=unexpected&enroll_error=unknown')
+		} as never);
+		expect(fallbackLoaded).toMatchObject({
+			linkError: '1',
+			enrollError: '1'
+		});
 	});
 
 	it('preserves legacy oidc:-prefixed local accounts when has_local_username is true', async () => {
@@ -499,19 +553,30 @@ describe('account page server', () => {
 		});
 		assertNoPasswordEcho(reservedUsername, enrolledCandidate);
 
-		engine.mockResolvedValueOnce({ session_token: 'enrolled-session', max_age: 86400 });
-		const enrolled = await actions.changePassword!({
-			request: new Request('https://bookward.test/account?/changePassword', {
-				method: 'POST',
-				headers: { 'content-type': 'application/x-www-form-urlencoded' },
-				body: new URLSearchParams({ username: 'chosen-reader', new_password: enrolledCandidate })
-			}),
-			cookies,
-			url: new URL('https://bookward.test/account?/changePassword'),
-			locals: ssoLocals
-		} as never);
+		let seenEnrollmentIp: string | undefined;
+		let seenEnrollmentSession: string | undefined;
+		engine.mockImplementationOnce(async () => {
+			seenEnrollmentIp = currentClientIp();
+			seenEnrollmentSession = currentSessionToken();
+			return { session_token: 'enrolled-session', max_age: 86400 };
+		});
+		const enrolled = await withSessionToken('sso-session-token', () =>
+			actions.changePassword!({
+				request: new Request('https://bookward.test/account?/changePassword', {
+					method: 'POST',
+					headers: { 'content-type': 'application/x-www-form-urlencoded' },
+					body: new URLSearchParams({ username: 'chosen-reader', new_password: enrolledCandidate })
+				}),
+				cookies,
+				url: new URL('https://bookward.test/account?/changePassword'),
+				locals: { ...ssoLocals, user: { ...ssoLocals.user } },
+				getClientAddress: () => '198.51.100.55'
+			} as never)
+		);
 
 		expect(enrolled).toEqual({ formId: 'changePassword', message: 'Password updated.' });
+		expect(seenEnrollmentIp).toBe('198.51.100.55');
+		expect(seenEnrollmentSession).toBe('sso-session-token');
 		expect(engine).toHaveBeenCalledWith(
 			'/auth/password/change',
 			expect.objectContaining({
@@ -523,6 +588,82 @@ describe('account page server', () => {
 				})
 			})
 		);
+
+		engine.mockRejectedValueOnce(new EngineError('Username is already taken.', 409));
+		const conflictResult = await actions.changePassword!({
+			request: new Request('https://bookward.test/account?/changePassword', {
+				method: 'POST',
+				headers: { 'content-type': 'application/x-www-form-urlencoded' },
+				body: new URLSearchParams({ username: 'chosen-reader', new_password: enrolledCandidate })
+			}),
+			cookies,
+			url: new URL('https://bookward.test/account?/changePassword'),
+			locals: ssoLocals
+		} as never);
+		expect(conflictResult).toMatchObject({
+			status: 409,
+			data: {
+				formId: 'changePassword',
+				error: true,
+				message: 'Username is already taken.',
+				fieldErrors: { username: 'Username is already taken.' },
+				values: { username: 'chosen-reader' }
+			}
+		});
+		assertNoPasswordEcho(conflictResult, enrolledCandidate);
+
+		const ssoLockoutHeaders = vi.fn();
+		engine.mockRejectedValueOnce(new EngineError('Too many failed attempts.', 429, 300));
+		const ssoLockoutResult = await actions.changePassword!({
+			request: new Request('https://bookward.test/account?/changePassword', {
+				method: 'POST',
+				headers: { 'content-type': 'application/x-www-form-urlencoded' },
+				body: new URLSearchParams({ username: 'chosen-reader', new_password: enrolledCandidate })
+			}),
+			cookies,
+			url: new URL('https://bookward.test/account?/changePassword'),
+			locals: ssoLocals,
+			setHeaders: ssoLockoutHeaders,
+			getClientAddress: () => '198.51.100.55'
+		} as never);
+		expect(ssoLockoutHeaders).toHaveBeenCalledWith({ 'retry-after': '300' });
+		expect(ssoLockoutResult).toMatchObject({
+			status: 429,
+			data: {
+				formId: 'changePassword',
+				error: true,
+				rateLimited: true,
+				retryAfterSeconds: 300,
+				fieldErrors: {},
+				values: { username: 'chosen-reader' },
+				message: expect.stringContaining('Wait 5 minutes')
+			}
+		});
+		assertNoPasswordEcho(ssoLockoutResult, enrolledCandidate);
+
+		engine.mockRejectedValueOnce(
+			new EngineError("Bookward's recommendation engine is unavailable.", 503)
+		);
+		const ssoOutageResult = await actions.changePassword!({
+			request: new Request('https://bookward.test/account?/changePassword', {
+				method: 'POST',
+				headers: { 'content-type': 'application/x-www-form-urlencoded' },
+				body: new URLSearchParams({ username: 'chosen-reader', new_password: enrolledCandidate })
+			}),
+			cookies,
+			url: new URL('https://bookward.test/account?/changePassword'),
+			locals: ssoLocals
+		} as never);
+		expect(ssoOutageResult).toMatchObject({
+			status: 503,
+			data: {
+				formId: 'changePassword',
+				error: true,
+				fieldErrors: {},
+				values: { username: 'chosen-reader' }
+			}
+		});
+		assertNoPasswordEcho(ssoOutageResult, enrolledCandidate);
 	});
 
 	it('requires typed RESET before calling the engine history reset endpoint', async () => {
@@ -544,10 +685,37 @@ describe('account page server', () => {
 		assertNoPasswordEcho(rejected, readerCandidate);
 		expect(engine).not.toHaveBeenCalled();
 
-		engine.mockResolvedValue({ reset: true, reads_removed: 4 });
-		const ok = await actions.resetHistory!({
-			request: makeRequest({ current_password: readerCandidate, confirm: 'RESET' })
+		const bothInvalid = await actions.resetHistory!({
+			request: makeRequest({ current_password: '', confirm: 'reset' })
 		} as never);
+		expect(bothInvalid).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'resetHistory',
+				error: true,
+				message: 'Type RESET to confirm resetting your reading history.',
+				fieldErrors: {
+					confirm: 'Type RESET to confirm resetting your reading history.',
+					current_password: 'Enter your current password.'
+				}
+			}
+		});
+
+		let seenResetIp: string | undefined;
+		let seenResetSession: string | undefined;
+		engine.mockImplementationOnce(async () => {
+			seenResetIp = currentClientIp();
+			seenResetSession = currentSessionToken();
+			return { reset: true, reads_removed: 4 };
+		});
+		const ok = await withSessionToken('reader-session', () =>
+			actions.resetHistory!({
+				request: makeRequest({ current_password: readerCandidate, confirm: 'RESET' }),
+				getClientAddress: () => '198.51.100.61'
+			} as never)
+		);
+		expect(seenResetIp).toBe('198.51.100.61');
+		expect(seenResetSession).toBe('reader-session');
 		expect(engine).toHaveBeenCalledWith(
 			'/auth/account/reset-history',
 			{
@@ -560,6 +728,28 @@ describe('account page server', () => {
 			formId: 'resetHistory',
 			message: 'Reading history and recommendation evidence were reset.'
 		});
+
+		const resetHeaders = vi.fn();
+		const lockoutCandidate = makeLongInput();
+		engine.mockRejectedValueOnce(new EngineError('Too many failed attempts.', 429, 600));
+		const resetLockout = await actions.resetHistory!({
+			request: makeRequest({ current_password: lockoutCandidate, confirm: 'RESET' }),
+			setHeaders: resetHeaders,
+			getClientAddress: () => '198.51.100.61'
+		} as never);
+		expect(resetHeaders).toHaveBeenCalledWith({ 'retry-after': '600' });
+		expect(resetLockout).toMatchObject({
+			status: 429,
+			data: {
+				formId: 'resetHistory',
+				error: true,
+				rateLimited: true,
+				retryAfterSeconds: 600,
+				fieldErrors: {},
+				message: expect.stringContaining('Wait 10 minutes')
+			}
+		});
+		assertNoPasswordEcho(resetLockout, lockoutCandidate);
 	});
 
 	it('requires typed DELETE, clears bookward_session with URL Secure flags, and redirects to /login?manual=1 on self-deletion', async () => {
@@ -568,6 +758,7 @@ describe('account page server', () => {
 		const readerCandidate = makeLongInput();
 		const ownerCandidate = makeLongInput();
 		const deferredCandidate = makeLongInput();
+		const lockoutCandidate = makeLongInput();
 		const missingConfirm = await actions.deleteAccount!({
 			request: makeRequest({ current_password: readerCandidate, confirm: 'NO' }),
 			cookies,
@@ -585,6 +776,49 @@ describe('account page server', () => {
 			}
 		});
 		assertNoPasswordEcho(missingConfirm, readerCandidate);
+		expect(cookies.delete).not.toHaveBeenCalled();
+
+		const bothInvalid = await actions.deleteAccount!({
+			request: makeRequest({ current_password: '', confirm: 'NO' }),
+			cookies,
+			url: httpsUrl
+		} as never);
+		expect(bothInvalid).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'deleteAccount',
+				error: true,
+				message: 'Type DELETE to confirm deleting your account.',
+				fieldErrors: {
+					confirm: 'Type DELETE to confirm deleting your account.',
+					current_password: 'Enter your current password.'
+				}
+			}
+		});
+		expect(cookies.delete).not.toHaveBeenCalled();
+
+		const deleteHeaders = vi.fn();
+		engine.mockRejectedValueOnce(new EngineError('Too many failed attempts.', 429, 540));
+		const deleteLockout = await actions.deleteAccount!({
+			request: makeRequest({ current_password: lockoutCandidate, confirm: 'DELETE' }),
+			cookies,
+			url: httpsUrl,
+			setHeaders: deleteHeaders,
+			getClientAddress: () => '198.51.100.77'
+		} as never);
+		expect(deleteHeaders).toHaveBeenCalledWith({ 'retry-after': '540' });
+		expect(deleteLockout).toMatchObject({
+			status: 429,
+			data: {
+				formId: 'deleteAccount',
+				error: true,
+				rateLimited: true,
+				retryAfterSeconds: 540,
+				fieldErrors: {},
+				message: expect.stringContaining('Wait 9 minutes')
+			}
+		});
+		assertNoPasswordEcho(deleteLockout, lockoutCandidate);
 		expect(cookies.delete).not.toHaveBeenCalled();
 
 		engine.mockRejectedValueOnce(
@@ -608,12 +842,9 @@ describe('account page server', () => {
 		expect(cookies.delete).not.toHaveBeenCalled();
 
 		engine.mockRejectedValueOnce(
-			new EngineError(
-				'Account access was revoked; remaining profile cleanup will finish automatically.',
-				503
-			)
+			new EngineError("Bookward's recommendation engine is unavailable.", 503, true)
 		);
-		const deferred = await actions.deleteAccount!({
+		const unavailable = await actions.deleteAccount!({
 			request: makeRequest({
 				current_password: deferredCandidate,
 				confirm: 'DELETE'
@@ -621,30 +852,67 @@ describe('account page server', () => {
 			cookies,
 			url: httpsUrl
 		} as never);
-		expect(deferred).toMatchObject({
+		expect(unavailable).toMatchObject({
 			status: 503,
 			data: {
 				formId: 'deleteAccount',
 				error: true,
-				message: 'Account access was revoked; remaining profile cleanup will finish automatically.',
+				message: "Bookward's recommendation engine is unavailable.",
 				fieldErrors: {}
 			}
 		});
-		assertNoPasswordEcho(deferred, deferredCandidate);
-		expect(cookies.delete).toHaveBeenCalledTimes(1);
-		cookies.delete.mockClear();
+		assertNoPasswordEcho(unavailable, deferredCandidate);
+		expect(cookies.delete).not.toHaveBeenCalled();
 
-		engine.mockResolvedValueOnce({ deleted: true });
+		engine.mockRejectedValueOnce(
+			new EngineError(
+				'Account access was revoked; remaining profile cleanup will finish automatically.',
+				503
+			)
+		);
 		await expect(
 			actions.deleteAccount!({
-				request: makeRequest({ current_password: readerCandidate, confirm: 'DELETE' }),
+				request: makeRequest({
+					current_password: deferredCandidate,
+					confirm: 'DELETE'
+				}),
 				cookies,
 				url: httpsUrl
 			} as never)
 		).rejects.toMatchObject({
 			status: 303,
-			location: '/login?manual=1'
+			location: '/login?manual=1&deleted=cleanup'
 		});
+		expect(cookies.delete).toHaveBeenCalledWith('bookward_session', {
+			httpOnly: true,
+			secure: true,
+			sameSite: 'lax',
+			path: '/'
+		});
+		cookies.delete.mockClear();
+
+		let seenDeleteIp: string | undefined;
+		let seenDeleteSession: string | undefined;
+		engine.mockImplementationOnce(async () => {
+			seenDeleteIp = currentClientIp();
+			seenDeleteSession = currentSessionToken();
+			return { deleted: true };
+		});
+		await expect(
+			withSessionToken('self-delete-session', () =>
+				actions.deleteAccount!({
+					request: makeRequest({ current_password: readerCandidate, confirm: 'DELETE' }),
+					cookies,
+					url: httpsUrl,
+					getClientAddress: () => '198.51.100.77'
+				} as never)
+			)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/login?manual=1&deleted=1'
+		});
+		expect(seenDeleteIp).toBe('198.51.100.77');
+		expect(seenDeleteSession).toBe('self-delete-session');
 		expect(engine).toHaveBeenLastCalledWith(
 			'/auth/account',
 			{
@@ -658,6 +926,166 @@ describe('account page server', () => {
 			secure: true,
 			sameSite: 'lax',
 			path: '/'
+		});
+	});
+
+	it('loads active sessions from /auth/sessions and redirects on 401', async () => {
+		const sampleSessions = [
+			{
+				session_id: 'sess_current_1',
+				client_label: 'Firefox on macOS',
+				auth_method: 'password',
+				ip_prefix: '198.51.100.0/24',
+				created_at: '2026-11-28T10:00:00+00:00',
+				last_seen_at: '2026-11-28T12:00:00+00:00',
+				expires_at: '2026-12-28T12:00:00+00:00',
+				is_current: true
+			},
+			{
+				session_id: 'sess_kobo_2',
+				client_label: 'Kobo e-reader',
+				auth_method: 'oidc',
+				ip_prefix: '',
+				created_at: '2026-11-27T08:00:00+00:00',
+				last_seen_at: '2026-11-28T09:15:00+00:00',
+				expires_at: '2026-12-28T09:15:00+00:00',
+				is_current: false
+			}
+		];
+		engine
+			.mockResolvedValueOnce({
+				password_enabled: true,
+				has_local_username: true,
+				enrollment_verified: false,
+				oidc_identities: []
+			})
+			.mockResolvedValueOnce({ oidc_enabled: true })
+			.mockResolvedValueOnce({ sessions: sampleSessions });
+
+		const loaded = await load({
+			locals: {
+				user: {
+					id: 'reader-1',
+					profile_id: 'reader-profile',
+					username: 'reader',
+					has_local_username: true,
+					display_name: 'Reader',
+					role: 'user',
+					must_change_password: false
+				}
+			},
+			url: new URL('https://bookward.test/account')
+		} as never);
+
+		expect(loaded).toMatchObject({
+			sessions: sampleSessions,
+			oidcEnabled: true
+		});
+		expect(engine).toHaveBeenCalledWith('/auth/sessions');
+
+		engine
+			.mockResolvedValueOnce({
+				password_enabled: true,
+				has_local_username: true,
+				oidc_identities: []
+			})
+			.mockResolvedValueOnce({ oidc_enabled: false })
+			.mockRejectedValueOnce(new EngineError('Authentication required', 401));
+
+		await expect(
+			load({
+				locals: {
+					user: {
+						id: 'reader-1',
+						profile_id: 'reader-profile',
+						username: 'reader',
+						has_local_username: true,
+						display_name: 'Reader',
+						role: 'user',
+						must_change_password: false
+					}
+				},
+				url: new URL('https://bookward.test/account')
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/login'
+		});
+	});
+
+	it('validates and dispatches revokeSession and revokeOtherSessions actions', async () => {
+		const invalidSession = await actions.revokeSession!({
+			request: new Request('https://bookward.test/account?/revokeSession', {
+				method: 'POST',
+				headers: { 'content-type': 'application/x-www-form-urlencoded' },
+				body: new URLSearchParams({ session_id: '../bad id!' })
+			})
+		} as never);
+		expect(invalidSession).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'revokeSession',
+				error: true,
+				message: 'Choose a valid active session.'
+			}
+		});
+		expect(engine).not.toHaveBeenCalled();
+
+		engine.mockResolvedValueOnce({ revoked: true, session_id: 'sess_other_9' });
+		const revokedOne = await actions.revokeSession!({
+			request: new Request('https://bookward.test/account?/revokeSession', {
+				method: 'POST',
+				headers: { 'content-type': 'application/x-www-form-urlencoded' },
+				body: new URLSearchParams({ session_id: 'sess_other_9' })
+			})
+		} as never);
+		expect(revokedOne).toEqual({
+			formId: 'revokeSession',
+			message: 'Session signed out.'
+		});
+		expect(engine).toHaveBeenLastCalledWith('/auth/sessions/sess_other_9', {
+			method: 'DELETE'
+		});
+
+		engine.mockRejectedValueOnce(
+			new EngineError('Use Sign out to end your current session', 400)
+		);
+		const currentRejected = await actions.revokeSession!({
+			request: new Request('https://bookward.test/account?/revokeSession', {
+				method: 'POST',
+				headers: { 'content-type': 'application/x-www-form-urlencoded' },
+				body: new URLSearchParams({ session_id: 'sess_current_1' })
+			})
+		} as never);
+		expect(currentRejected).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'revokeSession',
+				error: true,
+				message: 'Use Sign out to end your current session'
+			}
+		});
+
+		engine.mockResolvedValueOnce({ revoked_count: 2 });
+		const revokedOthers = await actions.revokeOtherSessions!({} as never);
+		expect(revokedOthers).toEqual({
+			formId: 'revokeOtherSessions',
+			message: 'Signed out 2 other sessions.'
+		});
+		expect(engine).toHaveBeenLastCalledWith('/auth/sessions/revoke-others', {
+			method: 'POST',
+			body: '{}'
+		});
+
+		engine.mockRejectedValueOnce(new EngineError('Service unavailable', 503));
+		const failedOthers = await actions.revokeOtherSessions!({} as never);
+		expect(failedOthers).toMatchObject({
+			status: 503,
+			data: {
+				formId: 'revokeOtherSessions',
+				error: true,
+				message: 'Service unavailable'
+			}
 		});
 	});
 });
