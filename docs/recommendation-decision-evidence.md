@@ -2,8 +2,9 @@
 
 Each recommendation run keeps a bounded copy of the inputs needed to replay the
 online personalization, impression-fatigue, optional LLM reranking, and
-discovery-slate stages deterministically without network calls. It stores the ordered
-base, personalized, and final pools (including `fatigue_penalty` when applied);
+discovery-slate stages deterministically without network calls. It stores the full
+candidate snapshot in the base pool and compact stage deltas for the ordered
+personalized and final pools (including `fatigue_penalty` when applied);
 the interaction events used by the learner (including `release_date` and
 `first_publication_year` for publication-era learning); unacted visible-day
 counts and active impression-fatigue parameters; safe LLM reranker configuration
@@ -27,7 +28,7 @@ against the stored score and book identity, and separately reports whether the
 candidate's serving-time embedding document still matches the original scorer
 input. A later description or genre edit can make inputs stale while the archived
 batch still reproduces the historical score. Archive loaders and replay helpers
-accept both legacy schema v1 and extended schema v2 snapshots. Scores without a
+accept legacy schema v1, extended schema v2 full-pool, and compact stage-delta snapshots. Scores without a
 valid complete batch link remain `unknown`, `incomplete`, or `partial`; a serving
 run is complete when its own online stages are replayable, regardless of older
 unlinked base scores. Runtime source hashes identify installed pipeline files
