@@ -302,7 +302,7 @@ describe('secondary route enhanced-form error guards', () => {
 	const chromeIt = chromeBinary ? it : it.skip;
 
 	chromeIt(
-		'keeps all 4 /account forms, all 5 /admin forms, and both /login forms mounted with typed input across 401, 403, 409, and 503 hook errors',
+		'keeps all 6 /account forms, all 5 /admin forms, and both /login forms mounted with typed input across 401, 403, 409, and 503 hook errors',
 		async () => {
 			const files = await buildFormGuardHarness();
 			const server = http.createServer((req, res) => {
@@ -378,11 +378,13 @@ describe('secondary route enhanced-form error guards', () => {
 					await new Promise((r) => setTimeout(r, 50));
 				}
 
-				// 1. /account: all 4 forms stay mounted, preserve typed input, keep <details> open, and show inline alerts on 401/403/409/503
+				// 1. /account: all 6 forms stay mounted, preserve typed input, keep <details> open, and show inline alerts on 401/403/409/503
 				const accountResult = await cdp.eval<{
 					formCount: number;
 					unmounted: boolean;
 					unlinkDetailsOpen: boolean;
+					revokeSessionDetailsOpen: boolean;
+					revokeOthersDetailsOpen: boolean;
 					typedSnapshot: Record<string, string>;
 					alertsSeen: string[];
 				}>(`(async () => {
@@ -395,6 +397,28 @@ describe('secondary route enhanced-form error guards', () => {
 								enrollment_verified: false,
 								oidc_identities: [{ id: 11, issuer: 'https://idp.example', email: 'alice@example.org', created_at: '' }]
 							},
+							sessions: [
+								{
+									session_id: 'sess_current',
+									client_label: 'Firefox on macOS',
+									auth_method: 'password',
+									ip_prefix: '198.51.100.0/24',
+									created_at: '2026-11-28T10:00:00+00:00',
+									last_seen_at: '2026-11-28T11:30:00+00:00',
+									expires_at: '2026-12-28T11:30:00+00:00',
+									is_current: true
+								},
+								{
+									session_id: 'sess_other_kobo',
+									client_label: 'Kobo e-reader',
+									auth_method: 'oidc',
+									ip_prefix: '',
+									created_at: '2026-11-25T09:00:00+00:00',
+									last_seen_at: '2026-11-27T20:15:00+00:00',
+									expires_at: '2026-12-27T20:15:00+00:00',
+									is_current: false
+								}
+							],
 							oidcEnabled: true,
 							enrollmentVerified: false,
 							forcePasswordChange: false,
@@ -414,11 +438,14 @@ describe('secondary route enhanced-form error guards', () => {
 					document.querySelector('#delete-account-current-password').value = 'Delete-Pass-123!';
 					document.querySelector('#delete-account-confirm').value = 'DELETE';
 					const unlinkDetails = document.querySelector('form[action="?/unlink"]').closest('details');
-					unlinkDetails.open = true;
+					const revokeSessionDetails = document.querySelector('form[action="?/revokeSession"]').closest('details');
+					const revokeOthersDetails = document.querySelector('form[action="?/revokeOtherSessions"]').closest('details');
 
 					const cases = [
 						['form[action="?/changePassword"]', 401, 'Authentication required. Sign in again to continue.'],
 						['form[action="?/unlink"]', 403, 'Request origin could not be verified'],
+						['form[action="?/revokeSession"]', 409, 'This page belongs to a different profile. Reload before continuing.'],
+						['form[action="?/revokeOtherSessions"]', 503, "Bookward's recommendation engine is unavailable."],
 						['form[action="?/resetHistory"]', 409, 'This page belongs to a different profile. Reload before continuing.'],
 						['form[action="?/deleteAccount"]', 503, "Bookward's recommendation engine is unavailable."]
 					];
@@ -437,6 +464,8 @@ describe('secondary route enhanced-form error guards', () => {
 						formCount: document.querySelectorAll('form').length,
 						unmounted: window.__unmountedByErrorUpdate,
 						unlinkDetailsOpen: unlinkDetails.open,
+						revokeSessionDetailsOpen: revokeSessionDetails.open,
+						revokeOthersDetailsOpen: revokeOthersDetails.open,
 						typedSnapshot: {
 							changeCurrent: document.querySelector('#account-current-password').value,
 							changeNew: document.querySelector('#account-new-password').value,
@@ -450,9 +479,11 @@ describe('secondary route enhanced-form error guards', () => {
 				})()`);
 
 				expect(accountResult).toEqual({
-					formCount: 4,
+					formCount: 6,
 					unmounted: false,
 					unlinkDetailsOpen: true,
+					revokeSessionDetailsOpen: true,
+					revokeOthersDetailsOpen: true,
 					typedSnapshot: {
 						changeCurrent: 'Current-Pass-123!',
 						changeNew: 'Updated-Pass-456!',
@@ -464,6 +495,8 @@ describe('secondary route enhanced-form error guards', () => {
 					alertsSeen: [
 						'Authentication required. Sign in again to continue.',
 						'Request origin could not be verified',
+						'This page belongs to a different profile. Reload before continuing.',
+						"Bookward's recommendation engine is unavailable.",
 						'This page belongs to a different profile. Reload before continuing.',
 						"Bookward's recommendation engine is unavailable."
 					]

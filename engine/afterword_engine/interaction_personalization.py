@@ -14,7 +14,7 @@ import sqlite3
 import unicodedata
 from collections import defaultdict
 from collections.abc import Iterable
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from typing import Any
 
 import numpy as np
@@ -135,6 +135,7 @@ def load_interaction_events(
             FROM feedback f
             JOIN candidates c ON c.id=f.candidate_id
             WHERE f.action IN ('save','reject','maybe_later','restore')
+              AND f.undone_at IS NULL
               AND NOT EXISTS (
                   SELECT 1 FROM recommendation_events e
                   WHERE e.event_key='feedback:' || f.id
@@ -289,7 +290,7 @@ def _parse_datetime(value: object) -> datetime | None:
                     return None
     else:
         return None
-    return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).astimezone(timezone.utc)
+    return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
 
 
 _ELIGIBLE_EVENT_TYPES = frozenset(
@@ -750,8 +751,8 @@ def personalize_recommendations(
     and stable sorting keeps the champion's order when scores tie.
     """
 
-    current_time = now or datetime.now(timezone.utc)
-    current_time = current_time.replace(tzinfo=current_time.tzinfo or timezone.utc).astimezone(timezone.utc)
+    current_time = now or datetime.now(UTC)
+    current_time = current_time.replace(tzinfo=current_time.tzinfo or UTC).astimezone(UTC)
     observations = _latest_observations(
         events,
         now=current_time,

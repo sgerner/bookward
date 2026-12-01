@@ -4,7 +4,7 @@ COPY pyproject.toml uv.lock ./
 RUN uv export --locked --offline --no-dev --format requirements.txt --no-annotate --no-header --no-emit-project -o requirements.txt \
     && uv export --locked --offline --only-group build --format requirements.txt --no-annotate --no-header -o build-requirements.txt
 
-FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b AS build
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS build
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY --from=export /app/build-requirements.txt ./
@@ -13,7 +13,7 @@ COPY pyproject.toml ./
 COPY afterword_engine ./afterword_engine
 RUN pip wheel --no-cache-dir --no-deps --no-build-isolation --no-index --wheel-dir /wheels .
 
-FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b AS runtime
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 AFTERWORD_DB=/data/afterword.db
 WORKDIR /app
 RUN apt-get update \
@@ -33,4 +33,4 @@ USER afterword
 VOLUME ["/data", "/backups"]
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"
-CMD ["uvicorn", "afterword_engine.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "afterword_engine.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "25"]

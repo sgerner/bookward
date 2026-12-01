@@ -163,6 +163,9 @@
 					<div>
 						<div class="flex flex-wrap items-center gap-2">
 							<h3 class="font-semibold">{headingLabel}</h3>
+							{#if account.has_restore_journal}
+								<span class="badge preset-tonal-warning">Restore fenced</span>
+							{/if}
 							{#if lockedCount > 0}
 								<span class="badge preset-tonal-warning">
 									Rate-limited ({lockedCount} {lockedCount === 1 ? 'source' : 'sources'} <span aria-hidden="true">·</span> {formatWaitDuration(account.lockout_retry_after_seconds)} left)
@@ -185,6 +188,7 @@
 								Unlock
 							</button>
 						</form>
+
 						{#if account.id !== data.current_user_id}
 							{@const confirmTarget = hasLocalUsername ? account.username : account.display_name.trim() || 'DELETE'}
 							<form method="POST" action="?/setStatus" use:enhance={enhanceForm}>
@@ -302,6 +306,19 @@
 						</div>
 					{/if}
 				{/if}
+			</article>
+		{/each}
+		{#each data.unattached_fenced_profiles ?? [] as profile}
+			<article class="rounded-2xl border border-warning-500/40 p-5">
+				<div>
+					<div class="flex flex-wrap items-center gap-2">
+						<h3 class="font-semibold">Profile {profile.profile_id}</h3>
+						<span class="badge preset-tonal-warning">Restore fenced</span>
+					</div>
+					<p class="text-sm text-surface-700-300">
+						Unattached profile <span aria-hidden="true">·</span> {profile.profile_status || 'disabled'}
+					</p>
+				</div>
 			</article>
 		{/each}
 	</section>
