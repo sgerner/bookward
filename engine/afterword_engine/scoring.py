@@ -7,7 +7,7 @@ import numpy as np
 
 from .database import fenced_async, rows, transaction, connect
 from .embeddings import get_embedder, content_hash, vector_blob
-from .ranking import normalized_vector_matrix as _normalized_vectors, rank_candidates
+from .ranking import rank_candidates
 from .identity import ReadIdentityIndex
 from .subjects import normalize_subjects
 SCORING_BATCH_SIZE = 256
@@ -184,24 +184,6 @@ def _provider_vector_values(vectors):
     return validated, dimensions
 
 
-def _max_cosine_similarities(vectors, references, default):
-    if not vectors:
-        return np.empty(0, dtype=np.float32)
-    if not references:
-        return np.full(len(vectors), default, dtype=np.float32)
-
-    normalized_vectors = _normalized_vectors(vectors)
-    normalized_references = _normalized_vectors(references)
-    best = np.empty(len(vectors), dtype=np.float32)
-    reference_transpose = normalized_references.T
-
-    for start in range(0, len(vectors), SCORING_BATCH_SIZE):
-        end = start + SCORING_BATCH_SIZE
-        similarities = normalized_vectors[start:end] @ reference_transpose
-        best[start:end] = similarities.max(axis=1)
-
-    return best
-
 @fenced_async
 async def score_all(backend=None, model=None, url=None, api_key=None, embedder=None):
     reads = rows("SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id")
@@ -212,7 +194,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     )
     from .ingestion import read_identity_rows_with_current_verified_work_ids
 
-    from .identity import book_row_identity_match_keys
+    from .identity import AsymmetricIdentityLookup
     from .learning import _candidate_quality_attribution_projection
 
     read_identity_history = read_identity_rows_with_current_verified_work_ids(
@@ -224,11 +206,9 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
             "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
             "FROM goodreads_shelf_items WHERE shelf='currently-reading'"
         ).fetchall()
-        initial_currently_reading_keys: set[tuple[str, ...]] = set()
-        for srow in currently_reading_rows:
-            initial_currently_reading_keys.update(
-                book_row_identity_match_keys(dict(srow))
-            )
+        initial_currently_reading_lookup = AsymmetricIdentityLookup.from_rows(
+            dict(srow) for srow in currently_reading_rows
+        )
         quality_projection = _candidate_quality_attribution_projection(con)
         recoverable_hidden = con.execute(
             f"""SELECT c.id, c.title, c.author, c.source_url, c.isbn13, c.isbn10,
@@ -261,10 +241,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         recover_ids = [
             int(row["id"])
             for row in recoverable_hidden
-            if not (
-                set(book_row_identity_match_keys(dict(row)))
-                & initial_currently_reading_keys
-            )
+            if not initial_currently_reading_lookup.matches(dict(row))
         ]
         for start in range(0, len(recover_ids), 500):
             chunk = recover_ids[start : start + 500]
@@ -348,16 +325,23 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         shelf_rows = con.execute(
             "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id FROM goodreads_shelf_items"
         ).fetchall()
-        to_read_keys: set[tuple[str, ...]] = set()
-        currently_reading_keys: set[tuple[str, ...]] = set()
+        currently_reading_rows_tx: list[dict] = []
+        to_read_rows_tx: list[dict] = []
         for srow in shelf_rows:
-            target = currently_reading_keys if srow["shelf"] == "currently-reading" else to_read_keys
-            target.update(book_row_identity_match_keys(dict(srow)))
+            target = (
+                currently_reading_rows_tx
+                if srow["shelf"] == "currently-reading"
+                else to_read_rows_tx
+            )
+            target.append(dict(srow))
+        currently_reading_lookup = AsymmetricIdentityLookup.from_rows(
+            currently_reading_rows_tx
+        )
+        to_read_lookup = AsymmetricIdentityLookup.from_rows(to_read_rows_tx)
         written = []
         to_read_written_ids: list[int] = []
         for candidate in ranked:
-            cand_keys = set(book_row_identity_match_keys(candidate))
-            if cand_keys & currently_reading_keys and candidate.get("status") in {"new", "recommended"}:
+            if currently_reading_lookup.matches(candidate) and candidate.get("status") in {"new", "recommended"}:
                 con.execute(
                     "UPDATE candidates SET status='hidden', score=0, explanation='[]', score_batch_id=NULL, "
                     "updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('new', 'recommended')",
@@ -365,7 +349,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                 )
                 continue
             base_score = float(candidate["score"])
-            on_to_read = bool(cand_keys & to_read_keys)
+            on_to_read = to_read_lookup.matches(candidate)
             if on_to_read:
                 candidate["score"] = round(min(100.0, base_score + 10.0), 1)
                 explanation = list(candidate.get("explanation") or [])
