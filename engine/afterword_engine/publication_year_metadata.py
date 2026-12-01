@@ -8,7 +8,7 @@ values out of the publication-era feature.
 from __future__ import annotations
 
 from collections.abc import Mapping, MutableMapping, Sequence
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 import hashlib
 import json
 import re
@@ -263,7 +263,7 @@ def _verified_candidate_year(
     if len(years) != 1:
         return None
     year = next(iter(years))
-    max_work_year = datetime.now(timezone.utc).date().year + 1
+    max_work_year = datetime.now(UTC).date().year + 1
     return year if year <= max_work_year else None
 
 
