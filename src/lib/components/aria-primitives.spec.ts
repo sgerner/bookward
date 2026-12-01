@@ -57,7 +57,7 @@ function getStaticAttr(el: AstElement, name: string): string | undefined {
 }
 
 describe('ChipToggle primitive', () => {
-	it('renders inactive and active aria-pressed states with matching Skeleton fill classes', () => {
+	it('renders inactive and active aria-pressed states with matching Skeleton fill classes and shared two-color focus ring', () => {
 		const inactive = render(ChipToggle, {
 			props: {
 				pressed: false,
@@ -69,7 +69,9 @@ describe('ChipToggle primitive', () => {
 		expect(inactive.body).toContain('aria-label="Science Fiction filter"');
 		expect(inactive.body).toContain('aria-pressed="false"');
 		expect(inactive.body).toContain('preset-tonal-secondary');
+		expect(inactive.body).toContain('focus-ring');
 		expect(inactive.body).not.toContain('preset-filled-secondary-500');
+		expect(inactive.body).not.toContain('focus-visible:outline-secondary-500');
 
 		const active = render(ChipToggle, {
 			props: {
@@ -80,10 +82,53 @@ describe('ChipToggle primitive', () => {
 		});
 		expect(active.body).toContain('aria-pressed="true"');
 		expect(active.body).toContain('preset-filled-secondary-500');
+		expect(active.body).toContain('focus-ring');
 		expect(active.body).not.toContain('preset-tonal-secondary');
+		expect(active.body).not.toContain('focus-visible:outline-secondary-500');
 
 		expect(nextChipPressed(false)).toBe(true);
 		expect(nextChipPressed(true)).toBe(false);
+	});
+
+	it('wires shared two-color .focus-ring and .focus-ring-inset classes without single-color 500 outlines on card controls', () => {
+		const coverTriggerSource = readFileSync(
+			fileURLToPath(new URL('./BookCoverTrigger.svelte', import.meta.url)),
+			'utf8',
+		);
+		const chipToggleSource = readFileSync(
+			fileURLToPath(new URL('./ChipToggle.svelte', import.meta.url)),
+			'utf8',
+		);
+		const pageSource = readFileSync(
+			fileURLToPath(new URL('../../routes/+page.svelte', import.meta.url)),
+			'utf8',
+		);
+
+		expect(coverTriggerSource).toContain('focus-ring-inset');
+		expect(chipToggleSource).toContain("focusClass = 'focus-ring'");
+
+		for (const [label, source] of [
+			['BookCoverTrigger.svelte', coverTriggerSource],
+			['ChipToggle.svelte', chipToggleSource],
+			['+page.svelte', pageSource],
+		] as const) {
+			expect(
+				source,
+				`${label} must not use single-color 500 focus outlines`,
+			).not.toMatch(/focus-visible:outline-(primary|secondary|tertiary|success|warning|error|surface)-500\b/);
+		}
+
+		const synopsisButtons = collectAstElements(parse(pageSource, { modern: true }).fragment).filter(
+			(el) =>
+				el.type === 'RegularElement' &&
+				el.name === 'button' &&
+				el.attributes.some(
+					(attr) => attr.type === 'Attribute' && attr.name === 'aria-controls',
+				) &&
+				pageSource.slice(el.start, el.end).includes('Read full summary'),
+		);
+		expect(synopsisButtons).toHaveLength(1);
+		expect(getStaticAttr(synopsisButtons[0], 'class')).toContain('focus-ring');
 	});
 });
 
@@ -379,6 +424,8 @@ describe('RadioGroup primitive', () => {
 				items: [1, 2, 3, 4, 5],
 				value: null,
 				labelledBy: 'mark-read-rating-label',
+				describedBy: 'rating-fractional-note',
+				busy: true,
 				columns: 1,
 				selectOnMove: true,
 				clearable: true,
@@ -387,11 +434,294 @@ describe('RadioGroup primitive', () => {
 		});
 
 		expect(unrated.body).toContain('aria-labelledby="mark-read-rating-label"');
+		expect(unrated.body).toContain('aria-describedby="rating-fractional-note"');
+		expect(unrated.body).toContain('aria-busy="true"');
 		expect(unrated.body.match(/aria-checked="true"/g)).toBeNull();
 		expect(unrated.body.match(/aria-checked="false"/g)).toHaveLength(5);
 		expect(unrated.body.match(/tabindex="0"/g)).toHaveLength(1);
 		expect(unrated.body.match(/tabindex="-1"/g)).toHaveLength(4);
 		expect(unrated.body).toContain('aria-checked="false" tabindex="0">1</button>');
+	});
+});
+
+describe('StarRating and ThemePicker real Svelte 5 client DOM & AXTree interactions', () => {
+	let session: CdpBrowserSession;
+
+	beforeAll(async () => {
+		const bundle = await compileSvelteClientBundle({
+			entryFile: 'src/lib/components/__virtual_radiogroup_entry.ts',
+			files: {
+				'src/lib/components/__virtual_RadioHost.svelte': `
+					<script lang="ts">
+						import StarRating from './StarRating.svelte';
+						import ThemePicker from './ThemePicker.svelte';
+
+						let fractionalRating = $state<number | null>(4.5);
+						let unratedRating = $state<number | null>(null);
+						let ratingBusy = $state(false);
+						let commitLog = $state<Array<number | null>>([]);
+					</script>
+
+					<button id="before-controls" type="button">Before</button>
+
+					<div id="fractional-host">
+						<StarRating
+							value={fractionalRating}
+							label="Rating for Piranesi"
+							busy={ratingBusy}
+							groupKey="history-10"
+							onchange={(next) => {
+								fractionalRating = next;
+								commitLog.push(next);
+							}}
+						/>
+					</div>
+
+					<div id="unrated-host">
+						<StarRating
+							value={unratedRating}
+							label="Rating for Station Eleven"
+							groupKey="history-11"
+							onchange={(next) => {
+								unratedRating = next;
+							}}
+						/>
+					</div>
+
+					<button id="toggle-busy" type="button" onclick={() => (ratingBusy = !ratingBusy)}>
+						Toggle busy
+					</button>
+					<button id="reset-45" type="button" onclick={() => (fractionalRating = 4.5)}>
+						Reset 4.5
+					</button>
+
+					<div id="picker-host">
+						<ThemePicker compact={false} />
+					</div>
+
+					<button id="after-controls" type="button">After</button>
+					<output id="commit-log">{String(fractionalRating)}|{commitLog.map((v) => String(v)).join(',')}</output>
+				`,
+				'src/lib/components/__virtual_radiogroup_entry.ts': `
+					import { flushSync, mount } from 'svelte';
+					import RadioHost from './__virtual_RadioHost.svelte';
+
+					mount(RadioHost, { target: document.getElementById('app')! });
+					(window as unknown as { __flush: typeof flushSync }).__flush = flushSync;
+				`,
+			},
+		});
+		session = await CdpBrowserSession.launch();
+		await session.loadBundle(bundle);
+	}, 30_000);
+
+	afterAll(async () => {
+		await session?.close();
+	});
+
+	it('exposes busy state and fractional description on role="radiogroup" in Chromium AXTree, saves whole integers on fractional reselect, and restores tabindex="0" on focusout across StarRating and ThemePicker', async () => {
+		// 1. Fractional 4.5 rating exposes checked star 5, description on radiogroup, and Clear rating
+		const initialGroupAx = await session.getAxSummary('#fractional-host [role="radiogroup"]');
+		expect(initialGroupAx.role).toBe('radiogroup');
+		expect(initialGroupAx.name).toBe('Rating for Piranesi');
+		expect(initialGroupAx.description).toContain('4.5');
+
+		const starFiveAx = await session.getAxSummary('[data-rating-star="history-10-5"]');
+		expect(starFiveAx.checked).toBe('true');
+
+		// 2. Busy state is exposed on role="radiogroup" in Accessibility.getFullAXTree
+		const readBusyFromFullAxTree = async () => {
+			const tree = (await session.send('Accessibility.getFullAXTree')) as {
+				nodes?: Array<{
+					role?: { value?: string };
+					name?: { value?: string };
+					properties?: Array<{ name?: string; value?: { value?: unknown } }>;
+				}>;
+			};
+			const node = (tree.nodes ?? []).find(
+				(entry) =>
+					entry.role?.value === 'radiogroup' && entry.name?.value === 'Rating for Piranesi',
+			);
+			return Boolean(node?.properties?.find((prop) => prop.name === 'busy')?.value?.value);
+		};
+
+		expect(await readBusyFromFullAxTree()).toBe(false);
+
+		await session.evaluate(`
+			(() => {
+				document.getElementById('toggle-busy').click();
+				window.__flush();
+			})()
+		`);
+		expect(await readBusyFromFullAxTree()).toBe(true);
+
+		await session.evaluate(`
+			(() => {
+				document.getElementById('toggle-busy').click();
+				window.__flush();
+			})()
+		`);
+		expect(await readBusyFromFullAxTree()).toBe(false);
+
+		// 3. Selecting star 5 on a 4.5 fractional rating commits whole integer 5 instead of clearing, and Backspace clears
+		const fractionalEdits = await session.evaluate<{
+			afterClickFive: string;
+			hasFractionalDescAfterFive: boolean;
+			afterClickFour: string;
+			afterBackspace: string;
+			hasClearAfterBackspace: boolean;
+		}>(`
+			(() => {
+				const star5 = document.querySelector('[data-rating-star="history-10-5"]');
+				star5.click();
+				window.__flush();
+				const afterClickFive = document.getElementById('commit-log').textContent ?? '';
+				const hasFractionalDescAfterFive = Boolean(
+					document.querySelector('#fractional-host [role="radiogroup"]')?.hasAttribute('aria-describedby'),
+				);
+
+				document.getElementById('reset-45').click();
+				window.__flush();
+				const star4 = document.querySelector('[data-rating-star="history-10-4"]');
+				star4.click();
+				window.__flush();
+				const afterClickFour = document.getElementById('commit-log').textContent ?? '';
+
+				document.getElementById('reset-45').click();
+				window.__flush();
+				const activeStar5 = document.querySelector('[data-rating-star="history-10-5"]');
+				activeStar5.focus();
+				activeStar5.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true }));
+				window.__flush();
+				const afterBackspace = document.getElementById('commit-log').textContent ?? '';
+				const hasClearAfterBackspace = Boolean(document.querySelector('[data-rating-clear="history-10"]'));
+
+				return {
+					afterClickFive,
+					hasFractionalDescAfterFive,
+					afterClickFour,
+					afterBackspace,
+					hasClearAfterBackspace,
+				};
+			})()
+		`);
+		expect(fractionalEdits).toEqual({
+			afterClickFive: '5|5',
+			hasFractionalDescAfterFive: false,
+			afterClickFour: '4|5,4',
+			afterBackspace: 'null|5,4,null',
+			hasClearAfterBackspace: false,
+		});
+
+		// 4. Arrow movement + focusout restores tabindex="0" across rated StarRating, unrated StarRating, and ThemePicker
+		const focusRecovery = await session.evaluate<{
+			ratedDuringArrow: string[];
+			ratedAfterFocusOut: string[];
+			unratedDuringArrow: string[];
+			unratedAfterFocusOut: string[];
+			modeCheckedIdx: number;
+			modeDuringArrow: number;
+			modeAfterFocusOut: number;
+			themeDuringArrow: number;
+			themeAfterFocusOut: number;
+			uncheckedZeroTabStops: number;
+		}>(`
+			(() => {
+				// Set Piranesi to whole 4 stars so star 4 (index 3) is checked
+				document.querySelector('[data-rating-star="history-10-4"]').click();
+				window.__flush();
+
+				const getTabIndices = (selector) =>
+					Array.from(document.querySelectorAll(selector)).map((el) => el.getAttribute('tabindex') ?? '');
+
+				// Rated StarRating: arrow from star 4 -> star 2, then focusout to Clear rating button
+				const star4 = document.querySelector('[data-rating-star="history-10-4"]');
+				star4.focus();
+				star4.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+				document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+				window.__flush();
+				const ratedDuringArrow = getTabIndices('#fractional-host [role="radio"]');
+
+				document.querySelector('[data-rating-clear="history-10"]').focus();
+				window.__flush();
+				const ratedAfterFocusOut = getTabIndices('#fractional-host [role="radio"]');
+
+				// Unrated StarRating: arrow from star 1 -> star 3, then focusout to toggle-busy
+				const unratedStar1 = document.querySelector('[data-rating-star="history-11-1"]');
+				unratedStar1.focus();
+				unratedStar1.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+				document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+				window.__flush();
+				const unratedDuringArrow = getTabIndices('#unrated-host [role="radio"]');
+
+				document.getElementById('toggle-busy').focus();
+				window.__flush();
+				const unratedAfterFocusOut = getTabIndices('#unrated-host [role="radio"]');
+
+				// Open ThemePicker and test Color mode + 24-palette Theme radiogroups
+				document.querySelector('#picker-host button[aria-label="Choose appearance"]').click();
+				window.__flush();
+
+				const pickerGroups = document.querySelectorAll('#picker-host [role="radiogroup"]');
+				const modeRadios = Array.from(pickerGroups[0].querySelectorAll('[role="radio"]'));
+				const themeRadios = Array.from(pickerGroups[1].querySelectorAll('[role="radio"]'));
+				const modeCheckedIdx = modeRadios.findIndex((el) => el.getAttribute('aria-checked') === 'true');
+				const checkedThemeIdx = themeRadios.findIndex((el) => el.getAttribute('aria-checked') === 'true');
+
+				modeRadios[modeCheckedIdx].focus();
+				modeRadios[modeCheckedIdx].dispatchEvent(
+					new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }),
+				);
+				window.__flush();
+				const modeDuringArrow = modeRadios.findIndex((el) => el.getAttribute('tabindex') === '0');
+
+				// Tabbing from Color mode into Theme radiogroup resets Color mode tabindex="0" to checked mode
+				themeRadios[checkedThemeIdx].focus();
+				window.__flush();
+				const modeAfterFocusOut = modeRadios.findIndex((el) => el.getAttribute('tabindex') === '0');
+
+				// Arrow down in 24-palette Theme grid, then focusout to Close button
+				themeRadios[checkedThemeIdx].dispatchEvent(
+					new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }),
+				);
+				window.__flush();
+				const themeDuringArrow = themeRadios.findIndex((el) => el.getAttribute('tabindex') === '0');
+
+				document.querySelector('#picker-host button[aria-label="Close appearance picker"]').focus();
+				window.__flush();
+				const themeAfterFocusOut = themeRadios.findIndex((el) => el.getAttribute('tabindex') === '0');
+
+				// Zero rated/selected radiogroups leave tabindex="0" on an unchecked radio
+				const uncheckedZeroTabStops = [pickerGroups[0], pickerGroups[1], document.querySelector('#fractional-host [role="radiogroup"]')].filter(
+					(group) => {
+						const zeroStop = group.querySelector('[role="radio"][tabindex="0"]');
+						return zeroStop?.getAttribute('aria-checked') !== 'true';
+					},
+				).length;
+
+				return {
+					ratedDuringArrow,
+					ratedAfterFocusOut,
+					unratedDuringArrow,
+					unratedAfterFocusOut,
+					modeCheckedIdx,
+					modeDuringArrow,
+					modeAfterFocusOut,
+					themeDuringArrow,
+					themeAfterFocusOut,
+					uncheckedZeroTabStops,
+				};
+			})()
+		`);
+
+		expect(focusRecovery.ratedDuringArrow).toEqual(['-1', '0', '-1', '-1', '-1']);
+		expect(focusRecovery.ratedAfterFocusOut).toEqual(['-1', '-1', '-1', '0', '-1']);
+		expect(focusRecovery.unratedDuringArrow).toEqual(['-1', '-1', '0', '-1', '-1']);
+		expect(focusRecovery.unratedAfterFocusOut).toEqual(['0', '-1', '-1', '-1', '-1']);
+		expect(focusRecovery.modeDuringArrow).not.toBe(focusRecovery.modeCheckedIdx);
+		expect(focusRecovery.modeAfterFocusOut).toBe(focusRecovery.modeCheckedIdx);
+		expect(focusRecovery.themeDuringArrow).not.toBe(focusRecovery.themeAfterFocusOut);
+		expect(focusRecovery.uncheckedZeroTabStops).toBe(0);
 	});
 });
 
@@ -502,5 +832,23 @@ describe('ThemePicker and +page.svelte ARIA wiring', () => {
 			);
 			expect(matchingDescription, `missing <p id="${id}-description">`).toBeDefined();
 		}
+
+		const ratingFilterSelect = pageElements.find(
+			(el) =>
+				el.type === 'Component' &&
+				el.name === 'LabeledSelect' &&
+				getStaticAttr(el, 'id') === 'reading-history-rating-filter',
+		);
+		expect(ratingFilterSelect).toBeDefined();
+		expect(getStaticAttr(ratingFilterSelect!, 'label')).toBe('Rating');
+		expect(getStaticAttr(ratingFilterSelect!, 'aria-label')).toBeUndefined();
+
+		const recentReadsHistoryButton = pageElements.find(
+			(el) =>
+				el.type === 'RegularElement' &&
+				el.name === 'button' &&
+				getStaticAttr(el, 'id') === 'recent-reads-view-history',
+		);
+		expect(recentReadsHistoryButton).toBeDefined();
 	});
 });

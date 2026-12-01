@@ -11,6 +11,11 @@ import type {
 } from "#lib/page-state.js";
 import type { PageServerData } from "../../../routes/$types.js";
 
+export type OptimisticContext = {
+  action: URL;
+  submitter: HTMLElement | null;
+};
+
 export type ReaderPageData = PageServerData;
 export type PageBook = ReaderPageData["books"][number];
 export type PageSource = ReaderPageData["sources"][number];
@@ -34,6 +39,7 @@ export type ActionDeltaPayload = {
 };
 
 export type ActionResponseData = {
+  message?: string;
   delta?: ActionDeltaPayload;
   reloadWorkspace?: boolean;
 };
@@ -59,6 +65,7 @@ export type FormState =
         url: string;
         count: number;
         rawCount: number;
+        untaggedCount?: number;
         includeGenres: string;
         excludeGenres: string;
       };
@@ -98,7 +105,10 @@ export type OptimisticChange = {
   rollback?: () => void;
 };
 
-export type OptimisticFactory = (formData: FormData) => OptimisticChange | void;
+export type OptimisticFactory = (
+  formData: FormData,
+  context?: OptimisticContext,
+) => OptimisticChange | void;
 
 export type SetPendingFn = (
   key: string,

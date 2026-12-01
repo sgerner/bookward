@@ -207,6 +207,21 @@
       },
     });
   }
+
+  function formatSourcePreviewSummary(
+    preview: NonNullable<NonNullable<FormState>["sourcePreview"]>,
+  ): string {
+    const untaggedCount = preview.untaggedCount ?? 0;
+    const hasInclude = preview.includeGenres.trim().length > 0;
+    if (hasInclude && untaggedCount > 0 && preview.rawCount > 0) {
+      return preview.count === 0
+        ? `Preview matched 0 of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"} directly; ${untaggedCount} untagged book${untaggedCount === 1 ? "" : "s"} will be verified in catalog audits.`
+        : `Preview matched ${preview.count} of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"} (${untaggedCount} untagged queued for catalog verification).`;
+    }
+    return preview.count === 0
+      ? `Preview matched 0 of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"}. Saving zero-match filters will keep existing candidates.`
+      : `Preview matched ${preview.count} of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"}.`;
+  }
 </script>
 
 <section class="mb-6 min-w-0 max-w-2xl">
@@ -273,9 +288,7 @@
     <div id="source-filter-panel" role="tabpanel" aria-labelledby={`source-tab-${sourceFilter}`} tabindex="0" class="min-w-0 divide-y divide-surface-200-800">
       <StatusRegion
         message={formState?.sourcePreview
-          ? formState.sourcePreview.count === 0
-            ? `Preview matched 0 of ${formState.sourcePreview.rawCount} book${formState.sourcePreview.rawCount === 1 ? "" : "s"}. Saving zero-match filters will keep existing candidates.`
-            : `Preview matched ${formState.sourcePreview.count} of ${formState.sourcePreview.rawCount} book${formState.sourcePreview.rawCount === 1 ? "" : "s"}.`
+          ? formatSourcePreviewSummary(formState.sourcePreview)
           : ""}
         immediate
         paused={activeView !== "sources"}
@@ -526,17 +539,13 @@
                               />
                             </label>
                             <p class="text-xs leading-5 text-surface-600-400">
-                              Separate genres with commas. An include filter requires a matching genre tag; untagged books remain eligible with exclusions alone.
+                              Separate genres with commas. Include filters verify untagged books in the background before recommending them; exclusions allow untagged books until catalog tags arrive.
                             </p>
                             {#if formState?.sourcePreview?.id === source.id}
                               <div
-                                class={`border-l-2 p-2.5 text-xs leading-5 ${formState.sourcePreview.count === 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+                                class={`border-l-2 p-2.5 text-xs leading-5 ${formState.sourcePreview.count === 0 && !(formState.sourcePreview.includeGenres.trim().length > 0 && (formState.sourcePreview.untaggedCount ?? 0) > 0) ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
                               >
-                                {#if formState.sourcePreview.count === 0}
-                                  Preview matched 0 of {formState.sourcePreview.rawCount} book{formState.sourcePreview.rawCount === 1 ? "" : "s"}. Saving zero-match filters will keep existing candidates.
-                                {:else}
-                                  Preview matched {formState.sourcePreview.count} of {formState.sourcePreview.rawCount} book{formState.sourcePreview.rawCount === 1 ? "" : "s"}.
-                                {/if}
+                                {formatSourcePreviewSummary(formState.sourcePreview)}
                               </div>
                             {/if}
                             {#if formState?.zeroMatchConfirm?.id === source.id}
@@ -756,7 +765,7 @@
             />
           </label>
           <p class="text-xs leading-5 text-surface-600-400">
-            Comma-separated. An include filter requires a matching genre tag; untagged books remain eligible with exclusions alone.
+            Comma-separated. Include filters verify untagged books in the background before recommending them; exclusions allow untagged books until catalog tags arrive.
           </p>
         </div>
       </details

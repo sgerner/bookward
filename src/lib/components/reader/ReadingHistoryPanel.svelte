@@ -577,6 +577,7 @@
   {#if readingHistoryState === "ready"}
     <div class="mb-5 grid gap-3 sm:grid-cols-3" role="group" aria-label="Filter and sort read books">
       <LabeledSelect
+        id="reading-history-rating-filter"
         class="block text-sm font-medium text-surface-800-200"
         selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
         label="Rating"

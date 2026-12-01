@@ -8,6 +8,7 @@
     Bell,
     BookOpen,
     Check,
+    Clock,
     Copy,
     Database,
     ExternalLink,
@@ -39,7 +40,7 @@
     type BackupStatus,
   } from "#lib/backup-status.js";
   import {
-    didCatalogAuditComplete,
+    createCatalogQualityPoller,
     EMPTY_CATALOG_QUALITY,
     normalizeCatalogQuality,
     shouldPollCatalogAudit,
@@ -100,6 +101,10 @@
     announceActionError,
     onHistoryItemRated,
     onCatalogAuditCompleted,
+    restoreFenced = false,
+    restoreFenceDetail = "",
+    backupRecoverySection = $bindable<HTMLElement | null>(null),
+    onRegisterCatalogPoller,
     motionDuration,
     motionDelay,
   }: {
@@ -125,6 +130,12 @@
     announceActionError: (message: string) => void;
     onHistoryItemRated?: (id: number, rating: number | null) => void;
     onCatalogAuditCompleted: () => Promise<void> | void;
+    restoreFenced?: boolean;
+    restoreFenceDetail?: string;
+    backupRecoverySection?: HTMLElement | null;
+    onRegisterCatalogPoller?: (
+      controls: { reset: () => void; abortInFlight: () => void } | null,
+    ) => void;
     motionDuration: (duration: number) => number;
     motionDelay: (index: number, step?: number) => number;
   } = $props();
@@ -165,6 +176,8 @@
     unsubscribeState();
     unsubscribeItem();
     unsubscribeScoreRefresh();
+    initialCatalogQualityAbortController?.abort();
+    catalogQualityPoller.stop();
   });
 
   const recentReads = $derived(
@@ -184,6 +197,24 @@
   const embeddingUrl = $derived(
     embeddingUrlOverride ?? profile.embedding_url,
   );
+
+  const DEFAULT_EMBEDDING_MODELS: Record<string, string> = {
+    local: "hashing-768",
+    fastembed: "BAAI/bge-small-en-v1.5",
+    ollama: "qwen3-embedding:0.6b",
+    "openai-compatible": "",
+  };
+
+  function handleEmbeddingBackendChange(event: Event) {
+    const nextBackend = (event.currentTarget as HTMLSelectElement).value;
+    if (nextBackend === profile.embedding_backend) {
+      embeddingBackendOverride = null;
+      embeddingModelOverride = null;
+      return;
+    }
+    embeddingBackendOverride = nextBackend;
+    embeddingModelOverride = DEFAULT_EMBEDDING_MODELS[nextBackend] ?? "";
+  }
 
   let llmCatalogProviders = $state<LlmCatalogProvider[]>([]);
   let llmCatalogLoaded = $state(false);
@@ -308,10 +339,15 @@
     return () => controller.abort();
   });
 
+  let catalogQualityPollStopped = $state(false);
+  let initialCatalogQualityAbortController: AbortController | null = null;
+
   $effect(() => {
-    if (activeView !== "settings" || data.catalogQuality) return;
+    if (activeView !== "settings" || data.catalogQuality || restoreFenced) return;
+    const headers = profileHeaders;
     const controller = new AbortController();
-    void fetch("/api/candidates/quality", { headers: profileHeaders, signal: controller.signal })
+    initialCatalogQualityAbortController = controller;
+    void fetch("/api/candidates/quality", { headers, signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) return;
         const quality = normalizeCatalogQuality(await response.json());
@@ -319,11 +355,22 @@
       })
       .catch(() => {
         // Settings remains usable if catalog status is temporarily unavailable.
+      })
+      .finally(() => {
+        if (initialCatalogQualityAbortController === controller) {
+          initialCatalogQualityAbortController = null;
+        }
       });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      if (initialCatalogQualityAbortController === controller) {
+        initialCatalogQualityAbortController = null;
+      }
+    };
   });
 
   const catalogAudit = $derived(catalogQuality.audit);
+  const isCatalogAuditActive = $derived(catalogAudit.active);
   const catalogStatusCounts = $derived.by(() => {
     const counts: Record<string, number> = {};
     for (const item of catalogQuality.statuses) {
@@ -352,43 +399,45 @@
             : "Catalog audit up to date.",
   );
 
+  const catalogQualityPoller = createCatalogQualityPoller({
+    getProfileHeaders: () => profileHeaders,
+    onUpdate: (next) => {
+      catalogQuality = next;
+    },
+    onResetOverride: () => {
+      catalogQualityPollStopped = false;
+    },
+    onStop: () => {
+      catalogQualityPollStopped = true;
+    },
+    onInvalidate: async () => {
+      await onCatalogAuditCompleted();
+    },
+  });
+
+  $effect(() => {
+    onRegisterCatalogPoller?.({
+      reset: () => catalogQualityPoller.reset(),
+      abortInFlight: () => {
+        initialCatalogQualityAbortController?.abort();
+        catalogQualityPoller.abortInFlight();
+      },
+    });
+    return () => {
+      onRegisterCatalogPoller?.(null);
+    };
+  });
+
   $effect(() => {
     if (typeof window === "undefined") return;
-    if (!shouldPollCatalogAudit(activeView, catalogAudit)) return;
-    const expectedProfileId = data.user?.profile_id ?? "";
-    let cancelled = false;
-    let pollInFlight = false;
-    const controller = new AbortController();
-    const timer = window.setInterval(async () => {
-      if (cancelled || pollInFlight) return;
-      pollInFlight = true;
-      try {
-        const response = await fetch("/api/candidates/quality", {
-          headers: { "x-bookward-profile": expectedProfileId },
-          signal: controller.signal,
-        });
-        if (!response.ok || cancelled) return;
-        const payload = await response.json().catch(() => null);
-        if (cancelled || (data.user?.profile_id ?? "") !== expectedProfileId) {
-          return;
-        }
-        const nextQuality = normalizeCatalogQuality(payload);
-        const completed = didCatalogAuditComplete(true, nextQuality.audit);
-        catalogQuality = nextQuality;
-        if (completed) {
-          await onCatalogAuditCompleted();
-        }
-      } catch {
-        // Ignore transient poll errors; the next interval tick or manual retry can recover.
-      } finally {
-        pollInFlight = false;
-      }
-    }, 4000);
-    return () => {
-      cancelled = true;
-      controller.abort();
-      window.clearInterval(timer);
-    };
+    if (
+      restoreFenced ||
+      !shouldPollCatalogAudit(activeView, { active: isCatalogAuditActive }) ||
+      catalogQualityPollStopped
+    ) {
+      return;
+    }
+    return catalogQualityPoller.start();
   });
 
   let revokedApiTokenIds = $state(new Set<number>());
@@ -671,13 +720,21 @@
   </h1>
 </section>
 <section class="grid min-w-0 gap-5 lg:grid-cols-2">
-  <section class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2">
+  <section
+    id="backup-recovery"
+    bind:this={backupRecoverySection}
+    tabindex="-1"
+    class={`card preset-tonal-surface p-5 sm:p-6 lg:col-span-2 ${restoreFenced ? "border border-warning-500/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-warning-500" : ""}`}
+  >
     {#if backupStatus}
     <div class="mb-5 flex items-start gap-3">
       <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"><Database size={19} /></span>
       <div class="min-w-0 flex-1">
         <div class="flex flex-wrap items-center gap-3">
           <h2 class="text-lg font-semibold text-surface-950-50">Backup &amp; recovery</h2>
+          {#if restoreFenced}
+            <span class="badge preset-tonal-warning">Recovery mode</span>
+          {/if}
           <span class={`badge ${backupStatus.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
             {backupStatus.enabled ? `Every ${backupStatus.interval_hours} hours` : "Scheduled backups off"}
           </span>
@@ -689,12 +746,22 @@
       </div>
     </div>
 
+    {#if restoreFenced && restoreFenceDetail}
+      <div class="mb-4 flex items-start gap-3 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm" role="alert">
+        <TriangleAlert size={18} class="mt-0.5 shrink-0" />
+        <div class="min-w-0 flex-1">
+          <p class="font-semibold">Database recovery mode</p>
+          <p class="mt-1 leading-6">{restoreFenceDetail}</p>
+        </div>
+      </div>
+    {/if}
+
     <StatusRegion
       message={backupStatus.last_error ?? ""}
       immediate
       paused={activeView !== "settings"}
     />
-    {#if backupStatus.last_error}
+    {#if backupStatus.last_error && (!restoreFenced || backupStatus.last_error !== restoreFenceDetail)}
       <p class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm">{backupStatus.last_error}</p>
     {/if}
 
@@ -766,7 +833,7 @@
         <form method="POST" action="?/setEvidenceRotation" use:enhance={setPending("toggle-evidence-rotation")}>
           <ProfileField profileId={data.user?.profile_id} />
           <input type="hidden" name="enabled" value={backupStatus.evidence_rotation_enabled ? "0" : "1"} />
-          <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={isPending("toggle-evidence-rotation")} aria-busy={isPending("toggle-evidence-rotation")}>
+          <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={restoreFenced || isPending("toggle-evidence-rotation")} aria-busy={isPending("toggle-evidence-rotation")}>
             {backupStatus.evidence_rotation_enabled ? "Pause evidence rotation" : "Enable evidence rotation"}
           </button>
         </form>
@@ -787,14 +854,14 @@
         <div class="grid min-w-0 gap-2">
           <form method="POST" action="?/compactStorage" use:enhance={setPending("compact-storage")}>
             <ProfileField profileId={data.user?.profile_id} />
-            <button class="btn btn-reflow min-h-11 w-full preset-tonal-primary" type="submit" disabled={isPending("compact-storage")} aria-busy={isPending("compact-storage")}>
+            <button class="btn btn-reflow min-h-11 w-full preset-tonal-primary" type="submit" disabled={restoreFenced || isPending("compact-storage")} aria-busy={isPending("compact-storage")}>
               <RefreshCw size={16} class={isPending("compact-storage") ? "animate-spin" : ""} /> Compact storage
             </button>
           </form>
           <form method="POST" action="?/setStorageRetention" use:enhance={setPending("toggle-retention")}>
             <ProfileField profileId={data.user?.profile_id} />
             <input type="hidden" name="enabled" value={backupStatus.retention_enabled ? "0" : "1"} />
-            <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={isPending("toggle-retention")} aria-busy={isPending("toggle-retention")}>
+            <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={restoreFenced || isPending("toggle-retention")} aria-busy={isPending("toggle-retention")}>
               {backupStatus.retention_enabled ? "Pause automatic retention" : "Enable automatic retention"}
             </button>
           </form>
@@ -806,7 +873,7 @@
       <div class="min-w-0">
         <form method="POST" action="?/createBackup" use:enhance={setPending("create-backup")}>
           <ProfileField profileId={data.user?.profile_id} />
-          <button class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500" type="submit" disabled={isPending("create-backup")} aria-busy={isPending("create-backup")}>
+          <button class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500" type="submit" disabled={restoreFenced || isPending("create-backup")} aria-busy={isPending("create-backup")}>
             {#if isPending("create-backup")}<RefreshCw size={16} class="animate-spin" />{:else}<Check size={16} />{/if} Create backup now
           </button>
         </form>
@@ -826,7 +893,7 @@
 
       <div class="min-w-0 border border-surface-300-700/50 p-4">
         <h3 class="font-semibold text-surface-950-50">Restore a backup</h3>
-        <p class="mt-1 text-sm leading-6 text-surface-700-300">Restoring replaces the current database. Bookward first creates a safety backup of the current state.</p>
+        <p class="mt-1 text-sm leading-6 text-surface-700-300">{restoreFenced ? "Choose a valid snapshot below to replace the interrupted database and restore full library access." : "Restoring replaces the current database. Bookward first creates a safety backup of the current state."}</p>
         {#if backupStatus.backups.length}
           <form class="mt-4 space-y-3" method="POST" action="?/restoreBackup" use:enhance={setPending("restore-backup")}>
             <ProfileField profileId={data.user?.profile_id} />
@@ -840,6 +907,8 @@
               {#if isPending("restore-backup")}<RefreshCw size={16} class="animate-spin" />{:else}<RefreshCw size={16} />{/if} Restore selected backup
             </button>
           </form>
+        {:else if restoreFenced}
+          <p class="mt-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">No valid backup snapshots are available after the interrupted restore. Ask the host operator to clear the restore journal using the recovery CLI.</p>
         {:else}
           <p class="mt-4 text-sm text-surface-600-400">Create a backup before using restore.</p>
         {/if}
@@ -851,6 +920,12 @@
       <p class="mt-2 text-sm text-surface-700-300">Loading backup status…</p>
     {/if}
   </section>
+  <div
+    class={`grid min-w-0 gap-5 lg:col-span-2 lg:grid-cols-2 ${restoreFenced ? "pointer-events-none opacity-50 select-none" : ""}`}
+    inert={restoreFenced || undefined}
+    aria-disabled={restoreFenced ? "true" : undefined}
+    data-recovery-locked={restoreFenced ? "true" : undefined}
+  >
   <form
     in:fly={{
       y: 12,
@@ -925,12 +1000,14 @@
     {/if}
   </form>
   <form
+    id="csv-import-settings"
+    tabindex="-1"
     in:fly={{
       y: 12,
       duration: motionDuration(300),
       delay: motionDelay(1),
     }}
-    class="card preset-tonal-surface p-5 sm:p-6"
+    class="card scroll-mt-4 preset-tonal-surface p-5 sm:p-6"
     method="POST"
     action="?/importCsv"
     enctype="multipart/form-data"
@@ -1058,6 +1135,15 @@
           class="animate-spin"
         />{:else}<Library size={16} />{/if} Save Librarr connection</button
     >
+    {#if librarrConnected}
+      <button
+        class="btn btn-reflow mt-2 min-h-10 w-full preset-tonal-surface"
+        type="submit"
+        formaction="?/disconnectLibrar"
+        formnovalidate
+        disabled={isPending("librarr")}
+      >Disconnect Librarr</button>
+    {/if}
   </form>
   <section
     in:fly={{
@@ -1092,7 +1178,10 @@
     >
       <ProfileField profileId={data.user?.profile_id} />
       <label class="block text-sm font-medium text-surface-800-200"
-        >Provider<select class="select mt-2" name="backend"
+        >Provider<select
+          class="select mt-2"
+          name="backend"
+          onchange={handleEmbeddingBackendChange}
           ><option
             value="local"
             selected={embeddingBackend === "local"}
@@ -1116,6 +1205,10 @@
           class="input mt-2"
           name="model"
           value={embeddingModel}
+          oninput={(event) =>
+            (embeddingModelOverride = (
+              event.currentTarget as HTMLInputElement
+            ).value)}
           placeholder="qwen3-embedding:0.6b"
           required
         /></label
@@ -1133,10 +1226,16 @@
           name="apiKey"
           type="password"
           placeholder={profile.embedding_api_key_set
-            ? "Already configured"
+            ? "Already configured · leave blank to keep"
             : "Optional"}
         /></label
-      ><button
+      >{#if profile.embedding_api_key_set}
+        <label
+          class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"
+          ><input class="checkbox size-6 shrink-0" type="checkbox" name="clearApiKey" />
+          Clear saved embedding API key</label
+        >
+      {/if}<button
         class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
         type="submit"
         disabled={isPending("embeddings")}
@@ -1918,7 +2017,7 @@
     {#if digestSettings.last_delivery}
       {@const delivery = digestSettings.last_delivery}
       <div class={`mt-4 flex flex-wrap items-center gap-3 border-l-2 p-3 text-sm ${delivery.status === "failed" ? "border-error-500 preset-tonal-error" : delivery.status === "sent" ? "border-success-500 preset-tonal-success" : "border-secondary-500 preset-tonal-secondary"}`}>
-        {#if delivery.status === "sent"}<Check size={16} class="shrink-0" />{:else if delivery.status === "failed"}<TriangleAlert size={16} class="shrink-0" />{:else}<RefreshCw size={16} class="shrink-0 animate-spin" />{/if}
+        {#if delivery.status === "sent"}<Check size={16} class="shrink-0" />{:else if delivery.status === "failed"}<TriangleAlert size={16} class="shrink-0" />{:else}<Clock size={16} class="shrink-0" aria-hidden="true" />{/if}
         <span class="min-w-0 flex-1">Last {delivery.channel} delivery: <strong>{delivery.status}</strong>{#if delivery.sent_at} · {formatDeliveryDate(delivery.sent_at)}{:else if delivery.updated_at} · {formatDeliveryDate(delivery.updated_at)}{/if}{#if delivery.error}<span class="mt-1 block text-xs">{delivery.error}</span>{/if}</span>
         {#if delivery.status === "failed"}<form method="POST" action="?/retryDigest" use:enhance={setPending("digest-retry")}>
           <ProfileField profileId={data.user?.profile_id} /><input type="hidden" name="id" value={delivery.id} /><button class="btn btn-sm min-h-9 preset-tonal-secondary" type="submit" disabled={isPending("digest-retry")} aria-busy={isPending("digest-retry")}><RefreshCw size={14} /> Retry</button></form>{/if}
@@ -1939,7 +2038,7 @@
         ><BookOpen size={19} /></span
       >
       <h2 class="text-reflow flex-1 text-lg font-semibold text-surface-950-50">Recent reads</h2>
-      <button type="button" class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary" onclick={() => go("decisions", "read")}>View full history <ArrowRight size={14} /></button>
+      <button id="recent-reads-view-history" type="button" class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary" onclick={() => go("decisions", "read")}>View full history <ArrowRight size={14} /></button>
     </div>
     {#if recentReads.length}<div
         class="grid min-w-0 gap-2 sm:grid-cols-2 lg:grid-cols-3"
@@ -1986,4 +2085,5 @@
         recommendations.
       </p>{/if}
   </section>
+  </div>
 </section>

@@ -28,6 +28,7 @@
     Settings2,
     Sparkles,
     ThumbsDown,
+    Upload,
     X,
   } from "@lucide/svelte";
   import BookCoverTrigger from "#lib/components/BookCoverTrigger.svelte";
@@ -67,7 +68,13 @@
   import {
     formatRecommendationStatus,
     formatUndoBannerStatus,
+    type EmptyDiscoverState,
   } from "#lib/live-status.js";
+  import {
+    motionDelay,
+    motionDuration,
+    motionScrollBehavior,
+  } from "#lib/motion.js";
   import { createTelemetryClient } from "#lib/telemetry.js";
   import {
     appendPagedBooks,
@@ -92,6 +99,7 @@
     FormState,
     MediaType,
     OptimisticChange,
+    OptimisticContext,
     OptimisticFactory,
     PageBackupStatus,
     PageHistoryItem,
@@ -114,6 +122,10 @@
 
   let { data, form } = $props();
   type PageBook = (typeof data.books)[number];
+  const restoreFenced = $derived(Boolean(data.restoreFenced));
+  const restoreFenceDetail = $derived(
+    typeof data.restoreFenceDetail === "string" ? data.restoreFenceDetail : "",
+  );
   let workspaceBooks = $state<PageBook[]>(untrack(() => data.books));
   let workspaceDecisions = $state<PageBook[]>(untrack(() => data.decisions));
   let workspaceDigestBooks = $state<PageBook[] | undefined>(
@@ -130,13 +142,22 @@
   let workspaceCatalogQuality = $state<CatalogQuality>(
     untrack(() => data.catalogQuality ?? EMPTY_CATALOG_QUALITY),
   );
+  let localScanningQueued = $state(false);
   const initialUrlState = untrack(() =>
     readUrlViewState(
       page.shallow?.url ?? page.url,
       data.digestReview.requested,
     ),
   );
-  let activeView = $state<View>(initialUrlState.view);
+  let activeView = $state<View>(
+    untrack(() => (data.restoreFenced ? "settings" : initialUrlState.view)),
+  );
+  let backupRecoverySection = $state<HTMLElement | null>(null);
+  let wasRestoreFenced = untrack(() => Boolean(data.restoreFenced));
+  let catalogPollerControls: {
+    reset: () => void;
+    abortInFlight: () => void;
+  } | null = null;
   let SourcesViewComponent = $state<typeof SourcesViewType | null>(
     untrack(() => data.initialSourcesView ?? null),
   );
@@ -322,6 +343,7 @@
   let previousDataCatalogQuality: CatalogQuality | null | undefined = untrack(
     () => data.catalogQuality,
   );
+  let previousDataPreparation = untrack(() => data.preparation);
   let previousProfileId: string | undefined = untrack(
     () => data.user?.profile_id,
   );
@@ -430,7 +452,7 @@
     const genre = selectedGenre.trim().toLowerCase();
     return (
       (!query ||
-        `${book.title} ${book.author} ${book.genres.join(" ")} ${book.synopsis}`
+        `${book.title} ${book.author} ${book.series_label ?? ""} ${book.genres.join(" ")} ${book.synopsis}`
           .toLowerCase()
           .includes(query)) &&
       (!genre ||
@@ -597,6 +619,60 @@
       }
     }
     return ordered;
+  });
+  const discoverPreparation = $derived.by(() => {
+    const base = data.preparation ?? {
+      active: false,
+      scanning: false,
+      scoring: false,
+    };
+    const scanning = Boolean(base.scanning || localScanningQueued);
+    const scoring = Boolean(base.scoring || workspaceCatalogQuality.audit.active);
+    return {
+      active: Boolean(base.active || scanning || scoring),
+      scanning,
+      scoring,
+    };
+  });
+  const isPreparingDiscover = $derived(Boolean(discoverPreparation.active));
+  const isScoringOnlyDiscover = $derived(
+    Boolean(discoverPreparation.scoring) && !discoverPreparation.scanning,
+  );
+  const priorDecisionCount = $derived(
+    Math.max(
+      data.priorDecisionCount ?? 0,
+      shortlistTotalCount + unfilteredDecisionBooks.length,
+    ),
+  );
+  const hasPriorDiscoverActivity = $derived(
+    (workspaceReadCount ?? data.readCount ?? 0) > 0 || priorDecisionCount > 0,
+  );
+  const emptyDiscoverState = $derived<EmptyDiscoverState>(
+    isPreparingDiscover
+      ? isScoringOnlyDiscover
+        ? "preparing_score"
+        : "preparing_scan"
+      : hasPriorDiscoverActivity
+        ? "caught_up"
+        : "cold_start",
+  );
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    if (
+      activeView !== "discover" ||
+      discoverViewVisibleBooks.length > 0 ||
+      !discoverPreparation.active
+    ) {
+      return;
+    }
+    if (untrack(() => localScanningQueued)) {
+      localScanningQueued = false;
+      void refreshAll();
+    }
+    const timer = window.setInterval(() => {
+      void refreshAll();
+    }, 4000);
+    return () => window.clearInterval(timer);
   });
   const decisionBooks = $derived.by(() => {
     if (!isQueriedDecisionMode) return unfilteredDecisionBooks;
@@ -797,6 +873,13 @@
     },
   });
   function syncFromUrl(url: Parameters<typeof readUrlViewState>[0]) {
+    if (restoreFenced) {
+      activeView = "settings";
+      if (typeof window !== "undefined" && !ResolvedSettingsView) {
+        void loadSettingsView();
+      }
+      return;
+    }
     urlNavigation.syncFromUrl(url);
   }
   function selectDecisionFilter(nextFilter: DecisionFilter) {
@@ -850,6 +933,13 @@
     };
   }
   function go(view: View, nextDecisionFilter?: DecisionFilter) {
+    if (restoreFenced && view !== "settings") {
+      activeView = "settings";
+      if (typeof window !== "undefined" && !ResolvedSettingsView) {
+        void loadSettingsView();
+      }
+      return;
+    }
     urlNavigation.go(view, nextDecisionFilter);
   }
   function onHomeClick(event: MouseEvent) {
@@ -864,6 +954,17 @@
       return;
     }
     event.preventDefault();
+    if (restoreFenced) {
+      activeView = "settings";
+      if (!ResolvedSettingsView) {
+        void loadSettingsView()
+          .then(() => tick())
+          .then(() => backupRecoverySection?.focus());
+      } else {
+        backupRecoverySection?.focus();
+      }
+      return;
+    }
     urlNavigation.goHome();
   }
   async function goToLibrarrSettings() {
@@ -875,9 +976,21 @@
     const section = document.getElementById("librarr-settings");
     if (!section) return;
     section.scrollIntoView({
-      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
-        ? "auto"
-        : "smooth",
+      behavior: motionScrollBehavior(),
+      block: "start",
+    });
+    section.focus({ preventScroll: true });
+  }
+  async function goToCsvImportSettings() {
+    go("settings");
+    if (!ResolvedSettingsView) {
+      await loadSettingsView();
+    }
+    await tick();
+    const section = document.getElementById("csv-import-settings");
+    if (!section) return;
+    section.scrollIntoView({
+      behavior: motionScrollBehavior(),
       block: "start",
     });
     section.focus({ preventScroll: true });
@@ -1235,6 +1348,7 @@
     }
     if (delta.catalogQuality) {
       workspaceCatalogQuality = delta.catalogQuality;
+      catalogPollerControls?.reset();
     } else if (delta.catalogAuditPatch) {
       workspaceCatalogQuality = {
         ...workspaceCatalogQuality,
@@ -1243,6 +1357,7 @@
           ...delta.catalogAuditPatch,
         },
       };
+      catalogPollerControls?.reset();
     }
   }
 
@@ -1361,6 +1476,9 @@
       startOptimistic: optimistic,
       announceError: announceActionError,
       onBeforeOptimistic: ({ submitter }) => {
+        if (key.startsWith("catalog-audit-")) {
+          catalogPollerControls?.abortInFlight();
+        }
         const triageKeyMatch = TRIAGE_KEY_PATTERN.exec(key);
         const isBulkTriage = key === "shortlist-bulk";
         const keyAction = triageKeyMatch?.[1] ?? (isBulkTriage ? "save" : null);
@@ -1408,8 +1526,20 @@
       onSuccess: ({ key: actionKey, data: responseData, reloadedWorkspace }) => {
         if (!reloadedWorkspace) {
           applyActionDelta(responseData?.delta);
-        } else if (responseData?.delta?.catalogQuality) {
-          workspaceCatalogQuality = responseData.delta.catalogQuality;
+          if (
+            actionKey === "source" ||
+            actionKey.startsWith("refresh-source-") ||
+            (typeof responseData?.message === "string" &&
+              /\b(?:scan|refresh)\b.*\bqueued\b/i.test(responseData.message))
+          ) {
+            localScanningQueued = true;
+          }
+        } else {
+          localScanningQueued = false;
+          if (responseData?.delta?.catalogQuality) {
+            workspaceCatalogQuality = responseData.delta.catalogQuality;
+            catalogPollerControls?.reset();
+          }
         }
         if (actionKey === "sync") {
           resetClientPagination();
@@ -1467,6 +1597,12 @@
 
   function handleSourceEditSuccess(responseData?: ActionResponseData) {
     applyActionDelta(responseData?.delta);
+    if (
+      typeof responseData?.message === "string" &&
+      /\bscan\b.*\bqueued\b/i.test(responseData.message)
+    ) {
+      localScanningQueued = true;
+    }
   }
 
   function handleHistoryItemRated(id: number, rating: number | null) {
@@ -1677,7 +1813,25 @@
     };
   }
 
-  function optimisticLibrarr(formData: FormData) {
+  function optimisticLibrarr(formData: FormData, context?: OptimisticContext) {
+    const isDisconnect =
+      context?.action.search.includes("/disconnectLibrar") ||
+      context?.submitter?.getAttribute("formaction")?.includes("disconnectLibrar");
+    if (isDisconnect) {
+      librarrUrlOverride = "";
+      librarrConnectedOverride = false;
+      return {
+        commit: () => {
+          if (librarrUrlOverride === "") librarrUrlOverride = null;
+          librarrConnectedOverride = null;
+        },
+        rollback: () => {
+          librarrUrlOverride = null;
+          librarrConnectedOverride = null;
+          librarrMediaTypeOverride = null;
+        },
+      };
+    }
     const nextUrl = String(formData.get("url") ?? "").trim();
     const nextMediaType = String(formData.get("mediaType")) as MediaType;
     librarrUrlOverride = nextUrl;
@@ -1697,19 +1851,6 @@
     };
   }
 
-  function motionDuration(duration: number) {
-    if (
-      typeof window === "undefined" ||
-      typeof window.matchMedia !== "function"
-    )
-      return duration;
-    return window.matchMedia("(prefers-reduced-motion: reduce)").matches
-      ? 0
-      : duration;
-  }
-  function motionDelay(index: number, step = 36) {
-    return motionDuration(Math.min(index * step, 180));
-  }
   function formatRelease(value: string | null, kind: string | null = null) {
     if (!value) return "";
     const date = new Date(`${value}T00:00:00`);
@@ -2091,6 +2232,9 @@
     const nextProfileId = data.user?.profile_id;
     if (previousProfileId === nextProfileId) return;
     previousProfileId = nextProfileId;
+    workspaceCatalogQuality = data.catalogQuality ?? EMPTY_CATALOG_QUALITY;
+    catalogPollerControls?.reset();
+    localScanningQueued = false;
     resetClientPagination();
     resetReadingHistory();
   });
@@ -2212,6 +2356,14 @@
     if (previousDataCatalogQuality === nextCatalogQuality) return;
     previousDataCatalogQuality = nextCatalogQuality;
     workspaceCatalogQuality = nextCatalogQuality ?? EMPTY_CATALOG_QUALITY;
+    catalogPollerControls?.reset();
+  });
+
+  $effect(() => {
+    const nextPreparation = data.preparation;
+    if (previousDataPreparation === nextPreparation) return;
+    previousDataPreparation = nextPreparation;
+    localScanningQueued = false;
   });
 
   $effect(() => {
@@ -2335,7 +2487,42 @@
     }
   });
 
+  $effect(() => {
+    if (restoreFenced) {
+      if (activeView !== "settings") {
+        activeView = "settings";
+      }
+      const entering = !wasRestoreFenced;
+      wasRestoreFenced = true;
+      const ensureLoaded =
+        typeof window !== "undefined" && !ResolvedSettingsView
+          ? loadSettingsView()
+          : Promise.resolve();
+      void ensureLoaded.then(() => tick()).then(() => {
+        if (
+          entering ||
+          (typeof document !== "undefined" &&
+            document.activeElement === document.body)
+        ) {
+          backupRecoverySection?.focus();
+        }
+      });
+    } else if (wasRestoreFenced) {
+      wasRestoreFenced = false;
+      urlNavigation.syncFromUrl(page.shallow?.url ?? page.url);
+    }
+  });
+
   onMount(() => {
+    if (restoreFenced) {
+      if (!ResolvedSettingsView) {
+        void loadSettingsView()
+          .then(() => tick())
+          .then(() => backupRecoverySection?.focus());
+      } else {
+        backupRecoverySection?.focus();
+      }
+    }
     const onPopState = () => {
       syncFromUrl(new URL(window.location.href));
     };
@@ -2459,6 +2646,7 @@
       if (decisionQueryDebounceTimer) clearTimeout(decisionQueryDebounceTimer);
       discoverFilterAbortController?.abort();
       decisionQueryAbortController?.abort();
+      catalogPollerControls?.abortInFlight();
       void telemetry.flush({ beacon: true });
       telemetry.destroy();
       window.removeEventListener("popstate", onPopState);
@@ -2509,14 +2697,15 @@
       >
         {#each navItems as item}{@const Icon = item.icon}<button
             type="button"
-            class={`btn btn-sm min-h-11 ${activeView === item.id ? "preset-filled-primary-500" : "preset-tonal-surface text-surface-700-300"}`}
+            class={`btn btn-sm min-h-11 disabled:pointer-events-none disabled:opacity-45 ${activeView === item.id ? "preset-filled-primary-500" : "preset-tonal-surface text-surface-700-300"}`}
             aria-current={activeView === item.id ? "page" : undefined}
+            disabled={restoreFenced && item.id !== "settings"}
             onclick={() => go(item.id)}
             ><Icon size={16} strokeWidth={1.8} /><span>{item.label}</span>{#if item.id === "saved"}<span class="badge badge-sm preset-tonal-secondary">{shortlistTotalCount}</span>{/if}</button
       >{/each}
       </nav>
       <div class="ml-auto flex shrink-0 items-center gap-2">
-        {#if activeView === "discover" || activeView === "saved" || activeView === "sources"}<form
+        {#if !restoreFenced && (activeView === "discover" || activeView === "saved" || activeView === "sources")}<form
             method="POST"
             action="?/runSync"
             use:enhance={setPending("sync")}
@@ -2731,6 +2920,7 @@
           discoverHasMore: effectiveDiscoverHasMore,
           loading: viewInitialLoading,
           hasError: Boolean(viewFilterError),
+          emptyDiscoverState,
         })}
         <section class="mb-8 flex min-w-0 flex-col gap-5 px-1 sm:px-0 xl:flex-row xl:items-end xl:justify-between">
           <h1
@@ -2893,6 +3083,7 @@
                   {#if view === "decisions"}<span class={`badge badge-sm ${decisionVariant}`}>{decisionLabel}</span>{/if}
                   {#if book.status === "imported"}<span class="badge badge-sm preset-tonal-success">Added to Librarr</span>{/if}
                   {#if releaseLabel}<span>{releaseLabel}</span>{/if}
+                  {#if book.series_label}<span class="badge badge-sm preset-tonal-secondary max-w-full whitespace-normal text-left" data-series-badge>{book.series_label}</span>{/if}
                   {#each book.genres.slice(0, 2) as genre (genre)}{@const genrePressed = viewGenre.trim().toLowerCase() === genre.trim().toLowerCase()}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => setGenreForView(view, next ? canonicalGenreForView(view, genre) : "")} />{/each}
                   {#if typeof book.metadata_confidence === "number" && book.metadata_confidence < 0.65}<span class="badge badge-sm preset-tonal-warning" title="Sparse catalog details reduced this recommendation's score">Limited metadata</span>{/if}
                   {#if book.source_url}<a
@@ -2919,7 +3110,7 @@
                     {#if showSynopsisToggle}
                       <button
                         type="button"
-                        class="inline-flex min-h-8 items-center text-sm font-medium text-secondary-700-300 underline decoration-secondary-500/60 underline-offset-4 hover:text-secondary-900-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-secondary-500"
+                        class="focus-ring inline-flex min-h-8 items-center text-sm font-medium text-secondary-700-300 underline decoration-secondary-500/60 underline-offset-4 hover:text-secondary-900-100"
                         aria-expanded={synopsisExpanded}
                         aria-controls={`book-synopsis-${book.id}`}
                         onclick={() => toggleSynopsis(book.id)}
@@ -3085,18 +3276,49 @@
                 <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => (view === "decisions" ? reloadQueriedDecisions() : reloadFilteredDiscover())}><RefreshCw size={14} /> Try again</button>
               </div>
             {:else}<div in:scale={{ duration: motionDuration(260) }} class="card col-span-full flex min-h-72 flex-col items-center justify-center gap-4 border-dashed preset-tonal-surface p-8 text-center">
-                <span class="grid size-14 place-items-center rounded-full preset-tonal-primary"><BookOpen size={24} /></span>
+                <span class="grid size-14 place-items-center rounded-full preset-tonal-primary">
+                  {#if view === "discover" && !viewHasFilter && !digestRequested && !digestVisible && isPreparingDiscover}
+                    <RefreshCw size={24} class="animate-spin" />
+                  {:else}
+                    <BookOpen size={24} />
+                  {/if}
+                </span>
                 <div>
-                  <h2 class="text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" ? "No past decisions" : digestRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : "You are all caught up"}</h2>
-                  <p class="mt-1 max-w-sm text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : viewHasFilter ? "Change the search or genre filter to see more books." : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" ? "Books you pass on or set aside for later will appear here." : digestRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : "Refresh your sources or check back when your next set of books is ready."}</p>
+                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" ? "No past decisions" : digestRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : emptyDiscoverState === "preparing_score" ? "Preparing recommendations" : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Scanning your feeds" : "Scanning starter feeds") : emptyDiscoverState === "cold_start" ? "Set up your recommendations" : "You are all caught up"}</h2>
+                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : viewHasFilter ? "Change the search or genre filter to see more books." : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" ? "Books you pass on or set aside for later will appear here." : digestRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a Goodreads or StoryGraph CSV or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a Goodreads or StoryGraph CSV export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
                 </div>
                 {#if view === "saved" && shortlistTotalCount === 0}<button in:fly={{ y: 8, duration: motionDuration(220) }} type="button" class="btn btn-reflow preset-filled-primary-500" onclick={() => go("discover")}>Browse recommendations <ArrowRight size={16} /></button>{/if}
-                {#if view === "discover" && !viewHasFilter && !digestVisible && !effectiveDiscoverHasMore && !discoverLoadError}<form method="POST" action="?/runSync" use:enhance={setPending("sync")}>
-                  <ProfileField profileId={data.user?.profile_id} />
-                  <button type="submit" class="btn btn-reflow preset-filled-primary-500" disabled={isPending("sync")} aria-busy={isPending("sync")}>
-                    {#if isPending("sync")}<RefreshCw size={15} class="animate-spin" />{:else}<RefreshCw size={15} />{/if} Refresh recommendations
-                  </button>
-                </form>{/if}
+                {#if view === "discover" && !viewHasFilter && !digestVisible && !effectiveDiscoverHasMore && !discoverLoadError}
+                  {#if !hasPriorDiscoverActivity}
+                    <div class="flex min-w-0 max-w-full flex-wrap items-center justify-center gap-3">
+                      <button type="button" class="btn btn-reflow min-h-11 preset-filled-primary-500" onclick={goToCsvImportSettings}>
+                        <Upload size={15} /> Import reading history
+                      </button>
+                      <button type="button" class="btn btn-reflow min-h-11 preset-tonal-surface" onclick={() => go("sources")}>
+                        <Compass size={15} /> Manage sources
+                      </button>
+                      {#if !isPreparingDiscover}
+                        <form method="POST" action="?/runSync" use:enhance={setPending("sync")}>
+                          <ProfileField profileId={data.user?.profile_id} />
+                          <button type="submit" class="btn btn-reflow min-h-11 preset-tonal-surface" disabled={isPending("sync")} aria-busy={isPending("sync")}>
+                            {#if isPending("sync")}<RefreshCw size={15} class="animate-spin" />{:else}<RefreshCw size={15} />{/if} Scan feeds
+                          </button>
+                        </form>
+                      {/if}
+                    </div>
+                  {:else if isPreparingDiscover}
+                    <button type="button" class="btn btn-reflow min-h-11 preset-tonal-surface" onclick={() => go("sources")}>
+                      <Compass size={15} /> View sources
+                    </button>
+                  {:else}
+                    <form method="POST" action="?/runSync" use:enhance={setPending("sync")}>
+                      <ProfileField profileId={data.user?.profile_id} />
+                      <button type="submit" class="btn btn-reflow preset-filled-primary-500" disabled={isPending("sync")} aria-busy={isPending("sync")}>
+                        {#if isPending("sync")}<RefreshCw size={15} class="animate-spin" />{:else}<RefreshCw size={15} />{/if} Refresh recommendations
+                      </button>
+                    </form>
+                  {/if}
+                {/if}
               </div>{/if}{/each}
           {#if viewHasMoreDiscoverBooks}
             <DiscoverLoadMoreFooter
@@ -3239,6 +3461,12 @@
                 {announceActionError}
                 onHistoryItemRated={handleHistoryItemRated}
                 onCatalogAuditCompleted={handleCatalogAuditCompleted}
+                {restoreFenced}
+                {restoreFenceDetail}
+                bind:backupRecoverySection
+                onRegisterCatalogPoller={(controls) => {
+                  catalogPollerControls = controls;
+                }}
                 {motionDuration}
                 {motionDelay}
               />
@@ -3255,8 +3483,9 @@
   >
     {#each navItems as item}{@const Icon = item.icon}<button
         type="button"
-        class={`relative flex min-h-16 flex-1 flex-col items-center justify-center gap-1 px-1 py-1.5 text-xs sm:px-1.5 ${activeView === item.id ? "text-primary-600-400" : "text-surface-700-300"}`}
+        class={`relative flex min-h-16 flex-1 flex-col items-center justify-center gap-1 px-1 py-1.5 text-xs disabled:pointer-events-none disabled:opacity-45 sm:px-1.5 ${activeView === item.id ? "text-primary-600-400" : "text-surface-700-300"}`}
         aria-current={activeView === item.id ? "page" : undefined}
+        disabled={restoreFenced && item.id !== "settings"}
         onclick={() => go(item.id)}
         ><Icon
           size={19}

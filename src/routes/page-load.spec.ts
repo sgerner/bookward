@@ -132,10 +132,13 @@ const createServerData = () => ({
   },
 });
 
-async function runLoad(path: string) {
+async function runLoad(
+  path: string,
+  overrides: Record<string, unknown> = {},
+) {
   const result = await load({
     url: new URL(path),
-    data: createServerData(),
+    data: { ...createServerData(), ...overrides },
   } as never);
   if (!result) throw new Error("Expected PageLoad to return data");
   return result as {
@@ -202,6 +205,20 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
     expect(body).toContain('action="?/configureDigest"');
     expect(body).toContain('action="?/createApiToken"');
     expect(body).toContain('name="__profile_id" value="profile-ssr-42"');
+  });
+
+  it("preloads SettingsView when restoreFenced is active even on / or ?view=sources", async () => {
+    for (const path of [
+      "http://bookward.test/",
+      "http://bookward.test/?view=sources",
+    ]) {
+      const resolved = await runLoad(path, {
+        restoreFenced: true,
+        restoreFenceDetail: "Interrupted restore requires recovery.",
+      });
+      expect(resolved.initialSettingsView).toBe(SettingsView);
+      expect(resolved.initialSourcesView).toBeNull();
+    }
   });
 
   it("excludes inactive views, modals, and their helpers from the initial / static JS closure", async () => {
