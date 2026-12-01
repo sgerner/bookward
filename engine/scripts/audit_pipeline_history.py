@@ -16,7 +16,7 @@ import re
 import statistics
 from collections import Counter, defaultdict
 from collections.abc import Mapping
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -63,7 +63,7 @@ def _parse_time(value: Any) -> tuple[datetime | None, bool, bool]:
         return None, False, False
 
     explicit_zone = parsed.tzinfo is not None
-    parsed = parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).astimezone(timezone.utc)
+    parsed = parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
     return parsed, day_precision, explicit_zone
 
 

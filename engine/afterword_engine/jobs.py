@@ -3,7 +3,7 @@ import uuid
 import asyncio
 from contextvars import ContextVar
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from threading import Event, Thread, get_ident
 import time
 from typing import Any
@@ -26,13 +26,14 @@ JOB_HEARTBEAT_SECONDS = 30
 JOB_DEFERRED_HEARTBEAT_RETRY_SECONDS = 1.0
 JOB_REAPER_SECONDS = 30
 JOB_MAX_ATTEMPTS = 3
+JOB_STOP_GRACE_SECONDS = 5.0
 PROFILE_RETRY_SECONDS = 60
 QUALITY_RECOVERY_COOLDOWN_SECONDS = 60
 _ACTIVE_JOB_CONTEXT: ContextVar[tuple[str, str, Any] | None] = ContextVar(
     "afterword_active_job", default=None
 )
 
-def now(): return datetime.now(timezone.utc).isoformat()
+def now(): return datetime.now(UTC).isoformat()
 
 
 def current_job_context() -> tuple[str, str, Any] | None:
@@ -89,7 +90,7 @@ def _reap_abandoned_jobs() -> int:
     """Recover expired leases, failing jobs after bounded attempts."""
 
     stale_before = (
-        datetime.now(timezone.utc) - timedelta(seconds=JOB_LEASE_SECONDS)
+        datetime.now(UTC) - timedelta(seconds=JOB_LEASE_SECONDS)
     ).isoformat()
     running = rows(
         "SELECT id,lease_token,attempts,"
@@ -235,7 +236,7 @@ def _claim_profile_job(
                     )
                     if not recovery_throttled and cooldown > 0:
                         cutoff = (
-                            datetime.now(timezone.utc) - timedelta(seconds=cooldown)
+                            datetime.now(UTC) - timedelta(seconds=cooldown)
                         ).isoformat()
                         recovery_throttled = bool(
                             row(
@@ -390,6 +391,7 @@ async def worker_loop(handler, stop):
                 with profile_scope(profile_id), bind_restore_epoch(epoch):
                     heartbeat_stop = Event()
                     job_aborted = Event()
+                    lease_lost = Event()
                     job_token = _ACTIVE_JOB_CONTEXT.set((job["id"], lease_token, stop))
                     handler_task = asyncio.create_task(handler(job["kind"]))
 
@@ -403,6 +405,10 @@ async def worker_loop(handler, stop):
                         except RuntimeError:
                             pass
 
+                    def cancel_on_lost_lease() -> None:
+                        lease_lost.set()
+                        cancel_handler()
+
                     try:
                         with lock.track_worker_job(cancel_handler, loop_thread_id):
                             heartbeat = Thread(
@@ -412,7 +418,7 @@ async def worker_loop(handler, stop):
                                     job["id"],
                                     lease_token,
                                     heartbeat_stop,
-                                    cancel_handler,
+                                    cancel_on_lost_lease,
                                     epoch,
                                 ),
                                 kwargs={
@@ -422,9 +428,44 @@ async def worker_loop(handler, stop):
                                 daemon=True,
                             )
                             heartbeat.start()
+                            heartbeat_joined = False
+
+                            async def stop_heartbeat() -> None:
+                                nonlocal heartbeat_joined
+                                heartbeat_stop.set()
+                                if heartbeat_joined:
+                                    return
+                                outer = asyncio.current_task()
+                                if outer is not None and outer.cancelling() > 0:
+                                    heartbeat.join(timeout=1.0)
+                                    heartbeat_joined = not heartbeat.is_alive()
+                                else:
+                                    try:
+                                        await asyncio.to_thread(heartbeat.join)
+                                        heartbeat_joined = True
+                                    except asyncio.CancelledError:
+                                        heartbeat.join(timeout=1.0)
+                                        heartbeat_joined = not heartbeat.is_alive()
+                                        raise
+
+                            async def cancel_after_stop_grace() -> None:
+                                await stop.wait()
+                                await asyncio.sleep(
+                                    max(0.0, float(JOB_STOP_GRACE_SECONDS))
+                                )
+                                if not handler_task.done():
+                                    cancel_handler()
+
+                            stop_watcher = asyncio.create_task(
+                                cancel_after_stop_grace()
+                            )
                             should_record_recovery_cooldown = False
                             try:
                                 result = await handler_task
+                                stop_watcher.cancel()
+                                await asyncio.gather(
+                                    stop_watcher, return_exceptions=True
+                                )
                                 completed = await asyncio.to_thread(
                                     _complete_claimed_job,
                                     profile_id,
@@ -442,33 +483,58 @@ async def worker_loop(handler, stop):
                                 outer_cancelling = (
                                     outer is not None and outer.cancelling() > 0
                                 )
+                                stop_watcher.cancel()
                                 if not job_aborted.is_set() or outer_cancelling:
                                     handler_task.cancel()
-                                    await asyncio.gather(
-                                        handler_task, return_exceptions=True
-                                    )
-                                reset_profile_ready(profile_id)
+                                    try:
+                                        await asyncio.gather(
+                                            handler_task, return_exceptions=True
+                                        )
+                                    except asyncio.CancelledError:
+                                        outer_cancelling = True
                                 try:
-                                    await asyncio.to_thread(
-                                        _requeue_aborted_job,
-                                        profile_id,
-                                        job["id"],
-                                        lease_token,
-                                        epoch,
-                                    )
-                                except ProfileDeletedError:
-                                    raise
-                                except RestoreEpochError:
-                                    pass
+                                    await stop_heartbeat()
                                 except asyncio.CancelledError:
-                                    if not outer_cancelling:
-                                        raise
-                                except Exception:
-                                    LOGGER.debug(
-                                        "Could not immediately requeue cancelled job %s",
-                                        job["id"],
-                                        exc_info=True,
+                                    outer_cancelling = True
+                                reset_profile_ready(profile_id)
+                                if not lease_lost.is_set():
+                                    requeue_task = asyncio.ensure_future(
+                                        asyncio.to_thread(
+                                            _requeue_aborted_job,
+                                            profile_id,
+                                            job["id"],
+                                            lease_token,
+                                            epoch,
+                                        )
                                     )
+                                    try:
+                                        await asyncio.shield(requeue_task)
+                                    except ProfileDeletedError:
+                                        raise
+                                    except RestoreEpochError:
+                                        pass
+                                    except asyncio.CancelledError:
+                                        outer_cancelling = True
+                                        try:
+                                            await requeue_task
+                                        except (
+                                            ProfileDeletedError,
+                                            RestoreEpochError,
+                                            asyncio.CancelledError,
+                                        ):
+                                            pass
+                                        except Exception:
+                                            LOGGER.debug(
+                                                "Could not immediately requeue cancelled job %s",
+                                                job["id"],
+                                                exc_info=True,
+                                            )
+                                    except Exception:
+                                        LOGGER.debug(
+                                            "Could not immediately requeue cancelled job %s",
+                                            job["id"],
+                                            exc_info=True,
+                                        )
                                 if not job_aborted.is_set() or outer_cancelling:
                                     raise
                             except ProfileDeletedError:
@@ -499,16 +565,14 @@ async def worker_loop(handler, stop):
                                     and job["kind"] == "candidate_quality_recovery"
                                 ):
                                     last_quality_recovery_at = time.monotonic()
+                                stop_watcher.cancel()
                                 heartbeat_stop.set()
                                 outer = asyncio.current_task()
-                                if outer is not None and outer.cancelling() > 0:
-                                    heartbeat.join(timeout=1.0)
-                                else:
-                                    try:
-                                        await asyncio.to_thread(heartbeat.join)
-                                    except asyncio.CancelledError:
-                                        heartbeat.join(timeout=1.0)
-                                        raise
+                                if not (outer is not None and outer.cancelling() > 0):
+                                    await asyncio.gather(
+                                        stop_watcher, return_exceptions=True
+                                    )
+                                await stop_heartbeat()
                     finally:
                         _ACTIVE_JOB_CONTEXT.reset(job_token)
             except ProfileDeletedError:

@@ -4,6 +4,7 @@
 	import { Check, Monitor, Moon, Palette, Sun, X } from '@lucide/svelte';
 	import PopoverDialog from './PopoverDialog.svelte';
 	import RadioGroup from '#lib/components/RadioGroup.svelte';
+	import { motionDuration } from '#lib/motion.js';
 	import { observeStickyElements } from '#lib/sticky-shell.js';
 	import {
 		DEFAULT_MODE,
@@ -48,11 +49,6 @@
 		mode = nextMode;
 		persistPreferences(theme, mode);
 		applyTheme(theme, mode);
-	}
-
-	function motionDuration(duration: number) {
-		if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return duration;
-		return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : duration;
 	}
 
 	$effect(() => {

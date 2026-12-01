@@ -253,12 +253,17 @@ async function buildRealComponentHarnessUncached(): Promise<HarnessAssets> {
       if (id === virtualNavId) {
         return `
           import { setHarnessPage } from '$app/state';
-          export function pushState(url) {
+          export async function goto(url, opts = {}) {
             const resolved = new URL(url, window.location.href);
-            window.history.replaceState({}, '', resolved);
+            const state = opts?.state ?? {};
+            if (opts?.replace) {
+              window.history.replaceState(state, '', resolved);
+            } else {
+              window.history.pushState(state, '', resolved);
+            }
             setHarnessPage({ href: resolved.href });
           }
-          export async function invalidateAll() {}
+          export async function refreshAll() {}
         `;
       }
       if (id === virtualEntryId) {
