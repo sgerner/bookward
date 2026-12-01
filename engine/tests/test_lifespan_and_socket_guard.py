@@ -535,6 +535,7 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
                 "AFTERWORD_EMBEDDING_BACKEND": "ollama",
                 "AFTERWORD_EMBEDDING_MODEL": "slow-test-embed",
                 "AFTERWORD_EMBEDDING_URL": f"http://127.0.0.1:{ollama_port}",
+                "AFTERWORD_EMBEDDING_ALLOWED_HOSTS": "127.0.0.1",
             }
         )
         env.pop("AFTERWORD_SECRET_KEY", None)

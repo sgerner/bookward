@@ -60,6 +60,7 @@ def test_get_embedder_respects_cleared_api_key_over_env_default(monkeypatch):
 
 
 def test_openai_compatible_embedder_omits_bearer_header_when_key_is_blank(monkeypatch):
+    monkeypatch.setattr(embeddings.settings, "embedding_allowed_hosts", "vllm")
     captured_headers: list[dict] = []
 
     async def fake_stream_json_async(_client, _method, _url, *, headers, **_kwargs):

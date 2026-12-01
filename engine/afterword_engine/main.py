@@ -53,7 +53,6 @@ from .backups import (
     RESTORE_FENCE_DETAIL,
     backup_scheduler_loop,
     backup_status,
-    clear_interrupted_restore_journal,
     compact_database,
     create_backup,
     has_pending_auth_backup_scrubs,
@@ -1928,7 +1927,19 @@ def auth_delete_account(
 @app.get("/admin/accounts")
 def admin_accounts(request: Request):
     _require_admin(request)
-    return {"accounts": identity_store.accounts_list()}
+    accounts = identity_store.accounts_list()
+    profiles_summary = identity_store.profiles_journal_summary()
+    fenced_profiles = [
+        item for item in profiles_summary if item["has_restore_journal"]
+    ]
+    unattached_fenced_profiles = [
+        item for item in fenced_profiles if not item["account_id"]
+    ]
+    return {
+        "accounts": accounts,
+        "fenced_profiles": fenced_profiles,
+        "unattached_fenced_profiles": unattached_fenced_profiles,
+    }
 
 
 @app.post("/admin/accounts")
@@ -2066,24 +2077,6 @@ def admin_delete_account(
             503,
             "Account access was revoked, but profile cleanup could not complete immediately. Retry deleting this account or wait for background cleanup.",
         ) from exc
-
-
-@app.delete("/admin/profiles/{profile_id}/restore-journal")
-def admin_delete_restore_journal(profile_id: str, request: Request):
-    _require_admin(request)
-    if (
-        profile_id != "legacy"
-        and profile_id not in identity_store.profile_ids(active_only=False)
-    ):
-        raise HTTPException(404, "Profile not found")
-    try:
-        with profile_scope(profile_id):
-            cleared = clear_interrupted_restore_journal()
-    except ProfileDeletedError as exc:
-        raise HTTPException(
-            400, "Account deletion is incomplete; retry deleting this account"
-        ) from exc
-    return {"cleared": cleared, "profile_id": profile_id}
 
 
 def _valid_oidc_url(value: str, *, allow_local_http: bool = False) -> bool:

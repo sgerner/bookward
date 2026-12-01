@@ -624,4 +624,51 @@ describe('admin page load and actions', () => {
 			message: 'Unlocked SSO Reader (3 failed sign-in attempts cleared).'
 		});
 	});
+
+	it('loads restore journal flags as read-only status without a clear action', async () => {
+		engine
+			.mockResolvedValueOnce({
+				accounts: [
+					{
+						id: 'admin-1',
+						profile_id: 'legacy',
+						username: 'owner',
+						has_restore_journal: false
+					},
+					{
+						id: 'reader-2',
+						profile_id: 'prof-2',
+						username: 'reader',
+						has_restore_journal: true
+					}
+				],
+				unattached_fenced_profiles: [
+					{
+						profile_id: 'legacy',
+						profile_status: 'disabled',
+						has_restore_journal: true
+					}
+				]
+			})
+			.mockResolvedValueOnce(null)
+			.mockResolvedValueOnce({ password_enabled: true });
+
+		const loaded = await load({
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } }
+		} as never);
+		expect(loaded).toMatchObject({
+			accounts: [
+				{ id: 'admin-1', has_restore_journal: false },
+				{ id: 'reader-2', has_restore_journal: true }
+			],
+			unattached_fenced_profiles: [
+				{
+					profile_id: 'legacy',
+					profile_status: 'disabled',
+					has_restore_journal: true
+				}
+			]
+		});
+		expect(actions).not.toHaveProperty('clearRestoreJournal');
+	});
 });

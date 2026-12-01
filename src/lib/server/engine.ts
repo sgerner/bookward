@@ -1,4 +1,5 @@
 const env = process.env;
+import { RESTORE_FENCE_DETAIL } from '#lib/restore-fence.js';
 import {
 	ALLOWED_CLIENT_LABELS,
 	currentClientIp,
@@ -110,7 +111,7 @@ export const ADMIN_DELETE_DEFERRED_MESSAGE =
   'Account access was revoked, but profile cleanup could not complete immediately. Retry deleting this account or wait for background cleanup.';
 
 const SAFE_EXACT_5XX_MESSAGES = new Set([
-  'Profile database is unavailable because an interrupted restore has not been recovered. Restore a valid backup or ask an administrator to clear the restore journal.',
+  RESTORE_FENCE_DETAIL,
   'API token verification is busy. Try again shortly.',
   'Your Bookward profile is temporarily unavailable. Please try again.',
   'The account was created but its profile could not be initialized',

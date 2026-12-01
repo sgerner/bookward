@@ -846,11 +846,10 @@ def test_fenced_profile_blocks_sqlite_access_and_recovers_by_restoring_another_b
     assert private_setting("alternate_backup_secret") == "alternate-backup-key"
 
 
-def test_admin_can_delete_stuck_restore_journal_and_middleware_skips_thread_hop_when_clear(
+def test_restore_journal_clear_is_cli_only_and_middleware_skips_thread_hop_when_clear(
     database, monkeypatch
 ):
-    from afterword_engine import main as main_module
-    from afterword_engine import profiles
+    from afterword_engine import auth_admin, main as main_module, profiles
 
     admin_headers = authenticated_headers()
     reader = profiles.create_account("journal-reader", "journal-reader-password-long")
@@ -865,27 +864,25 @@ def test_admin_can_delete_stuck_restore_journal_and_middleware_skips_thread_hop_
 
     client = TestClient(app)
     assert client.get("/api/overview", headers=admin_headers).status_code == 503
-    assert (
-        client.delete(
-            "/admin/profiles/legacy/restore-journal", headers=reader_headers
-        ).status_code
-        == 403
+
+    # Browser/API admin surfaces can inspect the fence, but no HTTP route can clear it.
+    listing = client.get("/admin/accounts", headers=admin_headers)
+    assert listing.status_code == 200
+    assert any(
+        item["profile_id"] == "legacy" and item["has_restore_journal"]
+        for item in listing.json()["fenced_profiles"]
     )
+    assert "/admin/profiles/{profile_id}/restore-journal" not in app.openapi()["paths"]
+    assert client.delete(
+        "/admin/profiles/legacy/restore-journal", headers=reader_headers
+    ).status_code == 404
+    assert client.delete(
+        "/admin/profiles/legacy/restore-journal", headers=admin_headers
+    ).status_code == 404
     assert backups.has_restore_journal("legacy") is True
 
-    assert (
-        client.delete(
-            "/admin/profiles/00000000000000000000000000000000/restore-journal",
-            headers=admin_headers,
-        ).status_code
-        == 404
-    )
-
-    cleared = client.delete(
-        "/admin/profiles/legacy/restore-journal", headers=admin_headers
-    )
-    assert cleared.status_code == 200
-    assert cleared.json() == {"cleared": True, "profile_id": "legacy"}
+    # A host operator can still clear through the explicitly confirmed CLI command.
+    auth_admin.main(["clear-journal", "legacy", "--confirm"])
     assert backups.has_restore_journal("legacy") is False
 
     # When no journal exists, session and API-token requests must not hop via asyncio.to_thread.
@@ -2855,3 +2852,120 @@ def test_scheduled_backup_skips_snapshot_when_stop_set_during_maintenance(
     assert backups._run_scheduled_profile_backup("legacy", stop=stop) is None
     assert auth_calls == []
     assert snapshot_calls == []
+
+
+def test_admin_accounts_and_auth_admin_cli_list_and_clear_restore_journals(
+    database, monkeypatch, capsys, caplog
+):
+    from afterword_engine import auth_admin, profiles
+    from afterword_engine.tenancy import profile_scope
+
+    profiles.initialize_auth()
+    owner = profiles.create_first_admin("owner-admin", "owner-admin-password-long")
+    active_reader = profiles.create_account(
+        "active-fenced", "active-fenced-password-long", "Active Fenced"
+    )
+    disabled_reader = profiles.create_account(
+        "disabled-fenced", "disabled-fenced-password-long", "Disabled Fenced"
+    )
+    healthy_admin = profiles.create_account(
+        "healthy-admin", "healthy-admin-password-long", "Healthy Admin", "admin"
+    )
+    profiles.set_account_status(disabled_reader["id"], "disabled")
+
+    for pid in ("legacy", active_reader["profile_id"], disabled_reader["profile_id"]):
+        with profile_scope(pid):
+            journal = backups._restore_journal_path()
+            journal.parent.mkdir(parents=True, exist_ok=True)
+            journal.write_text(
+                '{"safety_backup": "bookward-20260101T000000Z-deadbeef"}',
+                encoding="utf-8",
+            )
+            journal.chmod(0o600)
+
+    admin_session, _ = profiles.create_session(healthy_admin["id"])
+    client = TestClient(app, headers={"x-bookward-session": admin_session})
+
+    listing = client.get("/admin/accounts")
+    assert listing.status_code == 200
+    payload = listing.json()
+    by_profile = {item["profile_id"]: item for item in payload["accounts"]}
+    assert by_profile["legacy"]["has_restore_journal"] is True
+    assert by_profile[active_reader["profile_id"]]["has_restore_journal"] is True
+    assert by_profile[disabled_reader["profile_id"]]["has_restore_journal"] is True
+    assert by_profile[healthy_admin["profile_id"]]["has_restore_journal"] is False
+    assert {item["profile_id"] for item in payload["fenced_profiles"]} == {
+        "legacy",
+        active_reader["profile_id"],
+        disabled_reader["profile_id"],
+    }
+    assert payload["unattached_fenced_profiles"] == []
+
+    # Operator CLI lists fenced profiles across legacy, active, and disabled profiles.
+    capsys.readouterr()
+    auth_admin.main(["fenced"])
+    fenced_out = capsys.readouterr().out
+    assert "legacy\tstatus=active\taccount=owner-admin\tfenced" in fenced_out
+    assert (
+        f"{active_reader['profile_id']}\tstatus=active\taccount=active-fenced\tfenced"
+        in fenced_out
+    )
+    assert (
+        f"{disabled_reader['profile_id']}\tstatus=disabled\taccount=disabled-fenced\tfenced"
+        in fenced_out
+    )
+    assert healthy_admin["profile_id"] not in fenced_out
+
+    # Clearing without --confirm fails closed and warns that automatic rollback is skipped.
+    with pytest.raises(SystemExit) as missing_confirm:
+        auth_admin.main(["clear-journal", "legacy"])
+    assert missing_confirm.value.code == 2
+    err_out = capsys.readouterr().err
+    assert "skips automatic rollback" in err_out
+    assert backups.has_restore_journal("legacy") is True
+
+    # Unknown profile fails cleanly.
+    with pytest.raises(SystemExit) as missing_profile:
+        auth_admin.main(
+            ["clear-journal", "00000000000000000000000000000000", "--confirm"]
+        )
+    assert missing_profile.value.code == 2
+
+    # Explicit --confirm clears legacy and disabled profile journals and emits audit warnings.
+    caplog.clear()
+    auth_admin.main(["clear-journal", "legacy", "--confirm"])
+    clear_legacy_out = capsys.readouterr().out
+    assert "Cleared restore journal for profile legacy." in clear_legacy_out
+    assert "automatic rollback was skipped" in clear_legacy_out
+    assert backups.has_restore_journal("legacy") is False
+
+    auth_admin.main(["clear-journal", disabled_reader["profile_id"], "--confirm"])
+    clear_disabled_out = capsys.readouterr().out
+    assert (
+        f"Cleared restore journal for profile {disabled_reader['profile_id']}."
+        in clear_disabled_out
+    )
+    assert backups.has_restore_journal(disabled_reader["profile_id"]) is False
+
+    audit_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "afterword_engine.auth_admin" and record.levelname == "WARNING"
+    ]
+    assert len(audit_messages) == 2
+
+    # If the original owner account is deleted while legacy becomes unattached and fenced,
+    # /admin/accounts still surfaces legacy under unattached_fenced_profiles.
+    profiles.delete_account(owner["id"], actor_account_id=healthy_admin["id"])
+    with profile_scope("legacy"):
+        legacy_journal = backups._restore_journal_path()
+        legacy_journal.write_text(
+            '{"safety_backup": "bookward-20260101T000000Z-deadbeef"}',
+            encoding="utf-8",
+        )
+        legacy_journal.chmod(0o600)
+
+    after_delete_listing = client.get("/admin/accounts").json()
+    assert [
+        item["profile_id"] for item in after_delete_listing["unattached_fenced_profiles"]
+    ] == ["legacy"]
