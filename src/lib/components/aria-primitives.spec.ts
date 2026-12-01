@@ -57,7 +57,7 @@ function getStaticAttr(el: AstElement, name: string): string | undefined {
 }
 
 describe('ChipToggle primitive', () => {
-	it('renders inactive and active aria-pressed states with matching Skeleton fill classes', () => {
+	it('renders inactive and active aria-pressed states with matching Skeleton fill classes and shared two-color focus ring', () => {
 		const inactive = render(ChipToggle, {
 			props: {
 				pressed: false,
@@ -69,7 +69,9 @@ describe('ChipToggle primitive', () => {
 		expect(inactive.body).toContain('aria-label="Science Fiction filter"');
 		expect(inactive.body).toContain('aria-pressed="false"');
 		expect(inactive.body).toContain('preset-tonal-secondary');
+		expect(inactive.body).toContain('focus-ring');
 		expect(inactive.body).not.toContain('preset-filled-secondary-500');
+		expect(inactive.body).not.toContain('focus-visible:outline-secondary-500');
 
 		const active = render(ChipToggle, {
 			props: {
@@ -80,10 +82,53 @@ describe('ChipToggle primitive', () => {
 		});
 		expect(active.body).toContain('aria-pressed="true"');
 		expect(active.body).toContain('preset-filled-secondary-500');
+		expect(active.body).toContain('focus-ring');
 		expect(active.body).not.toContain('preset-tonal-secondary');
+		expect(active.body).not.toContain('focus-visible:outline-secondary-500');
 
 		expect(nextChipPressed(false)).toBe(true);
 		expect(nextChipPressed(true)).toBe(false);
+	});
+
+	it('wires shared two-color .focus-ring and .focus-ring-inset classes without single-color 500 outlines on card controls', () => {
+		const coverTriggerSource = readFileSync(
+			fileURLToPath(new URL('./BookCoverTrigger.svelte', import.meta.url)),
+			'utf8',
+		);
+		const chipToggleSource = readFileSync(
+			fileURLToPath(new URL('./ChipToggle.svelte', import.meta.url)),
+			'utf8',
+		);
+		const pageSource = readFileSync(
+			fileURLToPath(new URL('../../routes/+page.svelte', import.meta.url)),
+			'utf8',
+		);
+
+		expect(coverTriggerSource).toContain('focus-ring-inset');
+		expect(chipToggleSource).toContain("focusClass = 'focus-ring'");
+
+		for (const [label, source] of [
+			['BookCoverTrigger.svelte', coverTriggerSource],
+			['ChipToggle.svelte', chipToggleSource],
+			['+page.svelte', pageSource],
+		] as const) {
+			expect(
+				source,
+				`${label} must not use single-color 500 focus outlines`,
+			).not.toMatch(/focus-visible:outline-(primary|secondary|tertiary|success|warning|error|surface)-500\b/);
+		}
+
+		const synopsisButtons = collectAstElements(parse(pageSource, { modern: true }).fragment).filter(
+			(el) =>
+				el.type === 'RegularElement' &&
+				el.name === 'button' &&
+				el.attributes.some(
+					(attr) => attr.type === 'Attribute' && attr.name === 'aria-controls',
+				) &&
+				pageSource.slice(el.start, el.end).includes('Read full summary'),
+		);
+		expect(synopsisButtons).toHaveLength(1);
+		expect(getStaticAttr(synopsisButtons[0], 'class')).toContain('focus-ring');
 	});
 });
 

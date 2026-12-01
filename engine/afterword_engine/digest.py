@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 
 from .config import settings
-from .database import RestoreEpochError, fenced_async, row, rows, transaction
+from .database import RestoreEpochError, fenced_async, row, rows, transaction, upsert_setting
 from .http_bounds import stream_bytes_async
 from .identity import (
     ReadIdentityIndex,
@@ -581,11 +581,7 @@ def _mark_period_sent(key: str, candidate_ids: list[int]) -> None:
                 "INSERT OR IGNORE INTO digest_items(candidate_id,first_period) VALUES(?,?)",
                 (candidate_id, key),
             )
-        con.execute(
-            "INSERT INTO settings(key,value,secret) VALUES('digest_last_period',?,0) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
-            (key,),
-        )
+        upsert_setting("digest_last_period", key, connection=con)
 
 
 @fenced_async
@@ -650,12 +646,7 @@ async def send_digest(
         # The scheduler records the period even when the threshold produced no
         # matches, preventing a tight loop until the next week.
         if not test:
-            with transaction() as con:
-                con.execute(
-                    "INSERT INTO settings(key,value,secret) VALUES('digest_last_period',?,0) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,updated_at=CURRENT_TIMESTAMP",
-                    (key,),
-                )
+            upsert_setting("digest_last_period", key)
         return {"status": "skipped", "reason": "no_new_recommendations", "period": key, "items": 0, "deliveries": []}
     if not channels:
         if (
