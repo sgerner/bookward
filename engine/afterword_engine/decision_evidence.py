@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 import numpy as np
 
 from .config import settings
-from .database import connect, transaction
+from .database import connect, upsert_setting
 from .embeddings import content_hash
 from .identity import book_identity
 from .scoring import document
@@ -861,21 +861,11 @@ def set_evidence_rotation_enabled(enabled: bool, connection=None) -> bool:
     """Persist the per-profile replay-evidence watermark rotation setting."""
 
     normalized = bool(enabled)
-    stored = "1" if normalized else "0"
-
-    def _write(con) -> None:
-        con.execute(
-            "INSERT INTO settings(key, value, secret) VALUES(?, ?, 0) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, secret=0, "
-            "updated_at=CURRENT_TIMESTAMP",
-            (EVIDENCE_ROTATION_ENABLED_KEY, stored),
-        )
-
-    if connection is not None:
-        _write(connection)
-    else:
-        with transaction() as con:
-            _write(con)
+    upsert_setting(
+        EVIDENCE_ROTATION_ENABLED_KEY,
+        "1" if normalized else "0",
+        connection=connection,
+    )
     return normalized
 
 

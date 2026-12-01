@@ -95,16 +95,21 @@ export function reconcileDiscoverWorkspaceReload<T extends ReconcilableBook>(
     const preservedRunId =
       activeRunIdOverride !== null ? activeRunIdOverride : priorRunId;
 
+    const nextRecommendedCount = nextBooks.filter(
+      (book) => book.status === "recommended",
+    ).length;
+
     if (!preservedRunId) {
       return {
         activeRunIdOverride,
-        discoverSessionInitializedOverride,
+        discoverSessionInitializedOverride:
+          unfilteredDiscoverOffset === 0 && nextRecommendedCount > 0
+            ? false
+            : discoverSessionInitializedOverride,
         workspaceBooks: [...nextBooks],
         additionalDiscoverBooks: [],
         bookStatusOverrides: {},
-        unfilteredDiscoverOffset: nextBooks.filter(
-          (book) => book.status === "recommended",
-        ).length,
+        unfilteredDiscoverOffset: nextRecommendedCount,
         unfilteredDiscoverHasMore: nextRecommendationsHasMore,
       };
     }
@@ -136,6 +141,23 @@ export function reconcileDiscoverWorkspaceReload<T extends ReconcilableBook>(
         effectiveBeforeReload(book) === "recommended" &&
         !serverNonRecommendedIds.has(book.id),
     );
+
+    if (
+      unfilteredDiscoverOffset === 0 &&
+      preservedWorkspaceRecommended.length === 0 &&
+      preservedAdditionalDiscover.length === 0 &&
+      nextRecommendedCount > 0
+    ) {
+      return {
+        activeRunIdOverride: null,
+        discoverSessionInitializedOverride: false,
+        workspaceBooks: [...nextBooks],
+        additionalDiscoverBooks: [],
+        bookStatusOverrides: {},
+        unfilteredDiscoverOffset: nextRecommendedCount,
+        unfilteredDiscoverHasMore: nextRecommendationsHasMore,
+      };
+    }
     const freshNonRecommended = nextBooks.filter(
       (book) =>
         book.status !== "recommended" && !preservedIds.has(book.id),

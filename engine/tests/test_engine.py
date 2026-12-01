@@ -1466,6 +1466,60 @@ def test_source_filters_match_genres_and_keep_untagged_books():
     ) == []
 
 
+def test_parse_book_items_extracts_rss_and_atom_categories_and_strips_noise():
+    rss = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <title>Publisher Dispatches</title>
+        <item>
+          <title>A Memory Called Empire</title>
+          <author>Arkady Martine</author>
+          <link>https://books.example.test/memory-called-empire</link>
+          <category>Science Fiction</category>
+          <category domain="https://books.example.test/topics">Space Opera</category>
+          <category>science-fiction</category>
+        </item>
+        <item>
+          <title>Editorial Weekly Pick</title>
+          <author>A Critic</author>
+          <link>https://books.example.test/weekly-pick</link>
+          <category>Staff Picks</category>
+          <category>813.54</category>
+          <category>12345</category>
+        </item>
+      </channel>
+    </rss>"""
+    rss_items = parse_book_items(
+        rss, "application/rss+xml", "https://books.example.test/feed.xml"
+    )
+    assert len(rss_items) == 2
+    assert rss_items[0]["genres"] == ["Science Fiction", "Space Opera"]
+    assert rss_items[1]["genres"] == []
+
+    atom = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <title>Speculative Releases</title>
+      <entry>
+        <title>The Spear Cuts Through Water</title>
+        <author><name>Simon Jimenez</name></author>
+        <link href="https://books.example.test/spear" />
+        <category term="science-fiction" label="Science Fiction" />
+        <category term="sff" label="Speculative Fiction" />
+        <category term="Epic Fantasy" />
+      </entry>
+    </feed>"""
+    atom_items = parse_book_items(
+        atom, "application/atom+xml", "https://books.example.test/atom.xml"
+    )
+    assert len(atom_items) == 1
+    assert atom_items[0]["genres"] == [
+        "Science Fiction",
+        "Speculative Fiction",
+        "sff",
+        "Epic Fantasy",
+    ]
+
+
 def test_scan_source_applies_filters_and_removes_stale_unmatched_candidates(database, monkeypatch):
     async def fake_fetch(_url):
         return "application/json", [
@@ -1494,9 +1548,9 @@ def test_scan_source_applies_filters_and_removes_stale_unmatched_candidates(data
         )
 
     source = row("SELECT * FROM sources WHERE id=?", (cursor.lastrowid,))
-    assert asyncio.run(scan_source(source)) == 1
+    assert asyncio.run(scan_source(source)) == 2
     assert row("SELECT id FROM candidates WHERE title='Keep fantasy'")
-    assert row("SELECT id FROM candidates WHERE title='Keep untagged'") is None
+    assert row("SELECT id FROM candidates WHERE title='Keep untagged'")
     assert row("SELECT id FROM candidates WHERE title='Drop romance'") is None
     assert row("SELECT id FROM candidates WHERE title='Stale book'") is None
 
@@ -1572,6 +1626,18 @@ def test_one_time_source_is_imported_once_and_remains_visible(database, monkeypa
     source = row("SELECT * FROM sources WHERE id=?", (cursor.lastrowid,))
     assert source["enabled"] == 1 and source["last_scanned_at"]
     assert row("SELECT COUNT(*) count FROM candidates WHERE title='One Visit'")["count"] == 1
+    with TestClient(app, headers=authenticated_headers()) as client:
+        toggle_url = f"/api/sources/{cursor.lastrowid}/toggle"
+        disabled = client.put(toggle_url)
+        assert disabled.status_code == 200
+        assert disabled.json()["enabled"] == 0
+        reenabled = client.put(toggle_url)
+        assert reenabled.status_code == 200
+        result = reenabled.json()
+        assert result["enabled"] == 1
+        assert result["source"]["last_scanned_at"] == source["last_scanned_at"]
+        assert row("SELECT kind FROM jobs WHERE id=?", (result["job_id"],))["kind"] == "score"
+
     second = asyncio.run(handle_job("sync"))
     assert second["collected"] == 0 and route.call_count == 1
 
@@ -1702,6 +1768,311 @@ def test_scheduled_sync_retries_only_failed_sources_and_stops_after_all_fail(dat
     assert successful_id not in scanned
     assert result["skipped"] == "all_sources_failed"
     assert result["errors"][0]["id"] == failed_id
+
+
+@respx.mock
+def test_sync_fetches_sources_concurrently_with_single_shared_client_and_semaphore(
+    database, monkeypatch
+):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+
+    async def no_enrichment(items):
+        return items
+
+    async def no_metadata():
+        return 0
+
+    async def no_audit(*, only_pending=False, limit=None):
+        return {"audited": 0, "accepted": 0, "quarantine": 0, "rejected": 0, "enriched": 0}
+
+    monkeypatch.setattr(ingestion, "enrich_book_metadata", no_enrichment)
+    monkeypatch.setattr(main, "refresh_missing_candidate_metadata", no_metadata)
+    monkeypatch.setattr(main, "audit_candidates", no_audit)
+
+    original_source_client = ingestion._source_client
+    created_clients: list[httpx.AsyncClient] = []
+
+    def tracking_source_client() -> httpx.AsyncClient:
+        client = original_source_client()
+        created_clients.append(client)
+        return client
+
+    monkeypatch.setattr(ingestion, "_source_client", tracking_source_client)
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        for idx in range(10):
+            con.execute(
+                "INSERT INTO sources(name,url,enabled,lifecycle) VALUES(?,?,1,'permanent')",
+                (f"Feed {idx}", f"https://feed-{idx}.example.test/books.xml"),
+            )
+
+    in_flight = 0
+    max_in_flight = 0
+    seen_hosts: list[str] = []
+
+    async def feed_side_effect(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, max_in_flight
+        host = request.headers.get("Host", "")
+        seen_hosts.append(host)
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.08)
+            rss = f"""<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0"><channel>
+              <item>
+                <title>Title from {host}</title>
+                <author>Author {host}</author>
+                <description>Synopsis for {host}</description>
+                <link>https://{host}/book</link>
+              </item>
+            </channel></rss>"""
+            return httpx.Response(
+                200, text=rss, headers={"content-type": "application/rss+xml"}
+            )
+        finally:
+            in_flight -= 1
+
+    respx.get("https://93.184.216.34/books.xml").mock(side_effect=feed_side_effect)
+
+    result = asyncio.run(handle_job("sync"))
+
+    assert result["collected"] == 10
+    assert result["errors"] == []
+    assert len(created_clients) == 1
+    assert max_in_flight == ingestion.SOURCE_SYNC_CONCURRENCY == 8
+    assert set(seen_hosts) == {f"feed-{idx}.example.test" for idx in range(10)}
+
+
+@respx.mock
+def test_sync_commit_gate_preserves_earlier_source_ownership_when_later_feed_finishes_first(
+    database, monkeypatch
+):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+
+    async def no_enrichment(items):
+        return items
+
+    async def no_metadata():
+        return 0
+
+    async def no_audit(*, only_pending=False, limit=None):
+        return {"audited": 0, "accepted": 0, "quarantine": 0, "rejected": 0, "enriched": 0}
+
+    monkeypatch.setattr(ingestion, "enrich_book_metadata", no_enrichment)
+    monkeypatch.setattr(main, "refresh_missing_candidate_metadata", no_metadata)
+    monkeypatch.setattr(main, "audit_candidates", no_audit)
+
+    original_finalize = ingestion._finalize_scanned_source_items
+    commit_order: list[int] = []
+
+    def tracking_finalize(source, items, remaining_items, raw_count):
+        commit_order.append(int(source["id"]))
+        return original_finalize(source, items, remaining_items, raw_count)
+
+    monkeypatch.setattr(ingestion, "_finalize_scanned_source_items", tracking_finalize)
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        con.execute("DELETE FROM candidates")
+        earlier_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,lifecycle) VALUES(?,?,1,'permanent')",
+            ("Slow earlier feed", "https://slow.example.test/shared.json"),
+        ).lastrowid
+        later_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,lifecycle) VALUES(?,?,1,'permanent')",
+            ("Fast later feed", "https://fast.example.test/shared.json"),
+        ).lastrowid
+    assert earlier_id < later_id
+
+    fetch_completed_order: list[str] = []
+
+    async def shared_feed_side_effect(request: httpx.Request) -> httpx.Response:
+        host = request.headers.get("Host", "")
+        if host == "slow.example.test":
+            await asyncio.sleep(0.12)
+            payload = {
+                "@type": "Book",
+                "name": "Shared Horizon",
+                "author": "Clara Vance",
+                "description": "Earlier curated synopsis.",
+                "isbn": "9780061120084",
+                "url": "https://slow.example.test/books/shared-horizon",
+            }
+        else:
+            payload = {
+                "@type": "Book",
+                "name": "Shared Horizon",
+                "author": "Clara Vance",
+                "description": "Later fast synopsis.",
+                "isbn": "9780143127741",
+                "url": "https://fast.example.test/books/shared-horizon",
+            }
+        fetch_completed_order.append(host)
+        return httpx.Response(200, json=payload)
+
+    respx.get("https://93.184.216.34/shared.json").mock(
+        side_effect=shared_feed_side_effect
+    )
+
+    result = asyncio.run(handle_job("sync"))
+
+    assert result["collected"] == 2
+    assert result["errors"] == []
+    assert fetch_completed_order == ["fast.example.test", "slow.example.test"]
+    assert commit_order == [earlier_id, later_id]
+    candidate = row(
+        "SELECT * FROM candidates WHERE normalized_key=?",
+        (normalize_key("Shared Horizon", "Clara Vance"),),
+    )
+    assert candidate["source_id"] == earlier_id
+    assert candidate["description"] == "Earlier curated synopsis."
+    assert candidate["isbn13"] == "9780061120084"
+
+
+@respx.mock
+def test_sync_isolates_failures_unblocks_commit_gate_isolates_goodreads_blogs_and_skips_empty_client(
+    database, monkeypatch
+):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+
+    async def no_enrichment(items):
+        return items
+
+    async def no_metadata():
+        return 0
+
+    async def no_audit(*, only_pending=False, limit=None):
+        return {"audited": 0, "accepted": 0, "quarantine": 0, "rejected": 0, "enriched": 0}
+
+    monkeypatch.setattr(ingestion, "enrich_book_metadata", no_enrichment)
+    monkeypatch.setattr(main, "refresh_missing_candidate_metadata", no_metadata)
+    monkeypatch.setattr(main, "audit_candidates", no_audit)
+
+    original_source_client = ingestion._source_client
+    created_clients: list[httpx.AsyncClient] = []
+
+    def tracking_source_client() -> httpx.AsyncClient:
+        client = original_source_client()
+        created_clients.append(client)
+        return client
+
+    monkeypatch.setattr(ingestion, "_source_client", tracking_source_client)
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+
+    empty_sync = asyncio.run(handle_job("sync"))
+    assert empty_sync["collected"] == 0
+    assert empty_sync["errors"] == []
+    assert created_clients == []
+
+    with transaction() as con:
+        timeout_one_time_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,lifecycle) VALUES(?,?,1,'one_time')",
+            ("Timed out one-time", "https://timeout.example.test/feed.xml"),
+        ).lastrowid
+        healthy_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,lifecycle) VALUES(?,?,1,'permanent')",
+            ("Healthy feed", "https://healthy.example.test/feed.xml"),
+        ).lastrowid
+        blog_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,lifecycle) VALUES(?,?,1,'permanent')",
+            ("Goodreads blog", "https://www.goodreads.com/blog/show/99-upcoming"),
+        ).lastrowid
+
+    async def feed_handler(request: httpx.Request) -> httpx.Response:
+        host = request.headers.get("Host", "")
+        if host == "timeout.example.test":
+            await asyncio.sleep(0.06)
+            raise httpx.ReadTimeout("source timed out", request=request)
+        rss = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item><title>Healthy Arrival</title><author>Nora Bell</author></item>
+        </channel></rss>"""
+        return httpx.Response(
+            200, text=rss, headers={"content-type": "application/rss+xml"}
+        )
+
+    respx.get("https://93.184.216.34/feed.xml").mock(side_effect=feed_handler)
+    respx.get("https://93.184.216.34/blog/show/99-upcoming").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<html><body>
+            <div class="tooltipTrigger book" data-resource-id="77">
+              <a href="/book/show/77-blog-pick">Blog Pick</a>
+            </div>
+            </body></html>""",
+            headers={"content-type": "text/html"},
+        )
+    )
+    respx.get("https://93.184.216.34/tooltips").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "tooltips": {
+                    "Book.77": """<section class='tooltip'>
+                      <h2><a class='readable' href='/book/show/77-blog-pick'>Blog Pick</a></h2>
+                      by <a class='authorName'>Eli Stone</a>
+                    </section>"""
+                }
+            },
+        )
+    )
+
+    mixed_result = asyncio.run(handle_job("sync"))
+    assert mixed_result["collected"] == 2
+    assert [err["id"] for err in mixed_result["errors"]] == [timeout_one_time_id]
+    # 1 shared sync client + 1 isolated Goodreads blog client.
+    assert len(created_clients) == 2
+
+    timed_out_row = row("SELECT * FROM sources WHERE id=?", (timeout_one_time_id,))
+    assert timed_out_row["last_status"].startswith("error:")
+    assert timed_out_row["last_scanned_at"] is None
+    assert row("SELECT last_status FROM sources WHERE id=?", (healthy_id,))["last_status"] == "ok:1"
+    assert row("SELECT last_status FROM sources WHERE id=?", (blog_id,))["last_status"] == "ok:1"
+
+    # Verify concurrent sync_due when all due permanent feeds fail out of order.
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        due_slow_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,lifecycle) VALUES(?,?,1,'permanent')",
+            ("Due slow fail", "https://due-slow.example.test/fail.xml"),
+        ).lastrowid
+        due_fast_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,lifecycle) VALUES(?,?,1,'permanent')",
+            ("Due fast fail", "https://due-fast.example.test/fail.xml"),
+        ).lastrowid
+
+    async def fail_handler(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("Host") == "due-slow.example.test":
+            await asyncio.sleep(0.05)
+        return httpx.Response(503, text="unavailable", headers={"content-type": "text/plain"})
+
+    respx.get("https://93.184.216.34/fail.xml").mock(side_effect=fail_handler)
+
+    due_failed = asyncio.run(handle_job("sync_due"))
+    assert due_failed["skipped"] == "all_sources_failed"
+    assert [err["id"] for err in due_failed["errors"]] == [due_slow_id, due_fast_id]
 
 
 def test_goodreads_rss_scheduler_retries_failed_daily_job_with_a_cap(database):
@@ -2132,7 +2503,7 @@ def test_private_source_addresses_are_rejected(monkeypatch):
     with pytest.raises(ValueError, match="Private"):
         validate_public_url("https://books.example.test/list")
 
-def test_nyt_source_endpoints_reject_inline_credentials():
+def test_nyt_source_endpoints_reject_inline_credentials(database):
     url = "https://api.nytimes.com/svc/books/v3/lists/overview.json?api-key=never-store-this"
     with TestClient(app, headers=authenticated_headers()) as client:
         preview = client.post("/api/sources/preview", json={"url": url})
@@ -2249,7 +2620,7 @@ def test_overview_payload_reuses_one_database_connection(database, monkeypatch):
     connections = []
     original_connect = main_module.connect
     unsealed_values = []
-    original_unseal = main_module.unseal
+    original_unseal = engine_database.unseal
     statements = []
 
     def capture_connect():
@@ -2263,7 +2634,7 @@ def test_overview_payload_reuses_one_database_connection(database, monkeypatch):
         return original_unseal(value)
 
     monkeypatch.setattr(main_module, "connect", capture_connect)
-    monkeypatch.setattr(main_module, "unseal", count_unseal)
+    monkeypatch.setattr(engine_database, "unseal", count_unseal)
     overview = main_module.overview_payload()
 
     assert len(overview["recommendations"]) == 4
@@ -2432,6 +2803,141 @@ def test_settings_reject_private_librarr_host_even_with_a_key(database):
     assert private.get("librarr_api_key", "") == ""
 
 
+def test_settings_clear_flags_wipe_keys_and_preserve_on_failed_health_check(
+    database, monkeypatch
+):
+    import afterword_engine.main as main_module
+    from afterword_engine.librarr import _service
+
+    monkeypatch.setattr(main_module.settings, "embedding_allowed_hosts", "embed.example.org")
+
+    health_calls: list[tuple[str, str, str, str]] = []
+    reject_keyless = False
+
+    class FakeEmbedder:
+        def __init__(self, backend: str, model: str, url: str, key: str):
+            self.backend = backend
+            self.model = model
+            self.url = url
+            self.key = key
+
+        async def health(self):
+            health_calls.append((self.backend, self.model, self.url, self.key))
+            if reject_keyless and not self.key:
+                return {"ok": False, "error": "401 Unauthorized"}
+            return {"ok": True, "backend": self.backend, "model": self.model, "dimensions": 2}
+
+    monkeypatch.setattr(
+        main_module,
+        "get_embedder",
+        lambda backend, model, url, key: FakeEmbedder(backend, model, url, key),
+    )
+
+    headers = authenticated_headers()
+    with TestClient(app, headers=headers) as client:
+        initial = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "openai-compatible",
+                "embedding_model": "bge-m3",
+                "embedding_url": "https://embed.example.org/v1",
+                "embedding_api_key": "k-emb1",
+                "librarr_url": "http://librarr:5050",
+                "librarr_api_key": "k-lib1",
+                "librarr_media_type": "ebook",
+            },
+        )
+        assert initial.status_code == 200
+        assert health_calls[-1] == (
+            "openai-compatible",
+            "bge-m3",
+            "https://embed.example.org/v1",
+            "k-emb1",
+        )
+
+        # Clear flags default to False: blank keys still preserve stored values.
+        preserved = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "openai-compatible",
+                "embedding_model": "bge-m3",
+                "embedding_url": "https://embed.example.org/v1",
+                "embedding_api_key": "",
+                "clear_embedding_api_key": False,
+                "librarr_url": "http://librarr:5050",
+                "librarr_api_key": "",
+                "clear_librarr_api_key": False,
+                "librarr_media_type": "ebook",
+            },
+        )
+        assert preserved.status_code == 200
+        assert preserved.json()["embedding"]["checked"] is False
+        assert main_module.private_settings()["embedding_api_key"] == "k-emb1"
+        assert main_module.private_settings()["librarr_api_key"] == "k-lib1"
+
+        # Failed keyless health check on authenticated host returns 400 without wiping stored key.
+        reject_keyless = True
+        failed_clear = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "openai-compatible",
+                "embedding_model": "bge-m3",
+                "embedding_url": "https://embed.example.org/v1",
+                "embedding_api_key": "",
+                "clear_embedding_api_key": True,
+            },
+        )
+        assert failed_clear.status_code == 400
+        assert "401 Unauthorized" in failed_clear.json()["detail"]
+        assert health_calls[-1][-1] == ""
+        assert main_module.private_settings()["embedding_api_key"] == "k-emb1"
+
+        # Successful clear wipes embedding_api_key and triggers health check with empty key.
+        reject_keyless = False
+        cleared_emb = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "openai-compatible",
+                "embedding_model": "bge-m3",
+                "embedding_url": "https://embed.example.org/v1",
+                "embedding_api_key": "",
+                "clear_embedding_api_key": True,
+            },
+        )
+        assert cleared_emb.status_code == 200
+        assert cleared_emb.json()["embedding"]["ok"] is True
+        assert main_module.private_settings()["embedding_api_key"] == ""
+        assert main_module.safe_settings()["embedding_api_key_set"] is False
+
+        # Disconnecting Librarr clears URL and API key; stale Librarr calls are rejected.
+        disconnected = client.put(
+            "/api/settings",
+            json={
+                "librarr_url": "",
+                "librarr_api_key": "",
+                "clear_librarr_api_key": True,
+            },
+        )
+        assert disconnected.status_code == 200
+        assert main_module.private_settings()["librarr_url"] == ""
+        assert main_module.private_settings()["librarr_api_key"] == ""
+        assert main_module.safe_settings()["librarr_api_key_set"] is False
+        with pytest.raises(ValueError, match="Connect Librarr first"):
+            _service(main_module.private_settings())
+
+        candidate_id = row("SELECT id FROM candidates LIMIT 1")["id"]
+        assert (
+            client.post(
+                f"/api/recommendations/{candidate_id}/feedback",
+                json={"action": "save"},
+            ).status_code
+            == 200
+        )
+        stale_import = client.post(f"/api/recommendations/{candidate_id}/import", json={})
+        assert stale_import.status_code == 409
+        assert stale_import.json()["detail"] == "Connect Librarr first"
+
+
 def test_toggle_default_source_is_atomic_and_returns_404_when_absent(database):
     default_source = row("SELECT id, enabled FROM sources WHERE is_default=1")
     assert default_source["enabled"] == 1
@@ -2492,6 +2998,126 @@ def test_nyt_books_key_is_encrypted_and_only_added_to_outgoing_requests(database
         "offset": ["0"],
         "api-key": ["nyt-test-key"],
     }
+
+
+def test_upsert_settings_seals_all_registered_keys_and_clears_empty_values(
+    database, monkeypatch
+):
+    import uuid
+
+    expected_keys = frozenset(
+        {
+            "association_google_books_api_key",
+            "association_librarything_api_key",
+            "digest_discord_webhook_url",
+            "digest_smtp_password",
+            "digest_smtp_username",
+            "embedding_api_key",
+            "goodreads_rss_url",
+            "librarr_api_key",
+            "llm_rerank_api_key",
+            "nyt_api_key",
+        }
+    )
+    assert engine_database.SECRET_SETTING_KEYS == expected_keys
+    assert main.private_settings is engine_database.private_settings
+
+    sample_values = {
+        key: f"val-{index}-{uuid.uuid4().hex[:8]}"
+        for index, key in enumerate(sorted(expected_keys))
+    }
+    sealed_inputs: list[str] = []
+    original_seal = engine_database.seal
+
+    def count_seal(value: str) -> str:
+        sealed_inputs.append(value)
+        return original_seal(value)
+
+    monkeypatch.setattr(engine_database, "seal", count_seal)
+    engine_database.upsert_settings(
+        {**sample_values, "source_sync_interval_hours": "12"}
+    )
+
+    assert sorted(sealed_inputs) == sorted(sample_values.values())
+    plain_row = row(
+        "SELECT value,secret FROM settings WHERE key='source_sync_interval_hours'"
+    )
+    assert plain_row == {"value": "12", "secret": 0}
+
+    decrypted_all = main.private_settings()
+    assert decrypted_all["source_sync_interval_hours"] == "12"
+    for key, expected_val in sample_values.items():
+        stored_row = row("SELECT value,secret FROM settings WHERE key=?", (key,))
+        assert stored_row["secret"] == 1
+        assert stored_row["value"].startswith("fernet:")
+        assert expected_val not in stored_row["value"]
+        assert engine_database.private_setting(key) == expected_val
+        assert decrypted_all[key] == expected_val
+
+    sealed_inputs.clear()
+    engine_database.upsert_settings({key: "" for key in expected_keys})
+    engine_database.upsert_setting("nyt_api_key", "")
+    assert sealed_inputs == []
+
+    cleared_all = engine_database.private_settings()
+    for key in expected_keys:
+        cleared_row = row("SELECT value,secret FROM settings WHERE key=?", (key,))
+        assert cleared_row == {"value": "", "secret": 1}
+        assert engine_database.private_setting(key) == ""
+        assert cleared_all[key] == ""
+
+
+def test_upsert_setting_and_settings_reuse_supplied_connection_atomically(
+    database, monkeypatch
+):
+    import uuid
+    from contextlib import contextmanager
+
+    transaction_calls = 0
+    original_transaction = engine_database.transaction
+
+    @contextmanager
+    def count_transaction():
+        nonlocal transaction_calls
+        transaction_calls += 1
+        with original_transaction() as con:
+            yield con
+
+    monkeypatch.setattr(engine_database, "transaction", count_transaction)
+
+    engine_database.upsert_settings({})
+    assert transaction_calls == 0
+
+    sample_nyt = f"val-{uuid.uuid4().hex[:8]}"
+    with engine_database.transaction() as con:
+        engine_database.upsert_setting(
+            "source_sync_interval_hours", "6", connection=con
+        )
+        engine_database.upsert_settings(
+            {"librarr_media_type": "ebook", "nyt_api_key": sample_nyt},
+            connection=con,
+        )
+        assert (
+            engine_database.private_setting("nyt_api_key", connection=con)
+            == sample_nyt
+        )
+        in_tx = engine_database.private_settings(con)
+        assert in_tx["source_sync_interval_hours"] == "6"
+        assert in_tx["librarr_media_type"] == "ebook"
+        assert in_tx["nyt_api_key"] == sample_nyt
+
+    assert transaction_calls == 1
+    assert engine_database.private_setting("source_sync_interval_hours") == "6"
+
+    with pytest.raises(RuntimeError, match="abort outer"):
+        with engine_database.transaction() as con:
+            engine_database.upsert_setting(
+                "source_sync_interval_hours", "99", connection=con
+            )
+            raise RuntimeError("abort outer")
+
+    assert transaction_calls == 2
+    assert engine_database.private_setting("source_sync_interval_hours") == "6"
 
 
 def test_nyt_import_uses_key_but_keeps_source_metadata_credential_free(database, monkeypatch):
@@ -4035,12 +4661,19 @@ def test_initialize_removes_retired_llm_data_from_v11_database(tmp_path):
 
 
 @respx.mock
-def test_openai_compatible_normalizes_v1_and_orders_vectors():
-    route = respx.post("https://embeddings.example/v1/embeddings").mock(return_value=httpx.Response(200, json={"data":[{"index":1,"embedding":[0,1]},{"index":0,"embedding":[1,0]}]}))
+def test_openai_compatible_normalizes_v1_and_orders_vectors(monkeypatch):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    route = respx.post("https://93.184.216.34/v1/embeddings").mock(return_value=httpx.Response(200, json={"data":[{"index":1,"embedding":[0,1]},{"index":0,"embedding":[1,0]}]}))
     embedder = get_embedder("openai-compatible", "test-model", "https://embeddings.example/v1", "secret")
     assert asyncio.run(embedder.embed(["first","second"])) == [[1,0],[0,1]]
     assert route.called
     assert route.calls[0].request.headers["authorization"] == "Bearer secret"
+    assert route.calls[0].request.headers["host"] == "embeddings.example"
+    assert route.calls[0].request.extensions["sni_hostname"] == "embeddings.example"
 
 @respx.mock
 def test_librarr_import_contract_and_idempotency(database):

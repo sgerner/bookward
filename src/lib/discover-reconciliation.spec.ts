@@ -194,6 +194,59 @@ describe("discover reconciliation helpers", () => {
     expect(reconciled!.additionalDiscoverBooks.map((b) => b.id)).toEqual([25]);
   });
 
+  it("adopts newly scanned recommended books and resets empty Discover session on cold-start track_run=false reloads", () => {
+    const scannedBooks: TestBook[] = [
+      { id: 10, title: "Scanned 1", author: "Author 1", status: "recommended" },
+      { id: 11, title: "Scanned 2", author: "Author 2", status: "recommended" },
+    ];
+
+    const fromEmptyRun = reconcileDiscoverWorkspaceReload({
+      previousBooksSnapshot: [],
+      priorRunId: "run-empty",
+      activeRunIdOverride: null,
+      discoverSessionInitializedOverride: true,
+      workspaceBooks: [],
+      additionalDiscoverBooks: [],
+      bookStatusOverrides: {},
+      unfilteredDiscoverOffset: 0,
+      unfilteredDiscoverHasMore: false,
+      nextBooks: scannedBooks,
+      nextDecisions: [],
+      nextRunId: "",
+      nextRecommendationsHasMore: true,
+    });
+    expect(fromEmptyRun).toEqual({
+      activeRunIdOverride: null,
+      discoverSessionInitializedOverride: false,
+      workspaceBooks: scannedBooks,
+      additionalDiscoverBooks: [],
+      bookStatusOverrides: {},
+      unfilteredDiscoverOffset: 2,
+      unfilteredDiscoverHasMore: true,
+    });
+
+    // When unfilteredDiscoverOffset > 0 (user triaged all loaded cards), keep active session empty instead of resetting.
+    const afterFullTriage = reconcileDiscoverWorkspaceReload({
+      previousBooksSnapshot: scannedBooks,
+      priorRunId: "run-active",
+      activeRunIdOverride: null,
+      discoverSessionInitializedOverride: true,
+      workspaceBooks: [{ id: 10, title: "Scanned 1", author: "Author 1", status: "saved" }],
+      additionalDiscoverBooks: [],
+      bookStatusOverrides: {},
+      unfilteredDiscoverOffset: 24,
+      unfilteredDiscoverHasMore: true,
+      nextBooks: scannedBooks,
+      nextDecisions: [],
+      nextRunId: "",
+      nextRecommendationsHasMore: true,
+    });
+    expect(afterFullTriage!.activeRunIdOverride).toBe("run-active");
+    expect(afterFullTriage!.discoverSessionInitializedOverride).toBe(true);
+    expect(afterFullTriage!.workspaceBooks).toEqual([]);
+    expect(afterFullTriage!.unfilteredDiscoverOffset).toBe(24);
+  });
+
   it("handles initial mount, off-Discover track_run=false reloads, and fresh SSR Discover runs cleanly", () => {
     const sampleBook: TestBook = {
       id: 1,
