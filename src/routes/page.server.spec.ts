@@ -731,6 +731,38 @@ describe("page actions", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("rejects a custom source when tagged feed entries do not match genre filters", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          count: 0,
+          raw_count: 4,
+          untagged_count: 0,
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.set("label", "Tagged Romance Feed");
+    body.set("url", "https://books.example/romance.xml");
+    body.set("includeGenres", "science fiction");
+    const result = (await actions.source!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never)) as { status: number; data: { message: string; error: boolean } };
+    expect(result).toMatchObject({
+      status: 400,
+      data: {
+        message: "No books matched these filters.",
+        error: true,
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("persists the resolved feed URL from preview while keeping the website hostname as default name", async () => {
     const fetchMock = vi
       .fn()
@@ -1120,6 +1152,224 @@ describe("page actions", () => {
       message: "Source changed to a permanent feed.",
       delta: {
         sourcePatch: { id: 7, lifecycle: "permanent" },
+      },
+    });
+  });
+
+  it("allows untagged include_genres feeds across source, editSource, and configureSourceFilters while rejecting empty feeds", async () => {
+    const fetchMock = vi
+      .fn()
+      // 1-2: actions.source accepts untagged include_genres feed
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            raw_count: 25,
+            untagged_count: 25,
+            url: "https://feeds.example/untagged.xml",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 19 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // 3: actions.source rejects empty feed (raw_count: 0, untagged_count: 0)
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            raw_count: 0,
+            untagged_count: 0,
+            url: "https://feeds.example/empty.xml",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 4-6: actions.editSource accepts URL change for include_genres source when untagged_count > 0
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            {
+              id: 19,
+              label: "Sci-Fi List",
+              url: "https://feeds.example/old.xml",
+              kind: "web",
+              enabled: true,
+              is_default: false,
+              is_custom: true,
+              filters: { include_genres: ["Science fiction"], exclude_genres: [] },
+            },
+          ]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            raw_count: 18,
+            untagged_count: 18,
+            url: "https://feeds.example/new-untagged.xml",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 19, job_id: "job-19" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // 7: actions.configureSourceFilters preview reports both matched and untagged counts
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            raw_count: 15,
+            untagged_count: 15,
+            url: "https://feeds.example/new-untagged.xml",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 8-9: actions.configureSourceFilters save succeeds without zeroMatchConfirm when untagged_count > 0
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            raw_count: 15,
+            untagged_count: 15,
+            url: "https://feeds.example/new-untagged.xml",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 19, job_id: "job-20" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const addForm = new FormData();
+    addForm.set("label", "Sci-Fi List");
+    addForm.set("url", "https://feeds.example/untagged.xml");
+    addForm.set("lifecycle", "one_time");
+    addForm.set("includeGenres", "Science fiction");
+    const addResult = await actions.source!({
+      request: new Request("http://afterword.test", { method: "POST", body: addForm }),
+    } as never);
+    expect(addResult).toEqual({
+      message:
+        "One-time import added; its first scan is queued (25 untagged books queued for catalog verification).",
+      delta: {
+        sourceUpsert: {
+          id: 19,
+          name: "Sci-Fi List",
+          label: "Sci-Fi List",
+          url: "https://feeds.example/untagged.xml",
+          enabled: 1,
+          kind: "web",
+          is_default: 0,
+          is_custom: true,
+          lifecycle: "one_time",
+          filters: { include_genres: ["Science fiction"], exclude_genres: [] },
+          last_status: null,
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
+    });
+
+    const emptyForm = new FormData();
+    emptyForm.set("label", "Empty Feed");
+    emptyForm.set("url", "https://feeds.example/empty.xml");
+    emptyForm.set("includeGenres", "Science fiction");
+    const emptyResult = (await actions.source!({
+      request: new Request("http://afterword.test", { method: "POST", body: emptyForm }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(emptyResult.status).toBe(400);
+    expect(emptyResult.data.message).toBe(
+      "No recognizable books were found at that URL.",
+    );
+
+    const editForm = new FormData();
+    editForm.set("id", "19");
+    editForm.set("label", "Sci-Fi List");
+    editForm.set("url", "https://feeds.example/new-untagged.xml");
+    const editResult = await actions.editSource!({
+      request: new Request("http://afterword.test", { method: "POST", body: editForm }),
+    } as never);
+    expect(editResult).toEqual({
+      message:
+        "Source updated; a fresh scan is queued (18 untagged books queued for catalog verification). Earlier books stay attributed to this source.",
+      delta: {
+        sourceUpsert: {
+          id: 19,
+          name: "Sci-Fi List",
+          label: "Sci-Fi List",
+          url: "https://feeds.example/new-untagged.xml",
+          enabled: true,
+          kind: "web",
+          is_default: false,
+          is_custom: true,
+          filters: { include_genres: ["Science fiction"], exclude_genres: [] },
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
+    });
+
+    const filterPreviewForm = new FormData();
+    filterPreviewForm.set("id", "19");
+    filterPreviewForm.set("url", "https://feeds.example/new-untagged.xml");
+    filterPreviewForm.set("currentUrl", "https://feeds.example/new-untagged.xml");
+    filterPreviewForm.set("includeGenres", "Science fiction");
+    filterPreviewForm.set("intent", "preview");
+    const filterPreviewResult = await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: filterPreviewForm,
+      }),
+    } as never);
+    expect(filterPreviewResult).toMatchObject({
+      message:
+        "Preview matched 0 of 15 books directly; 15 untagged books will be verified in catalog audits.",
+      sourcePreview: {
+        id: 19,
+        count: 0,
+        rawCount: 15,
+        untaggedCount: 15,
+      },
+    });
+
+    const filterSaveForm = new FormData();
+    filterSaveForm.set("id", "19");
+    filterSaveForm.set("url", "https://feeds.example/new-untagged.xml");
+    filterSaveForm.set("currentUrl", "https://feeds.example/new-untagged.xml");
+    filterSaveForm.set("includeGenres", "Science fiction");
+    filterSaveForm.set("intent", "save");
+    const filterSaveResult = await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: filterSaveForm,
+      }),
+    } as never);
+    expect(filterSaveResult).toEqual({
+      message:
+        "Source filters updated (15 untagged books queued for catalog verification); a fresh scan is queued.",
+      delta: {
+        sourcePatch: {
+          id: 19,
+          filters: { include_genres: ["Science fiction"], exclude_genres: [] },
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
       },
     });
   });
@@ -2952,6 +3202,225 @@ describe("page actions", () => {
       last_error: "Catalog provider timed out",
       can_retry: true,
     });
+
+    const failingQualityFetch = vi.fn().mockImplementation((input: string) => {
+      if (input.includes("/api/candidates/quality")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ detail: "quality unavailable" }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(overview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", failingQualityFetch);
+
+    const fallbackResult = (await load({
+      url: new URL("http://afterword.test/?view=settings"),
+      locals: { user: null },
+    } as never)) as {
+      catalogQuality: {
+        statuses: unknown[];
+        identifiers: { total: number; with_isbn13: number; with_catalog_match: number };
+        audit: { status: string; active: boolean; remaining: number; can_retry: boolean };
+      };
+    };
+    expect(fallbackResult.catalogQuality).toMatchObject({
+      statuses: [],
+      identifiers: { total: 0, with_isbn13: 0, with_catalog_match: 0 },
+      audit: {
+        status: "idle",
+        active: false,
+        remaining: 0,
+        can_retry: false,
+      },
+    });
+  });
+
+  it("resets stale client polling overrides on catalog audit actions and revalidates load once on completion", async () => {
+    vi.useFakeTimers();
+    const { createCatalogQualityPoller } = await import("#lib/catalog-quality.js");
+    const overview = {
+      recommendations: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+    let overviewCalls = 0;
+    let currentQuality = {
+      statuses: [{ quality_status: "accepted", count: 50 }],
+      identifiers: { total: 100, with_isbn13: 50, with_catalog_match: 50 },
+      flags: {},
+      version: "candidate-quality-v4",
+      audit: {
+        status: "running",
+        active: true,
+        mode: "incremental",
+        last_mode: "incremental",
+        batch_size: 50,
+        subbatch_size: 10,
+        remaining: 50,
+        progress: 0.5,
+        started_at: "2026-11-28 21:00:00.000000",
+        completed_at: null,
+        job_id: "job-inc-1",
+        last_error: null,
+        can_retry: false,
+      },
+    };
+
+    const serverFetch = vi.fn().mockImplementation((input: string) => {
+      if (input.includes("/api/overview")) {
+        overviewCalls += 1;
+        return Promise.resolve(
+          new Response(JSON.stringify(overview), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
+      if (input.includes("/api/candidates/audit")) {
+        currentQuality = {
+          ...currentQuality,
+          audit: {
+            ...currentQuality.audit,
+            mode: "full",
+            last_mode: "full",
+            remaining: 100,
+            progress: 0,
+            job_id: "job-full-2",
+          },
+        };
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ job_id: "job-full-2", mode: "full", remaining: 100 }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      if (input.includes("/api/jobs/")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ status: "running", error: null, result: null }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      if (input.includes("/api/candidates/quality")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(currentQuality), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", serverFetch);
+
+    let serverData = (await load({
+      url: new URL("http://afterword.test/?view=settings"),
+      locals: { user: { profile_id: "profile-1" } },
+    } as never)) as { catalogQuality: typeof currentQuality };
+    expect(overviewCalls).toBe(1);
+
+    let catalogQualityOverride = null as typeof currentQuality | null;
+    let pollTick = 0;
+    const poller = createCatalogQualityPoller({
+      fetchImpl: async () => {
+        pollTick += 1;
+        const active = pollTick < 3;
+        currentQuality = {
+          ...currentQuality,
+          statuses: [{ quality_status: "accepted", count: 50 + pollTick * 25 }],
+          audit: {
+            ...currentQuality.audit,
+            status: active ? "running" : "complete",
+            active,
+            remaining: active ? 100 - pollTick * 50 : 0,
+            progress: active ? pollTick / 3 : 1,
+          },
+        };
+        return new Response(JSON.stringify(currentQuality), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      getProfileHeaders: () => ({ "x-bookward-profile": "profile-1" }),
+      onUpdate: (next) => {
+        catalogQualityOverride = next as typeof currentQuality;
+      },
+      onResetOverride: () => {
+        catalogQualityOverride = null;
+      },
+      onInvalidate: async () => {
+        serverData = (await load({
+          url: new URL("http://afterword.test/?view=settings"),
+          locals: { user: { profile_id: "profile-1" } },
+        } as never)) as { catalogQuality: typeof currentQuality };
+        poller.reset();
+      },
+    });
+
+    const cleanup = poller.start();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(catalogQualityOverride?.audit.remaining).toBe(50);
+    expect(overviewCalls).toBe(1);
+
+    // Submitting auditCatalog returns a delta without reloading /api/overview and resets stale overrides.
+    const form = new FormData();
+    form.set("mode", "full");
+    const actionPending = actions.auditCatalog!({
+      request: new Request("http://afterword.test", { method: "POST", body: form }),
+    } as never);
+    await vi.advanceTimersByTimeAsync(2 * 250);
+    const actionResult = await actionPending;
+    expect(actionResult).toMatchObject({
+      reloadWorkspace: false,
+      delta: {
+        catalogAuditPatch: expect.objectContaining({
+          active: true,
+          mode: "full",
+          remaining: 100,
+          job_id: "job-full-2",
+        }),
+      },
+    });
+    poller.reset();
+    expect(catalogQualityOverride).toBeNull();
+    expect(overviewCalls).toBe(1);
+
+    // Active poll tick 2 does not call /api/overview; tick 3 completes and revalidates load once.
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(overviewCalls).toBe(1);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(overviewCalls).toBe(2);
+    expect(serverData.catalogQuality.audit.active).toBe(false);
+
+    // Subsequent intervals after completion make zero additional /api/overview calls.
+    await vi.advanceTimersByTimeAsync(12000);
+    expect(overviewCalls).toBe(2);
+    cleanup();
   });
 
   it("queues incremental, full, and retried catalog audits through the engine", async () => {
