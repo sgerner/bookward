@@ -1,13 +1,138 @@
-import hashlib
-import os
-import time
 import asyncio
+import hashlib
+import ipaddress
+import os
+import re
+import time
+from urllib.parse import urlparse, urlunsplit
 import httpx
 import numpy as np
 from sklearn.feature_extraction.text import HashingVectorizer
 from .config import settings
 from .http_bounds import stream_json_async
-from .security import safe_error_message
+from .security import (
+    redact_url,
+    resolve_public_target,
+    safe_error_message,
+    sanitize_pinned_error_message,
+)
+
+_SAFE_EMBEDDING_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/%+:@-]*$")
+
+
+def embedding_allowed_hosts(raw: str | None = None) -> set[str]:
+    source = settings.embedding_allowed_hosts if raw is None else raw
+    return {
+        host.strip().lower().rstrip(".").strip("[]")
+        for host in str(source or "").split(",")
+        if host.strip().rstrip(".").strip("[]")
+    }
+
+
+def _canonical_embedding_url(base_url: str, suffix: str) -> tuple[httpx.URL, str]:
+    cleaned_base = str(base_url or "").strip().rstrip("/")
+    parsed = urlparse(cleaned_base)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Service URL must be a plain HTTP(S) origin") from exc
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("Service URL must be a plain HTTP(S) origin")
+    base_path = parsed.path.rstrip("/")
+    if "\\" in base_path or any(seg in {".", ".."} for seg in base_path.split("/")):
+        raise ValueError("Service URL must be a plain HTTP(S) origin")
+    full_path = f"{base_path}{suffix}"
+    if not _SAFE_EMBEDDING_PATH_RE.fullmatch(full_path):
+        raise ValueError("Service URL must be a plain HTTP(S) origin")
+    scheme = parsed.scheme.lower()
+    hostname = parsed.hostname.lower().rstrip(".")
+    try:
+        is_ipv6 = ipaddress.ip_address(hostname).version == 6
+    except ValueError:
+        is_ipv6 = False
+    authority_host = f"[{hostname}]" if is_ipv6 else hostname
+    authority = f"{authority_host}:{port}" if port is not None else authority_host
+    return httpx.URL(urlunsplit((scheme, authority, full_path, "", ""))), hostname
+
+
+async def _post_embedding_json(
+    base_url: str,
+    suffix: str,
+    *,
+    json_body: dict,
+    headers: dict[str, str] | None = None,
+):
+    original, hostname = _canonical_embedding_url(base_url, suffix)
+    request_headers = dict(headers or {})
+    if hostname in embedding_allowed_hosts():
+        async with httpx.AsyncClient(
+            timeout=120,
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            _response, payload = await stream_json_async(
+                client,
+                "POST",
+                original,
+                headers=request_headers,
+                json=json_body,
+                max_bytes=settings.embedding_max_bytes,
+                size_error="Embedding response is too large",
+            )
+            return payload
+
+    _, address, resolved_host = await asyncio.to_thread(
+        resolve_public_target,
+        str(original),
+        allow_http=original.scheme == "http",
+    )
+    pinned = original.copy_with(host=address)
+    default_port = 443 if original.scheme == "https" else 80
+    host_display = f"[{resolved_host}]" if ":" in resolved_host else resolved_host
+    host_header = (
+        host_display
+        if original.port in (None, default_port)
+        else f"{host_display}:{original.port}"
+    )
+    pinned_headers = {**request_headers, "Host": host_header}
+    async with httpx.AsyncClient(
+        timeout=120,
+        follow_redirects=False,
+        trust_env=False,
+    ) as client:
+        public_request = client.build_request("POST", redact_url(str(original)))
+        try:
+            _response, payload = await stream_json_async(
+                client,
+                "POST",
+                pinned,
+                headers=pinned_headers,
+                extensions={"sni_hostname": resolved_host},
+                json=json_body,
+                max_bytes=settings.embedding_max_bytes,
+                size_error="Embedding response is too large",
+                public_request=public_request,
+            )
+            return payload
+        except httpx.RequestError as exc:
+            sanitized = sanitize_pinned_error_message(
+                exc,
+                address=address,
+                hostname=resolved_host,
+            )
+            try:
+                rewritten = type(exc)(sanitized, request=public_request)
+            except TypeError:
+                rewritten = httpx.RequestError(sanitized, request=public_request)
+            raise rewritten from None
+
 
 class Embedder:
     name = "base"
@@ -20,6 +145,13 @@ class Embedder:
             dimensions = len(vectors[0]) if vectors else 0
             if not dimensions: raise ValueError("Provider returned an empty vector")
             return {"ok": True, "backend": self.name, "model": self.model, "dimensions":dimensions, "latency_ms":round((time.perf_counter()-started)*1000)}
+        except httpx.HTTPStatusError:
+            return {
+                "ok": False,
+                "backend": self.name,
+                "model": self.model,
+                "error": "Embedding provider returned an unsuccessful response",
+            }
         except Exception as exc:
             return {"ok":False,"backend":self.name,"model":self.model,"error":safe_error_message(exc, limit=500)}
 
@@ -47,18 +179,16 @@ class SentenceTransformerEmbedder(Embedder):
 
 class OllamaEmbedder(Embedder):
     name = "ollama"
-    def __init__(self, url, model): self.url, self.model = url.rstrip('/'), model
+    def __init__(self, url, model): self.url, self.model = str(url or "").strip().rstrip('/'), model
     async def embed(self, texts):
-        async with httpx.AsyncClient(timeout=120) as client:
-            _response, payload = await stream_json_async(
-                client,
-                "POST",
-                f"{self.url}/api/embed",
-                json={"model": self.model, "input": texts},
-                max_bytes=settings.embedding_max_bytes,
-                size_error="Embedding response is too large",
-            )
-            return payload["embeddings"]
+        payload = await _post_embedding_json(
+            self.url,
+            "/api/embed",
+            json_body={"model": self.model, "input": texts},
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("embeddings"), list):
+            raise ValueError("Embedding provider response must contain an embeddings list")
+        return payload["embeddings"]
 
 
 def _ordered_openai_embeddings(payload, expected_count: int) -> list[list[float]]:
@@ -91,21 +221,17 @@ def _ordered_openai_embeddings(payload, expected_count: int) -> list[list[float]
 
 class OpenAICompatibleEmbedder(Embedder):
     name = "openai-compatible"
-    def __init__(self, url, model, key): self.url, self.model, self.key = url.rstrip('/'), model, key
+    def __init__(self, url, model, key): self.url, self.model, self.key = str(url or "").strip().rstrip('/'), model, key
     async def embed(self, texts):
         headers = {"authorization": f"Bearer {self.key}"} if self.key else {}
-        async with httpx.AsyncClient(timeout=120) as client:
-            suffix = "/embeddings" if self.url.endswith("/v1") else "/v1/embeddings"
-            _response, payload = await stream_json_async(
-                client,
-                "POST",
-                f"{self.url}{suffix}",
-                headers=headers,
-                json={"model": self.model, "input": texts},
-                max_bytes=settings.embedding_max_bytes,
-                size_error="Embedding response is too large",
-            )
-            return _ordered_openai_embeddings(payload, len(texts))
+        suffix = "/embeddings" if self.url.endswith("/v1") else "/v1/embeddings"
+        payload = await _post_embedding_json(
+            self.url,
+            suffix,
+            headers=headers,
+            json_body={"model": self.model, "input": texts},
+        )
+        return _ordered_openai_embeddings(payload, len(texts))
 
 EMBEDDING_DEFAULT_MODELS = {
     "local": "hashing-768",
@@ -143,7 +269,8 @@ def get_embedder(backend=None, model=None, url=None, api_key=None):
     if backend == "openai-compatible":
         if not url: raise ValueError("OpenAI-compatible providers require an endpoint URL")
         if not model: raise ValueError("OpenAI-compatible providers require an explicit model name")
-        return OpenAICompatibleEmbedder(url, model, api_key or settings.embedding_api_key)
+        resolved_key = settings.embedding_api_key if api_key is None else api_key
+        return OpenAICompatibleEmbedder(url, model, resolved_key)
     raise ValueError(f"Unsupported embedding backend: {backend}")
 
 def cosine(left, right):

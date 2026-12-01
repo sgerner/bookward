@@ -216,6 +216,7 @@ def test_settings_api_validates_openai_compatible_models_and_dedupes_rebuild_job
         return _StubEmbedder(resolved_b, resolved_m)
 
     monkeypatch.setattr(main_module, "get_embedder", fake_get_embedder)
+    monkeypatch.setattr(settings, "embedding_allowed_hosts", "127.0.0.1")
     headers = authenticated_headers()
 
     with TestClient(app) as client:
