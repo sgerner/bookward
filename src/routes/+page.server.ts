@@ -3,6 +3,8 @@ import type { Actions, PageServerLoad } from "./$types";
 import {
   GOODREADS_CSV_LIMIT_MESSAGE,
   GOODREADS_CSV_MAX_BYTES,
+  OPML_LIMIT_MESSAGE,
+  OPML_MAX_BYTES,
   engine,
   engineStatus,
   isPayloadTooLarge,
@@ -450,8 +452,88 @@ async function handleCsvImport(request: Request) {
     );
     const provider =
       result.source === "storygraph_csv" ? "The StoryGraph" : "Goodreads";
-    const noun = result.imported === 1 ? "book" : "books";
+  const noun = result.imported === 1 ? "book" : "books";
     return { message: `Imported ${result.imported} ${noun} from ${provider}.` };
+  } catch (error) {
+    return fail(engineStatus(error), { message: message(error) });
+  }
+}
+type OpmlEngineResponse = {
+  imported: number;
+  duplicates: number;
+  skipped: number;
+  skip_reasons?: Array<{ url: string; reason: string }>;
+  job_id?: string | null;
+};
+async function handleOpmlImport(request: Request) {
+  let incoming: FormData;
+  try {
+    incoming = await request.formData();
+  } catch (error) {
+    if (isPayloadTooLarge(error)) {
+      return fail(413, { message: OPML_LIMIT_MESSAGE });
+    }
+    throw error;
+  }
+  const file = incoming.get("file");
+  if (!(file instanceof File) || file.size === 0) {
+    return fail(400, { message: "Choose an OPML or XML subscription file." });
+  }
+  if (file.size > OPML_MAX_BYTES) {
+    return fail(413, { message: OPML_LIMIT_MESSAGE });
+  }
+  const lifecycle = z
+    .enum(["permanent", "one_time"])
+    .catch("permanent")
+    .parse(incoming.get("lifecycle"));
+  const filters = sourceFiltersFromForm(incoming);
+  const body = new FormData();
+  body.set("file", file, file.name);
+  body.set("lifecycle", lifecycle);
+  body.set("filters", JSON.stringify(filters));
+  try {
+    const result = await engine<OpmlEngineResponse>("/api/sources/opml", {
+      method: "POST",
+      body,
+    });
+    const imported = Math.max(0, Number(result.imported ?? 0));
+    const duplicates = Math.max(0, Number(result.duplicates ?? 0));
+    const skipped = Math.max(0, Number(result.skipped ?? 0));
+    const skipReasons = Array.isArray(result.skip_reasons)
+      ? result.skip_reasons.slice(0, 25).map((entry) => ({
+          url: String(entry?.url ?? ""),
+          reason: String(entry?.reason ?? ""),
+        }))
+      : [];
+    const notes: string[] = [];
+    if (duplicates > 0) {
+      notes.push(`${duplicates} duplicate${duplicates === 1 ? "" : "s"}`);
+    }
+    if (skipped > 0) {
+      notes.push(`${skipped} skipped`);
+    }
+    const suffix = notes.length ? ` (${notes.join(", ")})` : "";
+    const noun =
+      lifecycle === "one_time"
+        ? imported === 1
+          ? "one-time import"
+          : "one-time imports"
+        : imported === 1
+          ? "permanent source"
+          : "permanent sources";
+    const summary =
+      imported > 0
+        ? `Added ${imported} ${noun}${suffix}; background scan queued.`
+        : `No new sources added${suffix}.`;
+    return {
+      message: summary,
+      opmlImport: {
+        imported,
+        duplicates,
+        skipped,
+        skipReasons,
+      },
+    };
   } catch (error) {
     return fail(engineStatus(error), { message: message(error) });
   }
@@ -762,6 +844,9 @@ export const actions: Actions = {
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
+  },
+  importOpml: async ({ request }) => {
+    return handleOpmlImport(request);
   },
   editSource: async ({ request }) => {
     const data = await request.formData();

@@ -2915,4 +2915,136 @@ describe("page actions", () => {
       "http://127.0.0.1:8000/api/sources/default/toggle",
     );
   });
+
+  it("validates OPML file presence and 2 MB size cap before calling the engine", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    for (const badFile of [null, "", new File([], "empty.opml")]) {
+      const body = new FormData();
+      if (badFile !== null) body.set("file", badFile);
+      const result = await actions.importOpml!({
+        request: new Request("http://afterword.test", { method: "POST", body }),
+      } as never);
+      expect(result).toMatchObject({
+        status: 400,
+        data: { message: "Choose an OPML or XML subscription file.", error: true },
+      });
+    }
+
+    const oversized = new FormData();
+    oversized.set(
+      "file",
+      new File([new Uint8Array(2_000_001)], "huge.opml", {
+        type: "text/x-opml",
+      }),
+    );
+    const tooLarge = await actions.importOpml!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: oversized,
+      }),
+    } as never);
+    expect(tooLarge).toMatchObject({
+      status: 413,
+      data: {
+        message:
+          "OPML files must be 2 MB or smaller (up to 250 feeds). Choose a smaller OPML file and try again.",
+        error: true,
+      },
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("forwards OPML uploads with lifecycle and normalized genre filters and formats batch summaries", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 2,
+            duplicates: 1,
+            skipped: 1,
+            skip_reasons: [
+              {
+                url: "http://insecure.example/feed.xml",
+                reason: "Only public HTTPS feed URLs are allowed.",
+              },
+            ],
+            job_id: "job-opml-1",
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 0,
+            duplicates: 2,
+            skipped: 0,
+            skip_reasons: [],
+            job_id: null,
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const xml = '<opml version="2.0"><body><outline xmlUrl="https://books.example/feed.xml"/></body></opml>';
+    const body = new FormData();
+    body.set("file", new File([xml], "feeds.opml", { type: "application/xml" }));
+    body.set("lifecycle", "one_time");
+    body.set("includeGenres", " Science Fiction, fantasy, science fiction ");
+    body.set("excludeGenres", " romance ");
+
+    const imported = await actions.importOpml!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(imported).toEqual({
+      message:
+        "Added 2 one-time imports (1 duplicate, 1 skipped); background scan queued.",
+      opmlImport: {
+        imported: 2,
+        duplicates: 1,
+        skipped: 1,
+        skipReasons: [
+          {
+            url: "http://insecure.example/feed.xml",
+            reason: "Only public HTTPS feed URLs are allowed.",
+          },
+        ],
+      },
+    });
+
+    const [target, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(target).toBe("http://127.0.0.1:8000/api/sources/opml");
+    expect(init.method).toBe("POST");
+    const forwardedForm = init.body as FormData;
+    expect(forwardedForm.get("lifecycle")).toBe("one_time");
+    expect(JSON.parse(String(forwardedForm.get("filters")))).toEqual({
+      include_genres: ["Science Fiction", "fantasy"],
+      exclude_genres: ["romance"],
+    });
+    const uploadedFile = forwardedForm.get("file") as File;
+    expect(uploadedFile.name).toBe("feeds.opml");
+
+    const reupload = await actions.importOpml!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(reupload).toEqual({
+      message: "No new sources added (2 duplicates).",
+      opmlImport: {
+        imported: 0,
+        duplicates: 2,
+        skipped: 0,
+        skipReasons: [],
+      },
+    });
+  });
 });

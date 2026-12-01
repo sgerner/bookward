@@ -712,6 +712,94 @@ def book_identity_match_keys(
     )
 
 
+def book_rows_match_asymmetrically(left, right) -> bool:
+    """Return whether two rows match without prefix-to-prefix sequel collisions."""
+
+    left_exact, left_prefix = book_row_exact_and_prefix_match_keys(left)
+    right_exact, right_prefix = book_row_exact_and_prefix_match_keys(right)
+    return bool(
+        (left_exact & (right_exact | right_prefix))
+        or (left_prefix & right_exact)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class AsymmetricIdentityLookup:
+    """Asymmetric identity index avoiding prefix-to-prefix sequel collisions.
+
+    Indexed rows contribute ``exact_keys`` to both ``exact_match_keys`` and
+    ``any_match_keys``, while ``prefix_keys`` enter ``any_match_keys`` only.
+    Query rows match ``query_exact`` against ``any_match_keys`` and
+    ``query_prefix`` against ``exact_match_keys``, preserving bare-to-subtitled
+    edition matches in both directions while rejecting collisions between two
+    distinct subtitled series volumes.
+    """
+
+    exact_match_keys: frozenset[tuple[str, ...]]
+    any_match_keys: frozenset[tuple[str, ...]]
+    rows_by_exact_key: dict[tuple[str, ...], tuple[object, ...]]
+    rows_by_any_key: dict[tuple[str, ...], tuple[object, ...]]
+
+    @classmethod
+    def from_rows(cls, items) -> "AsymmetricIdentityLookup":
+        exact_keys_set: set[tuple[str, ...]] = set()
+        any_keys_set: set[tuple[str, ...]] = set()
+        by_exact: dict[tuple[str, ...], list[object]] = {}
+        by_any: dict[tuple[str, ...], list[object]] = {}
+        for item in items:
+            item_exact, item_prefix = book_row_exact_and_prefix_match_keys(item)
+            for key in item_exact:
+                exact_keys_set.add(key)
+                any_keys_set.add(key)
+                by_exact.setdefault(key, []).append(item)
+                by_any.setdefault(key, []).append(item)
+            for key in item_prefix:
+                any_keys_set.add(key)
+                by_any.setdefault(key, []).append(item)
+        return cls(
+            exact_match_keys=frozenset(exact_keys_set),
+            any_match_keys=frozenset(any_keys_set),
+            rows_by_exact_key={key: tuple(rows) for key, rows in by_exact.items()},
+            rows_by_any_key={key: tuple(rows) for key, rows in by_any.items()},
+        )
+
+    def __bool__(self) -> bool:
+        return bool(self.any_match_keys)
+
+    def matches(self, item) -> bool:
+        """Return whether ``item`` matches any indexed row asymmetrically."""
+
+        if not self.any_match_keys:
+            return False
+        query_exact, query_prefix = book_row_exact_and_prefix_match_keys(item)
+        return bool(
+            (query_exact & self.any_match_keys)
+            or (query_prefix & self.exact_match_keys)
+        )
+
+    def matching_rows(self, item) -> list[object]:
+        """Return deduplicated indexed rows matching ``item`` in insertion order."""
+
+        if not self.any_match_keys:
+            return []
+        query_exact, query_prefix = book_row_exact_and_prefix_match_keys(item)
+        seen_object_ids: set[int] = set()
+        matched: list[object] = []
+        for key in query_exact:
+            for row in self.rows_by_any_key.get(key, ()):
+                marker = id(row)
+                if marker not in seen_object_ids:
+                    seen_object_ids.add(marker)
+                    matched.append(row)
+        for key in query_prefix:
+            for row in self.rows_by_exact_key.get(key, ()):
+                marker = id(row)
+                if marker not in seen_object_ids:
+                    seen_object_ids.add(marker)
+                    matched.append(row)
+        return matched
+
+
 def book_identity_match_index(items) -> set[tuple[str, ...]]:
     """Build a lookup index for a collection of title/author rows."""
 
