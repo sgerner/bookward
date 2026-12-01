@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 from pathlib import Path
 
@@ -549,7 +549,7 @@ def test_rapid_rating_edits_coalesce_and_running_score_queues_single_followup(da
 
 def test_rating_edits_preserve_cached_metadata_and_embeddings_without_lookup_jobs(database):
     headers = authenticated_headers()
-    checked_at = datetime.now(timezone.utc).isoformat()
+    checked_at = datetime.now(UTC).isoformat()
     client = TestClient(app, headers=headers)
     with transaction() as con:
         con.execute("DELETE FROM jobs")

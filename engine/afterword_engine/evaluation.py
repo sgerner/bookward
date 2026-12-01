@@ -16,7 +16,7 @@ import random
 import sqlite3
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from operator import itemgetter
 from pathlib import Path
@@ -85,14 +85,14 @@ def _time(value: Any) -> datetime | None:
                 except (TypeError, ValueError):
                     return None
     if result.tzinfo is None:
-        result = result.replace(tzinfo=timezone.utc)
-    return result.astimezone(timezone.utc)
+        result = result.replace(tzinfo=UTC)
+    return result.astimezone(UTC)
 
 
 def _time_sort_key(value: Any) -> tuple[datetime, str]:
     parsed = _time(value)
     return (
-        parsed if parsed is not None else datetime.min.replace(tzinfo=timezone.utc),
+        parsed if parsed is not None else datetime.min.replace(tzinfo=UTC),
         str(value or ""),
     )
 
@@ -1023,7 +1023,7 @@ def temporal_split(
     def run_time(group: list[Mapping[str, Any]]) -> tuple[datetime, str]:
         timestamp = group_timestamp(group)
         return (
-            timestamp if timestamp is not None else datetime.min.replace(tzinfo=timezone.utc),
+            timestamp if timestamp is not None else datetime.min.replace(tzinfo=UTC),
             str(group[0].get("run_id", "")),
         )
 
