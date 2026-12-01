@@ -1595,12 +1595,12 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
     ]
 
 
-def test_migration_36_preserves_sources_custom_columns_and_supports_storygraph_dnf(
+def test_migration_37_preserves_sources_custom_columns_and_supports_storygraph_dnf(
     tmp_path: Path, monkeypatch
 ) -> None:
     from afterword_engine.database import MIGRATIONS, _execute_migration_script, connect
 
-    db_path = tmp_path / "migration_36.db"
+    db_path = tmp_path / "migration_37.db"
     monkeypatch.setattr(settings, "db", str(db_path))
 
     con = sqlite3.connect(db_path)
@@ -1609,7 +1609,7 @@ def test_migration_36_preserves_sources_custom_columns_and_supports_storygraph_d
             "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
         for version, sql in MIGRATIONS:
-            if version >= 36:
+            if version >= 37:
                 break
             _execute_migration_script(con, sql)
             con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
@@ -1645,8 +1645,8 @@ def test_migration_36_preserves_sources_custom_columns_and_supports_storygraph_d
     initialize(seed_demo=False)
 
     with connect() as con:
-        applied_36 = con.execute(
-            "SELECT version FROM schema_migrations WHERE version = 36"
+        applied_37 = con.execute(
+            "SELECT version FROM schema_migrations WHERE version = 37"
         ).fetchone()
         preserved = [
             tuple(r)
@@ -1663,7 +1663,7 @@ def test_migration_36_preserves_sources_custom_columns_and_supports_storygraph_d
         )
         con.commit()
 
-    assert applied_36 is not None and applied_36[0] == 36
+    assert applied_37 is not None and applied_37[0] == 37
     assert preserved == [
         ("goodreads_csv", "to-read", "GR CSV Book", "csv-note"),
         ("goodreads_rss", "currently-reading", "GR RSS Book", "rss-note"),
@@ -1679,10 +1679,10 @@ def test_fresh_init_and_upgrades_from_v33_and_v34_run_migrations_once_and_preser
     from afterword_engine.database import MIGRATIONS, _execute_migration_script, connect
 
     expected_versions = list(range(1, len(MIGRATIONS) + 1))
-    assert MIGRATIONS[-1][0] == 36
+    assert MIGRATIONS[-1][0] == 37
 
-    # 1. Fresh initialization (and repeated initialize) runs 1..36 once each.
-    fresh_db = tmp_path / "fresh_v36.db"
+    # 1. Fresh initialization (and repeated initialize) runs 1..37 once each.
+    fresh_db = tmp_path / "fresh_v37.db"
     monkeypatch.setattr(settings, "db", str(fresh_db))
     executed_fresh: list[str] = []
     orig_exec = db_module._execute_migration_script
@@ -1709,7 +1709,7 @@ def test_fresh_init_and_upgrades_from_v33_and_v34_run_migrations_once_and_preser
         con.commit()
     assert versions == expected_versions
 
-    # 2. Upgrade from version 33: runs 34, 35, and 36 once each; both zero-rating repair (#359)
+    # 2. Upgrade from version 33: runs 34, 35, 36, and 37 once each; both zero-rating repair (#359)
     #    and source-scoped StoryGraph shelf rebuild (#411) survive.
     v33_db = tmp_path / "upgrade_from_v33.db"
     monkeypatch.setattr(settings, "db", str(v33_db))
@@ -1754,9 +1754,9 @@ def test_fresh_init_and_upgrades_from_v33_and_v34_run_migrations_once_and_preser
 
     monkeypatch.setattr(db_module, "_execute_migration_script", tracking_exec_v33)
     initialize(seed_demo=False)
-    assert len(executed_v33) == 3
+    assert len(executed_v33) == 4
     initialize(seed_demo=False)
-    assert len(executed_v33) == 3
+    assert len(executed_v33) == 4
     monkeypatch.setattr(db_module, "_execute_migration_script", orig_exec)
 
     with connect() as con:
@@ -1790,7 +1790,7 @@ def test_fresh_init_and_upgrades_from_v33_and_v34_run_migrations_once_and_preser
         ("storygraph_csv", "did-not-finish", "V33 DNF Book"),
     ]
 
-    # 3. Upgrade from landed version 34: runs 35 and 36 once each while preserving repaired v34 state
+    # 3. Upgrade from landed version 34: runs 35, 36, and 37 once each while preserving repaired v34 state
     #    and sub-1-star ratings (e.g. 0.25★).
     v34_db = tmp_path / "upgrade_from_v34.db"
     monkeypatch.setattr(settings, "db", str(v34_db))
@@ -1831,9 +1831,9 @@ def test_fresh_init_and_upgrades_from_v33_and_v34_run_migrations_once_and_preser
 
     monkeypatch.setattr(db_module, "_execute_migration_script", tracking_exec_v34)
     initialize(seed_demo=False)
-    assert len(executed_v34) == 2
+    assert len(executed_v34) == 3
     initialize(seed_demo=False)
-    assert len(executed_v34) == 2
+    assert len(executed_v34) == 3
     monkeypatch.setattr(db_module, "_execute_migration_script", orig_exec)
 
     with connect() as con:

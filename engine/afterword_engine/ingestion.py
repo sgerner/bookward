@@ -10,8 +10,10 @@ import re
 import math
 import unicodedata
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from typing import NamedTuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 import xml.etree.ElementTree as ET
 import feedparser
@@ -69,7 +71,7 @@ from .security import (
     sanitize_pinned_error_message,
     validate_public_url,
 )
-from .subjects import normalize_subjects
+from .subjects import extract_series_subjects, normalize_subjects
 
 GOODREADS_TIP_RE = re.compile(
     r'''new\s+Tip\(\$\('(?P<id>bookCover[^']+)'\),\s*"(?P<body>(?:\\.|[^"\\])*)"\s*,''',
@@ -637,18 +639,22 @@ def _parse_open_library(payload, source_url):
         subjects = work.get("subject") or work.get("subjects") or []
         if isinstance(subjects, str):
             subjects = [subjects]
+        series_tags = extract_series_subjects(subjects)
+        parsed_item = {
+            "title": title[:500],
+            "author": author[:300],
+            "description": _clean_text(description),
+            "cover_url": safe_cover_url(f"https://covers.openlibrary.org/b/id/{int(cover_id)}-L.jpg", source_url) if str(cover_id).isdigit() else "",
+            "source_url": source,
+            "release_date": _date_value(raw_release_date),
+            "date_kind": _date_kind(raw_release_date),
+            "genres": normalize_subjects(subjects, limit=METADATA_GENRE_LIMIT),
+        }
+        if series_tags:
+            parsed_item["_series_tags"] = series_tags
         items.append(
             _with_source_isbn(
-                {
-                    "title": title[:500],
-                    "author": author[:300],
-                    "description": _clean_text(description),
-                    "cover_url": safe_cover_url(f"https://covers.openlibrary.org/b/id/{int(cover_id)}-L.jpg", source_url) if str(cover_id).isdigit() else "",
-                    "source_url": source,
-                    "release_date": _date_value(raw_release_date),
-                    "date_kind": _date_kind(raw_release_date),
-                    "genres": normalize_subjects(subjects, limit=METADATA_GENRE_LIMIT),
-                },
+                parsed_item,
                 [work.get(key) for key in ("isbn13", "isbn10", "isbn")],
             )
         )
@@ -1401,6 +1407,23 @@ def import_csv(content: bytes) -> dict[str, int | str]:
 def import_goodreads_csv(content: bytes):
     return int(import_csv(content)["imported"])
 
+SOURCE_SYNC_CONCURRENCY = 8
+
+
+class _SourceSyncSlot(NamedTuple):
+    client: httpx.AsyncClient
+    fetch_semaphore: asyncio.Semaphore
+    commit_gate: asyncio.Event
+
+
+_ACTIVE_SOURCE_CLIENT: ContextVar[httpx.AsyncClient | None] = ContextVar(
+    "bookward_active_source_client", default=None
+)
+_ACTIVE_SOURCE_SYNC_SLOT: ContextVar[_SourceSyncSlot | None] = ContextVar(
+    "bookward_active_source_sync_slot", default=None
+)
+
+
 def _source_client():
     return httpx.AsyncClient(
         timeout=settings.source_timeout_seconds,
@@ -1411,6 +1434,81 @@ def _source_client():
             "Accept-Encoding": "identity",
         },
     )
+
+
+class _SourceSyncBatch:
+    def __init__(
+        self,
+        client: httpx.AsyncClient | None,
+        fetch_semaphore: asyncio.Semaphore,
+        commit_gates: list[asyncio.Event],
+    ) -> None:
+        self.client = client
+        self.fetch_semaphore = fetch_semaphore
+        self._commit_gates = commit_gates
+
+    @asynccontextmanager
+    async def source_slot(self, index: int):
+        if self.client is None:
+            raise RuntimeError("Source sync batch has no active HTTP client")
+        commit_gate = self._commit_gates[index]
+        next_gate = self._commit_gates[index + 1]
+        slot = _SourceSyncSlot(
+            client=self.client,
+            fetch_semaphore=self.fetch_semaphore,
+            commit_gate=commit_gate,
+        )
+        token = _ACTIVE_SOURCE_SYNC_SLOT.set(slot)
+        try:
+            yield commit_gate
+        finally:
+            _ACTIVE_SOURCE_SYNC_SLOT.reset(token)
+            next_gate.set()
+
+
+@asynccontextmanager
+async def source_sync_context(
+    source_count: int, *, concurrency: int = SOURCE_SYNC_CONCURRENCY
+):
+    max_in_flight = max(1, int(concurrency))
+    semaphore = asyncio.Semaphore(max_in_flight)
+    gates = [asyncio.Event() for _ in range(max(0, int(source_count)) + 1)]
+    gates[0].set()
+    if source_count <= 0:
+        yield _SourceSyncBatch(None, semaphore, gates)
+        return
+    async with _source_client() as client:
+        yield _SourceSyncBatch(client, semaphore, gates)
+
+
+@asynccontextmanager
+async def _shared_or_owned_source_client():
+    shared_client = _ACTIVE_SOURCE_CLIENT.get()
+    if shared_client is not None:
+        yield shared_client
+        return
+    async with _source_client() as owned_client:
+        yield owned_client
+
+
+@asynccontextmanager
+async def _source_sync_fetch_scope():
+    slot = _ACTIVE_SOURCE_SYNC_SLOT.get()
+    if slot is None:
+        yield
+        return
+    async with slot.fetch_semaphore:
+        token = _ACTIVE_SOURCE_CLIENT.set(slot.client)
+        try:
+            yield
+        finally:
+            _ACTIVE_SOURCE_CLIENT.reset(token)
+
+
+async def _wait_for_source_commit_gate() -> None:
+    slot = _ACTIVE_SOURCE_SYNC_SLOT.get()
+    if slot is not None:
+        await slot.commit_gate.wait()
 
 
 @asynccontextmanager
@@ -2505,9 +2603,10 @@ async def _fetch_bytes_with_client(
 
 
 async def fetch_bytes(url: str, allow_goodreads_http=False, client=None, *, return_url=False):
-    if client is not None:
+    active_client = client if client is not None else _ACTIVE_SOURCE_CLIENT.get()
+    if active_client is not None:
         return await _fetch_bytes_with_client(
-            client, url, allow_goodreads_http, return_url=return_url
+            active_client, url, allow_goodreads_http, return_url=return_url
         )
     async with _source_client() as owned_client:
         return await _fetch_bytes_with_client(
@@ -2683,7 +2782,7 @@ async def _fetch_and_parse_source(url, *, include_resolved_url=False):
         candidates = discover_feed_urls(content, page_url, original_url=url)
         if candidates:
             fetched_feeds = 0
-            async with _source_client() as client:
+            async with _shared_or_owned_source_client() as client:
                 for candidate_url in candidates[:SOURCE_MAX_DISCOVERED_CANDIDATES]:
                     if fetched_feeds >= SOURCE_MAX_DISCOVERED_FEEDS:
                         break
@@ -4975,7 +5074,12 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             limit=METADATA_GENRE_LIMIT,
         )
         genres_json = json.dumps(genres, ensure_ascii=False, separators=(",", ":"))
+        source_series_tags = [
+            str(tag) for tag in (item.get("_series_tags") or []) if str(tag).strip()
+        ]
         source_fields = set(item.get("_source_provided_fields", []))
+        if source_series_tags:
+            source_fields.add("genres")
         existing_description = str(existing["description"] or "").strip() if existing else ""
         incoming_description = str(item.get("description") or "").strip()
         existing_description_providers = {
@@ -5111,14 +5215,24 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                         }
                         for field in source_fields
                     },
-                    "source_payloads": [],
+                    "source_payloads": (
+                        [
+                            {
+                                "provider": "source",
+                                "provider_id": str(source["id"]),
+                                "payload": {"series_tags": source_series_tags},
+                            }
+                        ]
+                        if source_series_tags
+                        else []
+                    ),
                 }
             }
             contributed = {
                 "description": description_added,
                 "cover_url": cover_added,
                 "release_date": release_added,
-                "genres": genres_added,
+                "genres": genres_added or bool(source_series_tags),
             }
             for field, applied in contributed.items():
                 if not applied:
@@ -5299,7 +5413,8 @@ def _finalize_scanned_source_items(
 
 
 async def scan_source(source):
-    _, items = await _fetch_and_parse_source(source["url"])
+    async with _source_sync_fetch_scope():
+        _, items = await _fetch_and_parse_source(source["url"])
     raw_count = len(items)
     configured_filters = normalize_source_filters(source.get("filters"))
     cleaned = _clean_parsed_subjects(items)
@@ -5329,6 +5444,7 @@ async def scan_source(source):
     # A prior scan or quality pass may already know identifiers and catalog
     # fields that the current feed omits. Hydrate stored metadata first and
     # skip recently checked items so warm scans do not repeat sparse lookups.
+    await _wait_for_source_commit_gate()
     scan_started_at = datetime.now(UTC)
     possible_keys = list(
         dict.fromkeys(
@@ -5346,7 +5462,7 @@ async def scan_source(source):
         item["_scan_enrichment_id"] = item_index
         item["_source_provided_fields"] = [
             field for field in ("description", "cover_url", "release_date", "genres")
-            if item.get(field)
+            if item.get(field) or (field == "genres" and item.get("_series_tags"))
         ]
         item["_source_provider_id"] = str(source["id"])
         stored = stored_candidates.get(

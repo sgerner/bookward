@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isHttpError } from "@sveltejs/kit";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { actions, load } from "./+page.server";
@@ -7,6 +8,14 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
+
+const fixtureProfileToken = randomUUID();
+const rejectedFixtureApiKey = randomUUID();
+const deferredFixtureApiKey = randomUUID();
+const acceptedFixtureApiKey = randomUUID();
+const fixtureEmbeddingApiKey = randomUUID();
+const ignoredFixtureApiKey = randomUUID();
+const fixtureCreatedToken = randomUUID();
 
 describe("page actions", () => {
   it("keeps the Settings view compatible with an engine before the token migration", async () => {
@@ -40,6 +49,142 @@ describe("page actions", () => {
     expect(result.profile.api_tokens).toEqual([]);
   });
 
+  it("maps overview preparation status and candidate counts with safe fallbacks", async () => {
+    const overviewWithPreparation = {
+      counts: {
+        reads: 0,
+        candidates: 18,
+        sources: 5,
+        accepted_candidates: 14,
+        recommended_candidates: 0,
+        decision_candidates: 3,
+      },
+      preparation: {
+        active: true,
+        scanning: false,
+        scoring: true,
+      },
+      recommendations: [],
+      decisions: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(overviewWithPreparation), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const explicit = (await load({
+      url: new URL("http://afterword.test/"),
+      locals: { user: null },
+    } as never)) as {
+      readCount: number;
+      candidateCount: number;
+      acceptedCandidateCount: number;
+      priorDecisionCount: number;
+      preparation: { active: boolean; scanning: boolean; scoring: boolean };
+    };
+    expect(explicit.readCount).toBe(0);
+    expect(explicit.candidateCount).toBe(18);
+    expect(explicit.acceptedCandidateCount).toBe(14);
+    expect(explicit.priorDecisionCount).toBe(3);
+    expect(explicit.preparation).toEqual({
+      active: true,
+      scanning: false,
+      scoring: true,
+    });
+
+    const minimalOverview = {
+      recommendations: [
+        {
+          id: 1,
+          title: "Saved Book",
+          author: "Author",
+          description: "",
+          cover_url: "",
+          source_url: "https://example.com/1",
+          release_date: null,
+          date_kind: "unknown",
+          genres: [],
+          score: 80,
+          metadata_confidence: 0.9,
+          explanation: [],
+          status: "saved",
+          source_name: "Feed",
+        },
+      ],
+      decisions: [
+        {
+          id: 2,
+          title: "Passed Book",
+          author: "Author",
+          description: "",
+          cover_url: "",
+          source_url: "https://example.com/2",
+          release_date: null,
+          date_kind: "unknown",
+          genres: [],
+          score: 70,
+          metadata_confidence: 0.9,
+          explanation: [],
+          status: "rejected",
+          source_name: "Feed",
+        },
+      ],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+    fetchMock.mockImplementation(
+      () =>
+        new Response(JSON.stringify(minimalOverview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    const fallback = (await load({
+      url: new URL("http://afterword.test/"),
+      locals: { user: null },
+    } as never)) as {
+      candidateCount: number;
+      acceptedCandidateCount: number;
+      priorDecisionCount: number;
+      preparation: { active: boolean; scanning: boolean; scoring: boolean };
+    };
+    expect(fallback.candidateCount).toBe(2);
+    expect(fallback.acceptedCandidateCount).toBe(2);
+    expect(fallback.priorDecisionCount).toBe(2);
+    expect(fallback.preparation).toEqual({
+      active: false,
+      scanning: false,
+      scoring: false,
+    });
+  });
+
   it("loads recommendations without creating or forwarding a device cookie", async () => {
     const pageBookKeys = [
       "author",
@@ -54,6 +199,7 @@ describe("page actions", () => {
       "reason",
       "recommendation_run_id",
       "score",
+      "series_label",
       "source_enabled",
       "source_id",
       "source_name",
@@ -167,6 +313,7 @@ describe("page actions", () => {
         published_on: "2026-11-15",
         published_kind: "day",
         genres: ["Science Fiction"],
+        series_label: null,
         score: 94,
         metadata_confidence: 0.92,
         synopsis: "Recommended summary",
@@ -191,6 +338,7 @@ describe("page actions", () => {
         published_on: null,
         published_kind: "unknown",
         genres: ["Fantasy"],
+        series_label: null,
         score: 81,
         metadata_confidence: 0.8,
         synopsis: "A description",
@@ -278,7 +426,7 @@ describe("page actions", () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
-        new Response(JSON.stringify({ token: "bkw_one-time-secret" }), {
+        new Response(JSON.stringify({ token: fixtureProfileToken }), {
           status: 200,
           headers: { "content-type": "application/json" },
         }),
@@ -302,7 +450,7 @@ describe("page actions", () => {
       } as never),
     ).resolves.toEqual({
       message: "API token created. Copy it now; it will not be shown again.",
-      token: "bkw_one-time-secret",
+      token: fixtureProfileToken,
     });
 
     const revokeBody = new FormData();
@@ -1015,7 +1163,7 @@ describe("page actions", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const badForm = new FormData();
-    badForm.set("apiKey", "bad-key");
+    badForm.set("apiKey", rejectedFixtureApiKey);
     const rejected = (await actions.configureGoogleBooks!({
       request: new Request("http://afterword.test", {
         method: "POST",
@@ -1026,7 +1174,7 @@ describe("page actions", () => {
     expect(rejected.data.message).toContain("Google Books rejected the API key");
 
     const deferredForm = new FormData();
-    deferredForm.set("apiKey", "deferred-google-key");
+    deferredForm.set("apiKey", deferredFixtureApiKey);
     const deferred = await actions.configureGoogleBooks!({
       request: new Request("http://afterword.test", {
         method: "POST",
@@ -1042,7 +1190,7 @@ describe("page actions", () => {
     });
 
     const goodForm = new FormData();
-    goodForm.set("apiKey", "valid-google-key");
+    goodForm.set("apiKey", acceptedFixtureApiKey);
     const accepted = await actions.configureGoogleBooks!({
       request: new Request("http://afterword.test", {
         method: "POST",
@@ -3198,7 +3346,7 @@ describe("page actions", () => {
     body.set("backend", "ollama");
     body.set("model", "qwen3-embedding:0.6b");
     body.set("url", "http://ollama:11434");
-    body.set("apiKey", "embed-secret");
+    body.set("apiKey", fixtureEmbeddingApiKey);
     const result = await actions.configureEmbeddings!({
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
@@ -3220,8 +3368,91 @@ describe("page actions", () => {
       embedding_backend: "ollama",
       embedding_model: "qwen3-embedding:0.6b",
       embedding_url: "http://ollama:11434",
-      embedding_api_key: "embed-secret",
+      embedding_api_key: fixtureEmbeddingApiKey,
     });
+  });
+
+  it("gives configureEmbeddings a 120-second proxy budget for 45-second cold warmups and surfaces 400 host rejections", async () => {
+    vi.useFakeTimers();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+    try {
+      const fetchMock = vi
+        .fn()
+        .mockImplementationOnce(
+          (_url: string, init?: RequestInit) =>
+            new Promise<Response>((resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+                once: true,
+              });
+              setTimeout(() => {
+                resolve(
+                  new Response(
+                    JSON.stringify({ saved: true, embedding: { ok: true, checked: true } }),
+                    {
+                      status: 200,
+                      headers: { "content-type": "application/json" },
+                    },
+                  ),
+                );
+              }, 45_000);
+            }),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              detail: "Private, loopback, and link-local addresses are not allowed",
+            }),
+            {
+              status: 400,
+              headers: { "content-type": "application/json" },
+            },
+          ),
+        );
+      vi.stubGlobal("fetch", fetchMock);
+
+      const coldBody = new FormData();
+      coldBody.set("backend", "fastembed");
+      coldBody.set("model", "BAAI/bge-small-en-v1.5");
+      coldBody.set("url", "http://ollama:11434");
+      coldBody.set("apiKey", "");
+
+      const pendingWarmup = actions.configureEmbeddings!({
+        request: new Request("http://afterword.test", { method: "POST", body: coldBody }),
+      } as never);
+      await vi.advanceTimersByTimeAsync(45_000);
+      const warmupResult = await pendingWarmup;
+
+      expect(warmupResult).toEqual({
+        message: "Embedding provider saved and checked.",
+        delta: {
+          profile: {
+            embedding_backend: "fastembed",
+            embedding_model: "BAAI/bge-small-en-v1.5",
+            embedding_url: "http://ollama:11434",
+          },
+        },
+      });
+      expect(timeoutSpy).toHaveBeenCalledWith(120_000);
+
+      const blockedBody = new FormData();
+      blockedBody.set("backend", "ollama");
+      blockedBody.set("model", "qwen3-embedding:0.6b");
+      blockedBody.set("url", "http://127.0.0.1:11434");
+      blockedBody.set("apiKey", "");
+
+      const rejected = (await actions.configureEmbeddings!({
+        request: new Request("http://afterword.test", { method: "POST", body: blockedBody }),
+      } as never)) as { status: number; data: { message: string; error: true } };
+
+      expect(rejected.status).toBe(400);
+      expect(rejected.data).toEqual({
+        message: "Private, loopback, and link-local addresses are not allowed",
+        error: true,
+      });
+    } finally {
+      timeoutSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("toggles the default source in one engine request and forwards 404 when absent", async () => {
@@ -3275,6 +3506,252 @@ describe("page actions", () => {
     expect(fetchMock.mock.calls[1][0]).toBe(
       "http://127.0.0.1:8000/api/sources/default/toggle",
     );
+  });
+
+  it("disconnects Librarr by clearing URL and setting clear_librarr_api_key", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ saved: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "Engine unavailable" }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const disconnected = await actions.disconnectLibrar!({} as never);
+    expect(disconnected).toEqual({
+      message: "Librarr disconnected.",
+      delta: {
+        profile: {
+          librarr_url: "",
+          librar_url: "",
+          librarr_api_key_set: false,
+          librar_connected: 0,
+        },
+      },
+    });
+    expect(fetchMock.mock.calls[0][0]).toBe("http://127.0.0.1:8000/api/settings");
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      librarr_url: "",
+      librarr_api_key: "",
+      clear_librarr_api_key: true,
+    });
+
+    const failed = (await actions.disconnectLibrar!({} as never)) as {
+      status: number;
+      data: { message: string; error: true };
+    };
+    expect(failed.status).toBe(503);
+    expect(failed.data).toEqual({
+      message: "Bookward's recommendation engine is unavailable.",
+      error: true,
+    });
+  });
+
+  it("forwards clear_embedding_api_key when clearApiKey is checked in configureEmbeddings", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ saved: true, embedding: { ok: true, checked: true } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const body = new FormData();
+    body.set("backend", "openai-compatible");
+    body.set("model", "bge-m3");
+    body.set("url", "http://vllm:8000/v1");
+    body.set("apiKey", ignoredFixtureApiKey);
+    body.set("clearApiKey", "on");
+
+    const result = await actions.configureEmbeddings!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(result).toEqual({
+      message: "Embedding provider saved and checked.",
+      delta: {
+        profile: {
+          embedding_backend: "openai-compatible",
+          embedding_model: "bge-m3",
+          embedding_url: "http://vllm:8000/v1",
+          embedding_api_key_set: false,
+        },
+      },
+    });
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      embedding_backend: "openai-compatible",
+      embedding_model: "bge-m3",
+      embedding_url: "http://vllm:8000/v1",
+      embedding_api_key: "",
+      clear_embedding_api_key: true,
+    });
+  });
+
+  it("renders degraded recovery mode on / and /?view=settings when fenced while keeping HTTP 503 for real engine outages", async () => {
+    const fenceDetail =
+      "Profile database is unavailable because an interrupted restore has not been recovered. Restore a valid backup or ask an administrator to clear the restore journal.";
+    const snapshots = [
+      {
+        id: "bookward-20261128T120000Z-a1b2c3d4",
+        created_at: "2026-11-28T12:00:00Z",
+        size_bytes: 65536,
+      },
+    ];
+    const fencedFetch = vi.fn().mockImplementation((input: string) => {
+      if (input.includes("/api/overview")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ detail: fenceDetail }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
+      if (input.includes("/api/backups")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              enabled: true,
+              interval_hours: 24,
+              retention_count: 14,
+              last_success_at: "2026-11-28T12:00:00Z",
+              last_error: "That backup is no longer available.",
+              next_backup_at: null,
+              backups: snapshots,
+            }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ detail: fenceDetail }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fencedFetch);
+
+    for (const targetUrl of [
+      "http://afterword.test/",
+      "http://afterword.test/?view=settings",
+    ]) {
+      const recoveredLoad = (await load({
+        url: new URL(targetUrl),
+        locals: {
+          user: {
+            id: "u-1",
+            profile_id: "profile-1",
+            username: "reader",
+            display_name: "Reader",
+            role: "user",
+          },
+        },
+      } as never)) as {
+        restoreFenced: boolean;
+        restoreFenceDetail: string;
+        books: unknown[];
+        backupStatus: { backups: typeof snapshots; last_error: string | null };
+      };
+      expect(recoveredLoad.restoreFenced).toBe(true);
+      expect(recoveredLoad.restoreFenceDetail).toBe(fenceDetail);
+      expect(recoveredLoad.books).toEqual([]);
+      expect(recoveredLoad.backupStatus.backups).toEqual(snapshots);
+      expect(recoveredLoad.backupStatus.last_error).toBe(
+        "That backup is no longer available.",
+      );
+    }
+
+    // Real engine outages must still throw HTTP 503 instead of entering recovery mode.
+    const outageFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ detail: "Upstream gateway timeout" }), {
+        status: 503,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", outageFetch);
+    let thrown: unknown = null;
+    try {
+      await load({
+        url: new URL("http://afterword.test/"),
+        locals: { user: null },
+      } as never);
+    } catch (err) {
+      thrown = err;
+    }
+    expect(isHttpError(thrown, 503)).toBe(true);
+  });
+
+  it("reports recovery completion when restoreBackup clears an unrecovered restore journal", async () => {
+    const backupId = "bookward-20261128T120000Z-a1b2c3d4";
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            restored: true,
+            restored_backup: backupId,
+            safety_backup: { id: backupId },
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            restored: true,
+            restored_backup: backupId,
+            safety_backup: { id: "bookward-20261128T120500Z-99887766" },
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const makeRestoreForm = () => {
+      const form = new FormData();
+      form.set("backupId", backupId);
+      form.set("confirm", "RESTORE");
+      return form;
+    };
+
+    const fencedResult = await actions.restoreBackup!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: makeRestoreForm(),
+      }),
+    } as never);
+    expect(fencedResult).toEqual({
+      message: "Database restored from snapshot and recovery mode cleared.",
+      reloadWorkspace: true,
+    });
+
+    const healthyResult = await actions.restoreBackup!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: makeRestoreForm(),
+      }),
+    } as never);
+    expect(healthyResult).toEqual({
+      message:
+        "Database restored. A safety backup of the previous database was created first.",
+      reloadWorkspace: true,
+    });
   });
 
   it("validates OPML file presence and 2 MB size cap before calling the engine", async () => {
@@ -3613,7 +4090,7 @@ describe("page actions", () => {
             created_at: "2026-11-28T10:00:00Z",
             last_used_at: null,
             revoked_at: null,
-            token: "bkw_live_abcdef1234567890",
+            token: fixtureCreatedToken,
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         ),
@@ -3647,7 +4124,7 @@ describe("page actions", () => {
       token: string;
       delta: { apiTokenAdded: Record<string, unknown> };
     };
-    expect(created.token).toBe("bkw_live_abcdef1234567890");
+    expect(created.token).toBe(fixtureCreatedToken);
     expect(created.delta.apiTokenAdded).toEqual({
       id: 11,
       name: "Kobo Sync",
@@ -3656,7 +4133,7 @@ describe("page actions", () => {
       last_used_at: null,
       revoked_at: null,
     });
-    expect(JSON.stringify(created.delta)).not.toContain("bkw_live_abcdef1234567890");
+    expect(JSON.stringify(created.delta)).not.toContain(fixtureCreatedToken);
 
     const revokeBody = new FormData();
     revokeBody.set("id", "11");

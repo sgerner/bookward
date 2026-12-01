@@ -48,12 +48,22 @@ from .covers import (
     metadata_client,
     safe_cover_url,
 )
-from .database import connect, persist_metadata_field_provenance, private_setting, row, rows, transaction
+from .database import (
+    connect,
+    persist_metadata_field_provenance,
+    private_setting,
+    row,
+    rows,
+    transaction,
+    upsert_settings,
+)
 from .http_bounds import JSON_CONTENT_TYPES, stream_response_async
 from .identity import (
     ReadIdentityIndex,
     _AUTHOR_SUFFIXES,
     _OPEN_LIBRARY_EDITION,
+    _SERIES_NUMBER,
+    _title_for_catalog_query,
     _title_without_format_suffix,
     book_author_identity_key,
     book_identity,
@@ -61,9 +71,11 @@ from .identity import (
     book_openlibrary_work_id,
     book_row_identity_match_keys,
     canonical_part,
+    extract_series_info,
 )
 from .isbn import canonical_isbn, isbn_parts, isbn_parts_from_source
 from .jobs import current_job_stop_requested, update_job_progress
+from .subjects import extract_series_subjects
 
 
 LOGGER = logging.getLogger(__name__)
@@ -144,14 +156,64 @@ _DERIVATIVE_CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "box_set",
         re.compile(
-            r"\b(?:box\s*sets?|boxed\s+sets?|omnibus|complete\s+collection|"
-            r"[2-9]\s*-?\s*in\s*-?\s*1|(?:two|three|four)\s+in\s+one)\b"
-            r"|\b\d+\s*-?\s*book\s+(?:set|bundle|collection|pack)\b"
-            r"|\b(?:books|volumes|vols\.?)\s+\d+\s*(?:-|–|—|to|through)\s*\d+\b"
-            r"|#\s*\d+\s*(?:-|–|—)\s*\d+\b",
+            rf"\b(?:box\s*sets?|boxed\s+sets?|omnibus(?:es)?|complete\s+(?:collection|series|trilogy|duology|quartet|saga)|"
+            rf"[2-9]\s*-?\s*in\s*-?\s*1|(?:two|three|four)\s+in\s+one)\b"
+            rf"|\b\d+\s*-?\s*(?:book|volume|vol\.?)\s+(?:set|bundle|collection|pack)\b"
+            rf"|\b(?:book|series|trilogy|duology|saga)\s+bundles?\b"
+            rf"|\b(?:books|volumes|vols\.?)\s+{_SERIES_NUMBER}\s*(?:-|–|—|to|through)\s*{_SERIES_NUMBER}\b"
+            rf"|#\s*\d+\s*(?:-|–|—)\s*\d+\b",
             re.IGNORECASE,
         ),
     ),
+)
+_LOCAL_DERIVATIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "omnibus",
+        re.compile(r"\bomnibus(?:es)?\b", re.IGNORECASE),
+    ),
+    (
+        "box_set",
+        re.compile(
+            rf"\b(?:box\s*sets?|boxed\s+sets?|complete\s+(?:collection|series|trilogy|duology|quartet|saga)|"
+            rf"[2-9]\s*-?\s*in\s*-?\s*1|(?:two|three|four)\s+in\s+one)\b"
+            rf"|\b\d+\s*-?\s*(?:book|volume|vol\.?)\s+(?:set|bundle|collection|pack)\b"
+            rf"|\b(?:book|series|trilogy|duology|saga)\s+bundles?\b"
+            rf"|\b(?:books|volumes|vols\.?)\s+{_SERIES_NUMBER}\s*(?:-|–|—|to|through)\s*{_SERIES_NUMBER}\b"
+            rf"|#\s*\d+\s*(?:-|–|—)\s*\d+\b",
+            re.IGNORECASE,
+        ),
+    ),
+    _DERIVATIVE_CATEGORY_PATTERNS[0],  # summary
+    _DERIVATIVE_CATEGORY_PATTERNS[1],  # study_guide
+    _DERIVATIVE_CATEGORY_PATTERNS[2],  # workbook
+    (
+        "unofficial_companion",
+        re.compile(
+            r"\b(?:unofficial|unauthorized)\b.*\b(?:companions?|guides?|handbooks?|manuals?|biograph(?:y|ies)|editions?|books?|lexicons?|trivia)\b"
+            r"|\b(?:companions?|guides?|handbooks?|manuals?)\b.*\b(?:unofficial|unauthorized)\b"
+            r"|\b(?:unofficial|unauthorized)\s+companions?\b"
+            r"|\b(?:reader'?s?|viewing|listening|official|series|episode|ultimate)\s+companions?\b"
+            r"|\bcompanions?\s+(?:to|for)\b"
+            r"|\btrivia\s+(?:and|&|book|guide|questions)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+_LOCAL_REJECTION_FLAGS = frozenset(
+    {
+        "missing_title",
+        "noise_title",
+        "missing_author",
+        "unknown_author",
+        "title_equals_author",
+        "title_contains_url",
+        "box_set",
+        "omnibus",
+        "summary",
+        "study_guide",
+        "workbook",
+        "unofficial_companion",
+    }
 )
 _FOREIGN_TITLE_LANGUAGE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (lang, re.compile(pattern, re.IGNORECASE))
@@ -499,6 +561,27 @@ def _string_title_similarity(a: str, b: str) -> float:
 def _title_similarity(left: object, right: object) -> float:
     if not catalog_title_allowed(left, right):
         return 0.0
+    info_left = extract_series_info(left)
+    info_right = extract_series_info(right)
+    if (
+        info_left.volume
+        and info_right.volume
+        and info_left.volume != info_right.volume
+    ):
+        return 0.0
+    if (
+        info_left.volume
+        and info_left.volume != "1"
+        and info_left.base_matches_series
+        and not info_right.volume
+    ) or (
+        info_right.volume
+        and info_right.volume != "1"
+        and info_right.base_matches_series
+        and not info_left.volume
+    ):
+        return 0.0
+
     a = canonical_part(left)
     b = canonical_part(right)
     score = _string_title_similarity(a, b)
@@ -508,6 +591,11 @@ def _title_similarity(left: object, right: object) -> float:
     stripped_b = canonical_part(_title_without_format_suffix(right))
     if stripped_a != a or stripped_b != b:
         score = max(score, _string_title_similarity(stripped_a, stripped_b))
+    if info_left.volume and info_left.volume == info_right.volume:
+        base_left = canonical_part(_title_without_format_suffix(info_left.base_title))
+        base_right = canonical_part(_title_without_format_suffix(info_right.base_title))
+        if base_left and base_right:
+            score = max(score, _string_title_similarity(base_left, base_right))
     _, req_langs = catalog_edition_markers(left)
     _, cat_langs = catalog_edition_markers(right)
     if req_langs or cat_langs:
@@ -615,6 +703,18 @@ def local_flags(candidate: dict[str, Any]) -> list[str]:
         flags.append("title_contains_url")
     if len(_tokens(title)) < 1:
         flags.append("empty_title_tokens")
+    if title:
+        for flag_name, pattern in _LOCAL_DERIVATIVE_PATTERNS:
+            if pattern.search(title):
+                flags.append(flag_name)
+    raw_genres = candidate.get("genres")
+    if isinstance(raw_genres, str):
+        try:
+            raw_genres = json.loads(raw_genres)
+        except (TypeError, ValueError):
+            raw_genres = [raw_genres] if raw_genres.strip() else []
+    if raw_genres and catalog_derivative_subjects_conflict("", raw_genres):
+        flags.append("study_guide")
     source_url = str(candidate.get("source_url") or "").strip()
     if source_url and not source_url.startswith(("https://", "http://", "association://")):
         flags.append("invalid_source_url")
@@ -869,7 +969,7 @@ async def _open_library_match(
     trace: list[dict[str, Any]] | None = None,
     pollution_flags: set[str] | None = None,
 ) -> dict[str, Any] | None:
-    query_title = _title_without_format_suffix(title) or title
+    query_title = _title_for_catalog_query(title) or title
     params = {
         ("isbn" if isbn else "title"): isbn or query_title[:500],
         **({} if isbn else {"author": author[:300]}),
@@ -945,7 +1045,8 @@ async def _open_library_match(
             else (canonical_work_id or (provider_id if provider_id.startswith("/works/") else ""))
         )
         genres = _catalog_genres(doc.get("subject"), limit=METADATA_GENRE_LIMIT)
-        source_payload = {
+        series_tags = extract_series_subjects(doc.get("subject"))
+        source_payload: dict[str, Any] = {
             "key": provider_id,
             "title": _clean_metadata_text(doc.get("title"), 500),
             "authors": [_clean_metadata_text(value, 300) for value in authors if value],
@@ -957,6 +1058,8 @@ async def _open_library_match(
             "publication_date_source_field": release_date_source_field if release_date else "",
             "cover_id": str(doc.get("cover_i") or "")[:40],
         }
+        if series_tags:
+            source_payload["series_tags"] = series_tags
         match = _provider_match(
             provider="openlibrary",
             provider_id=provider_id,
@@ -1001,7 +1104,7 @@ async def _google_books_match(
     google_books_api_key: str = "",
     pollution_flags: set[str] | None = None,
 ) -> dict[str, Any] | None:
-    query_title = _title_without_format_suffix(title) or title
+    query_title = _title_for_catalog_query(title) or title
     params = {
         "q": f"isbn:{isbn}" if isbn else f"intitle:{query_title[:300]} inauthor:{author[:200]}",
         "maxResults": CATALOG_LIMIT,
@@ -1137,7 +1240,7 @@ async def _apple_books_match(
 ) -> dict[str, Any] | None:
     if isbn:
         return None
-    query_title = _title_without_format_suffix(title) or title
+    query_title = _title_for_catalog_query(title) or title
     term = " ".join(part for part in (query_title[:200], author[:150]) if part).strip()
     if not term:
         return None
@@ -1821,7 +1924,7 @@ async def _audit_one(
         "isbn_verified": int(bool(source_isbn13 or source_isbn10)),
         "openlibrary_work_id": source_work_id,
     }
-    if any(flag in flags for flag in ("missing_title", "noise_title", "missing_author", "unknown_author", "title_equals_author", "title_contains_url")):
+    if any(flag in _LOCAL_REJECTION_FLAGS for flag in flags):
         return {
             "candidate_id": int(candidate["id"]),
             "quality_status": "rejected",
@@ -3324,6 +3427,44 @@ def _dedupe_and_hide(con) -> int:
     overlap = [item for item in active if read_index.matches(item)]
     reject_candidates((item["id"] for item in overlap), "read_overlap")
     overlap_ids = {item["id"] for item in overlap}
+    if read_rows:
+        rejected_without_read_overlap = con.execute(
+            """SELECT c.id,c.title,c.author,c.isbn13,c.isbn10,c.source_url,
+            q.flags_json AS flags_json,
+            q.openlibrary_work_id AS quality_openlibrary_work_id,
+            q.work_id AS quality_work_id,q.provider AS quality_provider,
+            q.provider_id AS quality_provider_id,
+            q.isbn13 AS quality_isbn13,q.isbn10 AS quality_isbn10,
+            COALESCE(q.isbn_verified,0) AS quality_isbn_verified,
+            q.quality_status AS quality_status,
+            q.audit_version AS quality_audit_version
+            FROM candidates c
+            JOIN candidate_quality q ON q.candidate_id=c.id
+            WHERE c.status='rejected' AND q.quality_status='rejected'
+            AND q.flags_json NOT LIKE '%"read_overlap"%'"""
+        ).fetchall()
+        flag_updates: list[tuple[str, int]] = []
+        for item in rejected_without_read_overlap:
+            if not read_index.matches(item):
+                continue
+            try:
+                existing_flags = json.loads(item["flags_json"] or "[]")
+            except (TypeError, ValueError):
+                existing_flags = []
+            if not isinstance(existing_flags, list):
+                existing_flags = []
+            merged_flags = [str(flag) for flag in existing_flags if flag]
+            if "read_overlap" not in merged_flags:
+                merged_flags.append("read_overlap")
+                flag_updates.append(
+                    (json.dumps(merged_flags, separators=(",", ":")), int(item["id"]))
+                )
+        if flag_updates:
+            con.executemany(
+                "UPDATE candidate_quality SET flags_json=?,updated_at=CURRENT_TIMESTAMP "
+                "WHERE candidate_id=?",
+                flag_updates,
+            )
 
     shortlisted_keys = book_identity_match_index(
         con.execute(
@@ -3657,13 +3798,7 @@ async def audit_candidates(
 
 
 def _save_sweep_settings(con, values: dict[str, str]) -> None:
-    for key, value in values.items():
-        con.execute(
-            "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,"
-            "updated_at=CURRENT_TIMESTAMP",
-            (key, value),
-        )
+    upsert_settings(values, connection=con)
 
 
 def _load_sweep_settings(con=None) -> dict[str, str]:

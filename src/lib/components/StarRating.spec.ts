@@ -66,7 +66,10 @@ describe('shared StarRating component', () => {
 			},
 		});
 
-		expect(body).toContain('aria-busy="true"');
+		expect(body).not.toMatch(/<div[^>]*data-rating-group="recent-10"[^>]*aria-busy/);
+		expect(body).toMatch(/<div[^>]*role="radiogroup"[^>]*aria-busy="true"/);
+		expect(body).toMatch(/<button[^>]*aria-busy="true"[^>]*data-rating-clear="recent-10"/);
+		expect(body).not.toContain('aria-describedby=');
 		expect(body.match(/data-active="true"/g)).toHaveLength(4);
 		expect(body.match(/data-active="false"/g)).toHaveLength(1);
 		expect(body.match(/aria-checked="true"/g)).toHaveLength(1);
@@ -78,7 +81,7 @@ describe('shared StarRating component', () => {
 		expect(body).toContain('aria-label="Increase rating by 0.25 stars"');
 	});
 
-	it('renders fractional fill, a single checked radio, quarter-step buttons, and Clear rating for Piranesi (4.5) and sub-1-star ratings (0.5)', () => {
+	it('renders fractional fill, a single checked radio, quarter-step buttons, and Clear rating for Piranesi (4.5) and sub-1-star ratings (0.25)', () => {
 		const { body: piranesiBody } = render(StarRating, {
 			props: {
 				value: 4.5,
@@ -87,13 +90,16 @@ describe('shared StarRating component', () => {
 			},
 		});
 
-		expect(piranesiBody.match(/role="radio"/g)).toHaveLength(6);
+		expect(piranesiBody.match(/role="radio"/g)).toHaveLength(5);
 		expect(piranesiBody.match(/data-active="true"/g)).toHaveLength(5);
 		expect(piranesiBody).toContain('data-fill="0.5"');
 		expect(piranesiBody).toContain('width: 50%');
 		expect(piranesiBody.match(/aria-checked="true"/g)).toHaveLength(1);
 		expect(piranesiBody.match(/tabindex="0"/g)).toHaveLength(1);
-		expect(piranesiBody).toContain('aria-label="4.5 stars" aria-checked="true" tabindex="0"');
+		expect(piranesiBody).toContain('aria-label="5 stars" aria-checked="true" tabindex="0"');
+		expect(piranesiBody).toContain('4.5 out of 5 stars');
+		expect(piranesiBody).toContain('data-rating-step-down="history-1"');
+		expect(piranesiBody).toContain('data-rating-step-up="history-1"');
 		expect(piranesiBody).toContain('data-rating-clear="history-1"');
 		expect(piranesiBody).toContain('Clear rating');
 
@@ -105,11 +111,44 @@ describe('shared StarRating component', () => {
 			},
 		});
 
+		expect(subOneBody.match(/role="radio"/g)).toHaveLength(5);
 		expect(subOneBody.match(/data-active="true"/g)).toHaveLength(1);
 		expect(subOneBody.match(/data-active="false"/g)).toHaveLength(4);
 		expect(subOneBody).toContain('data-fill="0.25"');
-		expect(subOneBody).toContain('aria-label="0.25 stars" aria-checked="true" tabindex="0"');
+		expect(subOneBody).toContain('aria-label="1 star" aria-checked="true" tabindex="0"');
 		expect(subOneBody).toMatch(/disabled[^>]*data-rating-step-down="history-2"/);
 		expect(subOneBody).toContain('Clear rating');
+	});
+
+	it('rounds fractional ratings in (0, max] to a checked star, attaches an sr-only fractional description, and shows Clear rating', () => {
+		const { body } = render(StarRating, {
+			props: {
+				value: 4.5,
+				label: 'Rating for Piranesi',
+				groupKey: 'history-10',
+			},
+		});
+
+		const describedByMatch = body.match(/role="radiogroup"[^>]*aria-describedby="([^"]+)"/);
+		expect(describedByMatch).not.toBeNull();
+		const describedById = describedByMatch![1];
+		expect(body).toContain(`id="${describedById}" class="sr-only"`);
+		expect(body).toContain('4.5 out of 5 stars');
+		expect(body.match(/data-active="true"/g)).toHaveLength(5);
+		expect(body.match(/aria-checked="true"/g)).toHaveLength(1);
+		expect(body).toContain('aria-label="5 stars" aria-checked="true" tabindex="0"');
+		expect(body).toContain('data-rating-clear="history-10"');
+		expect(body).toContain('Clear rating');
+
+		const quarterStar = render(StarRating, {
+			props: {
+				value: 0.25,
+				label: 'Rating for Short Story',
+				groupKey: 'history-12',
+			},
+		}).body;
+		expect(quarterStar).toContain('0.25 out of 5 stars');
+		expect(quarterStar).toContain('aria-label="1 star" aria-checked="true" tabindex="0"');
+		expect(quarterStar).toContain('Clear rating');
 	});
 });

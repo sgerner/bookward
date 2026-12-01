@@ -12,11 +12,13 @@ from fastapi.testclient import TestClient
 from afterword_engine import backups, database, jobs, profiles
 from afterword_engine.config import settings
 from afterword_engine.database import connect, initialize, row, rows, transaction
+from afterword_engine.interaction_personalization import load_interaction_events
 from afterword_engine.learning import create_recommendation_run, record_events
 from afterword_engine.main import (
     app,
     digest_scheduler_loop,
     goodreads_rss_scheduler_loop,
+    queue_goodreads_rss_if_due,
     source_scheduler_loop,
 )
 from afterword_engine.scoring import score_all
@@ -1128,6 +1130,7 @@ def test_reset_reading_history_enforces_password_and_oidc_window_and_preserves_b
         payload = reset_res.json()
         assert payload["reset"] is True
         assert payload["reads_removed"] == 1
+        assert payload["job_id"]
         assert "backups_removed" not in payload
 
         # Account and session remain active.
@@ -1140,7 +1143,6 @@ def test_reset_reading_history_enforces_password_and_oidc_window_and_preserves_b
             "reads",
             "read_metadata",
             "goodreads_shelf_items",
-            "librarr_imports",
             "embeddings",
             "association_evidence",
             "association_runs",
@@ -1151,6 +1153,11 @@ def test_reset_reading_history_enforces_password_and_oidc_window_and_preserves_b
             "feedback",
         ):
             assert row(f"SELECT COUNT(*) AS count FROM {table}")["count"] == 0, table
+        assert row("SELECT COUNT(*) AS count FROM librarr_imports")["count"] == 1
+        queued_score = row("SELECT kind, status FROM jobs WHERE id=?", (payload["job_id"],))
+        assert queued_score is not None
+        assert queued_score["kind"] == "score"
+        assert queued_score["status"] == "queued"
 
         # Configured sources, candidate catalog (with zeroed scores), AND profile backups remain intact.
         custom_source = row("SELECT * FROM sources WHERE id=?", (seeded["source_id"],))
@@ -1533,3 +1540,538 @@ def test_backup_file_unlink_error_and_interrupted_legacy_erasure_recover_on_star
         assert row("SELECT COUNT(*) AS count FROM reads")["count"] == 0
     assert b"owner" not in profiles.auth_path().read_bytes()
 
+
+def test_reset_history_preserves_shortlist_clears_feedback_disconnects_rss_and_rescores_discover(
+    identity_store,
+):
+    reader_pass = _fake_cred("shortlist-reset-1")
+    reader = profiles.create_account("shortlist-reader", reader_pass, "Shortlist Reader")
+    profile_id = reader["profile_id"]
+    seeded = _populate_profile_activity(profile_id)
+    session_token, _ = profiles.create_session(reader["id"])
+
+    with profile_scope(profile_id):
+        source_id = seeded["source_id"]
+        rss_secret = seal("https://www.goodreads.com/review/list_rss/12345?key=secret")
+        with transaction() as con:
+            con.execute(
+                "INSERT OR REPLACE INTO settings(key,value,secret) VALUES('goodreads_rss_url',?,1)",
+                (rss_secret,),
+            )
+            for key, value in (
+                ("goodreads_rss_last_sync_at", "2026-11-28T01:00:00+00:00"),
+                ("goodreads_rss_last_status", "complete"),
+                ("goodreads_rss_last_attempt_at", "2026-11-28T01:00:00+00:00"),
+                ("goodreads_rss_last_error", ""),
+                ("goodreads_rss_last_scheduled_date", "2026-11-28"),
+            ):
+                con.execute(
+                    "INSERT OR REPLACE INTO settings(key,value,secret) VALUES(?,?,0)",
+                    (key, value),
+                )
+
+            def _insert_candidate(title: str, status: str, quality_status: str = "accepted") -> int:
+                norm = f"{title.lower()} tamsyn muir"
+                con.execute(
+                    "INSERT INTO candidates("
+                    "title,author,description,genres,source_id,status,score,explanation,normalized_key"
+                    ") VALUES(?,?,?,?,?,?,42.5,'[\"Prior reason\"]',?)",
+                    (
+                        title,
+                        "Tamsyn Muir",
+                        f"{title} space necromancy adventure.",
+                        '["science fiction","fantasy"]',
+                        source_id,
+                        status,
+                        norm,
+                    ),
+                )
+                cid = int(
+                    con.execute(
+                        "SELECT id FROM candidates WHERE normalized_key=?", (norm,)
+                    ).fetchone()[0]
+                )
+                con.execute(
+                    "UPDATE candidate_quality SET quality_status=?,audit_version='test' "
+                    "WHERE candidate_id=?",
+                    (quality_status, cid),
+                )
+                return cid
+
+            saved_id = _insert_candidate("Alecto Saved", "saved")
+            imported_id = _insert_candidate("Alecto Imported", "imported")
+            deferred_id = _insert_candidate("Alecto Deferred", "maybe_later")
+            user_passed_id = _insert_candidate("Alecto Passed", "rejected")
+            quality_rejected_id = _insert_candidate(
+                "Unverified Pamphlet", "rejected", quality_status="rejected"
+            )
+            con.execute(
+                "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id) "
+                "VALUES(?,?,?,?)",
+                (imported_id, "idemp-shortlist-imported", "queued", "ext-shortlist"),
+            )
+            con.execute(
+                "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
+                (saved_id, "save", "recommended"),
+            )
+            con.execute(
+                "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
+                (user_passed_id, "reject", "recommended"),
+            )
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/auth/account/reset-history",
+            headers={"x-bookward-session": session_token},
+            json=_confirm_payload(reader_pass, "RESET"),
+        )
+        assert res.status_code == 200
+        payload = res.json()
+        assert payload["reset"] is True
+        assert payload["job_id"]
+
+    with profile_scope(profile_id):
+        assert row("SELECT COUNT(*) AS count FROM feedback")["count"] == 0
+        assert (
+            row(
+                "SELECT COUNT(*) AS count FROM settings "
+                "WHERE key='goodreads_rss_url' OR key GLOB 'goodreads_rss_last_*'"
+            )["count"]
+            == 0
+        )
+        assert (
+            queue_goodreads_rss_if_due(datetime(2026, 11, 29, 3, 0, tzinfo=UTC))
+            is None
+        )
+        assert row("SELECT COUNT(*) AS count FROM librarr_imports")["count"] == 2
+
+        for cid, expected_status in (
+            (saved_id, "saved"),
+            (imported_id, "imported"),
+            (seeded["candidate_id"], "new"),
+            (deferred_id, "new"),
+            (user_passed_id, "new"),
+            (quality_rejected_id, "rejected"),
+        ):
+            cand = row(
+                "SELECT status, score, explanation, score_batch_id FROM candidates WHERE id=?",
+                (cid,),
+            )
+            assert cand is not None
+            assert cand["status"] == expected_status
+            assert cand["score"] == 0
+            assert cand["explanation"] == "[]"
+            assert cand["score_batch_id"] is None
+
+        # Running the queued post-reset score job repopulates Discover without overwriting Shortlist items.
+        scored_count = asyncio.run(score_all("local", "hashing-768", "", ""))
+        assert scored_count >= 3
+        assert row("SELECT status FROM candidates WHERE id=?", (saved_id,))["status"] == "saved"
+        assert (
+            row("SELECT status FROM candidates WHERE id=?", (imported_id,))["status"]
+            == "imported"
+        )
+        assert (
+            row("SELECT status FROM candidates WHERE id=?", (seeded["candidate_id"],))[
+                "status"
+            ]
+            == "recommended"
+        )
+        assert (
+            row("SELECT status FROM candidates WHERE id=?", (deferred_id,))["status"]
+            == "recommended"
+        )
+        assert (
+            row("SELECT status FROM candidates WHERE id=?", (user_passed_id,))["status"]
+            == "recommended"
+        )
+        assert (
+            row("SELECT status FROM candidates WHERE id=?", (quality_rejected_id,))[
+                "status"
+            ]
+            == "rejected"
+        )
+
+
+def test_reset_profile_history_fences_prior_fenced_async_jobs_with_restore_epoch_error(
+    identity_store,
+):
+    reader = profiles.create_account("fenced-reset", _fake_cred("fenced-reset-1"))
+    profile_id = reader["profile_id"]
+    _populate_profile_activity(profile_id)
+
+    epoch_bound = Event()
+    proceed_to_commit = Event()
+
+    @database.fenced_async
+    async def stale_background_mutation():
+        with connect() as con:
+            assert database.read_restore_epoch(con) == 0
+        epoch_bound.set()
+        await asyncio.to_thread(proceed_to_commit.wait, 5)
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO reads(title,author,rating,source) VALUES(?,?,?,?)",
+                ("Stale Read", "Ghost Worker", 5.0, "goodreads"),
+            )
+
+    errors: list[BaseException] = []
+
+    def run_stale_task():
+        with profile_scope(profile_id):
+            try:
+                asyncio.run(stale_background_mutation())
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+    worker = Thread(target=run_stale_task)
+    worker.start()
+    assert epoch_bound.wait(timeout=5)
+
+    database.reset_profile_history(profile_id)
+    proceed_to_commit.set()
+    worker.join(timeout=5)
+
+    assert len(errors) == 1
+    assert isinstance(errors[0], database.RestoreEpochError)
+    with profile_scope(profile_id):
+        with connect() as con:
+            assert database.read_restore_epoch(con) >= 1
+        assert row("SELECT COUNT(*) AS count FROM reads")["count"] == 0
+
+
+def test_interaction_personalization_and_score_all_ignore_undone_feedback_when_events_empty(
+    identity_store,
+):
+    reader = profiles.create_account("undone-fb", _fake_cred("undone-fb-1"))
+    profile_id = reader["profile_id"]
+    seeded = _populate_profile_activity(profile_id)
+
+    with profile_scope(profile_id):
+        source_id = seeded["source_id"]
+        with transaction() as con:
+            con.execute("DELETE FROM recommendation_events")
+            con.execute(
+                "INSERT INTO candidates("
+                "title,author,description,genres,source_id,status,normalized_key"
+                ") VALUES(?,?,?,?,?,'saved',?)",
+                (
+                    "Active Saved Book",
+                    "Becky Chambers",
+                    "Hopeful spacefarer novella.",
+                    '["science fiction"]',
+                    source_id,
+                    "active saved book becky chambers",
+                ),
+            )
+            active_saved_id = int(
+                con.execute(
+                    "SELECT id FROM candidates WHERE normalized_key='active saved book becky chambers'"
+                ).fetchone()[0]
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',audit_version='test' "
+                "WHERE candidate_id=?",
+                (active_saved_id,),
+            )
+            con.execute(
+                "INSERT INTO candidates("
+                "title,author,description,genres,source_id,status,normalized_key"
+                ") VALUES(?,?,?,?,?,'recommended',?)",
+                (
+                    "Undone Passed Book",
+                    "Tamsyn Muir",
+                    "Necromancers and locked-tomb mysteries.",
+                    '["science fiction","fantasy"]',
+                    source_id,
+                    "undone passed book tamsyn muir",
+                ),
+            )
+            undone_passed_id = int(
+                con.execute(
+                    "SELECT id FROM candidates WHERE normalized_key='undone passed book tamsyn muir'"
+                ).fetchone()[0]
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',audit_version='test' "
+                "WHERE candidate_id=?",
+                (undone_passed_id,),
+            )
+            con.execute(
+                "INSERT INTO feedback(candidate_id,action,previous_status,undone_at) "
+                "VALUES(?,?,?,NULL)",
+                (active_saved_id, "save", "recommended"),
+            )
+            con.execute(
+                "INSERT INTO feedback(candidate_id,action,previous_status,undone_at) "
+                "VALUES(?,?,?,?)",
+                (undone_passed_id, "reject", "recommended", "2026-11-28T00:00:00+00:00"),
+            )
+
+        events = load_interaction_events()
+        assert [(item["candidate_id"], item["event_type"]) for item in events] == [
+            (active_saved_id, "save")
+        ]
+
+        # Also verify score_all does not pull an undone-rejected non-servable candidate into embeddings
+        # or penalize similar candidates via undone feedback.
+        with transaction() as con:
+            con.execute(
+                "UPDATE candidates SET status='rejected' WHERE id=?",
+                (undone_passed_id,),
+            )
+            con.execute("DELETE FROM embeddings")
+        asyncio.run(score_all("local", "hashing-768", "", ""))
+        embedded_ids = {
+            int(item["entity_id"])
+            for item in rows(
+                "SELECT entity_id FROM embeddings WHERE entity_type='candidate'"
+            )
+        }
+        assert active_saved_id in embedded_ids
+        assert undone_passed_id not in embedded_ids
+
+
+def test_reset_history_cancels_derived_jobs_and_resets_digest_cursor(identity_store):
+    reader = profiles.create_account("reset-job-cleanup", _fake_cred("reset-job-cleanup"))
+    profile_id = reader["profile_id"]
+    with profile_scope(profile_id):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            con.execute(
+                "INSERT OR REPLACE INTO settings(key,value,secret) VALUES(?,?,0)",
+                ("digest_last_period", "2026-W48"),
+            )
+            active_kinds = (
+                "score",
+                "rebuild_embeddings",
+                "read_work_identities",
+                "read_metadata",
+                "digest",
+                "digest:manual",
+                "digest:force",
+                "digest:test:periodic",
+                "notification_retry:17",
+                "association:openlibrary",
+            )
+            active_job_ids = []
+            for index, kind in enumerate(active_kinds):
+                job_id = f"reset-derived-{index}"
+                status = "running" if index % 2 else "queued"
+                started_at = (
+                    "2026-11-30T12:00:00+00:00" if status == "running" else None
+                )
+                con.execute(
+                    "INSERT INTO jobs(id,kind,status,attempts,started_at) VALUES(?,?,?,?,?)",
+                    (job_id, kind, status, 2, started_at),
+                )
+                active_job_ids.append(job_id)
+            rss_job_ids = []
+            for index, status in enumerate(("queued", "running", "complete")):
+                job_id = f"reset-rss-{index}"
+                con.execute(
+                    "INSERT INTO jobs(id,kind,status) VALUES(?,?,?)",
+                    (job_id, "goodreads_rss", status),
+                )
+                rss_job_ids.append(job_id)
+            con.execute(
+                "INSERT INTO jobs(id,kind,status,attempts,started_at) VALUES(?,?,?,?,?)",
+                ("reset-preserved-complete", "digest", "complete", 1, None),
+            )
+            con.execute(
+                "INSERT INTO jobs(id,kind,status,attempts,started_at) VALUES(?,?,?,?,?)",
+                ("reset-requeue-sync", "sync", "running", 2, "2026-11-30T12:00:00+00:00"),
+            )
+
+        result = database.reset_profile_history(profile_id)
+        assert result["reset"] is True
+        assert row("SELECT value FROM settings WHERE key='digest_last_period'") is None
+        for job_id in (*active_job_ids, *rss_job_ids):
+            assert row("SELECT id FROM jobs WHERE id=?", (job_id,)) is None
+        assert row("SELECT id FROM jobs WHERE id='reset-preserved-complete'") is not None
+        sync_job = row(
+            "SELECT status,attempts,started_at,heartbeat_at,lease_token "
+            "FROM jobs WHERE id='reset-requeue-sync'"
+        )
+        assert sync_job is not None
+        assert sync_job["status"] == "queued"
+        assert sync_job["attempts"] == 1
+        assert sync_job["started_at"] is None
+        assert sync_job["heartbeat_at"] is None
+        assert sync_job["lease_token"] is None
+
+
+def test_account_erasure_scrubs_session_metadata_from_live_registry_and_backups(
+    identity_store, monkeypatch
+):
+    import hashlib
+
+    monkeypatch.setattr(settings, "backup_retention_count", 5)
+    reader = profiles.create_account("sessionwipe", _fake_cred("wipe-001"), "Session Wipe")
+    _populate_profile_activity(reader["profile_id"])
+    raw_token, _ = profiles.create_session(
+        reader["id"],
+        client_label="Kobo e-reader",
+        auth_method="oidc",
+        ip_prefix="198.51.100.0/24",
+    )
+    sessions = profiles.list_account_sessions(
+        reader["id"],
+        current_token_hash=hashlib.sha256(raw_token.encode()).hexdigest(),
+    )
+    assert len(sessions) == 1
+    opaque_session_id = sessions[0]["session_id"]
+
+    snap = backups.create_auth_backup(prune=True)
+    snap_path = backups.auth_backup_directory() / f"{snap['id']}.sqlite3"
+    assert opaque_session_id.encode("utf-8") in snap_path.read_bytes()
+    assert b"198.51.100.0/24" in snap_path.read_bytes()
+
+    owner_session, _ = profiles.create_session(identity_store["id"])
+    with TestClient(app) as client:
+        res = client.request(
+            "DELETE",
+            f"/admin/accounts/{reader['id']}",
+            headers={"x-bookward-session": owner_session},
+            json=_admin_delete_payload("sessionwipe", _fake_cred("owner")),
+        )
+        assert res.status_code == 200
+
+    live_bytes = profiles.auth_path().read_bytes()
+    assert opaque_session_id.encode("utf-8") not in live_bytes
+    assert b"198.51.100.0/24" not in live_bytes
+    assert opaque_session_id.encode("utf-8") not in snap_path.read_bytes()
+    assert b"198.51.100.0/24" not in snap_path.read_bytes()
+
+
+def test_reset_profile_history_queues_score_and_immediately_promotes_accepted_candidates(
+    identity_store,
+):
+    from afterword_engine.main import handle_job
+
+    reader_pass = _fake_cred("rescore-001")
+    reader = profiles.create_account("rescorer", reader_pass, "Rescorer")
+    seeded = _populate_profile_activity(reader["profile_id"])
+    session_token, _ = profiles.create_session(reader["id"])
+
+    recent_scan_ts = datetime.now(UTC).isoformat(timespec="seconds")
+    with profile_scope(reader["profile_id"]):
+        with transaction() as con:
+            # Mark all sources recently scanned so the 24-hour scheduler gate would skip them.
+            con.execute("UPDATE sources SET last_scanned_at=?", (recent_scan_ts,))
+            # Also insert a rejected-quality candidate to ensure it stays rejected and isn't promoted.
+            con.execute(
+                "INSERT INTO candidates(title,author,description,genres,source_id,status,normalized_key) "
+                "VALUES(?,?,?,?,?,'rejected',?)",
+                (
+                    "Box Set Bundle",
+                    "Various",
+                    "Collected omnibus.",
+                    '["fantasy"]',
+                    seeded["source_id"],
+                    "box set bundle various",
+                ),
+            )
+            rejected_cid = con.execute(
+                "SELECT id FROM candidates WHERE normalized_key='box set bundle various'"
+            ).fetchone()[0]
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='rejected',audit_version='test' "
+                "WHERE candidate_id=?",
+                (rejected_cid,),
+            )
+        # Seed a stale queued score job before reset to verify old queued score jobs are replaced cleanly.
+        stale_score_job_id = jobs.enqueue_job("score", dedupe=True)
+
+    with TestClient(app) as client:
+        reset_res = client.post(
+            "/auth/account/reset-history",
+            headers={"x-bookward-session": session_token},
+            json=_confirm_payload(reader_pass, "RESET"),
+        )
+        assert reset_res.status_code == 200
+        reset_payload = reset_res.json()
+        assert reset_payload["reset"] is True
+        assert reset_payload["reads_removed"] == 1
+        assert reset_payload["score_job_id"]
+        assert reset_payload["score_job_id"] != stale_score_job_id
+
+        # Immediately after reset (before worker runs), overview reports scoring preparation active.
+        pre_worker_overview = client.get(
+            "/api/overview",
+            headers={"x-bookward-session": session_token},
+        )
+        assert pre_worker_overview.status_code == 200
+        pre_overview_json = pre_worker_overview.json()
+        assert pre_overview_json["preparation"] == {
+            "active": True,
+            "scanning": False,
+            "scoring": True,
+        }
+        assert pre_overview_json["counts"]["reads"] == 0
+        assert pre_overview_json["counts"]["accepted_candidates"] == 1
+        assert pre_overview_json["counts"]["recommended_candidates"] == 0
+        assert pre_overview_json["counts"]["decision_candidates"] == 0
+        assert [
+            item["id"]
+            for item in pre_overview_json["recommendations"]
+            if item["status"] == "recommended"
+        ] == []
+
+        with profile_scope(reader["profile_id"]):
+            queued_scores = rows(
+                "SELECT id, status FROM jobs WHERE kind='score' AND status='queued'"
+            )
+            assert len(queued_scores) == 1
+            assert queued_scores[0]["id"] == reset_payload["score_job_id"]
+            assert (
+                row("SELECT status FROM candidates WHERE id=?", (seeded["candidate_id"],))[
+                    "status"
+                ]
+                == "new"
+            )
+
+            # Execute the queued score job; accepted status='new' candidates promote immediately
+            # to status='recommended' with neutral baseline scores without waiting 24 hours.
+            score_result = asyncio.run(handle_job("score"))
+            assert score_result["scored"] == 1
+            with transaction() as con:
+                con.execute(
+                    "UPDATE jobs SET status='done' WHERE id=?",
+                    (reset_payload["score_job_id"],),
+                )
+
+            promoted = row(
+                "SELECT status, score FROM candidates WHERE id=?",
+                (seeded["candidate_id"],),
+            )
+            assert promoted["status"] == "recommended"
+            assert promoted["score"] > 0
+            still_rejected = row(
+                "SELECT status FROM candidates WHERE id=?",
+                (rejected_cid,),
+            )
+            assert still_rejected["status"] == "rejected"
+
+        post_worker_overview = client.get(
+            "/api/overview",
+            headers={"x-bookward-session": session_token},
+        )
+        assert post_worker_overview.status_code == 200
+        post_json = post_worker_overview.json()
+        assert post_json["preparation"] == {
+            "active": False,
+            "scanning": False,
+            "scoring": False,
+        }
+        assert [item["id"] for item in post_json["recommendations"]] == [
+            seeded["candidate_id"]
+        ]
+
+    # Profile with zero accepted candidates does not enqueue a no-op score job on reset.
+    empty_reader = profiles.create_account("empty-rescorer", _fake_cred("empty-001"))
+    with profile_scope(empty_reader["profile_id"]):
+        initialize(seed_demo=False)
+        empty_summary = database.reset_profile_history(empty_reader["profile_id"])
+        assert empty_summary["score_job_id"] is None
+        assert row("SELECT COUNT(*) AS count FROM jobs WHERE kind='score'")["count"] == 0

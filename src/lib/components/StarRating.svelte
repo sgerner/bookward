@@ -35,36 +35,28 @@
 	}: Props = $props();
 
 	const fallbackLabelId = $props.id();
+	const fractionalDescriptionId = `${fallbackLabelId}-fractional`;
 	const resolvedLabelledBy = $derived(labelledBy ?? fallbackLabelId);
 	const resolvedSize = $derived(size ?? (groupKey ? 'sm' : 'md'));
 	const resolvedSelectOnMove = $derived(selectOnMove ?? onchange === undefined);
 	const ratings = $derived(Array.from({ length: max }, (_, index) => index + 1));
-	const normalizedValue = $derived(
-		typeof value === 'number' &&
-			Number.isFinite(value) &&
-			value >= 0.25 &&
-			value <= max &&
-			Number.isInteger(value * 4)
-			? value
-			: null,
+	const hasRating = $derived(
+		typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= max,
 	);
-	const hasFractionalSelection = $derived(
-		normalizedValue !== null && !Number.isInteger(normalizedValue),
-	);
-	const radioItems = $derived(
-		hasFractionalSelection && normalizedValue !== null
-			? [...ratings, normalizedValue]
-			: ratings,
+	const numericRating = $derived(hasRating && typeof value === 'number' ? value : null);
+	const isFractional = $derived(numericRating !== null && !Number.isInteger(numericRating));
+	const checkedValue = $derived(
+		numericRating !== null ? Math.min(max, Math.max(1, Math.round(numericRating))) : null,
 	);
 	const canStepDown = $derived(
-		!disabled && normalizedValue !== null && normalizedValue > 0.25,
+		!disabled && numericRating !== null && numericRating > 0.25,
 	);
-	const canStepUp = $derived(!disabled && (normalizedValue ?? 0) < max);
+	const canStepUp = $derived(!disabled && (numericRating ?? 0) < max);
 
 	let rootElement = $state<HTMLDivElement | null>(null);
 	let ratingGroup = $state<{ focusFirst: () => void } | null>(null);
 	let lastRadioTrigger: HTMLElement | null = null;
-	let clearToNull = $state(value === null);
+	let clearToNull = $state(value !== 0);
 
 	$effect(() => {
 		if (value === null) {
@@ -96,7 +88,7 @@
 	}
 
 	function stepBy(delta: -0.25 | 0.25, trigger: HTMLElement) {
-		const current = normalizedValue ?? 0;
+		const current = numericRating ?? 0;
 		const next = Math.round((current + delta) * 4) / 4;
 		if (next < 0.25 || next > max) return;
 		const hadKeyboardFocus =
@@ -117,7 +109,7 @@
 	}
 
 	function clearFromRadio(trigger: HTMLElement | null) {
-		if (normalizedValue === null) {
+		if (!hasRating) {
 			lastRadioTrigger = null;
 			return;
 		}
@@ -139,84 +131,68 @@
 <div
 	bind:this={rootElement}
 	class={`flex flex-wrap items-center ${resolvedSize === 'sm' ? 'gap-1.5' : 'mt-3 gap-2'}`}
-	aria-busy={busy}
 	data-rating-group={groupKey}
 >
 	{#if !labelledBy}
 		<span id={fallbackLabelId} class="sr-only">{label}</span>
 	{/if}
+	{#if isFractional}
+		<span id={fractionalDescriptionId} class="sr-only">
+			Current rating: {value} out of {max} stars. Selecting a star saves a whole-star rating.
+		</span>
+	{/if}
 	<RadioGroup
 		bind:this={ratingGroup}
-		items={radioItems}
-		value={normalizedValue}
+		items={ratings}
+		value={checkedValue}
 		labelledBy={resolvedLabelledBy}
+		describedBy={isFractional ? fractionalDescriptionId : undefined}
+		{busy}
 		columns={1}
 		selectOnMove={resolvedSelectOnMove}
 		clearable
+		clearOnReselect={!isFractional}
 		class={`flex flex-wrap items-center ${resolvedSize === 'sm' ? 'gap-1.5' : 'gap-2'}`}
 		onSelect={(rating) => selectRating(rating, resolveRadioTrigger())}
 		onClear={() => clearFromRadio(resolveRadioTrigger())}
 	>
 		{#snippet item(rating, radio)}
-			{#if Number.isInteger(rating)}
-				{@const fill = Math.max(0, Math.min(1, (normalizedValue ?? 0) - (rating - 1)))}
-				{@const active = fill > 0}
-				<button
-					type="button"
-					role="radio"
-					{disabled}
-					class={`star-rating-btn grid place-items-center disabled:cursor-not-allowed disabled:opacity-60 ${
-						resolvedSize === 'sm' ? 'size-9 rounded-lg text-base' : 'size-11 rounded-xl text-xl'
-					}`}
-					data-rating-star={groupKey ? `${groupKey}-${rating}` : undefined}
-					data-active={active ? 'true' : 'false'}
-					data-fill={fill > 0 && fill < 1 ? String(fill) : undefined}
-					aria-label={starButtonLabel(rating)}
-					aria-checked={radio.checked}
-					tabindex={radio.tabIndex}
-					onclick={(event) => {
-						lastRadioTrigger = event.currentTarget;
-						radio.select();
-					}}
-				>
-					{#if fill > 0 && fill < 1}
-						<span class="star-glyph-stack" aria-hidden="true">
-							<span class="star-glyph-empty">☆</span>
-							<span class="star-glyph-fill" style={`width: ${fill * 100}%`}>★</span>
-						</span>
-					{:else}
-						<span aria-hidden="true">{active ? '★' : '☆'}</span>
-					{/if}
-				</button>
-			{:else}
-				<button
-					type="button"
-					role="radio"
-					{disabled}
-					class={`star-rating-btn star-rating-fractional btn-reflow inline-flex items-center justify-center font-semibold disabled:cursor-not-allowed disabled:opacity-60 ${
-						resolvedSize === 'sm'
-							? 'min-h-9 min-w-9 rounded-lg px-2 text-xs'
-							: 'min-h-11 min-w-11 rounded-xl px-2.5 text-sm'
-					}`}
-					data-rating-fractional={groupKey ? `${groupKey}-${rating}` : String(rating)}
-					data-fractional-active="true"
-					aria-label={starButtonLabel(rating)}
-					aria-checked={radio.checked}
-					tabindex={radio.tabIndex}
-					onclick={(event) => {
-						lastRadioTrigger = event.currentTarget;
-						radio.select();
-					}}
-				>
-					<span aria-hidden="true">{rating} ★</span>
-				</button>
-			{/if}
+			{@const fill = Math.max(0, Math.min(1, (numericRating ?? 0) - (rating - 1)))}
+			{@const active = fill > 0}
+			<button
+				type="button"
+				role="radio"
+				{disabled}
+				class={`star-rating-btn grid place-items-center disabled:cursor-not-allowed disabled:opacity-60 ${
+					resolvedSize === 'sm' ? 'size-9 rounded-lg text-base' : 'size-11 rounded-xl text-xl'
+				}`}
+				data-rating-star={groupKey ? `${groupKey}-${rating}` : undefined}
+				data-active={active ? 'true' : 'false'}
+				data-fill={fill > 0 && fill < 1 ? String(fill) : undefined}
+				aria-label={starButtonLabel(rating)}
+				aria-checked={radio.checked}
+				tabindex={radio.tabIndex}
+				onclick={(event) => {
+					lastRadioTrigger = event.currentTarget;
+					radio.select();
+				}}
+			>
+				{#if fill > 0 && fill < 1}
+					<span class="star-glyph-stack" aria-hidden="true">
+						<span class="star-glyph-empty">☆</span>
+						<span class="star-glyph-fill" style={`width: ${fill * 100}%`}>★</span>
+					</span>
+				{:else}
+					<span aria-hidden="true">{active ? '★' : '☆'}</span>
+				{/if}
+			</button>
 		{/snippet}
 	</RadioGroup>
 	<div class="flex flex-wrap items-center gap-1">
 		<button
 			type="button"
 			disabled={!canStepDown}
+			aria-busy={busy}
 			data-rating-step-down={groupKey ?? 'default'}
 			aria-label="Decrease rating by 0.25 stars"
 			class={`star-rating-clear btn btn-sm btn-reflow preset-tonal-surface disabled:cursor-not-allowed disabled:opacity-60 ${
@@ -229,6 +205,7 @@
 		<button
 			type="button"
 			disabled={!canStepUp}
+			aria-busy={busy}
 			data-rating-step-up={groupKey ?? 'default'}
 			aria-label="Increase rating by 0.25 stars"
 			class={`star-rating-clear btn btn-sm btn-reflow preset-tonal-surface disabled:cursor-not-allowed disabled:opacity-60 ${
@@ -238,10 +215,11 @@
 		>
 			+0.25
 		</button>
-		{#if normalizedValue !== null}
+		{#if hasRating}
 			<button
 				type="button"
 				{disabled}
+				aria-busy={busy}
 				data-rating-clear={groupKey}
 				class={`star-rating-clear btn btn-sm btn-reflow preset-tonal-surface ${
 					resolvedSize === 'sm' ? 'min-h-9 text-xs' : 'min-h-10'
@@ -273,8 +251,7 @@
 		color: var(--star-active-fg);
 	}
 
-	.star-rating-btn[data-active='true'],
-	.star-rating-btn[data-fractional-active='true'] {
+	.star-rating-btn[data-active='true'] {
 		border: 2px solid var(--star-active-border);
 		background-color: var(--star-active-bg);
 		color: var(--star-active-fg);
@@ -329,8 +306,7 @@
 			color: ButtonText;
 		}
 
-		.star-rating-btn[data-active='true'],
-		.star-rating-btn[data-fractional-active='true'] {
+		.star-rating-btn[data-active='true'] {
 			border: 2px solid Highlight;
 			background-color: Highlight;
 			color: HighlightText;
