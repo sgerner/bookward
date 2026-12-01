@@ -23,13 +23,17 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 		};
 	`,
 	'$app/navigation': `
-		export async function invalidateAll() {}
-		export function pushState(url, state) {
+		export async function refreshAll() {}
+		export async function goto(url, opts = {}) {
 			if (typeof window !== 'undefined' && url) {
-				window.history.pushState(state ?? {}, '', String(url));
+				const state = opts?.state ?? {};
+				if (opts?.replace) {
+					window.history.replaceState(state, '', String(url));
+				} else {
+					window.history.pushState(state, '', String(url));
+				}
 			}
 		}
-		export async function goto() {}
 	`,
 	'$app/forms': `
 		export function enhance() {
@@ -41,6 +45,9 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 		}
 	`,
 };
+
+const NON_DEFAULT_SKELETON_THEME_RE =
+	/^@skeletonlabs\/skeleton\/themes\/(?!cerberus(?:$|\?))[a-z0-9-]+$/;
 
 export async function compileSvelteClientBundle(options: {
 	entryFile: string;
@@ -65,7 +72,10 @@ export async function compileSvelteClientBundle(options: {
 			if (source.endsWith('.svg')) {
 				return '\0shim:svg';
 			}
-			if (source.endsWith('.css?raw')) {
+			if (
+				source.endsWith('.css?raw') ||
+				(NON_DEFAULT_SKELETON_THEME_RE.test(source) && !importer?.endsWith('.css'))
+			) {
 				return '\0shim:css-raw';
 			}
 			if (virtualMap.has(source)) {
@@ -220,7 +230,10 @@ export class CdpBrowserSession {
 		});
 	}
 
-	static async launch(viewport = { width: 1280, height: 900 }): Promise<CdpBrowserSession> {
+	static async launch(
+		viewport = { width: 1280, height: 900 },
+		options: { forceReducedMotion?: boolean } = {},
+	): Promise<CdpBrowserSession> {
 		const chromeBin = resolveChromeBinary();
 		const { proc, close } = spawnIsolatedChrome({
 			binary: chromeBin,
@@ -228,7 +241,7 @@ export class CdpBrowserSession {
 			args: [
 				'--headless',
 				'--disable-background-networking',
-				'--force-prefers-reduced-motion',
+				...(options.forceReducedMotion === false ? [] : ['--force-prefers-reduced-motion']),
 				'--remote-debugging-pipe',
 				'about:blank',
 			],
