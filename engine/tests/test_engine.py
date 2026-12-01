@@ -1466,6 +1466,60 @@ def test_source_filters_match_genres_and_keep_untagged_books():
     ) == []
 
 
+def test_parse_book_items_extracts_rss_and_atom_categories_and_strips_noise():
+    rss = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <title>Publisher Dispatches</title>
+        <item>
+          <title>A Memory Called Empire</title>
+          <author>Arkady Martine</author>
+          <link>https://books.example.test/memory-called-empire</link>
+          <category>Science Fiction</category>
+          <category domain="https://books.example.test/topics">Space Opera</category>
+          <category>science-fiction</category>
+        </item>
+        <item>
+          <title>Editorial Weekly Pick</title>
+          <author>A Critic</author>
+          <link>https://books.example.test/weekly-pick</link>
+          <category>Staff Picks</category>
+          <category>813.54</category>
+          <category>12345</category>
+        </item>
+      </channel>
+    </rss>"""
+    rss_items = parse_book_items(
+        rss, "application/rss+xml", "https://books.example.test/feed.xml"
+    )
+    assert len(rss_items) == 2
+    assert rss_items[0]["genres"] == ["Science Fiction", "Space Opera"]
+    assert rss_items[1]["genres"] == []
+
+    atom = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <title>Speculative Releases</title>
+      <entry>
+        <title>The Spear Cuts Through Water</title>
+        <author><name>Simon Jimenez</name></author>
+        <link href="https://books.example.test/spear" />
+        <category term="science-fiction" label="Science Fiction" />
+        <category term="sff" label="Speculative Fiction" />
+        <category term="Epic Fantasy" />
+      </entry>
+    </feed>"""
+    atom_items = parse_book_items(
+        atom, "application/atom+xml", "https://books.example.test/atom.xml"
+    )
+    assert len(atom_items) == 1
+    assert atom_items[0]["genres"] == [
+        "Science Fiction",
+        "Speculative Fiction",
+        "sff",
+        "Epic Fantasy",
+    ]
+
+
 def test_scan_source_applies_filters_and_removes_stale_unmatched_candidates(database, monkeypatch):
     async def fake_fetch(_url):
         return "application/json", [
@@ -1494,9 +1548,9 @@ def test_scan_source_applies_filters_and_removes_stale_unmatched_candidates(data
         )
 
     source = row("SELECT * FROM sources WHERE id=?", (cursor.lastrowid,))
-    assert asyncio.run(scan_source(source)) == 1
+    assert asyncio.run(scan_source(source)) == 2
     assert row("SELECT id FROM candidates WHERE title='Keep fantasy'")
-    assert row("SELECT id FROM candidates WHERE title='Keep untagged'") is None
+    assert row("SELECT id FROM candidates WHERE title='Keep untagged'")
     assert row("SELECT id FROM candidates WHERE title='Drop romance'") is None
     assert row("SELECT id FROM candidates WHERE title='Stale book'") is None
 
@@ -1572,6 +1626,18 @@ def test_one_time_source_is_imported_once_and_remains_visible(database, monkeypa
     source = row("SELECT * FROM sources WHERE id=?", (cursor.lastrowid,))
     assert source["enabled"] == 1 and source["last_scanned_at"]
     assert row("SELECT COUNT(*) count FROM candidates WHERE title='One Visit'")["count"] == 1
+    with TestClient(app, headers=authenticated_headers()) as client:
+        toggle_url = f"/api/sources/{cursor.lastrowid}/toggle"
+        disabled = client.put(toggle_url)
+        assert disabled.status_code == 200
+        assert disabled.json()["enabled"] == 0
+        reenabled = client.put(toggle_url)
+        assert reenabled.status_code == 200
+        result = reenabled.json()
+        assert result["enabled"] == 1
+        assert result["source"]["last_scanned_at"] == source["last_scanned_at"]
+        assert row("SELECT kind FROM jobs WHERE id=?", (result["job_id"],))["kind"] == "score"
+
     second = asyncio.run(handle_job("sync"))
     assert second["collected"] == 0 and route.call_count == 1
 
