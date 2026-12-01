@@ -15,7 +15,7 @@ import hashlib
 import json
 import re
 import weakref
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from urllib.parse import urlencode, urlparse
 
 import httpx
@@ -107,7 +107,7 @@ def _classify_catalog_http_error(response: httpx.Response) -> str:
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 async def _openlibrary_rate_sleep(delay: float) -> None:
@@ -511,7 +511,7 @@ _MIN_WORK_PUBLICATION_YEAR = 1000
 
 
 def _max_work_publication_year(today: date | None = None) -> int:
-    current_year = (today or datetime.now(timezone.utc).date()).year
+    current_year = (today or datetime.now(UTC).date()).year
     return current_year + 1
 
 

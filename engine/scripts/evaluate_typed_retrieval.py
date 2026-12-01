@@ -13,7 +13,7 @@ import base64
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 import hashlib
 import json
 import math
@@ -98,7 +98,7 @@ def _utc_day(value: object) -> date | None:
                 return None
     else:
         return None
-    return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).astimezone(timezone.utc).date()
+    return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC).date()
 
 
 def _clean_text(value: object, limit: int = 500) -> str:
