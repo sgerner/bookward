@@ -2044,3 +2044,613 @@ def test_undo_feedback_archiving_unlinked_revisions_replay_parity_and_scoped_pur
     finally:
         settings.exploration_enabled = previous_exploration
 
+
+def test_unfiltered_requests_reuse_document_hashes_and_embedding_queries_with_direct_fallback(
+    database, monkeypatch
+):
+    import afterword_engine.interaction_personalization as personalization_module
+    from afterword_engine.main import overview_payload
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        c1 = _candidate(con, "Reuse Hash One", "Author One", score=86.0)
+        c2 = _candidate(con, "Reuse Hash Two", "Author Two", score=84.0)
+        c3 = _candidate(con, "Missing Cache Row", "Author Three", score=82.0)
+        acted = _candidate(con, "Saved Anchor", "Anchor Author", score=90.0)
+        con.execute("UPDATE candidates SET status='saved' WHERE id=?", (acted["id"],))
+        acted["status"] = "saved"
+        vectors = {
+            int(c1["id"]): np.asarray([0.8, 0.6, 0.0], dtype=np.float32),
+            int(c2["id"]): np.asarray([0.6, 0.8, 0.0], dtype=np.float32),
+            int(acted["id"]): np.asarray([0.7, 0.7, 0.0], dtype=np.float32),
+        }
+        # Deliberately omit c3 from embeddings to verify negative cache lookups are also reused.
+        _set_embeddings(con, [c1, c2, acted], vectors)
+        record_event_in_connection(
+            con,
+            event_key="reuse-hash-save-001",
+            candidate_id=int(acted["id"]),
+            event_type="save",
+            label=1.0,
+            label_kind="explicit_feedback",
+            confidence=0.8,
+        )
+
+    hash_calls: list[str] = []
+    real_content_hash = content_hash
+
+    def _counting_hash(text: str) -> str:
+        hash_calls.append(text)
+        return real_content_hash(text)
+
+    embedding_hash_queries: list[list[int]] = []
+    real_embedding_hashes = decision_evidence_module._embedding_hashes
+
+    def _counting_embedding_hashes(con, backend: str, model: str, candidate_ids: list[int]):
+        embedding_hash_queries.append(list(candidate_ids))
+        return real_embedding_hashes(con, backend, model, candidate_ids)
+
+    config_queries: list[int] = []
+    real_embedding_config = decision_evidence_module._embedding_configuration
+
+    def _counting_embedding_config(con):
+        config_queries.append(1)
+        return real_embedding_config(con)
+
+    monkeypatch.setattr(personalization_module, "content_hash", _counting_hash)
+    monkeypatch.setattr(decision_evidence_module, "content_hash", _counting_hash)
+    monkeypatch.setattr(
+        decision_evidence_module, "_embedding_hashes", _counting_embedding_hashes
+    )
+    monkeypatch.setattr(
+        decision_evidence_module,
+        "_embedding_configuration",
+        _counting_embedding_config,
+    )
+
+    # 1) Unfiltered overview_payload computes content_hash once per candidate and skips duplicate SQL.
+    hash_calls.clear()
+    embedding_hash_queries.clear()
+    config_queries.clear()
+    overview = overview_payload(
+        include_api_tokens=False, recommendation_limit=10, decision_limit=10
+    )
+    overview_run_id = overview["recommendation_run_id"]
+    assert overview_run_id is not None
+    # 4 unique candidates in the pipeline (3 recommended + 1 saved interaction anchor).
+    assert len(hash_calls) == 4
+    assert embedding_hash_queries == []
+    assert config_queries == []
+
+    # 2) Unfiltered tracked_recommendations computes content_hash once per candidate and skips duplicate SQL.
+    hash_calls.clear()
+    embedding_hash_queries.clear()
+    config_queries.clear()
+    with connect() as con:
+        served, tracked_run_id = tracked_recommendations(
+            status="recommended", limit=8, offset=0, connection=con
+        )
+    assert len(served) == 3
+    assert tracked_run_id is not None
+    assert len(hash_calls) == 4
+    assert embedding_hash_queries == []
+    assert config_queries == []
+
+    # 3) Direct build_decision_evidence callers without precomputed metadata fall back lazily.
+    hash_calls.clear()
+    embedding_hash_queries.clear()
+    config_queries.clear()
+    with connect() as con:
+        direct = build_decision_evidence(
+            con,
+            base_pool=[c1, c2, c3],
+            personalized_pool=[c1, c2, c3],
+            final_pool=[c1, c2, c3],
+            interaction_events=[],
+            cached_vectors={
+                int(c1["id"]): vectors[int(c1["id"])],
+                int(c2["id"]): vectors[int(c2["id"])],
+                int(c3["id"]): np.asarray([1.0, 0.0, 0.0], dtype=np.float32),
+            },
+            ranking_metadata={},
+            discovery_slate_metadata={},
+            request_context={"ranking_at": "2026-10-02T19:37:00-07:00"},
+        )
+    assert direct["capture_status"] == "complete"
+    assert len(hash_calls) == 3
+    assert len(config_queries) == 1
+    assert embedding_hash_queries == [
+        sorted([int(c1["id"]), int(c2["id"]), int(c3["id"])])
+    ]
+    by_entity = {
+        int(item["entity_id"]): item for item in direct["_vector_artifacts"]
+    }
+    assert by_entity[int(c1["id"])]["source_hash_status"] == "cache_match"
+    assert by_entity[int(c3["id"])]["source_hash_status"] == "cache_row_missing"
+
+
+def test_identity_hash_computed_once_per_candidate_across_provenance_manifest_and_exposures(
+    database, monkeypatch
+):
+    batch_id = "score-batch-dedupe-1"
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        c1 = _candidate(con, "Identity Once A", "Writer A", score=88.0)
+        c2 = _candidate(con, "Identity Once B", "Writer B", score=85.0)
+        acted = _candidate(con, "Identity Anchor", "Writer C", score=91.0)
+        con.execute("UPDATE candidates SET status='saved' WHERE id=?", (acted["id"],))
+        acted["status"] = "saved"
+
+        batch_payload = zlib.compress(b"{}", level=1)
+        batch_sha = hashlib.sha256(b"{}").hexdigest()
+        con.execute(
+            "INSERT INTO scoring_batches("
+            "id,schema_version,capture_status,captured_at,payload_encoding,"
+            "payload,payload_sha256,payload_bytes,read_count,candidate_count,vector_count"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                batch_id,
+                1,
+                "complete",
+                "2026-10-02T18:00:05+00:00",
+                "zlib-json",
+                batch_payload,
+                batch_sha,
+                2,
+                0,
+                2,
+                0,
+            ),
+        )
+        for item in (c1, c2):
+            cid = int(item["id"])
+            id_hash = decision_evidence_module._identity_hash(
+                item["title"], item["author"]
+            )
+            doc_hash = content_hash(document(item))
+            con.execute(
+                "UPDATE candidates SET score_batch_id=? WHERE id=?",
+                (batch_id, cid),
+            )
+            item["score_batch_id"] = batch_id
+            con.execute(
+                "INSERT INTO scoring_batch_candidates("
+                "batch_id,candidate_id,score,identity_hash,input_content_hash"
+                ") VALUES(?,?,?,?,?)",
+                (batch_id, cid, float(item["score"]), id_hash, doc_hash),
+            )
+        vectors = {
+            int(c1["id"]): np.asarray([0.9, 0.1, 0.0], dtype=np.float32),
+            int(c2["id"]): np.asarray([0.8, 0.2, 0.0], dtype=np.float32),
+            int(acted["id"]): np.asarray([0.85, 0.15, 0.0], dtype=np.float32),
+        }
+        _set_embeddings(con, [c1, c2, acted], vectors)
+        record_event_in_connection(
+            con,
+            event_key="identity-once-save-001",
+            candidate_id=int(acted["id"]),
+            event_type="save",
+            label=1.0,
+            label_kind="explicit_feedback",
+            confidence=0.8,
+        )
+
+    identity_calls: list[tuple[str, str]] = []
+    real_identity_hash = decision_evidence_module._identity_hash
+
+    def _counting_identity_hash(title, author) -> str:
+        identity_calls.append((str(title or ""), str(author or "")))
+        return real_identity_hash(title, author)
+
+    monkeypatch.setattr(
+        decision_evidence_module, "_identity_hash", _counting_identity_hash
+    )
+
+    with connect() as con:
+        served, run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        loaded = load_decision_evidence(con, run_id)
+        manifest_rows = con.execute(
+            "SELECT candidate_id, identity_hash FROM recommendation_run_evidence_candidates WHERE run_id=?",
+            (run_id,),
+        ).fetchall()
+
+    assert len(served) == 2
+    # Exactly 3 unique candidates (c1, c2, acted) -> 3 total _identity_hash calls across
+    # _base_score_provenance, _candidate_identities, and archive_served_exposures.
+    assert len(identity_calls) == 3
+    assert loaded["decision"]["base_score_provenance"]["replayable_candidate_count"] == 2
+    assert len(manifest_rows) == 3
+    assert len(loaded["served_exposures"]) == 2
+    manifest_by_id = {int(r["candidate_id"]): str(r["identity_hash"]) for r in manifest_rows}
+    for exposure in loaded["served_exposures"]:
+        assert exposure["identity_hash"] == manifest_by_id[int(exposure["candidate_id"])]
+
+
+def test_raw_json_reused_once_when_unmodified_and_reencoded_on_mutation(
+    database, monkeypatch
+):
+    canonical_calls: list[int] = []
+    real_canonical_json = decision_evidence_module._canonical_json
+
+    def _counting_canonical_json(value) -> bytes:
+        encoded = real_canonical_json(value)
+        canonical_calls.append(len(encoded))
+        return encoded
+
+    monkeypatch.setattr(
+        decision_evidence_module, "_canonical_json", _counting_canonical_json
+    )
+
+    vector = np.asarray([0.6, 0.8, 0.0], dtype=np.float32)
+    with transaction() as con:
+        c1 = _candidate(con, "Single JSON One", "Author J1", score=83.0)
+        c2 = _candidate(con, "Single JSON Two", "Author J2", score=79.0)
+        _set_embeddings(
+            con,
+            [c1, c2],
+            {int(c1["id"]): vector, int(c2["id"]): vector},
+        )
+
+        # 1) Unmodified complete snapshot executes _canonical_json once across build + persist.
+        canonical_calls.clear()
+        ev_clean = _build(
+            con,
+            [c1, c2],
+            [],
+            {int(c1["id"]): vector, int(c2["id"]): vector},
+        )
+        assert len(canonical_calls) == 1
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count) VALUES('raw-clean','p','v1',2)"
+        )
+        assert persist_run_evidence(con, run_id="raw-clean", evidence=ev_clean) == "complete"
+        assert len(canonical_calls) == 1
+
+        # 2) Top-level field mutation triggers re-encoding in persist_run_evidence.
+        canonical_calls.clear()
+        ev_top = _build(
+            con,
+            [c1, c2],
+            [],
+            {int(c1["id"]): vector, int(c2["id"]): vector},
+        )
+        assert len(canonical_calls) == 1
+        ev_top["captured_at"] = "2026-01-01T00:00:00+00:00"
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count) VALUES('raw-top','p','v1',2)"
+        )
+        assert persist_run_evidence(con, run_id="raw-top", evidence=ev_top) == "complete"
+        assert len(canonical_calls) == 2
+
+        # 3) Nested dict/list mutation triggers re-encoding without touching top-level keys.
+        canonical_calls.clear()
+        ev_nested = _build(
+            con,
+            [c1, c2],
+            [],
+            {int(c1["id"]): vector, int(c2["id"]): vector},
+        )
+        assert len(canonical_calls) == 1
+        ev_nested["request_context"]["limit"] = 5
+        ev_nested["pools"]["final"].reverse()
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count) VALUES('raw-nested','p','v1',2)"
+        )
+        assert persist_run_evidence(con, run_id="raw-nested", evidence=ev_nested) == "complete"
+        assert len(canonical_calls) == 2
+
+        # 4) Shallow-copied dict triggers re-encoding.
+        canonical_calls.clear()
+        ev_orig = _build(
+            con,
+            [c1, c2],
+            [],
+            {int(c1["id"]): vector, int(c2["id"]): vector},
+        )
+        assert len(canonical_calls) == 1
+        ev_copy = dict(ev_orig)
+        ev_copy["captured_at"] = "2026-02-02T00:00:00+00:00"
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count) VALUES('raw-copy','p','v1',2)"
+        )
+        assert persist_run_evidence(con, run_id="raw-copy", evidence=ev_copy) == "complete"
+        assert len(canonical_calls) == 2
+
+    with connect() as con:
+        loaded_top = load_decision_evidence(con, "raw-top")
+        loaded_nested = load_decision_evidence(con, "raw-nested")
+        loaded_copy = load_decision_evidence(con, "raw-copy")
+
+    assert loaded_top["decision"]["captured_at"] == "2026-01-01T00:00:00+00:00"
+    assert loaded_nested["decision"]["request_context"]["limit"] == 5
+    assert [int(i["id"]) for i in loaded_nested["decision"]["pools"]["final"]] == [
+        int(c2["id"]),
+        int(c1["id"]),
+    ]
+    assert loaded_copy["decision"]["captured_at"] == "2026-02-02T00:00:00+00:00"
+
+
+def test_compact_stage_deltas_and_legacy_v1_v2_replay_parity(database):
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        b1 = _candidate(con, "Delta Repeat One", "Same Writer", score=85.0)
+        b2 = _candidate(con, "Delta Repeat Two", "Same Writer", score=84.0)
+        b3 = _candidate(con, "Delta Diverse", "Other Writer", score=81.0)
+        b4 = _candidate(con, "Delta Repeat Three", "Same Writer", score=80.5)
+        acted = _candidate(con, "Saved Reader Match", "Other Writer", score=92.0)
+        con.execute("UPDATE candidates SET status='saved' WHERE id=?", (acted["id"],))
+        acted["status"] = "saved"
+
+        vectors = {
+            int(b1["id"]): np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+            int(b2["id"]): np.asarray([0.9, 0.1, 0.0, 0.0], dtype=np.float32),
+            int(b3["id"]): np.asarray([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+            int(b4["id"]): np.asarray([0.8, 0.2, 0.0, 0.0], dtype=np.float32),
+            int(acted["id"]): np.asarray([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+        }
+        _set_embeddings(con, [b1, b2, b3, b4, acted], vectors)
+        record_event_in_connection(
+            con,
+            event_key="compact-delta-save-001",
+            candidate_id=int(acted["id"]),
+            event_type="save",
+            label=1.0,
+            label_kind="explicit_feedback",
+            confidence=0.8,
+        )
+
+    with connect() as con:
+        served, compact_run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+        raw_blob = con.execute(
+            "SELECT payload FROM recommendation_run_evidence WHERE run_id=?",
+            (compact_run_id,),
+        ).fetchone()["payload"]
+        raw_archived = json.loads(zlib.decompress(bytes(raw_blob)).decode("utf-8"))
+        loaded_compact = load_decision_evidence(con, compact_run_id)
+
+    assert len(served) == 4
+    # Base pool retains full catalog snapshot fields, while stage pools store compact deltas.
+    for entry in raw_archived["pools"]["base"]:
+        assert "title" in entry and "author" in entry and "description" in entry
+    allowed_delta_keys = {"id", "score", "explanation", "fatigue_penalty", "propensity"}
+    for stage_name in ("personalized", "final"):
+        for entry in raw_archived["pools"][stage_name]:
+            assert set(entry).issubset(allowed_delta_keys)
+            assert "title" not in entry
+            assert "description" not in entry
+
+    # load_decision_evidence hydrates compact deltas back into full candidate snapshots.
+    for stage_name in ("personalized", "final"):
+        for entry in loaded_compact["decision"]["pools"][stage_name]:
+            assert "title" in entry and "author" in entry and "description" in entry
+
+    # 1) Compact stage-delta archive replays with zero drift (both hydrated and raw unhydrated).
+    compact_ver = verify_decision_evidence_replay(loaded_compact)
+    assert compact_ver["matches_archived"] is True
+    assert compact_ver["max_score_drift"] == 0.0
+
+    raw_unhydrated_decision = {
+        **loaded_compact["decision"],
+        "pools": raw_archived["pools"],
+    }
+    raw_compact_ver = verify_decision_evidence_replay(raw_unhydrated_decision)
+    assert raw_compact_ver["matches_archived"] is True
+    assert raw_compact_ver["max_score_drift"] == 0.0
+
+    # 2) Legacy v2 full-pool archive (28-field dicts in personalized & final) replays with zero drift.
+    with transaction() as con:
+        legacy_v2_payload = {
+            **raw_archived,
+            "pools": {
+                "base": loaded_compact["decision"]["pools"]["base"],
+                "personalized": loaded_compact["decision"]["pools"]["personalized"],
+                "final": loaded_compact["decision"]["pools"]["final"],
+            },
+        }
+        legacy_v2_raw = decision_evidence_module._canonical_json(legacy_v2_payload)
+        legacy_v2_packed = zlib.compress(legacy_v2_raw, level=1)
+        vector_count = con.execute(
+            "SELECT COUNT(*) FROM recommendation_run_evidence_vectors WHERE run_id=?",
+            (compact_run_id,),
+        ).fetchone()[0]
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count) VALUES('legacy-v2-full','p','v2',4)"
+        )
+        con.execute(
+            "INSERT INTO recommendation_run_evidence("
+            "run_id,schema_version,capture_status,captured_at,payload_encoding,"
+            "payload,payload_sha256,payload_bytes,vector_count"
+            ") VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                "legacy-v2-full",
+                2,
+                "complete",
+                raw_archived["captured_at"],
+                "zlib-json",
+                legacy_v2_packed,
+                hashlib.sha256(legacy_v2_raw).hexdigest(),
+                len(legacy_v2_raw),
+                int(vector_count),
+            ),
+        )
+        con.execute(
+            "INSERT INTO recommendation_run_evidence_vectors(run_id,entity_type,entity_id,artifact_hash) "
+            "SELECT 'legacy-v2-full',entity_type,entity_id,artifact_hash "
+            "FROM recommendation_run_evidence_vectors WHERE run_id=?",
+            (compact_run_id,),
+        )
+
+        # 3) Legacy v1 full-pool archive (schema_version=1, no stage_inputs) replays with zero drift.
+        legacy_v1_payload = {
+            k: v for k, v in legacy_v2_payload.items() if k != "stage_inputs"
+        }
+        legacy_v1_payload["schema_version"] = 1
+        legacy_v1_raw = decision_evidence_module._canonical_json(legacy_v1_payload)
+        legacy_v1_packed = zlib.compress(legacy_v1_raw, level=1)
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count) VALUES('legacy-v1-full','p','v1',4)"
+        )
+        con.execute(
+            "INSERT INTO recommendation_run_evidence("
+            "run_id,schema_version,capture_status,captured_at,payload_encoding,"
+            "payload,payload_sha256,payload_bytes,vector_count"
+            ") VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                "legacy-v1-full",
+                1,
+                "complete",
+                raw_archived["captured_at"],
+                "zlib-json",
+                legacy_v1_packed,
+                hashlib.sha256(legacy_v1_raw).hexdigest(),
+                len(legacy_v1_raw),
+                int(vector_count),
+            ),
+        )
+        con.execute(
+            "INSERT INTO recommendation_run_evidence_vectors(run_id,entity_type,entity_id,artifact_hash) "
+            "SELECT 'legacy-v1-full',entity_type,entity_id,artifact_hash "
+            "FROM recommendation_run_evidence_vectors WHERE run_id=?",
+            (compact_run_id,),
+        )
+
+    with connect() as con:
+        loaded_v2_full = load_decision_evidence(con, "legacy-v2-full")
+        loaded_v1_full = load_decision_evidence(con, "legacy-v1-full")
+
+    v2_ver = verify_decision_evidence_replay(loaded_v2_full)
+    assert v2_ver["matches_archived"] is True
+    assert v2_ver["max_score_drift"] == 0.0
+
+    v1_ver = verify_decision_evidence_replay(loaded_v1_full)
+    assert v1_ver["matches_archived"] is True
+    assert v1_ver["max_score_drift"] == 0.0
+
+
+def test_three_thousand_candidates_overview_and_tracked_recommendations_complete_under_cap(
+    database,
+):
+    from afterword_engine.main import overview_payload
+
+    rng = np.random.default_rng(42)
+    dims = 64
+    raw_vecs = rng.standard_normal((3_001, dims)).astype(np.float32)
+    raw_vecs /= np.linalg.norm(raw_vecs, axis=1, keepdims=True)
+    genre_pool = [
+        json.dumps(["Literary fiction", "Contemporary"]),
+        json.dumps(["Science fiction", "Space opera"]),
+        json.dumps(["History", "Biography"]),
+        json.dumps(["Mystery", "Noir"]),
+    ]
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("UPDATE settings SET value='local' WHERE key='embedding_backend'")
+        con.execute(
+            "UPDATE settings SET value='hashing-768' WHERE key='embedding_model'"
+        )
+
+        candidate_rows = []
+        for idx in range(3_000):
+            title = f"Catalog Volume {idx:04d}: Chronicles of the Northern Archive"
+            author = f"Author {(idx % 600):03d}"
+            desc = (
+                f"A richly detailed multi-sentence synopsis for {title} by {author}, "
+                f"exploring memory, craft, and discovery across generation {(idx % 17) + 1} "
+                f"with archival notes, critical context, and thematic resonance."
+            )
+            score = round(95.0 - (idx * 0.01), 4)
+            candidate_rows.append(
+                (
+                    title,
+                    author,
+                    desc,
+                    genre_pool[idx % len(genre_pool)],
+                    score,
+                    "recommended",
+                    source_id,
+                    f"vol-{idx:04d}",
+                    "2026-10-01",
+                    "day",
+                )
+            )
+        con.executemany(
+            "INSERT INTO candidates("
+            "title,author,description,genres,score,status,source_id,normalized_key,"
+            "release_date,date_kind"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+            candidate_rows,
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.85,metadata_confidence=0.75"
+        )
+        acted = _candidate(con, "Saved Taste Anchor", "Author 001", score=96.0)
+        con.execute("UPDATE candidates SET status='saved' WHERE id=?", (acted["id"],))
+        record_event_in_connection(
+            con,
+            event_key="cap-3000-save-001",
+            candidate_id=int(acted["id"]),
+            event_type="save",
+            label=1.0,
+            label_kind="explicit_feedback",
+            confidence=0.8,
+        )
+
+        inserted = con.execute(
+            "SELECT id, title, author, genres, description FROM candidates ORDER BY id"
+        ).fetchall()
+        emb_rows = []
+        for idx, row in enumerate(inserted):
+            item_dict = {
+                "title": row["title"],
+                "author": row["author"],
+                "genres": json.loads(row["genres"] or "[]"),
+                "description": row["description"],
+            }
+            emb_rows.append(
+                (
+                    int(row["id"]),
+                    vector_blob(raw_vecs[idx]),
+                    dims,
+                    content_hash(document(item_dict)),
+                )
+            )
+        con.executemany(
+            "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
+            "VALUES('candidate',?,'local','hashing-768',?,?,?)",
+            emb_rows,
+        )
+
+    overview = overview_payload(
+        include_api_tokens=False, recommendation_limit=24, decision_limit=24
+    )
+    overview_run_id = overview["recommendation_run_id"]
+    assert overview_run_id is not None
+
+    with connect() as con:
+        served, tracked_run_id = tracked_recommendations(
+            status="recommended", limit=8, offset=0, connection=con
+        )
+        assert len(served) == 8
+        assert tracked_run_id is not None
+
+        for run_id in (overview_run_id, tracked_run_id):
+            ev_row = con.execute(
+                "SELECT capture_status, payload_bytes, reason "
+                "FROM recommendation_run_evidence WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            assert ev_row["capture_status"] == "complete", ev_row["reason"]
+            assert 0 < int(ev_row["payload_bytes"]) < decision_evidence_module.MAX_EVIDENCE_JSON_BYTES
+            loaded = load_decision_evidence(con, run_id)
+            verification = verify_decision_evidence_replay(loaded)
+            assert verification["matches_archived"] is True
+            assert verification["max_score_drift"] == 0.0
+

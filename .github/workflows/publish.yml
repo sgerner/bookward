@@ -55,8 +55,15 @@ jobs:
       - name: Determine latest release
         id: release
         env:
+          OWNER: ${{ github.repository_owner }}
           RELEASE: ${{ github.ref_name }}
         run: |
+          owner=$(printf '%s' "$OWNER" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+          if [[ -z "$owner" ]]; then
+            echo 'Repository owner must not be empty.' >&2
+            exit 1
+          fi
+          echo "owner=$owner" >> "$GITHUB_OUTPUT"
           newest=$(git tag --sort=-version:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !seen++')
           if [[ "$RELEASE" == "$newest" ]]; then
             echo "latest=true" >> "$GITHUB_OUTPUT"
@@ -78,7 +85,7 @@ jobs:
         id: web-metadata
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
-          images: ghcr.io/${{ github.repository_owner }}/bookward
+          images: ghcr.io/${{ steps.release.outputs.owner }}/bookward
           flavor: latest=false
           tags: |
             type=ref,event=tag
@@ -90,7 +97,7 @@ jobs:
         id: engine-metadata
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
-          images: ghcr.io/${{ github.repository_owner }}/bookward-engine
+          images: ghcr.io/${{ steps.release.outputs.owner }}/bookward-engine
           flavor: latest=false
           tags: |
             type=ref,event=tag
@@ -99,21 +106,78 @@ jobs:
             org.opencontainers.image.title=bookward-engine
 
       - name: Publish Bookward image
+        id: web-build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          push: true
           sbom: true
-          tags: ${{ steps.web-metadata.outputs.tags }}
           labels: ${{ steps.web-metadata.outputs.labels }}
+          outputs: type=image,name=ghcr.io/${{ steps.release.outputs.owner }}/bookward,push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=bookward
 
       - name: Publish engine image
+        id: engine-build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: ./engine
-          push: true
           sbom: true
-          tags: ${{ steps.engine-metadata.outputs.tags }}
           labels: ${{ steps.engine-metadata.outputs.labels }}
+          outputs: type=image,name=ghcr.io/${{ steps.release.outputs.owner }}/bookward-engine,push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=bookward-engine
+
+      - name: Promote GHCR tags
+        id: promote-tags
+        env:
+          OWNER: ${{ steps.release.outputs.owner }}
+          WEB_DIGEST: ${{ steps.web-build.outputs.digest }}
+          WEB_TAGS: ${{ steps.web-metadata.outputs.tags }}
+          ENGINE_DIGEST: ${{ steps.engine-build.outputs.digest }}
+          ENGINE_TAGS: ${{ steps.engine-metadata.outputs.tags }}
+        run: |
+          export LC_ALL=C
+          if [[ ! "$OWNER" =~ ^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$ ]]; then
+            echo "Invalid lowercase repository owner: $OWNER" >&2
+            exit 1
+          fi
+
+          digest_re='^sha256:[0-9a-f]{64}$'
+          if [[ ! "$WEB_DIGEST" =~ $digest_re ]]; then
+            echo "Invalid web image digest: $WEB_DIGEST" >&2
+            exit 1
+          fi
+          if [[ ! "$ENGINE_DIGEST" =~ $digest_re ]]; then
+            echo "Invalid engine image digest: $ENGINE_DIGEST" >&2
+            exit 1
+          fi
+
+          collect_tag_args() {
+            local raw_tags="$1"
+            local expected_repo="$2"
+            local -n out_args="$3"
+            out_args=()
+            local tag
+            while IFS= read -r tag; do
+              tag="${tag#"${tag%%[![:space:]]*}"}"
+              tag="${tag%"${tag##*[![:space:]]}"}"
+              [[ -z "$tag" ]] && continue
+              if [[ "$tag" != "${expected_repo}:"* ]] || [[ ! "${tag#"${expected_repo}:"}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
+                echo "Unexpected tag target for ${expected_repo}: ${tag}" >&2
+                return 1
+              fi
+              out_args+=(-t "$tag")
+            done <<< "${raw_tags//,/$'\n'}"
+            if [[ "${#out_args[@]}" -eq 0 ]]; then
+              echo "No tags resolved for ${expected_repo}." >&2
+              return 1
+            fi
+          }
+
+          web_repo="ghcr.io/${OWNER}/bookward"
+          engine_repo="ghcr.io/${OWNER}/bookward-engine"
+          web_tag_args=()
+          engine_tag_args=()
+          collect_tag_args "$WEB_TAGS" "$web_repo" web_tag_args
+          collect_tag_args "$ENGINE_TAGS" "$engine_repo" engine_tag_args
+
+          docker buildx imagetools create "${web_tag_args[@]}" "${web_repo}@${WEB_DIGEST}"
+          docker buildx imagetools create "${engine_tag_args[@]}" "${engine_repo}@${ENGINE_DIGEST}"
