@@ -2554,7 +2554,7 @@ def test_overview_payload_reuses_one_database_connection(database, monkeypatch):
     connections = []
     original_connect = main_module.connect
     unsealed_values = []
-    original_unseal = main_module.unseal
+    original_unseal = engine_database.unseal
     statements = []
 
     def capture_connect():
@@ -2568,7 +2568,7 @@ def test_overview_payload_reuses_one_database_connection(database, monkeypatch):
         return original_unseal(value)
 
     monkeypatch.setattr(main_module, "connect", capture_connect)
-    monkeypatch.setattr(main_module, "unseal", count_unseal)
+    monkeypatch.setattr(engine_database, "unseal", count_unseal)
     overview = main_module.overview_payload()
 
     assert len(overview["recommendations"]) == 4
@@ -2737,6 +2737,141 @@ def test_settings_reject_private_librarr_host_even_with_a_key(database):
     assert private.get("librarr_api_key", "") == ""
 
 
+def test_settings_clear_flags_wipe_keys_and_preserve_on_failed_health_check(
+    database, monkeypatch
+):
+    import afterword_engine.main as main_module
+    from afterword_engine.librarr import _service
+
+    monkeypatch.setattr(main_module.settings, "embedding_allowed_hosts", "embed.example.org")
+
+    health_calls: list[tuple[str, str, str, str]] = []
+    reject_keyless = False
+
+    class FakeEmbedder:
+        def __init__(self, backend: str, model: str, url: str, key: str):
+            self.backend = backend
+            self.model = model
+            self.url = url
+            self.key = key
+
+        async def health(self):
+            health_calls.append((self.backend, self.model, self.url, self.key))
+            if reject_keyless and not self.key:
+                return {"ok": False, "error": "401 Unauthorized"}
+            return {"ok": True, "backend": self.backend, "model": self.model, "dimensions": 2}
+
+    monkeypatch.setattr(
+        main_module,
+        "get_embedder",
+        lambda backend, model, url, key: FakeEmbedder(backend, model, url, key),
+    )
+
+    headers = authenticated_headers()
+    with TestClient(app, headers=headers) as client:
+        initial = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "openai-compatible",
+                "embedding_model": "bge-m3",
+                "embedding_url": "https://embed.example.org/v1",
+                "embedding_api_key": "k-emb1",
+                "librarr_url": "http://librarr:5050",
+                "librarr_api_key": "k-lib1",
+                "librarr_media_type": "ebook",
+            },
+        )
+        assert initial.status_code == 200
+        assert health_calls[-1] == (
+            "openai-compatible",
+            "bge-m3",
+            "https://embed.example.org/v1",
+            "k-emb1",
+        )
+
+        # Clear flags default to False: blank keys still preserve stored values.
+        preserved = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "openai-compatible",
+                "embedding_model": "bge-m3",
+                "embedding_url": "https://embed.example.org/v1",
+                "embedding_api_key": "",
+                "clear_embedding_api_key": False,
+                "librarr_url": "http://librarr:5050",
+                "librarr_api_key": "",
+                "clear_librarr_api_key": False,
+                "librarr_media_type": "ebook",
+            },
+        )
+        assert preserved.status_code == 200
+        assert preserved.json()["embedding"]["checked"] is False
+        assert main_module.private_settings()["embedding_api_key"] == "k-emb1"
+        assert main_module.private_settings()["librarr_api_key"] == "k-lib1"
+
+        # Failed keyless health check on authenticated host returns 400 without wiping stored key.
+        reject_keyless = True
+        failed_clear = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "openai-compatible",
+                "embedding_model": "bge-m3",
+                "embedding_url": "https://embed.example.org/v1",
+                "embedding_api_key": "",
+                "clear_embedding_api_key": True,
+            },
+        )
+        assert failed_clear.status_code == 400
+        assert "401 Unauthorized" in failed_clear.json()["detail"]
+        assert health_calls[-1][-1] == ""
+        assert main_module.private_settings()["embedding_api_key"] == "k-emb1"
+
+        # Successful clear wipes embedding_api_key and triggers health check with empty key.
+        reject_keyless = False
+        cleared_emb = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "openai-compatible",
+                "embedding_model": "bge-m3",
+                "embedding_url": "https://embed.example.org/v1",
+                "embedding_api_key": "",
+                "clear_embedding_api_key": True,
+            },
+        )
+        assert cleared_emb.status_code == 200
+        assert cleared_emb.json()["embedding"]["ok"] is True
+        assert main_module.private_settings()["embedding_api_key"] == ""
+        assert main_module.safe_settings()["embedding_api_key_set"] is False
+
+        # Disconnecting Librarr clears URL and API key; stale Librarr calls are rejected.
+        disconnected = client.put(
+            "/api/settings",
+            json={
+                "librarr_url": "",
+                "librarr_api_key": "",
+                "clear_librarr_api_key": True,
+            },
+        )
+        assert disconnected.status_code == 200
+        assert main_module.private_settings()["librarr_url"] == ""
+        assert main_module.private_settings()["librarr_api_key"] == ""
+        assert main_module.safe_settings()["librarr_api_key_set"] is False
+        with pytest.raises(ValueError, match="Connect Librarr first"):
+            _service(main_module.private_settings())
+
+        candidate_id = row("SELECT id FROM candidates LIMIT 1")["id"]
+        assert (
+            client.post(
+                f"/api/recommendations/{candidate_id}/feedback",
+                json={"action": "save"},
+            ).status_code
+            == 200
+        )
+        stale_import = client.post(f"/api/recommendations/{candidate_id}/import", json={})
+        assert stale_import.status_code == 409
+        assert stale_import.json()["detail"] == "Connect Librarr first"
+
+
 def test_toggle_default_source_is_atomic_and_returns_404_when_absent(database):
     default_source = row("SELECT id, enabled FROM sources WHERE is_default=1")
     assert default_source["enabled"] == 1
@@ -2797,6 +2932,126 @@ def test_nyt_books_key_is_encrypted_and_only_added_to_outgoing_requests(database
         "offset": ["0"],
         "api-key": ["nyt-test-key"],
     }
+
+
+def test_upsert_settings_seals_all_registered_keys_and_clears_empty_values(
+    database, monkeypatch
+):
+    import uuid
+
+    expected_keys = frozenset(
+        {
+            "association_google_books_api_key",
+            "association_librarything_api_key",
+            "digest_discord_webhook_url",
+            "digest_smtp_password",
+            "digest_smtp_username",
+            "embedding_api_key",
+            "goodreads_rss_url",
+            "librarr_api_key",
+            "llm_rerank_api_key",
+            "nyt_api_key",
+        }
+    )
+    assert engine_database.SECRET_SETTING_KEYS == expected_keys
+    assert main.private_settings is engine_database.private_settings
+
+    sample_values = {
+        key: f"val-{index}-{uuid.uuid4().hex[:8]}"
+        for index, key in enumerate(sorted(expected_keys))
+    }
+    sealed_inputs: list[str] = []
+    original_seal = engine_database.seal
+
+    def count_seal(value: str) -> str:
+        sealed_inputs.append(value)
+        return original_seal(value)
+
+    monkeypatch.setattr(engine_database, "seal", count_seal)
+    engine_database.upsert_settings(
+        {**sample_values, "source_sync_interval_hours": "12"}
+    )
+
+    assert sorted(sealed_inputs) == sorted(sample_values.values())
+    plain_row = row(
+        "SELECT value,secret FROM settings WHERE key='source_sync_interval_hours'"
+    )
+    assert plain_row == {"value": "12", "secret": 0}
+
+    decrypted_all = main.private_settings()
+    assert decrypted_all["source_sync_interval_hours"] == "12"
+    for key, expected_val in sample_values.items():
+        stored_row = row("SELECT value,secret FROM settings WHERE key=?", (key,))
+        assert stored_row["secret"] == 1
+        assert stored_row["value"].startswith("fernet:")
+        assert expected_val not in stored_row["value"]
+        assert engine_database.private_setting(key) == expected_val
+        assert decrypted_all[key] == expected_val
+
+    sealed_inputs.clear()
+    engine_database.upsert_settings({key: "" for key in expected_keys})
+    engine_database.upsert_setting("nyt_api_key", "")
+    assert sealed_inputs == []
+
+    cleared_all = engine_database.private_settings()
+    for key in expected_keys:
+        cleared_row = row("SELECT value,secret FROM settings WHERE key=?", (key,))
+        assert cleared_row == {"value": "", "secret": 1}
+        assert engine_database.private_setting(key) == ""
+        assert cleared_all[key] == ""
+
+
+def test_upsert_setting_and_settings_reuse_supplied_connection_atomically(
+    database, monkeypatch
+):
+    import uuid
+    from contextlib import contextmanager
+
+    transaction_calls = 0
+    original_transaction = engine_database.transaction
+
+    @contextmanager
+    def count_transaction():
+        nonlocal transaction_calls
+        transaction_calls += 1
+        with original_transaction() as con:
+            yield con
+
+    monkeypatch.setattr(engine_database, "transaction", count_transaction)
+
+    engine_database.upsert_settings({})
+    assert transaction_calls == 0
+
+    sample_nyt = f"val-{uuid.uuid4().hex[:8]}"
+    with engine_database.transaction() as con:
+        engine_database.upsert_setting(
+            "source_sync_interval_hours", "6", connection=con
+        )
+        engine_database.upsert_settings(
+            {"librarr_media_type": "ebook", "nyt_api_key": sample_nyt},
+            connection=con,
+        )
+        assert (
+            engine_database.private_setting("nyt_api_key", connection=con)
+            == sample_nyt
+        )
+        in_tx = engine_database.private_settings(con)
+        assert in_tx["source_sync_interval_hours"] == "6"
+        assert in_tx["librarr_media_type"] == "ebook"
+        assert in_tx["nyt_api_key"] == sample_nyt
+
+    assert transaction_calls == 1
+    assert engine_database.private_setting("source_sync_interval_hours") == "6"
+
+    with pytest.raises(RuntimeError, match="abort outer"):
+        with engine_database.transaction() as con:
+            engine_database.upsert_setting(
+                "source_sync_interval_hours", "99", connection=con
+            )
+            raise RuntimeError("abort outer")
+
+    assert transaction_calls == 2
+    assert engine_database.private_setting("source_sync_interval_hours") == "6"
 
 
 def test_nyt_import_uses_key_but_keeps_source_metadata_credential_free(database, monkeypatch):
@@ -4340,12 +4595,19 @@ def test_initialize_removes_retired_llm_data_from_v11_database(tmp_path):
 
 
 @respx.mock
-def test_openai_compatible_normalizes_v1_and_orders_vectors():
-    route = respx.post("https://embeddings.example/v1/embeddings").mock(return_value=httpx.Response(200, json={"data":[{"index":1,"embedding":[0,1]},{"index":0,"embedding":[1,0]}]}))
+def test_openai_compatible_normalizes_v1_and_orders_vectors(monkeypatch):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    route = respx.post("https://93.184.216.34/v1/embeddings").mock(return_value=httpx.Response(200, json={"data":[{"index":1,"embedding":[0,1]},{"index":0,"embedding":[1,0]}]}))
     embedder = get_embedder("openai-compatible", "test-model", "https://embeddings.example/v1", "secret")
     assert asyncio.run(embedder.embed(["first","second"])) == [[1,0],[0,1]]
     assert route.called
     assert route.calls[0].request.headers["authorization"] == "Bearer secret"
+    assert route.calls[0].request.headers["host"] == "embeddings.example"
+    assert route.calls[0].request.extensions["sni_hostname"] == "embeddings.example"
 
 @respx.mock
 def test_librarr_import_contract_and_idempotency(database):
