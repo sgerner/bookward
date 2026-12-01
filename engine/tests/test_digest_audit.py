@@ -1,6 +1,6 @@
 import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -94,7 +94,7 @@ def test_automatic_digest_retries_are_capped_but_manual_run_can_recover(tmp_path
 def test_capped_channel_does_not_block_another_eligible_digest_channel(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "db", str(tmp_path / "channel-retry.db"))
     initialize()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     key = digest.period_key(now, "UTC")
     with transaction() as con:
         con.execute(
