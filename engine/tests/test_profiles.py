@@ -62,6 +62,27 @@ def identity_store(tmp_path: Path, monkeypatch):
     return admin
 
 
+def test_recent_session_lookup_does_not_wait_for_auth_writer(identity_store, monkeypatch):
+    now = profiles.utc_now()
+    monkeypatch.setattr(profiles, "utc_now", lambda: now)
+    raw, _ = profiles.create_session(identity_store["id"])
+    with profiles.auth_connect() as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert profiles.resolve_session(raw)["id"] == identity_store["id"]
+
+    now += timedelta(minutes=2)
+    account = profiles.resolve_session(raw)
+    with profiles.auth_connect() as con:
+        row = con.execute(
+            "SELECT last_seen_at,idle_expires_at FROM auth_sessions WHERE token_hash=?",
+            (account["session_token_hash"],),
+        ).fetchone()
+    assert row["last_seen_at"] == profiles.iso(now)
+    assert row["idle_expires_at"] == profiles.iso(now + timedelta(hours=profiles.SESSION_IDLE_HOURS))
+    profiles.revoke_session(raw)
+    assert profiles.resolve_session(raw) is None
+
+
 def test_private_api_selects_data_from_the_authenticated_profile(identity_store):
     alice = profiles.create_account("alice", "alice-password-with-enough-length")
     with profile_scope(alice["profile_id"]):
@@ -275,6 +296,123 @@ def test_password_reset_and_change_revoke_old_sessions(identity_store):
         "password-reader", "personal-reader-password-long"
     )
     assert changed_login["must_change_password"] is False
+
+
+@pytest.mark.production_kdf
+def test_production_kdf_defaults_enforce_argon2id_rehash_and_pbkdf2_iterations(
+    identity_store,
+):
+    from argon2 import PasswordHasher, Type
+    from afterword_engine import api_tokens
+    from afterword_engine.secrets import auth_registry_key
+
+    assert profiles.PASSWORD_HASHER.type is Type.ID
+    assert profiles.PASSWORD_HASHER.time_cost == 3
+    assert profiles.PASSWORD_HASHER.memory_cost == 65536
+    assert profiles.PASSWORD_HASHER.parallelism == 2
+    assert profiles.DUMMY_PASSWORD_HASH.startswith("$argon2id$v=19$m=65536,t=3,p=2$")
+    assert profiles.PASSWORD_HASHER.check_needs_rehash(profiles.DUMMY_PASSWORD_HASH) is False
+
+    with profiles.auth_connect() as con:
+        owner_hash = con.execute(
+            "SELECT password_hash FROM accounts WHERE id=?",
+            (identity_store["id"],),
+        ).fetchone()["password_hash"]
+    assert owner_hash.startswith("$argon2id$v=19$m=65536,t=3,p=2$")
+    assert profiles.PASSWORD_HASHER.check_needs_rehash(owner_hash) is False
+
+    sample_cred = f"rehash-reader-{uuid.uuid4().hex}"
+    reader = profiles.create_account("rehash-reader", sample_cred)
+    weak_hasher = PasswordHasher(time_cost=1, memory_cost=1024, parallelism=1)
+    weak_hash = weak_hasher.hash(sample_cred)
+    assert profiles.PASSWORD_HASHER.check_needs_rehash(weak_hash) is True
+    with profiles.auth_connect() as con:
+        con.execute(
+            "UPDATE accounts SET password_hash=? WHERE id=?",
+            (weak_hash, reader["id"]),
+        )
+        con.commit()
+
+    authenticated = profiles.authenticate_local("rehash-reader", sample_cred)
+    assert authenticated is not None
+    assert authenticated["id"] == reader["id"]
+    with profiles.auth_connect() as con:
+        upgraded_hash = con.execute(
+            "SELECT password_hash FROM accounts WHERE id=?",
+            (reader["id"],),
+        ).fetchone()["password_hash"]
+    assert upgraded_hash != weak_hash
+    assert upgraded_hash.startswith("$argon2id$v=19$m=65536,t=3,p=2$")
+    assert profiles.PASSWORD_HASHER.check_needs_rehash(upgraded_hash) is False
+
+    assert api_tokens.TOKEN_HASH_ITERATIONS == 600_000
+    created_token = profiles.create_profile_api_token("legacy", "Production PBKDF2 audit")
+    raw_token = created_token["token"]
+    expected_digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        raw_token.encode("utf-8"),
+        api_tokens.TOKEN_HASH_SALT + auth_registry_key(),
+        600_000,
+    ).hex()
+    assert api_tokens.hash_api_token(raw_token) == expected_digest
+    with profiles.auth_connect() as con:
+        stored_digest = con.execute(
+            "SELECT token_hash FROM api_tokens WHERE id=?",
+            (created_token["id"],),
+        ).fetchone()["token_hash"]
+    assert stored_digest == expected_digest
+    assert profiles.authenticate_api_token(raw_token)["id"] == created_token["id"]
+
+
+def test_restore_production_kdf_override_flushes_verified_token_digests_and_rehashes(
+    identity_store, restore_production_kdf
+):
+    from argon2 import Type
+    from afterword_engine import api_tokens
+
+    assert profiles.PASSWORD_HASHER.time_cost == 1
+    assert profiles.PASSWORD_HASHER.memory_cost == 1024
+    assert profiles.PASSWORD_HASHER.parallelism == 1
+    assert api_tokens.TOKEN_HASH_ITERATIONS == 1_000
+
+    reader_cred = f"override-reader-{uuid.uuid4().hex}"
+    reader = profiles.create_account("override-reader", reader_cred)
+    fast_token = profiles.create_profile_api_token(reader["profile_id"], "Fast token")
+    assert profiles.authenticate_api_token(fast_token["token"]) is not None
+    assert profiles.has_cached_api_token(fast_token["token"]) is True
+    assert len(profiles._VERIFIED_TOKEN_DIGESTS) == 1
+
+    restore_production_kdf()
+
+    assert len(profiles._VERIFIED_TOKEN_DIGESTS) == 0
+    assert profiles.has_cached_api_token(fast_token["token"]) is False
+    assert profiles.PASSWORD_HASHER.type is Type.ID
+    assert profiles.PASSWORD_HASHER.time_cost == 3
+    assert profiles.PASSWORD_HASHER.memory_cost == 65536
+    assert profiles.PASSWORD_HASHER.parallelism == 2
+    assert profiles.DUMMY_PASSWORD_HASH.startswith("$argon2id$v=19$m=65536,t=3,p=2$")
+    assert api_tokens.TOKEN_HASH_ITERATIONS == 600_000
+
+    # Fast-iteration token digests no longer resolve through stale cache entries.
+    assert profiles.authenticate_api_token(fast_token["token"]) is None
+    prod_token = profiles.create_profile_api_token(reader["profile_id"], "Production token")
+    assert profiles.authenticate_api_token(prod_token["token"])["id"] == prod_token["id"]
+
+    # Signing in after restoring production KDFs upgrades the lightweight Argon2id hash.
+    with profiles.auth_connect() as con:
+        before_hash = con.execute(
+            "SELECT password_hash FROM accounts WHERE id=?",
+            (reader["id"],),
+        ).fetchone()["password_hash"]
+    assert profiles.PASSWORD_HASHER.check_needs_rehash(before_hash) is True
+    assert profiles.authenticate_local("override-reader", reader_cred)["id"] == reader["id"]
+    with profiles.auth_connect() as con:
+        after_hash = con.execute(
+            "SELECT password_hash FROM accounts WHERE id=?",
+            (reader["id"],),
+        ).fetchone()["password_hash"]
+    assert after_hash.startswith("$argon2id$v=19$m=65536,t=3,p=2$")
+    assert profiles.PASSWORD_HASHER.check_needs_rehash(after_hash) is False
 
 
 def test_multi_ip_login_isolation_429_retry_after_single_warning_and_argon_skip(
@@ -3443,6 +3581,134 @@ def test_identity_registry_restore_revokes_restored_sessions_and_tokens(identity
         assert con.execute(
             "SELECT 1 FROM accounts WHERE id=?", (later_reader["id"],)
         ).fetchone() == (1,)
+
+
+def test_auth_admin_cli_lists_snapshots_requires_confirm_and_restores_registry(
+    tmp_path, monkeypatch, capsys
+):
+    import os
+    import subprocess
+    import sys
+    from afterword_engine import auth_admin
+
+    db_path = tmp_path / "data" / "afterword.db"
+    backup_dir = tmp_path / "backups"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", str(backup_dir))
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    # 1. `list` before any identity-registry snapshots exist.
+    auth_admin.main(["list"])
+    assert capsys.readouterr().out.strip() == "No identity-registry snapshots found."
+
+    profiles.initialize_auth()
+    admin = profiles.create_first_admin("cli-owner", OWNER_PASSWORD)
+    reader = profiles.create_account("cli-reader", f"reader-{uuid.uuid4().hex}")
+    token_before = profiles.create_profile_api_token(reader["profile_id"], "Before CLI restore")["token"]
+    session_before, _ = profiles.create_session(reader["id"])
+    snapshot = backups.create_auth_backup()
+
+    # Non-matching files and symlinks in auth-registry/ are ignored by `list`.
+    registry_dir = backups.auth_backup_directory()
+    snapshot_path = registry_dir / f"{snapshot['id']}.sqlite3"
+    (registry_dir / "notes.txt").write_text("ignored", encoding="utf-8")
+    fake_id = "bookward-auth-20990101T000000Z-deadbeef"
+    (registry_dir / f"{fake_id}.sqlite3").symlink_to(snapshot_path)
+
+    auth_admin.main(["list"])
+    listed_lines = capsys.readouterr().out.strip().splitlines()
+    assert listed_lines == [
+        f"{snapshot['id']}\t{snapshot_path.stat().st_size} bytes"
+    ]
+
+    later_reader = profiles.create_account("cli-later", f"later-{uuid.uuid4().hex}")
+    token_after = profiles.create_profile_api_token(later_reader["profile_id"], "After CLI snapshot")["token"]
+    session_after, _ = profiles.create_session(later_reader["id"])
+
+    # 2. `restore` without `--confirm` exits non-zero and leaves live state untouched.
+    with pytest.raises(SystemExit) as missing_confirm:
+        auth_admin.main(["restore", snapshot["id"]])
+    assert missing_confirm.value.code == 2
+    assert "--confirm" in capsys.readouterr().err
+    assert profiles.account_by_id(later_reader["id"]) is not None
+    assert profiles.resolve_session(session_before) is not None
+    assert profiles.authenticate_api_token(token_before) is not None
+
+    # 3. `restore --confirm` restores the snapshot and revokes sessions and API tokens.
+    auth_admin.main(["restore", snapshot["id"], "--confirm"])
+    assert (
+        capsys.readouterr().out.strip()
+        == "Identity registry restored. All sessions and API tokens were revoked."
+    )
+    assert profiles.account_by_id(admin["id"]) is not None
+    assert profiles.account_by_id(reader["id"]) is not None
+    assert profiles.account_by_id(later_reader["id"]) is None
+    assert profiles.resolve_session(session_before) is None
+    assert profiles.resolve_session(session_after) is None
+    assert profiles.authenticate_api_token(token_before) is None
+    assert profiles.authenticate_api_token(token_after) is None
+
+    # 4. Module CLI entrypoint (`python -m afterword_engine.auth_admin`) works end-to-end
+    #    against isolated temporary AFTERWORD_DB and AFTERWORD_BACKUP_DIR paths.
+    sub_db = tmp_path / "sub-data" / "afterword.db"
+    sub_backups = tmp_path / "sub-backups"
+    env = {k: v for k, v in os.environ.items() if k != "AFTERWORD_SECRET_KEY"}
+    env["AFTERWORD_DB"] = str(sub_db)
+    env["AFTERWORD_BACKUP_DIR"] = str(sub_backups)
+
+    help_proc = subprocess.run(
+        [sys.executable, "-m", "afterword_engine.auth_admin", "--help"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Bookward account-registry recovery" in help_proc.stdout
+    for subcommand in ("list", "unlock", "restore"):
+        assert subcommand in help_proc.stdout
+
+    monkeypatch.setattr(settings, "db", str(sub_db))
+    monkeypatch.setattr(settings, "backup_dir", str(sub_backups))
+    profiles.initialize_auth()
+    profiles.create_first_admin("sub-owner", OWNER_PASSWORD)
+    sub_snap = backups.create_auth_backup()
+    sub_later = profiles.create_account("sub-later", f"sub-{uuid.uuid4().hex}")
+
+    list_proc = subprocess.run(
+        [sys.executable, "-m", "afterword_engine.auth_admin", "list"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert list_proc.stdout.strip().startswith(f"{sub_snap['id']}\t")
+
+    unconfirmed_proc = subprocess.run(
+        [sys.executable, "-m", "afterword_engine.auth_admin", "restore", sub_snap["id"]],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert unconfirmed_proc.returncode != 0
+    assert "--confirm" in unconfirmed_proc.stderr
+    assert profiles.account_by_id(sub_later["id"]) is not None
+
+    restore_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "afterword_engine.auth_admin",
+            "restore",
+            sub_snap["id"],
+            "--confirm",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Identity registry restored." in restore_proc.stdout
+    assert profiles.account_by_id(sub_later["id"]) is None
 
 
 def test_identity_backup_failure_is_persisted_in_status(identity_store, monkeypatch):
