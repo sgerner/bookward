@@ -23,7 +23,7 @@
 	},
 	"dependencies": {
 		"@skeletonlabs/skeleton": "5.0.6",
-		"@lucide/svelte": "1.80.0",
+		"@lucide/svelte": "1.83.0",
 		"zod": "4.6.7"
 	},
 	"devDependencies": {
@@ -37,7 +37,7 @@
 		"svelte-check": "4.7.8",
 		"tailwindcss": "4.3.5",
 		"typescript": "6.0.3",
-		"vite": "8.3.8",
+		"vite": "8.4.0",
 		"vitest": "^5.1.2"
 	},
 	"allowScripts": {}

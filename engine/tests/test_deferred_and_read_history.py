@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
 import uuid
@@ -260,7 +260,7 @@ def test_score_all_refreshes_maybe_later_without_promoting_to_discover_or_digest
 
 def test_restoring_candidate_resets_prior_impression_fatigue_until_post_restore_days_accrue(database):
     headers = authenticated_headers()
-    base_now = datetime.now(timezone.utc)
+    base_now = datetime.now(UTC)
     with transaction() as con:
         cid = _insert_accepted_candidate(con, title="Nine Day Veteran", score=84.0)
         for day_offset in range(10, 1, -1):
@@ -282,7 +282,7 @@ def test_restoring_candidate_resets_prior_impression_fatigue_until_post_restore_
     ).status_code == 200
 
     with transaction() as con:
-        after_restore_now = datetime.now(timezone.utc) + timedelta(minutes=1)
+        after_restore_now = datetime.now(UTC) + timedelta(minutes=1)
         reset_counts = load_unacted_visible_impression_counts(con, now=after_restore_now)
         assert reset_counts.get(cid, 0) == 0
         adjusted_reset, meta_reset = apply_impression_fatigue(
@@ -843,7 +843,7 @@ def test_quarter_star_ratings_sub_one_star_dislikes_and_partial_completion_dates
     )
     assert bad_rating_resp.status_code == 422
 
-    future_year = datetime.now(timezone.utc).year + 2
+    future_year = datetime.now(UTC).year + 2
     bad_date_resp = client.post(
         f"/api/recommendations/{mark_cand_id}/read",
         json={"rating": 0.75, "read_at": str(future_year)},
