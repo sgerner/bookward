@@ -7,7 +7,7 @@ import argparse
 import base64
 from bisect import bisect_left
 from collections import defaultdict
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from email.utils import parsedate_to_datetime
 import json
 from pathlib import Path
@@ -31,7 +31,7 @@ def read_time(value):
     if isinstance(value, datetime):
         result = value
     elif isinstance(value, date):
-        result = datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
+        result = datetime(value.year, value.month, value.day, tzinfo=UTC)
     elif not isinstance(value, str):
         return None
     else:
@@ -47,7 +47,7 @@ def read_time(value):
                 result = parsedate_to_datetime(value)
             except (ValueError, TypeError, AttributeError, IndexError):
                 return None
-    return result.replace(tzinfo=result.tzinfo or timezone.utc).astimezone(timezone.utc)
+    return result.replace(tzinfo=result.tzinfo or UTC).astimezone(UTC)
 
 
 def _catalog_confidence_from_quality(quality_score, quality_status):
