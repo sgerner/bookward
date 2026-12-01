@@ -9,7 +9,7 @@ pool and where they were ranked in recommendation runs prior to being read.
 from __future__ import annotations
 
 import argparse
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from email.utils import parsedate_to_datetime
 import json
 import math
@@ -55,7 +55,7 @@ def _parse_utc_timestamp(value: Any) -> tuple[datetime | None, bool]:
         day = read_day(raw)
         if day is None:
             return None, False
-        return datetime(day.year, day.month, day.day, tzinfo=timezone.utc), True
+        return datetime(day.year, day.month, day.day, tzinfo=UTC), True
     try:
         parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
     except ValueError:
@@ -73,21 +73,21 @@ def _parse_utc_timestamp(value: Any) -> tuple[datetime | None, bool]:
         ):
             try:
                 utc_day = (
-                    parsed.replace(tzinfo=timezone.utc).date()
+                    parsed.replace(tzinfo=UTC).date()
                     if parsed.tzinfo is None
-                    else parsed.astimezone(timezone.utc).date()
+                    else parsed.astimezone(UTC).date()
                 )
             except OverflowError:
                 return None, False
             return (
-                datetime(utc_day.year, utc_day.month, utc_day.day, tzinfo=timezone.utc),
+                datetime(utc_day.year, utc_day.month, utc_day.day, tzinfo=UTC),
                 True,
             )
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
     else:
         try:
-            parsed = parsed.astimezone(timezone.utc)
+            parsed = parsed.astimezone(UTC)
         except OverflowError:
             return None, False
     return parsed, False
@@ -238,7 +238,7 @@ def evaluate_organic_reads(db_path: Path, *, since: str = DEFAULT_SINCE) -> dict
         filtered_reads.sort(
             key=lambda row: (
                 _parse_utc_timestamp(row["created_at"])[0]
-                or datetime.min.replace(tzinfo=timezone.utc),
+                or datetime.min.replace(tzinfo=UTC),
                 int(row["id"]),
             )
         )

@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import sqlite3
 import sys
@@ -227,7 +227,7 @@ def test_same_day_iso_runs_and_delayed_sync_start_of_day_cutoff(
         default_created = con.execute(
             "SELECT created_at FROM reads WHERE id = 4"
         ).fetchone()["created_at"]
-        created_utc = datetime.fromisoformat(default_created).replace(tzinfo=timezone.utc)
+        created_utc = datetime.fromisoformat(default_created).replace(tzinfo=UTC)
         prior_iso = (created_utc - timedelta(microseconds=1)).isoformat()
         con.execute(
             "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "

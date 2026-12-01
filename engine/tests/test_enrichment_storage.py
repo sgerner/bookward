@@ -2,7 +2,7 @@ import asyncio
 import json
 import sqlite3
 from pathlib import Path
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -212,7 +212,7 @@ def test_known_work_negative_metadata_respects_retry_cooldown(
             "status": trace_status,
         }],
     }
-    checked_at = datetime.now(timezone.utc).isoformat()
+    checked_at = datetime.now(UTC).isoformat()
     with transaction() as con:
         con.execute(
             "INSERT INTO read_metadata(read_id,verified_work_id,identity_hash,metadata_provenance,metadata_checked_at) "
@@ -228,7 +228,7 @@ def test_known_work_negative_metadata_respects_retry_cooldown(
 
     assert ingestion.read_metadata_refresh_remaining() == 0
 
-    stale_at = (datetime.now(timezone.utc) - stale_after).isoformat()
+    stale_at = (datetime.now(UTC) - stale_after).isoformat()
     with transaction() as con:
         con.execute(
             "UPDATE read_metadata SET metadata_checked_at=? WHERE read_id=?",
@@ -253,7 +253,7 @@ def test_known_work_identity_change_bypasses_negative_retry_cooldown(database):
                 "",
                 read_metadata_identity_hash(read),
                 json.dumps({"attempt_status": "no_verified_record", "fetch_trace": []}),
-                datetime.now(timezone.utc).isoformat(),
+                datetime.now(UTC).isoformat(),
             ),
         )
 
@@ -351,7 +351,7 @@ def test_read_metadata_failure_preserves_verified_cache_and_records_attempt(data
         (read_id,),
     )
 
-    old_check = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
+    old_check = (datetime.now(UTC) - timedelta(days=31)).isoformat()
     with transaction() as con:
         con.execute("UPDATE read_metadata SET metadata_checked_at=? WHERE read_id=?", (old_check, read_id))
 
@@ -381,13 +381,13 @@ def test_read_metadata_failure_preserves_verified_cache_and_records_attempt(data
     with transaction() as con:
         con.execute(
             "UPDATE read_metadata SET metadata_checked_at=? WHERE read_id=?",
-            ((datetime.now(timezone.utc) - timedelta(hours=23)).isoformat(), read_id),
+            ((datetime.now(UTC) - timedelta(hours=23)).isoformat(), read_id),
         )
     assert ingestion.read_metadata_refresh_remaining() == 0
     with transaction() as con:
         con.execute(
             "UPDATE read_metadata SET metadata_checked_at=? WHERE read_id=?",
-            ((datetime.now(timezone.utc) - timedelta(hours=25)).isoformat(), read_id),
+            ((datetime.now(UTC) - timedelta(hours=25)).isoformat(), read_id),
         )
     assert ingestion.read_metadata_refresh_remaining() == 1
     assert row("SELECT rating FROM reads WHERE id=?", (read_id,))["rating"] == 4.25
@@ -454,7 +454,7 @@ def test_read_metadata_upgrades_only_same_verified_opening_sentence(database, mo
     cached = row("SELECT description,description_kind FROM read_metadata WHERE read_id=?", (read_id,))
     assert cached == {"description": "The opening sentence.", "description_kind": "opening_sentence"}
 
-    old_check = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
+    old_check = (datetime.now(UTC) - timedelta(days=31)).isoformat()
     with transaction() as con:
         con.execute("UPDATE read_metadata SET metadata_checked_at=? WHERE read_id=?", (old_check, read_id))
     second = asyncio.run(handle_job("read_metadata"))
@@ -682,7 +682,7 @@ def test_refresh_missing_candidate_metadata_heals_apple_price_table_blurbs_and_q
 ):
     from afterword_engine.database import persist_metadata_field_provenance
 
-    checked_recently = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    checked_recently = datetime.now(UTC).isoformat(timespec="microseconds")
     with transaction() as con:
         con.execute("UPDATE candidates SET status='rejected'")
         apple_source_id = con.execute(
@@ -1938,7 +1938,7 @@ def test_scan_source_preserves_verified_release_date_and_applies_feed_correction
 
 def test_scan_source_preserves_legacy_release_dates_without_provenance_rows(database, monkeypatch):
     """Legacy catalog/manual dates with no provenance rows must not be overwritten by feed rescans."""
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
 
     legacy_day_title = "The Catcher in the Rye"
     legacy_day_author = "J. D. Salinger"
@@ -1988,7 +1988,7 @@ def test_scan_source_preserves_legacy_release_dates_without_provenance_rows(data
     legacy_day_key = ingestion.normalize_key(legacy_day_title, legacy_day_author)
     legacy_year_key = ingestion.normalize_key(legacy_year_title, legacy_year_author)
     source_owned_key = ingestion.normalize_key(source_owned_title, source_owned_author)
-    fresh_checked_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    fresh_checked_at = datetime.now(UTC).isoformat(timespec="microseconds")
 
     with transaction() as con:
         source_id = con.execute(
