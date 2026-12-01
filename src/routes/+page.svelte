@@ -5109,7 +5109,7 @@
                         <option value="one_time">One-time import · scan once</option>
                       </select></label
                     ><details class="mt-4 border-l-2 border-secondary-500/30 pl-3">
-                      <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-secondary-600-400 hover:text-secondary-500-300">
+                      <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-secondary-600-400 hover:text-secondary-800-200">
                         Optional filters
                       </summary>
                       <div class="mt-3 space-y-3">
