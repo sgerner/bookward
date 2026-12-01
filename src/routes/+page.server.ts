@@ -500,7 +500,9 @@ async function handleOpmlImport(request: Request) {
 export const actions: Actions = {
   createBackup: async ({ request }) => {
     const data = request ? await request.formData().catch(() => new FormData()) : new FormData();
-    const confirmClearHold = formText(data, "confirmClearHold") === "CONFIRM";
+    const confirmHold =
+      formText(data, "confirmRecoveryHold") === "CONFIRM" ||
+      formText(data, "confirmClearHold") === "CONFIRM";
     try {
       const result = await engine<{
         backup: { created_at: string };
@@ -510,7 +512,7 @@ export const actions: Actions = {
         {
           method: "POST",
           body: JSON.stringify(
-            confirmClearHold ? { confirm_clear_hold: true } : {},
+            confirmHold ? { confirm_clear_hold: true } : {},
           ),
         },
         10 * 60_000,
@@ -518,7 +520,19 @@ export const actions: Actions = {
       return {
         message: `Backup created at ${result.backup.created_at}.`,
         ...(result.status && typeof result.status === "object"
-          ? { delta: { backupStatus: result.status } }
+          ? {
+              delta: {
+                backupStatus: {
+                  ...result.status,
+                  ...(typeof result.status.recovery_hold === "boolean"
+                    ? { recovery_hold: Boolean(result.status.recovery_hold) }
+                    : {}),
+                  ...("recovery_hold_at" in result.status
+                    ? { recovery_hold_at: result.status.recovery_hold_at ?? null }
+                    : {}),
+                },
+              },
+            }
           : {}),
       };
     } catch (error) {
@@ -533,13 +547,26 @@ export const actions: Actions = {
           "Confirm keeping the current database before resuming scheduled backups.",
       });
     try {
-      await engine("/api/backups/recovery-hold/dismiss", {
+      const result = await engine<{
+        dismissed?: boolean;
+        status?: Partial<BackupStatus>;
+      }>("/api/backups/recovery-hold/dismiss", {
         method: "POST",
         body: JSON.stringify({ confirm: true }),
       });
       return {
         message:
           "Recovery hold dismissed. Scheduled backups have resumed for this database.",
+        delta: {
+          backupStatus:
+            result?.status && typeof result.status === "object"
+              ? {
+                  ...result.status,
+                  recovery_hold: Boolean(result.status.recovery_hold),
+                  recovery_hold_at: result.status.recovery_hold_at ?? null,
+                }
+              : { recovery_hold: false, recovery_hold_at: null },
+        },
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });

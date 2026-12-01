@@ -2653,6 +2653,12 @@ describe("page actions", () => {
     ).resolves.toEqual({
       message:
         "Recovery hold dismissed. Scheduled backups have resumed for this database.",
+      delta: {
+        backupStatus: {
+          recovery_hold: false,
+          recovery_hold_at: null,
+        },
+      },
     });
     expect(fetchMock).toHaveBeenCalledWith(
       "http://127.0.0.1:8000/api/backups/recovery-hold/dismiss",
@@ -2665,7 +2671,14 @@ describe("page actions", () => {
     fetchMock.mockClear();
     fetchMock.mockResolvedValueOnce(
       new Response(
-        JSON.stringify({ backup: { created_at: "2026-11-21T20:05:00+00:00" } }),
+        JSON.stringify({
+          backup: { created_at: "2026-11-21T20:05:00+00:00" },
+          status: {
+            ...backupStatus,
+            recovery_hold: true,
+            recovery_hold_at: "2026-11-21T20:00:00+00:00",
+          },
+        }),
         {
           status: 200,
           headers: { "content-type": "application/json" },
@@ -2674,12 +2687,20 @@ describe("page actions", () => {
     );
     const createBody = new FormData();
     createBody.set("confirmClearHold", "CONFIRM");
-    await actions.createBackup!({
+    const createdResult = await actions.createBackup!({
       request: new Request("http://afterword.test", {
         method: "POST",
         body: createBody,
       }),
     } as never);
+    expect(createdResult).toMatchObject({
+      delta: {
+        backupStatus: {
+          recovery_hold: true,
+          recovery_hold_at: "2026-11-21T20:00:00+00:00",
+        },
+      },
+    });
     expect(fetchMock).toHaveBeenCalledWith(
       "http://127.0.0.1:8000/api/backups/create",
       expect.objectContaining({

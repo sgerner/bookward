@@ -167,6 +167,13 @@ describe("+page.svelte URL state & Read history initial render", () => {
     });
     expect(persistedRender.body).toContain("Recovery hold · backups paused");
     expect(persistedRender.body).toContain("Bookward initialized a new profile database");
+    expect(persistedRender.body).toContain(
+      "even after restoring a backup or creating a manual snapshot",
+    );
+    expect(persistedRender.body).toContain("Release recovery hold &amp; resume backups");
+    expect(persistedRender.body).toContain(
+      "Snapshot this current database while keeping the recovery hold active",
+    );
     expect(persistedRender.body).toContain("?/dismissRecoveryHold");
 
     const unreadableData = createPageData();

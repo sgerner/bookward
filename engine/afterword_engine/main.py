@@ -2164,6 +2164,7 @@ async def oidc_callback(request: Request, code: str = Query(min_length=1, max_le
 
 class BackupCreateIn(BaseModel):
     confirm_clear_hold: bool = False
+    confirm_recovery_hold: bool = False
 
 
 class RecoveryHoldDismissIn(BaseModel):
@@ -2199,8 +2200,12 @@ def dismiss_identity_backup_hold(payload: RecoveryHoldDismissIn, request: Reques
 @app.post("/api/backups/create")
 def make_backup(payload: BackupCreateIn | None = Body(default=None)):
     try:
+        confirmed = bool(
+            payload and (payload.confirm_recovery_hold or payload.confirm_clear_hold)
+        )
         created = create_backup(
-            confirm_clear_hold=bool(payload and payload.confirm_clear_hold)
+            confirm_clear_hold=confirmed,
+            confirm_recovery_hold=confirmed,
         )
     except RecoveryHoldError as exc:
         raise HTTPException(409, str(exc)) from exc

@@ -5218,7 +5218,7 @@
                       Last successful backup: <strong class="font-medium text-surface-950-50">{formatBackupTime(workspaceBackupStatus.last_success_at)}</strong>.
                       {#if workspaceBackupStatus.recovery_hold}
                         {#if workspaceBackupStatus.recovery_hold_at}
-                          Scheduled snapshots and retention pruning are paused until you restore a backup or confirm keeping this new database.
+                          Scheduled snapshots and retention pruning are paused until you explicitly release the recovery hold.
                         {:else}
                           Scheduled snapshots and retention pruning are paused because recovery-hold status could not be read from the current database.
                         {/if}
@@ -5238,17 +5238,17 @@
                           <div>
                             <p class="font-semibold text-surface-950-50">Recovery hold active — scheduled backups are paused</p>
                             <p class="mt-1 text-surface-800-200">
-                              Bookward initialized a new profile database while {workspaceBackupStatus.backups.length === 1 ? "1 surviving snapshot was" : `${workspaceBackupStatus.backups.length} surviving snapshots were`} found on disk. Automatic snapshots and pruning are paused so your prior backups stay intact. Restore a snapshot under <strong>Restore a backup</strong>, or confirm below if you intended to start fresh.
+                              Bookward initialized a new profile database while {workspaceBackupStatus.backups.length === 1 ? "1 surviving snapshot was" : `${workspaceBackupStatus.backups.length} surviving snapshots were`} found on disk. Automatic snapshots and retention pruning remain paused—even after restoring a backup or creating a manual snapshot—so every recovery snapshot stays intact until you explicitly release this hold below.
                             </p>
                           </div>
                           <form class="space-y-3 border-t border-warning-500/30 pt-3" method="POST" action="?/dismissRecoveryHold" use:enhance={setPending("dismiss-recovery-hold")}>
                             <ProfileField profileId={data.user?.profile_id} />
                             <label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs leading-5 text-surface-900-100">
                               <input class="checkbox size-6 shrink-0" type="checkbox" name="confirm" value="KEEP" required />
-                              <span>Keep this new database and resume scheduled backups{#if workspaceBackupStatus.retention_count <= 1} (later snapshots will prune older backups under retention {workspaceBackupStatus.retention_count}){/if}.</span>
+                              <span>Release the recovery hold, keep the current database, and resume scheduled backups and retention pruning{#if workspaceBackupStatus.retention_count < workspaceBackupStatus.backups.length}{" "}(later backups will prune older snapshots down to {workspaceBackupStatus.retention_count}){/if}.</span>
                             </label>
                             <button class="btn btn-sm btn-reflow min-h-10 preset-filled-warning-500" type="submit" disabled={isPending("dismiss-recovery-hold")} aria-busy={isPending("dismiss-recovery-hold")}>
-                              {#if isPending("dismiss-recovery-hold")}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Keep current database &amp; resume backups
+                              {#if isPending("dismiss-recovery-hold")}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Release recovery hold &amp; resume backups
                             </button>
                           </form>
                         {:else}
@@ -5384,7 +5384,7 @@
                       {#if workspaceBackupStatus.recovery_hold}
                         <label class="mb-3 flex min-h-10 cursor-pointer items-center gap-3 text-xs leading-5 text-surface-800-200">
                           <input class="checkbox size-6 shrink-0" type="checkbox" name="confirmClearHold" value="CONFIRM" required />
-                          <span>Clear the recovery hold and snapshot this current database (existing snapshots stay intact now; later backups prune to {workspaceBackupStatus.retention_count}).</span>
+                          <span>Snapshot this current database while keeping the recovery hold active (all recovery snapshots stay retained until you release the hold above).</span>
                         </label>
                       {/if}
                       <button class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500" type="submit" disabled={isPending("create-backup")} aria-busy={isPending("create-backup")}>
@@ -5407,7 +5407,7 @@
 
                   <div class="min-w-0 border border-surface-300-700/50 p-4">
                     <h3 class="font-semibold text-surface-950-50">Restore a backup</h3>
-                    <p class="mt-1 text-sm leading-6 text-surface-700-300">Restoring replaces the current database. Bookward first creates a safety backup of the current state.</p>
+                    <p class="mt-1 text-sm leading-6 text-surface-700-300">Restoring replaces the current database. Bookward first creates a safety backup of the current state{#if workspaceBackupStatus.recovery_hold}, and keeps the recovery hold active until you release it above{/if}.</p>
                     {#if workspaceBackupStatus.backups.length}
                       <form class="mt-4 space-y-3" method="POST" action="?/restoreBackup" use:enhance={setPending("restore-backup")}>
                         <ProfileField profileId={data.user?.profile_id} />

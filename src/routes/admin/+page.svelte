@@ -352,16 +352,16 @@
 						<div>
 							<p class="font-semibold">Recovery hold active — scheduled identity backups are paused</p>
 							<p class="mt-1">
-								Bookward initialized a new account registry while {backup.backups.length === 1 ? '1 surviving snapshot was' : `${backup.backups.length} surviving snapshots were`} found in <code class="break-words wrap-anywhere">auth-registry</code>. Stop Bookward and run the offline recovery command below to restore prior accounts, or confirm keeping this new registry.
+								Bookward initialized a new account registry while {backup.backups.length === 1 ? '1 surviving snapshot was' : `${backup.backups.length} surviving snapshots were`} found in <code class="break-words wrap-anywhere">auth-registry</code>. Automatic snapshots and retention pruning remain paused—even after an offline restore—so all recovery snapshots stay retained until you explicitly release this hold below.
 							</p>
 						</div>
 						<form method="POST" action="?/dismissIdentityHold" use:enhance={enhanceForm} class="space-y-3 border-t border-warning-500/30 pt-3">
 							<ProfileField profileId={data.user?.profile_id} />
 							<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs leading-5">
 								<input class="checkbox size-6 shrink-0" type="checkbox" name="confirm" value="KEEP" required />
-								<span>Keep this current account registry and resume scheduled identity backups.</span>
+								<span>Release the recovery hold, keep the current account registry, and resume scheduled identity backups and retention pruning.</span>
 							</label>
-							<button class="btn btn-sm btn-reflow min-h-10 preset-filled-warning-500" type="submit">Keep current account registry &amp; resume backups</button>
+							<button class="btn btn-sm btn-reflow min-h-10 preset-filled-warning-500" type="submit">Release recovery hold &amp; resume backups</button>
 						</form>
 					{:else}
 						<div>
@@ -394,7 +394,7 @@
 							{/each}
 						</select>
 					</label>
-					<p class="text-xs text-surface-700-300">Stop the engine before restoring the account registry:</p>
+					<p class="text-xs text-surface-700-300">Stop the engine before restoring the account registry (recovery hold remains active afterward until released above):</p>
 					<pre class="overflow-x-auto rounded-lg bg-surface-950/10 p-3 text-xs"><code>docker compose run --rm engine python -m afterword_engine.auth_admin restore {selectedIdentitySnapshot} --confirm</code></pre>
 				</div>
 			{/if}

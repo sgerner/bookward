@@ -165,6 +165,8 @@ describe('admin identity backup recovery hold', () => {
 		});
 		expect(rendered.body).toContain('Recovery hold · backups paused');
 		expect(rendered.body).toContain('Bookward initialized a new account registry');
+		expect(rendered.body).toContain('even after an offline restore');
+		expect(rendered.body).toContain('Release recovery hold &amp; resume backups');
 		expect(rendered.body).toContain(
 			'afterword_engine.auth_admin restore bookward-auth-20261120T190000Z-aaaa1111 --confirm'
 		);
