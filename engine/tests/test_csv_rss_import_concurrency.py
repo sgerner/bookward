@@ -673,13 +673,13 @@ def test_resolve_session_coalesces_sliding_touches_and_preserves_immediate_revoc
     initial = session_row(token)
     assert initial["revoked_at"] is None
 
-    # Within SESSION_TOUCH_INTERVAL (e.g. +15s), resolve_session avoids write transactions
+    # Within SESSION_RENEWAL_INTERVAL (e.g. +15s), resolve_session avoids write transactions
     current_time = current_time + timedelta(seconds=15)
     resolved = profiles.resolve_session(token)
     assert resolved is not None and resolved["id"] == reader["id"]
     assert session_row(token) == initial
 
-    # At >= SESSION_TOUCH_INTERVAL (+65s from creation), sliding idle window advances
+    # At >= SESSION_RENEWAL_INTERVAL (+65s from creation), sliding idle window advances
     current_time = current_time + timedelta(seconds=50)
     resolved_after_window = profiles.resolve_session(token)
     assert resolved_after_window is not None
@@ -692,9 +692,10 @@ def test_resolve_session_coalesces_sliding_touches_and_preserves_immediate_revoc
     profiles.revoke_session(token)
     assert profiles.resolve_session(token) is None
 
-    # Idle expiry revokes and rejects the session immediately
+    # Idle expiry rejects the session immediately without acquiring a write lock
     expiring_token, _ = profiles.create_session(reader["id"])
     current_time = current_time + timedelta(hours=profiles.SESSION_IDLE_HOURS, seconds=1)
-    assert profiles.resolve_session(expiring_token) is None
-    assert session_row(expiring_token)["revoked_at"] == profiles.iso(current_time)
+    with profiles.auth_connect() as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert profiles.resolve_session(expiring_token) is None
 
