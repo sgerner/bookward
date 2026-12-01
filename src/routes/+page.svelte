@@ -142,6 +142,11 @@
     type View,
   } from "#lib/page-state.js";
   import { formatSourceScanStatus, sourceScanTone } from "#lib/source-health.js";
+  import {
+    motionDelay,
+    motionDuration,
+    motionScrollBehavior,
+  } from "#lib/motion.js";
   import bookwardMark from "#lib/assets/bookward-mark.svg";
 
   type FilterableView = "discover" | "saved" | "decisions";
@@ -535,7 +540,7 @@
     const genre = selectedGenre.trim().toLowerCase();
     return (
       (!query ||
-        `${book.title} ${book.author} ${book.genres.join(" ")} ${book.synopsis}`
+        `${book.title} ${book.author} ${book.series_label ?? ""} ${book.genres.join(" ")} ${book.synopsis}`
           .toLowerCase()
           .includes(query)) &&
       (!genre ||
@@ -1548,9 +1553,7 @@
     const section = document.getElementById("librarr-settings");
     if (!section) return;
     section.scrollIntoView({
-      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
-        ? "auto"
-        : "smooth",
+      behavior: motionScrollBehavior(),
       block: "start",
     });
     section.focus({ preventScroll: true });
@@ -1561,9 +1564,7 @@
     const section = document.getElementById("csv-import-settings");
     if (!section) return;
     section.scrollIntoView({
-      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
-        ? "auto"
-        : "smooth",
+      behavior: motionScrollBehavior(),
       block: "start",
     });
     section.focus({ preventScroll: true });
@@ -2658,19 +2659,6 @@
         digestSmtpSecurityOverride = previousOverrides.smtpSecurity;
       },
     };
-  }
-  function motionDuration(duration: number) {
-    if (
-      typeof window === "undefined" ||
-      typeof window.matchMedia !== "function"
-    )
-      return duration;
-    return window.matchMedia("(prefers-reduced-motion: reduce)").matches
-      ? 0
-      : duration;
-  }
-  function motionDelay(index: number, step = 36) {
-    return motionDuration(Math.min(index * step, 180));
   }
   function formatRelease(value: string | null, kind: string | null = null) {
     if (!value) return "";
@@ -4240,6 +4228,7 @@
                   {#if view === "decisions"}<span class={`badge badge-sm ${decisionVariant}`}>{decisionLabel}</span>{/if}
                   {#if book.status === "imported"}<span class="badge badge-sm preset-tonal-success">Added to Librarr</span>{/if}
                   {#if releaseLabel}<span>{releaseLabel}</span>{/if}
+                  {#if book.series_label}<span class="badge badge-sm preset-tonal-secondary max-w-full whitespace-normal text-left" data-series-badge>{book.series_label}</span>{/if}
                   {#each book.genres.slice(0, 2) as genre (genre)}{@const genrePressed = viewGenre.trim().toLowerCase() === genre.trim().toLowerCase()}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => setGenreForView(view, next ? canonicalGenreForView(view, genre) : "")} />{/each}
                   {#if typeof book.metadata_confidence === "number" && book.metadata_confidence < 0.65}<span class="badge badge-sm preset-tonal-warning" title="Sparse catalog details reduced this recommendation's score">Limited metadata</span>{/if}
                   {#if book.source_url}<a
@@ -6706,7 +6695,7 @@
                 {#if digestSettings.last_delivery}
                   {@const delivery = digestSettings.last_delivery}
                   <div class={`mt-4 flex flex-wrap items-center gap-3 border-l-2 p-3 text-sm ${delivery.status === "failed" ? "border-error-500 preset-tonal-error" : delivery.status === "sent" ? "border-success-500 preset-tonal-success" : "border-secondary-500 preset-tonal-secondary"}`}>
-                    {#if delivery.status === "sent"}<Check size={16} class="shrink-0" />{:else if delivery.status === "failed"}<TriangleAlert size={16} class="shrink-0" />{:else}<RefreshCw size={16} class="shrink-0 animate-spin" />{/if}
+                    {#if delivery.status === "sent"}<Check size={16} class="shrink-0" />{:else if delivery.status === "failed"}<TriangleAlert size={16} class="shrink-0" />{:else}<Clock size={16} class="shrink-0" aria-hidden="true" />{/if}
                     <span class="min-w-0 flex-1">Last {delivery.channel} delivery: <strong>{delivery.status}</strong>{#if delivery.sent_at} · {formatDeliveryDate(delivery.sent_at)}{:else if delivery.updated_at} · {formatDeliveryDate(delivery.updated_at)}{/if}{#if delivery.error}<span class="mt-1 block text-xs">{delivery.error}</span>{/if}</span>
                     {#if delivery.status === "failed"}<form method="POST" action="?/retryDigest" use:enhance={setPending("digest-retry")}>
                       <ProfileField profileId={data.user?.profile_id} /><input type="hidden" name="id" value={delivery.id} /><button class="btn btn-sm min-h-9 preset-tonal-secondary" type="submit" disabled={isPending("digest-retry")} aria-busy={isPending("digest-retry")}><RefreshCw size={14} /> Retry</button></form>{/if}

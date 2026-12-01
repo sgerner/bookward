@@ -184,8 +184,10 @@ from .identity import (
     book_identity_match_index,
     book_openlibrary_work_id,
     book_row_identity_match_keys,
+    derive_series_label,
 )
 from .isbn import isbn_parts
+from .subjects import normalize_subjects
 from . import profiles as identity_store
 from .oidc import (
     CodedHTTPException,
@@ -2683,10 +2685,50 @@ def _parse_json_list(raw: Any) -> list[Any]:
         return []
 
 
+def _load_candidate_provenance_series_tags(
+    candidate_ids: Sequence[int], connection=None
+) -> dict[int, list[str]]:
+    ids = sorted({int(cid) for cid in candidate_ids if cid is not None})
+    if not ids:
+        return {}
+    fetch = (
+        (lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()])
+        if connection is not None
+        else rows
+    )
+    out: dict[int, list[str]] = {}
+    for start in range(0, len(ids), 500):
+        batch = ids[start : start + 500]
+        placeholders = ",".join("?" for _ in batch)
+        try:
+            prov_rows = fetch(
+                "SELECT entity_id,source_payload FROM metadata_field_provenance "
+                f"WHERE entity_type='candidate' AND field='genres' AND entity_id IN ({placeholders}) "
+                "ORDER BY id",
+                batch,
+            )
+        except sqlite3.OperationalError:
+            return out
+        for prov in prov_rows:
+            try:
+                decoded = json.loads(prov.get("source_payload") or "{}")
+            except (TypeError, ValueError):
+                continue
+            payload = decoded.get("payload") if isinstance(decoded, dict) else None
+            tags = payload.get("series_tags") if isinstance(payload, dict) else None
+            if isinstance(tags, list) and tags:
+                bucket = out.setdefault(int(prov["entity_id"]), [])
+                for tag in tags:
+                    tag_str = str(tag).strip()
+                    if tag_str and tag_str not in bucket:
+                        bucket.append(tag_str)
+    return out
+
+
 def _distinct_genres(items: list[dict[str, Any]]) -> list[str]:
     seen: dict[str, str] = {}
     for item in items:
-        for genre in _parse_json_list(item.get("genres")):
+        for genre in normalize_subjects(_parse_json_list(item.get("genres")), limit=8):
             cleaned = str(genre).strip()
             if cleaned:
                 seen.setdefault(cleaned.casefold(), cleaned)
@@ -2703,12 +2745,14 @@ def _matches_recommendation_filter(
     genre_norm = (genre or "").strip().casefold()
     if not search_norm and not genre_norm:
         return True
-    genres = [str(value).strip() for value in _parse_json_list(item.get("genres")) if str(value).strip()]
+    raw_genres = _parse_json_list(item.get("genres"))
+    genres = normalize_subjects(raw_genres, limit=8)
     if genre_norm and not any(value.casefold() == genre_norm for value in genres):
         return False
     if search_norm:
+        series_label = item.get("series_label") or derive_series_label(item.get("title"), raw_genres) or ""
         haystack = (
-            f"{item.get('title', '')} {item.get('author', '')} "
+            f"{item.get('title', '')} {item.get('author', '')} {series_label} "
             f"{' '.join(genres)} {item.get('description', '')}"
         ).casefold()
         if search_norm not in haystack:
@@ -2717,11 +2761,19 @@ def _matches_recommendation_filter(
 
 
 def _format_recommendation_item(
-    item: dict[str, Any], *, format_urls: bool = True
+    item: dict[str, Any],
+    *,
+    format_urls: bool = True,
+    provenance_series_tags: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     formatted = dict(item)
     formatted["source_enabled"] = bool(formatted.get("source_enabled", 1))
-    formatted["genres"] = _parse_json_list(formatted.get("genres"))
+    raw_genres = _parse_json_list(formatted.get("genres"))
+    series_inputs = [*raw_genres, *(provenance_series_tags or ())]
+    formatted["series_label"] = formatted.get("series_label") or derive_series_label(
+        formatted.get("title"), series_inputs
+    )
+    formatted["genres"] = normalize_subjects(raw_genres, limit=8)
     formatted["explanation"] = normalize_explanation_items(
         _parse_json_list(formatted.get("explanation")),
         genres=formatted["genres"],
@@ -4167,9 +4219,18 @@ def recommendation_list(
             identity_context=identity_context,
             include_imported=effective_include_imported,
         )
+    provenance_series_map = _load_candidate_provenance_series_tags(
+        [int(item["id"]) for item in result if item.get("id") is not None],
+        connection,
+    )
     for item in result:
         item["source_enabled"] = bool(item.get("source_enabled", 1))
-        item["genres"] = _parse_json_list(item.get("genres"))
+        raw_genres = _parse_json_list(item.get("genres"))
+        prov_tags = provenance_series_map.get(int(item["id"]), []) if item.get("id") is not None else []
+        item["series_label"] = item.get("series_label") or derive_series_label(
+            item.get("title"), [*raw_genres, *prov_tags]
+        )
+        item["genres"] = normalize_subjects(raw_genres, limit=8)
         item["explanation"] = normalize_explanation_items(
             _parse_json_list(item.get("explanation")),
             genres=item["genres"],
