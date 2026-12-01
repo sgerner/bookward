@@ -492,14 +492,15 @@ describe('auth form accessibility SSR markup', () => {
 		for (const headingId of [
 			'account-password-heading',
 			'account-sso-heading',
+			'account-sessions-heading',
 			'account-reset-history-heading',
 			'account-delete-heading'
 		]) {
 			expect(accountHtml).toContain(`aria-labelledby="${headingId}"`);
 			expect(accountHtml).toContain(`id="${headingId}"`);
 		}
-		expect(countOpeningTags(accountHtml, 'section')).toBe(4);
-		expect(countOpeningTags(accountHtml, 'section', 'aria-labelledby="')).toBe(4);
+		expect(countOpeningTags(accountHtml, 'section')).toBe(5);
+		expect(countOpeningTags(accountHtml, 'section', 'aria-labelledby="')).toBe(5);
 
 		for (const headingId of [
 			'admin-create-account-heading',
@@ -592,7 +593,7 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 			.map((n) => ({ role: String(n.role?.value ?? ''), name: String(n.name?.value ?? '') }));
 	}
 
-	it('exposes 4 named region landmarks, unique Current password and Confirmation names, and pattern title hints on /account', async () => {
+	it('exposes 5 named region landmarks, unique Current password and Confirmation names, and pattern title hints on /account', async () => {
 		await session.evaluate(`
 			(() => {
 				window.__setRoute('account', {
@@ -624,6 +625,7 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 		expect(regions.map((r) => r.name)).toEqual([
 			'Password',
 			'Single sign-on',
+			'Active sessions',
 			'Reset reading history',
 			'Delete account'
 		]);
@@ -742,6 +744,13 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 							status: 'active',
 						},
 					],
+					unattached_fenced_profiles: [
+						{
+							profile_id: 'legacy',
+							profile_status: 'disabled',
+							has_restore_journal: true,
+						},
+					],
 				}, null);
 				window.__flush();
 			})()
@@ -755,7 +764,7 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 		]);
 
 		const articles = await getAxNodesByRole('article');
-		expect(articles.map((a) => a.name)).toEqual(['Admin', 'Alice', 'Casey SSO']);
+		expect(articles.map((a) => a.name)).toEqual(['Admin', 'Alice', 'Casey SSO', 'Profile legacy']);
 	});
 
 	it('suppresses native popups via noValidate and focuses aria-invalid controls with #id-error across all 8 FormField forms', async () => {

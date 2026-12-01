@@ -9,6 +9,7 @@ export type Recommendation = {
   release_date: string | null;
   date_kind: string;
   genres: string[];
+  series_label?: string | null;
   score: number;
   metadata_confidence?: number | null;
   explanation: string[];
@@ -33,6 +34,7 @@ export type PageBook = {
   published_on: string | null;
   published_kind: string;
   genres: string[];
+  series_label: string | null;
   score: number;
   metadata_confidence: number | null;
   synopsis: string;
@@ -40,6 +42,309 @@ export type PageBook = {
   reason: string;
   status: string;
 };
+
+const SERIES_TAG_PREFIX = /^series\s*:\s*/i;
+const NYT_TAG_PREFIX = /^nyt\s*:/i;
+const UNABRIDGED_SUFFIX = /\s*\(\s*unabridged\s*\)\s*$/i;
+const SERIES_WORD_TO_NUMBER: Record<string, string> = {
+  one: "1",
+  first: "1",
+  i: "1",
+  two: "2",
+  second: "2",
+  ii: "2",
+  three: "3",
+  third: "3",
+  iii: "3",
+  four: "4",
+  fourth: "4",
+  iv: "4",
+  five: "5",
+  fifth: "5",
+  v: "5",
+  six: "6",
+  sixth: "6",
+  vi: "6",
+  seven: "7",
+  seventh: "7",
+  vii: "7",
+  eight: "8",
+  eighth: "8",
+  viii: "8",
+  nine: "9",
+  ninth: "9",
+  ix: "9",
+  ten: "10",
+  tenth: "10",
+  x: "10",
+  eleven: "11",
+  twelve: "12",
+  thirteen: "13",
+  fourteen: "14",
+  fifteen: "15",
+  sixteen: "16",
+  seventeen: "17",
+  eighteen: "18",
+  nineteen: "19",
+  twenty: "20",
+  "twenty one": "21",
+  "twenty two": "22",
+  "twenty three": "23",
+  "twenty four": "24",
+  "twenty five": "25",
+  "twenty six": "26",
+  "twenty seven": "27",
+  "twenty eight": "28",
+  "twenty nine": "29",
+};
+const SERIES_NOUNS = new Set([
+  "series",
+  "saga",
+  "trilogy",
+  "duology",
+  "quartet",
+  "quintet",
+  "cycle",
+  "chronicles",
+  "chronicle",
+  "sequence",
+]);
+const GENERIC_SERIES_PLACEHOLDERS = new Set([
+  ...SERIES_NOUNS,
+  "book",
+  "books",
+  "vol",
+  "vols",
+  "volume",
+  "volumes",
+]);
+const SMALL_TITLE_WORDS = new Set([
+  "a",
+  "an",
+  "and",
+  "as",
+  "at",
+  "by",
+  "for",
+  "from",
+  "in",
+  "into",
+  "nor",
+  "of",
+  "on",
+  "or",
+  "the",
+  "to",
+  "with",
+]);
+const SERIES_NUMBER_SOURCE =
+  "(?:\\d+(?:\\.\\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty(?:\\s*-\\s*(?:one|two|three|four|five|six|seven|eight|nine))?|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|i{1,3}|iv|vi{0,3}|ix|x)";
+
+const PARENTHETICAL_SERIES_RE = new RegExp(
+  `^(?<base>.+?)\\s*\\(\\s*(?:(?<series>[^()]*?)(?:\\s*[,;:\\-–—]\\s*|\\s+))?(?:#\\s*(?<hashNum>\\d+(?:\\.\\d+)?)|\\b(?<unit>book|vol(?:ume)?\\.?)\\s+#?\\s*(?<unitNum>${SERIES_NUMBER_SOURCE}))\\s*\\)\\s*$`,
+  "i",
+);
+const AUDIO_SERIES_RE = new RegExp(
+  `^(?<base>.+?)(?:\\s*:\\s*|\\s+(?:-|–|—)\\s+)(?<series>[^:]+?),\\s*(?<unit>book|vol(?:ume)?\\.?)\\s+#?\\s*(?<num>${SERIES_NUMBER_SOURCE})\\s*$`,
+  "i",
+);
+const COLON_BOOK_OF_SERIES_RE = new RegExp(
+  `^(?<base>.+?)(?:\\s*:\\s*|\\s+(?:-|–|—)\\s+)(?<unit>book|vol(?:ume)?\\.?)\\s+#?\\s*(?<num>${SERIES_NUMBER_SOURCE})\\s+of\\s+(?<series>[^:()]+?)\\s*$`,
+  "i",
+);
+const BARE_TRAILING_VOLUME_RE = new RegExp(
+  `^(?<base>.+?)(?:\\s*[,;:\\-–—]\\s*|\\s+)(?:#\\s*(?<hashNum>\\d+(?:\\.\\d+)?)|\\b(?<unit>book|vol(?:ume)?\\.?)\\s+#?\\s*(?<unitNum>${SERIES_NUMBER_SOURCE}))\\s*$`,
+  "i",
+);
+const TRAILING_PAREN_RE = /^(.*?)\s*\(([^()]+)\)\s*$/;
+
+function canonicalPart(value: string): string {
+  return value
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/gi, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+function withoutLeadingArticle(value: string): string {
+  const words = value.split(" ").filter(Boolean);
+  if (words.length >= 2 && (words[0] === "a" || words[0] === "an" || words[0] === "the")) {
+    return words.slice(1).join(" ");
+  }
+  return value;
+}
+
+function normalizeSeriesNumber(raw: string | undefined): string | null {
+  const text = (raw ?? "").normalize("NFKC").trim().toLowerCase();
+  if (!text) return null;
+  if (/^\d+$/.test(text)) return String(Number.parseInt(text, 10));
+  if (/^\d+\.\d+$/.test(text)) {
+    const [intPart, fracPart] = text.split(".");
+    const trimmedFrac = fracPart.replace(/0+$/, "");
+    return trimmedFrac
+      ? `${Number.parseInt(intPart, 10)}.${trimmedFrac}`
+      : String(Number.parseInt(intPart, 10));
+  }
+  return SERIES_WORD_TO_NUMBER[canonicalPart(text)] ?? null;
+}
+
+export function formatSeriesLabelText(rawName: string): string {
+  let text = rawName
+    .normalize("NFKC")
+    .trim()
+    .replace(SERIES_TAG_PREFIX, "")
+    .replace(/_/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s,;|_/-]+|[\s,;|_/-]+$/g, "");
+  if (!text) return "";
+  let words = text.split(" ");
+  if (words.length >= 2 && words[words.length - 1].toLowerCase() === "series") {
+    words = words.slice(0, -1);
+    text = words.join(" ");
+  }
+  const hasAlpha = /[A-Za-zÀ-ÖØ-öø-ÿ]/.test(text);
+  if (hasAlpha && (text === text.toLowerCase() || text === text.toUpperCase())) {
+    text = words
+      .map((word, idx) => {
+        const lower = word.toLowerCase();
+        if (idx > 0 && idx < words.length - 1 && SMALL_TITLE_WORDS.has(lower)) {
+          return lower;
+        }
+        return word.replace(
+          /[A-Za-zÀ-ÖØ-öø-ÿ]+/g,
+          (segment) => segment.slice(0, 1).toUpperCase() + segment.slice(1).toLowerCase(),
+        );
+      })
+      .join(" ");
+  }
+  return text.slice(0, 96).trim();
+}
+
+function parseTitleSeriesInfo(rawTitle: string): {
+  seriesName: string;
+  volume: string | null;
+  volumeUnit: "vol" | "book" | "#";
+} {
+  let cleaned = (rawTitle ?? "").normalize("NFKC").trim();
+  while (cleaned) {
+    const next = cleaned.replace(UNABRIDGED_SUFFIX, "").trim();
+    if (next === cleaned) break;
+    cleaned = next;
+  }
+  if (!cleaned) {
+    return { seriesName: "", volume: null, volumeUnit: "#" };
+  }
+
+  for (const pattern of [
+    PARENTHETICAL_SERIES_RE,
+    AUDIO_SERIES_RE,
+    COLON_BOOK_OF_SERIES_RE,
+    BARE_TRAILING_VOLUME_RE,
+  ]) {
+    const match = pattern.exec(cleaned);
+    if (!match?.groups) continue;
+    const baseRaw = (match.groups.base ?? "").trim();
+    const seriesRaw = (match.groups.series ?? "").trim();
+    const volume = normalizeSeriesNumber(
+      match.groups.hashNum ?? match.groups.unitNum ?? match.groups.num,
+    );
+    if (!baseRaw || !volume) continue;
+    const rawUnit = (match.groups.unit ?? "#").trim().toLowerCase().replace(/\.$/, "");
+    const volumeUnit: "vol" | "book" | "#" = rawUnit.startsWith("vol")
+      ? "vol"
+      : rawUnit === "book"
+        ? "book"
+        : "#";
+    const seriesClean = GENERIC_SERIES_PLACEHOLDERS.has(canonicalPart(seriesRaw))
+      ? ""
+      : seriesRaw;
+    return { seriesName: seriesClean, volume, volumeUnit };
+  }
+
+  const parenMatch = TRAILING_PAREN_RE.exec(cleaned);
+  if (parenMatch) {
+    const baseCore = withoutLeadingArticle(canonicalPart(parenMatch[1]));
+    const parenRaw = parenMatch[2].trim();
+    const parenCore = withoutLeadingArticle(canonicalPart(parenRaw));
+    const parenWords = parenCore.split(" ").filter(Boolean);
+    const repeatedBase =
+      Boolean(baseCore && parenCore) &&
+      (parenCore === baseCore ||
+        (parenWords.length >= 2 &&
+          SERIES_NOUNS.has(parenWords[parenWords.length - 1]) &&
+          parenWords.slice(0, -1).join(" ") === baseCore));
+    const explicitSeriesNoun =
+      parenWords.length >= 2 &&
+      SERIES_NOUNS.has(parenWords[parenWords.length - 1]) &&
+      !/\b(?:edition|collector|archive|classics?|translation|translated|novel|memoir|stories)\b/i.test(
+        parenRaw,
+      );
+    if (repeatedBase || explicitSeriesNoun) {
+      return { seriesName: parenRaw, volume: null, volumeUnit: "#" };
+    }
+  }
+
+  return { seriesName: "", volume: null, volumeUnit: "#" };
+}
+
+function normalizeGenresAndSeries(
+  title: string,
+  rawGenres: readonly string[] | undefined,
+  explicitLabel?: string | null,
+): { genres: string[]; series_label: string | null } {
+  const genres: string[] = [];
+  const rawSeriesTags: string[] = [];
+  for (const entry of rawGenres ?? []) {
+    const text = String(entry ?? "").trim();
+    if (!text) continue;
+    if (SERIES_TAG_PREFIX.test(text)) {
+      rawSeriesTags.push(text);
+      continue;
+    }
+    if (NYT_TAG_PREFIX.test(text)) {
+      continue;
+    }
+    genres.push(text);
+  }
+
+  const trimmedExplicit = typeof explicitLabel === "string" ? explicitLabel.trim() : "";
+  if (trimmedExplicit) {
+    return { genres, series_label: trimmedExplicit };
+  }
+
+  const titleInfo = parseTitleSeriesInfo(title);
+  let tagSeriesName = "";
+  let tagVolume: string | null = null;
+  for (const rawTag of rawSeriesTags) {
+    const body = rawTag.replace(SERIES_TAG_PREFIX, "").trim();
+    const tagInfo = parseTitleSeriesInfo(body);
+    if (tagInfo.volume && (tagInfo.seriesName || body)) {
+      tagSeriesName = formatSeriesLabelText(tagInfo.seriesName || body.replace(/(?:[,;:\-–—]|\s)+(?:#\s*\d+|(?:book|vol(?:ume)?\.?)\s+#?\s*\S+)\s*$/i, ""));
+      tagVolume = tagInfo.volume;
+      break;
+    }
+    const formatted = formatSeriesLabelText(body);
+    if (formatted) {
+      tagSeriesName = formatted;
+      break;
+    }
+  }
+
+  const seriesDisplay = formatSeriesLabelText(titleInfo.seriesName) || tagSeriesName;
+  const volume = titleInfo.volume ?? tagVolume;
+  if (seriesDisplay && volume) {
+    return { genres, series_label: `${seriesDisplay} #${volume}` };
+  }
+  if (volume) {
+    const prefix = titleInfo.volumeUnit === "vol" ? "Vol." : "Book";
+    return { genres, series_label: `${prefix} ${volume}` };
+  }
+  if (seriesDisplay) {
+    return { genres, series_label: seriesDisplay };
+  }
+  return { genres, series_label: null };
+}
 
 const publicUrl = (value: string) => {
   try {
@@ -51,6 +356,11 @@ const publicUrl = (value: string) => {
 };
 
 export function toPageBook(book: Recommendation): PageBook {
+  const { genres, series_label } = normalizeGenresAndSeries(
+    book.title,
+    book.genres,
+    book.series_label,
+  );
   return {
     id: book.id,
     recommendation_run_id: book.recommendation_run_id ?? "",
@@ -64,7 +374,8 @@ export function toPageBook(book: Recommendation): PageBook {
     quality_status: book.quality_status ?? null,
     published_on: book.release_date,
     published_kind: book.date_kind,
-    genres: book.genres,
+    genres,
+    series_label,
     score: book.score,
     metadata_confidence: book.metadata_confidence ?? null,
     synopsis: book.description,

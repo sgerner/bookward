@@ -102,6 +102,9 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 	`,
 };
 
+const NON_DEFAULT_SKELETON_THEME_RE =
+	/^@skeletonlabs\/skeleton\/themes\/(?!cerberus(?:$|\?))[a-z0-9-]+$/;
+
 export async function compileSvelteClientBundle(options: {
 	entryFile: string;
 	files: VirtualFiles;
@@ -139,7 +142,10 @@ export async function compileSvelteClientBundle(options: {
 			if (source.endsWith('.svg')) {
 				return '\0shim:svg';
 			}
-			if (source.endsWith('.css?raw')) {
+			if (
+				source.endsWith('.css?raw') ||
+				(NON_DEFAULT_SKELETON_THEME_RE.test(source) && !importer?.endsWith('.css'))
+			) {
 				return '\0shim:css-raw';
 			}
 			if (virtualMap.has(source)) {
@@ -294,7 +300,10 @@ export class CdpBrowserSession {
 		});
 	}
 
-	static async launch(viewport = { width: 1280, height: 900 }): Promise<CdpBrowserSession> {
+	static async launch(
+		viewport = { width: 1280, height: 900 },
+		options: { forceReducedMotion?: boolean } = {},
+	): Promise<CdpBrowserSession> {
 		const chromeBin = resolveChromeBinary();
 		const { proc, close } = spawnIsolatedChrome({
 			binary: chromeBin,
@@ -302,7 +311,7 @@ export class CdpBrowserSession {
 			args: [
 				'--headless',
 				'--disable-background-networking',
-				'--force-prefers-reduced-motion',
+				...(options.forceReducedMotion === false ? [] : ['--force-prefers-reduced-motion']),
 				'--remote-debugging-pipe',
 				'about:blank',
 			],
