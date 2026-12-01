@@ -67,6 +67,13 @@ POOL_FIELDS = (
     "date_kind", "propensity", "first_publication_year", "publication_work_id", "publication_era",
     "fatigue_penalty",
 )
+STAGE_DELTA_FIELDS = (
+    "id", "score", "explanation", "fatigue_penalty", "propensity",
+)
+_STAGE_DELTA_MUTABLE_FIELDS = (
+    "score", "explanation", "fatigue_penalty", "propensity",
+)
+_STAGE_DELTA_KEY_SET = frozenset(STAGE_DELTA_FIELDS)
 PROFILE_FIELDS = (
     "id", "candidate_id", "event_type", "value", "occurred_at", "title",
     "author", "genres", "description", "release_date", "date_kind",
@@ -117,7 +124,135 @@ def _incomplete(reason: str) -> dict[str, Any]:
     }
 
 
-def _json_value(value: Any, *, depth: int = 0) -> Any:
+class _RawJsonState:
+    __slots__ = ("dirty", "root", "raw_json")
+
+    def __init__(self) -> None:
+        self.dirty = False
+        self.root: Any = None
+        self.raw_json: bytes | None = None
+
+
+class _TrackedDict(dict[str, Any]):
+    __slots__ = ("_state",)
+
+    def __init__(self, *args: Any, state: _RawJsonState, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._state = state
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self._state.dirty = True
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key: str) -> None:
+        self._state.dirty = True
+        super().__delitem__(key)
+
+    def pop(self, *args: Any) -> Any:
+        self._state.dirty = True
+        return super().pop(*args)
+
+    def popitem(self) -> tuple[str, Any]:
+        self._state.dirty = True
+        return super().popitem()
+
+    def clear(self) -> None:
+        self._state.dirty = True
+        super().clear()
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        self._state.dirty = True
+        super().update(*args, **kwargs)
+
+    def setdefault(self, *args: Any) -> Any:
+        self._state.dirty = True
+        return super().setdefault(*args)
+
+    def __ior__(self, other: Any) -> "_TrackedDict":
+        self._state.dirty = True
+        return super().__ior__(other)  # type: ignore[return-value]
+
+
+class _TrackedList(list[Any]):
+    __slots__ = ("_state",)
+
+    def __init__(self, iterable: Iterable[Any] = (), *, state: _RawJsonState) -> None:
+        super().__init__(iterable)
+        self._state = state
+
+    def __setitem__(self, index: Any, value: Any) -> None:
+        self._state.dirty = True
+        super().__setitem__(index, value)
+
+    def __delitem__(self, index: Any) -> None:
+        self._state.dirty = True
+        super().__delitem__(index)
+
+    def append(self, value: Any) -> None:
+        self._state.dirty = True
+        super().append(value)
+
+    def extend(self, values: Iterable[Any]) -> None:
+        self._state.dirty = True
+        super().extend(values)
+
+    def insert(self, index: int, value: Any) -> None:
+        self._state.dirty = True
+        super().insert(index, value)
+
+    def pop(self, *args: Any) -> Any:
+        self._state.dirty = True
+        return super().pop(*args)
+
+    def remove(self, value: Any) -> None:
+        self._state.dirty = True
+        super().remove(value)
+
+    def clear(self) -> None:
+        self._state.dirty = True
+        super().clear()
+
+    def sort(self, *args: Any, **kwargs: Any) -> None:
+        self._state.dirty = True
+        super().sort(*args, **kwargs)
+
+    def reverse(self) -> None:
+        self._state.dirty = True
+        super().reverse()
+
+    def __iadd__(self, values: Iterable[Any]) -> "_TrackedList":
+        self._state.dirty = True
+        return super().__iadd__(values)
+
+    def __imul__(self, count: Any) -> "_TrackedList":
+        self._state.dirty = True
+        return super().__imul__(count)
+
+
+def _wrap_tracked(value: Any, state: _RawJsonState) -> Any:
+    if isinstance(value, _TrackedDict) and value._state is state:
+        return value
+    if isinstance(value, _TrackedList) and value._state is state:
+        return value
+    if isinstance(value, dict):
+        return _TrackedDict(
+            ((k, _wrap_tracked(v, state)) for k, v in value.items()),
+            state=state,
+        )
+    if isinstance(value, list):
+        return _TrackedList(
+            (_wrap_tracked(item, state) for item in value),
+            state=state,
+        )
+    return value
+
+
+def _json_value(
+    value: Any,
+    *,
+    depth: int = 0,
+    state: _RawJsonState | None = None,
+) -> Any:
     if depth > MAX_JSON_DEPTH:
         raise _EvidenceLimitError("json_depth_exceeded")
     if isinstance(value, np.generic):
@@ -133,28 +268,115 @@ def _json_value(value: Any, *, depth: int = 0) -> Any:
     if isinstance(value, (list, tuple)):
         if len(value) > 1_000:
             raise _EvidenceLimitError("field_item_limit_exceeded")
-        return [_json_value(item, depth=depth + 1) for item in value]
+        items_gen = (_json_value(item, depth=depth + 1, state=state) for item in value)
+        return _TrackedList(items_gen, state=state) if state is not None else list(items_gen)
     if isinstance(value, Mapping):
         if len(value) > 128:
             raise _EvidenceLimitError("field_item_limit_exceeded")
-        output: dict[str, Any] = {}
+        pairs: list[tuple[str, Any]] = []
         for key, item in value.items():
             if not isinstance(key, str) or len(key) > 128:
                 raise _EvidenceLimitError("invalid_json_key")
-            output[key] = _json_value(item, depth=depth + 1)
-        return output
+            pairs.append((key, _json_value(item, depth=depth + 1, state=state)))
+        return _TrackedDict(pairs, state=state) if state is not None else dict(pairs)
     raise _EvidenceLimitError("unsupported_json_value")
 
 
-def _snapshot(item: Mapping[str, Any], fields: Iterable[str]) -> dict[str, Any]:
+def _snapshot(
+    item: Mapping[str, Any],
+    fields: Iterable[str],
+    *,
+    state: _RawJsonState | None = None,
+) -> dict[str, Any]:
     if not isinstance(item, Mapping):
         raise _EvidenceLimitError("invalid_record")
-    result = {
-        key: _json_value(item[key])
+    pairs = (
+        (key, _json_value(item[key], state=state))
         for key in fields
         if key in item
+    )
+    return _TrackedDict(pairs, state=state) if state is not None else dict(pairs)
+
+
+def _stage_delta_snapshot(
+    item: Mapping[str, Any],
+    base_by_id: Mapping[int, Mapping[str, Any]],
+    *,
+    state: _RawJsonState | None = None,
+) -> dict[str, Any]:
+    if not isinstance(item, Mapping):
+        raise _EvidenceLimitError("invalid_record")
+    cid = _candidate_id(item)
+    if cid is None or cid not in base_by_id:
+        return _snapshot(item, POOL_FIELDS, state=state)
+    base_snap = base_by_id[cid]
+    pairs: list[tuple[str, Any]] = [("id", _json_value(item["id"], state=state))]
+    for key in _STAGE_DELTA_MUTABLE_FIELDS:
+        if key in item:
+            val = _json_value(item[key], state=state)
+            if (
+                key not in base_snap
+                or type(val) is not type(base_snap[key])
+                or val != base_snap[key]
+            ):
+                pairs.append((key, val))
+        elif key in base_snap and base_snap[key] is not None:
+            pairs.append((key, None))
+    return _TrackedDict(pairs, state=state) if state is not None else dict(pairs)
+
+
+def _resolve_stage_pool(
+    base_pool: Sequence[Mapping[str, Any]],
+    stage_pool: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    base_by_id: dict[int, Mapping[str, Any]] = {}
+    for item in base_pool:
+        if isinstance(item, Mapping):
+            cid = _candidate_id(item)
+            if cid is not None:
+                base_by_id[cid] = item
+    resolved: list[dict[str, Any]] = []
+    for stage_item in stage_pool:
+        if not isinstance(stage_item, Mapping):
+            continue
+        cid = _candidate_id(stage_item)
+        base_item = base_by_id.get(cid) if cid is not None else None
+        if base_item is not None and set(stage_item).issubset(_STAGE_DELTA_KEY_SET):
+            merged = dict(base_item)
+            if isinstance(merged.get("explanation"), list):
+                merged["explanation"] = list(merged["explanation"])
+            for key, value in stage_item.items():
+                if key in {"fatigue_penalty", "propensity"} and value is None:
+                    merged.pop(key, None)
+                elif isinstance(value, list):
+                    merged[key] = list(value)
+                else:
+                    merged[key] = value
+            resolved.append(merged)
+        else:
+            resolved.append(dict(stage_item))
+    return resolved
+
+
+def _resolve_pools(pools: Mapping[str, Any]) -> dict[str, Any]:
+    base_raw = pools.get("base")
+    base_list = [dict(item) for item in base_raw if isinstance(item, Mapping)] if isinstance(base_raw, Sequence) else []
+    personalized_raw = pools.get("personalized")
+    final_raw = pools.get("final")
+    return {
+        **pools,
+        "base": base_list,
+        "personalized": (
+            _resolve_stage_pool(base_list, personalized_raw)
+            if isinstance(personalized_raw, Sequence)
+            else []
+        ),
+        "final": (
+            _resolve_stage_pool(base_list, final_raw)
+            if isinstance(final_raw, Sequence)
+            else []
+        ),
     }
-    return result
 
 
 def _bounded_materialize(values: Iterable[Any], *, limit: int, reason: str) -> list[Any]:
@@ -174,6 +396,22 @@ def _canonical_json(value: Any) -> bytes:
         ).encode("utf-8")
     except (TypeError, ValueError, UnicodeError) as exc:
         raise _EvidenceLimitError("serialization_failed") from exc
+
+
+@lru_cache(maxsize=64)
+def _vector_spec_bytes(backend: str, model: str, dimensions: int) -> bytes:
+    return json.dumps(
+        {
+            "backend": backend,
+            "model": model,
+            "dimensions": dimensions,
+            "encoding": "float32-le",
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 def _safe_identifier(value: Any, *, fallback: str = "unknown") -> str:
@@ -973,7 +1211,14 @@ def _embedding_hashes(connection, backend: str, model: str, candidate_ids: list[
     return result
 
 
-def _base_score_provenance(connection, base_items, actual_document_hashes):
+def _base_score_provenance(
+    connection,
+    base_items,
+    actual_document_hashes,
+    *,
+    identity_hashes: Mapping[int, str] | None = None,
+    state: _RawJsonState | None = None,
+):
     """Verify each served materialized score against its immutable job link."""
 
     by_id: dict[int, Mapping[str, Any]] = {}
@@ -1010,7 +1255,7 @@ def _base_score_provenance(connection, base_items, actual_document_hashes):
                     batch_rows[(batch_id, int(row["candidate_id"]))] = dict(row)
     except Exception:
         LOGGER.warning("Base-score lineage lookup failed; retaining unknown provenance")
-        return {
+        fallback = {
             "kind": "stored_candidate_score",
             "derivation_status": "unknown",
             "detail": "Scoring batch lineage could not be read for this serving request.",
@@ -1020,22 +1265,24 @@ def _base_score_provenance(connection, base_items, actual_document_hashes):
             "stale_input_candidate_count": 0,
             "candidates": [],
         }
+        return _wrap_tracked(fallback, state) if state is not None else fallback
 
-    candidates = []
+    candidates: list[dict[str, Any]] = []
     replayable_count = 0
     unlinked_count = 0
     stale_count = 0
     attempted_count = 0
     for candidate_id, item in sorted(by_id.items()):
         batch_id = item.get("score_batch_id")
-        record: dict[str, Any] = {
-            "candidate_id": candidate_id,
-            "score_batch_id": batch_id if isinstance(batch_id, str) and batch_id else "",
-            "status": "unlinked",
-            "score_matches_batch": False,
-            "identity_matches_batch": False,
-            "input_freshness": "unknown",
-        }
+        record_pairs: list[tuple[str, Any]] = [
+            ("candidate_id", candidate_id),
+            ("score_batch_id", batch_id if isinstance(batch_id, str) and batch_id else ""),
+            ("status", "unlinked"),
+            ("score_matches_batch", False),
+            ("identity_matches_batch", False),
+            ("input_freshness", "unknown"),
+        ]
+        record = _TrackedDict(record_pairs, state=state) if state is not None else dict(record_pairs)
         if not isinstance(batch_id, str) or not batch_id:
             unlinked_count += 1
             candidates.append(record)
@@ -1043,36 +1290,45 @@ def _base_score_provenance(connection, base_items, actual_document_hashes):
         attempted_count += 1
         status = batch_status.get(batch_id)
         if status is None:
-            record["status"] = "batch_missing"
+            dict.__setitem__(record, "status", "batch_missing")
             candidates.append(record)
             continue
         if status != "complete":
-            record["status"] = "batch_incomplete"
+            dict.__setitem__(record, "status", "batch_incomplete")
             candidates.append(record)
             continue
         link = batch_rows.get((batch_id, candidate_id))
         if link is None:
-            record["status"] = "output_link_missing"
+            dict.__setitem__(record, "status", "output_link_missing")
             candidates.append(record)
             continue
         try:
             score_matches = float(item.get("score")) == float(link["score"])
         except (TypeError, ValueError, OverflowError):
             score_matches = False
-        identity_matches = _identity_hash(item.get("title"), item.get("author")) == str(
-            link["identity_hash"] or ""
+        candidate_identity_hash = (
+            identity_hashes.get(candidate_id)
+            if isinstance(identity_hashes, Mapping)
+            else None
         )
-        record["score_matches_batch"] = score_matches
-        record["identity_matches_batch"] = identity_matches
+        if not candidate_identity_hash:
+            candidate_identity_hash = _identity_hash(item.get("title"), item.get("author"))
+        identity_matches = candidate_identity_hash == str(link["identity_hash"] or "")
+        dict.__setitem__(record, "score_matches_batch", score_matches)
+        dict.__setitem__(record, "identity_matches_batch", identity_matches)
         if not score_matches or not identity_matches:
-            record["status"] = "current_output_mismatch"
+            dict.__setitem__(record, "status", "current_output_mismatch")
             candidates.append(record)
             continue
         replayable_count += 1
         current_hash = actual_document_hashes.get(candidate_id, "")
         matches_input = bool(current_hash) and current_hash == str(link["input_content_hash"] or "")
-        record["input_freshness"] = "matches_batch_input" if matches_input else "stale_batch_input"
-        record["status"] = "replayable"
+        dict.__setitem__(
+            record,
+            "input_freshness",
+            "matches_batch_input" if matches_input else "stale_batch_input",
+        )
+        dict.__setitem__(record, "status", "replayable")
         if not matches_input:
             stale_count += 1
         candidates.append(record)
@@ -1085,19 +1341,24 @@ def _base_score_provenance(connection, base_items, actual_document_hashes):
         derivation_status = "incomplete"
     else:
         derivation_status = "unknown"
-    return {
-        "kind": "stored_candidate_score",
-        "derivation_status": derivation_status,
-        "detail": (
+    provenance_pairs = [
+        ("kind", "stored_candidate_score"),
+        ("derivation_status", derivation_status),
+        (
+            "detail",
             "Complete scoring-job snapshots reproduce historical base scores; input_freshness "
-            "separately reports whether serving-time candidate text still matches the archived scorer input."
+            "separately reports whether serving-time candidate text still matches the archived scorer input.",
         ),
-        "candidate_count": len(by_id),
-        "replayable_candidate_count": replayable_count,
-        "unlinked_candidate_count": unlinked_count,
-        "stale_input_candidate_count": stale_count,
-        "candidates": candidates,
-    }
+        ("candidate_count", len(by_id)),
+        ("replayable_candidate_count", replayable_count),
+        ("unlinked_candidate_count", unlinked_count),
+        ("stale_input_candidate_count", stale_count),
+        (
+            "candidates",
+            _TrackedList(candidates, state=state) if state is not None else candidates,
+        ),
+    ]
+    return _TrackedDict(provenance_pairs, state=state) if state is not None else dict(provenance_pairs)
 
 
 def build_decision_evidence(
@@ -1117,6 +1378,11 @@ def build_decision_evidence(
     llm_rerank_output: Mapping[str, Any] | None = None,
     llm_rerank_adjustments: Sequence[Mapping[str, Any]] | None = None,
     llm_rerank_rankings: Sequence[Mapping[str, Any]] | None = None,
+    document_hashes: Mapping[int, str] | None = None,
+    embedding_backend: str | None = None,
+    embedding_model: str | None = None,
+    embedding_rows: Mapping[int, tuple[str, int]] | None = None,
+    queried_embedding_ids: set[int] | frozenset[int] | None = None,
 ) -> dict[str, Any]:
     """Capture bounded exact serving inputs and actual vector artifacts.
 
@@ -1145,19 +1411,63 @@ def build_decision_evidence(
             interaction_events, limit=MAX_PROFILE_ITEMS, reason="profile_limit_exceeded"
         )
 
-        pools = {
-            "base": [_snapshot(item, POOL_FIELDS) for item in base_items],
-            "personalized": [_snapshot(item, POOL_FIELDS) for item in personalized_items],
-            "final": [_snapshot(item, POOL_FIELDS) for item in final_items],
+        raw_state = _RawJsonState()
+        base_snapshots = _TrackedList(
+            (_snapshot(item, POOL_FIELDS, state=raw_state) for item in base_items),
+            state=raw_state,
+        )
+        base_by_id = {
+            cid: snap
+            for snap in base_snapshots
+            if (cid := _candidate_id(snap)) is not None
         }
-        profile = [_snapshot(item, PROFILE_FIELDS) for item in profile_items]
+        pools = _TrackedDict(
+            [
+                ("base", base_snapshots),
+                (
+                    "personalized",
+                    _TrackedList(
+                        (
+                            _stage_delta_snapshot(item, base_by_id, state=raw_state)
+                            for item in personalized_items
+                        ),
+                        state=raw_state,
+                    ),
+                ),
+                (
+                    "final",
+                    _TrackedList(
+                        (
+                            _stage_delta_snapshot(item, base_by_id, state=raw_state)
+                            for item in final_items
+                        ),
+                        state=raw_state,
+                    ),
+                ),
+            ],
+            state=raw_state,
+        )
+        profile = _TrackedList(
+            (_snapshot(item, PROFILE_FIELDS, state=raw_state) for item in profile_items),
+            state=raw_state,
+        )
         candidate_by_id: dict[int, Mapping[str, Any]] = {}
         pool_ids: set[int] = set()
         identity_records: dict[int, tuple[str, str]] = {}
-        for items in (base_items, personalized_items, final_items):
+        for item in base_items:
+            candidate_id = _candidate_id(item)
+            if candidate_id is None:
+                continue
+            pool_ids.add(candidate_id)
+            candidate_by_id.setdefault(candidate_id, item)
+            identity_records.setdefault(
+                candidate_id,
+                (str(item.get("title") or ""), str(item.get("author") or "")),
+            )
+        for items in (personalized_items, final_items):
             for item in items:
                 candidate_id = _candidate_id(item)
-                if candidate_id is None:
+                if candidate_id is None or candidate_id in pool_ids:
                     continue
                 pool_ids.add(candidate_id)
                 candidate_by_id.setdefault(candidate_id, item)
@@ -1177,11 +1487,30 @@ def build_decision_evidence(
                 (str(item.get("title") or ""), str(item.get("author") or "")),
             )
 
+        identity_hashes: dict[int, str] = {
+            candidate_id: _identity_hash(title, author)
+            for candidate_id, (title, author) in sorted(identity_records.items())
+        }
+
+        precomputed_doc_hashes = (
+            document_hashes
+            if isinstance(document_hashes, Mapping)
+            else getattr(cached_vectors, "document_hashes", None)
+        )
         # The embedding document is recomputed from the same captured fields
-        # supplied to the cache loader. Keep that actual text hash even if a
-        # concurrent cache refresh has since replaced the mutable row.
+        # supplied to the cache loader when precomputed hashes are absent. Keep
+        # that actual text hash even if a concurrent cache refresh has since
+        # replaced the mutable row.
         actual_document_hashes: dict[int, str] = {}
         for candidate_id, item in candidate_by_id.items():
+            precomputed_hash = (
+                precomputed_doc_hashes.get(candidate_id)
+                if isinstance(precomputed_doc_hashes, Mapping)
+                else None
+            )
+            if isinstance(precomputed_hash, str) and precomputed_hash:
+                actual_document_hashes[candidate_id] = precomputed_hash
+                continue
             try:
                 actual_document_hashes[candidate_id] = content_hash(document(dict(item)))
             except Exception as exc:
@@ -1200,9 +1529,62 @@ def build_decision_evidence(
         if len(vector_ids) > MAX_VECTOR_COUNT:
             raise _EvidenceLimitError("vector_count_exceeded")
 
-        backend, model = _embedding_configuration(connection)
-        embedding_rows = _embedding_hashes(connection, backend, model, vector_ids)
-        vector_descriptors: list[dict[str, Any]] = []
+        raw_backend = (
+            embedding_backend
+            if embedding_backend is not None
+            else getattr(cached_vectors, "embedding_backend", None)
+        )
+        raw_model = (
+            embedding_model
+            if embedding_model is not None
+            else getattr(cached_vectors, "embedding_model", None)
+        )
+        raw_embedding_rows = (
+            embedding_rows
+            if isinstance(embedding_rows, Mapping)
+            else getattr(cached_vectors, "embedding_rows", None)
+        )
+        raw_queried_ids = (
+            queried_embedding_ids
+            if isinstance(queried_embedding_ids, (set, frozenset))
+            else getattr(cached_vectors, "queried_ids", None)
+        )
+        if isinstance(raw_backend, str) and isinstance(raw_model, str):
+            safe_backend = _safe_identifier(raw_backend)
+            safe_model = _safe_identifier(raw_model)
+            if safe_backend == raw_backend and safe_model == raw_model:
+                backend, model = safe_backend, safe_model
+                can_reuse_embedding_rows = isinstance(raw_embedding_rows, Mapping)
+            else:
+                backend, model = _embedding_configuration(connection)
+                can_reuse_embedding_rows = False
+        else:
+            backend, model = _embedding_configuration(connection)
+            can_reuse_embedding_rows = False
+
+        if can_reuse_embedding_rows and isinstance(raw_embedding_rows, Mapping):
+            if isinstance(raw_queried_ids, (set, frozenset)):
+                missing_vector_ids = [
+                    cid for cid in vector_ids if cid not in raw_queried_ids
+                ]
+            else:
+                missing_vector_ids = [
+                    cid for cid in vector_ids if cid not in raw_embedding_rows
+                ]
+            if missing_vector_ids:
+                resolved_embedding_rows: Mapping[int, tuple[str, int]] = {
+                    **raw_embedding_rows,
+                    **_embedding_hashes(connection, backend, model, missing_vector_ids),
+                }
+            else:
+                resolved_embedding_rows = raw_embedding_rows
+        else:
+            resolved_embedding_rows = _embedding_hashes(
+                connection, backend, model, vector_ids
+            )
+
+        vector_descriptors_list: list[_TrackedDict] = []
+        vector_manifest_list: list[_TrackedDict] = []
         vector_bytes_total = 0
         for candidate_id in vector_ids:
             try:
@@ -1220,45 +1602,87 @@ def build_decision_evidence(
             vector_bytes_total += len(raw_vector)
             if vector_bytes_total > MAX_VECTOR_BYTES:
                 raise _EvidenceLimitError("vector_bytes_exceeded")
-            source_hash, stored_dimensions = embedding_rows.get(candidate_id, ("", 0))
-            descriptor = {
-                "entity_type": "candidate" if candidate_id in pool_ids else "interaction",
-                "entity_id": candidate_id,
-                "backend": backend,
-                "model": model,
-                "dimensions": int(vector.size),
-                "encoding": "float32-le",
-                "source_content_hash": actual_document_hashes.get(candidate_id, ""),
-                "stored_cache_content_hash": source_hash,
-                "source_hash_status": (
-                    "cache_match" if source_hash and source_hash == actual_document_hashes.get(candidate_id)
-                    else "cache_mismatch" if source_hash
-                    else "cache_row_missing"
-                ),
-                "stored_cache_dimensions": stored_dimensions,
-                "dimension_status": (
-                    "cache_match" if stored_dimensions == int(vector.size)
-                    else "cache_mismatch" if stored_dimensions
-                    else "cache_row_missing"
-                ),
-                "vector_bytes": raw_vector,
-            }
-            vector_descriptors.append(descriptor)
+            dimensions = int(vector.size)
+            entity_type = "candidate" if candidate_id in pool_ids else "interaction"
+            source_content_hash = actual_document_hashes.get(candidate_id, "")
+            source_hash, stored_dimensions = resolved_embedding_rows.get(
+                candidate_id, ("", 0)
+            )
+            spec = _vector_spec_bytes(backend, model, dimensions)
+            artifact_hash = hashlib.sha256(spec + b"\0" + raw_vector).hexdigest()
+            vector_sha256 = hashlib.sha256(raw_vector).hexdigest()
+            vector_manifest_list.append(
+                _TrackedDict(
+                    [
+                        ("entity_type", entity_type),
+                        ("entity_id", candidate_id),
+                        ("backend", backend),
+                        ("model", model),
+                        ("dimensions", dimensions),
+                        ("encoding", "float32-le"),
+                        ("source_content_hash", source_content_hash),
+                        ("artifact_hash", artifact_hash),
+                        ("vector_sha256", vector_sha256),
+                    ],
+                    state=raw_state,
+                )
+            )
+            vector_descriptors_list.append(
+                _TrackedDict(
+                    [
+                        ("entity_type", entity_type),
+                        ("entity_id", candidate_id),
+                        ("backend", backend),
+                        ("model", model),
+                        ("dimensions", dimensions),
+                        ("encoding", "float32-le"),
+                        ("source_content_hash", source_content_hash),
+                        ("stored_cache_content_hash", source_hash),
+                        (
+                            "source_hash_status",
+                            "cache_match"
+                            if source_hash and source_hash == source_content_hash
+                            else "cache_mismatch"
+                            if source_hash
+                            else "cache_row_missing",
+                        ),
+                        ("stored_cache_dimensions", stored_dimensions),
+                        (
+                            "dimension_status",
+                            "cache_match"
+                            if stored_dimensions == dimensions
+                            else "cache_mismatch"
+                            if stored_dimensions
+                            else "cache_row_missing",
+                        ),
+                        ("artifact_hash", artifact_hash),
+                        ("vector_sha256", vector_sha256),
+                        ("vector_bytes", raw_vector),
+                    ],
+                    state=raw_state,
+                )
+            )
 
-        safe_context = _safe_context(request_context)
-        fatigue_stage = _normalize_fatigue_stage(
-            impression_fatigue_settings,
-            visible_day_counts,
-            ranking_metadata,
-            pool_ids,
+        safe_context = _wrap_tracked(_safe_context(request_context), raw_state)
+        fatigue_stage = _wrap_tracked(
+            _normalize_fatigue_stage(
+                impression_fatigue_settings,
+                visible_day_counts,
+                ranking_metadata,
+                pool_ids,
+            ),
+            raw_state,
         )
-        llm_stage = _normalize_llm_rerank_stage(
-            llm_rerank_settings,
-            llm_rerank_output,
-            llm_rerank_adjustments,
-            llm_rerank_rankings,
-            ranking_metadata,
-            pool_ids,
+        llm_stage = _wrap_tracked(
+            _normalize_llm_rerank_stage(
+                llm_rerank_settings,
+                llm_rerank_output,
+                llm_rerank_adjustments,
+                llm_rerank_rankings,
+                ranking_metadata,
+                pool_ids,
+            ),
+            raw_state,
         )
         lineage = _runtime_source_lineage()
         requested_build_id = safe_context.get("build_id")
@@ -1270,12 +1694,8 @@ def build_decision_evidence(
             if environment_build_id != "unknown"
             else lineage["runtime_code_id"]
         )
-        evidence: dict[str, Any] = {
-            "schema_version": EVIDENCE_SCHEMA_VERSION,
-            "capture_status": "complete",
-            "captured_at": _utc_now(),
-            "request_context": safe_context,
-            "policy": {
+        policy_block = _wrap_tracked(
+            {
                 "name": POLICY,
                 "version": POLICY_VERSION,
                 "build_id": build_id,
@@ -1295,37 +1715,63 @@ def build_decision_evidence(
                     discovery_slate_metadata, SLATE_DIAGNOSTIC_FIELDS
                 ),
             },
-            "stage_inputs": {
-                "impression_fatigue": fatigue_stage,
-                "llm_rerank": llm_stage,
-            },
-            "base_score_provenance": _base_score_provenance(
-                connection, base_items, actual_document_hashes
-            ),
-            "pools": pools,
-            "interaction_profile": profile,
-            "vectors": [],
-        }
-        # The extra manifest is small; vector bytes are stored separately and
-        # deduplicated by content hash when the run transaction is committed.
-        evidence["vectors"] = [
-            {key: value for key, value in item.items() if key != "vector_bytes"}
-            for item in vector_descriptors
-        ]
+            raw_state,
+        )
+        stage_inputs_block = _TrackedDict(
+            [
+                ("impression_fatigue", fatigue_stage),
+                ("llm_rerank", llm_stage),
+            ],
+            state=raw_state,
+        )
+        provenance_block = _base_score_provenance(
+            connection,
+            base_items,
+            actual_document_hashes,
+            identity_hashes=identity_hashes,
+            state=raw_state,
+        )
+        vector_manifest = _TrackedList(vector_manifest_list, state=raw_state)
+        vector_descriptors = _TrackedList(vector_descriptors_list, state=raw_state)
+        evidence = _TrackedDict(
+            [
+                ("schema_version", EVIDENCE_SCHEMA_VERSION),
+                ("capture_status", "complete"),
+                ("captured_at", _utc_now()),
+                ("request_context", safe_context),
+                ("policy", policy_block),
+                ("stage_inputs", stage_inputs_block),
+                ("base_score_provenance", provenance_block),
+                ("pools", pools),
+                ("interaction_profile", profile),
+                ("vectors", vector_manifest),
+            ],
+            state=raw_state,
+        )
         encoded = _canonical_json(evidence)
         if len(encoded) + vector_bytes_total > MAX_EVIDENCE_JSON_BYTES + MAX_VECTOR_BYTES:
             raise _EvidenceLimitError("evidence_size_exceeded")
         if len(encoded) > MAX_EVIDENCE_JSON_BYTES:
             raise _EvidenceLimitError("evidence_json_bytes_exceeded")
 
-        evidence["_vector_artifacts"] = vector_descriptors
-        evidence["_candidate_identities"] = [
-            {
-                "candidate_id": candidate_id,
-                "identity_hash": _identity_hash(title, author),
-            }
-            for candidate_id, (title, author) in sorted(identity_records.items())
-        ]
+        dict.__setitem__(evidence, "_raw_json", encoded)
+        dict.__setitem__(evidence, "_vector_artifacts", vector_descriptors)
+        dict.__setitem__(
+            evidence,
+            "_candidate_identities",
+            [
+                {
+                    "candidate_id": candidate_id,
+                    "identity_hash": digest,
+                }
+                for candidate_id, digest in identity_hashes.items()
+            ],
+        )
+        dict.__setitem__(evidence, "_identity_hashes", identity_hashes)
+        dict.__setitem__(evidence, "_raw_json_state", raw_state)
+        raw_state.root = evidence
+        raw_state.raw_json = encoded
+        raw_state.dirty = False
         return evidence
     except _EvidenceLimitError as exc:
         return _incomplete(exc.reason)
@@ -1361,6 +1807,7 @@ def archive_served_exposures(
     run_id: str,
     recommendations: Iterable[Mapping[str, Any]],
     presented_at: str,
+    identity_hashes: Mapping[int, str] | None = None,
 ) -> int:
     """Copy actual returned slots into the cleanup-independent evidence tables."""
 
@@ -1381,7 +1828,17 @@ def archive_served_exposures(
             if not 0 < propensity <= 1:
                 continue
             payload, snapshot_status = _candidate_snapshot_json(item)
-            identity_hash = _identity_hash(item.get("title"), item.get("author"))
+            precomputed_identity = (
+                identity_hashes.get(candidate_id)
+                if isinstance(identity_hashes, Mapping)
+                else None
+            )
+            identity_hash = (
+                precomputed_identity
+                if isinstance(precomputed_identity, str)
+                and len(precomputed_identity) == 64
+                else _identity_hash(item.get("title"), item.get("author"))
+            )
             estimated_bytes = 160 + len(payload.encode("utf-8"))
             if not _budget_allows(
                 connection, estimated_bytes, exclude_run_ids=(run_id,)
@@ -1499,9 +1956,15 @@ def persist_run_evidence(connection, *, run_id: str, evidence: Mapping[str, Any]
         _incomplete_row(connection, run_id, "invalid_candidate_manifest", captured_at)
         return "incomplete"
 
+    raw_state = evidence.get("_raw_json_state")
+    unmodified_raw_json = (
+        isinstance(raw_state, _RawJsonState)
+        and not raw_state.dirty
+        and evidence is raw_state.root
+        and isinstance(raw_state.raw_json, bytes)
+        and evidence.get("_raw_json") is raw_state.raw_json
+    )
     vector_records: list[tuple[dict[str, Any], bytes, str]] = []
-    new_vector_bytes = 0
-    counted_new_artifacts: set[str] = set()
     manifest = []
     try:
         for artifact in artifacts:
@@ -1526,16 +1989,17 @@ def persist_run_evidence(connection, *, run_id: str, evidence: Mapping[str, Any]
             entity_id = int(artifact.get("entity_id") or 0)
             if entity_id <= 0:
                 raise _EvidenceLimitError("invalid_vector_artifact")
-            spec = _canonical_json(
-                {
-                    "backend": backend,
-                    "model": model,
-                    "dimensions": dimensions,
-                    "encoding": "float32-le",
-                }
-            )
-            artifact_hash = hashlib.sha256(spec + b"\0" + raw).hexdigest()
-            vector_sha256 = hashlib.sha256(raw).hexdigest()
+            if (
+                unmodified_raw_json
+                and isinstance(artifact.get("artifact_hash"), str)
+                and isinstance(artifact.get("vector_sha256"), str)
+            ):
+                artifact_hash = artifact["artifact_hash"]
+                vector_sha256 = artifact["vector_sha256"]
+            else:
+                spec = _vector_spec_bytes(backend, model, dimensions)
+                artifact_hash = hashlib.sha256(spec + b"\0" + raw).hexdigest()
+                vector_sha256 = hashlib.sha256(raw).hexdigest()
             descriptor = {
                 "entity_type": entity_type,
                 "entity_id": entity_id,
@@ -1547,23 +2011,18 @@ def persist_run_evidence(connection, *, run_id: str, evidence: Mapping[str, Any]
                 "artifact_hash": artifact_hash,
                 "vector_sha256": vector_sha256,
             }
-            existing = connection.execute(
-                "SELECT length(vector) bytes FROM recommendation_evidence_vectors "
-                "WHERE artifact_hash=?",
-                (artifact_hash,),
-            ).fetchone()
-            if existing is None and artifact_hash not in counted_new_artifacts:
-                new_vector_bytes += len(raw)
-                counted_new_artifacts.add(artifact_hash)
             vector_records.append((descriptor, raw, artifact_hash))
             manifest.append(descriptor)
-        payload_value = {
-            key: value
-            for key, value in evidence.items()
-            if not key.startswith("_") and key != "vectors"
-        }
-        payload_value["vectors"] = manifest
-        raw_json = _canonical_json(payload_value)
+        if unmodified_raw_json and isinstance(raw_state.raw_json, bytes):
+            raw_json = raw_state.raw_json
+        else:
+            payload_value = {
+                key: value
+                for key, value in evidence.items()
+                if not key.startswith("_") and key != "vectors"
+            }
+            payload_value["vectors"] = manifest
+            raw_json = _canonical_json(payload_value)
         if len(raw_json) > MAX_EVIDENCE_JSON_BYTES:
             raise _EvidenceLimitError("evidence_json_bytes_exceeded")
         packed_json = zlib.compress(raw_json, level=1)
@@ -1582,14 +2041,23 @@ def persist_run_evidence(connection, *, run_id: str, evidence: Mapping[str, Any]
             incoming_bytes=len(packed_json) + sum(unique_vector_bytes.values()) + reference_bytes,
             exclude_run_ids=(run_id,),
         )
-        new_vector_bytes = 0
-        for artifact_hash, byte_len in unique_vector_bytes.items():
-            existing = connection.execute(
-                "SELECT 1 FROM recommendation_evidence_vectors WHERE artifact_hash=?",
-                (artifact_hash,),
-            ).fetchone()
-            if existing is None:
-                new_vector_bytes += byte_len
+        existing_hashes: set[str] = set()
+        ordered_hashes = list(unique_vector_bytes)
+        for start in range(0, len(ordered_hashes), 400):
+            batch_hashes = ordered_hashes[start : start + 400]
+            marks = ",".join("?" for _ in batch_hashes)
+            existing_hashes.update(
+                str(row["artifact_hash"])
+                for row in connection.execute(
+                    f"SELECT artifact_hash FROM recommendation_evidence_vectors WHERE artifact_hash IN ({marks})",
+                    batch_hashes,
+                ).fetchall()
+            )
+        new_vector_bytes = sum(
+            byte_len
+            for artifact_hash, byte_len in unique_vector_bytes.items()
+            if artifact_hash not in existing_hashes
+        )
         used_bytes = _evidence_used_bytes(connection)
         if used_bytes + len(packed_json) + new_vector_bytes + reference_bytes > MAX_STORED_EVIDENCE_BYTES:
             raise _EvidenceLimitError("storage_quota_exceeded")
@@ -1746,13 +2214,10 @@ def load_decision_evidence(connection, run_id: str) -> dict[str, Any] | None:
             raise ValueError("Recommendation evidence vector artifact is missing")
         vector_bytes = bytes(linked["vector"])
         dimensions = int(linked["dimensions"])
-        spec = _canonical_json(
-            {
-                "backend": str(linked["backend"]),
-                "model": str(linked["model"]),
-                "dimensions": dimensions,
-                "encoding": str(linked["encoding"]),
-            }
+        spec = _vector_spec_bytes(
+            str(linked["backend"]),
+            str(linked["model"]),
+            dimensions,
         )
         if (
             str(linked["encoding"]) != "float32-le"
@@ -1764,6 +2229,8 @@ def load_decision_evidence(connection, run_id: str) -> dict[str, Any] | None:
         vectors.append({**descriptor, "vector_bytes": vector_bytes})
     if len(vectors) != int(row["vector_count"]):
         raise ValueError("Recommendation evidence vector count does not match")
+    if isinstance(payload.get("pools"), Mapping):
+        payload["pools"] = _resolve_pools(payload["pools"])
     payload["vectors"] = vectors
     result["decision"] = payload
     result["served_exposures"] = [
@@ -1962,8 +2429,12 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
         end = None if req_limit is None else start + max(0, int(req_limit))
         replayed_served = replayed_final[start:end]
 
-    archived_personalized = list(pools.get("personalized") or [])
-    archived_final = list(pools.get("final") or [])
+    archived_personalized = _resolve_stage_pool(
+        base_pool, list(pools.get("personalized") or [])
+    )
+    archived_final = _resolve_stage_pool(
+        base_pool, list(pools.get("final") or [])
+    )
 
     def _pool_parity(replayed_items: list[dict[str, Any]], archived_items: list[Mapping[str, Any]]):
         ids_match = [int(i["id"]) for i in replayed_items] == [

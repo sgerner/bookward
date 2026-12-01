@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import re
+import sqlite3
 import unicodedata
 from collections import defaultdict
 from collections.abc import Iterable
@@ -147,12 +148,41 @@ def load_interaction_events(
     return rows(query, values)
 
 
+class _CachedCandidateVectorMap(dict[int, np.ndarray]):
+    """Candidate vector lookup map carrying precomputed hashes and cache metadata."""
+
+    __slots__ = (
+        "embedding_backend",
+        "embedding_model",
+        "document_hashes",
+        "embedding_rows",
+        "queried_ids",
+    )
+
+    def __init__(
+        self,
+        *args: Any,
+        embedding_backend: str | None = None,
+        embedding_model: str | None = None,
+        document_hashes: dict[int, str] | None = None,
+        embedding_rows: dict[int, tuple[str, int]] | None = None,
+        queried_ids: frozenset[int] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.embedding_backend = embedding_backend
+        self.embedding_model = embedding_model
+        self.document_hashes = document_hashes if document_hashes is not None else {}
+        self.embedding_rows = embedding_rows if embedding_rows is not None else {}
+        self.queried_ids = queried_ids if queried_ids is not None else frozenset()
+
+
 def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarray]:
     """Load current-model vectors only when their content hashes still match."""
 
     item_by_id = {int(item["id"]): item for item in items if item.get("id") is not None}
     if not item_by_id:
-        return {}
+        return _CachedCandidateVectorMap()
     if connection is not None:
         configured = {
             item["key"]: item["value"]
@@ -167,30 +197,75 @@ def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarra
                 "SELECT key,value FROM settings WHERE key IN ('embedding_backend','embedding_model')"
             )
         }
-    backend = configured.get("embedding_backend", settings.embedding_backend)
-    model = configured.get("embedding_model", settings.embedding_model)
+    backend = str(configured.get("embedding_backend", settings.embedding_backend))
+    model = str(configured.get("embedding_model", settings.embedding_model))
     hashes = {item_id: content_hash(document(item)) for item_id, item in item_by_id.items()}
-    result: dict[int, np.ndarray] = {}
+    embedding_rows: dict[int, tuple[str, int]] = {}
+    result = _CachedCandidateVectorMap(
+        embedding_backend=backend,
+        embedding_model=model,
+        document_hashes=hashes,
+        embedding_rows=embedding_rows,
+        queried_ids=frozenset(item_by_id),
+    )
     item_ids = list(item_by_id)
+    has_dimensions_column = True
     for start in range(0, len(item_ids), 500):
         batch = item_ids[start : start + 500]
         placeholders = ",".join("?" for _ in batch)
-        query = (
-            "SELECT entity_id,vector,content_hash FROM embeddings "
-            "WHERE entity_type='candidate' AND backend=? AND model=? "
-            f"AND entity_id IN ({placeholders})"
-        )
         values = (backend, model, *batch)
-        cached = (
-            connection.execute(query, values).fetchall()
-            if connection is not None
-            else rows(query, values)
-        )
+        if has_dimensions_column:
+            query = (
+                "SELECT entity_id,vector,content_hash,dimensions FROM embeddings "
+                "WHERE entity_type='candidate' AND backend=? AND model=? "
+                f"AND entity_id IN ({placeholders})"
+            )
+            try:
+                cached = (
+                    connection.execute(query, values).fetchall()
+                    if connection is not None
+                    else rows(query, values)
+                )
+            except sqlite3.OperationalError as exc:
+                if "dimensions" not in str(exc).casefold():
+                    raise
+                has_dimensions_column = False
+                fallback_query = (
+                    "SELECT entity_id,vector,content_hash FROM embeddings "
+                    "WHERE entity_type='candidate' AND backend=? AND model=? "
+                    f"AND entity_id IN ({placeholders})"
+                )
+                cached = (
+                    connection.execute(fallback_query, values).fetchall()
+                    if connection is not None
+                    else rows(fallback_query, values)
+                )
+        else:
+            fallback_query = (
+                "SELECT entity_id,vector,content_hash FROM embeddings "
+                "WHERE entity_type='candidate' AND backend=? AND model=? "
+                f"AND entity_id IN ({placeholders})"
+            )
+            cached = (
+                connection.execute(fallback_query, values).fetchall()
+                if connection is not None
+                else rows(fallback_query, values)
+            )
         for item in cached:
             item_id = int(item["entity_id"])
+            raw_vector = item["vector"]
+            if has_dimensions_column:
+                stored_dims = int(item["dimensions"] or 0)
+            else:
+                stored_dims = (
+                    len(raw_vector) // 4
+                    if isinstance(raw_vector, (bytes, bytearray, memoryview))
+                    else 0
+                )
+            embedding_rows[item_id] = (str(item["content_hash"] or ""), stored_dims)
             if item["content_hash"] != hashes.get(item_id):
                 continue
-            vector = np.frombuffer(item["vector"], dtype=np.float32)
+            vector = np.frombuffer(raw_vector, dtype=np.float32)
             if vector.size and np.isfinite(vector).all() and np.linalg.norm(vector) > 0:
                 result[item_id] = vector
     return result
