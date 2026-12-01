@@ -24,7 +24,19 @@ type SourceFilters = {
 };
 
 type Overview = {
-  counts?: { reads?: number };
+  counts?: {
+    reads?: number;
+    candidates?: number;
+    sources?: number;
+    accepted_candidates?: number;
+    recommended_candidates?: number;
+    decision_candidates?: number;
+  };
+  preparation?: {
+    active?: boolean;
+    scanning?: boolean;
+    scoring?: boolean;
+  };
   recommendation_run_id?: string;
   recommendations: Array<{
     id: number;
@@ -228,6 +240,30 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   const decisionGenres = Array.isArray(overview.decision_genres)
     ? distinctGenres([{ genres: overview.decision_genres }])
     : distinctGenres(decisions);
+  const fallbackDecisionCount =
+    books.filter((book) => book.status === "saved" || book.status === "imported")
+      .length + decisions.length;
+  const candidateCount =
+    typeof overview.counts?.candidates === "number"
+      ? overview.counts.candidates
+      : books.length + decisions.length;
+  const acceptedCandidateCount =
+    typeof overview.counts?.accepted_candidates === "number"
+      ? overview.counts.accepted_candidates
+      : books.length + decisions.length;
+  const priorDecisionCount =
+    typeof overview.counts?.decision_candidates === "number"
+      ? overview.counts.decision_candidates
+      : fallbackDecisionCount;
+  const preparationScanning = Boolean(overview.preparation?.scanning);
+  const preparationScoring = Boolean(overview.preparation?.scoring);
+  const preparation = {
+    active: Boolean(
+      overview.preparation?.active || preparationScanning || preparationScoring,
+    ),
+    scanning: preparationScanning,
+    scoring: preparationScoring,
+  };
   return {
     user: locals.user,
     recommendation_run_id: runId,
@@ -239,6 +275,10 @@ export const load: PageServerLoad = async ({ url, locals }) => {
     decision_genres: decisionGenres,
     history: overview.history,
     readCount: overview.counts?.reads ?? overview.history.length,
+    candidateCount,
+    acceptedCandidateCount,
+    priorDecisionCount,
+    preparation,
     backupStatus,
     catalogQuality,
     digestReview: {
