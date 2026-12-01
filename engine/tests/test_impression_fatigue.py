@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 import sqlite3
 import sys
@@ -129,7 +129,7 @@ def test_load_unacted_visible_impression_counts_excludes_acted_and_old(tmp_path:
         counts = load_unacted_visible_impression_counts(
             con,
             window_days=21,
-            now=datetime(2026, 11, 15, tzinfo=timezone.utc),
+            now=datetime(2026, 11, 15, tzinfo=UTC),
         )
         assert counts == {10: 2}
     finally:
@@ -144,7 +144,7 @@ def test_load_unacted_visible_impression_counts_preserves_iso_offsets_and_bounds
     initialize(seed_demo=False)
 
     # Cutoff at 2026-10-30T04:00:00+00:00 (floor = 2026-10-29).
-    now = datetime(2026, 11, 20, 4, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 20, 4, 0, tzinfo=UTC)
     con = sqlite3.connect(db_path)
     con.row_factory = sqlite3.Row
     try:
@@ -209,7 +209,7 @@ def test_load_unacted_visible_impression_counts_preserves_iso_offsets_and_bounds
         assert load_unacted_visible_impression_counts(
             con,
             window_days=1,
-            now=datetime(1, 1, 2, 12, 0, tzinfo=timezone.utc),
+            now=datetime(1, 1, 2, 12, 0, tzinfo=UTC),
         ) == {20: 2, 21: 1, 22: 1, 23: 1}
     finally:
         con.close()
@@ -222,7 +222,7 @@ def test_load_unacted_visible_impression_counts_handles_feedback_timestamps_and_
     monkeypatch.setattr(settings, "db", str(db_path))
     initialize(seed_demo=False)
 
-    now = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
     con = sqlite3.connect(db_path)
     con.row_factory = sqlite3.Row
     try:
