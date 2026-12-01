@@ -1,9 +1,14 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { svelte } from "@sveltejs/vite-plugin-svelte";
+import tailwindcss from "@tailwindcss/vite";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { compile, parse } from "svelte/compiler";
 import { render } from "svelte/server";
+import { build, type Plugin, type Rollup } from "vite";
 import { LIVE_STATUS_DEBOUNCE_MS, liveStatus } from "../live-status";
+import { CdpBrowserSession, resolveChromeBinary } from "./svelte-dom-test-harness";
 import StatusRegion from "./StatusRegion.svelte";
 
 type AstNode = {
@@ -187,6 +192,55 @@ describe("StatusRegion liveStatus DOM action", () => {
     });
     vi.advanceTimersByTime(120);
     expect(node.textContent).toBe("Updated with custom debounce.");
+
+    action.destroy();
+  });
+
+  it("clears DOM textContent to empty and re-populates identical Undo announcements when contextKey changes", () => {
+    const mutations: string[] = [];
+    let currentText = "";
+    const node = {
+      get textContent() {
+        return currentText;
+      },
+      set textContent(value: string) {
+        currentText = value;
+        mutations.push(value);
+      },
+    };
+
+    const action = liveStatus(node, {
+      message: "",
+      contextKey: undefined,
+      immediate: true,
+      announceOnMount: true,
+    });
+    expect(mutations).toEqual([]);
+
+    action.update({
+      message: "Book passed. Undo pass is available.",
+      contextKey: "undo-101",
+      immediate: true,
+      announceOnMount: true,
+    });
+    expect(node.textContent).toBe("");
+    vi.advanceTimersByTime(0);
+    expect(node.textContent).toBe("Book passed. Undo pass is available.");
+
+    mutations.length = 0;
+    action.update({
+      message: "Book passed. Undo pass is available.",
+      contextKey: "undo-102",
+      immediate: true,
+      announceOnMount: true,
+    });
+    expect(node.textContent).toBe("");
+    vi.advanceTimersByTime(0);
+    expect(node.textContent).toBe("Book passed. Undo pass is available.");
+    expect(mutations).toEqual([
+      "",
+      "Book passed. Undo pass is available.",
+    ]);
 
     action.destroy();
   });
@@ -398,4 +452,626 @@ describe("+page.svelte live region and alert wiring", () => {
     );
     expect(rawStatusElements).toHaveLength(0);
   });
+
+  it("wires Undo StatusRegion with formatUndoBannerStatus and contextKey alongside focus handoff markers", () => {
+    const { source, fragment } = readPageAst();
+    const undoStatusRegions = collectNodes(
+      fragment,
+      (node) =>
+        node.type === "Component" &&
+        node.name === "StatusRegion" &&
+        getAttrRaw(source, node, "message").includes("formatUndoBannerStatus(undoBanner)"),
+    );
+    expect(undoStatusRegions).toHaveLength(1);
+    expect(getAttrRaw(source, undoStatusRegions[0].node, "contextKey")).toContain(
+      "undoBanner?.key",
+    );
+    expect(
+      undoStatusRegions[0].ancestors.some((ancestor) => ancestor.type === "IfBlock"),
+    ).toBe(false);
+
+    const viewHeadings = collectNodes(
+      fragment,
+      (node) =>
+        node.type === "RegularElement" &&
+        node.name === "h1" &&
+        Boolean(getAttrRaw(source, node, "data-view-heading")),
+    );
+    expect(viewHeadings.length).toBeGreaterThanOrEqual(3);
+    for (const { node } of viewHeadings) {
+      expect(getAttrRaw(source, node, "tabindex")).toContain("-1");
+    }
+
+    const bookCards = collectNodes(
+      fragment,
+      (node) =>
+        node.type === "RegularElement" &&
+        node.name === "article" &&
+        Boolean(getAttrRaw(source, node, "data-book-card")),
+    );
+    expect(bookCards).toHaveLength(1);
+
+    const cardActionButtons = collectNodes(
+      bookCards[0].node,
+      (node) =>
+        node.type === "RegularElement" &&
+        node.name === "button" &&
+        Boolean(getAttrRaw(source, node, "data-card-action")),
+    );
+    expect(cardActionButtons.length).toBeGreaterThanOrEqual(9);
+
+    const markReadDialogs = collectNodes(
+      fragment,
+      (node) =>
+        node.type === "Component" &&
+        node.name === "ModalDialog" &&
+        getAttrRaw(source, node, "ariaLabelledby").includes("mark-read-title"),
+    );
+    expect(markReadDialogs).toHaveLength(1);
+    expect(getAttrRaw(source, markReadDialogs[0].node, "fallback")).toContain(
+      "resolveMarkReadFallback",
+    );
+  });
+});
+
+const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+const ROUTES_DIR = join(PROJECT_ROOT, "src/routes");
+
+async function buildTriagePageBundle(): Promise<{ js: string; css: string }> {
+  resolveChromeBinary();
+  const virtualEntryId = "\0virtual:triage-focus-entry.svelte.ts";
+  const virtualPageStateId = "\0virtual:triage-app-state.svelte.js";
+  const virtualFormsId = "\0virtual:triage-app-forms.js";
+  const virtualNavId = "\0virtual:triage-app-navigation.js";
+
+  const virtualKitPlugin: Plugin = {
+    name: "virtual-triage-focus-kit-shims",
+    resolveId(id) {
+      if (id === "virtual:triage-focus-entry.svelte.ts") return virtualEntryId;
+      if (id === "$app/state") return virtualPageStateId;
+      if (id === "$app/forms") return virtualFormsId;
+      if (id === "$app/navigation") return virtualNavId;
+      if (id === "#lib") return join(PROJECT_ROOT, "src/lib/index.js");
+      if (id.startsWith("#lib/")) {
+        const sub = id.slice("#lib/".length);
+        const direct = join(PROJECT_ROOT, "src/lib", sub);
+        if (existsSync(direct)) return direct;
+        if (sub.endsWith(".js")) {
+          const tsPath = join(PROJECT_ROOT, "src/lib", `${sub.slice(0, -3)}.ts`);
+          if (existsSync(tsPath)) return tsPath;
+        }
+      }
+      return null;
+    },
+    load(id) {
+      if (id === virtualPageStateId) {
+        return `
+          export const page = $state({
+            url: new URL('http://bookward.test/'),
+            params: {},
+            route: { id: '/' },
+            status: 200,
+            error: null,
+            data: {},
+            form: null,
+            state: {},
+          });
+          export function setHarnessUrl(href) {
+            page.url = new URL(href, 'http://bookward.test');
+          }
+        `;
+      }
+      if (id === virtualNavId) {
+        return `
+          import { setHarnessUrl } from '$app/state';
+          export async function goto(url, opts = {}) {
+            const resolved = new URL(url, window.location.href);
+            const state = opts?.state ?? {};
+            if (opts?.replace) {
+              window.history.replaceState(state, '', resolved);
+            } else {
+              window.history.pushState(state, '', resolved);
+            }
+            setHarnessUrl(resolved.href);
+          }
+          export async function refreshAll() {}
+        `;
+      }
+      if (id === virtualFormsId) {
+        return `
+          export function enhance(formElement, submit) {
+            const onSubmit = async (event) => {
+              event.preventDefault();
+              if (typeof submit !== 'function') return;
+              const actionUrl = new URL(formElement.getAttribute('action') || window.location.href, window.location.href);
+              const formData = new FormData(formElement);
+              const submitter = event.submitter ?? null;
+              const callback = submit({
+                action: actionUrl,
+                formData,
+                formElement,
+                controller: new AbortController(),
+                submitter,
+                cancel: () => {},
+              });
+              if (typeof callback !== 'function') return;
+              const result = await window.__triageServerDispatch(actionUrl, formData);
+              await callback({
+                action: actionUrl,
+                formData,
+                formElement,
+                result,
+                update: async () => {
+                  if (typeof result.__commitServerData === 'function') {
+                    result.__commitServerData();
+                  }
+                  if (result.type === 'success' || result.type === 'failure') {
+                    window.__setPageForm(result.data ?? null);
+                  }
+                },
+              });
+            };
+            formElement.addEventListener('submit', onSubmit);
+            return {
+              destroy() {
+                formElement.removeEventListener('submit', onSubmit);
+              },
+            };
+          }
+          export async function applyAction() {}
+          export function deserialize(text) {
+            return JSON.parse(text);
+          }
+        `;
+      }
+      if (id === virtualEntryId) {
+        return `
+          import { flushSync, mount } from 'svelte';
+          import { setHarnessUrl } from '$app/state';
+          import '${join(ROUTES_DIR, "layout.css")}';
+          import HomePage from '${join(ROUTES_DIR, "+page.svelte")}';
+
+          const makeBook = (id, title, status) => ({
+            id,
+            title,
+            author: 'Author ' + id,
+            status,
+            score: 94.5 - id * 0.1,
+            genres: ['Science Fiction'],
+            synopsis: 'A crisp novel used to test triage keyboard focus handoff.',
+            reason: 'Matches your high-rated speculative fiction shelf.',
+            cover_url: '',
+            recommendation_run_id: 'run-triage-1',
+          });
+
+          const state = $state({
+            data: {
+              user: { id: 1, username: 'reader', role: 'member', profile_id: 'default', must_change_password: false },
+              recommendation_run_id: 'run-triage-1',
+              books: [
+                makeBook(101, 'Book Alpha', 'recommended'),
+                makeBook(102, 'Book Beta', 'recommended'),
+                makeBook(103, 'Book Gamma', 'recommended'),
+                makeBook(201, 'Saved Delta', 'saved'),
+                makeBook(202, 'Saved Epsilon', 'saved'),
+              ],
+              recommendations_has_more: false,
+              recommendation_genres: ['Science Fiction'],
+              decisions: [
+                makeBook(301, 'Deferred Zeta', 'maybe_later'),
+              ],
+              decisions_has_more: false,
+              decision_genres: ['Science Fiction'],
+              history: [],
+              readCount: 12,
+              backupStatus: null,
+              digestReview: { requested: false, ids: [], books: [] },
+              sources: [],
+              profile: {
+                goodreads_url: '',
+                default_source_enabled: 1,
+                librar_url: 'https://librarr.example.org',
+                librar_connected: 1,
+                librarr_url: 'https://librarr.example.org',
+                librarr_api_key_set: true,
+                librarr_media_type: 'audiobook',
+                embedding_backend: 'local',
+                embedding_model: '',
+                embedding_url: '',
+                embedding_api_key_set: false,
+                nyt_api_key_set: false,
+                google_books_api_key_set: false,
+                source_sync_interval_hours: 24,
+              },
+            },
+            form: null,
+          });
+
+          let decisionSeq = 9000;
+          const previousStatuses = new Map();
+          window.__failNextAction = false;
+          window.__setPageForm = (nextForm) => {
+            flushSync(() => {
+              state.form = nextForm;
+            });
+          };
+
+          const syncServerBookStatus = (id, nextStatus) => {
+            flushSync(() => {
+              state.data = {
+                ...state.data,
+                books: state.data.books.map((book) =>
+                  book.id === id ? { ...book, status: nextStatus } : book,
+                ),
+                decisions: state.data.decisions.map((book) =>
+                  book.id === id ? { ...book, status: nextStatus } : book,
+                ),
+              };
+            });
+          };
+
+          window.__triageServerDispatch = async (actionUrl, formData) => {
+            await new Promise((r) => setTimeout(r, 5));
+            if (window.__failNextAction) {
+              window.__failNextAction = false;
+              return { type: 'failure', status: 500, data: { message: 'Simulated server failure.', error: true } };
+            }
+            const act = actionUrl.search;
+            if (act.includes('/decide')) {
+              const id = Number(formData.get('id'));
+              const status = String(formData.get('status') || '');
+              const current = state.data.books.find((b) => b.id === id) || state.data.decisions.find((b) => b.id === id);
+              const prevStatus = current ? current.status : 'recommended';
+              const labelMap = {
+                saved: { message: 'Book saved to your shortlist.', undo_label: 'shortlist' },
+                rejected: { message: 'Book passed.', undo_label: 'pass' },
+                maybe_later: { message: 'Saved for maybe later.', undo_label: 'maybe later' },
+                recommended: { message: 'Book returned to Discover.', undo_label: 'return to Discover' },
+              };
+              const meta = labelMap[status] || { message: 'Decision saved.', undo_label: 'decision' };
+              decisionSeq += 1;
+              const undoId = decisionSeq;
+              return {
+                type: 'success',
+                status: 200,
+                __commitServerData: () => {
+                  previousStatuses.set(id, prevStatus);
+                  syncServerBookStatus(id, status);
+                },
+                data: {
+                  id,
+                  message: meta.message,
+                  undo_id: undoId,
+                  undo_label: meta.undo_label,
+                },
+              };
+            }
+            if (act.includes('/undoDecision')) {
+              const ids = formData.getAll('id').map((rawId) => Number(rawId));
+              return {
+                type: 'success',
+                status: 200,
+                __commitServerData: () => {
+                  for (const id of ids) {
+                    syncServerBookStatus(id, previousStatuses.get(id) || 'recommended');
+                  }
+                },
+                data: { message: 'Undid last decision.' },
+              };
+            }
+            if (act.includes('/markRead')) {
+              const id = Number(formData.get('id'));
+              return {
+                type: 'success',
+                status: 200,
+                __commitServerData: () => {
+                  syncServerBookStatus(id, 'read');
+                },
+                data: { message: 'Marked as read.' },
+              };
+            }
+            if (act.includes('/importLibrar')) {
+              const id = Number(formData.get('id'));
+              return {
+                type: 'success',
+                status: 200,
+                __commitServerData: () => {
+                  syncServerBookStatus(id, 'imported');
+                },
+                data: { message: 'Added to Librarr waitlist.' },
+              };
+            }
+            return { type: 'success', status: 200, data: {} };
+          };
+
+          window.__mountTriageApp = () => {
+            const target = document.getElementById('app');
+            target.innerHTML = '';
+            setHarnessUrl('http://bookward.test/');
+            flushSync(() => {
+              mount(HomePage, { target, props: state });
+            });
+          };
+        `;
+      }
+      return null;
+    },
+  };
+
+  const result = await build({
+    root: PROJECT_ROOT,
+    configFile: false,
+    logLevel: "silent",
+    plugins: [
+      virtualKitPlugin,
+      tailwindcss(),
+      ...(svelte({
+        compilerOptions: {
+          runes: ({ filename }) =>
+            filename.split(/[/\\]/).includes("node_modules") ? undefined : true,
+        },
+      }) as Plugin[]),
+    ],
+    build: {
+      write: false,
+      target: "esnext",
+      minify: false,
+      cssCodeSplit: false,
+      rollupOptions: {
+        input: "virtual:triage-focus-entry.svelte.ts",
+        output: {
+          format: "iife",
+          name: "__TriageFocusBundle",
+        },
+      },
+    },
+  });
+
+  const outputs = Array.isArray(result) ? result : [result];
+  let js = "";
+  let css = "";
+  for (const output of outputs) {
+    if (!("output" in output)) continue;
+    for (const chunk of (output as Rollup.RollupOutput).output) {
+      if (chunk.type === "chunk") {
+        js += `${chunk.code}\n`;
+      } else if (typeof chunk.fileName === "string" && chunk.fileName.endsWith(".css")) {
+        css += `${String(chunk.source)}\n`;
+      }
+    }
+  }
+  return { js, css };
+}
+
+describe("triage focus handoff and Undo StatusRegion in headless Chromium", () => {
+  let browser: CdpBrowserSession;
+  let bundle: { js: string; css: string };
+
+  beforeAll(async () => {
+    bundle = await buildTriagePageBundle();
+    browser = await CdpBrowserSession.launch({ width: 1280, height: 900 });
+  }, 60_000);
+
+  afterAll(async () => {
+    await browser?.close();
+  });
+
+  it("restores deterministic focus across triage, Mark Read, Waitlist import, and Undo flows while announcing consecutive identical Pass decisions", async () => {
+    await browser.loadBundle(bundle);
+
+    const report = await browser.evaluate<{
+      afterFirstPassFocus: string;
+      firstUndoStatus: string;
+      afterSecondPassFocus: string;
+      secondPassMutations: string[];
+      afterFailedUndoFocus: string;
+      afterSuccessUndoFocus: string;
+      afterMarkReadCancelFocus: string;
+      afterMarkReadSubmitFocus: string;
+      afterLastDiscoverCardFocus: string;
+      afterWaitlistImportFocus: string;
+      afterShortlistMarkReadCancelFocus: string;
+      afterShortlistMarkReadSubmitFocus: string;
+      afterHistoryRestoreFocus: string;
+      historyRestoreUndoStatus: string;
+    }>(`(async () => {
+      window.__mountTriageApp();
+      const wait = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+      const waitFor = async (predicate, label = 'condition', timeoutMs = 1500) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (predicate()) return;
+          await wait(10);
+        }
+        throw new Error('Timed out waiting for ' + label + ' (focus=' + describeFocus() + ')');
+      };
+      await wait(20);
+
+      const describeFocus = () => {
+        const el = document.activeElement;
+        if (!el || el === document.body) return 'BODY';
+        const card = el.closest('[data-book-card]');
+        const cardPart = card ? 'card:' + card.getAttribute('data-book-card') + ':' : '';
+        if (el.hasAttribute('data-view-heading')) {
+          return 'heading:' + (el.textContent || '').trim();
+        }
+        if (el.hasAttribute('data-undo-button')) {
+          return 'undo:' + el.getAttribute('data-undo-button');
+        }
+        if (el.hasAttribute('data-read-menu-trigger')) {
+          return cardPart + 'read-menu-trigger';
+        }
+        if (el.hasAttribute('data-card-action')) {
+          return cardPart + el.getAttribute('data-card-action');
+        }
+        return el.tagName + ':' + (el.getAttribute('aria-label') || '');
+      };
+
+      // Locate the pre-mounted Undo StatusRegion right after the transient notice node inside #main-content
+      const mainLiveRegions = Array.from(document.querySelectorAll('#main-content > [role="status"], #main-content > [role="alert"]'));
+      const undoLiveRegion = mainLiveRegions[1];
+      const undoMutations = [];
+      const observer = new MutationObserver(() => {
+        undoMutations.push(undoLiveRegion.textContent ?? '');
+      });
+      observer.observe(undoLiveRegion, { childList: true, characterData: true, subtree: true });
+
+      // 1. Pass Book 101 -> focus hands off to Pass on Book 102 and announces Undo pass
+      const pass101 = document.querySelector('[data-book-card="101"] [data-card-action="pass"]');
+      pass101.focus();
+      pass101.click();
+      await waitFor(() => undoLiveRegion.textContent === 'Book passed. Undo pass is available.');
+      const afterFirstPassFocus = describeFocus();
+      const firstUndoStatus = undoLiveRegion.textContent ?? '';
+
+      // 2. Consecutive Pass on Book 102 -> focus hands off to Pass on Book 103 and re-announces identical message
+      undoMutations.length = 0;
+      const pass102 = document.activeElement;
+      pass102.click();
+      await waitFor(() => undoMutations.length >= 2);
+      const afterSecondPassFocus = describeFocus();
+      const secondPassMutations = [...undoMutations];
+
+      // 3. Undo failure rollback -> restores focus to re-enabled Undo button instead of BODY
+      const undoBtn = document.querySelector('[data-undo-button="undo-9002"]');
+      undoBtn.focus();
+      window.__failNextAction = true;
+      undoBtn.click();
+      await waitFor(
+        () =>
+          mainLiveRegions[0].textContent === 'Simulated server failure.' &&
+          !undoBtn.disabled &&
+          describeFocus() === 'undo:undo-9002',
+        'failed undo rollback',
+      );
+      const afterFailedUndoFocus = describeFocus();
+
+      // 4. Undo success -> restores Book 102 and focuses its primary Shortlist button
+      const undoBtnRetry = document.activeElement;
+      undoBtnRetry.click();
+      await waitFor(() => !document.querySelector('[data-undo-button="undo-9002"]'));
+      await wait(15);
+      const afterSuccessUndoFocus = describeFocus();
+
+      // 5. Discover More options -> Mark Read cancel -> restores [data-read-menu-trigger="102"]
+      const menuTrigger102 = document.querySelector('[data-read-menu-trigger="102"]');
+      menuTrigger102.focus();
+      menuTrigger102.click();
+      await waitFor(() => Boolean(document.querySelector('[data-read-menu-root="102"] button:not([data-read-menu-trigger])')));
+      const popoverMarkReadBtn = document.querySelector('[data-read-menu-root="102"] button:not([data-read-menu-trigger])');
+      popoverMarkReadBtn.focus();
+      popoverMarkReadBtn.click();
+      await waitFor(() => Boolean(document.querySelector('dialog [data-modal-initial-focus]')));
+      const closeModalBtn = document.querySelector('dialog [data-modal-initial-focus]');
+      closeModalBtn.click();
+      await waitFor(() => !document.querySelector('dialog'));
+      const afterMarkReadCancelFocus = describeFocus();
+
+      // 6. Discover More options -> Mark Read submit -> hands focus to primary action on Book 103
+      const menuTriggerAgain = document.activeElement;
+      menuTriggerAgain.click();
+      await waitFor(() => Boolean(document.querySelector('[data-read-menu-root="102"] button:not([data-read-menu-trigger])')));
+      const popoverMarkReadAgain = document.querySelector('[data-read-menu-root="102"] button:not([data-read-menu-trigger])');
+      popoverMarkReadAgain.focus();
+      popoverMarkReadAgain.click();
+      await waitFor(() => Boolean(document.querySelector('dialog form button[type="submit"]')));
+      const markReadSubmit = document.querySelector('dialog form button[type="submit"]');
+      markReadSubmit.focus();
+      markReadSubmit.click();
+      await waitFor(() => !document.querySelector('dialog'));
+      await wait(15);
+      const afterMarkReadSubmitFocus = describeFocus();
+
+      // 7. Triage last remaining Discover card (Book 103) -> hands focus to [data-view-heading]
+      const save103 = document.activeElement;
+      save103.click();
+      await waitFor(() => describeFocus().startsWith('heading:'));
+      const afterLastDiscoverCardFocus = describeFocus();
+
+      // 8. Switch to Shortlist -> Waitlist import on Book 201 keeps focus on Book 201's remaining primary action
+      const shortlistNav = Array.from(document.querySelectorAll('button')).find(
+        (btn) => (btn.textContent || '').includes('Shortlist'),
+      );
+      shortlistNav.click();
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="201"] [data-card-action="import"]')));
+      const import201 = document.querySelector('[data-book-card="201"] [data-card-action="import"]');
+      import201.focus();
+      import201.click();
+      await waitFor(() => !document.querySelector('[data-book-card="201"] [data-card-action="import"]'));
+      await wait(15);
+      const afterWaitlistImportFocus = describeFocus();
+
+      // 9. Shortlist Mark Read cancel -> restores Shortlist card's Mark Read button
+      const markRead201 = document.activeElement;
+      markRead201.click();
+      await waitFor(() => Boolean(document.querySelector('dialog [data-modal-initial-focus]')));
+      document.querySelector('dialog [data-modal-initial-focus]').click();
+      await waitFor(() => !document.querySelector('dialog'));
+      const afterShortlistMarkReadCancelFocus = describeFocus();
+
+      // 10. Shortlist Mark Read submit -> hands focus to Mark Read on the next Shortlist card
+      document.activeElement.click();
+      await waitFor(() => Boolean(document.querySelector('dialog form button[type="submit"]')));
+      const shortlistMarkReadSubmit = document.querySelector('dialog form button[type="submit"]');
+      shortlistMarkReadSubmit.focus();
+      shortlistMarkReadSubmit.click();
+      await waitFor(() => !document.querySelector('dialog'));
+      await wait(15);
+      const afterShortlistMarkReadSubmitFocus = describeFocus();
+
+      // 11. Switch to History -> Return to Discover hands focus to next History card and announces Undo
+      const historyNav = Array.from(document.querySelectorAll('button')).find(
+        (btn) => (btn.textContent || '').includes('History'),
+      );
+      historyNav.click();
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="101"] [data-card-action="restore"]')));
+      const restore101 = document.querySelector('[data-book-card="101"] [data-card-action="restore"]');
+      restore101.focus();
+      restore101.click();
+      await waitFor(
+        () => undoLiveRegion.textContent === 'Book returned to Discover. Undo return to Discover is available.',
+        'history restore undo status',
+      );
+      const afterHistoryRestoreFocus = describeFocus();
+      const historyRestoreUndoStatus = undoLiveRegion.textContent ?? '';
+
+      observer.disconnect();
+      return {
+        afterFirstPassFocus,
+        firstUndoStatus,
+        afterSecondPassFocus,
+        secondPassMutations,
+        afterFailedUndoFocus,
+        afterSuccessUndoFocus,
+        afterMarkReadCancelFocus,
+        afterMarkReadSubmitFocus,
+        afterLastDiscoverCardFocus,
+        afterWaitlistImportFocus,
+        afterShortlistMarkReadCancelFocus,
+        afterShortlistMarkReadSubmitFocus,
+        afterHistoryRestoreFocus,
+        historyRestoreUndoStatus,
+      };
+    })()`);
+
+    expect(report.afterFirstPassFocus).toBe("card:102:pass");
+    expect(report.firstUndoStatus).toBe("Book passed. Undo pass is available.");
+    expect(report.afterSecondPassFocus).toBe("card:103:pass");
+    expect(report.secondPassMutations).toEqual([
+      "",
+      "Book passed. Undo pass is available.",
+    ]);
+    expect(report.afterFailedUndoFocus).toBe("undo:undo-9002");
+    expect(report.afterSuccessUndoFocus).toBe("card:102:save");
+    expect(report.afterMarkReadCancelFocus).toBe("card:102:read-menu-trigger");
+    expect(report.afterMarkReadSubmitFocus).toBe("card:103:save");
+    expect(report.afterLastDiscoverCardFocus).toBe("heading:Find your next favorite.");
+    expect(report.afterWaitlistImportFocus).toBe("card:201:mark-read");
+    expect(report.afterShortlistMarkReadCancelFocus).toBe("card:201:mark-read");
+    expect(report.afterShortlistMarkReadSubmitFocus).toMatch(/^card:(103|202):mark-read$/);
+    expect(report.afterHistoryRestoreFocus).toBe("card:301:restore");
+    expect(report.historyRestoreUndoStatus).toBe(
+      "Book returned to Discover. Undo return to Discover is available.",
+    );
+  }, 60_000);
 });

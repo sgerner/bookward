@@ -28,12 +28,16 @@ updates:
         patterns:
           - "*"
         exclude-patterns:
+          - hatchling
           - pytest
+          - pytest-xdist
           - respx
           - sentence-transformers
       engine-tooling:
         patterns:
+          - hatchling
           - pytest
+          - pytest-xdist
           - respx
           - sentence-transformers
 
