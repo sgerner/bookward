@@ -15,7 +15,7 @@ import smtplib
 import sqlite3
 import ssl
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from email.utils import formatdate, parseaddr
 from urllib.parse import quote, urlparse
@@ -267,11 +267,11 @@ def _valid_email(value: str) -> bool:
 
 
 def period_key(at: datetime | None = None, timezone_name: str = "UTC") -> str:
-    at = at or datetime.now(timezone.utc)
+    at = at or datetime.now(UTC)
     try:
         local = at.astimezone(ZoneInfo(timezone_name))
     except (ZoneInfoNotFoundError, ValueError):
-        local = at.astimezone(timezone.utc)
+        local = at.astimezone(UTC)
     year, week, _ = local.isocalendar()
     return f"{year}-W{week:02d}"
 
@@ -280,13 +280,13 @@ def digest_is_due(values: dict | None = None, at: datetime | None = None) -> boo
     config = digest_config(values)
     if not config["enabled"] or not config["channels"]:
         return False
-    at = at or datetime.now(timezone.utc)
+    at = at or datetime.now(UTC)
     if at.tzinfo is None:
-        at = at.replace(tzinfo=timezone.utc)
+        at = at.replace(tzinfo=UTC)
     try:
         local = at.astimezone(ZoneInfo(config["timezone"]))
     except ZoneInfoNotFoundError:
-        local = at.astimezone(timezone.utc)
+        local = at.astimezone(UTC)
     hour, minute = (int(part) for part in config["time"].split(":"))
     if local.isoweekday() != config["day"] or (local.hour, local.minute) < (hour, minute):
         return False
@@ -322,7 +322,7 @@ def digest_is_due(values: dict | None = None, at: datetime | None = None) -> boo
             for failed in eligible_failures:
                 updated = datetime.fromisoformat(str(failed["updated_at"]).replace(" ", "T").replace("Z", "+00:00"))
                 if updated.tzinfo is None:
-                    updated = updated.replace(tzinfo=timezone.utc)
+                    updated = updated.replace(tzinfo=UTC)
                 if at - updated < timedelta(minutes=15):
                     return False
         except ValueError:

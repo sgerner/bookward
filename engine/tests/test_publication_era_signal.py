@@ -208,10 +208,10 @@ def test_verified_work_aliases_cannot_duplicate_calibration_or_baseline_history(
 
 def test_supported_date_formats_always_normalize_to_utc_days():
     from afterword_engine.publication_era_signal import _day_value
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
     expected = date(2022, 1, 1)
     for value in ('2022-01-01', '2022/01/01', 'Sat, 01 Jan 2022 00:00:00 GMT',
-                  '2021-12-31T19:00:00-05:00', datetime(2022, 1, 1, tzinfo=timezone.utc), expected):
+                  '2021-12-31T19:00:00-05:00', datetime(2022, 1, 1, tzinfo=UTC), expected):
         result = _day_value(value)
         assert result == expected
         assert type(result) is date

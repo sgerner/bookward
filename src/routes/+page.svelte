@@ -1,7 +1,7 @@
 <script lang="ts">
   import { applyAction, deserialize, enhance, type SubmitFunction } from "$app/forms";
   import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
-  import { invalidateAll, pushState } from "$app/navigation";
+  import { goto, refreshAll } from "$app/navigation";
   import { page } from "$app/state";
   import { onMount, tick, untrack } from "svelte";
   import { flip } from "svelte/animate";
@@ -960,7 +960,7 @@
           discoverSessionInitializedOverride = false;
           additionalDiscoverBooks = [];
           bookStatusOverrides = {};
-          await invalidateAll();
+          await refreshAll();
           workspaceBooks = [...data.books];
           unfilteredDiscoverOffset = data.books.filter(
             (book) => book.status === "recommended",
@@ -1375,7 +1375,7 @@
     getDigestReviewRequested: () => data.digestReview.requested,
     getCurrentLocationUrl: () =>
       typeof window !== "undefined" ? new URL(window.location.href) : null,
-    pushUrl: (nextUrl) => pushState(nextUrl, {}),
+    pushUrl: (nextUrl) => void goto(nextUrl, { shallow: true }),
     scrollToTop: () => {
       if (typeof window !== "undefined") {
         window.scrollTo(0, 0);
@@ -2932,7 +2932,7 @@
       const url = new URL(window.location.href);
       url.searchParams.delete("digest");
       url.searchParams.delete("digest_period");
-      pushState(url, {});
+      void goto(url, { shallow: true });
     }
   }
 
@@ -3630,7 +3630,7 @@
         closeLibrarrSearch();
         if (reconciliation.shouldInvalidate) {
           librarrNeedsInvalidate = false;
-          await invalidateAll();
+          await refreshAll();
         }
       }
       return true;
@@ -3666,14 +3666,14 @@
       librarrSearchError = `${failed} match${failed === 1 ? "" : "es"} could not be added. Review the remaining results and try again.`;
       if (added && librarrNeedsInvalidate) {
         librarrNeedsInvalidate = false;
-        await invalidateAll();
+        await refreshAll();
       }
     } else if (added) {
       announceActionSuccess(`${added} high-confidence match${added === 1 ? "" : "es"} added to Librarr.`);
       closeLibrarrSearch();
       if (librarrNeedsInvalidate) {
         librarrNeedsInvalidate = false;
-        await invalidateAll();
+        await refreshAll();
       }
     }
   }

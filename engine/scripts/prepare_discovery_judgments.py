@@ -9,7 +9,7 @@ import hashlib
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parent))
@@ -45,8 +45,8 @@ async def capture(corpus_path,output_dir):
     raw=historical.load_corpus(Path(corpus_path))
     reads=complete_reads(raw)
     records,_,_=historical.prepare(raw,'ollama','qwen3-embedding:4b')
-    boundary=datetime.now(timezone.utc).date()
-    protocol={'captured_at':datetime.now(timezone.utc).isoformat(),'corpus_sha256':hashlib.sha256(Path(corpus_path).read_bytes()).hexdigest(),
+    boundary=datetime.now(UTC).date()
+    protocol={'captured_at':datetime.now(UTC).isoformat(),'corpus_sha256':hashlib.sha256(Path(corpus_path).read_bytes()).hexdigest(),
               'arms':['existing_list_extra_budget','typed_current_extra_budget'],'get_ceiling_per_arm':20,
               'max_items_per_get':50,'requests_per_second':1,'retry':False,'seed_policy':'current four',
               'exclude':'complete read library including unrated; quality verified canonical work IDs',
