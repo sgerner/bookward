@@ -21,6 +21,10 @@
  */
 @import './theme-calibration.css';
 
+@theme {
+	--animate-spin: spin 1s linear 5;
+}
+
 @layer components {
 	.card,
 	.input,
@@ -248,7 +252,8 @@ html:has([data-sticky-shell]) {
 /* Two-color focus indicator (SC 2.4.7, G195, C40) paired with CSS outline fallback. */
 :where(input, select, textarea):is(.input, .select, .textarea):not(:disabled):focus-visible,
 .input:has(.input-ghost:focus),
-.checkbox:not(:disabled):focus-visible {
+.checkbox:not(:disabled):focus-visible,
+.focus-ring:not(:disabled):focus-visible {
 	outline: 2px solid var(--focus-ring-outer);
 	outline-offset: 2px;
 	box-shadow:
@@ -256,14 +261,72 @@ html:has([data-sticky-shell]) {
 		0 0 0 4px var(--focus-ring-outer);
 }
 
+.focus-ring-inset:not(:disabled):focus-visible {
+	outline: 2px solid var(--focus-ring-outer);
+	outline-offset: -2px;
+	box-shadow:
+		inset 0 0 0 2px var(--focus-ring-outer),
+		inset 0 0 0 4px var(--focus-ring-inner);
+}
+
 :where(input, select, textarea):is(.input, .select, .textarea):not(:disabled):focus-visible,
 .input:has(.input-ghost:focus) {
 	border-color: var(--focus-ring-outer);
 }
 
+/* WCAG 2.2 SC 2.2.2 (Pause, Stop, Hide): bound parallel spinners to <= 5.0s (5 x 1s). */
+.animate-spin {
+	animation-iteration-count: 5;
+}
+
+/* WCAG 2.2 SC 2.3.3 / Technique C39: disable spin animations and motion transitions under reduced motion. */
 @media (prefers-reduced-motion: reduce) {
+	html {
+		scroll-behavior: auto !important;
+	}
+
+	.animate-spin {
+		animation: none !important;
+	}
+
 	.checkbox::before {
 		transition: none;
+	}
+
+	.transition,
+	.transition-all,
+	.transition-transform {
+		transition-duration: 0s !important;
+		transition-delay: 0s !important;
+	}
+
+	*,
+	*::before,
+	*::after,
+	::backdrop {
+		animation-duration: 0s !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0s !important;
+		transition-delay: 0s !important;
+		scroll-behavior: auto !important;
+	}
+
+	[class*='hover:translate-'],
+	[class*='hover:-translate-'],
+	[class*='group-hover:translate-'],
+	[class*='group-hover:-translate-'] {
+		translate: none !important;
+	}
+
+	.btn:active {
+		transform: none !important;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) and (min-width: 40rem) {
+	[class*='hover:scale-'],
+	[class*='group-hover:scale-'] {
+		scale: 1 !important;
 	}
 }
 
@@ -279,8 +342,18 @@ html:has([data-sticky-shell]) {
 
 	:where(input, select, textarea):is(.input, .select, .textarea):not(:disabled):focus-visible,
 	.input:has(.input-ghost:focus),
-	.checkbox:not(:disabled):focus-visible {
+	.checkbox:not(:disabled):focus-visible,
+	.focus-ring:not(:disabled):focus-visible {
 		outline: 2px solid Highlight;
 		outline-offset: 2px;
+	}
+
+	.focus-ring-inset:not(:disabled):focus-visible {
+		forced-color-adjust: none;
+		outline: 2px solid Highlight;
+		outline-offset: -2px;
+		box-shadow:
+			inset 0 0 0 2px Highlight,
+			inset 0 0 0 4px Canvas;
 	}
 }

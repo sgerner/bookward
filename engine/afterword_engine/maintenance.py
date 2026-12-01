@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .config import settings
-from .database import connect, transaction
+from .database import connect, transaction, upsert_setting
 from .decision_evidence import (
     STORAGE_RETENTION_ENABLED_KEY,
     _unreferenced_scoring_batch_ids,
@@ -59,21 +59,11 @@ def set_storage_retention_enabled(enabled: bool, connection=None) -> bool:
     """Persist the per-profile storage retention opt-in/opt-out setting."""
 
     normalized = bool(enabled)
-    stored = "1" if normalized else "0"
-
-    def _write(con) -> None:
-        con.execute(
-            "INSERT INTO settings(key, value, secret) VALUES(?, ?, 0) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, secret=0, "
-            "updated_at=CURRENT_TIMESTAMP",
-            (STORAGE_RETENTION_ENABLED_KEY, stored),
-        )
-
-    if connection is not None:
-        _write(connection)
-    else:
-        with transaction() as con:
-            _write(con)
+    upsert_setting(
+        STORAGE_RETENTION_ENABLED_KEY,
+        "1" if normalized else "0",
+        connection=connection,
+    )
     return normalized
 
 
@@ -688,19 +678,11 @@ def run_storage_maintenance(
     # without hitting the time slice cap; otherwise leave due so the next
     # scheduler tick continues draining the backlog smoothly.
     if not runner.truncated:
-        def _record_last_run(con) -> None:
-            con.execute(
-                "INSERT INTO settings(key, value, secret) VALUES(?, ?, 0) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, secret=0, "
-                "updated_at=CURRENT_TIMESTAMP",
-                (MAINTENANCE_LAST_RUN_KEY, ref.isoformat()),
-            )
-
-        if connection is not None:
-            _record_last_run(connection)
-        else:
-            with transaction() as con:
-                _record_last_run(con)
+        upsert_setting(
+            MAINTENANCE_LAST_RUN_KEY,
+            ref.isoformat(),
+            connection=connection,
+        )
 
     return {
         "ran_at": ref.isoformat(),
