@@ -15,7 +15,7 @@ import hashlib
 import json
 import re
 import weakref
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from urllib.parse import urlencode, urlparse
 
 import httpx
@@ -32,7 +32,7 @@ from .identity import (
 )
 from .isbn import canonical_isbn, isbn_parts
 from .security import safe_error_message
-from .subjects import normalize_subjects
+from .subjects import extract_series_subjects, normalize_subjects
 
 OPEN_LIBRARY_SEARCH = "https://openlibrary.org/search.json"
 GOOGLE_BOOKS_SEARCH = "https://www.googleapis.com/books/v1/volumes"
@@ -107,7 +107,7 @@ def _classify_catalog_http_error(response: httpx.Response) -> str:
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 async def _openlibrary_rate_sleep(delay: float) -> None:
@@ -511,7 +511,7 @@ _MIN_WORK_PUBLICATION_YEAR = 1000
 
 
 def _max_work_publication_year(today: date | None = None) -> int:
-    current_year = (today or datetime.now(timezone.utc).date()).year
+    current_year = (today or datetime.now(UTC).date()).year
     return current_year + 1
 
 
@@ -608,7 +608,22 @@ async def _lookup_open_library_record(
         description_kind = "synopsis" if synopsis else "opening_sentence" if opening_sentence else ""
         provider_id = str(doc.get("key") or "")
         genres = _catalog_genres(doc.get("subject"), limit=METADATA_GENRE_LIMIT)
+        series_tags = extract_series_subjects(doc.get("subject"))
         identifiers = _isbn_provenance_values(isbn, returned_isbns)
+        raw_payload: dict[str, object] = {
+            "key": provider_id,
+            "title": _clean_metadata_text(doc.get("title"), 500),
+            "authors": [_clean_metadata_text(value, 300) for value in (authors if isinstance(authors, list) else [authors]) if value],
+            "description": synopsis,
+            "opening_sentence": opening_sentence,
+            "genres": genres,
+            "identifiers": identifiers,
+            "publication_date": _clean_metadata_text(doc.get(release_date_source_field), 40) if release_date else "",
+            "publication_date_source_field": release_date_source_field if release_date else "",
+            "cover_id": str(doc.get("cover_i") or "")[:40],
+        }
+        if series_tags:
+            raw_payload["series_tags"] = series_tags
         matched.append({
             "cover_url": cover_url_from_open_library(doc.get("cover_i")),
             "description": description,
@@ -625,18 +640,7 @@ async def _lookup_open_library_record(
             "title_match": 1.0,
             "author_match": 1.0,
             "_fetched_at": trace["fetched_at"],
-            "_source_payload": _bounded_source_payload({
-                "key": provider_id,
-                "title": _clean_metadata_text(doc.get("title"), 500),
-                "authors": [_clean_metadata_text(value, 300) for value in (authors if isinstance(authors, list) else [authors]) if value],
-                "description": synopsis,
-                "opening_sentence": opening_sentence,
-                "genres": genres,
-                "identifiers": identifiers,
-                "publication_date": _clean_metadata_text(doc.get(release_date_source_field), 40) if release_date else "",
-                "publication_date_source_field": release_date_source_field if release_date else "",
-                "cover_id": str(doc.get("cover_i") or "")[:40],
-            }),
+            "_source_payload": _bounded_source_payload(raw_payload),
         })
     trace["matched_count"] = len(matched)
     trace["mismatched_identifier_count"] = mismatched_identifiers
@@ -1328,6 +1332,7 @@ async def resolve_openlibrary_work_metadata(
             if isinstance(raw_covers, list):
                 cover_url = next((cover_url_from_open_library(value) for value in raw_covers if cover_url_from_open_library(value)), "")
             genres = _catalog_genres(payload.get("subjects"), limit=METADATA_GENRE_LIMIT)
+            work_series_tags = extract_series_subjects(payload.get("subjects"))
             result.update({
                 "catalog_title": _clean_metadata_text(payload.get("title"), 500),
                 "catalog_author": _clean_metadata_text(author, 300),
@@ -1364,19 +1369,22 @@ async def resolve_openlibrary_work_metadata(
                 )
             trace["status"] = "matched"
             trace["available_fields"] = [field for field in ("description", "genres", "cover_url", "release_date") if result.get(field)]
+            work_payload: dict[str, object] = {
+                "key": returned_id,
+                "title": _clean_metadata_text(payload.get("title"), 500),
+                "description": synopsis,
+                "opening_sentence": opening_sentence,
+                "genres": genres,
+                "publication_date": _clean_metadata_text(payload.get(release_date_source_field), 40) if release_date else "",
+                "publication_date_source_field": release_date_source_field if release_date else "",
+                "cover_ids": [str(value)[:40] for value in raw_covers[:8]] if isinstance(raw_covers, list) else [],
+            }
+            if work_series_tags:
+                work_payload["series_tags"] = work_series_tags
             source_payloads.append({
                 "provider": "openlibrary",
                 "provider_id": work_id,
-                "payload": _bounded_source_payload({
-                    "key": returned_id,
-                    "title": _clean_metadata_text(payload.get("title"), 500),
-                    "description": synopsis,
-                    "opening_sentence": opening_sentence,
-                    "genres": genres,
-                    "publication_date": _clean_metadata_text(payload.get(release_date_source_field), 40) if release_date else "",
-                    "publication_date_source_field": release_date_source_field if release_date else "",
-                    "cover_ids": [str(value)[:40] for value in raw_covers[:8]] if isinstance(raw_covers, list) else [],
-                }),
+                "payload": _bounded_source_payload(work_payload),
             })
     result["metadata_provenance"] = {
         "fetched_at": fetched_at,
