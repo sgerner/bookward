@@ -2262,3 +2262,107 @@ def test_concurrent_lookup_preserves_surviving_provider_when_other_fails(
         )
         assert skipped_gb_trace["skipped"] is True
         assert skipped_gb_trace["status"] == "rate_limited"
+
+
+def test_metadata_lookup_strips_format_and_series_suffixes_while_preserving_verification():
+    assert covers.METADATA_NORMALIZATION_VERSION == "catalog-metadata-v1"
+    ol_titles: list[str] = []
+    gb_queries: list[str] = []
+
+    def handler(request):
+        if request.url.host == "openlibrary.org":
+            title_param = request.url.params.get("title", "")
+            ol_titles.append(title_param)
+            if title_param == "Greenlights":
+                return httpx.Response(
+                    200,
+                    json={
+                        "docs": [
+                            {
+                                "key": "/works/OLGREEN",
+                                "title": "Greenlights",
+                                "author_name": ["Matthew McConaughey"],
+                                "description": "Memoir and life lessons from Matthew McConaughey.",
+                                "subject": ["In library", "Accessible book", "Biography", "Memoir"],
+                                "first_publish_year": 2020,
+                                "cover_i": 1054321,
+                            }
+                        ]
+                    },
+                )
+            if title_param == "Mismatched Work":
+                return httpx.Response(
+                    200,
+                    json={
+                        "docs": [
+                            {
+                                "key": "/works/OLWRONG",
+                                "title": "Completely Different Title",
+                                "author_name": ["Someone Else"],
+                                "description": "Should never match.",
+                                "subject": ["Biography"],
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"docs": []})
+        if request.url.host == "www.googleapis.com":
+            q_param = request.url.params.get("q", "")
+            gb_queries.append(q_param)
+            if "intitle:The Fellowship of the Ring " in q_param:
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "id": "fotr-vol",
+                                "volumeInfo": {
+                                    "title": "The Fellowship of the Ring",
+                                    "authors": ["J. R. R. Tolkien"],
+                                    "description": "First volume of The Lord of the Rings.",
+                                    "categories": ["FICTION / Fantasy / Epic"],
+                                    "publishedDate": "1954-07-29",
+                                },
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"items": []})
+        raise AssertionError(f"Unexpected host: {request.url.host}")
+
+    async def run():
+        async with _provider_client(handler) as client:
+            audiobook = await resolve_book_metadata(
+                "Greenlights (Unabridged)",
+                "Matthew McConaughey",
+                client=client,
+            )
+            series = await resolve_book_metadata(
+                "The Fellowship of the Ring (Lord of the Rings, Book 1)",
+                "J. R. R. Tolkien",
+                client=client,
+            )
+            mismatch = await resolve_book_metadata(
+                "Mismatched Work (Unabridged)",
+                "Expected Author",
+                client=client,
+            )
+            return audiobook, series, mismatch
+
+    audiobook, series, mismatch = asyncio.run(run())
+
+    assert ol_titles == ["Greenlights", "The Fellowship of the Ring", "Mismatched Work"]
+    assert all("Unabridged" not in query and "Lord of the Rings" not in query for query in ol_titles)
+    assert any(query.startswith("intitle:The Fellowship of the Ring inauthor:") for query in gb_queries)
+    assert all("Lord of the Rings" not in query and "Unabridged" not in query for query in gb_queries)
+
+    assert audiobook["provider"] == "openlibrary"
+    assert audiobook["description"] == "Memoir and life lessons from Matthew McConaughey."
+    assert audiobook["genres"] == ["Biography", "Memoir"]
+
+    assert series["provider"] == "google_books"
+    assert series["description"] == "First volume of The Lord of the Rings."
+    assert series["genres"] == ["Fiction", "Fantasy", "Epic"]
+
+    assert mismatch["description"] == ""
+    assert mismatch["genres"] == []

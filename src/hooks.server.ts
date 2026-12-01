@@ -4,6 +4,7 @@ import {
 	ENGINE_UNAVAILABLE_MESSAGE,
 	EngineError,
 	GOODREADS_CSV_LIMIT_MESSAGE,
+	OPML_LIMIT_MESSAGE,
 	engine,
 	isPayloadTooLarge,
 	validateClientIpConfig
@@ -290,10 +291,13 @@ export const handle: Handle = async ({ event, resolve }) => {
 				expected = await submittedProfile(event.request);
 			} catch (cause) {
 				if (isPayloadTooLarge(cause)) {
+					const limitMessage = event.url.searchParams.has('/importOpml')
+						? OPML_LIMIT_MESSAGE
+						: GOODREADS_CSV_LIMIT_MESSAGE;
 					if (prefersHtmlError(event.request, path)) {
-						throw httpError(413, GOODREADS_CSV_LIMIT_MESSAGE);
+						throw httpError(413, limitMessage);
 					}
-					return jsonError(413, GOODREADS_CSV_LIMIT_MESSAGE);
+					return jsonError(413, limitMessage);
 				}
 				throw cause;
 			}
