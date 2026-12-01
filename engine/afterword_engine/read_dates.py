@@ -1,6 +1,6 @@
 """Date parsing and sync-window cutoffs shared by reading-history signals."""
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 
 GOODREADS_RSS_SYNC_HOUR_UTC = 2
@@ -11,7 +11,7 @@ def _parse_read_datetime(value: object) -> datetime | None:
     if isinstance(value, datetime):
         parsed = value
     elif isinstance(value, date):
-        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
+        return datetime(value.year, value.month, value.day, tzinfo=UTC)
     elif isinstance(value, str):
         value = value.strip()
         if not value:
@@ -29,9 +29,9 @@ def _parse_read_datetime(value: object) -> datetime | None:
     else:
         return None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
     try:
-        return parsed.astimezone(timezone.utc)
+        return parsed.astimezone(UTC)
     except OverflowError:
         return None
 
@@ -85,19 +85,19 @@ def day_precision_pre_read_cutoff(
     """
 
     utc_read = (
-        read_ts.replace(tzinfo=timezone.utc)
+        read_ts.replace(tzinfo=UTC)
         if read_ts.tzinfo is None
-        else read_ts.astimezone(timezone.utc)
+        else read_ts.astimezone(UTC)
     )
     start_of_day = datetime(
-        utc_read.year, utc_read.month, utc_read.day, tzinfo=timezone.utc
+        utc_read.year, utc_read.month, utc_read.day, tzinfo=UTC
     )
     if created_ts is None:
         return start_of_day
     utc_created = (
-        created_ts.replace(tzinfo=timezone.utc)
+        created_ts.replace(tzinfo=UTC)
         if created_ts.tzinfo is None
-        else created_ts.astimezone(timezone.utc)
+        else created_ts.astimezone(UTC)
     )
     if utc_created.date() == utc_read.date():
         return utc_created
