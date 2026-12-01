@@ -67,7 +67,10 @@ describe('shared StarRating component', () => {
 			},
 		});
 
-		expect(body).toContain('aria-busy="true"');
+		expect(body).not.toMatch(/<div[^>]*data-rating-group="recent-10"[^>]*aria-busy/);
+		expect(body).toMatch(/<div[^>]*role="radiogroup"[^>]*aria-busy="true"/);
+		expect(body).toMatch(/<button[^>]*aria-busy="true"[^>]*data-rating-clear="recent-10"/);
+		expect(body).not.toContain('aria-describedby=');
 		expect(body.match(/data-active="true"/g)).toHaveLength(4);
 		expect(body.match(/data-active="false"/g)).toHaveLength(1);
 		expect(body.match(/aria-checked="true"/g)).toHaveLength(1);
@@ -77,7 +80,39 @@ describe('shared StarRating component', () => {
 		expect(body).toContain('Clear rating');
 	});
 
-	it('renders floor-filled stars, unchecked radios, Clear rating, and exact StarRatingBadge for 0.5 and 3.75 fractional ratings', () => {
+	it('rounds fractional ratings in (0, max] to a checked star, attaches an sr-only fractional description, and shows Clear rating', () => {
+		const { body } = render(StarRating, {
+			props: {
+				value: 4.5,
+				label: 'Rating for Piranesi',
+				groupKey: 'history-10',
+			},
+		});
+
+		const describedByMatch = body.match(/role="radiogroup"[^>]*aria-describedby="([^"]+)"/);
+		expect(describedByMatch).not.toBeNull();
+		const describedById = describedByMatch![1];
+		expect(body).toContain(`id="${describedById}" class="sr-only"`);
+		expect(body).toContain('4.5 out of 5 stars');
+		expect(body.match(/data-active="true"/g)).toHaveLength(5);
+		expect(body.match(/aria-checked="true"/g)).toHaveLength(1);
+		expect(body).toContain('aria-label="5 stars" aria-checked="true" tabindex="0"');
+		expect(body).toContain('data-rating-clear="history-10"');
+		expect(body).toContain('Clear rating');
+
+		const quarterStar = render(StarRating, {
+			props: {
+				value: 0.25,
+				label: 'Rating for Short Story',
+				groupKey: 'history-12',
+			},
+		}).body;
+		expect(quarterStar).toContain('0.25 out of 5 stars');
+		expect(quarterStar).toContain('aria-label="1 star" aria-checked="true" tabindex="0"');
+		expect(quarterStar).toContain('Clear rating');
+	});
+
+	it('renders exact StarRatingBadge and clearable rounded StarRating controls for 0.5 and 3.75 StoryGraph ratings', () => {
 		const halfBadge = render(StarRatingBadge, { props: { rating: 0.5 } }).body;
 		const halfStars = render(StarRating, {
 			props: {
@@ -90,11 +125,11 @@ describe('shared StarRating component', () => {
 		expect(halfBadge).toContain('0.5 ★');
 		expect(halfBadge).toContain('Your rating: 0.5 stars');
 		expect(halfStars.match(/role="radio"/g)).toHaveLength(5);
-		expect(halfStars.match(/data-active="true"/g)).toBeNull();
-		expect(halfStars.match(/data-active="false"/g)).toHaveLength(5);
-		expect(halfStars.match(/aria-checked="true"/g)).toBeNull();
-		expect(halfStars.match(/aria-checked="false"/g)).toHaveLength(5);
-		expect(halfStars).toContain('aria-label="1 star" aria-checked="false" tabindex="0"');
+		expect(halfStars).toContain('0.5 out of 5 stars');
+		expect(halfStars.match(/data-active="true"/g)).toHaveLength(1);
+		expect(halfStars.match(/data-active="false"/g)).toHaveLength(4);
+		expect(halfStars.match(/aria-checked="true"/g)).toHaveLength(1);
+		expect(halfStars).toContain('aria-label="1 star" aria-checked="true" tabindex="0"');
 		expect(halfStars).toContain('data-rating-clear="history-21"');
 		expect(halfStars).toContain('Clear rating');
 
@@ -110,11 +145,11 @@ describe('shared StarRating component', () => {
 		expect(threeQuarterBadge).toContain('3.75 ★');
 		expect(threeQuarterBadge).toContain('Your rating: 3.75 stars');
 		expect(threeQuarterStars.match(/role="radio"/g)).toHaveLength(5);
-		expect(threeQuarterStars.match(/data-active="true"/g)).toHaveLength(3);
-		expect(threeQuarterStars.match(/data-active="false"/g)).toHaveLength(2);
-		expect(threeQuarterStars.match(/aria-checked="true"/g)).toBeNull();
-		expect(threeQuarterStars.match(/aria-checked="false"/g)).toHaveLength(5);
-		expect(threeQuarterStars).toContain('aria-label="1 star" aria-checked="false" tabindex="0"');
+		expect(threeQuarterStars).toContain('3.75 out of 5 stars');
+		expect(threeQuarterStars.match(/data-active="true"/g)).toHaveLength(4);
+		expect(threeQuarterStars.match(/data-active="false"/g)).toHaveLength(1);
+		expect(threeQuarterStars.match(/aria-checked="true"/g)).toHaveLength(1);
+		expect(threeQuarterStars).toContain('aria-label="4 stars" aria-checked="true" tabindex="0"');
 		expect(threeQuarterStars).toContain('data-rating-clear="recent-22"');
 		expect(threeQuarterStars).toContain('Clear rating');
 	});

@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import json
 from urllib.parse import parse_qs, urlparse
 
@@ -567,7 +567,7 @@ def test_scan_source_warm_rescan_skips_items_missing_genres_or_release_date(tmp_
 
     # Once metadata_checked_at ages past CANDIDATE_METADATA_RETRY_DAYS, item becomes eligible again.
     expired_checked_at = (
-        datetime.now(timezone.utc)
+        datetime.now(UTC)
         - timedelta(days=ingestion.CANDIDATE_METADATA_RETRY_DAYS + 1)
     ).isoformat(timespec="microseconds")
     with transaction() as con:

@@ -2464,11 +2464,11 @@ def test_heartbeat_defers_lease_renewal_while_profile_database_lock_is_held(
 def test_live_profile_restore_fences_and_quiesces_without_blocking_other_tenants(
     identity_store,
 ):
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
 
     alice = profiles.create_account("tenant-alice", "tenant-alice-password-long")
     bob = profiles.create_account("tenant-bob", "tenant-bob-password-long")
-    sync_time = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
+    sync_time = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
 
     for account, rss_url in (
         (alice, "https://www.goodreads.com/review/list_rss/alice"),
@@ -5100,3 +5100,1241 @@ def test_admin_password_reset_blocks_sso_only_accounts_and_rejects_reserved_user
 
     reloaded = profiles.account_by_id(sso_reader["id"])
     assert reloaded["must_change_password"] is False
+
+
+def test_update_password_clears_session_and_pwchange_lockouts_for_surrogate_and_claimed_usernames_while_keeping_ip_lockouts(
+    identity_store,
+):
+    from datetime import timedelta
+
+    sso_reader = profiles.create_oidc_account(
+        "https://identity.example",
+        "lockout-enroll-subject",
+        "lockout-enroll@example.test",
+        "Lockout Enroll Reader",
+    )
+    surrogate_norm = sso_reader["username"]
+    claimed_display = "Claimed-Lockout-Reader"
+    claimed_norm = profiles.normalize_username(claimed_display)
+
+    enrolled_cred = f"enroll-{uuid.uuid4().hex}"
+    rotated_cred = f"rotate-{uuid.uuid4().hex}"
+    admin_cred = f"admin-{uuid.uuid4().hex}"
+
+    session_bucket = "session:enrollsessiondigest"
+    pwchange_bucket = "pwchange:203.0.113.88"
+    ip_bucket = "203.0.113.88"
+
+    now_dt = profiles.utc_now()
+    now_iso = profiles.iso(now_dt)
+    unlock_iso = profiles.iso(now_dt + timedelta(minutes=15))
+
+    with profiles.auth_connect() as con:
+        for norm_name in (surrogate_norm, claimed_norm):
+            for bucket in (session_bucket, pwchange_bucket, ip_bucket):
+                for _ in range(profiles.LOGIN_FAILURE_LIMIT):
+                    con.execute(
+                        "INSERT INTO login_attempts(normalized_username,remote_address,succeeded,attempted_at) "
+                        "VALUES(?,?,0,?)",
+                        (norm_name, bucket, now_iso),
+                    )
+                con.execute(
+                    "INSERT INTO auth_meta(key,value) VALUES(?,?)",
+                    (profiles._lockout_notice_key(norm_name, bucket), unlock_iso),
+                )
+
+    profiles.update_password(sso_reader["id"], enrolled_cred, username=claimed_display)
+
+    def count_failed(con, norm_name: str, bucket: str) -> int:
+        return con.execute(
+            "SELECT COUNT(*) FROM login_attempts WHERE normalized_username=? AND remote_address=? AND succeeded=0",
+            (norm_name, bucket),
+        ).fetchone()[0]
+
+    def has_notice(con, norm_name: str, bucket: str) -> bool:
+        return (
+            con.execute(
+                "SELECT 1 FROM auth_meta WHERE key=?",
+                (profiles._lockout_notice_key(norm_name, bucket),),
+            ).fetchone()
+            is not None
+        )
+
+    with profiles.auth_connect() as con:
+        for norm_name in (surrogate_norm, claimed_norm):
+            assert count_failed(con, norm_name, session_bucket) == 0
+            assert count_failed(con, norm_name, pwchange_bucket) == 0
+            assert has_notice(con, norm_name, session_bucket) is False
+            assert has_notice(con, norm_name, pwchange_bucket) is False
+            assert count_failed(con, norm_name, ip_bucket) == profiles.LOGIN_FAILURE_LIMIT
+            assert has_notice(con, norm_name, ip_bucket) is True
+
+    # IP login lockout remains active on the claimed username, while session/pwchange verification succeeds.
+    with pytest.raises(profiles.LoginRateLimitError):
+        profiles.authenticate_local(claimed_display, enrolled_cred, ip_bucket)
+    verified = profiles.authenticate_local(
+        claimed_display,
+        enrolled_cred,
+        session_bucket,
+        scope="session",
+        client_address=ip_bucket,
+    )
+    assert verified is not None
+    assert verified["id"] == sso_reader["id"]
+    assert profiles.authenticate_local(claimed_display, enrolled_cred, "198.51.100.77") is not None
+
+    # Re-lock session and pwchange buckets on the local username, then rotate password again.
+    rotate_session_bucket = "session:rotatesessiondigest"
+    for _ in range(profiles.LOGIN_FAILURE_LIMIT):
+        assert (
+            profiles.authenticate_local(
+                claimed_display,
+                WRONG_PASSWORD,
+                rotate_session_bucket,
+                scope="session",
+                client_address=ip_bucket,
+            )
+            is None
+        )
+    with pytest.raises(profiles.LoginRateLimitError):
+        profiles.authenticate_local(
+            claimed_display,
+            enrolled_cred,
+            rotate_session_bucket,
+            scope="session",
+            client_address=ip_bucket,
+        )
+
+    profiles.update_password(sso_reader["id"], rotated_cred)
+
+    with profiles.auth_connect() as con:
+        assert count_failed(con, claimed_norm, rotate_session_bucket) == 0
+        assert count_failed(con, claimed_norm, pwchange_bucket) == 0
+        assert has_notice(con, claimed_norm, rotate_session_bucket) is False
+        assert has_notice(con, claimed_norm, pwchange_bucket) is False
+        assert count_failed(con, claimed_norm, ip_bucket) == profiles.LOGIN_FAILURE_LIMIT
+        assert has_notice(con, claimed_norm, ip_bucket) is True
+
+    with pytest.raises(profiles.LoginRateLimitError):
+        profiles.authenticate_local(claimed_display, rotated_cred, ip_bucket)
+
+    # Admin password reset clears the remaining IP lockout too.
+    profiles.reset_password(sso_reader["id"], admin_cred)
+    with profiles.auth_connect() as con:
+        assert count_failed(con, claimed_norm, ip_bucket) == 0
+        assert has_notice(con, claimed_norm, ip_bucket) is False
+    reset_authenticated = profiles.authenticate_local(claimed_display, admin_cred, ip_bucket)
+    assert reset_authenticated is not None
+    assert reset_authenticated["must_change_password"] is True
+
+
+def test_password_update_and_reset_deactivation_during_hashing_rolls_back(
+    identity_store, monkeypatch
+):
+    initial_cred = f"init-{uuid.uuid4().hex}"
+    next_cred = f"next-{uuid.uuid4().hex}"
+    reader = profiles.create_account("race-deactivate-reader", initial_cred)
+    active_session, _ = profiles.create_session(reader["id"])
+    api_tok = profiles.create_profile_api_token(reader["profile_id"], "Race Token")["token"]
+    assert profiles.authenticate_api_token(api_tok) is not None
+    assert profiles.has_cached_api_token(api_tok) is True
+
+    with profiles.auth_connect() as con:
+        before = con.execute(
+            "SELECT password_hash, auth_version FROM accounts WHERE id=?",
+            (reader["id"],),
+        ).fetchone()
+
+    class DeactivatingHasher:
+        def hash(self, raw_value: str) -> str:
+            with profiles.auth_connect() as con:
+                con.execute(
+                    "UPDATE accounts SET status='disabled' WHERE id=?",
+                    (reader["id"],),
+                )
+            return f"custom-hash:{raw_value}"
+
+    monkeypatch.setattr(profiles, "PASSWORD_HASHER", DeactivatingHasher())
+
+    with pytest.raises(LookupError, match="Account not found"):
+        profiles.update_password(reader["id"], next_cred)
+    assert profiles.has_cached_api_token(api_tok) is True
+
+    with profiles.auth_connect() as con:
+        mid = con.execute(
+            "SELECT password_hash, auth_version FROM accounts WHERE id=?",
+            (reader["id"],),
+        ).fetchone()
+        revoked = con.execute(
+            "SELECT revoked_at FROM auth_sessions WHERE account_id=?",
+            (reader["id"],),
+        ).fetchone()["revoked_at"]
+        assert mid["password_hash"] == before["password_hash"]
+        assert mid["auth_version"] == before["auth_version"]
+        assert revoked is None
+        con.execute("UPDATE accounts SET status='active' WHERE id=?", (reader["id"],))
+
+    with pytest.raises(LookupError, match="Account not found"):
+        profiles.reset_password(reader["id"], next_cred)
+    assert profiles.has_cached_api_token(api_tok) is True
+
+    with profiles.auth_connect() as con:
+        after = con.execute(
+            "SELECT password_hash, auth_version FROM accounts WHERE id=?",
+            (reader["id"],),
+        ).fetchone()
+        revoked_after = con.execute(
+            "SELECT revoked_at FROM auth_sessions WHERE account_id=?",
+            (reader["id"],),
+        ).fetchone()["revoked_at"]
+    assert after["password_hash"] == before["password_hash"]
+    assert after["auth_version"] == before["auth_version"]
+    assert revoked_after is None
+    assert active_session
+
+
+def test_worker_stop_cancels_after_grace_joins_heartbeat_before_requeue_and_shields_release(
+    identity_store, monkeypatch
+):
+    assert jobs.JOB_LEASE_SECONDS == 300
+    assert jobs.JOB_MAX_ATTEMPTS == 3
+    assert jobs.JOB_STOP_GRACE_SECONDS == 5.0
+
+    monkeypatch.setattr(jobs, "JOB_STOP_GRACE_SECONDS", 0.25)
+    monkeypatch.setattr(jobs, "JOB_HEARTBEAT_SECONDS", 0.02)
+
+    with profile_scope("legacy"):
+        initialize(seed_demo=False)
+        job_id = enqueue_job("sync", dedupe=True)
+
+    cancelled_at: float | None = None
+    heartbeat_threads_at_requeue: list[bool] = []
+    real_requeue = jobs._requeue_aborted_job
+
+    def spy_requeue(profile_id: str, jid: str, lease_token: str, epoch: int) -> bool:
+        import threading as _threading
+
+        hb_alive = any(
+            t.is_alive() and t.name == f"job-heartbeat-{jid[:8]}"
+            for t in _threading.enumerate()
+        )
+        heartbeat_threads_at_requeue.append(hb_alive)
+        time.sleep(0.05)
+        return real_requeue(profile_id, jid, lease_token, epoch)
+
+    monkeypatch.setattr(jobs, "_requeue_aborted_job", spy_requeue)
+
+    async def run_graceful_stop():
+        nonlocal cancelled_at
+        started = asyncio.Event()
+
+        async def slow_sync_handler(kind: str):
+            nonlocal cancelled_at
+            assert kind == "sync"
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled_at = time.monotonic()
+                raise
+
+        stop = asyncio.Event()
+        worker = asyncio.create_task(worker_loop(slow_sync_handler, stop))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        stop_set_at = time.monotonic()
+        stop.set()
+        # During the cooperative window, the handler is still running.
+        await asyncio.sleep(0.03)
+        assert cancelled_at is None
+        await asyncio.wait_for(worker, timeout=2.0)
+        assert cancelled_at is not None
+        assert cancelled_at - stop_set_at >= 0.20
+
+    asyncio.run(run_graceful_stop())
+    assert heartbeat_threads_at_requeue == [False]
+
+    with profile_scope("legacy"), connect() as con:
+        row_after = con.execute(
+            "SELECT status,lease_token,heartbeat_at,started_at,attempts FROM jobs WHERE id=?",
+            (job_id,),
+        ).fetchone()
+    assert row_after["status"] == "queued"
+    assert row_after["lease_token"] is None
+    assert row_after["heartbeat_at"] is None
+    assert row_after["started_at"] is None
+    assert row_after["attempts"] == 0
+
+    # Now verify outer task cancellation arriving mid-_requeue_aborted_job still completes lease release.
+    requeue_entered = Event()
+    release_requeue = Event()
+
+    def blocking_requeue(profile_id: str, jid: str, lease_token: str, epoch: int) -> bool:
+        import threading as _threading
+
+        hb_alive = any(
+            t.is_alive() and t.name == f"job-heartbeat-{jid[:8]}"
+            for t in _threading.enumerate()
+        )
+        heartbeat_threads_at_requeue.append(hb_alive)
+        requeue_entered.set()
+        release_requeue.wait(timeout=2.0)
+        return real_requeue(profile_id, jid, lease_token, epoch)
+
+    monkeypatch.setattr(jobs, "_requeue_aborted_job", blocking_requeue)
+
+    async def run_shielded_outer_cancel():
+        started = asyncio.Event()
+
+        async def slow_sync_handler(kind: str):
+            assert kind == "sync"
+            started.set()
+            await asyncio.Event().wait()
+
+        stop = asyncio.Event()
+        worker = asyncio.create_task(worker_loop(slow_sync_handler, stop))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            stop.set()
+            assert await asyncio.to_thread(requeue_entered.wait, 2.0)
+            # Cancel the outer worker task while _requeue_aborted_job is executing.
+            worker.cancel()
+            await asyncio.sleep(0.02)
+            release_requeue.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(worker, timeout=2.0)
+        finally:
+            release_requeue.set()
+            stop.set()
+
+    asyncio.run(run_shielded_outer_cancel())
+    assert heartbeat_threads_at_requeue == [False, False]
+
+    with profile_scope("legacy"), connect() as con:
+        shielded_row = con.execute(
+            "SELECT status,lease_token,attempts FROM jobs WHERE id=?",
+            (job_id,),
+        ).fetchone()
+    assert shielded_row["status"] == "queued"
+    assert shielded_row["lease_token"] is None
+    assert shielded_row["attempts"] == 0
+
+    # Verify lost-lease cancellation does NOT call _requeue_aborted_job or refund attempts,
+    # allowing _reap_abandoned_jobs() to fail a job that exhausts JOB_MAX_ATTEMPTS.
+    monkeypatch.setattr(jobs, "JOB_LEASE_SECONDS", 0.08)
+    monkeypatch.setattr(jobs, "JOB_DEFERRED_HEARTBEAT_RETRY_SECONDS", 0.02)
+    monkeypatch.setattr(jobs, "JOB_REAPER_SECONDS", 0.02)
+    lost_lease_requeues: list[str] = []
+
+    def unexpected_requeue(profile_id: str, jid: str, lease_token: str, epoch: int) -> bool:
+        lost_lease_requeues.append(jid)
+        return real_requeue(profile_id, jid, lease_token, epoch)
+
+    monkeypatch.setattr(jobs, "_requeue_aborted_job", unexpected_requeue)
+    with profile_scope("legacy"), transaction() as con:
+        con.execute(
+            "UPDATE jobs SET attempts=? WHERE id=?",
+            (jobs.JOB_MAX_ATTEMPTS - 1, job_id),
+        )
+        legacy_path = profile_database_path("legacy")
+
+    async def run_lost_lease_max_attempts():
+        in_handler = Event()
+        handler_cancelled = Event()
+        lock_held = Event()
+        release_lock = Event()
+        stop = asyncio.Event()
+
+        def hold_lock():
+            with database_lock(legacy_path):
+                lock_held.set()
+                release_lock.wait(timeout=2.0)
+
+        async def hung_handler(kind: str):
+            assert kind == "sync"
+            in_handler.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                handler_cancelled.set()
+                raise
+
+        worker = asyncio.create_task(worker_loop(hung_handler, stop))
+        holder = Thread(target=hold_lock, daemon=True)
+        try:
+            assert await asyncio.to_thread(in_handler.wait, 2.0)
+            holder.start()
+            assert await asyncio.to_thread(lock_held.wait, 2.0)
+            assert await asyncio.to_thread(handler_cancelled.wait, 2.0)
+            release_lock.set()
+            await asyncio.to_thread(holder.join, 2.0)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with profile_scope("legacy"), connect() as con:
+                    st = con.execute(
+                        "SELECT status FROM jobs WHERE id=?", (job_id,)
+                    ).fetchone()["status"]
+                if st == "failed":
+                    break
+                await asyncio.sleep(0.02)
+            stop.set()
+            await asyncio.wait_for(worker, timeout=2.0)
+        finally:
+            release_lock.set()
+            stop.set()
+            await asyncio.gather(worker, return_exceptions=True)
+            if holder.is_alive():
+                await asyncio.to_thread(holder.join, 2.0)
+
+    asyncio.run(run_lost_lease_max_attempts())
+    assert lost_lease_requeues == []
+    with profile_scope("legacy"), connect() as con:
+        expired_row = con.execute(
+            "SELECT status,lease_token,attempts,error FROM jobs WHERE id=?",
+            (job_id,),
+        ).fetchone()
+    assert expired_row["status"] == "failed"
+    assert expired_row["lease_token"] is None
+    assert expired_row["attempts"] == jobs.JOB_MAX_ATTEMPTS
+    assert "Job lease expired after maximum attempts" in (expired_row["error"] or "")
+
+
+def test_worker_stop_preserves_cooperative_quality_subbatch_and_survives_three_graceful_restarts(
+    identity_store, monkeypatch
+):
+    import json
+    from afterword_engine import quality as quality_module
+
+    # 1. Cooperative subbatch stop in quality.py completes cleanly within the 5s grace window.
+    monkeypatch.setattr(jobs, "JOB_STOP_GRACE_SECONDS", 5.0)
+    monkeypatch.setattr(quality_module, "QUALITY_AUDIT_SUBBATCH_SIZE", 1)
+
+    with profile_scope("legacy"):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            source_id = con.execute(
+                "INSERT INTO sources(name,url,kind,enabled) VALUES('Coop Feed','https://example.com/coop-feed','web',1)"
+            ).lastrowid
+            for idx in range(3):
+                cid = con.execute(
+                    "INSERT INTO candidates(title,author,source_url,source_id,status,normalized_key) "
+                    "VALUES(?,?,?,?,'new',?)",
+                    (
+                        f"Coop Book {idx}",
+                        "Coop Author",
+                        f"https://example.com/coop-{idx}",
+                        source_id,
+                        f"coop-book-{idx}",
+                    ),
+                ).lastrowid
+                con.execute(
+                    "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,audit_version) VALUES(?,'pending',0)",
+                    (cid,),
+                )
+        quality_job_id = enqueue_job("candidate_quality", dedupe=True)
+
+    audited_titles: list[str] = []
+
+    async def run_cooperative_quality():
+        stop_for_quality = asyncio.Event()
+
+        async def fake_audit_one(candidate, *_args, **_kwargs):
+            audited_titles.append(candidate["title"])
+            # Signal shutdown during the first subbatch; quality.py must finish subbatch 1
+            # cooperatively and exit without waiting 5s or raising CancelledError.
+            stop_for_quality.set()
+            return {
+                "candidate_id": int(candidate["id"]),
+                "quality_status": "accepted",
+                "quality_score": 0.9,
+                "flags": [],
+                "provider": "openlibrary",
+                "provider_id": "OL1W",
+                "work_id": "openlibrary:OL1W",
+                "isbn13": "",
+                "isbn10": "",
+            }
+
+        monkeypatch.setattr(quality_module, "_audit_one", fake_audit_one)
+
+        async def quality_handler(kind: str):
+            assert kind == "candidate_quality"
+            return await quality_module.audit_candidates(only_pending=True, limit=10)
+
+        await asyncio.wait_for(
+            worker_loop(quality_handler, stop_for_quality), timeout=3.0
+        )
+
+    started_wall = time.monotonic()
+    asyncio.run(run_cooperative_quality())
+    quality_elapsed = time.monotonic() - started_wall
+    assert quality_elapsed < 1.5
+    assert len(audited_titles) == 1
+
+    with profile_scope("legacy"), connect() as con:
+        qjob = con.execute(
+            "SELECT status,result,lease_token FROM jobs WHERE id=?",
+            (quality_job_id,),
+        ).fetchone()
+    assert qjob["status"] == "complete"
+    assert qjob["lease_token"] is None
+    parsed_result = json.loads(qjob["result"])
+    assert parsed_result["stopped"] is True
+    assert parsed_result["audited"] == 1
+
+    # 2. Three consecutive graceful restarts during an active job keep attempts == 0,
+    #    never mark the job failed, preserve unowned leases, and allow run #4 to succeed.
+    monkeypatch.setattr(jobs, "JOB_STOP_GRACE_SECONDS", 0.05)
+    fresh_ts = jobs.now()
+    with profile_scope("legacy"):
+        sync_job_id = enqueue_job("sync", dedupe=True)
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO jobs(id,kind,status,started_at,heartbeat_at,lease_token,attempts) "
+                "VALUES('foreign-running','score','running',?,?,'other-worker-token',2)",
+                (fresh_ts, fresh_ts),
+            )
+
+    allow_completion = False
+
+    async def restartable_handler(kind: str):
+        assert kind == "sync"
+        if not allow_completion:
+            await asyncio.Event().wait()
+        return {"synced": True}
+
+    for restart_idx in range(3):
+        in_flight = asyncio.Event()
+
+        async def wrapped_handler(kind: str):
+            in_flight.set()
+            return await restartable_handler(kind)
+
+        async def run_single_restart():
+            stop = asyncio.Event()
+            worker = asyncio.create_task(worker_loop(wrapped_handler, stop))
+            await asyncio.wait_for(in_flight.wait(), timeout=2.0)
+            stop.set()
+            await asyncio.wait_for(worker, timeout=2.0)
+
+        asyncio.run(run_single_restart())
+        with profile_scope("legacy"), connect() as con:
+            state = con.execute(
+                "SELECT status,attempts,lease_token,error FROM jobs WHERE id=?",
+                (sync_job_id,),
+            ).fetchone()
+            foreign = con.execute(
+                "SELECT status,attempts,lease_token FROM jobs WHERE id='foreign-running'"
+            ).fetchone()
+            deduped_id = enqueue_job("sync", dedupe=True)
+        assert deduped_id == sync_job_id
+        assert state["status"] == "queued", f"restart {restart_idx} left status={state['status']}"
+        assert state["attempts"] == 0
+        assert state["lease_token"] is None
+        assert state["error"] is None
+        assert foreign["status"] == "running"
+        assert foreign["lease_token"] == "other-worker-token"
+        assert foreign["attempts"] == 2
+
+    allow_completion = True
+
+    async def run_final_completion():
+        stop = asyncio.Event()
+
+        async def completing_handler(kind: str):
+            res = await restartable_handler(kind)
+            stop.set()
+            return res
+
+        await asyncio.wait_for(worker_loop(completing_handler, stop), timeout=2.0)
+
+    asyncio.run(run_final_completion())
+    with profile_scope("legacy"), connect() as con:
+        completed = con.execute(
+            "SELECT status,attempts,lease_token,result FROM jobs WHERE id=?",
+            (sync_job_id,),
+        ).fetchone()
+    assert completed["status"] == "complete"
+    assert completed["attempts"] == 1
+    assert completed["lease_token"] is None
+    assert json.loads(completed["result"]) == {"synced": True}
+
+
+def test_legacy_auth_sessions_migration_backfills_opaque_ids_idempotently(
+    tmp_path: Path, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+
+    legacy_root = tmp_path / "legacy-auth-upgrade"
+    legacy_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "db", str(legacy_root / "afterword.db"))
+    auth_file = profiles.auth_path()
+    auth_file.parent.mkdir(parents=True, exist_ok=True)
+
+    now_iso = datetime.now(UTC).isoformat(timespec="seconds")
+    future_iso = (datetime.now(UTC) + timedelta(days=7)).isoformat(timespec="seconds")
+    raw_token_1 = "legacy-raw-token-one"
+    raw_token_2 = "legacy-raw-token-two"
+    hash_1 = hashlib.sha256(raw_token_1.encode()).hexdigest()
+    hash_2 = hashlib.sha256(raw_token_2.encode()).hexdigest()
+
+    con = sqlite3.connect(auth_file)
+    try:
+        con.executescript(
+            """
+            CREATE TABLE profiles (
+                id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                profile_id TEXT NOT NULL UNIQUE REFERENCES profiles(id),
+                username TEXT NOT NULL,
+                normalized_username TEXT NOT NULL UNIQUE,
+                has_local_username INTEGER NOT NULL DEFAULT 1,
+                display_name TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT 'user',
+                status TEXT NOT NULL DEFAULT 'active',
+                password_hash TEXT,
+                must_change_password INTEGER NOT NULL DEFAULT 0,
+                auth_version INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE auth_sessions (
+                token_hash TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                auth_version INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                idle_expires_at TEXT NOT NULL,
+                absolute_expires_at TEXT NOT NULL,
+                revoked_at TEXT,
+                enrollment_verified_at TEXT
+            );
+            """
+        )
+        con.execute(
+            "INSERT INTO profiles(id, display_name, created_at) VALUES('legacy', 'My profile', ?)",
+            (now_iso,),
+        )
+        con.execute(
+            "INSERT INTO accounts(id, profile_id, username, normalized_username, has_local_username, "
+            "display_name, role, status, password_hash, must_change_password, auth_version, created_at, updated_at) "
+            "VALUES('acc-legacy', 'legacy', 'upgraded', 'upgraded', 1, 'Upgraded', 'admin', 'active', "
+            "'argon2-placeholder', 0, 1, ?, ?)",
+            (now_iso, now_iso),
+        )
+        con.execute(
+            "INSERT INTO auth_sessions(token_hash, account_id, auth_version, created_at, last_seen_at, idle_expires_at, absolute_expires_at) "
+            "VALUES(?, 'acc-legacy', 1, ?, ?, ?, ?)",
+            (hash_1, now_iso, now_iso, future_iso, future_iso),
+        )
+        con.execute(
+            "INSERT INTO auth_sessions(token_hash, account_id, auth_version, created_at, last_seen_at, idle_expires_at, absolute_expires_at, revoked_at) "
+            "VALUES(?, 'acc-legacy', 1, ?, ?, ?, ?, ?)",
+            (hash_2, now_iso, now_iso, future_iso, future_iso, now_iso),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    # Run initialize_auth twice to confirm idempotent migration and unique index creation.
+    profiles.initialize_auth()
+    profiles.initialize_auth()
+
+    with profiles.auth_connect() as verify_con:
+        cols = {
+            row[1]
+            for row in verify_con.execute("PRAGMA table_info(auth_sessions)").fetchall()
+        }
+        assert {"session_id", "client_label", "auth_method", "ip_prefix"}.issubset(cols)
+        migrated_rows = verify_con.execute(
+            "SELECT token_hash, session_id, client_label, auth_method, ip_prefix FROM auth_sessions"
+        ).fetchall()
+        assert len(migrated_rows) == 2
+        seen_ids = set()
+        for row in migrated_rows:
+            assert row["session_id"]
+            assert row["session_id"] not in {hash_1, hash_2}
+            assert row["client_label"] == "Web browser"
+            assert row["auth_method"] == "password"
+            assert row["ip_prefix"] == ""
+            seen_ids.add(row["session_id"])
+        assert len(seen_ids) == 2
+
+    listed = profiles.list_account_sessions("acc-legacy", current_token_hash=hash_1)
+    assert len(listed) == 1
+    assert listed[0]["is_current"] is True
+    assert listed[0]["client_label"] == "Web browser"
+    assert "token_hash" not in listed[0]
+    assert hash_1 not in str(listed)
+
+
+@respx.mock
+def test_session_metadata_allowlist_and_trusted_proxy_ip_prefix_across_auth_endpoints(
+    tmp_path: Path, monkeypatch, caplog
+):
+    fresh_root = tmp_path / "fresh-setup"
+    fresh_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "db", str(fresh_root / "afterword.db"))
+    monkeypatch.setattr(settings, "service_secret", "")
+    profiles.initialize_auth()
+
+    # User-Agent parser only emits allowlisted coarse labels and drops arbitrary strings/newlines.
+    malicious_ua = "EvilBrowser/1.0\r\naction=forged_log token=secret"
+    assert profiles.parse_client_label(malicious_ua) == "Web browser"
+    assert profiles.parse_client_label(
+        "Mozilla/5.0 (Linux; U; Android 2.0; en-us;) AppleWebKit/533.1 (Kobo Touch)"
+    ) == "Kobo e-reader"
+    assert profiles.parse_client_label(
+        "Mozilla/5.0 (X11; U; Linux armv7l like Android; en-us) Kindle/3.0+"
+    ) == "Kindle"
+
+    caplog.set_level(logging.INFO)
+    with TestClient(app) as client:
+        # 1. /auth/setup without trusted service_secret must NOT record spoofed client IP prefixes.
+        setup_res = client.post(
+            "/auth/setup",
+            headers={
+                "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14.0; rv:132.0) Gecko/20100101 Firefox/132.0",
+                "x-bookward-client-ip": "198.51.100.77",
+            },
+            json={
+                "username": "founder",
+                "password": "founder-password-1234",
+                "display_name": "Founder",
+            },
+        )
+        assert setup_res.status_code == 200
+        setup_token = setup_res.json()["session_token"]
+        setup_sessions = client.get(
+            "/auth/sessions", headers={"x-bookward-session": setup_token}
+        ).json()["sessions"]
+        assert len(setup_sessions) == 1
+        assert setup_sessions[0]["client_label"] == "Firefox on macOS"
+        assert setup_sessions[0]["auth_method"] == "password"
+        assert setup_sessions[0]["ip_prefix"] == ""
+
+        # Enable trusted proxy forwarding via service_secret.
+        monkeypatch.setattr(settings, "service_secret", "internal-proxy-secret")
+
+        # 2. /auth/login records masked /24 IPv4 prefix and allowlisted label, stripping raw UA.
+        login_res = client.post(
+            "/auth/login",
+            headers={
+                "x-bookward-service": "internal-proxy-secret",
+                "x-bookward-client-ip": "198.51.100.77",
+                "x-bookward-client-label": malicious_ua,
+                "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Version/18.1 Mobile/15E148 Safari/604.1",
+            },
+            json={"username": "founder", "password": "founder-password-1234"},
+        )
+        assert login_res.status_code == 200
+        login_token = login_res.json()["session_token"]
+
+        # 3. /auth/password/change rotates session and records IPv6 /48 prefix + coarse label.
+        pw_change_res = client.post(
+            "/auth/password/change",
+            headers={
+                "x-bookward-service": "internal-proxy-secret",
+                "x-bookward-session": login_token,
+                "x-bookward-client-ip": "2001:db8:cafe:1234:5678::99",
+                "x-bookward-client-label": "Kobo e-reader",
+            },
+            json={
+                "current_password": "founder-password-1234",
+                "new_password": "founder-rotated-password-5678",
+            },
+        )
+        assert pw_change_res.status_code == 200
+        rotated_token = pw_change_res.json()["session_token"]
+        rotated_sessions = client.get(
+            "/auth/sessions",
+            headers={
+                "x-bookward-service": "internal-proxy-secret",
+                "x-bookward-session": rotated_token,
+            },
+        ).json()["sessions"]
+        assert len(rotated_sessions) == 1
+        assert rotated_sessions[0]["client_label"] == "Kobo e-reader"
+        assert rotated_sessions[0]["auth_method"] == "password"
+        assert rotated_sessions[0]["ip_prefix"] == "2001:db8:cafe::/48"
+
+        # 4. /auth/oidc/callback records auth_method == 'oidc', coarse label, and /24 prefix.
+        issuer = "https://idp.session.example"
+        client_id = "bookward-session-client"
+        monkeypatch.setattr(settings, "oidc_issuer", issuer)
+        monkeypatch.setattr(settings, "oidc_client_id", client_id)
+        monkeypatch.setattr(settings, "oidc_client_secret", "oidc-session-secret")
+        monkeypatch.setattr(
+            settings, "oidc_redirect_uri", "https://bookward.example/auth/oidc/callback"
+        )
+        monkeypatch.setattr(settings, "oidc_auto_provision", True)
+
+        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        public = private_key.public_key().public_numbers()
+
+        def encoded_integer(value: int) -> str:
+            raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
+            return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+        respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "issuer": issuer,
+                    "authorization_endpoint": f"{issuer}/authorize",
+                    "token_endpoint": f"{issuer}/token",
+                    "jwks_uri": f"{issuer}/jwks",
+                },
+            )
+        )
+        respx.get(f"{issuer}/jwks").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "keys": [
+                        {
+                            "kty": "RSA",
+                            "use": "sig",
+                            "alg": "RS256",
+                            "kid": "session-oidc-key",
+                            "n": encoded_integer(public.n),
+                            "e": encoded_integer(public.e),
+                        }
+                    ]
+                },
+            )
+        )
+        expected_nonce = ""
+
+        def issue_oidc_token(_req):
+            now = int(time.time())
+            signed = jwt.encode(
+                {
+                    "iss": issuer,
+                    "sub": "oidc-session-subject-1",
+                    "aud": client_id,
+                    "iat": now,
+                    "exp": now + 600,
+                    "nonce": expected_nonce,
+                    "email": "ereader@example.test",
+                    "name": "OIDC Reader",
+                },
+                private_key,
+                algorithm="RS256",
+                headers={"kid": "session-oidc-key"},
+            )
+            return httpx.Response(200, json={"id_token": signed})
+
+        respx.post(f"{issuer}/token").mock(side_effect=issue_oidc_token)
+
+        start = client.get(
+            "/auth/oidc/start", headers={"x-bookward-service": "internal-proxy-secret"}
+        )
+        assert start.status_code == 200
+        auth_query = parse_qs(urlparse(start.json()["authorization_url"]).query)
+        expected_nonce = auth_query["nonce"][0]
+
+        callback = client.get(
+            "/auth/oidc/callback",
+            params={"code": "valid-oidc-code", "state": auth_query["state"][0]},
+            headers={
+                "x-bookward-service": "internal-proxy-secret",
+                "x-oidc-state": start.json()["csrf"],
+                "x-bookward-client-ip": "203.0.113.200",
+                "x-bookward-client-label": "Kindle",
+            },
+        )
+        assert callback.status_code == 200
+        oidc_token = callback.json()["session_token"]
+        oidc_sessions = client.get(
+            "/auth/sessions",
+            headers={
+                "x-bookward-service": "internal-proxy-secret",
+                "x-bookward-session": oidc_token,
+            },
+        ).json()["sessions"]
+        assert len(oidc_sessions) == 1
+        assert oidc_sessions[0]["client_label"] == "Kindle"
+        assert oidc_sessions[0]["auth_method"] == "oidc"
+        assert oidc_sessions[0]["ip_prefix"] == "203.0.113.0/24"
+
+    # Never log raw session tokens or SHA-256 token_hash digests.
+    for sensitive in (
+        setup_token,
+        login_token,
+        rotated_token,
+        oidc_token,
+        hashlib.sha256(rotated_token.encode()).hexdigest(),
+        hashlib.sha256(oidc_token.encode()).hexdigest(),
+    ):
+        assert all(sensitive not in rec.getMessage() for rec in caplog.records)
+
+
+def test_list_and_revoke_sessions_for_password_and_oidc_only_accounts(identity_store, caplog):
+    from datetime import UTC, datetime, timedelta
+
+    reader = profiles.create_account("multisess", "multisess-password-long", "Multi Reader")
+    other_reader = profiles.create_account("neighbor", "neighbor-password-long", "Neighbor")
+    sso_only = profiles.create_oidc_account(
+        "https://idp.example.test",
+        "sso-multisess-sub",
+        "sso-multi@example.test",
+        "SSO Multi Reader",
+    )
+
+    desktop_token, _ = profiles.create_session(
+        reader["id"],
+        client_label="Firefox on macOS",
+        auth_method="password",
+        ip_prefix="198.51.100.0/24",
+    )
+    phone_token, _ = profiles.create_session(
+        reader["id"],
+        client_label="Safari on iPhone",
+        auth_method="password",
+        ip_prefix="198.51.100.0/24",
+    )
+    kobo_token, _ = profiles.create_session(
+        reader["id"],
+        client_label="Kobo e-reader",
+        auth_method="oidc",
+        ip_prefix="",
+    )
+    expired_token, _ = profiles.create_session(reader["id"], client_label="Chrome on Linux")
+    revoked_token, _ = profiles.create_session(reader["id"], client_label="Edge on Windows")
+    stale_ver_token, _ = profiles.create_session(reader["id"], client_label="Opera on Windows")
+    neighbor_token, _ = profiles.create_session(other_reader["id"], client_label="Chrome on macOS")
+
+    past_iso = (datetime.now(UTC) - timedelta(hours=2)).isoformat(timespec="seconds")
+    with profiles.auth_connect() as con:
+        con.execute(
+            "UPDATE auth_sessions SET idle_expires_at=?, absolute_expires_at=? WHERE token_hash=?",
+            (past_iso, past_iso, hashlib.sha256(expired_token.encode()).hexdigest()),
+        )
+        con.execute(
+            "UPDATE auth_sessions SET revoked_at=? WHERE token_hash=?",
+            (past_iso, hashlib.sha256(revoked_token.encode()).hexdigest()),
+        )
+        con.execute(
+            "UPDATE auth_sessions SET auth_version=999 WHERE token_hash=?",
+            (hashlib.sha256(stale_ver_token.encode()).hexdigest(),),
+        )
+
+    neighbor_session_id = profiles.list_account_sessions(
+        other_reader["id"],
+        current_token_hash=hashlib.sha256(neighbor_token.encode()).hexdigest(),
+    )[0]["session_id"]
+
+    caplog.set_level(logging.INFO, logger="afterword_engine.profiles")
+    with TestClient(app) as client:
+        listed_res = client.get("/auth/sessions", headers={"x-bookward-session": desktop_token})
+        assert listed_res.status_code == 200
+        sessions = listed_res.json()["sessions"]
+        assert len(sessions) == 3
+        by_label = {item["client_label"]: item for item in sessions}
+        assert set(by_label) == {"Firefox on macOS", "Safari on iPhone", "Kobo e-reader"}
+        assert by_label["Firefox on macOS"]["is_current"] is True
+        assert by_label["Safari on iPhone"]["is_current"] is False
+        assert by_label["Kobo e-reader"]["is_current"] is False
+        for item in sessions:
+            assert "token_hash" not in item
+
+        # Reject revoking the caller's own session with 400.
+        self_revoke = client.delete(
+            f"/auth/sessions/{by_label['Firefox on macOS']['session_id']}",
+            headers={"x-bookward-session": desktop_token},
+        )
+        assert self_revoke.status_code == 400
+        assert "Sign out" in self_revoke.json()["detail"]
+
+        # Reject revoking another account's session or unknown ID with 404.
+        cross_revoke = client.delete(
+            f"/auth/sessions/{neighbor_session_id}",
+            headers={"x-bookward-session": desktop_token},
+        )
+        assert cross_revoke.status_code == 404
+        unknown_revoke = client.delete(
+            "/auth/sessions/nonexistent_session_identifier",
+            headers={"x-bookward-session": desktop_token},
+        )
+        assert unknown_revoke.status_code == 404
+        assert (
+            client.get("/auth/me", headers={"x-bookward-session": neighbor_token}).status_code
+            == 200
+        )
+
+        # Revoke a single target session (Safari on iPhone): target immediately gets 401, others stay 200.
+        phone_id = by_label["Safari on iPhone"]["session_id"]
+        revoke_phone = client.delete(
+            f"/auth/sessions/{phone_id}",
+            headers={"x-bookward-session": desktop_token},
+        )
+        assert revoke_phone.status_code == 200
+        assert (
+            client.get("/auth/me", headers={"x-bookward-session": phone_token}).status_code == 401
+        )
+        assert (
+            client.get("/auth/me", headers={"x-bookward-session": desktop_token}).status_code
+            == 200
+        )
+        assert (
+            client.get("/auth/me", headers={"x-bookward-session": kobo_token}).status_code == 200
+        )
+
+        # Revoke all other sessions on password account: Kobo gets 401, desktop stays 200.
+        revoke_others = client.post(
+            "/auth/sessions/revoke-others",
+            headers={"x-bookward-session": desktop_token},
+        )
+        assert revoke_others.status_code == 200
+        assert revoke_others.json()["revoked_count"] == 1
+        assert (
+            client.get("/auth/me", headers={"x-bookward-session": kobo_token}).status_code == 401
+        )
+        assert (
+            client.get("/auth/me", headers={"x-bookward-session": desktop_token}).status_code
+            == 200
+        )
+
+        # OIDC-only account can revoke both a single session and all remaining other sessions without a password.
+        sso_current, _ = profiles.create_session(
+            sso_only["id"], client_label="Safari on iPad", auth_method="oidc"
+        )
+        sso_tablet, _ = profiles.create_session(
+            sso_only["id"], client_label="Kindle", auth_method="oidc"
+        )
+        sso_laptop, _ = profiles.create_session(
+            sso_only["id"], client_label="Chrome on macOS", auth_method="oidc"
+        )
+        sso_list = client.get(
+            "/auth/sessions", headers={"x-bookward-session": sso_current}
+        ).json()["sessions"]
+        sso_by_label = {item["client_label"]: item for item in sso_list}
+
+        sso_single = client.delete(
+            f"/auth/sessions/{sso_by_label['Kindle']['session_id']}",
+            headers={"x-bookward-session": sso_current},
+        )
+        assert sso_single.status_code == 200
+        assert (
+            client.get("/auth/me", headers={"x-bookward-session": sso_tablet}).status_code == 401
+        )
+
+        sso_bulk = client.delete(
+            "/auth/sessions",
+            headers={"x-bookward-session": sso_current},
+        )
+        assert sso_bulk.status_code == 200
+        assert sso_bulk.json()["revoked_count"] == 1
+        assert (
+            client.get("/auth/me", headers={"x-bookward-session": sso_laptop}).status_code == 401
+        )
+        assert (
+            client.get("/auth/me", headers={"x-bookward-session": sso_current}).status_code == 200
+        )
+
+    for raw_tok in (desktop_token, phone_token, kobo_token, sso_current, sso_tablet, sso_laptop):
+        digest = hashlib.sha256(raw_tok.encode()).hexdigest()
+        assert all(
+            raw_tok not in rec.getMessage() and digest not in rec.getMessage()
+            for rec in caplog.records
+        )
+
+
+@respx.mock
+def test_admin_create_account_and_oidc_callback_queue_deduplicated_sync_for_unscanned_profiles(
+    identity_store, monkeypatch
+):
+    issuer = "https://identity.example"
+    client_id = "bookward-client"
+    monkeypatch.setattr(settings, "oidc_issuer", issuer)
+    monkeypatch.setattr(settings, "oidc_client_id", client_id)
+    monkeypatch.setattr(settings, "oidc_client_secret", "test-client-secret")
+    monkeypatch.setattr(
+        settings, "oidc_redirect_uri", "https://bookward.example/auth/oidc/callback"
+    )
+    monkeypatch.setattr(settings, "oidc_auto_provision", True)
+    monkeypatch.setattr(settings, "source_sync_interval_hours", 24)
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public = private_key.public_key().public_numbers()
+
+    def encoded_integer(value: int) -> str:
+        raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}/authorize",
+                "token_endpoint": f"{issuer}/token",
+                "jwks_uri": f"{issuer}/jwks",
+            },
+        )
+    )
+    respx.get(f"{issuer}/jwks").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "keys": [
+                    {
+                        "kty": "RSA",
+                        "use": "sig",
+                        "alg": "RS256",
+                        "kid": "sync-signing-key",
+                        "n": encoded_integer(public.n),
+                        "e": encoded_integer(public.e),
+                    }
+                ]
+            },
+        )
+    )
+    nonces: dict[str, str] = {}
+
+    def issue_token(request):
+        form = parse_qs(request.content.decode())
+        code = form["code"][0]
+        now = int(time.time())
+        signed = jwt.encode(
+            {
+                "iss": issuer,
+                "sub": "sso-sync-subject",
+                "aud": client_id,
+                "iat": now,
+                "exp": now + 600,
+                "nonce": nonces[code],
+                "email": "sso-sync@example.test",
+                "email_verified": True,
+                "name": "SSO Sync Reader",
+            },
+            private_key,
+            algorithm="RS256",
+            headers={"kid": "sync-signing-key"},
+        )
+        return httpx.Response(200, json={"id_token": signed})
+
+    respx.post(f"{issuer}/token").mock(side_effect=issue_token)
+    admin_session, _ = profiles.create_session(identity_store["id"])
+
+    with TestClient(app) as client:
+        # 1. Admin account creation queues one deduplicated sync job and surfaces scanning state.
+        created = client.post(
+            "/admin/accounts",
+            headers={"x-bookward-session": admin_session},
+            json={
+                "username": "household-reader",
+                "password": "household-reader-password-123",
+                "display_name": "Household Reader",
+                "role": "user",
+            },
+        )
+        assert created.status_code == 200
+        household_account = created.json()
+        household_pid = household_account["profile_id"]
+        household_session, _ = profiles.create_session(household_account["id"])
+
+        with profile_scope(household_pid), connect() as con:
+            sync_jobs = con.execute(
+                "SELECT id, status FROM jobs WHERE kind='sync'"
+            ).fetchall()
+            assert len(sync_jobs) == 1
+            assert sync_jobs[0]["status"] == "queued"
+
+        household_overview = client.get(
+            "/api/overview",
+            headers={"x-bookward-session": household_session},
+        )
+        assert household_overview.status_code == 200
+        overview_json = household_overview.json()
+        assert overview_json["preparation"] == {
+            "active": True,
+            "scanning": True,
+            "scoring": False,
+        }
+        assert overview_json["counts"]["reads"] == 0
+        assert overview_json["counts"]["decision_candidates"] == 0
+
+        # Legacy admin profile remains isolated and idle.
+        admin_overview = client.get(
+            "/api/overview",
+            headers={"x-bookward-session": admin_session},
+        )
+        assert admin_overview.status_code == 200
+        assert admin_overview.json()["preparation"] == {
+            "active": False,
+            "scanning": False,
+            "scoring": False,
+        }
+
+        # 2. OIDC provisioning queues one sync job and deduplicates across repeated logins.
+        oidc_sessions: list[str] = []
+        oidc_profile_id = ""
+        for idx in range(2):
+            code = f"oidc-sync-{idx}"
+            start = client.get("/auth/oidc/start")
+            assert start.status_code == 200
+            authorization = parse_qs(urlparse(start.json()["authorization_url"]).query)
+            nonces[code] = authorization["nonce"][0]
+            callback = client.get(
+                "/auth/oidc/callback",
+                params={"code": code, "state": authorization["state"][0]},
+                headers={"x-oidc-state": start.json()["csrf"]},
+            )
+            assert callback.status_code == 200
+            oidc_sessions.append(callback.json()["session_token"])
+            oidc_profile_id = callback.json()["account"]["profile_id"]
+
+        with profile_scope(oidc_profile_id), connect() as con:
+            oidc_jobs = con.execute(
+                "SELECT id, status FROM jobs WHERE kind='sync'"
+            ).fetchall()
+            assert len(oidc_jobs) == 1
+            assert oidc_jobs[0]["status"] == "queued"
+
+        # Once a source has been scanned/attempted and the initial sync completes,
+        # subsequent OIDC logins do NOT re-enqueue sync.
+        with profile_scope(oidc_profile_id), transaction() as con:
+            con.execute(
+                "UPDATE jobs SET status='done' WHERE kind='sync'"
+            )
+            con.execute(
+                "UPDATE sources SET last_scanned_at='2026-11-28T00:00:00+00:00' "
+                "WHERE kind NOT IN ('builtin', 'association')"
+            )
+
+        start = client.get("/auth/oidc/start")
+        authorization = parse_qs(urlparse(start.json()["authorization_url"]).query)
+        nonces["oidc-sync-after-scan"] = authorization["nonce"][0]
+        resigned = client.get(
+            "/auth/oidc/callback",
+            params={"code": "oidc-sync-after-scan", "state": authorization["state"][0]},
+            headers={"x-oidc-state": start.json()["csrf"]},
+        )
+        assert resigned.status_code == 200
+        with profile_scope(oidc_profile_id), connect() as con:
+            queued_sync = con.execute(
+                "SELECT COUNT(*) FROM jobs WHERE kind='sync' AND status IN ('queued', 'running')"
+            ).fetchone()[0]
+            assert queued_sync == 0
+
+        # 3. Manual-only cadence (source_sync_interval_hours == 0) does not auto-queue sync.
+        monkeypatch.setattr(settings, "source_sync_interval_hours", 0)
+        manual_only = client.post(
+            "/admin/accounts",
+            headers={"x-bookward-session": admin_session},
+            json={
+                "username": "manual-only-reader",
+                "password": "manual-only-password-123",
+                "display_name": "Manual Only Reader",
+                "role": "user",
+            },
+        )
+        assert manual_only.status_code == 200
+        with profile_scope(manual_only.json()["profile_id"]), connect() as con:
+            assert con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0

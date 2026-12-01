@@ -103,11 +103,36 @@ export type FocusableElementLike = {
   isConnected?: boolean;
 };
 
+export type FocusGroupElementLike = {
+  getAttribute?: (name: string) => string | null;
+  contains?: (node: unknown) => boolean;
+  querySelector?: (selector: string) => FocusableElementLike | null;
+};
+
 export type FocusDocumentLike = {
   activeElement: unknown;
   body?: unknown;
   querySelector: (selector: string) => FocusableElementLike | null;
+  querySelectorAll?: (selector: string) => ArrayLike<FocusGroupElementLike>;
 };
+
+function resolveEmptySurfaceTarget(
+  doc: FocusDocumentLike,
+  surface: RatingSurface,
+): FocusableElementLike | null {
+  if (surface === "recent") {
+    return (
+      doc.querySelector("#recent-reads-view-history") ??
+      doc.querySelector("#reading-history-rating-filter") ??
+      doc.querySelector('[aria-label="Filter read books by rating"]')
+    );
+  }
+  return (
+    doc.querySelector("#reading-history-rating-filter") ??
+    doc.querySelector("#recent-reads-view-history") ??
+    doc.querySelector('[aria-label="Filter read books by rating"]')
+  );
+}
 
 export function preserveRatingFocusAfterUpdate(params: {
   doc: FocusDocumentLike | null | undefined;
@@ -115,11 +140,27 @@ export function preserveRatingFocusAfterUpdate(params: {
   itemId: number;
   hadFocus: boolean;
   clearedViaButton: boolean;
+  previousIndex?: number;
 }): void {
-  const { doc, surface, itemId, hadFocus, clearedViaButton } = params;
+  const { doc, surface, itemId, hadFocus, clearedViaButton, previousIndex } = params;
   if (!hadFocus || !doc) return;
 
-  if (clearedViaButton) {
+  const targetGroupKey = `${surface}-${itemId}`;
+  const remainingGroups = doc.querySelectorAll
+    ? Array.from(doc.querySelectorAll(`[data-rating-group^="${surface}-"]`))
+    : null;
+  const currentIndex = remainingGroups
+    ? remainingGroups.findIndex(
+        (group) => group.getAttribute?.("data-rating-group") === targetGroupKey,
+      )
+    : -1;
+  const stayedAtSlot =
+    remainingGroups === null ||
+    previousIndex === undefined ||
+    previousIndex < 0 ||
+    currentIndex === previousIndex;
+
+  if (clearedViaButton && stayedAtSlot) {
     const firstStar = doc.querySelector(`[data-rating-star="${surface}-${itemId}-1"]`);
     if (firstStar) {
       firstStar.focus();
@@ -135,11 +176,37 @@ export function preserveRatingFocusAfterUpdate(params: {
 
   if (!lostFocus) return;
 
+  if (stayedAtSlot) {
+    const sameItemFirstStar = doc.querySelector(`[data-rating-star="${surface}-${itemId}-1"]`);
+    if (sameItemFirstStar) {
+      sameItemFirstStar.focus();
+      return;
+    }
+  }
+
+  if (remainingGroups !== null) {
+    if (remainingGroups.length > 0) {
+      const normalizedSlot =
+        typeof previousIndex === "number" && previousIndex >= 0 ? previousIndex : 0;
+      const targetGroup =
+        remainingGroups[Math.min(normalizedSlot, remainingGroups.length - 1)];
+      const groupTarget =
+        targetGroup?.querySelector?.('[role="radio"][tabindex="0"]') ??
+        targetGroup?.querySelector?.('[data-rating-star$="-1"]');
+      if (groupTarget) {
+        groupTarget.focus();
+        return;
+      }
+    } else {
+      resolveEmptySurfaceTarget(doc, surface)?.focus();
+      return;
+    }
+  }
+
   const fallback =
-    doc.querySelector(`[data-rating-star="${surface}-${itemId}-1"]`) ??
     doc.querySelector(`[data-rating-group^="${surface}-"] [role="radio"][tabindex="0"]`) ??
     doc.querySelector(`[data-rating-star^="${surface}-"][data-rating-star$="-1"]`) ??
-    doc.querySelector('[aria-label="Filter read books by rating"]');
+    resolveEmptySurfaceTarget(doc, surface);
   fallback?.focus();
 }
 
@@ -243,6 +310,15 @@ export function createReadingHistoryRatingController(
     const hadFocus = Boolean(
       resolvedDoc && triggerElement != null && resolvedDoc.activeElement === triggerElement,
     );
+    const targetGroupKey = `${surface}-${item.id}`;
+    const previousIndex =
+      hadFocus && resolvedDoc?.querySelectorAll
+        ? Array.from(resolvedDoc.querySelectorAll(`[data-rating-group^="${surface}-"]`)).findIndex(
+            (group) =>
+              group.getAttribute?.("data-rating-group") === targetGroupKey ||
+              (triggerElement != null && group.contains?.(triggerElement) === true),
+          )
+        : -1;
 
     if (!hasOwn(committed, item.id)) {
       committed = { ...committed, [item.id]: currentRating };
@@ -264,6 +340,7 @@ export function createReadingHistoryRatingController(
           itemId: item.id,
           hadFocus: true,
           clearedViaButton,
+          previousIndex,
         });
       });
     }

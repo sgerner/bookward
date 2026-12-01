@@ -15,7 +15,7 @@ import re
 import sys
 import unicodedata
 from collections.abc import Iterable, Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -1175,7 +1175,7 @@ def evaluate_private_artifacts(
     registration = preregistration_metadata()
     method_amendment_sha256 = _method_amendment_sha256(method_amendment_path)
     registration.update({
-        "frozen_at_utc": datetime.now(timezone.utc).isoformat(),
+        "frozen_at_utc": datetime.now(UTC).isoformat(),
         "frozen_protocol_sha256": sha256_file(protocol_path),
         "corpus_sha256": protocol["corpus_sha256"],
         "registered_before_fitting": True,
