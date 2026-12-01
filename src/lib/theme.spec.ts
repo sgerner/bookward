@@ -897,6 +897,54 @@ describe('theme preferences', () => {
 		expect(removeStorageListener).toHaveBeenCalledWith('storage', expect.any(Function));
 	});
 
+	it('ignores deprecated matchMedia listener stubs and handles partial { matches } objects safely', async () => {
+		storage.values.set(MODE_STORAGE_KEY, 'system');
+		systemDark = true;
+
+		const addListener = vi.fn();
+		const removeListener = vi.fn();
+		const addStorageListener = vi.fn();
+		const removeStorageListener = vi.fn();
+		vi.stubGlobal('window', {
+			localStorage: storage,
+			matchMedia: vi.fn(() => ({
+				matches: systemDark,
+				addListener,
+				removeListener,
+			})),
+			addEventListener: addStorageListener,
+			removeEventListener: removeStorageListener,
+		});
+
+		const cleanupLegacyStub = initAppearance();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(root.dataset.mode).toBe('system');
+		expect(root.dataset.colorScheme).toBe('dark');
+		expect(addListener).not.toHaveBeenCalled();
+		expect(addStorageListener).toHaveBeenCalledWith('storage', expect.any(Function));
+
+		expect(() => cleanupLegacyStub()).not.toThrow();
+		expect(removeListener).not.toHaveBeenCalled();
+		expect(removeStorageListener).toHaveBeenCalledWith('storage', expect.any(Function));
+
+		systemDark = false;
+		const addPlainStorageListener = vi.fn();
+		const removePlainStorageListener = vi.fn();
+		vi.stubGlobal('window', {
+			localStorage: storage,
+			matchMedia: vi.fn(() => ({ matches: systemDark })),
+			addEventListener: addPlainStorageListener,
+			removeEventListener: removePlainStorageListener,
+		});
+
+		const cleanupPlainMatchMedia = initAppearance();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(root.dataset.colorScheme).toBe('light');
+		expect(addPlainStorageListener).toHaveBeenCalledWith('storage', expect.any(Function));
+		expect(() => cleanupPlainMatchMedia()).not.toThrow();
+		expect(removePlainStorageListener).toHaveBeenCalledWith('storage', expect.any(Function));
+	});
+
 	it('remains usable when browser storage is unavailable', () => {
 		vi.stubGlobal('window', {
 			matchMedia: vi.fn(() => ({ matches: false })),

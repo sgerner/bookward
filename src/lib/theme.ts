@@ -488,13 +488,11 @@ export function initAppearance(): () => void {
 
 	sync();
 	if (media && typeof media.addEventListener === 'function') media.addEventListener('change', handleSystemChange);
-	else if (media && typeof media.addListener === 'function') media.addListener(handleSystemChange);
 	window.addEventListener('storage', sync);
 	return () => {
 		active = false;
 		generation += 1;
 		if (media && typeof media.removeEventListener === 'function') media.removeEventListener('change', handleSystemChange);
-		else if (media && typeof media.removeListener === 'function') media.removeListener(handleSystemChange);
 		window.removeEventListener('storage', sync);
 	};
 }
