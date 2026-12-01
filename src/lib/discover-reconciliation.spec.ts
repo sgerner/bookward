@@ -3,22 +3,25 @@ import { fileURLToPath } from "node:url";
 import { parse } from "svelte/compiler";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  buildBaseBooks,
-  commitLocalBookStatus,
-  createOptimisticBookStatus,
-  createOptimisticImport,
-  createPendingSubmit,
-  extractActionBookId,
-  extractActionBookStatus,
   mergeDiscoverPaginationSlice,
-  mergeReconciledBooks,
-  reconcileOverviewBooksReload,
+  overlayDigestRunIds,
+  reconcileDiscoverWorkspaceReload,
+  replaceRecommendedWorkspaceBooks,
   resolveLibrarrDownloadReconciliation,
-  type ActionResultLike,
-  type DiscoverSessionState,
-  type OptimisticChange,
   type ReconcilableBook,
 } from "./discover-reconciliation.js";
+import {
+  applyBookStatusDeltas,
+  type BookStatusDelta,
+  type WorkspaceBookSlices,
+} from "./page-state.js";
+import {
+  createMarkReadSubmit,
+  createPendingActionSubmit,
+  createUndoDecisionSubmit,
+  type ActionResultLike,
+  type OptimisticChange,
+} from "./reader-form-actions.js";
 import { actions, load } from "../routes/+page.server.js";
 import { GET as getRecommendationsPage } from "../routes/api/recommendations/+server.js";
 
@@ -26,23 +29,6 @@ type TestBook = ReconcilableBook & {
   title: string;
   author: string;
 };
-
-function makeEmptyState(): DiscoverSessionState<TestBook> {
-  return {
-    activeRunIdOverride: null,
-    discoverSessionInitializedOverride: false,
-    clientDiscoverBooks: null,
-    additionalDiscoverBooks: [],
-    sessionBooksById: {},
-    bookStatusOverrides: {},
-    committedBookStatuses: {},
-    localReadBookIds: new Set(),
-    localRecentReads: [],
-    discoverLoadedCountOverride: null,
-    discoverHasMoreOverride: null,
-    discoverLoadError: "",
-  };
-}
 
 function makeRawEngineBook(
   id: number,
@@ -122,301 +108,210 @@ afterEach(() => {
 });
 
 describe("discover reconciliation helpers", () => {
-  it("clears optimisticBookStatus overrides on commit by default and restores previous state on rollback", () => {
-    let overrides: Record<number, string> = {};
-    const deps = {
-      hasBook: (id: number) => id === 7,
-      getOverrides: () => overrides,
-      setOverrides: (next: Record<number, string>) => {
-        overrides = next;
-      },
-    };
+  it("replaces recommended workspace books while keeping saved/imported items and overlays fresh digest run IDs", () => {
+    const workspaceBooks: TestBook[] = [
+      { id: 1, title: "Old Rec", author: "Author 1", status: "recommended", recommendation_run_id: "run-old" },
+      { id: 2, title: "Saved Book", author: "Author 2", status: "saved" },
+      { id: 3, title: "Imported Book", author: "Author 3", status: "imported" },
+    ];
+    const freshRecommended: TestBook[] = [
+      { id: 10, title: "Fresh 10", author: "Author 10", status: "recommended", recommendation_run_id: "run-new" },
+      { id: 11, title: "Fresh 11", author: "Author 11", status: "recommended", recommendation_run_id: "run-new" },
+    ];
 
-    const change = createOptimisticBookStatus(deps, 7, "saved");
-    expect(overrides).toEqual({ 7: "saved" });
-    change?.commit?.();
-    expect(overrides).toEqual({});
+    const replaced = replaceRecommendedWorkspaceBooks(workspaceBooks, freshRecommended);
+    expect(replaced.map((book) => [book.id, book.status])).toEqual([
+      [10, "recommended"],
+      [11, "recommended"],
+      [2, "saved"],
+      [3, "imported"],
+    ]);
 
-    overrides = { 7: "maybe_later" };
-    const failedChange = createOptimisticBookStatus(deps, 7, "rejected");
-    expect(overrides).toEqual({ 7: "rejected" });
-    failedChange?.rollback?.();
-    expect(overrides).toEqual({ 7: "maybe_later" });
+    const digestBooks: TestBook[] = [
+      { id: 10, title: "Fresh 10", author: "Author 10", status: "recommended" },
+      { id: 99, title: "Pinned Digest Only", author: "Author 99", status: "recommended", recommendation_run_id: "run-digest" },
+    ];
+    const overlaid = overlayDigestRunIds(digestBooks, replaced);
+    expect(overlaid).toEqual([
+      { id: 10, title: "Fresh 10", author: "Author 10", status: "recommended", recommendation_run_id: "run-new" },
+      { id: 99, title: "Pinned Digest Only", author: "Author 99", status: "recommended", recommendation_run_id: "run-digest" },
+    ]);
   });
 
-  it("prevents localOnly createPendingSubmit from triggering refreshAll while preserving standard refresh on non-local actions", async () => {
-    const pendingEvents: Array<[string, boolean]> = [];
-    const flushTelemetry = vi.fn().mockResolvedValue(undefined);
-    const announceError = vi.fn();
-    const committedResults: Array<ActionResultLike | undefined> = [];
-    let rolledBack = false;
-
-    const lifecycleOrder: string[] = [];
-    const localSubmit = createPendingSubmit({
-      key: "save-5",
-      options: { localOnly: true },
-      optimistic: () => {
-        lifecycleOrder.push("optimistic");
-        return {
-          commit: (result) => {
-            lifecycleOrder.push("commit");
-            committedResults.push(result);
-          },
-          rollback: () => {
-            rolledBack = true;
-          },
-        };
-      },
-      setPendingState: (key, pending) => pendingEvents.push([key, pending]),
-      flushTelemetry: () => {
-        lifecycleOrder.push("flushTelemetry");
-        return flushTelemetry();
-      },
-      clearOptimisticNotification: () => undefined,
-      announceActionError: announceError,
-      prepareFocusHandoff: () => {
-        lifecycleOrder.push("prepareFocusHandoff");
-        return {
-          onOptimisticApplied: () => {
-            lifecycleOrder.push("onOptimisticApplied");
-          },
-          onSettled: ({ failed }) => {
-            lifecycleOrder.push(`onSettled:${failed ? "failed" : "ok"}`);
-          },
-        };
-      },
-    });
-
-    const localCompletion = localSubmit({
-      formData: new FormData(),
-    } as never);
-    expect(typeof localCompletion).toBe("function");
-    expect(flushTelemetry).toHaveBeenCalledTimes(1);
-    expect(lifecycleOrder).toEqual([
-      "prepareFocusHandoff",
-      "optimistic",
-      "onOptimisticApplied",
-      "flushTelemetry",
-    ]);
-
-    const updateLocal = vi.fn().mockResolvedValue(undefined);
-    const successResult: ActionResultLike = {
-      type: "success",
-      status: 200,
-      data: { id: 5, status: "saved" },
-    };
-    await (localCompletion as (opts: unknown) => Promise<void>)({
-      update: updateLocal,
-      result: successResult,
-    });
-
-    expect(updateLocal).toHaveBeenCalledWith({
-      reset: false,
-      refreshAll: false,
-      navigate: false,
-    });
-    expect(committedResults).toEqual([successResult]);
-    expect(rolledBack).toBe(false);
-    expect(pendingEvents).toEqual([
-      ["save-5", true],
-      ["save-5", false],
-    ]);
-    expect(lifecycleOrder).toEqual([
-      "prepareFocusHandoff",
-      "optimistic",
-      "onOptimisticApplied",
-      "flushTelemetry",
-      "commit",
-      "onSettled:ok",
-    ]);
-
-    let settledFailed: boolean | null = null;
-    const failingSubmit = createPendingSubmit({
-      key: "save-6",
-      options: { localOnly: true },
-      optimistic: () => ({
-        rollback: () => {
-          rolledBack = true;
-        },
-      }),
-      setPendingState: () => undefined,
-      flushTelemetry: () => Promise.resolve(),
-      clearOptimisticNotification: () => undefined,
-      announceActionError: announceError,
-      prepareFocusHandoff: () => ({
-        onSettled: ({ failed }) => {
-          settledFailed = failed;
-        },
-      }),
-    });
-    const failingCompletion = await failingSubmit({
-      formData: new FormData(),
-    } as never);
-    await failingCompletion!({
-      update: vi.fn().mockResolvedValue(undefined),
-      result: {
-        type: "failure",
-        status: 502,
-        data: { message: "Engine unavailable", error: true },
-      },
-    } as never);
-    expect(rolledBack).toBe(true);
-    expect(settledFailed).toBe(true);
-
-    const standardSubmit = createPendingSubmit({
-      key: "import-5",
-      setPendingState: () => undefined,
-      flushTelemetry: () => Promise.resolve(),
-      clearOptimisticNotification: () => undefined,
-      announceActionError: announceError,
-    });
-    const standardCompletion = await standardSubmit({
-      formData: new FormData(),
-    } as never);
-    const updateStandard = vi.fn().mockResolvedValue(undefined);
-    await standardCompletion!({
-      update: updateStandard,
-      result: { type: "success", status: 200, data: { id: 5, status: "imported" } },
-    } as never);
-    expect(updateStandard).toHaveBeenCalledWith({
-      reset: true,
-      navigate: false,
-    });
-  });
-
-  it("clears client overrides on non-Discover reloads so server truth wins while keeping active Discover slices", () => {
-    const initialRecommended: TestBook[] = [
-      { id: 1, title: "Book 1", author: "Author 1", status: "recommended", recommendation_run_id: "run-1" },
+  it("clears transient overrides on track_run=false reloads so server truth wins while keeping active Discover slices and monotonic offset", () => {
+    const initialBooks: TestBook[] = [
+      { id: 1, title: "Book 1", author: "Author 1", status: "saved" },
       { id: 2, title: "Book 2", author: "Author 2", status: "recommended", recommendation_run_id: "run-1" },
+      { id: 3, title: "Book 3", author: "Author 3", status: "read", recommendation_run_id: "run-1" },
+      { id: 99, title: "Book 99", author: "Author 99", status: "saved" },
     ];
     const paginatedSlice: TestBook[] = [
       { id: 25, title: "Book 25", author: "Author 25", status: "recommended", recommendation_run_id: "run-1" },
+      { id: 26, title: "Book 26", author: "Author 26", status: "read", recommendation_run_id: "run-1" },
+      { id: 27, title: "Book 27", author: "Author 27", status: "recommended", recommendation_run_id: "run-1" },
     ];
-    const state: DiscoverSessionState<TestBook> = {
-      ...makeEmptyState(),
-      additionalDiscoverBooks: paginatedSlice,
-      bookStatusOverrides: { 99: "imported" },
-      committedBookStatuses: { 1: "saved", 99: "saved" },
-      discoverLoadedCountOverride: 32,
-      discoverHasMoreOverride: true,
-    };
 
-    // Simulate non-Discover reload (nextRunId === "") where server reports book 99 is actually "imported"
-    // (or "saved" before #267) and book 1 is "saved".
     const nextServerBooks: TestBook[] = [
       { id: 1, title: "Book 1", author: "Author 1", status: "saved" },
       { id: 99, title: "Book 99", author: "Author 99", status: "imported" },
       { id: 2, title: "Book 2", author: "Author 2", status: "recommended" },
     ];
-    const reconciled = reconcileOverviewBooksReload({
-      state,
-      previousBooksSnapshot: initialRecommended,
+    const nextServerDecisions: TestBook[] = [
+      { id: 27, title: "Book 27", author: "Author 27", status: "rejected" },
+    ];
+
+    const reconciled = reconcileDiscoverWorkspaceReload({
+      previousBooksSnapshot: initialBooks,
       priorRunId: "run-1",
+      activeRunIdOverride: null,
+      discoverSessionInitializedOverride: true,
+      workspaceBooks: initialBooks,
+      additionalDiscoverBooks: paginatedSlice,
+      bookStatusOverrides: { 99: "saved" },
+      unfilteredDiscoverOffset: 32,
+      unfilteredDiscoverHasMore: true,
       nextBooks: nextServerBooks,
-      nextDecisions: [],
+      nextDecisions: nextServerDecisions,
       nextRunId: "",
+      nextRecommendationsHasMore: true,
     });
 
     expect(reconciled).not.toBeNull();
     expect(reconciled!.bookStatusOverrides).toEqual({});
-    expect(reconciled!.committedBookStatuses).toEqual({});
     expect(reconciled!.activeRunIdOverride).toBe("run-1");
-    expect(reconciled!.clientDiscoverBooks?.map((b) => b.id)).toEqual([2]);
+    expect(reconciled!.discoverSessionInitializedOverride).toBe(true);
+    expect(reconciled!.unfilteredDiscoverOffset).toBe(32);
+    expect(reconciled!.unfilteredDiscoverHasMore).toBe(true);
+    // Book 2 stays recommended with its run-1 attribution; books 1 and 99 reflect server truth;
+    // locally-read books (3, 26) and server-decided book (27) are stripped from Discover slices.
+    expect(
+      reconciled!.workspaceBooks.map((b) => [b.id, b.status, b.recommendation_run_id]),
+    ).toEqual([
+      [2, "recommended", "run-1"],
+      [1, "saved", undefined],
+      [99, "imported", undefined],
+    ]);
     expect(reconciled!.additionalDiscoverBooks.map((b) => b.id)).toEqual([25]);
-
-    const merged = mergeReconciledBooks({
-      baseBooks: buildBaseBooks(nextServerBooks, reconciled!.clientDiscoverBooks),
-      additionalDiscoverBooks: reconciled!.additionalDiscoverBooks,
-      decisions: [],
-      additionalDecisionBooks: [],
-      sessionBooksById: reconciled!.sessionBooksById,
-      committedBookStatuses: reconciled!.committedBookStatuses,
-      bookStatusOverrides: reconciled!.bookStatusOverrides,
-    });
-    expect(merged.find((b) => b.id === 99)?.status).toBe("imported");
-    expect(merged.find((b) => b.id === 1)?.status).toBe("saved");
-    expect(merged.find((b) => b.id === 2)?.status).toBe("recommended");
-    expect(merged.find((b) => b.id === 25)?.status).toBe("recommended");
   });
 
-  it("reconciles undoDecision using the server-returned status rather than client guesswork", () => {
-    let state = makeEmptyState();
-    const cachedBook: TestBook = {
-      id: 42,
-      title: "Imported Waitlist Book",
-      author: "Author 42",
-      status: "imported",
+  it("handles initial mount, off-Discover track_run=false reloads, and fresh SSR Discover runs cleanly", () => {
+    const sampleBook: TestBook = {
+      id: 1,
+      title: "Book 1",
+      author: "Author 1",
+      status: "recommended",
+      recommendation_run_id: "run-fresh",
     };
 
-    // Undo response returns the authoritative prior status from decision_events (e.g., "imported" under #267).
-    const undoActionResult: ActionResultLike = {
-      type: "success",
-      status: 200,
-      data: {
-        message: "Decision undone.",
-        id: 42,
-        status: "imported",
-      },
-    };
-    const restoredStatus = extractActionBookStatus(undoActionResult);
-    const restoredId = extractActionBookId(undoActionResult, 42);
-    expect(restoredStatus).toBe("imported");
-    expect(restoredId).toBe(42);
+    expect(
+      reconcileDiscoverWorkspaceReload({
+        previousBooksSnapshot: null,
+        priorRunId: "",
+        activeRunIdOverride: null,
+        discoverSessionInitializedOverride: false,
+        workspaceBooks: [],
+        additionalDiscoverBooks: [],
+        bookStatusOverrides: {},
+        unfilteredDiscoverOffset: 0,
+        unfilteredDiscoverHasMore: false,
+        nextBooks: [sampleBook],
+        nextDecisions: [],
+        nextRunId: "run-fresh",
+        nextRecommendationsHasMore: true,
+      }),
+    ).toBeNull();
 
-    state = {
-      ...state,
-      ...commitLocalBookStatus(state, cachedBook, restoredId, restoredStatus!),
-    };
-    const merged = mergeReconciledBooks({
-      baseBooks: [],
+    const offDiscoverReload = reconcileDiscoverWorkspaceReload({
+      previousBooksSnapshot: [],
+      priorRunId: "",
+      activeRunIdOverride: null,
+      discoverSessionInitializedOverride: false,
+      workspaceBooks: [],
+      additionalDiscoverBooks: [sampleBook],
+      bookStatusOverrides: { 1: "saved" },
+      unfilteredDiscoverOffset: 0,
+      unfilteredDiscoverHasMore: false,
+      nextBooks: [{ ...sampleBook, recommendation_run_id: undefined }],
+      nextDecisions: [],
+      nextRunId: "",
+      nextRecommendationsHasMore: false,
+    });
+    expect(offDiscoverReload).toEqual({
+      activeRunIdOverride: null,
+      discoverSessionInitializedOverride: false,
+      workspaceBooks: [{ ...sampleBook, recommendation_run_id: undefined }],
       additionalDiscoverBooks: [],
-      decisions: [],
-      additionalDecisionBooks: [],
-      sessionBooksById: state.sessionBooksById,
-      committedBookStatuses: state.committedBookStatuses,
-      bookStatusOverrides: state.bookStatusOverrides,
+      bookStatusOverrides: {},
+      unfilteredDiscoverOffset: 1,
+      unfilteredDiscoverHasMore: false,
     });
-    expect(merged).toEqual([{ ...cachedBook, status: "imported" }]);
+
+    const freshRunReload = reconcileDiscoverWorkspaceReload({
+      previousBooksSnapshot: [],
+      priorRunId: "run-old",
+      activeRunIdOverride: "run-old",
+      discoverSessionInitializedOverride: true,
+      workspaceBooks: [],
+      additionalDiscoverBooks: [{ ...sampleBook, id: 25 }],
+      bookStatusOverrides: { 1: "saved" },
+      unfilteredDiscoverOffset: 32,
+      unfilteredDiscoverHasMore: false,
+      nextBooks: [sampleBook],
+      nextDecisions: [],
+      nextRunId: "run-fresh",
+      nextRecommendationsHasMore: true,
+    });
+    expect(freshRunReload).toEqual({
+      activeRunIdOverride: null,
+      discoverSessionInitializedOverride: true,
+      workspaceBooks: [sampleBook],
+      additionalDiscoverBooks: [],
+      bookStatusOverrides: {},
+      unfilteredDiscoverOffset: 1,
+      unfilteredDiscoverHasMore: true,
+      discoverLoadError: "",
+    });
   });
 
-  it("never hard-codes imported on Librarr downloads and invalidates off-Discover views", () => {
+  it("never hard-codes imported on Librarr downloads and invalidates only when candidate status is absent", () => {
     expect(
-      resolveLibrarrDownloadReconciliation(
-        { candidate: { id: 10, status: "imported" } },
-        "saved",
-      ),
+      resolveLibrarrDownloadReconciliation({
+        candidate: { id: 10, status: "imported" },
+      }),
     ).toEqual({
+      candidateId: 10,
       candidateStatus: "imported",
-      shouldInvalidate: true,
+      shouldInvalidate: false,
     });
 
     expect(
-      resolveLibrarrDownloadReconciliation(
-        { candidate: { id: 10, status: "saved" } },
-        "discover",
-      ),
+      resolveLibrarrDownloadReconciliation({
+        candidate: { id: 10, status: "saved" },
+      }),
     ).toEqual({
+      candidateId: 10,
       candidateStatus: "saved",
       shouldInvalidate: false,
     });
 
     expect(
-      resolveLibrarrDownloadReconciliation(
-        { candidate: { id: 10, status: "imported" } },
-        "discover",
-      ),
+      resolveLibrarrDownloadReconciliation({
+        candidate: { id: 10, status: "read" },
+      }),
     ).toEqual({
-      candidateStatus: "imported",
+      candidateId: 10,
+      candidateStatus: "read",
       shouldInvalidate: false,
     });
 
-    expect(resolveLibrarrDownloadReconciliation({}, "discover")).toEqual({
+    expect(resolveLibrarrDownloadReconciliation({})).toEqual({
+      candidateId: undefined,
       candidateStatus: undefined,
       shouldInvalidate: true,
     });
   });
 
-  it("merges paginated Discover slices without duplicating items or losing offset progress", () => {
+  it("merges paginated Discover slices without duplicating items, advances offset monotonically, and initializes lazy runs", () => {
     const existing: TestBook[] = [
       { id: 1, title: "Book 1", author: "Author 1", status: "saved", recommendation_run_id: "run-1" },
       { id: 2, title: "Book 2", author: "Author 2", status: "recommended", recommendation_run_id: "run-1" },
@@ -433,22 +328,132 @@ describe("discover reconciliation helpers", () => {
       incomingItems: incoming,
       hasMore: true,
       responseRunId: "run-1",
-      activeRunId: "run-1",
-      discoverLoadedCount: 24,
+      activeRunId: "",
+      unfilteredDiscoverOffset: 24,
       discoverVisibleCount: 24,
       priorFilteredCount: 23,
       pageSize: 8,
     });
 
     expect(merged.additionalDiscoverBooks.map((b) => b.id)).toEqual([25, 26]);
-    expect(merged.discoverLoadedCountOverride).toBe(27);
-    expect(merged.discoverHasMoreOverride).toBe(true);
+    expect(merged.unfilteredDiscoverOffset).toBe(27);
+    expect(merged.unfilteredDiscoverHasMore).toBe(true);
     expect(merged.discoverVisibleCount).toBe(32);
+    expect(merged.activeRunIdOverride).toBe("run-1");
+    expect(merged.discoverSessionInitializedOverride).toBe(true);
+  });
+
+  it("awaits advisory flushTelemetry in reader-form-actions submit enhancers without invalidating workspace data", async () => {
+    const lifecycleOrder: string[] = [];
+    const submit = createPendingActionSubmit({
+      key: "save-5",
+      setPending: () => undefined,
+      announceError: () => undefined,
+      onBeforeOptimistic: () => {
+        lifecycleOrder.push("beforeOptimistic");
+      },
+      startOptimistic: () => {
+        lifecycleOrder.push("startOptimistic");
+        return {
+          commit: () => lifecycleOrder.push("commit"),
+        };
+      },
+      onAfterOptimistic: () => {
+        lifecycleOrder.push("afterOptimistic");
+      },
+      flushTelemetry: async () => {
+        lifecycleOrder.push("flushTelemetry");
+        throw new Error("Advisory telemetry failure");
+      },
+      onSuccess: () => {
+        lifecycleOrder.push("onSuccess");
+      },
+    });
+
+    const handleResult = await submit({
+      action: new URL("http://afterword.test/?/decide"),
+      formData: new FormData(),
+      formElement: undefined,
+      submitter: null,
+    } as never);
+    const update = vi.fn().mockResolvedValue(undefined);
+    await handleResult!({
+      update,
+      result: {
+        type: "success",
+        status: 200,
+        data: { delta: { books: [{ id: 5, status: "saved" }] } },
+      },
+    } as never);
+
+    expect(update).toHaveBeenCalledWith({
+      reset: false,
+      navigate: false,
+      invalidateAll: false,
+    });
+    expect(lifecycleOrder).toEqual([
+      "beforeOptimistic",
+      "startOptimistic",
+      "afterOptimistic",
+      "flushTelemetry",
+      "onSuccess",
+      "commit",
+    ]);
+
+    const undoFlushed = vi.fn().mockResolvedValue(undefined);
+    const undoSubmit = createUndoDecisionSubmit({
+      key: "undo-5",
+      setPending: () => undefined,
+      startOptimistic: () => undefined,
+      clearUndoKey: () => undefined,
+      announceError: () => undefined,
+      flushTelemetry: undoFlushed,
+    });
+    const undoHandle = await undoSubmit({
+      formData: new FormData(),
+      submitter: null,
+    } as never);
+    const undoUpdate = vi.fn().mockResolvedValue(undefined);
+    await undoHandle!({
+      update: undoUpdate,
+      result: { type: "success", status: 200, data: {} },
+    } as never);
+    expect(undoFlushed).toHaveBeenCalledTimes(1);
+    expect(undoUpdate).toHaveBeenCalledWith({
+      reset: false,
+      navigate: false,
+      invalidateAll: false,
+    });
+
+    const readFlushed = vi.fn().mockResolvedValue(undefined);
+    const markReadSubmit = createMarkReadSubmit({
+      bookId: 5,
+      setError: () => undefined,
+      setPending: () => undefined,
+      startOptimistic: () => undefined,
+      onSuccess: () => undefined,
+      flushTelemetry: readFlushed,
+    });
+    const readHandle = await markReadSubmit({
+      formData: new FormData(),
+      submitter: null,
+    } as never);
+    const readUpdate = vi.fn().mockResolvedValue(undefined);
+    await readHandle!({
+      update: readUpdate,
+      result: { type: "success", status: 200, data: {} },
+    } as never);
+    expect(readFlushed).toHaveBeenCalledTimes(1);
+    expect(readUpdate).toHaveBeenCalledWith({
+      reset: false,
+      navigate: false,
+      invalidateAll: false,
+    });
   });
 });
 
 describe("+page.svelte UI form wiring & multi-click Discover session flow", () => {
-  it("wires every decide, undoDecision, markRead, and shortlistBulk form in +page.svelte with localOnly enhance", () => {
+  it("wires decide, undoDecision, markRead, shortlistBulk, and importLibrar forms in +page.svelte onto non-invalidating delta enhancers", () => {
     const source = readFileSync(
       fileURLToPath(new URL("../routes/+page.svelte", import.meta.url)),
       "utf8",
@@ -456,59 +461,41 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
     const ast = parse(source, { modern: true });
     const forms = collectActionForms(ast.fragment);
 
-    const localOnlyActions = new Set([
-      "?/decide",
-      "?/undoDecision",
-      "?/markRead",
-      "?/shortlistBulk",
-    ]);
-    const matchedLocalForms = forms.filter((form) =>
-      localOnlyActions.has(form.action),
-    );
-    expect(matchedLocalForms.length).toBeGreaterThanOrEqual(8);
+    const expectedEnhancers: Record<string, string[]> = {
+      "?/decide": ["use:enhance={setPending("],
+      "?/undoDecision": ["use:enhance={submitUndoDecision("],
+      "?/markRead": ["use:enhance={submitMarkRead("],
+      "?/shortlistBulk": ["use:enhance={setPendingDigestBulk()"],
+      "?/importLibrar": ["use:enhance={setPending("],
+    };
 
-    for (const form of matchedLocalForms) {
-      const snippet = source.slice(form.start, form.end);
-      const usesLocalOnly =
-        snippet.includes("use:enhance={setPendingLocal(") ||
-        snippet.includes("use:enhance={setPendingDigestBulk(") ||
-        (form.action === "?/markRead" &&
-          snippet.includes("use:enhance={submitMarkRead("));
-      expect(
-        usesLocalOnly,
-        `Expected ${form.action} form to use setPendingLocal/setPendingDigestBulk/submitMarkRead so update() does not re-run load:\n${snippet.slice(0, 220)}`,
-      ).toBe(true);
+    let matchedFormCount = 0;
+    for (const [actionName, allowedSnippets] of Object.entries(expectedEnhancers)) {
+      const actionForms = forms.filter((form) => form.action === actionName);
+      expect(actionForms.length, `Expected at least one ${actionName} form`).toBeGreaterThan(0);
+      matchedFormCount += actionForms.length;
+      for (const form of actionForms) {
+        const snippet = source.slice(form.start, form.end);
+        expect(
+          allowedSnippets.some((expected) => snippet.includes(expected)),
+          `Expected ${actionName} form to use ${allowedSnippets.join(" or ")}:\n${snippet.slice(0, 220)}`,
+        ).toBe(true);
+      }
     }
-    expect(source).toMatch(/function submitMarkRead[\s\S]*?localOnly:\s*true/);
+    expect(matchedFormCount).toBeGreaterThanOrEqual(9);
 
     const importForms = forms.filter((form) => form.action === "?/importLibrar");
     expect(importForms.length).toBe(1);
     expect(source.slice(importForms[0].start, importForms[0].end)).toContain(
-      "use:enhance={setPending(",
+      'name="run_id"',
     );
 
-    const refreshForms = forms.filter(
-      (form) =>
-        form.action === "?/runSync" ||
-        form.action === "?/rebuildEmbeddings" ||
-        form.action === "?/restoreBackup" ||
-        form.action === "?/connectGoodreads" ||
-        form.action === "?/importCsv" ||
-        form.action === "?/source" ||
-        form.action === "?/refreshSource" ||
-        form.action === "?/toggleDefault" ||
-        form.action === "?/toggleSource",
-    );
-    expect(refreshForms.length).toBe(10);
-    for (const form of refreshForms) {
-      expect(source.slice(form.start, form.end)).toContain(
-        "refreshDiscoverRun: true",
-      );
-    }
-    expect(source).not.toMatch(/optimisticBookStatus\([^)]*,\s*true\s*\)/);
+    expect(source).toContain("flushTelemetry: () => telemetry.flush()");
+    expect(source).toContain("startOrRefreshDiscoverRun(true)");
+    expect(source).not.toContain('optimisticBookStatus(id, "imported")');
   });
 
-  it("executes a 5-click Discover triage + pagination + undo + Shortlist Librarr reload flow within 1 recommendation run", async () => {
+  it("executes a 5-click Discover triage + pagination + undo + Shortlist Librarr import + shallow-routed reload flow within 1 recommendation run", async () => {
     const catalog = new Map<number, { status: string; priorStatus: string }>();
     for (let id = 1; id <= 32; id++) {
       catalog.set(id, { status: "recommended", priorStatus: "recommended" });
@@ -519,6 +506,7 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
     let nextDecisionId = 100;
     const decisionsById = new Map<number, { bookId: number; previousStatus: string }>();
     const recordedDecisionBodies: Array<{ id: number; body: Record<string, unknown> }> = [];
+    const recordedImportBodies: Array<{ id: number; body: Record<string, unknown> }> = [];
     const paginatedRunRequests: string[] = [];
 
     const baseSettings = {
@@ -575,10 +563,6 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
         });
       }
 
-      if (url.pathname === "/api/backups") {
-        return Response.json({ backups: [] });
-      }
-
       if (url.pathname === "/api/recommendations") {
         const runId = url.searchParams.get("run_id") ?? "";
         const offset = Number(url.searchParams.get("offset") ?? "0");
@@ -633,15 +617,19 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
       const importMatch = url.pathname.match(/^\/api\/recommendations\/(\d+)\/import$/);
       if (importMatch) {
         const id = Number(importMatch[1]);
-        catalog.set(id, { status: "imported", priorStatus: "saved" });
-        return Response.json({ id, status: "imported" });
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        recordedImportBodies.push({ id, body });
+        const currentStatus = catalog.get(id)?.status ?? "saved";
+        const nextStatus = currentStatus === "read" ? "read" : "imported";
+        catalog.set(id, { status: nextStatus, priorStatus: currentStatus });
+        return Response.json({ id, status: nextStatus });
       }
 
       throw new Error(`Unexpected fetch URL: ${url.toString()}`);
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    // Harness mirroring +page.svelte state + SvelteKit's enhance update() behavior
+    // Harness mirroring +page.svelte workspace state + SvelteKit's enhance update() behavior
     let currentViewUrl = new URL("http://afterword.test/");
     let serverData = (await load({
       url: currentViewUrl,
@@ -654,24 +642,71 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
     };
     loadCalls += 1;
 
-    let state = makeEmptyState();
+    let activeRunIdOverride: string | null = null;
+    let discoverSessionInitializedOverride = Boolean(serverData.recommendation_run_id);
+    let workspaceBooks: TestBook[] = [...serverData.books];
+    let workspaceDecisions: TestBook[] = [...serverData.decisions];
+    let additionalDiscoverBooks: TestBook[] = [];
+    let additionalDecisionBooks: TestBook[] = [];
+    let detachedBooks = new Map<number, TestBook>();
+    let bookStatusOverrides: Record<number, string> = {};
+    const undoSnapshots = new Map<number, TestBook>();
+    let unfilteredDiscoverOffset = serverData.books.filter(
+      (b) => b.status === "recommended",
+    ).length;
+    let unfilteredDiscoverHasMore = Boolean(serverData.recommendations_has_more);
+    let discoverVisibleCount = 8;
     let previousBooksSnapshot: TestBook[] | null = serverData.books;
     let priorRunId = serverData.recommendation_run_id;
-    let discoverVisibleCount = 8;
-
-    const getAllBooks = () =>
-      mergeReconciledBooks({
-        baseBooks: buildBaseBooks(serverData.books, state.clientDiscoverBooks),
-        additionalDiscoverBooks: state.additionalDiscoverBooks,
-        decisions: serverData.decisions,
-        additionalDecisionBooks: [],
-        sessionBooksById: state.sessionBooksById,
-        committedBookStatuses: state.committedBookStatuses,
-        bookStatusOverrides: state.bookStatusOverrides,
-      });
 
     const getActiveRunId = () =>
-      state.activeRunIdOverride ?? serverData.recommendation_run_id;
+      activeRunIdOverride ?? serverData.recommendation_run_id;
+
+    const getAllBooks = (): TestBook[] => {
+      const byId = new Map<number, TestBook>();
+      for (const raw of [
+        ...workspaceBooks,
+        ...workspaceDecisions,
+        ...additionalDiscoverBooks,
+        ...additionalDecisionBooks,
+        ...detachedBooks.values(),
+      ]) {
+        if (!byId.has(raw.id)) {
+          const override = bookStatusOverrides[raw.id];
+          byId.set(raw.id, override === undefined ? raw : { ...raw, status: override });
+        }
+      }
+      return [...byId.values()];
+    };
+
+    const commitStatusDeltas = (updates: readonly BookStatusDelta[]) => {
+      const slices: WorkspaceBookSlices<TestBook> = {
+        serverBooks: workspaceBooks,
+        serverDecisions: workspaceDecisions,
+        digestReviewBooks: [],
+        additionalDiscoverBooks,
+        additionalDecisionBooks,
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks,
+      };
+      const applied = applyBookStatusDeltas(slices, updates, {
+        fallbackSnapshots: undoSnapshots,
+      });
+      workspaceBooks = applied.serverBooks;
+      workspaceDecisions = applied.serverDecisions;
+      additionalDiscoverBooks = applied.additionalDiscoverBooks;
+      additionalDecisionBooks = applied.additionalDecisionBooks;
+      detachedBooks = applied.detachedBooks;
+      unfilteredDiscoverOffset = getActiveRunId()
+        ? Math.max(unfilteredDiscoverOffset, applied.unfilteredDiscoverOffset)
+        : applied.unfilteredDiscoverOffset;
+      const cleaned = { ...bookStatusOverrides };
+      for (const item of updates) {
+        delete cleaned[item.id];
+      }
+      bookStatusOverrides = cleaned;
+    };
 
     const runReload = async (url: URL, isDataRequest = true) => {
       currentViewUrl = url;
@@ -681,122 +716,105 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
         locals: { user: null },
       } as never)) as typeof serverData;
       loadCalls += 1;
-      const nextState = reconcileOverviewBooksReload({
-        state,
+      const reconciled = reconcileDiscoverWorkspaceReload({
         previousBooksSnapshot,
         priorRunId,
+        activeRunIdOverride,
+        discoverSessionInitializedOverride,
+        workspaceBooks,
+        additionalDiscoverBooks,
+        bookStatusOverrides,
+        unfilteredDiscoverOffset,
+        unfilteredDiscoverHasMore,
         nextBooks: nextData.books,
         nextDecisions: nextData.decisions,
         nextRunId: nextData.recommendation_run_id,
+        nextRecommendationsHasMore: Boolean(nextData.recommendations_has_more),
       });
-      if (nextState) state = nextState;
+      if (reconciled) {
+        activeRunIdOverride = reconciled.activeRunIdOverride;
+        discoverSessionInitializedOverride =
+          reconciled.discoverSessionInitializedOverride;
+        workspaceBooks = reconciled.workspaceBooks;
+        additionalDiscoverBooks = reconciled.additionalDiscoverBooks;
+        bookStatusOverrides = reconciled.bookStatusOverrides;
+        unfilteredDiscoverOffset = reconciled.unfilteredDiscoverOffset;
+        unfilteredDiscoverHasMore = reconciled.unfilteredDiscoverHasMore;
+      }
+      workspaceDecisions = [...nextData.decisions];
       serverData = nextData;
       previousBooksSnapshot = nextData.books;
       priorRunId = getActiveRunId();
     };
 
-    // Simulate SvelteKit's default enhance `update(options)`:
-    // In SvelteKit, `refreshAll` defaults to `true` when omitted!
-    const simulateEnhanceSubmit = async (params: {
+    const simulatePendingAction = async (params: {
       key: string;
-      localOnly: boolean;
+      actionUrl: string;
       formData: FormData;
-      optimistic: (fd: FormData) => OptimisticChange | void;
+      startOptimistic?: (fd: FormData) => OptimisticChange | void;
       serverAction: (fd: FormData) => unknown;
     }) => {
-      const submit = createPendingSubmit({
+      const submit = createPendingActionSubmit<{
+        delta?: { books?: BookStatusDelta[] };
+        undo_id?: number;
+      }>({
         key: params.key,
-        options: params.localOnly ? { localOnly: true } : undefined,
-        optimistic: params.optimistic,
-        setPendingState: () => undefined,
-        flushTelemetry: () => Promise.resolve(),
-        clearOptimisticNotification: () => undefined,
-        announceActionError: (msg) => {
+        setPending: () => undefined,
+        startOptimistic: params.startOptimistic,
+        announceError: (msg) => {
           throw new Error(msg);
         },
+        flushTelemetry: () => Promise.resolve(),
+        onSuccess: ({ data: responseData, reloadedWorkspace }) => {
+          if (!reloadedWorkspace && responseData?.delta?.books) {
+            commitStatusDeltas(responseData.delta.books);
+          }
+        },
       });
-      const complete = await submit({ formData: params.formData } as never);
-      const rawActionOutput = await Promise.resolve(
+      const complete = await submit({
+        action: new URL(params.actionUrl),
+        formData: params.formData,
+        formElement: undefined,
+        submitter: null,
+      } as never);
+      const rawOutput = (await Promise.resolve(
         params.serverAction(params.formData),
-      );
-      const actionResult: ActionResultLike = {
+      )) as Record<string, unknown>;
+      const result: ActionResultLike = {
         type: "success",
         status: 200,
-        data: rawActionOutput as Record<string, unknown>,
+        data: rawOutput,
       };
       await complete!({
-        result: actionResult,
-        update: async (opts?: {
-          reset?: boolean;
-          refreshAll?: boolean;
-          navigate?: boolean;
-        }) => {
-          if (opts?.refreshAll !== false) {
+        result,
+        update: async (opts?: { invalidateAll?: boolean }) => {
+          if (opts?.invalidateAll !== false) {
             await runReload(currentViewUrl);
           }
         },
       } as never);
-      return rawActionOutput as Record<string, unknown>;
+      return rawOutput;
     };
 
     const optimisticDecision = (fd: FormData): OptimisticChange | void => {
       const id = Number(fd.get("id"));
       const nextStatus = String(fd.get("status") ?? "");
       const targetBook = getAllBooks().find((item) => item.id === id);
-      if (targetBook) {
-        state = {
-          ...state,
-          sessionBooksById: { ...state.sessionBooksById, [id]: targetBook },
-        };
-      }
-      const change = createOptimisticBookStatus(
-        {
-          hasBook: (bookId) => getAllBooks().some((item) => item.id === bookId),
-          getOverrides: () => state.bookStatusOverrides,
-          setOverrides: (next) => {
-            state = { ...state, bookStatusOverrides: next };
-          },
-        },
-        id,
-        nextStatus,
-      );
+      if (!targetBook) return;
+      undoSnapshots.set(id, { ...targetBook });
+      const previousOverride = bookStatusOverrides[id];
+      bookStatusOverrides = { ...bookStatusOverrides, [id]: nextStatus };
       return {
-        commit: (result) => {
-          change?.commit?.(result);
-          const committedId = extractActionBookId(result, id);
-          const committedStatus = extractActionBookStatus(result) ?? nextStatus;
-          state = {
-            ...state,
-            ...commitLocalBookStatus(
-              state,
-              getAllBooks().find((item) => item.id === committedId) ??
-                state.sessionBooksById[committedId],
-              committedId,
-              committedStatus,
-            ),
-          };
+        commit: () => {
+          const next = { ...bookStatusOverrides };
+          delete next[id];
+          bookStatusOverrides = next;
         },
-        rollback: () => change?.rollback?.(),
-      };
-    };
-
-    const optimisticUndo = (fd: FormData): OptimisticChange | void => {
-      const id = Number(fd.get("id"));
-      return {
-        commit: (result) => {
-          const restoredStatus = extractActionBookStatus(result);
-          if (!restoredStatus) return;
-          const restoredId = extractActionBookId(result, id);
-          state = {
-            ...state,
-            ...commitLocalBookStatus(
-              state,
-              getAllBooks().find((item) => item.id === restoredId) ??
-                state.sessionBooksById[restoredId],
-              restoredId,
-              restoredStatus,
-            ),
-          };
+        rollback: () => {
+          const next = { ...bookStatusOverrides };
+          if (previousOverride === undefined) delete next[id];
+          else next[id] = previousOverride;
+          bookStatusOverrides = next;
         },
       };
     };
@@ -805,7 +823,7 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
     discoverVisibleCount = 24;
     const pageResponse = await getRecommendationsPage({
       url: new URL(
-        `http://afterword.test/api/recommendations?status=recommended&limit=8&offset=24&run_id=${getActiveRunId()}`,
+        `http://afterword.test/api/recommendations?status=recommended&limit=8&offset=${unfilteredDiscoverOffset}&run_id=${getActiveRunId()}`,
       ),
     } as never);
     const pagePayload = (await pageResponse.json()) as {
@@ -815,24 +833,22 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
     };
     const mergedSlice = mergeDiscoverPaginationSlice({
       existingBooks: getAllBooks(),
-      additionalDiscoverBooks: state.additionalDiscoverBooks,
+      additionalDiscoverBooks,
       incomingItems: pagePayload.items,
       hasMore: pagePayload.has_more,
       responseRunId: pagePayload.recommendation_run_id,
       activeRunId: getActiveRunId(),
-      discoverLoadedCount: 24,
+      unfilteredDiscoverOffset,
       discoverVisibleCount,
       priorFilteredCount: 24,
       pageSize: 8,
     });
-    state = {
-      ...state,
-      additionalDiscoverBooks: mergedSlice.additionalDiscoverBooks,
-      discoverLoadedCountOverride: mergedSlice.discoverLoadedCountOverride,
-      discoverHasMoreOverride: mergedSlice.discoverHasMoreOverride,
-    };
+    additionalDiscoverBooks = mergedSlice.additionalDiscoverBooks;
+    unfilteredDiscoverOffset = mergedSlice.unfilteredDiscoverOffset;
+    unfilteredDiscoverHasMore = mergedSlice.unfilteredDiscoverHasMore;
     discoverVisibleCount = mergedSlice.discoverVisibleCount;
     expect(paginatedRunRequests).toEqual(["run-session-1:24:9"]);
+    expect(unfilteredDiscoverOffset).toBe(32);
 
     // Perform 5 triage clicks across initial and paginated cards
     const fiveClicks: Array<[number, string]> = [
@@ -848,11 +864,11 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
       fd.set("id", String(bookId));
       fd.set("status", status);
       fd.set("run_id", getActiveRunId());
-      lastDecisionOutput = await simulateEnhanceSubmit({
+      lastDecisionOutput = await simulatePendingAction({
         key: `decide-${bookId}`,
-        localOnly: true,
+        actionUrl: "http://afterword.test/?/decide",
         formData: fd,
-        optimistic: optimisticDecision,
+        startOptimistic: optimisticDecision,
         serverAction: (body) =>
           actions.decide!({
             request: new Request("http://afterword.test", {
@@ -863,15 +879,15 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
       });
     }
 
-    // All 5 triage clicks ran without re-running `load` or creating new runs!
+    // All 5 triage clicks ran without re-running `load` or creating new runs, and kept monotonic offset 32!
     expect(overviewRunCreations).toBe(1);
     expect(loadCalls).toBe(1);
-    expect(state.bookStatusOverrides).toEqual({});
+    expect(bookStatusOverrides).toEqual({});
+    expect(unfilteredDiscoverOffset).toBe(32);
     expect(
       recordedDecisionBodies.every((entry) => entry.body.run_id === "run-session-1"),
     ).toBe(true);
 
-    // Remaining paginated cards (27..32) stay in Discover!
     const remainingDiscoverIds = getAllBooks()
       .filter((b) => b.status === "recommended")
       .map((b) => b.id);
@@ -881,44 +897,59 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
     expect(remainingDiscoverIds).not.toContain(25);
     expect(remainingDiscoverIds).not.toContain(26);
 
-    // Undo the 5th click (book 26) and verify server-returned status ("recommended") restores it
+    // Undo the 5th click (book 26) via createUndoDecisionSubmit and verify server delta restores "recommended"
     const undoFd = new FormData();
     undoFd.set("id", "26");
     undoFd.set("decision_id", String(lastDecisionOutput.undo_id));
-    await simulateEnhanceSubmit({
+    const undoSubmit = createUndoDecisionSubmit<{
+      delta?: { books?: BookStatusDelta[] };
+    }>({
       key: `undo-${lastDecisionOutput.undo_id}`,
-      localOnly: true,
-      formData: undoFd,
-      optimistic: optimisticUndo,
-      serverAction: (body) =>
-        actions.undoDecision!({
-          request: new Request("http://afterword.test", {
-            method: "POST",
-            body,
-          }),
-        } as never),
+      setPending: () => undefined,
+      startOptimistic: () => undefined,
+      clearUndoKey: () => undefined,
+      announceError: (msg) => {
+        throw new Error(msg);
+      },
+      flushTelemetry: () => Promise.resolve(),
+      onSuccess: (responseData) => {
+        if (responseData?.delta?.books) {
+          commitStatusDeltas(responseData.delta.books);
+        }
+      },
     });
+    const undoHandle = await undoSubmit({
+      formData: undoFd,
+      submitter: null,
+    } as never);
+    const undoRaw = await actions.undoDecision!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: undoFd,
+      }),
+    } as never);
+    await undoHandle!({
+      result: { type: "success", status: 200, data: undoRaw },
+      update: async (opts?: { invalidateAll?: boolean }) => {
+        if (opts?.invalidateAll !== false) {
+          await runReload(currentViewUrl);
+        }
+      },
+    } as never);
+
     expect(overviewRunCreations).toBe(1);
     expect(loadCalls).toBe(1);
     expect(getAllBooks().find((b) => b.id === 26)?.status).toBe("recommended");
 
-    // Shallow-navigate via pushState to Shortlist (?view=saved) and submit `importLibrar`:
-    // Real SvelteKit respond() strips `x-sveltekit-invalidated` from `event.url` (`http://afterword.test/`)
-    // and passes `isDataRequest: true` when `update()` runs!
-    currentViewUrl = new URL("http://afterword.test/");
+    // Submit `importLibrar` on book 1: runs locally via delta (`invalidateAll: false`), forwards run_id,
+    // and adopts the server-returned status without re-running `load` or fabricating "imported" client-side.
     const importFd = new FormData();
     importFd.set("id", "1");
     importFd.set("run_id", "run-session-1");
-    await simulateEnhanceSubmit({
+    await simulatePendingAction({
       key: "import-1",
-      localOnly: false,
+      actionUrl: "http://afterword.test/?/importLibrar",
       formData: importFd,
-      optimistic: (fd) =>
-        createOptimisticImport(fd, (committedId, committedStatus) => {
-          const book = getAllBooks().find((item) => item.id === committedId);
-          const next = commitLocalBookStatus(state, book, committedId, committedStatus);
-          state = { ...state, ...next };
-        }),
       serverAction: (body) =>
         actions.importLibrar!({
           request: new Request("http://afterword.test/?view=saved", {
@@ -928,99 +959,44 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
         } as never),
     });
 
-    // Shallow-routed Shortlist reload ran against `/?x-sveltekit-invalidated=01` with track_run=false:
-    // STILL only 1 recommendation run total, overrides are clean, server "imported" status is authoritative,
-    // and Discover slice 26..32 survives!
+    expect(overviewRunCreations).toBe(1);
+    expect(loadCalls).toBe(1);
+    expect(recordedImportBodies).toEqual([{ id: 1, body: { run_id: "run-session-1" } }]);
+    expect(getAllBooks().find((b) => b.id === 1)?.status).toBe("imported");
+
+    // Verify an already-read candidate keeps server-returned "read" on importLibrar without fabricating "imported"
+    catalog.set(25, { status: "read", priorStatus: "saved" });
+    const importReadFd = new FormData();
+    importReadFd.set("id", "25");
+    importReadFd.set("run_id", "run-session-1");
+    await simulatePendingAction({
+      key: "import-25",
+      actionUrl: "http://afterword.test/?/importLibrar",
+      formData: importReadFd,
+      serverAction: (body) =>
+        actions.importLibrar!({
+          request: new Request("http://afterword.test/?view=saved", {
+            method: "POST",
+            body,
+          }),
+        } as never),
+    });
+    expect(getAllBooks().find((b) => b.id === 25)?.status).toBe("read");
+
+    // Finally, simulate a shallow-routed client invalidation (`isDataRequest: true` against `/`)
+    // such as a fallback Librarr modal download without candidate status:
+    await runReload(new URL("http://afterword.test/"), true);
+
     expect(overviewRunCreations).toBe(1);
     expect(loadCalls).toBe(2);
-    expect(state.bookStatusOverrides).toEqual({});
-    expect(state.committedBookStatuses).toEqual({});
+    expect(bookStatusOverrides).toEqual({});
     expect(getAllBooks().find((b) => b.id === 1)?.status).toBe("imported");
     expect(getActiveRunId()).toBe("run-session-1");
+    expect(unfilteredDiscoverOffset).toBe(32);
     expect(
       getAllBooks()
         .filter((b) => b.status === "recommended")
         .map((b) => b.id),
     ).toContain(32);
-  });
-
-  it("derives import status strictly from server response without hard-coding imported and preserves run_id input", () => {
-    const pagePath = fileURLToPath(
-      new URL("../routes/+page.svelte", import.meta.url),
-    );
-    const source = readFileSync(pagePath, "utf8");
-    const importFormMatch = source.match(
-      /<form[^>]*action="\?\/importLibrar"[\s\S]*?<\/form>/,
-    );
-    expect(importFormMatch?.[0]).toContain('name="run_id"');
-    expect(source).not.toContain('optimisticBookStatus(id, "imported")');
-
-    const committed: Array<{ id: number; status: string }> = [];
-    const fd = new FormData();
-    fd.set("id", "19");
-    const change = createOptimisticImport(fd, (id, status) => {
-      committed.push({ id, status });
-    });
-    expect(committed).toEqual([]);
-
-    // When action response carries unified server status (e.g. "read" for an already-read candidate), it uses it.
-    change?.commit?.({
-      type: "success",
-      status: 200,
-      data: { id: 19, status: "read" },
-    });
-    expect(committed).toEqual([{ id: 19, status: "read" }]);
-
-    // When action response omits status and relies on non-localOnly Shortlist load, nothing is fabricated client-side.
-    const committedWithoutStatus: Array<{ id: number; status: string }> = [];
-    const changeNoStatus = createOptimisticImport(fd, (id, status) => {
-      committedWithoutStatus.push({ id, status });
-    });
-    changeNoStatus?.commit?.({
-      type: "success",
-      status: 200,
-      data: { message: "Book added to the Librarr wishlist." },
-    });
-    expect(committedWithoutStatus).toEqual([]);
-  });
-
-  it("strips locally-read books from preserved Discover slices and resets localReadBookIds/localRecentReads on track_run=false reloads so readCount never double-counts", () => {
-    const initialBooks = [
-      { id: 1, status: "recommended", recommendation_run_id: "run-read-1" },
-      { id: 2, status: "recommended", recommendation_run_id: "run-read-1" },
-    ];
-    const state: DiscoverSessionState<(typeof initialBooks)[number]> = {
-      activeRunIdOverride: "run-read-1",
-      discoverSessionInitializedOverride: true,
-      clientDiscoverBooks: initialBooks,
-      additionalDiscoverBooks: [
-        { id: 25, status: "recommended", recommendation_run_id: "run-read-1" },
-      ],
-      sessionBooksById: {},
-      bookStatusOverrides: {},
-      committedBookStatuses: { 2: "read" },
-      localReadBookIds: new Set([2, 25]),
-      localRecentReads: [
-        { id: 501, title: "Read Two", author: "Author B", rating: 5 },
-      ],
-      discoverLoadedCountOverride: 25,
-      discoverHasMoreOverride: false,
-      discoverLoadError: "",
-    };
-
-    const reconciled = reconcileOverviewBooksReload({
-      state,
-      previousBooksSnapshot: initialBooks,
-      priorRunId: "run-read-1",
-      nextBooks: [{ id: 1, status: "recommended", recommendation_run_id: "" }],
-      nextDecisions: [],
-      nextRunId: "",
-    });
-
-    expect(reconciled).not.toBeNull();
-    expect(reconciled!.clientDiscoverBooks?.map((b) => b.id)).toEqual([1]);
-    expect(reconciled!.additionalDiscoverBooks).toEqual([]);
-    expect(reconciled!.localReadBookIds.size).toBe(0);
-    expect(reconciled!.localRecentReads).toEqual([]);
   });
 });
