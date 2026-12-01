@@ -47,6 +47,16 @@ function calibratedSkeletonThemes(): Plugin {
 	};
 }
 
+const CHROMIUM_SPEC_FILES = [
+	'src/lib/actions/modal-focus.spec.ts',
+	'src/lib/components/BookCoverTrigger.spec.ts',
+	'src/lib/components/LabeledSelect.spec.ts',
+	'src/lib/components/StatusRegion.spec.ts',
+	'src/lib/components/aria-primitives.spec.ts',
+	'src/lib/sticky-shell-scroll-padding.spec.ts',
+	'src/lib/text-resize-spacing.spec.ts',
+];
+
 export default defineConfig({
 	plugins: [
 		calibratedSkeletonThemes(),
@@ -67,12 +77,23 @@ export default defineConfig({
 				test: {
 					name: 'server',
 					environment: 'node',
-					// Real-Chromium specs launch a browser in beforeAll and drive it over CDP,
-					// which can exceed the 10s hook / 5s test defaults on a loaded CI runner.
-					hookTimeout: 60_000,
-					testTimeout: 30_000,
+					hookTimeout: 10_000,
+					testTimeout: 5_000,
 					include: ['src/**/*.{test,spec}.{js,ts}'],
-					exclude: ['src/**/*.svelte.{test,spec}.{js,ts}']
+					exclude: ['src/**/*.svelte.{test,spec}.{js,ts}', ...CHROMIUM_SPEC_FILES]
+				}
+			},
+			{
+				extends: './vite.config.ts',
+				test: {
+					name: 'chromium',
+					environment: 'node',
+					fileParallelism: false,
+					maxWorkers: 1,
+					sequence: { groupOrder: 1 },
+					hookTimeout: 45_000,
+					testTimeout: 30_000,
+					include: CHROMIUM_SPEC_FILES
 				}
 			}
 		]

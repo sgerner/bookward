@@ -1,50 +1,11 @@
-import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
-import { homedir } from 'node:os';
+import type { ChildProcess } from 'node:child_process';
 import { join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { build, type Plugin, type Rollup } from 'vite';
+import { resolveChromeBinary, spawnIsolatedChrome } from '../test-chrome';
 
-export function findChromeBinary(): string | null {
-	const pwRoot = join(homedir(), '.cache/ms-playwright');
-	const pwCandidates = existsSync(pwRoot)
-		? [
-				...readdirSync(pwRoot)
-					.filter((name) => name.startsWith('chromium-'))
-					.sort()
-					.reverse()
-					.map((name) => join(pwRoot, name, 'chrome-linux64/chrome')),
-				...readdirSync(pwRoot)
-					.filter((name) => name.startsWith('chromium_headless_shell-'))
-					.sort()
-					.reverse()
-					.map((name) =>
-						join(pwRoot, name, 'chrome-headless-shell-linux64/chrome-headless-shell'),
-					),
-			]
-		: [];
-	const candidates = [
-		process.env.CHROME_BIN,
-		'/usr/bin/google-chrome',
-		'/usr/bin/google-chrome-stable',
-		'/usr/bin/chromium',
-		'/usr/bin/chromium-browser',
-		'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-		...pwCandidates,
-	].filter((entry): entry is string => Boolean(entry));
-
-	for (const candidate of candidates) {
-		if (existsSync(candidate)) return candidate;
-	}
-	return null;
-}
-
-export function resolveChromeBinary(): string {
-	const found = findChromeBinary();
-	if (found) return found;
-	throw new Error('No Chrome/Chromium binary found for Svelte DOM tests');
-}
+export { resolveChromeBinary };
 
 type VirtualFiles = Record<string, string>;
 
@@ -86,6 +47,7 @@ export async function compileSvelteClientBundle(options: {
 	files: VirtualFiles;
 	includeTailwindAndLayoutCss?: boolean;
 }): Promise<{ js: string; css: string }> {
+	resolveChromeBinary();
 	const rootDir = process.cwd();
 	const virtualMap = new Map<string, string>();
 	for (const [relPath, code] of Object.entries(options.files)) {
@@ -205,6 +167,7 @@ export type AxSummary = {
 export class CdpBrowserSession {
 	private proc: ChildProcess;
 	private pipeWrite: Writable;
+	private closeProcess: () => Promise<void>;
 	private nextId = 1;
 	private pending = new Map<
 		number,
@@ -212,10 +175,20 @@ export class CdpBrowserSession {
 	>();
 	private listeners = new Map<string, Set<(params: Record<string, unknown>) => void>>();
 	private sessionId = '';
+	private terminalError: Error | null = null;
 
-	private constructor(proc: ChildProcess, pipeWrite: Writable, pipeRead: Readable) {
+	private constructor(
+		proc: ChildProcess,
+		pipeWrite: Writable,
+		pipeRead: Readable,
+		closeProcess: () => Promise<void>,
+	) {
 		this.proc = proc;
 		this.pipeWrite = pipeWrite;
+		this.closeProcess = closeProcess;
+
+		pipeWrite.on('error', () => {});
+		pipeRead.on('error', () => {});
 
 		let buffer = '';
 		pipeRead.setEncoding('utf8');
@@ -231,37 +204,39 @@ export class CdpBrowserSession {
 				nullIdx = buffer.indexOf('\0');
 			}
 		});
-		proc.on('exit', () => {
+
+		const rejectPending = (err: Error) => {
+			this.terminalError ??= err;
 			for (const [, waiter] of this.pending) {
-				waiter.reject(new Error('Chrome process exited unexpectedly'));
+				waiter.reject(this.terminalError);
 			}
 			this.pending.clear();
+		};
+		proc.on('error', (err) => {
+			rejectPending(new Error(`Chrome process error: ${err.message}`));
+		});
+		proc.on('exit', () => {
+			rejectPending(new Error('Chrome process exited unexpectedly'));
 		});
 	}
 
 	static async launch(viewport = { width: 1280, height: 900 }): Promise<CdpBrowserSession> {
 		const chromeBin = resolveChromeBinary();
-		const proc = spawn(
-			chromeBin,
-			[
-				...(chromeBin.includes('chrome-headless-shell') ? [] : ['--headless']),
-				'--no-sandbox',
-				'--disable-gpu',
-				'--disable-dev-shm-usage',
+		const { proc, close } = spawnIsolatedChrome({
+			binary: chromeBin,
+			profilePrefix: 'bookward-dom-harness-',
+			args: [
+				'--headless',
 				'--disable-background-networking',
-				'--no-first-run',
-				'--no-default-browser-check',
 				'--force-prefers-reduced-motion',
 				'--remote-debugging-pipe',
 				'about:blank',
 			],
-			{
-				stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'],
-			},
-		);
+			stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'],
+		});
 		const pipeWrite = proc.stdio[3] as Writable;
 		const pipeRead = proc.stdio[4] as Readable;
-		const session = new CdpBrowserSession(proc, pipeWrite, pipeRead);
+		const session = new CdpBrowserSession(proc, pipeWrite, pipeRead, close);
 		try {
 			await session.init(viewport);
 			return session;
@@ -300,22 +275,35 @@ export class CdpBrowserSession {
 		this.listeners.get(method)!.add(handler);
 	}
 
-	async send<T = Record<string, unknown>>(
+	async send(
 		method: string,
 		params: Record<string, unknown> = {},
 		useSession = true,
-	): Promise<T> {
+	): Promise<Record<string, unknown>> {
+		if (this.terminalError || this.proc.exitCode !== null || this.proc.signalCode !== null) {
+			return Promise.reject(
+				this.terminalError ?? new Error('Chrome process exited unexpectedly'),
+			);
+		}
 		const id = this.nextId++;
 		const payload: Record<string, unknown> = { id, method, params };
 		if (useSession && this.sessionId) {
 			payload.sessionId = this.sessionId;
 		}
 		return new Promise((resolve, reject) => {
-			this.pending.set(id, {
-				resolve: resolve as (value: Record<string, unknown>) => void,
-				reject,
+			this.pending.set(id, { resolve, reject });
+			this.pipeWrite.write(`${JSON.stringify(payload)}\0`, (err) => {
+				if (err) {
+					const waiter = this.pending.get(id);
+					if (waiter) {
+						this.pending.delete(id);
+						waiter.reject(
+							this.terminalError ??
+								new Error(`Chrome process exited unexpectedly (${err.message})`),
+						);
+					}
+				}
 			});
-			this.pipeWrite.write(`${JSON.stringify(payload)}\0`);
 		});
 	}
 
@@ -412,10 +400,6 @@ export class CdpBrowserSession {
 		return resultObj.value as T;
 	}
 
-	eval<T = unknown>(expression: string): Promise<T> {
-		return this.evaluate<T>(expression);
-	}
-
 	async mouseClickAt(x: number, y: number) {
 		await this.send('Input.dispatchMouseEvent', {
 			type: 'mousePressed',
@@ -472,22 +456,11 @@ export class CdpBrowserSession {
 	}
 
 	async close() {
-		for (const waiter of this.pending.values()) {
-			waiter.reject(new Error('CDP session closed'));
+		this.terminalError ??= new Error('CDP session closed');
+		for (const [, waiter] of this.pending) {
+			waiter.reject(this.terminalError);
 		}
 		this.pending.clear();
-		if (this.proc.exitCode === null && !this.proc.killed) {
-			this.proc.kill('SIGTERM');
-			await new Promise<void>((resolve) => {
-				const timer = setTimeout(() => {
-					if (this.proc.exitCode === null) this.proc.kill('SIGKILL');
-					resolve();
-				}, 1000);
-				this.proc.once('exit', () => {
-					clearTimeout(timer);
-					resolve();
-				});
-			});
-		}
+		await this.closeProcess();
 	}
 }

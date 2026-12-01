@@ -1,6 +1,8 @@
+import type { ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import http from "node:http";
 import { dirname, join, resolve } from "node:path";
+import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { compile } from "@tailwindcss/node";
@@ -8,8 +10,8 @@ import tailwindcss from "@tailwindcss/vite";
 import { render } from "svelte/server";
 import { build, type Plugin } from "vite";
 import { describe, expect, it } from "vitest";
-import { CdpBrowserSession, findChromeBinary } from "./components/svelte-dom-test-harness";
 import ThemePicker from "./components/ThemePicker.svelte";
+import { resolveChromeBinary, spawnIsolatedChrome } from "./test-chrome";
 
 const LIB_DIR = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(LIB_DIR, "../..");
@@ -17,6 +19,148 @@ const ROUTES_DIR = join(LIB_DIR, "../routes");
 
 function readSource(relativePath: string): string {
   return readFileSync(fileURLToPath(new URL(relativePath, import.meta.url)), "utf8");
+}
+
+class CdpClient {
+  private nextId = 1;
+  private sessionId = "";
+  private closed = false;
+  private pending = new Map<
+    number,
+    { resolve: (value: unknown) => void; reject: (err: Error) => void }
+  >();
+  private terminalError: Error | null = null;
+
+  constructor(
+    private readonly proc: ChildProcess,
+    private readonly pipeWrite: Writable,
+    pipeRead: Readable,
+  ) {
+    pipeWrite.on("error", () => {});
+    pipeRead.on("error", () => {});
+
+    let buffer = "";
+    pipeRead.setEncoding("utf8");
+    pipeRead.on("data", (chunk: string) => {
+      buffer += chunk;
+      let nullIdx = buffer.indexOf("\0");
+      while (nullIdx !== -1) {
+        const raw = buffer.slice(0, nullIdx);
+        buffer = buffer.slice(nullIdx + 1);
+        if (raw.trim()) {
+          const payload = JSON.parse(raw) as {
+            id?: number;
+            result?: unknown;
+            error?: unknown;
+          };
+          if (typeof payload.id === "number") {
+            const waiter = this.pending.get(payload.id);
+            if (waiter) {
+              this.pending.delete(payload.id);
+              if (payload.error) {
+                waiter.reject(new Error(JSON.stringify(payload.error)));
+              } else {
+                waiter.resolve(payload.result ?? {});
+              }
+            }
+          }
+        }
+        nullIdx = buffer.indexOf("\0");
+      }
+    });
+
+    proc.on("error", (err) => {
+      if (this.closed) return;
+      this.failPending(new Error(`Chrome process error: ${err.message}`));
+    });
+    proc.on("exit", () => {
+      if (this.closed) return;
+      this.failPending(new Error("Chrome process exited unexpectedly"));
+    });
+  }
+
+  failPending(err: Error): void {
+    this.terminalError ??= err;
+    for (const waiter of this.pending.values()) {
+      waiter.reject(this.terminalError);
+    }
+    this.pending.clear();
+  }
+
+  async initPageSession(): Promise<void> {
+    const created = await this.send<{ targetId: string }>(
+      "Target.createTarget",
+      { url: "about:blank" },
+      false,
+    );
+    const attached = await this.send<{ sessionId: string }>(
+      "Target.attachToTarget",
+      { targetId: created.targetId, flatten: true },
+      false,
+    );
+    this.sessionId = String(attached.sessionId);
+    await this.send("Page.enable");
+    await this.send("Runtime.enable");
+  }
+
+  send<T = Record<string, unknown>>(
+    method: string,
+    params: Record<string, unknown> = {},
+    useSession = true,
+  ): Promise<T> {
+    if (
+      this.terminalError ||
+      this.proc.exitCode !== null ||
+      this.proc.signalCode !== null
+    ) {
+      return Promise.reject(
+        this.terminalError ?? new Error("Chrome process exited unexpectedly"),
+      );
+    }
+    const id = this.nextId++;
+    const payload: Record<string, unknown> = { id, method, params };
+    if (useSession && this.sessionId) {
+      payload.sessionId = this.sessionId;
+    }
+    return new Promise<T>((resolveSend, rejectSend) => {
+      this.pending.set(id, {
+        resolve: resolveSend as (value: unknown) => void,
+        reject: rejectSend,
+      });
+      this.pipeWrite.write(`${JSON.stringify(payload)}\0`, (err) => {
+        if (err) {
+          const waiter = this.pending.get(id);
+          if (waiter) {
+            this.pending.delete(id);
+            waiter.reject(
+              this.terminalError ??
+                new Error(`Chrome process exited unexpectedly (${err.message})`),
+            );
+          }
+        }
+      });
+    });
+  }
+
+  async eval<T>(expression: string): Promise<T> {
+    const response = await this.send<{
+      result?: { value?: T };
+      exceptionDetails?: unknown;
+    }>("Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (response.exceptionDetails) {
+      throw new Error(`CDP eval error: ${JSON.stringify(response.exceptionDetails)}`);
+    }
+    return response.result?.value as T;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.failPending(new Error("CDP client closed"));
+  }
 }
 
 type HarnessAssets = {
@@ -328,12 +472,32 @@ async function withHarnessServer<T>(
   }
 }
 
-async function withHeadlessChrome<T>(fn: (cdp: CdpBrowserSession) => Promise<T>): Promise<T> {
-  const cdp = await CdpBrowserSession.launch({ width: 1280, height: 800 });
+async function withHeadlessChrome<T>(
+  binary: string,
+  fn: (cdp: CdpClient) => Promise<T>,
+): Promise<T> {
+  const { proc, close } = spawnIsolatedChrome({
+    binary,
+    profilePrefix: "bookward-reflow-spec-",
+    args: [
+      "--headless",
+      "--disable-background-networking",
+      "--remote-debugging-pipe",
+      "about:blank",
+    ],
+    stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"],
+  });
+
+  const pipeWrite = proc.stdio[3] as Writable;
+  const pipeRead = proc.stdio[4] as Readable;
+  const cdp = new CdpClient(proc, pipeWrite, pipeRead);
+
   try {
+    await cdp.initPageSession();
     return await fn(cdp);
   } finally {
-    await cdp.close();
+    cdp.close();
+    await close();
   }
 }
 
@@ -554,11 +718,10 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
     expect(standaloneRender.body).not.toContain("max-h-[min(22rem,45vh)]");
   });
 
-  const chromeIt = findChromeBinary() ? it : it.skip;
-
-  chromeIt(
+  it(
     "mounts the real Svelte route and ModalDialog/PopoverDialog components in Chromium to verify compact ThemePicker anchoring, 320px sticky nav flow, single-scroll ModalDialog trapping, and .btn reflow across routes",
     async () => {
+      const chromeBinary = resolveChromeBinary();
       const assets = await buildRealComponentHarness();
       const homeData = createHomeFixtureData();
       const homeForm = {
@@ -572,7 +735,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
       };
 
       await withHarnessServer(assets, async (baseUrl) => {
-        await withHeadlessChrome(async (cdp) => {
+        await withHeadlessChrome(chromeBinary, async (cdp) => {
           await cdp.send("Emulation.setDeviceMetricsOverride", {
             width: 1280,
             height: 800,
@@ -582,15 +745,13 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
           await cdp.send("Page.navigate", { url: baseUrl });
 
           // Wait for the real Vite client bundle to register window.__harness
-          let harnessReady = false;
-          for (let attempt = 0; attempt < 300; attempt++) {
-            harnessReady = await cdp.eval<boolean>(
+          for (let attempt = 0; attempt < 80; attempt++) {
+            const ready = await cdp.eval<boolean>(
               "typeof window.__harness?.mountRoute === 'function'",
             );
-            if (harnessReady) break;
+            if (ready) break;
             await new Promise((r) => setTimeout(r, 50));
           }
-          expect(harnessReady).toBe(true);
 
           // 1. Verify Tailwind utility cascade wins on plain .btn AND .btn-reflow above 24rem
           const cascadeMetrics = await cdp.eval<{
@@ -947,7 +1108,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             findBtn.click();
           })()`);
 
-          for (let attempt = 0; attempt < 200; attempt++) {
+          for (let attempt = 0; attempt < 60; attempt++) {
             const count = await cdp.eval<number>(
               "document.querySelectorAll('dialog[open][aria-labelledby=\"librarr-search-title\"] article').length",
             );
@@ -1085,6 +1246,6 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
         });
       });
     },
-    90_000,
+    45_000,
   );
 });

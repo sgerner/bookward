@@ -7,7 +7,8 @@ import tailwindcss from "@tailwindcss/vite";
 import { parse } from "svelte/compiler";
 import { build, type Plugin } from "vite";
 import { describe, expect, it } from "vitest";
-import { CdpBrowserSession, findChromeBinary } from "./components/svelte-dom-test-harness";
+import { CdpBrowserSession } from "./components/svelte-dom-test-harness";
+import { findChromeBinary, resolveChromeBinary } from "./test-chrome";
 
 const LIB_DIR = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(LIB_DIR, "../..");
@@ -304,15 +305,7 @@ function createFixtureData() {
     decision_genres: [],
     history: [],
     readCount: 10,
-    backupStatus: {
-      enabled: true,
-      interval_hours: 24,
-      retention_count: 7,
-      last_success_at: null,
-      last_error: null,
-      next_backup_at: null,
-      backups: [],
-    },
+    backupStatus: undefined,
     digestReview: { requested: false, ids: [], books: [] },
     sources: [],
     profile: {
@@ -471,11 +464,16 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
     expect(css).not.toMatch(/(?:^|\n)\s*html\s*\{[^}]*scroll-padding/s);
   });
 
-  const chromeIt = findChromeBinary() ? it : it.skip;
+  const shouldSkipLocalBrowserSuite =
+    !process.env.CHROME_BIN?.trim() &&
+    process.env.CI !== "true" &&
+    findChromeBinary() === null;
+  const chromeIt = shouldSkipLocalBrowserSuite ? it.skip : it;
 
   chromeIt(
     "verifies in Chromium 390x844 mobile scrollport bounds, <nav> targets, undoBanner clearance on Shift+Tab and goToLibrarrSettings, and top-layer Mark Read popover focus restoration",
     async () => {
+      resolveChromeBinary();
       const files = await buildReaderShellHarness();
       const data = createFixtureData();
       const server = http.createServer((req, res) => {
@@ -483,6 +481,44 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
         if (reqUrl.pathname.startsWith("/api/telemetry")) {
           res.writeHead(204);
           res.end();
+          return;
+        }
+        if (reqUrl.pathname === "/api/backups") {
+          setTimeout(() => {
+            res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+            res.end(
+              JSON.stringify({
+                enabled: true,
+                interval_hours: 24,
+                retention_count: 7,
+                last_success_at: "2026-11-28T02:00:00Z",
+                last_error: null,
+                next_backup_at: "2026-11-29T02:00:00Z",
+                database_size_bytes: 524288,
+                live_size_bytes: 524288,
+                reclaimable_bytes: 0,
+                auto_vacuum_mode: "incremental",
+                backup_total_size_bytes: 524288,
+                evidence_used_bytes: 65536,
+                evidence_quota_bytes: 536870912,
+                evidence_status: "ok",
+                evidence_rotation_enabled: true,
+                retention_enabled: true,
+                backups: [
+                  {
+                    id: "bookward-20261128T020000Z-a1b2c3d4",
+                    created_at: "2026-11-28T02:00:00Z",
+                    size_bytes: 524288,
+                  },
+                ],
+              }),
+            );
+          }, 30);
+          return;
+        }
+        if (reqUrl.pathname === "/api/candidates/quality") {
+          res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ statuses: [], audit: { status: "idle", active: false, remaining: 0, progress: 1, batch_size: 25 } }));
           return;
         }
         const asset = files.get(reqUrl.pathname);
@@ -517,7 +553,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
 
         let harnessReady = false;
         for (let attempt = 0; attempt < 300; attempt++) {
-          harnessReady = await cdp.eval<boolean>(
+          harnessReady = await cdp.evaluate<boolean>(
             "typeof window.__shellHarness?.mountHome === 'function'",
           );
           if (harnessReady) break;
@@ -531,13 +567,13 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
           undo_id: 901,
           undo_label: "shortlisting Wayfarers Chronicle Book 1",
         };
-        await cdp.eval(
+        await cdp.evaluate(
           `window.__shellHarness.mountHome(${JSON.stringify(data)}, ${JSON.stringify(undoForm)}, '/')`,
         );
         await new Promise((r) => setTimeout(r, 60));
 
         // 1. Verify bounded 390x844 #main-content scrollport above <nav> and >=24x24 <nav> touch targets
-        const scrollportMetrics = await cdp.eval<{
+        const scrollportMetrics = await cdp.evaluate<{
           shellHeight: number;
           mainOverflowY: string;
           headerBottom: number;
@@ -612,7 +648,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
         expect(scrollportMetrics.bottomControlsReachable).toBe(true);
 
         // 2. Verify Shift+Tab keyboard focus clears active undoBanner (WCAG 2.2 SC 2.4.11)
-        await cdp.eval(`(() => {
+        await cdp.evaluate(`(() => {
           const main = document.getElementById('main-content');
           main.scrollTop = 520;
           const summaries = main.querySelectorAll('article summary');
@@ -635,7 +671,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
             windowsVirtualKeyCode: 9,
             modifiers: 8,
           });
-          const stepCheck = await cdp.eval<{
+          const stepCheck = await cdp.evaluate<{
             inMain: boolean;
             activeTop: number;
             bannerBottom: number;
@@ -661,8 +697,9 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
         }
 
         // 3. Verify switching views via mobile <nav> resets #main-content.scrollTop, and goToLibrarrSettings clears undoBanner
-        const librarrClearance = await cdp.eval<{
+        const librarrClearance = await cdp.evaluate<{
           savedScrollReset: boolean;
+          backupExpanded: boolean;
           headingTop: number;
           bannerBottom: number;
           mainScrollPaddingTop: number;
@@ -680,19 +717,26 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
             (b.textContent || '').includes('Set up Librarr'),
           );
           setupLibrarrBtn.click();
-          await new Promise((r) => setTimeout(r, 60));
+          for (let i = 0; i < 40; i++) {
+            await new Promise((r) => setTimeout(r, 20));
+            if (document.querySelector('select[name="backupId"]')) break;
+          }
+          await new Promise((r) => setTimeout(r, 40));
 
           const heading = document.querySelector('#librarr-settings h2');
           const banner = document.querySelector('[aria-label="Decision undo notification"]');
           return {
             savedScrollReset,
+            backupExpanded: Boolean(document.querySelector('select[name="backupId"]')),
             headingTop: Math.round(heading.getBoundingClientRect().top * 10) / 10,
             bannerBottom: Math.round(banner.getBoundingClientRect().bottom * 10) / 10,
             mainScrollPaddingTop: parseFloat(getComputedStyle(main).scrollPaddingTop),
           };
         })()`);
         expect(librarrClearance.savedScrollReset).toBe(true);
+        expect(librarrClearance.backupExpanded).toBe(true);
         expect(librarrClearance.headingTop).toBeGreaterThanOrEqual(librarrClearance.bannerBottom);
+        expect(librarrClearance.headingTop).toBeLessThanOrEqual(librarrClearance.bannerBottom + 120);
 
         // 4. Verify clamping to half scrollport height when transientNotice stacks below undoBanner on a shorter scrollport
         await cdp.send("Emulation.setDeviceMetricsOverride", {
@@ -701,12 +745,12 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
           deviceScaleFactor: 2,
           mobile: true,
         });
-        await cdp.eval(`window.__shellHarness.setForm({
+        await cdp.evaluate(`window.__shellHarness.setForm({
           message: 'Temporary error while syncing feed.',
           error: true,
         })`);
         await new Promise((r) => setTimeout(r, 50));
-        const clampMetrics = await cdp.eval<{
+        const clampMetrics = await cdp.evaluate<{
           hasBothBanners: boolean;
           mainPadding: number;
           halfMainHeight: number;
@@ -735,10 +779,10 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
           deviceScaleFactor: 2,
           mobile: true,
         });
-        await cdp.eval(`window.__shellHarness.mountHome(${JSON.stringify(data)}, null, '/')`);
+        await cdp.evaluate(`window.__shellHarness.mountHome(${JSON.stringify(data)}, null, '/')`);
         await new Promise((r) => setTimeout(r, 50));
 
-        const readMenuMetrics = await cdp.eval<{
+        const readMenuMetrics = await cdp.evaluate<{
           articleOverflowX: string;
           articleOverflowY: string;
           isPopoverOpen: boolean;
@@ -817,7 +861,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
         });
         await new Promise((r) => setTimeout(r, 30));
         expect(
-          await cdp.eval<string>("getComputedStyle(document.getElementById('main-content')).overflowY"),
+          await cdp.evaluate<string>("getComputedStyle(document.getElementById('main-content')).overflowY"),
         ).toBe("visible");
 
         await cdp.send("Emulation.setDeviceMetricsOverride", {
@@ -828,7 +872,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
         });
         await new Promise((r) => setTimeout(r, 30));
         expect(
-          await cdp.eval<string>("getComputedStyle(document.getElementById('main-content')).overflowY"),
+          await cdp.evaluate<string>("getComputedStyle(document.getElementById('main-content')).overflowY"),
         ).toBe("visible");
       } finally {
         await cdp?.close();

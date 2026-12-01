@@ -8,7 +8,7 @@ import { compile, parse } from "svelte/compiler";
 import { render } from "svelte/server";
 import { build, type Plugin, type Rollup } from "vite";
 import { LIVE_STATUS_DEBOUNCE_MS, liveStatus } from "../live-status";
-import { CdpBrowserSession } from "./svelte-dom-test-harness";
+import { CdpBrowserSession, resolveChromeBinary } from "./svelte-dom-test-harness";
 import StatusRegion from "./StatusRegion.svelte";
 
 type AstNode = {
@@ -518,6 +518,7 @@ const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../.."
 const ROUTES_DIR = join(PROJECT_ROOT, "src/routes");
 
 async function buildTriagePageBundle(): Promise<{ js: string; css: string }> {
+  resolveChromeBinary();
   const virtualEntryId = "\0virtual:triage-focus-entry.svelte.ts";
   const virtualPageStateId = "\0virtual:triage-app-state.svelte.js";
   const virtualFormsId = "\0virtual:triage-app-forms.js";
