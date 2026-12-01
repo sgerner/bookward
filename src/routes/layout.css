@@ -21,6 +21,10 @@
  */
 @import './theme-calibration.css';
 
+@theme {
+	--animate-spin: spin 1s linear 5;
+}
+
 @layer components {
 	.card,
 	.input,
@@ -314,9 +318,59 @@ html:has([data-sticky-shell]) {
 	border-color: var(--focus-ring-outer);
 }
 
+/* WCAG 2.2 SC 2.2.2 (Pause, Stop, Hide): bound parallel spinners to <= 5.0s (5 x 1s). */
+.animate-spin {
+	animation-iteration-count: 5;
+}
+
+/* WCAG 2.2 SC 2.3.3 / Technique C39: disable spin animations and motion transitions under reduced motion. */
 @media (prefers-reduced-motion: reduce) {
+	html {
+		scroll-behavior: auto !important;
+	}
+
+	.animate-spin {
+		animation: none !important;
+	}
+
 	.checkbox::before {
 		transition: none;
+	}
+
+	.transition,
+	.transition-all,
+	.transition-transform {
+		transition-duration: 0s !important;
+		transition-delay: 0s !important;
+	}
+
+	*,
+	*::before,
+	*::after,
+	::backdrop {
+		animation-duration: 0s !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0s !important;
+		transition-delay: 0s !important;
+		scroll-behavior: auto !important;
+	}
+
+	[class*='hover:translate-'],
+	[class*='hover:-translate-'],
+	[class*='group-hover:translate-'],
+	[class*='group-hover:-translate-'] {
+		translate: none !important;
+	}
+
+	.btn:active {
+		transform: none !important;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) and (min-width: 40rem) {
+	[class*='hover:scale-'],
+	[class*='group-hover:scale-'] {
+		scale: 1 !important;
 	}
 }
 
