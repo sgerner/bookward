@@ -179,7 +179,7 @@ describe("createCatalogQualityPoller", () => {
       },
     });
 
-  it("polls /api/candidates/quality across 15 active ticks with zero invalidateAll calls and revalidates once on completion", async () => {
+  it("polls /api/candidates/quality across 15 active ticks with zero refreshAll calls and revalidates once on completion", async () => {
     vi.useFakeTimers();
     let overrideState = null as CatalogQuality | null;
     const invalidateMock = vi.fn();
@@ -231,7 +231,7 @@ describe("createCatalogQualityPoller", () => {
       { quality_status: "accepted", count: 95 },
     ]);
 
-    // Tick 16 transitions audit.active -> false: sets override and calls invalidateAll once.
+    // Tick 16 transitions audit.active -> false: sets override and calls refreshAll once.
     await vi.advanceTimersByTimeAsync(CATALOG_QUALITY_POLL_INTERVAL_MS);
     expect(fetchMock).toHaveBeenCalledTimes(16);
     expect(overrideState?.audit.active).toBe(false);
@@ -246,7 +246,7 @@ describe("createCatalogQualityPoller", () => {
     cleanup();
   });
 
-  it("stops polling without calling invalidateAll when an audit transitions to failed or paused", async () => {
+  it("stops polling without calling refreshAll when an audit transitions to failed or paused", async () => {
     vi.useFakeTimers();
     let overrideState = null as CatalogQuality | null;
     const invalidateMock = vi.fn();
@@ -416,7 +416,7 @@ describe("createCatalogQualityPoller", () => {
     cleanup();
   });
 
-  it("stops polling and calls invalidateAll once on 401 or 409 while keeping counts across transient 5xx errors", async () => {
+  it("stops polling and calls refreshAll once on 401 or 409 while keeping counts across transient 5xx errors", async () => {
     vi.useFakeTimers();
     for (const terminalStatus of [401, 409]) {
       let overrideState: CatalogQuality | null = makeQualityPayload(
@@ -462,7 +462,7 @@ describe("createCatalogQualityPoller", () => {
 
       const cleanup = poller.start();
 
-      // Tick 1 (503) and Tick 2 (network error): keep existing counts, no invalidateAll.
+      // Tick 1 (503) and Tick 2 (network error): keep existing counts, no refreshAll.
       await vi.advanceTimersByTimeAsync(2 * CATALOG_QUALITY_POLL_INTERVAL_MS);
       expect(fetchMock).toHaveBeenCalledTimes(2);
       expect(overrideState?.statuses).toEqual([
@@ -471,7 +471,7 @@ describe("createCatalogQualityPoller", () => {
       expect(stopped).toBe(false);
       expect(invalidateMock).not.toHaveBeenCalled();
 
-      // Tick 3 (401 or 409): stops polling and calls invalidateAll once.
+      // Tick 3 (401 or 409): stops polling and calls refreshAll once.
       await vi.advanceTimersByTimeAsync(CATALOG_QUALITY_POLL_INTERVAL_MS);
       expect(fetchMock).toHaveBeenCalledTimes(3);
       expect(stopped).toBe(true);
