@@ -22,7 +22,7 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 import httpx
 
@@ -48,7 +48,15 @@ from .covers import (
     metadata_client,
     safe_cover_url,
 )
-from .database import connect, persist_metadata_field_provenance, private_setting, row, rows, transaction
+from .database import (
+    connect,
+    persist_metadata_field_provenance,
+    private_setting,
+    row,
+    rows,
+    transaction,
+    upsert_settings,
+)
 from .http_bounds import JSON_CONTENT_TYPES, stream_response_async
 from .identity import (
     ReadIdentityIndex,
@@ -97,12 +105,12 @@ def _utc_audit_timestamp() -> str:
     """Return a strictly increasing naive UTC timestamp with >=1ms step for SQLite julianday()."""
 
     global _LAST_AUDIT_TIMESTAMP_US
-    epoch_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+    epoch_us = int(datetime.now(UTC).timestamp() * 1_000_000)
     with _AUDIT_TIMESTAMP_LOCK:
         if epoch_us < _LAST_AUDIT_TIMESTAMP_US + 1_000:
             epoch_us = _LAST_AUDIT_TIMESTAMP_US + 1_000
         _LAST_AUDIT_TIMESTAMP_US = epoch_us
-    resolved = datetime.fromtimestamp(epoch_us / 1_000_000, tz=timezone.utc).replace(tzinfo=None)
+    resolved = datetime.fromtimestamp(epoch_us / 1_000_000, tz=UTC).replace(tzinfo=None)
     return resolved.isoformat(sep=" ", timespec="microseconds")
 
 _TRAILING_PAREN = re.compile(r"\s*\([^()]{2,80}\)\s*$")
@@ -2130,9 +2138,9 @@ def candidate_quality_audit_eligibility(
 ) -> tuple[str, tuple[str, ...]]:
     """Return the shared SQL predicate and parameters for a due bounded audit."""
 
-    reference_time = now or datetime.now(timezone.utc)
+    reference_time = now or datetime.now(UTC)
     if reference_time.tzinfo is None:
-        reference_time = reference_time.replace(tzinfo=timezone.utc)
+        reference_time = reference_time.replace(tzinfo=UTC)
     outage_retry_before = (
         reference_time - timedelta(hours=CATALOG_PROVIDER_RETRY_HOURS)
     ).isoformat(timespec="seconds")
@@ -3657,13 +3665,7 @@ async def audit_candidates(
 
 
 def _save_sweep_settings(con, values: dict[str, str]) -> None:
-    for key, value in values.items():
-        con.execute(
-            "INSERT INTO settings(key,value,secret) VALUES(?,?,0) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0,"
-            "updated_at=CURRENT_TIMESTAMP",
-            (key, value),
-        )
+    upsert_settings(values, connection=con)
 
 
 def _load_sweep_settings(con=None) -> dict[str, str]:

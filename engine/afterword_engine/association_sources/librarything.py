@@ -11,7 +11,7 @@ instead of relying on the API's debugging-only title field.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 from typing import Any
 from urllib.parse import urlencode
@@ -61,7 +61,7 @@ def _recommendation_rank(value: object, fallback: int) -> int:
 
 
 def _today_start() -> str:
-    current = datetime.now(timezone.utc)
+    current = datetime.now(UTC)
     # SQLite's CURRENT_TIMESTAMP uses a space separator and no timezone
     # suffix.  Keep the comparison lexicographically compatible with the
     # persisted request timestamps.

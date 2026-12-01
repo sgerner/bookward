@@ -499,7 +499,9 @@ describe('+page.svelte persistent pending attribute guardrails', () => {
 		expect(hasNativeDisabledExpr('isPending("source")')).toBe(false);
 		expect(hasNativeDisabledExpr('isPending("opml-import")')).toBe(false);
 		expect(hasNativeDisabledExpr('isPending("toggle-evidence-rotation")')).toBe(false);
+		expect(hasNativeDisabledExpr('isPending("compact-storage")')).toBe(false);
 		expect(hasNativeDisabledExpr('isPending("toggle-retention")')).toBe(false);
+		expect(hasNativeDisabledExpr('isPending("create-backup")')).toBe(false);
 		expect(hasNativeDisabledExpr('isPending("librarr")')).toBe(false);
 		expect(hasNativeDisabledExpr('isPending("embeddings")')).toBe(false);
 		expect(hasNativeDisabledExpr('isPending("rebuild-embeddings")')).toBe(false);
@@ -509,6 +511,7 @@ describe('+page.svelte persistent pending attribute guardrails', () => {
 		expect(hasNativeDisabledExpr('librarrAddingKey !== null || librarrBulkAdding')).toBe(false);
 
 		// Static unavailable controls must retain native disabled= attributes
+		expect(hasNativeDisabledExpr('restoreFenced')).toBe(true);
 		expect(hasNativeDisabledExpr('catalogAudit.active')).toBe(true);
 		expect(pageSource).toContain('disabled={catalogAudit.active && catalogAudit.mode === "full"}');
 		expect(pageSource).toContain('disabled={!selectedCatalogProvider}');
