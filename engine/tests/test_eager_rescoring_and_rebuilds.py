@@ -105,7 +105,11 @@ def test_fastembed_default_hashing_768_resolves_across_serving_provenance_and_se
     assert evidence["policy"]["embedding_backend"] == "fastembed"
     assert evidence["policy"]["embedding_model"] == "BAAI/bge-small-en-v1.5"
     assert len(evidence["vectors"]) == 2
-    for descriptor in evidence["vectors"]:
+    for manifest_entry in evidence["vectors"]:
+        assert manifest_entry["backend"] == "fastembed"
+        assert manifest_entry["model"] == "BAAI/bge-small-en-v1.5"
+    assert len(evidence["_vector_artifacts"]) == 2
+    for descriptor in evidence["_vector_artifacts"]:
         assert descriptor["backend"] == "fastembed"
         assert descriptor["model"] == "BAAI/bge-small-en-v1.5"
         assert descriptor["source_hash_status"] == "cache_match"
@@ -254,34 +258,35 @@ def test_put_settings_queues_rebuild_on_target_or_endpoint_change_and_skips_unre
     assert row("SELECT COUNT(*) AS count FROM jobs WHERE kind='rebuild_embeddings'")["count"] == 1
 
 
-def test_migration_34_and_scoring_batch_columns_preserve_immutability_and_legacy_policy_fallback(
+def test_migration_36_and_scoring_batch_columns_preserve_immutability_and_legacy_policy_fallback(
     tmp_path: Path, monkeypatch
 ):
     from afterword_engine import scoring_evidence as scoring_evidence_module
+    from afterword_engine.database import _execute_migration_script
 
-    upgrade_db = tmp_path / "migration-33-to-34.db"
+    upgrade_db = tmp_path / "migration-35-to-36.db"
     monkeypatch.setattr(settings, "db", str(upgrade_db))
 
-    # Build a real database through Migration 33 (simulating pre-Migration-34 main state).
+    # Build a real database through Migration 35 (simulating pre-Migration-36 main state).
     raw_con = sqlite3.connect(upgrade_db)
     try:
         raw_con.execute(
             "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
         for version, sql in MIGRATIONS:
-            if version >= 34:
+            if version >= 36:
                 continue
-            raw_con.executescript(sql)
+            _execute_migration_script(raw_con, sql)
             raw_con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
         raw_con.commit()
     finally:
         raw_con.close()
 
-    # Re-run initialize() twice to apply Migration 34 and verify idempotency + immutability.
+    # Re-run initialize() twice to apply Migration 36 and verify idempotency + immutability.
     initialize(seed_demo=False)
     initialize(seed_demo=False)
 
-    assert row("SELECT version FROM schema_migrations WHERE version=34") == {"version": 34}
+    assert row("SELECT version FROM schema_migrations WHERE version=36") == {"version": 36}
 
     with transaction() as con:
         cols = {
