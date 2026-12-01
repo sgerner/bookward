@@ -10,7 +10,7 @@ import hashlib
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlparse
 import numpy as np
@@ -222,7 +222,7 @@ async def build(snapshot_path,discovery_dir):
             cards.append({'blind_id':sampled['blind_id'],'title':item['title'],'author':item['author'],
                           'description':description[:1800] or 'No verified synopsis available.',
                           'description_evidence':evidence})
-    manifest={'version':1,'frozen_at':datetime.now(timezone.utc).isoformat(),'snapshot_sha256':hashlib.sha256(Path(snapshot_path).read_bytes()).hexdigest(),
+    manifest={'version':1,'frozen_at':datetime.now(UTC).isoformat(),'snapshot_sha256':hashlib.sha256(Path(snapshot_path).read_bytes()).hexdigest(),
               'capture_sha256':hashlib.sha256((out/'capture-private.json').read_bytes()).hexdigest(),
               'candidate_vectors':'Qwen4b matching snapshot dimension; source weight .25 for new typed works',
               'policy_rules':{'reserve_slot':8,'max_displacement':3,'max_score_sacrifice':2.,'requires_redundant_slot':True},

@@ -4,11 +4,20 @@ const { engine } = vi.hoisted(() => ({ engine: vi.fn() }));
 
 vi.mock('#lib/server/engine.js', () => ({
 	EngineError: class EngineError extends Error {
-		status = 403;
+		constructor(
+			message = 'Engine error',
+			readonly status = 403,
+			readonly retryAfterSeconds?: number | boolean,
+			readonly unavailable?: boolean,
+			readonly code?: string
+		) {
+			super(message);
+		}
 	},
 	engine,
 }));
 
+import { EngineError } from '#lib/server/engine.js';
 import { GET } from './+server';
 
 describe('OIDC callback route', () => {
@@ -91,5 +100,67 @@ describe('OIDC callback route', () => {
 			url: new URL('https://bookward.test/auth/oidc/callback?code=code-value&state=state-value'),
 			cookies,
 		} as never)).rejects.toMatchObject({ status: 303, location: '/' });
+	});
+
+	it('routes disabled SSO accounts to /login?error=disabled and unlinked accounts to /login?error=unlinked', async () => {
+		const makeCookies = (intent: string, next = '/account') => {
+			const values: Record<string, string> = {
+				oidc_state: 'csrf-value',
+				oidc_intent: intent,
+				oidc_next: next
+			};
+			return { get: vi.fn((key: string) => values[key]), set: vi.fn(), delete: vi.fn() };
+		};
+
+		engine.mockRejectedValueOnce(new EngineError('This SSO account is disabled', 403, undefined, undefined, 'account_disabled'));
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/callback?code=c1&state=s1'),
+			cookies: makeCookies('login', '/account')
+		} as never)).rejects.toMatchObject({ status: 303, location: '/login?error=disabled&next=%2Faccount' });
+
+		engine.mockRejectedValueOnce(new EngineError('Not linked', 403, undefined, undefined, 'identity_unlinked'));
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/callback?code=c2&state=s2'),
+			cookies: makeCookies('login', '/')
+		} as never)).rejects.toMatchObject({ status: 303, location: '/login?error=unlinked' });
+	});
+
+	it('maps link and enroll callback codes to specific /account recovery query parameters', async () => {
+		const makeCookies = (intent: 'link' | 'enroll', stateCookie = 'csrf-value') => {
+			const values: Record<string, string> = {
+				...(stateCookie ? { oidc_state: stateCookie } : {}),
+				oidc_intent: intent
+			};
+			return { get: vi.fn((key: string) => values[key]), set: vi.fn(), delete: vi.fn() };
+		};
+
+		// Missing state cookie on link/enroll -> expired
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/callback?code=c0&state=s0'),
+			cookies: makeCookies('link', '')
+		} as never)).rejects.toMatchObject({ status: 303, location: '/account?link_error=expired' });
+
+		const cases: Array<['link' | 'enroll', number, string, string]> = [
+			['link', 409, 'identity_conflict', '/account?link_error=conflict'],
+			['link', 400, 'invalid_state', '/account?link_error=expired'],
+			['link', 429, 'rate_limited', '/account?link_error=rate_limited'],
+			['link', 502, 'oidc_provider_unavailable', '/account?link_error=unavailable'],
+			['link', 401, 'reauth_required', '/account?reauth=1'],
+			['link', 401, 'session_required', '/login?next=%2Faccount'],
+			['enroll', 403, 'identity_mismatch', '/account?enroll_error=mismatch'],
+			['enroll', 401, 'stale_auth_time', '/account?enroll_error=stale_auth'],
+			['enroll', 400, 'no_linked_identity', '/account?enroll_error=no_identity'],
+			['enroll', 400, 'invalid_state', '/account?enroll_error=expired'],
+			['enroll', 429, 'rate_limited', '/account?enroll_error=rate_limited'],
+			['enroll', 502, 'oidc_provider_error', '/account?enroll_error=unavailable']
+		];
+
+		for (const [intent, status, code, expectedLocation] of cases) {
+			engine.mockRejectedValueOnce(new EngineError('Failure', status, undefined, undefined, code));
+			await expect(GET({
+				url: new URL('https://bookward.test/auth/oidc/callback?code=c&state=s'),
+				cookies: makeCookies(intent)
+			} as never)).rejects.toMatchObject({ status: 303, location: expectedLocation });
+		}
 	});
 });

@@ -1,6 +1,12 @@
 const env = process.env;
 import { error as httpError } from '@sveltejs/kit';
-import { currentClientIp, currentSessionToken } from '#lib/server/request-context.js';
+import { RESTORE_FENCE_DETAIL } from '#lib/restore-fence.js';
+import {
+	ALLOWED_CLIENT_LABELS,
+	currentClientIp,
+	currentClientLabel,
+	currentSessionToken
+} from '#lib/server/request-context.js';
 
 const base = (env.ENGINE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
 
@@ -41,12 +47,17 @@ function internalHeaders(headers?: HeadersInit, accept = 'application/json') {
   merged.set('accept', accept);
   merged.delete('x-bookward-service');
   merged.delete('x-bookward-client-ip');
+  merged.delete('x-bookward-client-label');
   const serviceSecret = env.ENGINE_SERVICE_SECRET?.trim();
   if (serviceSecret) merged.set('x-bookward-service', serviceSecret);
   const session = currentSessionToken();
   if (session) merged.set('x-bookward-session', session);
   const clientIp = currentClientIp();
   if (clientIp) merged.set('x-bookward-client-ip', clientIp);
+  const clientLabel = currentClientLabel();
+  if (clientLabel && ALLOWED_CLIENT_LABELS.has(clientLabel)) {
+    merged.set('x-bookward-client-label', clientLabel);
+  }
   return merged;
 }
 export const SERVICE_AUTH_MISMATCH_CODE = 'service_auth_mismatch' as const;
@@ -95,17 +106,25 @@ function parseRetryAfter(headers: Headers): number | undefined {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
+const SAFE_ENGINE_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/;
+
+export function sanitizeEngineCode(code: unknown): string | undefined {
+  if (typeof code !== 'string') return undefined;
+  const trimmed = code.trim();
+  return SAFE_ENGINE_CODE_RE.test(trimmed) ? trimmed : undefined;
+}
+
 export class EngineError extends Error {
   readonly retryAfterSeconds?: number;
   readonly unavailable: boolean;
-  readonly code?: EngineErrorCode;
+  readonly code?: string;
 
   constructor(
     message: string,
     readonly status: number,
     retryAfterOrUnavailable?: number | boolean,
     unavailable?: boolean,
-    code?: EngineErrorCode
+    code?: string
   ) {
     super(message);
     if (typeof retryAfterOrUnavailable === 'number') {
@@ -114,7 +133,10 @@ export class EngineError extends Error {
     } else {
       this.unavailable = retryAfterOrUnavailable ?? unavailable ?? status >= 500;
     }
-    if (code) this.code = code;
+    const cleanCode = sanitizeEngineCode(code);
+    if (cleanCode) {
+      this.code = cleanCode;
+    }
   }
 }
 
@@ -172,11 +194,18 @@ export function isEngineUnavailable(error: unknown): boolean {
   return !(error instanceof EngineError) || error.unavailable || error.status >= 500;
 }
 
+export const SELF_DELETE_DEFERRED_MESSAGE =
+  'Account access was revoked; remaining profile cleanup will finish automatically.';
+export const ADMIN_DELETE_DEFERRED_MESSAGE =
+  'Account access was revoked, but profile cleanup could not complete immediately. Retry deleting this account or wait for background cleanup.';
+
 const SAFE_EXACT_5XX_MESSAGES = new Set([
-  'Profile database is unavailable because an interrupted restore has not been recovered. Restore a valid backup or ask an administrator to clear the restore journal.',
+  RESTORE_FENCE_DETAIL,
   'API token verification is busy. Try again shortly.',
   'Your Bookward profile is temporarily unavailable. Please try again.',
   'The account was created but its profile could not be initialized',
+  SELF_DELETE_DEFERRED_MESSAGE,
+  ADMIN_DELETE_DEFERRED_MESSAGE,
   'The configured SSO issuer must use HTTPS',
   'The SSO callback URL must use HTTPS'
 ]);
@@ -304,8 +333,8 @@ export async function engine<T>(path: string, init?: RequestInit, timeoutMs = 30
   }
   if (!response.ok) {
     const payload = (await response.json().catch(() => ({}))) as {
-      detail?: string;
-      code?: string;
+      detail?: unknown;
+      code?: unknown;
     };
     if (isServiceAuthMismatchResponse(response.status, response.headers, payload)) {
       recordServiceAuthMismatchWarning('engine request');
@@ -320,7 +349,9 @@ export async function engine<T>(path: string, init?: RequestInit, timeoutMs = 30
     throw new EngineError(
       sanitizeEngineMessage(payload.detail, response.status),
       response.status,
-      parseRetryAfter(response.headers)
+      parseRetryAfter(response.headers),
+      undefined,
+      sanitizeEngineCode(payload.code)
     );
   }
   try {
@@ -377,8 +408,8 @@ export async function engineStream(path: string, init?: RequestInit): Promise<Re
   }
   if (!response.ok) {
     const payload = (await response.json().catch(() => ({}))) as {
-      detail?: string;
-      code?: string;
+      detail?: unknown;
+      code?: unknown;
     };
     if (isServiceAuthMismatchResponse(response.status, response.headers, payload)) {
       recordServiceAuthMismatchWarning('engine stream');
@@ -393,7 +424,9 @@ export async function engineStream(path: string, init?: RequestInit): Promise<Re
     throw new EngineError(
       sanitizeEngineMessage(payload.detail, response.status),
       response.status,
-      parseRetryAfter(response.headers)
+      parseRetryAfter(response.headers),
+      undefined,
+      sanitizeEngineCode(payload.code)
     );
   }
   if (!response.headers.get('content-type')?.toLowerCase().startsWith('text/event-stream')) {

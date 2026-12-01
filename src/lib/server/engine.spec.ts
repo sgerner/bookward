@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+	ADMIN_DELETE_DEFERRED_MESSAGE,
 	ENGINE_UNAVAILABLE_MESSAGE,
 	EngineError,
+	SELF_DELETE_DEFERRED_MESSAGE,
 	SERVICE_AUTH_MISMATCH_CODE,
 	SERVICE_AUTH_MISMATCH_MESSAGE,
 	SERVICE_AUTH_WARN_COOLDOWN_MS,
@@ -12,10 +14,18 @@ import {
 	isServiceAuthMismatch,
 	probeEngineServiceAuth,
 	resetServiceAuthWarningState,
+	sanitizeEngineCode,
 	sanitizeEngineMessage,
 	validateClientIpConfig
 } from './engine';
-import { withRequestContext, withSessionToken } from './request-context';
+import {
+	ALLOWED_CLIENT_LABELS,
+	DEFAULT_CLIENT_LABEL,
+	parseClientLabel,
+	resolveClientLabel,
+	withRequestContext,
+	withSessionToken
+} from './request-context';
 
 afterEach(() => {
 	resetServiceAuthWarningState();
@@ -133,6 +143,15 @@ describe('private engine client', () => {
 		expect(
 			sanitizeEngineMessage('API token verification is busy. Try again shortly.', 503)
 		).toBe('API token verification is busy. Try again shortly.');
+		expect(sanitizeEngineMessage(SELF_DELETE_DEFERRED_MESSAGE, 503)).toBe(
+			SELF_DELETE_DEFERRED_MESSAGE
+		);
+		expect(sanitizeEngineMessage(ADMIN_DELETE_DEFERRED_MESSAGE, 503)).toBe(
+			ADMIN_DELETE_DEFERRED_MESSAGE
+		);
+		expect(
+			sanitizeEngineMessage(`${SELF_DELETE_DEFERRED_MESSAGE} /data/profiles/u1.sqlite3`, 503)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
 		expect(sanitizeEngineMessage('Librarr search failed: HTTP 401 Unauthorized', 502)).toBe(
 			'Librarr search failed: HTTP 401 Unauthorized'
 		);
@@ -196,10 +215,81 @@ describe('private engine client', () => {
 			)
 		);
 
-		await expect(engine('/auth/login', { method: 'POST', body: '{}' })).rejects.toMatchObject({
+		expect(
+			 await engine('/auth/login', { method: 'POST', body: '{}' }).catch((error: unknown) => error)
+		).toMatchObject({
 			status: 429,
 			retryAfterSeconds: 840,
 			message: 'Too many failed password attempts.'
+		} satisfies Partial<EngineError>);
+	});
+
+	it('forwards allowlisted machine-readable error codes onto EngineError while scrubbing unsafe messages', async () => {
+		expect(sanitizeEngineCode('account_disabled')).toBe('account_disabled');
+		expect(sanitizeEngineCode('  stale_auth_time  ')).toBe('stale_auth_time');
+		expect(sanitizeEngineCode('UPPER_CASE')).toBeUndefined();
+		expect(sanitizeEngineCode('has-hyphen')).toBeUndefined();
+		expect(sanitizeEngineCode('123start')).toBeUndefined();
+		expect(sanitizeEngineCode('a'.repeat(65))).toBeUndefined();
+		expect(sanitizeEngineCode(42)).toBeUndefined();
+
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(
+				new Response(
+					JSON.stringify({
+						detail: 'Traceback (most recent call last):\n  File "/app/oidc.py", line 10',
+						code: 'oidc_provider_error'
+					}),
+					{
+						status: 502,
+						headers: { 'content-type': 'application/json' }
+					}
+				)
+			)
+			.mockResolvedValueOnce(
+				new Response(
+					JSON.stringify({
+						detail: 'This SSO account is disabled',
+						code: 'account_disabled'
+					}),
+					{
+						status: 403,
+						headers: { 'content-type': 'application/json' }
+					}
+				)
+			)
+			.mockResolvedValueOnce(
+				new Response(
+					JSON.stringify({
+						detail: 'Stream rate limited',
+						code: 'rate_limited'
+					}),
+					{
+						status: 429,
+						headers: { 'content-type': 'application/json', 'retry-after': '15' }
+					}
+				)
+			);
+		vi.stubGlobal('fetch', fetchMock);
+
+		await expect(engine('/auth/oidc/callback?code=x&state=y')).rejects.toMatchObject({
+			status: 502,
+			message: ENGINE_UNAVAILABLE_MESSAGE,
+			code: 'oidc_provider_error'
+		} satisfies Partial<EngineError>);
+
+		await expect(engine('/auth/oidc/callback?code=x&state=y')).rejects.toMatchObject({
+			status: 403,
+			message: 'This SSO account is disabled',
+			code: 'account_disabled'
+		} satisfies Partial<EngineError>);
+
+		await expect(engineStream('/api/librarr/search/stream')).rejects.toMatchObject({
+			status: 429,
+			retryAfterSeconds: 15,
+			message: 'Stream rate limited',
+			code: 'rate_limited'
 		} satisfies Partial<EngineError>);
 	});
 
@@ -357,5 +447,101 @@ describe('private engine client', () => {
 			)
 		).resolves.toBe(false);
 		expect(warnings).toHaveLength(0);
+	});
+
+	it('maps User-Agent strings to allowlisted coarse labels and strips spoofed client label headers', async () => {
+		expect(
+			parseClientLabel(
+				'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:131.0) Gecko/20100101 Firefox/131.0'
+			)
+		).toBe('Firefox on macOS');
+		expect(
+			parseClientLabel(
+				'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1'
+			)
+		).toBe('Safari on iPhone');
+		expect(
+			parseClientLabel(
+				'Mozilla/5.0 (Linux; U; Android 2.0; en-us;) AppleWebKit/533.1 (KHTML, like Gecko) Version/4.0 Mobile Safari/533.1 (Kobo Touch)'
+			)
+		).toBe('Kobo e-reader');
+		expect(
+			parseClientLabel(
+				'Mozilla/5.0 (X11; U; Linux armv7l like Android; en-us) AppleWebKit/531.2+ (KHTML, like Gecko) Version/5.0 Safari/533.2+ Kindle/3.0+'
+			)
+		).toBe('Kindle');
+		expect(parseClientLabel('CustomAgent/9.9\r\ninjected: 1')).toBe(DEFAULT_CLIENT_LABEL);
+		for (const sample of [
+			'Firefox on macOS',
+			'Safari on iPhone',
+			'Kobo e-reader',
+			'Kindle',
+			DEFAULT_CLIENT_LABEL
+		]) {
+			expect(ALLOWED_CLIENT_LABELS.has(sample)).toBe(true);
+		}
+
+		expect(
+			resolveClientLabel({
+				request: new Request('https://bookward.test/account', {
+					headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Edg/131.0.0.0' }
+				})
+			})
+		).toBe('Edge on Windows');
+
+		const fetchMock = vi.fn().mockImplementation(() =>
+			Promise.resolve(
+				new Response(JSON.stringify({ ok: true }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				})
+			)
+		);
+		vi.stubGlobal('fetch', fetchMock);
+
+		await withRequestContext({ clientLabel: 'Kobo e-reader' }, () =>
+			engine('/auth/login', {
+				method: 'POST',
+				headers: { 'x-bookward-client-label': 'Safari on iPhone' },
+				body: '{}'
+			})
+		);
+
+		let [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+		let headers = new Headers(init.headers);
+		expect(headers.get('x-bookward-client-label')).toBe('Kobo e-reader');
+
+		await withRequestContext({ clientLabel: 'Unallowlisted Custom String' }, () =>
+			engine('/auth/login', {
+				method: 'POST',
+				headers: { 'x-bookward-client-label': 'Firefox on macOS' },
+				body: '{}'
+			})
+		);
+		[, init] = fetchMock.mock.calls[1] as [string, RequestInit];
+		headers = new Headers(init.headers);
+		expect(headers.get('x-bookward-client-label')).toBeNull();
+	});
+
+	it('keeps a 30-second default timeout budget and honors explicit timeoutMs overrides', async () => {
+		const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockImplementation(() =>
+				Promise.resolve(
+					new Response(JSON.stringify({ ok: true }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					})
+				)
+			)
+		);
+
+		await engine('/api/overview');
+		await engine('/api/settings', { method: 'PUT', body: '{}' }, 120_000);
+
+		expect(timeoutSpy).toHaveBeenNthCalledWith(1, 30_000);
+		expect(timeoutSpy).toHaveBeenNthCalledWith(2, 120_000);
+		timeoutSpy.mockRestore();
 	});
 });

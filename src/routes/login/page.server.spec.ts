@@ -56,9 +56,34 @@ describe('login page loader', () => {
 		const failed = await load({ url: new URL('https://bookward.test/login?error=unlinked&next=%2Faccount') } as never);
 		expect(failed).toMatchObject({ next: '/account', error: expect.stringContaining('not linked yet') });
 
+		const disabled = await load({ url: new URL('https://bookward.test/login?error=disabled&next=%2Faccount') } as never);
+		expect(disabled).toMatchObject({
+			next: '/account',
+			auto_sso: true,
+			error: 'This account is disabled. Contact an administrator to restore access.'
+		});
+
 		engine.mockResolvedValue({ ...oidcConfig, setup_required: true });
 		const setup = await load({ url: new URL('https://bookward.test/login') } as never);
 		expect(setup).toMatchObject({ setup_required: true, auto_sso: true });
+
+		engine.mockResolvedValue(oidcConfig);
+		const deleted = await load({ url: new URL('https://bookward.test/login?deleted=1') } as never);
+		expect(deleted).toMatchObject({
+			auto_sso: true,
+			notice: 'Your account was deleted.',
+			error: ''
+		});
+
+		const cleanup = await load({
+			url: new URL('https://bookward.test/login?manual=1&deleted=cleanup')
+		} as never);
+		expect(cleanup).toMatchObject({
+			auto_sso: true,
+			manual_login: true,
+			notice: 'Account access was revoked; remaining profile cleanup will finish automatically.',
+			error: ''
+		});
 	});
 
 	it('keeps the local form when no OIDC provider is configured', async () => {
