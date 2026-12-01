@@ -135,9 +135,36 @@ export function rovingFocus(node: HTMLElement, initialOptions: RovingFocusOption
 		}
 	};
 
+	const onFocusOut = (event: FocusEvent) => {
+		const items = getItems();
+		if (items.length === 0) return;
+
+		const related = (event.relatedTarget as Node | null | undefined) ?? null;
+		if (
+			related &&
+			(node === related ||
+				(typeof node.contains === 'function' && node.contains(related)) ||
+				findTargetIndex(items, related) >= 0)
+		) {
+			return;
+		}
+
+		const ownerDoc =
+			node.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined);
+		if (!related && ownerDoc && typeof ownerDoc.hasFocus === 'function' && !ownerDoc.hasFocus()) {
+			return;
+		}
+
+		const resetIndex = resolveInitialIndex(items);
+		if (resetIndex >= 0) {
+			setActiveIndex(resetIndex, items);
+		}
+	};
+
 	syncTabStops();
 	node.addEventListener('keydown', onKeydown);
 	node.addEventListener('focusin', onFocusIn);
+	node.addEventListener('focusout', onFocusOut);
 
 	return {
 		update(nextOptions: RovingFocusOptions = {}) {
@@ -168,6 +195,7 @@ export function rovingFocus(node: HTMLElement, initialOptions: RovingFocusOption
 		destroy() {
 			node.removeEventListener('keydown', onKeydown);
 			node.removeEventListener('focusin', onFocusIn);
+			node.removeEventListener('focusout', onFocusOut);
 		},
 	};
 }

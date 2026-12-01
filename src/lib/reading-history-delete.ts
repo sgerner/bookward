@@ -89,11 +89,13 @@ export function preserveFocusAfterReadDeletion(params: {
     params.surface === "history"
       ? [
           '[data-remove-read-trigger^="history-"]',
+          "#reading-history-rating-filter",
           '[aria-label="Filter and sort read books"] select',
           '[aria-label="Filter history"] button[aria-pressed="true"]',
         ]
       : [
           '[data-remove-read-trigger^="recent-"]',
+          "#recent-reads-view-history",
           '[aria-label="Recent reads"] button',
         ];
   for (const selector of fallbackSelectors) {

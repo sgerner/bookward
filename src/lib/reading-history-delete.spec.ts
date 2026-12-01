@@ -133,5 +133,23 @@ describe("reading-history-delete helpers", () => {
       }),
     ).toBe(true);
     expect(fallbackFocusSpy).toHaveBeenCalledWith({ preventScroll: true });
+
+    const recentFallbackSpy = vi.fn();
+    const emptyRecentRoot = {
+      querySelector: vi.fn((selector: string) =>
+        selector === "#recent-reads-view-history"
+          ? ({ focus: recentFallbackSpy } as unknown as HTMLElement)
+          : null,
+      ),
+    } as unknown as ParentNode;
+
+    expect(
+      preserveFocusAfterReadDeletion({
+        surface: "recent",
+        nextFocusId: null,
+        root: emptyRecentRoot,
+      }),
+    ).toBe(true);
+    expect(recentFallbackSpy).toHaveBeenCalledWith({ preventScroll: true });
   });
 });
