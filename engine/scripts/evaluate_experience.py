@@ -8,7 +8,7 @@ retrospective development evidence for one reader, not a live utility result.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import hashlib
 import json
 import os
@@ -141,7 +141,7 @@ def _protocol_payload(amendment: dict | None = None) -> dict:
     return {
         "version": PROTOCOL_VERSION,
         "study": "reading_experience_source_quality_and_causal_screen",
-        "frozen_at_utc": datetime.now(timezone.utc).isoformat(),
+        "frozen_at_utc": datetime.now(UTC).isoformat(),
         "script_sha256": sha256_file(Path(__file__)),
         "amendment": {
             "supersedes_script_sha256": PREVIOUS_SCRIPT_SHA256,

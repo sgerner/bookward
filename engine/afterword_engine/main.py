@@ -13,7 +13,7 @@ import uuid
 import weakref
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from contextlib import asynccontextmanager
@@ -332,7 +332,7 @@ def _require_recent_authentication(
         authenticated_at = datetime.fromisoformat(account.get("session_created_at", ""))
     except (TypeError, ValueError):
         raise HTTPException(401, "Sign in again to confirm this change")
-    if datetime.now(timezone.utc) - authenticated_at > timedelta(minutes=10):
+    if datetime.now(UTC) - authenticated_at > timedelta(minutes=10):
         raise HTTPException(401, message)
 
 
@@ -417,9 +417,9 @@ def source_sync_due_sources(now=None):
     interval = source_sync_interval_hours()
     if interval <= 0:
         return []
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
+        now = now.replace(tzinfo=UTC)
     sources = rows(
         "SELECT * FROM sources WHERE enabled=1 "
         "AND kind NOT IN ('builtin','association') AND lifecycle='permanent'"
@@ -438,7 +438,7 @@ def source_sync_due_sources(now=None):
             due.append(source)
             continue
         if last.tzinfo is None:
-            last = last.replace(tzinfo=timezone.utc)
+            last = last.replace(tzinfo=UTC)
         if str(source["last_status"] or "").startswith("error:"):
             if now - last >= timedelta(seconds=SOURCE_SYNC_ERROR_RETRY_SECONDS):
                 due.append(source)
@@ -692,10 +692,10 @@ async def digest_scheduler_loop(stop):
 def queue_goodreads_rss_if_due(current_time=None):
     """Queue the nightly Goodreads feed sync and retry failures up to three times."""
 
-    now = current_time or datetime.now(timezone.utc)
+    now = current_time or datetime.now(UTC)
     if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-    now = now.astimezone(timezone.utc)
+        now = now.replace(tzinfo=UTC)
+    now = now.astimezone(UTC)
     if now.hour < GOODREADS_RSS_SYNC_HOUR_UTC:
         return None
     if not private_settings().get("goodreads_rss_url", "").strip():
@@ -2663,7 +2663,7 @@ def _prepare_tracked_recommendations(
     private: dict | None = None,
     pool_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    ranking_at = datetime.now(timezone.utc)
+    ranking_at = datetime.now(UTC)
     is_filtered = bool((search and search.strip()) or (genre and genre.strip()))
     base_pool = personalized_pool = None
     ranked = None
@@ -3116,7 +3116,7 @@ def _normalize_read_at_input(raw_value: str | None) -> str | None:
     parsed_day = read_day(cleaned)
     if parsed_day is None:
         raise HTTPException(400, "Enter a valid completion date (YYYY-MM-DD)")
-    now_utc = datetime.now(timezone.utc)
+    now_utc = datetime.now(UTC)
     if parsed_day > now_utc.date():
         raise HTTPException(400, "Completion date cannot be in the future")
     parsed_dt, day_precision = _read_time(cleaned)
@@ -3994,7 +3994,7 @@ def _mark_candidate_read_in_connection(
     already_present = existing is not None
     existing_is_real = bool(existing and existing["source"] != "demo")
     purge_demo_reads(con)
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = datetime.now(UTC).isoformat()
     openlibrary_work_id = book_openlibrary_work_id(candidate)
     isbn13, _isbn10 = isbn_parts(
         candidate["quality_isbn13"], candidate["quality_isbn10"]
@@ -4180,7 +4180,7 @@ def _clear_explicit_feedback_outcomes(
     source: str = "ui",
     event_key: str | None = None,
 ) -> None:
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     if event_key is not None:
         con.execute(
             "DELETE FROM recommendation_outcomes "
@@ -4797,7 +4797,7 @@ async def _sync_goodreads_rss(url: str):
     except RestoreEpochError:
         raise
     except Exception as exc:
-        attempted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        attempted_at = datetime.now(UTC).isoformat(timespec="seconds")
         message = safe_error_message(exc, limit=300)
         with transaction() as con:
             for key, value in (
@@ -4811,7 +4811,7 @@ async def _sync_goodreads_rss(url: str):
                     (key, value),
                 )
         raise
-    synced_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    synced_at = datetime.now(UTC).isoformat(timespec="seconds")
     with transaction() as con:
         for key, value in (
             ("goodreads_rss_last_sync_at", synced_at),
