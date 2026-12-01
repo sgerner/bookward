@@ -170,6 +170,12 @@ export function liveStatus(
   };
 }
 
+export type EmptyDiscoverState =
+  | "caught_up"
+  | "preparing_scan"
+  | "preparing_score"
+  | "cold_start";
+
 export type RecommendationStatusInput = {
   view: "discover" | "saved" | "decisions";
   visibleCount: number;
@@ -184,6 +190,7 @@ export type RecommendationStatusInput = {
   decisionsHasMore?: boolean;
   loading?: boolean;
   hasError?: boolean;
+  emptyDiscoverState?: EmptyDiscoverState;
 };
 
 export function formatRecommendationStatus({
@@ -200,6 +207,7 @@ export function formatRecommendationStatus({
   decisionsHasMore = false,
   loading = false,
   hasError = false,
+  emptyDiscoverState = "caught_up",
 }: RecommendationStatusInput): string {
   if (hasError) return "";
   if (loading) {
@@ -236,6 +244,15 @@ export function formatRecommendationStatus({
     }
     if (view === "saved") {
       return "No shortlist books match these filters.";
+    }
+    if (emptyDiscoverState === "preparing_score") {
+      return "Preparing recommendations in the background.";
+    }
+    if (emptyDiscoverState === "preparing_scan") {
+      return "Scanning book feeds in the background.";
+    }
+    if (emptyDiscoverState === "cold_start") {
+      return "No recommendations yet. Import reading history in Settings or manage sources to get started.";
     }
     return "You are all caught up.";
   }
