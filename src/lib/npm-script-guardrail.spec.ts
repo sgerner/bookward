@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -14,6 +16,23 @@ interface LockfilePackageEntry {
   link?: boolean;
   hasInstallScript?: boolean;
   scripts?: Record<string, string>;
+  dependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
+  peerDependencies?: Record<string, string>;
+  peerDependenciesMeta?: Record<string, { optional?: boolean }>;
+}
+
+interface Semver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: (number | string)[];
+}
+
+interface SemverComparator {
+  op: "=" | ">" | ">=" | "<" | "<=";
+  target: Semver;
 }
 
 interface PackageLockfile {
@@ -94,6 +113,444 @@ function validateAllowScriptsPolicy(allowScripts: unknown): string[] {
       );
     }
   }
+  return errors;
+}
+
+function parsePrereleaseIdentifiers(raw: string | undefined): (number | string)[] {
+  if (!raw) return [];
+  return raw.split(".").map((part) => (/^(?:0|[1-9]\d*)$/.test(part) ? Number(part) : part));
+}
+
+function parseSemver(raw: string, allowLoosePrefix = false): Semver | null {
+  const trimmed = raw.trim();
+  const normalized = allowLoosePrefix ? trimmed.replace(/^[=v]+/, "") : trimmed;
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(
+    normalized,
+  );
+  if (!match) return null;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: parsePrereleaseIdentifiers(match[4]),
+  };
+}
+
+function formatSemver(v: Semver): string {
+  const base = `${v.major}.${v.minor}.${v.patch}`;
+  return v.prerelease.length > 0 ? `${base}-${v.prerelease.join(".")}` : base;
+}
+
+function compareSemver(a: Semver, b: Semver): number {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  if (a.prerelease.length === 0 && b.prerelease.length === 0) return 0;
+  if (a.prerelease.length === 0) return 1;
+  if (b.prerelease.length === 0) return -1;
+
+  const limit = Math.min(a.prerelease.length, b.prerelease.length);
+  for (let i = 0; i < limit; i++) {
+    const idA = a.prerelease[i];
+    const idB = b.prerelease[i];
+    if (idA === idB) continue;
+    const numA = typeof idA === "number";
+    const numB = typeof idB === "number";
+    if (numA && numB) return idA - idB;
+    if (numA) return -1;
+    if (numB) return 1;
+    return idA < idB ? -1 : 1;
+  }
+  return a.prerelease.length - b.prerelease.length;
+}
+
+function zeroPrereleaseFloor(major: number, minor: number, patch: number): Semver {
+  return { major, minor, patch, prerelease: [0] };
+}
+
+function parsePartialVersion(raw: string): {
+  major: number | null;
+  minor: number | null;
+  patch: number | null;
+  prerelease: (number | string)[];
+} | null {
+  const cleaned = raw.trim().replace(/^[=v]+/, "");
+  if (!cleaned || cleaned === "*" || cleaned === "x" || cleaned === "X") {
+    return { major: null, minor: null, patch: null, prerelease: [] };
+  }
+  const match =
+    /^(\d+|x|X|\*)(?:\.(\d+|x|X|\*)(?:\.(\d+|x|X|\*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?)?)?$/.exec(
+      cleaned,
+    );
+  if (!match) return null;
+  const toPart = (val: string | undefined): number | null =>
+    val === undefined || val === "*" || val === "x" || val === "X" ? null : Number(val);
+  const major = toPart(match[1]);
+  const minor = major === null ? null : toPart(match[2]);
+  const patch = minor === null ? null : toPart(match[3]);
+  return {
+    major,
+    minor,
+    patch,
+    prerelease: patch !== null ? parsePrereleaseIdentifiers(match[4]) : [],
+  };
+}
+
+function expandTokenComparators(token: string): SemverComparator[] | null {
+  if (!token || token === "*" || token === "x" || token === "X") {
+    return [];
+  }
+
+  if (token.startsWith("~")) {
+    const p = parsePartialVersion(token.slice(1));
+    if (!p) return null;
+    if (p.major === null) return [];
+    if (p.minor === null) {
+      return [
+        { op: ">=", target: { major: p.major, minor: 0, patch: 0, prerelease: [] } },
+        { op: "<", target: zeroPrereleaseFloor(p.major + 1, 0, 0) },
+      ];
+    }
+    return [
+      {
+        op: ">=",
+        target: {
+          major: p.major,
+          minor: p.minor,
+          patch: p.patch ?? 0,
+          prerelease: p.prerelease,
+        },
+      },
+      { op: "<", target: zeroPrereleaseFloor(p.major, p.minor + 1, 0) },
+    ];
+  }
+
+  if (token.startsWith("^")) {
+    const p = parsePartialVersion(token.slice(1));
+    if (!p) return null;
+    if (p.major === null) return [];
+    const lower: Semver = {
+      major: p.major,
+      minor: p.minor ?? 0,
+      patch: p.patch ?? 0,
+      prerelease: p.prerelease,
+    };
+    let upper: Semver;
+    if (p.major > 0 || p.minor === null) {
+      upper = zeroPrereleaseFloor(p.major + 1, 0, 0);
+    } else if (p.minor > 0 || p.patch === null) {
+      upper = zeroPrereleaseFloor(0, p.minor + 1, 0);
+    } else {
+      upper = zeroPrereleaseFloor(0, 0, p.patch + 1);
+    }
+    return [
+      { op: ">=", target: lower },
+      { op: "<", target: upper },
+    ];
+  }
+
+  const opMatch = /^(>=|<=|>|<|=)?(.*)$/.exec(token);
+  if (!opMatch) return null;
+  const op = (opMatch[1] ?? "") as "" | "=" | ">" | ">=" | "<" | "<=";
+  const p = parsePartialVersion(opMatch[2]);
+  if (!p) return null;
+
+  if (p.major === null) {
+    if (op === "<" || op === ">") return [{ op: "<", target: zeroPrereleaseFloor(0, 0, 0) }];
+    return [];
+  }
+
+  if (p.minor === null) {
+    if (op === "" || op === "=") {
+      return [
+        { op: ">=", target: { major: p.major, minor: 0, patch: 0, prerelease: [] } },
+        { op: "<", target: zeroPrereleaseFloor(p.major + 1, 0, 0) },
+      ];
+    }
+    if (op === ">=") {
+      return [{ op: ">=", target: { major: p.major, minor: 0, patch: 0, prerelease: [] } }];
+    }
+    if (op === ">") {
+      return [{ op: ">=", target: { major: p.major + 1, minor: 0, patch: 0, prerelease: [] } }];
+    }
+    if (op === "<") {
+      return [{ op: "<", target: zeroPrereleaseFloor(p.major, 0, 0) }];
+    }
+    return [{ op: "<", target: zeroPrereleaseFloor(p.major + 1, 0, 0) }];
+  }
+
+  if (p.patch === null) {
+    if (op === "" || op === "=") {
+      return [
+        { op: ">=", target: { major: p.major, minor: p.minor, patch: 0, prerelease: [] } },
+        { op: "<", target: zeroPrereleaseFloor(p.major, p.minor + 1, 0) },
+      ];
+    }
+    if (op === ">=") {
+      return [{ op: ">=", target: { major: p.major, minor: p.minor, patch: 0, prerelease: [] } }];
+    }
+    if (op === ">") {
+      return [
+        { op: ">=", target: { major: p.major, minor: p.minor + 1, patch: 0, prerelease: [] } },
+      ];
+    }
+    if (op === "<") {
+      return [{ op: "<", target: zeroPrereleaseFloor(p.major, p.minor, 0) }];
+    }
+    return [{ op: "<", target: zeroPrereleaseFloor(p.major, p.minor + 1, 0) }];
+  }
+
+  const exactTarget: Semver = {
+    major: p.major,
+    minor: p.minor,
+    patch: p.patch,
+    prerelease: p.prerelease,
+  };
+  return [{ op: op === "" ? "=" : op, target: exactTarget }];
+}
+
+function expandHyphenRange(leftRaw: string, rightRaw: string): string | null {
+  const left = parsePartialVersion(leftRaw);
+  const right = parsePartialVersion(rightRaw);
+  if (!left || !right) return null;
+
+  const lowerPart =
+    left.major === null
+      ? "*"
+      : `>=${left.major}.${left.minor ?? 0}.${left.patch ?? 0}${
+          left.prerelease.length > 0 ? `-${left.prerelease.join(".")}` : ""
+        }`;
+
+  let upperPart: string;
+  if (right.major === null) {
+    upperPart = "*";
+  } else if (right.minor === null) {
+    upperPart = `<${right.major + 1}.0.0-0`;
+  } else if (right.patch === null) {
+    upperPart = `<${right.major}.${right.minor + 1}.0-0`;
+  } else {
+    upperPart = `<=${right.major}.${right.minor}.${right.patch}${
+      right.prerelease.length > 0 ? `-${right.prerelease.join(".")}` : ""
+    }`;
+  }
+
+  return `${lowerPart} ${upperPart}`.trim();
+}
+
+function satisfiesComparatorSet(version: Semver, rawSet: string): boolean {
+  let InvalidHyphen = false;
+  const hyphenExpanded = rawSet.replace(/(\S+)\s+-\s+(\S+)/g, (_, left: string, right: string) => {
+    const expanded = expandHyphenRange(left, right);
+    if (expanded === null) {
+      InvalidHyphen = true;
+      return "";
+    }
+    return expanded;
+  });
+  if (InvalidHyphen) return false;
+
+  const normalized = hyphenExpanded.replace(/([~^]|>=|<=|>|<|=)\s+/g, "$1").trim();
+  const tokens = normalized ? normalized.split(/\s+/) : [];
+  const comparators: SemverComparator[] = [];
+
+  for (const token of tokens) {
+    const expanded = expandTokenComparators(token);
+    if (!expanded) return false;
+    comparators.push(...expanded);
+  }
+
+  for (const comp of comparators) {
+    const cmp = compareSemver(version, comp.target);
+    if (comp.op === "=" && cmp !== 0) return false;
+    if (comp.op === ">" && cmp <= 0) return false;
+    if (comp.op === ">=" && cmp < 0) return false;
+    if (comp.op === "<" && cmp >= 0) return false;
+    if (comp.op === "<=" && cmp > 0) return false;
+  }
+
+  if (version.prerelease.length > 0) {
+    const allowsPre = comparators.some(
+      (comp) =>
+        comp.target.prerelease.length > 0 &&
+        !(comp.target.prerelease.length === 1 && comp.target.prerelease[0] === 0 && comp.op === "<") &&
+        comp.target.major === version.major &&
+        comp.target.minor === version.minor &&
+        comp.target.patch === version.patch,
+    );
+    if (!allowsPre) return false;
+  }
+
+  return true;
+}
+
+function semverSatisfiesRange(version: Semver, rawRange: string): boolean {
+  const trimmed = rawRange.trim();
+  if (
+    /^(?:npm:|file:|link:|git\+|git:|github:|https?:|workspace:)/i.test(trimmed) ||
+    trimmed.startsWith("$")
+  ) {
+    return false;
+  }
+  const branches = trimmed.split("||");
+  return branches.some((branch) => satisfiesComparatorSet(version, branch.trim()));
+}
+
+function parseOverrideSelectorPackageName(rawSelector: string): string | null {
+  const key = rawSelector.trim();
+  if (!key || key !== rawSelector) return null;
+  const specSeparator = key.startsWith("@") ? key.indexOf("@", 1) : key.indexOf("@");
+  const name = specSeparator === -1 ? key : key.slice(0, specSeparator);
+  return PACKAGE_NAME_RE.test(name) ? name : null;
+}
+
+function parseLowerBoundOverrideSpec(rawSpec: unknown): Semver | null {
+  if (typeof rawSpec !== "string") return null;
+  const match = /^>=\s*(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/.exec(
+    rawSpec.trim(),
+  );
+  if (!match) return null;
+  return parseSemver(match[1]);
+}
+
+function validateNpmOverridesPolicy(overrides: unknown, lockfile: PackageLockfile): string[] {
+  if (overrides === undefined) return [];
+  if (!overrides || typeof overrides !== "object" || Array.isArray(overrides)) {
+    return ["package.json overrides must be omitted or a non-empty plain object"];
+  }
+
+  const topEntries = Object.entries(overrides as Record<string, unknown>);
+  if (topEntries.length === 0) {
+    return ["package.json overrides is empty and should be removed"];
+  }
+
+  const errors: string[] = [];
+  const installedEntries = Object.entries(lockfile.packages ?? {}).filter(
+    ([pkgPath, entry]) =>
+      pkgPath !== "" &&
+      !entry.link &&
+      !entry.inBundle &&
+      !(entry.optional && !matchesCurrentLinuxPlatform(entry)),
+  );
+
+  const resolveEntryIdentity = (
+    pkgPath: string,
+    entry: LockfilePackageEntry,
+  ): { name: string; version: string | null } => {
+    const trusted = parseTrustedRegistryIdentity(entry.resolved);
+    return {
+      name: trusted?.name ?? entry.name ?? packageNameFromLockPath(pkgPath),
+      version: trusted?.version ?? entry.version ?? null,
+    };
+  };
+
+  const visitObject = (
+    obj: Record<string, unknown>,
+    parentName: string | null,
+    keyPrefix: string,
+  ): void => {
+    for (const [rawKey, value] of Object.entries(obj)) {
+      const displayPath = keyPrefix ? `${keyPrefix}.${rawKey}` : rawKey;
+      let targetName: string | null;
+      let scopeParent: string | null = parentName;
+
+      if (rawKey === ".") {
+        if (!parentName) {
+          errors.push(`overrides["${displayPath}"] cannot use "." at the top level`);
+          continue;
+        }
+        targetName = parentName;
+        scopeParent = null;
+      } else {
+        targetName = parseOverrideSelectorPackageName(rawKey);
+        if (!targetName) {
+          errors.push(`overrides["${displayPath}"] has an invalid package selector`);
+          continue;
+        }
+      }
+
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        const nested = value as Record<string, unknown>;
+        if (Object.keys(nested).length === 0) {
+          errors.push(`overrides["${displayPath}"] is empty and should be removed`);
+          continue;
+        }
+        visitObject(nested, targetName, displayPath);
+        continue;
+      }
+
+      const patchedVersion = parseLowerBoundOverrideSpec(value);
+      if (!patchedVersion) {
+        errors.push(
+          `overrides["${displayPath}"] must use a lower-bound ">=X.Y.Z" range instead of an exact or upper-bounded pin, got ${JSON.stringify(value)}`,
+        );
+        continue;
+      }
+
+      const formattedMin = formatSemver(patchedVersion);
+      const matchingTargets = installedEntries.filter(([pkgPath, entry]) => {
+        const identity = resolveEntryIdentity(pkgPath, entry);
+        return identity.name === targetName;
+      });
+
+      if (matchingTargets.length === 0) {
+        errors.push(
+          `overrides["${displayPath}"] targets "${targetName}", which is not installed in package-lock.json`,
+        );
+        continue;
+      }
+
+      for (const [pkgPath, entry] of matchingTargets) {
+        const identity = resolveEntryIdentity(pkgPath, entry);
+        const parsedLocked = identity.version ? parseSemver(identity.version, true) : null;
+        if (!parsedLocked || compareSemver(parsedLocked, patchedVersion) < 0) {
+          errors.push(
+            `overrides["${displayPath}"] requires ${targetName}>=${formattedMin}, but ${pkgPath} resolves ${identity.version ?? "unknown"}`,
+          );
+        }
+      }
+
+      const blockingConsumers: string[] = [];
+      for (const [consumerPath, consumerEntry] of installedEntries) {
+        const consumerIdentity = resolveEntryIdentity(consumerPath, consumerEntry);
+        if (consumerIdentity.name === targetName) continue;
+        if (
+          scopeParent !== null &&
+          consumerIdentity.name !== scopeParent &&
+          !consumerPath.includes(`node_modules/${scopeParent}/`)
+        ) {
+          continue;
+        }
+
+        const declaredRanges: string[] = [];
+        if (consumerEntry.dependencies?.[targetName]) {
+          declaredRanges.push(consumerEntry.dependencies[targetName]);
+        }
+        if (consumerEntry.optionalDependencies?.[targetName]) {
+          declaredRanges.push(consumerEntry.optionalDependencies[targetName]);
+        }
+        if (
+          consumerEntry.peerDependencies?.[targetName] &&
+          consumerEntry.peerDependenciesMeta?.[targetName]?.optional !== true
+        ) {
+          declaredRanges.push(consumerEntry.peerDependencies[targetName]);
+        }
+
+        for (const declaredRange of declaredRanges) {
+          if (!semverSatisfiesRange(patchedVersion, declaredRange)) {
+            blockingConsumers.push(`${consumerPath} (${targetName}@${declaredRange})`);
+          }
+        }
+      }
+
+      if (blockingConsumers.length === 0) {
+        errors.push(
+          `overrides["${displayPath}"] (${targetName}>=${formattedMin}) is stale or unused: no installed consumer blocks ${formattedMin}`,
+        );
+      }
+    }
+  };
+
+  visitObject(overrides as Record<string, unknown>, null, "");
   return errors;
 }
 
@@ -274,25 +731,301 @@ function parseDockerfileStages(source: string): DockerfileStage[] {
   return stages;
 }
 
+const NPM_INSTALL_SUBCOMMANDS = new Set([
+  "ci",
+  "install",
+  "i",
+  "add",
+  "install-clean",
+  "ic",
+  "install-test",
+  "it",
+  "cit",
+]);
+
+const NPM_VALUE_FLAGS = new Set([
+  "--prefix",
+  "-C",
+  "--cache",
+  "--userconfig",
+  "--globalconfig",
+  "--loglevel",
+  "--registry",
+  "--workspace",
+  "-w",
+]);
+
+function isWorkflowFilename(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  return lower.endsWith(".yml") || lower.endsWith(".yaml");
+}
+
+function readWorkflowFiles(
+  workflowsDirPath = fileURLToPath(new URL("../../.github/workflows", import.meta.url)),
+): Map<string, string> {
+  const names = readdirSync(workflowsDirPath, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && isWorkflowFilename(entry.name))
+    .map((entry) => entry.name)
+    .sort();
+  const workflows = new Map<string, string>();
+  for (const name of names) {
+    workflows.set(name, readFileSync(join(workflowsDirPath, name), "utf8"));
+  }
+  return workflows;
+}
+
+function stripInlineCommentOutsideQuotes(input: string): string {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (quote === '"') {
+      if (ch === "\\") {
+        i += 1;
+      } else if (ch === '"') {
+        quote = null;
+      }
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") {
+        if (input[i + 1] === "'") {
+          i += 1;
+        } else {
+          quote = null;
+        }
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(input[i - 1]))) {
+      return input.slice(0, i).trimEnd();
+    }
+  }
+  return input.trim();
+}
+
+function unquoteYamlFlowScalar(raw: string): string {
+  const withoutComment = stripInlineCommentOutsideQuotes(raw);
+  if (withoutComment.length >= 2 && withoutComment.startsWith('"') && withoutComment.endsWith('"')) {
+    return withoutComment
+      .slice(1, -1)
+      .replace(/\\n/g, "\n")
+      .replace(/\\r/g, "\r")
+      .replace(/\\t/g, "\t")
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, "\\");
+  }
+  if (withoutComment.length >= 2 && withoutComment.startsWith("'") && withoutComment.endsWith("'")) {
+    return withoutComment.slice(1, -1).replace(/''/g, "'");
+  }
+  return withoutComment;
+}
+
+function splitShellSegments(line: string): string[] {
+  const segments: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote === '"') {
+      current += ch;
+      if (ch === "\\" && i + 1 < line.length) {
+        current += line[i + 1];
+        i += 1;
+      } else if (ch === '"') {
+        quote = null;
+      }
+      continue;
+    }
+    if (quote === "'") {
+      current += ch;
+      if (ch === "'") {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if ((ch === "&" && line[i + 1] === "&") || (ch === "|" && line[i + 1] === "|")) {
+      segments.push(current);
+      current = "";
+      i += 1;
+      continue;
+    }
+    if (ch === ";" || ch === "|") {
+      segments.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+
+  segments.push(current);
+  return segments;
+}
+
+function tokenizeShellWords(segment: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  let hasTokenChars = false;
+
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i];
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < segment.length) {
+        current += segment[i + 1];
+        i += 1;
+      } else if (ch === '"') {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      hasTokenChars = true;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      hasTokenChars = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasTokenChars = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasTokenChars) {
+        tokens.push(current);
+        current = "";
+        hasTokenChars = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasTokenChars = true;
+  }
+
+  if (hasTokenChars) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+function isEnvAssignmentToken(token: string): boolean {
+  const eqIndex = token.indexOf("=");
+  if (eqIndex <= 0) return false;
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(token.slice(0, eqIndex));
+}
+
+function findNpmSubcommand(args: string[]): string | null {
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (NPM_VALUE_FLAGS.has(token)) {
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      continue;
+    }
+    return token;
+  }
+  return null;
+}
+
 function extractNpmInstallCommands(source: string): string[] {
   const commands: string[] = [];
-  const segments = source
-    .replace(/\\\r?\n/g, " ")
-    .split(/\r?\n|&&|\|\||;/)
-    .map((segment) => segment.trim())
-    .filter((segment) => segment && !segment.startsWith("#"));
+  const normalizedLines = source.replace(/\\\r?\n/g, " ").split(/\r?\n/);
+  const candidateLines: string[] = [];
 
-  for (const segment of segments) {
-    const cleaned = segment
-      .replace(/^(?:-\s+)?run:\s*(?:[|>][-+]?)?\s*/i, "")
-      .replace(/^RUN\s+/i, "")
-      .trim();
-    if (/^npm\s+(?:ci|install|i)\b/.test(cleaned)) {
-      commands.push(cleaned);
+  for (const rawLine of normalizedLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+
+    const withoutListDash = trimmed.startsWith("-") ? trimmed.slice(1).trimStart() : trimmed;
+    if (/^run:\s*/i.test(withoutListDash)) {
+      const rhs = withoutListDash.slice(withoutListDash.indexOf(":") + 1).trim();
+      if (!rhs || /^[|>][-+]?(?:\s+#.*)?$/.test(rhs)) {
+        continue;
+      }
+      for (const unfoldedLine of unquoteYamlFlowScalar(rhs).split(/\r?\n/)) {
+        const cleanUnfolded = stripInlineCommentOutsideQuotes(unfoldedLine.trim());
+        if (cleanUnfolded) candidateLines.push(cleanUnfolded);
+      }
+      continue;
+    }
+
+    const withoutDockerfileRun = /^RUN\s+/i.test(trimmed) ? trimmed.slice(4).trim() : trimmed;
+    const withoutComment = stripInlineCommentOutsideQuotes(withoutDockerfileRun);
+    if (withoutComment) {
+      candidateLines.push(withoutComment);
+    }
+  }
+
+  for (const line of candidateLines) {
+    for (const rawSegment of splitShellSegments(line)) {
+      let cleaned = rawSegment.trim();
+      while (cleaned.startsWith("(") && cleaned.endsWith(")")) {
+        cleaned = cleaned.slice(1, -1).trim();
+      }
+      if (
+        cleaned.length >= 2 &&
+        ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+          (cleaned.startsWith("'") && cleaned.endsWith("'")))
+      ) {
+        const inner = unquoteYamlFlowScalar(cleaned);
+        if (inner !== cleaned) {
+          commands.push(...extractNpmInstallCommands(inner));
+          continue;
+        }
+      }
+
+      const tokens = tokenizeShellWords(cleaned);
+      let index = 0;
+      while (
+        index < tokens.length &&
+        (isEnvAssignmentToken(tokens[index]) ||
+          tokens[index] === "env" ||
+          tokens[index] === "command")
+      ) {
+        index += 1;
+      }
+      const executable = tokens[index];
+      if (!executable || (executable !== "npm" && !executable.endsWith("/npm"))) {
+        continue;
+      }
+      const npmArgs = tokens.slice(index + 1);
+      const subcommand = findNpmSubcommand(npmArgs);
+      if (subcommand && NPM_INSTALL_SUBCOMMANDS.has(subcommand)) {
+        commands.push(["npm", ...npmArgs].join(" "));
+      }
     }
   }
 
   return commands;
+}
+
+function findUnguardedWorkflowNpmCommands(workflows: ReadonlyMap<string, string>): string[] {
+  const violations: string[] = [];
+  for (const [workflowName, workflowSource] of workflows) {
+    for (const command of extractNpmInstallCommands(workflowSource)) {
+      if (!hasStrictIgnoreScriptsFlag(command)) {
+        violations.push(`${workflowName}: ${command}`);
+      }
+    }
+  }
+  return violations;
 }
 
 function hasStrictIgnoreScriptsFlag(command: string): boolean {
@@ -355,11 +1088,22 @@ describe("npm install-script policy guardrails", () => {
     expect(dockerignore).not.toContain(".*");
   });
 
-  it("enforces an RFC 868 boolean allowScripts map in package.json with no unreviewed Linux install scripts", () => {
-    const pkg = JSON.parse(readRepoFile("../../package.json")) as { allowScripts?: unknown };
+  it("enforces an RFC 868 boolean allowScripts map and zero stale or exact overrides in package.json", () => {
+    const pkg = JSON.parse(readRepoFile("../../package.json")) as {
+      allowScripts?: unknown;
+      overrides?: unknown;
+    };
     const lockfile = JSON.parse(readRepoFile("../../package-lock.json")) as PackageLockfile;
 
     expect(validateAllowScriptsPolicy(pkg.allowScripts)).toEqual([]);
+    expect(validateNpmOverridesPolicy(pkg.overrides, lockfile)).toEqual([]);
+    expect(pkg.overrides).toBeUndefined();
+
+    const cookieVersion = lockfile.packages?.["node_modules/cookie"]?.version;
+    expect(cookieVersion).toBeDefined();
+    const parsedCookie = parseSemver(cookieVersion!);
+    expect(parsedCookie).not.toBeNull();
+    expect(compareSemver(parsedCookie!, parseSemver("2.0.2")!)).toBeGreaterThanOrEqual(0);
 
     const allowScripts = pkg.allowScripts as Record<string, boolean>;
     expect(findStaleAllowScriptsEntries(lockfile, allowScripts)).toEqual([]);
@@ -403,8 +1147,18 @@ describe("npm install-script policy guardrails", () => {
     }
   });
 
-  it("passes --ignore-scripts for every npm install command in CI workflows", () => {
-    const ciSource = readRepoFile("../../.github/workflows/ci.yml");
+  it("passes --ignore-scripts for every npm install command across all GitHub Actions workflows", () => {
+    const workflows = readWorkflowFiles();
+    expect([...workflows.keys()]).toEqual(
+      expect.arrayContaining([
+        "ci.yml",
+        "publish.yml",
+        "codeql.yml",
+        "dependency-review.yml",
+      ]),
+    );
+
+    const ciSource = workflows.get("ci.yml") ?? "";
     const jobs = parseWorkflowJobs(ciSource);
 
     for (const requiredJob of ["web", "smoke"]) {
@@ -423,11 +1177,10 @@ describe("npm install-script policy guardrails", () => {
       }
     }
 
-    const allCommands = extractNpmInstallCommands(ciSource);
-    expect(allCommands.every(hasStrictIgnoreScriptsFlag)).toBe(true);
+    expect(findUnguardedWorkflowNpmCommands(workflows)).toEqual([]);
   });
 
-  it("rejects malformed allowScripts policies, regressed flags, and unreviewed Linux scripts", () => {
+  it("rejects malformed allowScripts policies, regressed flags, quoted workflow installs, and unreviewed Linux scripts", () => {
     expect(validateAllowScriptsPolicy(["esbuild"])).toEqual([
       "package.json allowScripts must be a plain object mapping package specs to booleans",
     ]);
@@ -499,6 +1252,144 @@ describe("npm install-script policy guardrails", () => {
     expect(hasStrictIgnoreScriptsFlag("npm ci --omit=dev --ignore-scripts")).toBe(true);
     expect(hasStrictIgnoreScriptsFlag("npm ci --ignore-scripts --ignore-scripts=false")).toBe(
       false,
+    );
+
+    const zeroNpmWorkflow = new Map([
+      [
+        "dependency-review.yml",
+        "name: Dependency review\njobs:\n  review:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/dependency-review-action@v5\n",
+      ],
+    ]);
+    expect(findUnguardedWorkflowNpmCommands(zeroNpmWorkflow)).toEqual([]);
+
+    const quotedAndUnguardedWorkflows = new Map([
+      ["publish.yml", 'jobs:\n  publish:\n    steps:\n      - run: "npm ci"\n'],
+      ["audit.yaml", "jobs:\n  audit:\n    steps:\n      - run: 'npm install --no-audit'\n"],
+      [
+        "chained.yml",
+        'jobs:\n  build:\n    steps:\n      - name: Prep\n        run: "echo ready && npm i"\n',
+      ],
+      [
+        "commented.yml",
+        "jobs:\n  build:\n    steps:\n      - run: npm ci # --ignore-scripts\n",
+      ],
+      [
+        "guarded-quoted.yaml",
+        'jobs:\n  ok:\n    steps:\n      - run: "npm ci --ignore-scripts"\n',
+      ],
+    ]);
+    expect(findUnguardedWorkflowNpmCommands(quotedAndUnguardedWorkflows)).toEqual([
+      "publish.yml: npm ci",
+      "audit.yaml: npm install --no-audit",
+      "chained.yml: npm i",
+      "commented.yml: npm ci",
+    ]);
+
+    const tempWorkflowsDir = mkdtempSync(join(tmpdir(), "bookward-workflows-"));
+    try {
+      writeFileSync(
+        join(tempWorkflowsDir, "ci.yml"),
+        "jobs:\n  web:\n    steps:\n      - run: npm ci --ignore-scripts\n",
+        "utf8",
+      );
+      writeFileSync(
+        join(tempWorkflowsDir, "release-check.yaml"),
+        'jobs:\n  release:\n    steps:\n      - run: "npm ci"\n',
+        "utf8",
+      );
+      writeFileSync(join(tempWorkflowsDir, "NOTES.md"), "run: npm ci\n", "utf8");
+
+      const discovered = readWorkflowFiles(tempWorkflowsDir);
+      expect([...discovered.keys()]).toEqual(["ci.yml", "release-check.yaml"]);
+      expect(findUnguardedWorkflowNpmCommands(discovered)).toEqual([
+        "release-check.yaml: npm ci",
+      ]);
+    } finally {
+      rmSync(tempWorkflowsDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects exact, upper-bounded, or satisfied npm overrides while allowing active lower-bound security ranges", () => {
+    const blockingLockfile: PackageLockfile = {
+      packages: {
+        "": {
+          name: "bookward",
+          version: "0.0.1",
+          devDependencies: { "@sveltejs/kit": "2.70.3" },
+        },
+        "node_modules/@sveltejs/kit": {
+          version: "2.70.3",
+          resolved: "https://registry.npmjs.org/@sveltejs/kit/-/kit-2.70.3.tgz",
+          dependencies: { cookie: "^0.6.0" },
+        },
+        "node_modules/cookie": {
+          version: "0.7.2",
+          resolved: "https://registry.npmjs.org/cookie/-/cookie-0.7.2.tgz",
+        },
+      },
+    };
+
+    const satisfiedLockfile: PackageLockfile = {
+      packages: {
+        "": {
+          name: "bookward",
+          version: "0.0.1",
+          devDependencies: { "@sveltejs/kit": "3.4.0" },
+        },
+        "node_modules/@sveltejs/kit": {
+          version: "3.4.0",
+          resolved: "https://registry.npmjs.org/@sveltejs/kit/-/kit-3.4.0.tgz",
+          dependencies: { cookie: "^2.0.1" },
+        },
+        "node_modules/cookie": {
+          version: "2.0.2",
+          resolved: "https://registry.npmjs.org/cookie/-/cookie-2.0.2.tgz",
+        },
+      },
+    };
+
+    expect(validateNpmOverridesPolicy(undefined, satisfiedLockfile)).toEqual([]);
+    expect(validateNpmOverridesPolicy({}, satisfiedLockfile)).toEqual([
+      "package.json overrides is empty and should be removed",
+    ]);
+
+    // Active security override (>=0.7.2) is allowed while @sveltejs/kit caps cookie at ^0.6.0.
+    expect(validateNpmOverridesPolicy({ cookie: ">=0.7.2" }, blockingLockfile)).toEqual([]);
+    expect(
+      validateNpmOverridesPolicy({ "@sveltejs/kit": { cookie: ">=0.7.2" } }, blockingLockfile),
+    ).toEqual([]);
+
+    // Exact pins and upper-bounded ranges are rejected because they block Dependabot updates.
+    expect(validateNpmOverridesPolicy({ cookie: "0.7.2" }, blockingLockfile)[0]).toContain(
+      'must use a lower-bound ">=X.Y.Z" range',
+    );
+    expect(validateNpmOverridesPolicy({ cookie: "^0.7.2" }, blockingLockfile)[0]).toContain(
+      'must use a lower-bound ">=X.Y.Z" range',
+    );
+    expect(
+      validateNpmOverridesPolicy({ cookie: ">=0.7.2 <1.0.0" }, blockingLockfile)[0],
+    ).toContain('must use a lower-bound ">=X.Y.Z" range');
+
+    // Once @sveltejs/kit allows ^2.0.1, >=2.0.1 and >=2.0.2 are already satisfied and rejected.
+    expect(validateNpmOverridesPolicy({ cookie: ">=2.0.1" }, satisfiedLockfile)[0]).toContain(
+      "stale or unused",
+    );
+    expect(validateNpmOverridesPolicy({ cookie: ">=2.0.2" }, satisfiedLockfile)[0]).toContain(
+      "stale or unused",
+    );
+
+    // Unrefreshed lockfiles where the locked version is below the override floor are rejected.
+    const unrefreshedLockfile: PackageLockfile = {
+      packages: {
+        ...blockingLockfile.packages,
+        "node_modules/cookie": {
+          version: "0.6.0",
+          resolved: "https://registry.npmjs.org/cookie/-/cookie-0.6.0.tgz",
+        },
+      },
+    };
+    expect(validateNpmOverridesPolicy({ cookie: ">=0.7.2" }, unrefreshedLockfile)[0]).toContain(
+      "requires cookie>=0.7.2, but node_modules/cookie resolves 0.6.0",
     );
   });
 });

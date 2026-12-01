@@ -275,7 +275,7 @@ def test_impression_fatigue_query_uses_partial_visible_index(database):
             int(row[0])
             for row in con.execute("SELECT version FROM schema_migrations").fetchall()
         }
-        assert 34 in applied_versions
+        assert 35 in applied_versions
 
         traced_queries: list[str] = []
         con.set_trace_callback(traced_queries.append)
@@ -301,16 +301,21 @@ def test_impression_fatigue_query_uses_partial_visible_index(database):
         assert any("MATERIALIZE" in detail for detail in plan_details)
 
 
-def test_migration_34_upgrades_pre_34_database_idempotently(tmp_path: Path, monkeypatch):
-    db_path = tmp_path / "upgrade-m34.db"
+def test_migration_35_upgrades_pre_35_database_idempotently(tmp_path: Path, monkeypatch):
+    db_path = tmp_path / "upgrade-m35.db"
     monkeypatch.setattr(settings, "db", str(db_path))
     monkeypatch.setattr(settings, "backup_dir", "")
 
-    pre_34 = [item for item in MIGRATIONS if item[0] < 34]
-    monkeypatch.setattr("afterword_engine.database.MIGRATIONS", pre_34)
+    pre_35 = [item for item in MIGRATIONS if item[0] < 35]
+    monkeypatch.setattr("afterword_engine.database.MIGRATIONS", pre_35)
     initialize(seed_demo=False)
 
     with connect() as con:
+        pre_index_names = {
+            str(row["name"])
+            for row in con.execute("PRAGMA index_list('recommendation_events')").fetchall()
+        }
+        assert "idx_recommendation_events_candidate_type_time" not in pre_index_names
         con.execute(
             "INSERT INTO sources(id, name, url, kind, enabled) "
             "VALUES(901, 'Feed', 'https://example.com/feed.xml', 'rss', 1)"
