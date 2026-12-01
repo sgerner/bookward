@@ -1,72 +1,26 @@
 import { error as httpError, fail as kitFail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 import {
+  normalizeCatalogQuality,
+  type CatalogAuditStatus,
+  type CatalogQuality,
+} from "#lib/catalog-quality.js";
+import {
   GOODREADS_CSV_LIMIT_MESSAGE,
   GOODREADS_CSV_MAX_BYTES,
+  OPML_LIMIT_MESSAGE,
+  OPML_MAX_BYTES,
   engine,
   engineStatus,
   isPayloadTooLarge,
 } from "#lib/server/engine.js";
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
+import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
 
 type SourceFilters = {
   include_genres: string[];
   exclude_genres: string[];
-};
-
-type BackupStatus = {
-  enabled: boolean;
-  interval_hours: number;
-  retention_count: number;
-  last_success_at: string | null;
-  last_error: string | null;
-  next_backup_at: string | null;
-  backups: Array<{ id: string; created_at: string; size_bytes: number }>;
-  retention_enabled?: boolean;
-  evidence_rotation_enabled?: boolean;
-  database_size_bytes?: number;
-  wal_size_bytes?: number;
-  live_size_bytes?: number;
-  reclaimable_bytes?: number;
-  backup_total_size_bytes?: number;
-  auto_vacuum_mode?: "none" | "full" | "incremental";
-  evidence_used_bytes?: number;
-  evidence_quota_bytes?: number;
-  evidence_high_watermark_bytes?: number;
-  evidence_low_watermark_bytes?: number;
-  evidence_usage_ratio?: number;
-  evidence_status?: "healthy" | "warning" | "exceeded";
-  evidence_complete_runs?: number;
-  evidence_incomplete_runs?: number;
-};
-
-type CatalogAuditStatus = {
-  status: "idle" | "queued" | "running" | "failed" | "paused" | "complete";
-  active: boolean;
-  mode: "incremental" | "full";
-  last_mode: "incremental" | "full" | null;
-  batch_size: number;
-  subbatch_size: number;
-  remaining: number;
-  progress: number;
-  started_at: string | null;
-  completed_at: string | null;
-  job_id: string | null;
-  last_error: string | null;
-  can_retry: boolean;
-};
-
-type CatalogQuality = {
-  statuses: Array<{ quality_status: string; count: number }>;
-  identifiers: {
-    total: number;
-    with_isbn13: number;
-    with_catalog_match: number;
-  };
-  flags: Record<string, number>;
-  version: string;
-  audit: CatalogAuditStatus;
 };
 
 type Overview = {
@@ -200,40 +154,18 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   if (locals?.engineUnavailable) {
     throw httpError(503, "Bookward's recommendation engine is unavailable.");
   }
-  const fallbackBackupStatus: BackupStatus = {
-    enabled: false,
-    interval_hours: 0,
-    retention_count: 0,
-    last_success_at: null,
-    last_error: null,
-    next_backup_at: null,
-    backups: [],
-    retention_enabled: false,
-    evidence_rotation_enabled: false,
-    database_size_bytes: 0,
-    wal_size_bytes: 0,
-    live_size_bytes: 0,
-    reclaimable_bytes: 0,
-    backup_total_size_bytes: 0,
-    auto_vacuum_mode: "incremental",
-    evidence_used_bytes: 0,
-    evidence_quota_bytes: 512 * 1024 * 1024,
-    evidence_high_watermark_bytes: Math.floor(512 * 1024 * 1024 * 0.8),
-    evidence_low_watermark_bytes: Math.floor(512 * 1024 * 1024 * 0.65),
-    evidence_usage_ratio: 0,
-    evidence_status: "healthy",
-    evidence_complete_runs: 0,
-    evidence_incomplete_runs: 0,
-  };
   const overviewRequest = engine<Overview>(
     "/api/overview?recommendation_limit=24&decision_limit=24",
   );
-  const backupStatusRequest = engine<BackupStatus>("/api/backups")
-    .then((status) => ({ ...fallbackBackupStatus, ...status }))
-    .catch(() => fallbackBackupStatus);
-  const catalogQualityRequest = engine<unknown>("/api/candidates/quality").catch(
-    () => null,
-  );
+  const isSettings = url.searchParams.get("view") === "settings";
+  const backupStatusRequest = isSettings
+    ? engine<BackupStatus>("/api/backups")
+        .then((status) => ({ ...fallbackBackupStatus, ...status }))
+        .catch(() => fallbackBackupStatus)
+    : Promise.resolve(null);
+  const catalogQualityRequest = isSettings
+    ? engine<unknown>("/api/candidates/quality").catch(() => null)
+    : Promise.resolve(null);
   let digestPeriod = url.searchParams.get("digest_period");
   const digestReviewRequest = digestPeriod
     ? engine<{
@@ -254,7 +186,7 @@ export const load: PageServerLoad = async ({ url, locals }) => {
     backupStatusRequest,
     catalogQualityRequest,
   ]);
-  const catalogQuality = normalizeCatalogQuality(rawCatalogQuality);
+  const catalogQuality = isSettings ? normalizeCatalogQuality(rawCatalogQuality) : null;
   const builtIn = overview.sources.find((source) => source.is_default);
   const runId = overview.recommendation_run_id ?? "";
   const books = overview.recommendations.map((book) =>
@@ -403,6 +335,11 @@ const parseReadAtDateInput = (
   }
   return { ok: true, value: cleaned };
 };
+const toPageSource = (source: Overview["sources"][number]) => ({
+  ...source,
+  label: source.name,
+  is_custom: source.is_custom ?? source.kind === "web",
+});
 const updateSourceLifecycle = async (
   rawId: FormDataEntryValue | null,
   rawLifecycle: FormDataEntryValue | null,
@@ -412,7 +349,9 @@ const updateSourceLifecycle = async (
   if (!id.success || !lifecycle.success)
     return fail(400, { message: "Invalid source." });
   try {
-    await engine(`/api/sources/${id.data}`, {
+    const updated = await engine<{
+      source?: Overview["sources"][number] | null;
+    }>(`/api/sources/${id.data}`, {
       method: "PUT",
       body: JSON.stringify({ lifecycle: lifecycle.data }),
     });
@@ -421,6 +360,17 @@ const updateSourceLifecycle = async (
         lifecycle.data === "one_time"
           ? "Source changed to a one-time import."
           : "Source restored to a permanent feed.",
+      delta: updated?.source
+        ? { sourceUpsert: toPageSource(updated.source) }
+        : {
+            sourcePatch: {
+              id: id.data,
+              lifecycle: lifecycle.data,
+              ...(lifecycle.data === "one_time"
+                ? { last_scanned_at: null, last_attempted_at: null }
+                : {}),
+            },
+          },
     };
   } catch (error) {
     return fail(engineStatus(error), { message: message(error) });
@@ -451,7 +401,91 @@ async function handleCsvImport(request: Request) {
     const provider =
       result.source === "storygraph_csv" ? "The StoryGraph" : "Goodreads";
     const noun = result.imported === 1 ? "book" : "books";
-    return { message: `Imported ${result.imported} ${noun} from ${provider}.` };
+    return {
+      message: `Imported ${result.imported} ${noun} from ${provider}.`,
+      reloadWorkspace: true,
+    };
+  } catch (error) {
+    return fail(engineStatus(error), { message: message(error) });
+  }
+}
+type OpmlEngineResponse = {
+  imported: number;
+  duplicates: number;
+  skipped: number;
+  skip_reasons?: Array<{ url: string; reason: string }>;
+  job_id?: string | null;
+};
+async function handleOpmlImport(request: Request) {
+  let incoming: FormData;
+  try {
+    incoming = await request.formData();
+  } catch (error) {
+    if (isPayloadTooLarge(error)) {
+      return fail(413, { message: OPML_LIMIT_MESSAGE });
+    }
+    throw error;
+  }
+  const file = incoming.get("file");
+  if (!(file instanceof File) || file.size === 0) {
+    return fail(400, { message: "Choose an OPML or XML subscription file." });
+  }
+  if (file.size > OPML_MAX_BYTES) {
+    return fail(413, { message: OPML_LIMIT_MESSAGE });
+  }
+  const lifecycle = z
+    .enum(["permanent", "one_time"])
+    .catch("permanent")
+    .parse(incoming.get("lifecycle"));
+  const filters = sourceFiltersFromForm(incoming);
+  const body = new FormData();
+  body.set("file", file, file.name);
+  body.set("lifecycle", lifecycle);
+  body.set("filters", JSON.stringify(filters));
+  try {
+    const result = await engine<OpmlEngineResponse>("/api/sources/opml", {
+      method: "POST",
+      body,
+    });
+    const imported = Math.max(0, Number(result.imported ?? 0));
+    const duplicates = Math.max(0, Number(result.duplicates ?? 0));
+    const skipped = Math.max(0, Number(result.skipped ?? 0));
+    const skipReasons = Array.isArray(result.skip_reasons)
+      ? result.skip_reasons.slice(0, 25).map((entry) => ({
+          url: String(entry?.url ?? ""),
+          reason: String(entry?.reason ?? ""),
+        }))
+      : [];
+    const notes: string[] = [];
+    if (duplicates > 0) {
+      notes.push(`${duplicates} duplicate${duplicates === 1 ? "" : "s"}`);
+    }
+    if (skipped > 0) {
+      notes.push(`${skipped} skipped`);
+    }
+    const suffix = notes.length ? ` (${notes.join(", ")})` : "";
+    const noun =
+      lifecycle === "one_time"
+        ? imported === 1
+          ? "one-time import"
+          : "one-time imports"
+        : imported === 1
+          ? "permanent source"
+          : "permanent sources";
+    const summary =
+      imported > 0
+        ? `Added ${imported} ${noun}${suffix}; background scan queued.`
+        : `No new sources added${suffix}.`;
+    return {
+      message: summary,
+      ...(imported > 0 ? { reloadWorkspace: true } : {}),
+      opmlImport: {
+        imported,
+        duplicates,
+        skipped,
+        skipReasons,
+      },
+    };
   } catch (error) {
     return fail(engineStatus(error), { message: message(error) });
   }
@@ -459,12 +493,20 @@ async function handleCsvImport(request: Request) {
 export const actions: Actions = {
   createBackup: async () => {
     try {
-      const result = await engine<{ backup: { created_at: string } }>(
+      const result = await engine<{
+        backup: { created_at: string };
+        status?: Partial<BackupStatus>;
+      }>(
         "/api/backups/create",
         { method: "POST", body: "{}" },
         10 * 60_000,
       );
-      return { message: `Backup created at ${result.backup.created_at}.` };
+      return {
+        message: `Backup created at ${result.backup.created_at}.`,
+        ...(result.status && typeof result.status === "object"
+          ? { delta: { backupStatus: result.status } }
+          : {}),
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -475,6 +517,8 @@ export const actions: Actions = {
         reclaimed_bytes?: number;
         after_bytes?: number;
         migrated_auto_vacuum?: boolean;
+        auto_vacuum_mode?: "none" | "full" | "incremental";
+        status?: Partial<BackupStatus>;
       }>("/api/backups/compact", { method: "POST", body: "{}" }, 10 * 60_000);
       const reclaimed = Math.max(0, Number(result.reclaimed_bytes ?? 0));
       const afterBytes = Math.max(0, Number(result.after_bytes ?? 0));
@@ -485,6 +529,18 @@ export const actions: Actions = {
             ? `${Math.max(1, Math.round(bytes / 1024))} KB`
             : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
       const liveSummary = afterBytes > 0 ? ` Live database: ${formatSize(afterBytes)}.` : "";
+      const backupPatch: Partial<BackupStatus> | undefined =
+        result.status && typeof result.status === "object"
+          ? result.status
+          : afterBytes > 0
+            ? {
+                live_size_bytes: afterBytes,
+                reclaimable_bytes: 0,
+                ...(result.auto_vacuum_mode
+                  ? { auto_vacuum_mode: result.auto_vacuum_mode }
+                  : {}),
+              }
+            : undefined;
       return {
         message:
           reclaimed > 0
@@ -492,6 +548,7 @@ export const actions: Actions = {
             : result.migrated_auto_vacuum
               ? `Incremental vacuum enabled.${liveSummary}`
               : `Database already compact.${liveSummary}`,
+        ...(backupPatch ? { delta: { backupStatus: backupPatch } } : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -504,14 +561,23 @@ export const actions: Actions = {
       return fail(400, { message: "Choose a valid storage retention setting." });
     const enabled = raw === "1" || raw === "true";
     try {
-      await engine("/api/backups/retention", {
-        method: "POST",
-        body: JSON.stringify({ enabled }),
-      });
+      const result = await engine<{ status?: Partial<BackupStatus> }>(
+        "/api/backups/retention",
+        {
+          method: "POST",
+          body: JSON.stringify({ enabled }),
+        },
+      );
       return {
         message: enabled
           ? "Automatic storage retention enabled."
           : "Automatic storage retention paused.",
+        delta: {
+          backupStatus:
+            result?.status && typeof result.status === "object"
+              ? result.status
+              : { retention_enabled: enabled },
+        },
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -524,14 +590,23 @@ export const actions: Actions = {
       return fail(400, { message: "Choose a valid evidence rotation setting." });
     const enabled = raw === "1" || raw === "true";
     try {
-      await engine("/api/backups/evidence-rotation", {
-        method: "POST",
-        body: JSON.stringify({ enabled }),
-      });
+      const result = await engine<{ status?: Partial<BackupStatus> }>(
+        "/api/backups/evidence-rotation",
+        {
+          method: "POST",
+          body: JSON.stringify({ enabled }),
+        },
+      );
       return {
         message: enabled
           ? "Replay evidence rotation enabled."
           : "Replay evidence rotation paused.",
+        delta: {
+          backupStatus:
+            result?.status && typeof result.status === "object"
+              ? result.status
+              : { evidence_rotation_enabled: enabled },
+        },
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -548,7 +623,10 @@ export const actions: Actions = {
         method: "POST",
         body: "{}",
       }, 10 * 60_000);
-      return { message: "Database restored. A safety backup of the previous database was created first." };
+      return {
+        message: "Database restored. A safety backup of the previous database was created first.",
+        reloadWorkspace: true,
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -559,13 +637,39 @@ export const actions: Actions = {
     );
     if (!name.success) return fail(400, { message: "Give the API token a name." });
     try {
-      const result = await engine<{ token: string }>("/api/settings/api-tokens", {
+      const result = await engine<{
+        id?: number;
+        name?: string;
+        token_prefix?: string;
+        created_at?: string;
+        last_used_at?: string | null;
+        revoked_at?: string | null;
+        token: string;
+      }>("/api/settings/api-tokens", {
         method: "POST",
         body: JSON.stringify({ name: name.data }),
       });
+      const tokenMetadata =
+        typeof result.id === "number"
+          ? {
+              id: result.id,
+              name: typeof result.name === "string" ? result.name : name.data,
+              token_prefix:
+                typeof result.token_prefix === "string"
+                  ? result.token_prefix
+                  : result.token.slice(0, 12),
+              created_at:
+                typeof result.created_at === "string"
+                  ? result.created_at
+                  : new Date().toISOString(),
+              last_used_at: result.last_used_at ?? null,
+              revoked_at: result.revoked_at ?? null,
+            }
+          : null;
       return {
         message: "API token created. Copy it now; it will not be shown again.",
         token: result.token,
+        ...(tokenMetadata ? { delta: { apiTokenAdded: tokenMetadata } } : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -575,11 +679,23 @@ export const actions: Actions = {
     const id = idSchema.safeParse((await request.formData()).get("id"));
     if (!id.success) return fail(400, { message: "Invalid API token." });
     try {
-      await engine(`/api/settings/api-tokens/${id.data}`, {
+      const result = await engine<{
+        revoked?: boolean;
+        id?: number;
+        tokens?: Overview["settings"]["api_tokens"];
+      }>(`/api/settings/api-tokens/${id.data}`, {
         method: "DELETE",
         body: "",
       });
-      return { message: "API token revoked." };
+      return {
+        message: "API token revoked.",
+        delta: {
+          apiTokenRevokedId: id.data,
+          ...(Array.isArray(result?.tokens)
+            ? { profile: { api_tokens: result.tokens } }
+            : {}),
+        },
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -606,11 +722,15 @@ export const actions: Actions = {
       recommended: "restore",
     }[status.data];
     try {
-      const result = await engine<{ decision_id?: number }>(
+      const result = await engine<{ decision_id?: number; status?: string }>(
         `/api/recommendations/${id.data}/feedback`, {
         method: "POST",
         body: JSON.stringify({ action, ...(runId ? { run_id: runId } : {}) }),
       });
+      const effectiveStatus =
+        typeof result?.status === "string" && result.status
+          ? result.status
+          : status.data;
       const messages = {
         saved: "Saved to your shortlist.",
         rejected: "Passed on this recommendation.",
@@ -631,6 +751,9 @@ export const actions: Actions = {
               }[status.data],
             }
           : {}),
+        delta: {
+          books: [{ id: id.data, status: effectiveStatus }],
+        },
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -656,17 +779,38 @@ export const actions: Actions = {
     }
     try {
       if (decisions.length === 1) {
-        await engine(`/api/recommendations/${decisions[0].id}/undo`, {
-          method: "POST",
-          body: JSON.stringify({ decision_id: decisions[0].decision_id }),
-        });
-        return { message: "Decision undone." };
+        const result = await engine<{ id?: number; status?: string }>(
+          `/api/recommendations/${decisions[0].id}/undo`,
+          {
+            method: "POST",
+            body: JSON.stringify({ decision_id: decisions[0].decision_id }),
+          },
+        );
+        const effectiveStatus =
+          typeof result?.status === "string" && result.status
+            ? result.status
+            : "recommended";
+        return {
+          message: "Decision undone.",
+          delta: {
+            books: [{ id: decisions[0].id, status: effectiveStatus }],
+          },
+        };
       }
-      await engine("/api/recommendations/bulk-undo", {
+      const result = await engine<{
+        items?: Array<{ id: number; status: string }>;
+      }>("/api/recommendations/bulk-undo", {
         method: "POST",
         body: JSON.stringify({ decisions }),
       });
-      return { message: "Decisions undone." };
+      const books =
+        Array.isArray(result?.items) && result.items.length > 0
+          ? result.items.map((item) => ({ id: item.id, status: item.status }))
+          : decisions.map((item) => ({ id: item.id, status: "recommended" }));
+      return {
+        message: "Decisions undone.",
+        delta: { books },
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -690,7 +834,17 @@ export const actions: Actions = {
       return fail(400, { message: parsedReadAt.message });
     }
     try {
-      await engine(`/api/recommendations/${id.data}/read`, {
+      const result = await engine<{
+        id?: number;
+        read_id?: number;
+        title?: string;
+        author?: string;
+        rating?: number | null;
+        read_at?: string | null;
+        source?: string;
+        created_at?: string;
+        already_present?: boolean;
+      }>(`/api/recommendations/${id.data}/read`, {
         method: "POST",
         body: JSON.stringify({
           ...(rating === undefined ? {} : { rating }),
@@ -698,17 +852,44 @@ export const actions: Actions = {
           ...(parsedReadAt.value === undefined ? {} : { read_at: parsedReadAt.value }),
         }),
       });
+      const delta = {
+        books: [{ id: id.data, status: "read" }],
+        ...(typeof result?.read_id === "number"
+          ? {
+              read: {
+                id: result.read_id,
+                candidate_id: id.data,
+                title: typeof result.title === "string" ? result.title : "",
+                author: typeof result.author === "string" ? result.author : "",
+                rating: result.rating ?? rating ?? null,
+                read_at:
+                  result.read_at !== undefined
+                    ? result.read_at
+                    : (parsedReadAt.value ?? null),
+                ...(typeof result.source === "string"
+                  ? { source: result.source }
+                  : {}),
+                ...(typeof result.created_at === "string"
+                  ? { created_at: result.created_at }
+                  : {}),
+                already_present: Boolean(result.already_present),
+              },
+            }
+          : {}),
+      };
       if (historical) {
         return {
           message: rating === undefined
             ? "Added past read to your reading history."
             : `Added past read to your reading history with a ${rating}-star rating.`,
+          delta,
         };
       }
       return {
         message: rating === undefined
           ? "Marked Read and added to your history."
           : `Marked Read and added to your history with a ${rating}-star rating.`,
+        delta,
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -747,7 +928,10 @@ export const actions: Actions = {
         typeof preview.url === "string" && preview.url.trim()
           ? preview.url.trim()
           : url.data;
-      await engine("/api/sources", {
+      const created = await engine<{
+        id?: number;
+        source?: Overview["sources"][number] | null;
+      }>("/api/sources", {
         method: "POST",
         body: JSON.stringify({
           name,
@@ -756,12 +940,34 @@ export const actions: Actions = {
           filters,
         }),
       });
+      const sourceUpsert = created?.source
+        ? toPageSource(created.source)
+        : typeof created?.id === "number"
+          ? toPageSource({
+              id: created.id,
+              name,
+              url: resolvedUrl,
+              enabled: 1,
+              kind: "web",
+              is_default: 0,
+              is_custom: true,
+              lifecycle,
+              filters,
+              last_status: null,
+              last_scanned_at: null,
+              last_attempted_at: null,
+            })
+          : null;
       return {
         message: `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${preview.count} book${preview.count === 1 ? "" : "s"} detected).`,
+        ...(sourceUpsert ? { delta: { sourceUpsert } } : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
+  },
+  importOpml: async ({ request }) => {
+    return handleOpmlImport(request);
   },
   editSource: async ({ request }) => {
     const data = await request.formData();
@@ -843,7 +1049,9 @@ export const actions: Actions = {
             message: "A source with that URL already exists.",
             editSource: editState,
           });
-        await engine(`/api/sources/${id.data}`, {
+        const updated = await engine<{
+          source?: Overview["sources"][number] | null;
+        }>(`/api/sources/${id.data}`, {
           method: "PUT",
           body: JSON.stringify({ name: label.data, url: resolvedUrl }),
         });
@@ -857,13 +1065,34 @@ export const actions: Actions = {
             current.enabled && resolvedUrlChanged
               ? `Source updated; a fresh scan is queued (${preview.count} book${preview.count === 1 ? "" : "s"} detected).${provenanceNote}`
               : `Source updated (${preview.count} book${preview.count === 1 ? "" : "s"} detected).${provenanceNote}`,
+          delta: {
+            sourceUpsert: updated?.source
+              ? toPageSource(updated.source)
+              : toPageSource({
+                  ...current,
+                  name: label.data,
+                  url: resolvedUrl,
+                  ...(resolvedUrlChanged
+                    ? { last_scanned_at: null, last_attempted_at: null }
+                    : {}),
+                }),
+          },
         };
       }
-      await engine(`/api/sources/${id.data}`, {
+      const updated = await engine<{
+        source?: Overview["sources"][number] | null;
+      }>(`/api/sources/${id.data}`, {
         method: "PUT",
         body: JSON.stringify({ name: label.data }),
       });
-      return { message: "Source updated." };
+      return {
+        message: "Source updated.",
+        delta: {
+          sourceUpsert: updated?.source
+            ? toPageSource(updated.source)
+            : toPageSource({ ...current, name: label.data }),
+        },
+      };
     } catch (error) {
       return fail(engineStatus(error), {
         message: message(error),
@@ -895,10 +1124,8 @@ export const actions: Actions = {
 
     try {
       if (!targetUrl) {
-        const overview = await engine<Overview>(
-          "/api/overview?recommendation_limit=1&decision_limit=1",
-        );
-        const existing = overview.sources.find((item) => item.id === id.data);
+        const sources = await engine<Overview["sources"]>("/api/sources");
+        const existing = sources.find((item) => item.id === id.data);
         if (!existing) return fail(404, { message: "Source not found." });
         if (existing.kind === "association" || existing.kind === "builtin") {
           skipLivePreview = true;
@@ -991,13 +1218,27 @@ export const actions: Actions = {
       if (submittedUrlRaw && (!currentUrlRaw || submittedUrlRaw !== currentUrlRaw)) {
         updatePayload.url = resolvedTargetUrl;
       }
-      const updated = await engine<{ job_id?: string | number | null }>(
+      const updated = await engine<{
+        job_id?: string | number | null;
+        source?: Overview["sources"][number] | null;
+      }>(
         `/api/sources/${id.data}`,
         {
           method: "PUT",
           body: JSON.stringify(updatePayload),
         },
       );
+      const sourceDelta = updated?.source
+        ? { sourceUpsert: toPageSource(updated.source) }
+        : {
+            sourcePatch: {
+              id: id.data,
+              filters,
+              ...(updatePayload.url ? { url: updatePayload.url } : {}),
+              last_scanned_at: null,
+              last_attempted_at: null,
+            },
+          };
       const scanSuffix =
         !("job_id" in updated) || Boolean(updated.job_id)
           ? "; a fresh scan is queued."
@@ -1008,11 +1249,13 @@ export const actions: Actions = {
             previewCount === null
               ? `Source URL and filters updated${scanSuffix}`
               : `Source updated (${previewCount} book${previewCount === 1 ? "" : "s"} matched)${scanSuffix}`,
+          delta: sourceDelta,
         };
       }
       if (previewCount === 0) {
         return {
           message: `Zero-match source filters confirmed and saved${scanSuffix}`,
+          delta: sourceDelta,
         };
       }
       return {
@@ -1020,6 +1263,7 @@ export const actions: Actions = {
           previewCount === null
             ? `Source filters updated${scanSuffix}`
             : `Source filters updated (${previewCount} book${previewCount === 1 ? "" : "s"} matched)${scanSuffix}`,
+        delta: sourceDelta,
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1035,11 +1279,18 @@ export const actions: Actions = {
     const id = idSchema.safeParse((await request.formData()).get("id"));
     if (!id.success) return fail(400, { message: "Invalid source." });
     try {
-      await engine(`/api/sources/${id.data}/refresh`, {
+      const refreshed = await engine<{
+        source?: Overview["sources"][number] | null;
+      }>(`/api/sources/${id.data}/refresh`, {
         method: "POST",
         body: "{}",
       });
-      return { message: "Source refresh queued." };
+      return {
+        message: "Source refresh queued.",
+        delta: refreshed?.source
+          ? { sourceUpsert: toPageSource(refreshed.source) }
+          : { sourcePatch: { id: id.data } },
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1048,7 +1299,10 @@ export const actions: Actions = {
     const id = idSchema.safeParse((await request.formData()).get("id"));
     if (!id.success) return fail(400, { message: "Invalid source." });
     try {
-      const updated = await engine<{ job_id?: string | number | null }>(
+      const updated = await engine<{
+        job_id?: string | number | null;
+        source?: Overview["sources"][number] | null;
+      }>(
         `/api/sources/${id.data}`,
         {
           method: "PUT",
@@ -1059,7 +1313,12 @@ export const actions: Actions = {
         !("job_id" in updated) || Boolean(updated.job_id)
           ? "; a fresh scan is queued."
           : ".";
-      return { message: `Source changed to a permanent feed${scanSuffix}` };
+      return {
+        message: `Source changed to a permanent feed${scanSuffix}`,
+        delta: updated?.source
+          ? { sourceUpsert: toPageSource(updated.source) }
+          : { sourcePatch: { id: id.data, lifecycle: "permanent" as const } },
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1068,11 +1327,52 @@ export const actions: Actions = {
     const id = idSchema.safeParse((await request.formData()).get("id"));
     if (!id.success) return fail(400, { message: "Invalid source." });
     try {
-      await engine(`/api/sources/${id.data}/toggle`, {
+      const toggled = await engine<{
+        id?: number;
+        enabled?: number;
+        demoted_candidates?: number;
+        affected_recommended?: number;
+        purged_demo?: number;
+        source?: Overview["sources"][number] | null;
+      }>(`/api/sources/${id.data}/toggle`, {
         method: "PUT",
         body: "{}",
       });
-      return { message: "Source preference updated." };
+      const hasEnabled = typeof toggled?.enabled === "number";
+      const enabledNum = hasEnabled ? Number(Boolean(toggled.enabled)) : undefined;
+      const reloadWorkspace = hasEnabled
+        ? !enabledNum &&
+          ((toggled.demoted_candidates ?? 0) > 0 ||
+            (toggled.affected_recommended ?? 0) > 0 ||
+            (toggled.purged_demo ?? 0) > 0)
+        : undefined;
+      return {
+        message: "Source preference updated.",
+        ...(reloadWorkspace !== undefined ? { reloadWorkspace } : {}),
+        ...(hasEnabled || toggled?.source
+          ? {
+              delta: {
+                ...(toggled?.source && !toggled.source.is_default
+                  ? { sourceUpsert: toPageSource(toggled.source) }
+                  : enabledNum !== undefined
+                    ? { sourcePatch: { id: id.data, enabled: enabledNum } }
+                    : {}),
+                ...(enabledNum !== undefined
+                  ? {
+                      sourceToggle: {
+                        id: id.data,
+                        enabled: enabledNum,
+                        isDefault: false,
+                        demotedCandidates: toggled?.demoted_candidates ?? 0,
+                        affectedRecommended: toggled?.affected_recommended ?? 0,
+                        purgedDemo: toggled?.purged_demo ?? 0,
+                      },
+                    }
+                  : {}),
+              },
+            }
+          : {}),
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1092,25 +1392,66 @@ export const actions: Actions = {
         method: "PUT",
         body: JSON.stringify({ interval_hours: interval.data }),
       });
+      const delta = {
+        profile: { source_sync_interval_hours: interval.data },
+      };
       if (interval.data === 0)
-        return { message: "Automatic permanent-source scanning paused." };
+        return {
+          message: "Automatic permanent-source scanning paused.",
+          delta,
+        };
       const label = interval.data === 168
         ? "weekly"
         : interval.data === 24
           ? "daily (UTC)"
           : `every ${interval.data} hours`;
-      return { message: `Permanent sources will be scanned ${label}.` };
+      return {
+        message: `Permanent sources will be scanned ${label}.`,
+        delta,
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
   toggleDefault: async () => {
     try {
-      await engine("/api/sources/default/toggle", {
+      const toggled = await engine<{
+        id?: number;
+        enabled?: number;
+        demoted_candidates?: number;
+        affected_recommended?: number;
+        purged_demo?: number;
+      }>("/api/sources/default/toggle", {
         method: "PUT",
         body: "{}",
       });
-      return { message: "Upcoming-book source updated." };
+      const hasEnabled = typeof toggled?.enabled === "number";
+      const enabledNum = hasEnabled ? Number(Boolean(toggled.enabled)) : undefined;
+      const reloadWorkspace = hasEnabled
+        ? !enabledNum &&
+          ((toggled.demoted_candidates ?? 0) > 0 ||
+            (toggled.affected_recommended ?? 0) > 0 ||
+            (toggled.purged_demo ?? 0) > 0)
+        : undefined;
+      return {
+        message: "Upcoming-book source updated.",
+        ...(reloadWorkspace !== undefined ? { reloadWorkspace } : {}),
+        ...(enabledNum !== undefined
+          ? {
+              delta: {
+                profile: { default_source_enabled: enabledNum },
+                sourceToggle: {
+                  id: toggled?.id ?? 0,
+                  enabled: enabledNum,
+                  isDefault: true,
+                  demotedCandidates: toggled?.demoted_candidates ?? 0,
+                  affectedRecommended: toggled?.affected_recommended ?? 0,
+                  purgedDemo: toggled?.purged_demo ?? 0,
+                },
+              },
+            }
+          : {}),
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1127,7 +1468,20 @@ export const actions: Actions = {
           method: "PUT",
           body: JSON.stringify({ url: "" }),
         });
-        return { message: "Goodreads RSS feed removed; nightly sync is off." };
+        return {
+          message: "Goodreads RSS feed removed; nightly sync is off.",
+          reloadWorkspace: false,
+          delta: {
+            profile: {
+              goodreads_url: "",
+              goodreads_rss_url: "",
+              goodreads_rss_last_sync_at: "",
+              goodreads_rss_last_status: "",
+              goodreads_rss_last_attempt_at: "",
+              goodreads_rss_last_error: "",
+            },
+          },
+        };
       } catch (error) {
         return fail(engineStatus(error), { message: message(error) });
       }
@@ -1150,10 +1504,19 @@ export const actions: Actions = {
       );
       return {
         message: `Saved and synced ${result.imported} books from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
+        reloadWorkspace: true,
       };
     } catch (error) {
       return fail(502, {
         message: `The feed was saved for nightly sync, but this sync failed: ${message(error)}`,
+        delta: {
+          profile: {
+            goodreads_url: url.data,
+            goodreads_rss_url: url.data,
+            goodreads_rss_last_status: "failed",
+            goodreads_rss_last_error: message(error),
+          },
+        },
       });
     }
   },
@@ -1163,7 +1526,20 @@ export const actions: Actions = {
         method: "PUT",
         body: JSON.stringify({ url: "" }),
       });
-      return { message: "Goodreads RSS feed removed; nightly sync is off." };
+      return {
+        message: "Goodreads RSS feed removed; nightly sync is off.",
+        reloadWorkspace: false,
+        delta: {
+          profile: {
+            goodreads_url: "",
+            goodreads_rss_url: "",
+            goodreads_rss_last_sync_at: "",
+            goodreads_rss_last_status: "",
+            goodreads_rss_last_attempt_at: "",
+            goodreads_rss_last_error: "",
+          },
+        },
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1191,7 +1567,13 @@ export const actions: Actions = {
         message: "Enter a valid Librarr URL, API key, and media type.",
       });
     try {
-      await engine("/api/settings", {
+      const saved = await engine<{
+        settings?: {
+          librarr_url?: string;
+          librarr_api_key_set?: boolean;
+          librarr_media_type?: "ebook" | "audiobook";
+        };
+      }>("/api/settings", {
         method: "PUT",
         body: JSON.stringify({
           librarr_url: url.data,
@@ -1199,8 +1581,30 @@ export const actions: Actions = {
           librarr_media_type: mediaType.data,
         }),
       });
+      const resolvedUrl = saved?.settings?.librarr_url ?? url.data;
+      const resolvedMediaType =
+        saved?.settings?.librarr_media_type ?? mediaType.data;
+      const apiKeySet =
+        typeof saved?.settings?.librarr_api_key_set === "boolean"
+          ? saved.settings.librarr_api_key_set
+          : key.data
+            ? true
+            : undefined;
       return {
         message: `Librarr connection saved for ${mediaType.data === "ebook" ? "ebooks" : "audiobooks"}.`,
+        delta: {
+          profile: {
+            librarr_url: resolvedUrl,
+            librar_url: resolvedUrl,
+            librarr_media_type: resolvedMediaType,
+            ...(apiKeySet !== undefined
+              ? {
+                  librarr_api_key_set: apiKeySet,
+                  librar_connected: apiKeySet ? 1 : 0,
+                }
+              : {}),
+          },
+        },
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1208,7 +1612,13 @@ export const actions: Actions = {
   },
   disconnectLibrar: async () => {
     try {
-      await engine("/api/settings", {
+      const saved = await engine<{
+        settings?: {
+          librarr_url?: string;
+          librarr_api_key_set?: boolean;
+          librarr_media_type?: "ebook" | "audiobook";
+        };
+      }>("/api/settings", {
         method: "PUT",
         body: JSON.stringify({
           librarr_url: "",
@@ -1216,7 +1626,25 @@ export const actions: Actions = {
           clear_librarr_api_key: true,
         }),
       });
-      return { message: "Librarr disconnected." };
+      const resolvedUrl = saved?.settings?.librarr_url ?? "";
+      const apiKeySet =
+        typeof saved?.settings?.librarr_api_key_set === "boolean"
+          ? saved.settings.librarr_api_key_set
+          : false;
+      return {
+        message: "Librarr disconnected.",
+        delta: {
+          profile: {
+            librarr_url: resolvedUrl,
+            librar_url: resolvedUrl,
+            librarr_api_key_set: apiKeySet,
+            librar_connected: apiKeySet ? 1 : 0,
+            ...(saved?.settings?.librarr_media_type !== undefined
+              ? { librarr_media_type: saved.settings.librarr_media_type }
+              : {}),
+          },
+        },
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1233,11 +1661,23 @@ export const actions: Actions = {
       .parse(data.get("run_id"));
     if (!id.success) return fail(400, { message: "Invalid book." });
     try {
-      await engine(`/api/recommendations/${id.data}/import`, {
-        method: "POST",
-        body: JSON.stringify(runId ? { run_id: runId } : {}),
-      });
-      return { message: "Book added to the Librarr wishlist." };
+      const result = await engine<{ id?: number; status?: string }>(
+        `/api/recommendations/${id.data}/import`,
+        {
+          method: "POST",
+          body: JSON.stringify(runId ? { run_id: runId } : {}),
+        },
+      );
+      const effectiveStatus =
+        typeof result?.status === "string" && result.status
+          ? result.status
+          : "imported";
+      return {
+        message: "Book added to the Librarr wishlist.",
+        delta: {
+          books: [{ id: id.data, status: effectiveStatus }],
+        },
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1250,19 +1690,54 @@ export const actions: Actions = {
     const model = z.string().trim().min(2).safeParse(data.get("model"));
     if (!backend.success || !model.success)
       return fail(400, { message: "Choose an embedding backend and model." });
+    const submittedUrl = String(data.get("url") || "");
+    const submittedKey = String(data.get("apiKey") || "");
     const clearApiKey = data.get("clearApiKey") === "on";
     try {
-      await engine("/api/settings", {
+      const saved = await engine<{
+        embedding?: { model?: string };
+        settings?: {
+          embedding_backend?: string;
+          embedding_model?: string;
+          embedding_url?: string;
+          embedding_api_key_set?: boolean;
+        };
+      }>("/api/settings", {
         method: "PUT",
         body: JSON.stringify({
           embedding_backend: backend.data,
           embedding_model: model.data,
-          embedding_url: String(data.get("url") || ""),
-          embedding_api_key: clearApiKey ? "" : String(data.get("apiKey") || ""),
+          embedding_url: submittedUrl,
+          embedding_api_key: clearApiKey ? "" : submittedKey,
           ...(clearApiKey ? { clear_embedding_api_key: true } : {}),
         }),
       });
-      return { message: "Embedding provider saved and checked." };
+      const resolvedModel =
+        saved?.settings?.embedding_model ??
+        saved?.embedding?.model ??
+        model.data;
+      const apiKeySet =
+        typeof saved?.settings?.embedding_api_key_set === "boolean"
+          ? saved.settings.embedding_api_key_set
+          : clearApiKey
+            ? false
+            : submittedKey.trim()
+              ? true
+              : undefined;
+      return {
+        message: "Embedding provider saved and checked.",
+        delta: {
+          profile: {
+            embedding_backend:
+              saved?.settings?.embedding_backend ?? backend.data,
+            embedding_model: resolvedModel,
+            embedding_url: saved?.settings?.embedding_url ?? submittedUrl,
+            ...(apiKeySet !== undefined
+              ? { embedding_api_key_set: apiKeySet }
+              : {}),
+          },
+        },
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1288,21 +1763,28 @@ export const actions: Actions = {
       if (!clear && !apiKey && !result.google_books_api_key_set) {
         return fail(400, { message: "Enter a Google Books API key." });
       }
+      const delta = {
+        profile: {
+          google_books_api_key_set: Boolean(result.google_books_api_key_set),
+        },
+      };
       if (clear) {
-        return { message: "Google Books API key cleared." };
+        return { message: "Google Books API key cleared.", delta };
       }
       if (!apiKey) {
-        return { message: "Existing Google Books API key kept." };
+        return { message: "Existing Google Books API key kept.", delta };
       }
       if (result.validation_status === "deferred") {
         return {
           message: result.validation_warning
             ? `${result.validation_warning} Metadata refresh queued.`
             : "Google Books API key saved (live verification deferred); metadata refresh queued.",
+          delta,
         };
       }
       return {
         message: "Google Books API key verified and saved; metadata refresh queued.",
+        delta,
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1322,7 +1804,9 @@ export const actions: Actions = {
       });
     }
     try {
-      await engine("/api/settings/llm-rerank", {
+      const saved = await engine<{
+        llm_rerank?: Overview["settings"]["llm_rerank"];
+      }>("/api/settings/llm-rerank", {
         method: "PUT",
         body: JSON.stringify({
           enabled,
@@ -1333,7 +1817,20 @@ export const actions: Actions = {
           clear_api_key: clearApiKey,
         }),
       });
-      return { message: "LLM reranker settings saved." };
+      return {
+        message: "LLM reranker settings saved.",
+        delta: {
+          profile: {
+            llm_rerank: saved?.llm_rerank ?? {
+              enabled,
+              provider,
+              api_url: apiUrl,
+              model,
+              api_key_set: clearApiKey ? false : Boolean(apiKey),
+            },
+          },
+        },
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1348,6 +1845,7 @@ export const actions: Actions = {
       if (job.status === "complete")
         return {
           message: "Embeddings rebuilt and recommendations refreshed.",
+          reloadWorkspace: true,
         };
       if (job.status === "failed")
         return fail(502, {
@@ -1355,6 +1853,7 @@ export const actions: Actions = {
         });
       return {
         message: `Embedding rebuild is still running (${result.job_id.slice(0, 8)}).`,
+        reloadWorkspace: true,
       };
     } catch (error) {
       return fail(502, { message: message(error) });
@@ -1371,12 +1870,18 @@ export const actions: Actions = {
         try {
           const parsed = job.result ? JSON.parse(job.result) as { errors?: unknown[] } : {};
           if (Array.isArray(parsed.errors) && parsed.errors.length)
-            return { message: `Sources refreshed with ${parsed.errors.length} source${parsed.errors.length === 1 ? "" : "s"} needing attention.` };
+            return {
+              message: `Sources refreshed with ${parsed.errors.length} source${parsed.errors.length === 1 ? "" : "s"} needing attention.`,
+              reloadWorkspace: true,
+            };
         } catch {
           // A malformed optional result should not turn a completed sync into
           // a failed UI action.
         }
-        return { message: "Sources scanned and recommendations refreshed." };
+        return {
+          message: "Sources scanned and recommendations refreshed.",
+          reloadWorkspace: true,
+        };
       }
       if (job.status === "failed")
         return fail(502, {
@@ -1384,6 +1889,7 @@ export const actions: Actions = {
         });
       return {
         message: `Refresh is still running (${result.job_id.slice(0, 8)}).`,
+        reloadWorkspace: true,
       };
     } catch (error) {
       return fail(502, { message: message(error) });
@@ -1403,6 +1909,7 @@ export const actions: Actions = {
         job_id: string;
         mode?: string;
         remaining?: number;
+        quality_summary?: unknown;
       }>("/api/candidates/audit", {
         method: "POST",
         body: JSON.stringify({ mode }),
@@ -1412,14 +1919,33 @@ export const actions: Actions = {
         return fail(502, {
           message: job.error || `${modeLabel} failed.`,
         });
+      const qualityDelta = extractAuditQualityDelta(
+        job.result,
+        queued.quality_summary,
+      );
       if (job.status === "complete") {
         const remaining = parseAuditRemaining(job.result);
         if (remaining !== null && remaining > 0)
           return {
             message: `${modeLabel} batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
+            reloadWorkspace: false,
+            delta: qualityDelta
+              ? { catalogQuality: qualityDelta }
+              : {
+                  catalogAuditPatch: {
+                    status: "queued" as const,
+                    active: true,
+                    mode,
+                    remaining,
+                    job_id: queued.job_id,
+                    last_error: null,
+                  },
+                },
           };
         return {
           message: `${modeLabel} complete and recommendations queued for refresh.`,
+          reloadWorkspace: true,
+          ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
         };
       }
       const remainingSuffix =
@@ -1428,6 +1954,24 @@ export const actions: Actions = {
           : "";
       return {
         message: `${modeLabel} queued in bounded 50-book batches${remainingSuffix}.`,
+        reloadWorkspace: false,
+        delta: qualityDelta
+          ? { catalogQuality: qualityDelta }
+          : {
+              catalogAuditPatch: {
+                status:
+                  job.status === "running"
+                    ? ("running" as const)
+                    : ("queued" as const),
+                active: true,
+                mode,
+                ...(typeof queued.remaining === "number"
+                  ? { remaining: queued.remaining }
+                  : {}),
+                job_id: queued.job_id,
+                last_error: null,
+              },
+            },
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1439,6 +1983,7 @@ export const actions: Actions = {
         job_id: string;
         mode?: string;
         remaining?: number;
+        quality_summary?: unknown;
       }>("/api/candidates/audit", {
         method: "POST",
         body: JSON.stringify({ retry: true }),
@@ -1448,18 +1993,58 @@ export const actions: Actions = {
         return fail(502, {
           message: job.error || "Catalog audit retry failed.",
         });
+      const qualityDelta = extractAuditQualityDelta(
+        job.result,
+        queued.quality_summary,
+      );
+      const retryMode = queued.mode === "full" ? ("full" as const) : ("incremental" as const);
       if (job.status === "complete") {
         const remaining = parseAuditRemaining(job.result);
         if (remaining !== null && remaining > 0)
           return {
             message: `Catalog audit retry batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
+            reloadWorkspace: false,
+            delta: qualityDelta
+              ? { catalogQuality: qualityDelta }
+              : {
+                  catalogAuditPatch: {
+                    status: "queued" as const,
+                    active: true,
+                    mode: retryMode,
+                    remaining,
+                    job_id: queued.job_id,
+                    last_error: null,
+                    can_retry: false,
+                  },
+                },
           };
         return {
           message: "Catalog audit complete and recommendations queued for refresh.",
+          reloadWorkspace: true,
+          ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
         };
       }
       return {
         message: `Catalog audit retry queued (${queued.job_id.slice(0, 8)}).`,
+        reloadWorkspace: false,
+        delta: qualityDelta
+          ? { catalogQuality: qualityDelta }
+          : {
+              catalogAuditPatch: {
+                status:
+                  job.status === "running"
+                    ? ("running" as const)
+                    : ("queued" as const),
+                active: true,
+                mode: retryMode,
+                ...(typeof queued.remaining === "number"
+                  ? { remaining: queued.remaining }
+                  : {}),
+                job_id: queued.job_id,
+                last_error: null,
+                can_retry: false,
+              },
+            },
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1547,11 +2132,19 @@ export const actions: Actions = {
       if (smtpPassword) payload.smtp_password = smtpPassword;
     }
     try {
-      await engine("/api/digest/settings", {
-        method: "PUT",
-        body: JSON.stringify(payload),
-      });
-      return { message: "Weekly digest settings saved." };
+      const saved = await engine<{ digest?: DigestSettings }>(
+        "/api/digest/settings",
+        {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        },
+      );
+      return {
+        message: "Weekly digest settings saved.",
+        ...(saved?.digest && typeof saved.digest === "object"
+          ? { delta: { profile: { digest: saved.digest } } }
+          : {}),
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1569,11 +2162,19 @@ export const actions: Actions = {
       const job = await waitForJob(queued.job_id);
       if (job.status === "failed")
         return fail(502, { message: job.error || "Digest test failed." });
+      const parsed = parseDigestJobResult(job.result);
+      const digestDelta =
+        parsed?.digest && typeof parsed.digest === "object"
+          ? { delta: { profile: { digest: parsed.digest } } }
+          : {};
       const deliveryError = digestJobFailure(job.result);
-      if (deliveryError) return fail(502, { message: deliveryError });
+      if (deliveryError) return fail(502, { message: deliveryError, ...digestDelta });
       if (job.status !== "complete")
         return { message: `${channel.data === "discord" ? "Discord" : "Email"} test is still running (${queued.job_id.slice(0, 8)}).` };
-      return { message: `${channel.data === "discord" ? "Discord" : "Email"} test sent.` };
+      return {
+        message: `${channel.data === "discord" ? "Discord" : "Email"} test sent.`,
+        ...digestDelta,
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1587,9 +2188,17 @@ export const actions: Actions = {
       const job = await waitForJob(queued.job_id);
       if (job.status === "failed")
         return fail(502, { message: job.error || "Digest could not be delivered." });
+      const parsed = parseDigestJobResult(job.result);
+      const digestDelta =
+        parsed?.digest && typeof parsed.digest === "object"
+          ? { delta: { profile: { digest: parsed.digest } } }
+          : {};
       const deliveryError = digestJobFailure(job.result);
-      if (deliveryError) return fail(502, { message: deliveryError });
-      return { message: digestRunMessage(job.result, queued.job_id, job.status) };
+      if (deliveryError) return fail(502, { message: deliveryError, ...digestDelta });
+      return {
+        message: digestRunMessage(job.result, queued.job_id, job.status),
+        ...digestDelta,
+      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1605,13 +2214,18 @@ export const actions: Actions = {
       const job = await waitForJob(queued.job_id);
       if (job.status === "failed")
         return fail(502, { message: job.error || "Digest retry failed." });
+      const parsed = parseDigestJobResult(job.result);
+      const digestDelta =
+        parsed?.digest && typeof parsed.digest === "object"
+          ? { delta: { profile: { digest: parsed.digest } } }
+          : {};
       const deliveryError = digestJobFailure(job.result);
-      if (deliveryError) return fail(502, { message: deliveryError });
+      if (deliveryError) return fail(502, { message: deliveryError, ...digestDelta });
       if (job.status !== "complete")
         return { message: `Digest retry is still running (${queued.job_id.slice(0, 8)}).` };
-      const parsed = parseDigestJobResult(job.result);
-      if (parsed?.duplicate) return { message: "Digest delivery was already sent." };
-      return { message: "Digest delivery sent." };
+      if (parsed?.duplicate)
+        return { message: "Digest delivery was already sent.", ...digestDelta };
+      return { message: "Digest delivery sent.", ...digestDelta };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1664,6 +2278,9 @@ export const actions: Actions = {
                   : `shortlisting ${undoDecisions.length} books`,
             }
           : {}),
+        delta: {
+          books: uniqueIds.map((id) => ({ id, status: "saved" })),
+        },
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1692,6 +2309,7 @@ type DigestJobResult = {
   duplicate?: boolean;
   error?: string;
   deliveries?: Array<{ status?: string; error?: string }>;
+  digest?: DigestSettings;
 };
 
 function parseDigestJobResult(result: string | null): DigestJobResult | null {
@@ -1763,118 +2381,22 @@ function parseAuditRemaining(result: string | null): number | null {
   }
 }
 
-function normalizeCatalogQuality(raw: unknown): CatalogQuality {
-  const record = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-  const auditRaw =
-    record.audit && typeof record.audit === "object"
-      ? (record.audit as Record<string, unknown>)
-      : {};
-  const validStatuses = new Set([
-    "idle",
-    "queued",
-    "running",
-    "failed",
-    "paused",
-    "complete",
-  ]);
-  const status = validStatuses.has(String(auditRaw.status ?? ""))
-    ? (String(auditRaw.status) as CatalogAuditStatus["status"])
-    : "idle";
-  const mode = auditRaw.mode === "full" ? "full" : "incremental";
-  const lastMode =
-    auditRaw.last_mode === "full" || auditRaw.last_mode === "incremental"
-      ? auditRaw.last_mode
-      : null;
-  const remaining =
-    typeof auditRaw.remaining === "number" &&
-    Number.isFinite(auditRaw.remaining) &&
-    auditRaw.remaining >= 0
-      ? Math.floor(auditRaw.remaining)
-      : 0;
-  const progress =
-    typeof auditRaw.progress === "number" && Number.isFinite(auditRaw.progress)
-      ? Math.max(0, Math.min(1, auditRaw.progress))
-      : 0;
-  const batchSize =
-    typeof auditRaw.batch_size === "number" &&
-    Number.isInteger(auditRaw.batch_size) &&
-    auditRaw.batch_size > 0
-      ? auditRaw.batch_size
-      : 50;
-  const subbatchSize =
-    typeof auditRaw.subbatch_size === "number" &&
-    Number.isInteger(auditRaw.subbatch_size) &&
-    auditRaw.subbatch_size > 0
-      ? auditRaw.subbatch_size
-      : 10;
-  const statuses = Array.isArray(record.statuses)
-    ? record.statuses
-        .filter(
-          (item): item is { quality_status: string; count: number } =>
-            Boolean(item && typeof item === "object") &&
-            typeof (item as Record<string, unknown>).quality_status === "string" &&
-            typeof (item as Record<string, unknown>).count === "number",
-        )
-        .map((item) => ({
-          quality_status: item.quality_status,
-          count: item.count,
-        }))
-    : [];
-  const identifiersRaw =
-    record.identifiers && typeof record.identifiers === "object"
-      ? (record.identifiers as Record<string, unknown>)
-      : {};
-  const flagsRaw =
-    record.flags && typeof record.flags === "object" && !Array.isArray(record.flags)
-      ? (record.flags as Record<string, unknown>)
-      : {};
-  const flags: Record<string, number> = {};
-  for (const [key, value] of Object.entries(flagsRaw)) {
-    if (typeof value === "number" && Number.isFinite(value)) {
-      flags[key] = value;
+function extractAuditQualityDelta(
+  jobResult: string | null,
+  queuedSummary: unknown,
+): CatalogQuality | null {
+  if (jobResult) {
+    try {
+      const parsed = JSON.parse(jobResult) as { quality_summary?: unknown };
+      if (parsed && typeof parsed === "object" && parsed.quality_summary) {
+        return normalizeCatalogQuality(parsed.quality_summary);
+      }
+    } catch {
+      // Ignore malformed optional job JSON and fall back to queued summary.
     }
   }
-  return {
-    statuses,
-    identifiers: {
-      total: typeof identifiersRaw.total === "number" ? identifiersRaw.total : 0,
-      with_isbn13:
-        typeof identifiersRaw.with_isbn13 === "number"
-          ? identifiersRaw.with_isbn13
-          : 0,
-      with_catalog_match:
-        typeof identifiersRaw.with_catalog_match === "number"
-          ? identifiersRaw.with_catalog_match
-          : 0,
-    },
-    flags,
-    version: typeof record.version === "string" ? record.version : "",
-    audit: {
-      status,
-      active: Boolean(auditRaw.active),
-      mode,
-      last_mode: lastMode,
-      batch_size: batchSize,
-      subbatch_size: subbatchSize,
-      remaining,
-      progress,
-      started_at:
-        typeof auditRaw.started_at === "string" && auditRaw.started_at
-          ? auditRaw.started_at
-          : null,
-      completed_at:
-        typeof auditRaw.completed_at === "string" && auditRaw.completed_at
-          ? auditRaw.completed_at
-          : null,
-      job_id:
-        typeof auditRaw.job_id === "string" && auditRaw.job_id
-          ? auditRaw.job_id
-          : null,
-      last_error:
-        typeof auditRaw.last_error === "string" && auditRaw.last_error
-          ? auditRaw.last_error
-          : null,
-      can_retry: Boolean(auditRaw.can_retry || status === "failed"),
-    },
-  };
+  if (queuedSummary && typeof queuedSummary === "object") {
+    return normalizeCatalogQuality(queuedSummary);
+  }
+  return null;
 }
