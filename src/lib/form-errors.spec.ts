@@ -1,9 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
+
+const { enhanceMock } = vi.hoisted(() => ({
+	enhanceMock: vi.fn()
+}));
+
+vi.mock('$app/forms', () => ({
+	enhance: enhanceMock
+}));
+
 import {
 	actionFormId,
 	adminFormId,
 	conciseFieldErrorToast,
 	createGuardedFormEnhance,
+	enhanceValidatedForm,
 	fieldError,
 	focusFirstInvalidControl,
 	formErrorBanner,
@@ -236,5 +246,105 @@ describe('form-errors utilities', () => {
 		} as unknown as HTMLFormElement;
 		expect(focusFirstInvalidControl(unlinkFormElement)).toBe(false);
 		expect(unlinkDetails.open).toBe(true);
+	});
+
+	it('progressively sets noValidate on mount, focuses invalid controls on failure, guards hook errors when setFormError is supplied, and restores noValidate on destroy', async () => {
+		let capturedSubmit: ((input: unknown) => (outcome: unknown) => Promise<void>) | undefined;
+		const destroySpy = vi.fn();
+		enhanceMock.mockImplementationOnce((_formEl, submitFn) => {
+			capturedSubmit = submitFn;
+			return { destroy: destroySpy };
+		});
+
+		const focusSpy = vi.fn();
+		const detailsParent = { open: false, parentElement: null };
+		const invalidControl = {
+			focus: focusSpy,
+			closest: (sel: string) => (sel === 'details' ? detailsParent : null)
+		};
+		const formElement = {
+			noValidate: false,
+			getAttribute: (name: string) => (name === 'action' ? '?/changePassword' : null),
+			closest: (sel: string) => (sel === 'details' ? detailsParent : null),
+			querySelector: vi.fn((sel: string) =>
+				sel === '[aria-invalid="true"]:not(:disabled)' ? invalidControl : null
+			)
+		} as unknown as HTMLFormElement;
+
+		const events: string[] = [];
+		const action = enhanceValidatedForm(formElement, {
+			onStart: () => {
+				events.push('start');
+			},
+			onResult: (result) => {
+				events.push(`result:${result.type}`);
+			},
+			onFinish: () => {
+				events.push('finish');
+			}
+		});
+
+		expect(formElement.noValidate).toBe(true);
+		expect(capturedSubmit).toBeTypeOf('function');
+
+		const updateFailure = vi.fn().mockImplementation(async (opts) => {
+			events.push(`update:reset=${String(opts?.reset)}`);
+		});
+		const handleFailure = capturedSubmit!({ formElement });
+		expect(events).toEqual(['start']);
+
+		await handleFailure({
+			result: { type: 'failure', status: 400, data: { error: true } },
+			update: updateFailure
+		});
+
+		expect(events).toEqual(['start', 'result:failure', 'update:reset=false', 'finish']);
+		expect(detailsParent.open).toBe(true);
+		expect(focusSpy).toHaveBeenCalledTimes(1);
+
+		let guardedError: StructuredFormState = null;
+		const nextFinish = vi.fn();
+		action.update({
+			setFormError: (next) => {
+				guardedError = next;
+			},
+			onFinish: nextFinish
+		});
+		const updateError = vi.fn();
+		const handleError = capturedSubmit!({
+			action: new URL('https://bookward.test/account?/changePassword'),
+			formData: new FormData(),
+			formElement
+		});
+		await handleError({
+			result: {
+				type: 'error',
+				status: 409,
+				error: { detail: 'This page belongs to a different profile. Reload before continuing.' }
+			},
+			update: updateError
+		});
+		expect(updateError).not.toHaveBeenCalled();
+		expect(guardedError).toEqual({
+			formId: 'changePassword',
+			error: true,
+			fieldErrors: {},
+			message: 'This page belongs to a different profile. Reload before continuing.'
+		});
+		expect(nextFinish).toHaveBeenCalledTimes(1);
+
+		const updateSuccess = vi.fn().mockResolvedValue(undefined);
+		const handleSuccess = capturedSubmit!({ formElement });
+		await handleSuccess({
+			result: { type: 'success', status: 200 },
+			update: updateSuccess
+		});
+		expect(guardedError).toBeNull();
+		expect(updateSuccess).toHaveBeenCalledWith({ reset: true });
+		expect(nextFinish).toHaveBeenCalledTimes(2);
+
+		action.destroy();
+		expect(destroySpy).toHaveBeenCalledTimes(1);
+		expect(formElement.noValidate).toBe(false);
 	});
 });

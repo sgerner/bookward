@@ -1,11 +1,10 @@
-import type { SubmitFunction } from '$app/forms';
+import { enhance, type SubmitFunction } from '$app/forms';
 import { tick } from 'svelte';
 import { actionResultMessage } from '#lib/action-result-message.js';
 
-type SubmitCallbackArg = Parameters<
-	Extract<ReturnType<SubmitFunction>, (...args: never[]) => unknown>
->[0];
-export type GuardedActionResult = SubmitCallbackArg['result'];
+type EnhanceCallback = Exclude<Awaited<ReturnType<SubmitFunction>>, void>;
+export type EnhanceResult = Parameters<EnhanceCallback>[0]['result'];
+export type GuardedActionResult = EnhanceResult;
 
 export type FieldErrorMap = Record<string, string>;
 
@@ -181,5 +180,84 @@ export function createGuardedFormEnhance(options: {
 				options.setPending?.(false);
 			}
 		};
+	};
+}
+
+export type EnhanceValidatedFormOptions = {
+	formId?: FormIdResolver;
+	setFormError?: (state: NonNullable<StructuredFormState> | null) => void;
+	onStart?: () => void;
+	onResult?: (result: EnhanceResult) => void | Promise<void>;
+	onFinish?: () => void;
+};
+
+export function enhanceValidatedForm(
+	formElement: HTMLFormElement,
+	options: EnhanceValidatedFormOptions = {}
+) {
+	let currentOptions = options;
+	formElement.noValidate = true;
+
+	const submit: SubmitFunction = (input) => {
+		const { action, formData, formElement: submittedForm } = input ?? {};
+		const targetForm = submittedForm ?? formElement;
+		const activeOptions = currentOptions;
+		activeOptions.onStart?.();
+		const resolvedFormId = activeOptions.setFormError
+			? typeof activeOptions.formId === 'function'
+				? activeOptions.formId({ action, formData, formElement: targetForm })
+				: activeOptions.formId || actionFormId(action, targetForm)
+			: '';
+		return async ({ result, update }) => {
+			try {
+				await activeOptions.onResult?.(result);
+				if (result.type === 'error' && activeOptions.setFormError) {
+					activeOptions.setFormError({
+						formId: resolvedFormId,
+						error: true,
+						message: actionResultMessage(result),
+						fieldErrors: {}
+					});
+					await tick();
+					focusFirstInvalidControl(targetForm);
+					return;
+				}
+				activeOptions.setFormError?.(null);
+				await update({ reset: result.type === 'success' });
+				if (result.type === 'failure') {
+					await tick();
+					focusFirstInvalidControl(targetForm);
+				}
+			} catch (error) {
+				if (!activeOptions.setFormError) {
+					throw error;
+				}
+				activeOptions.setFormError({
+					formId: resolvedFormId,
+					error: true,
+					message:
+						error instanceof Error && error.message.trim()
+							? error.message
+							: actionResultMessage({ type: 'error', error }),
+					fieldErrors: {}
+				});
+				await tick();
+				focusFirstInvalidControl(targetForm);
+			} finally {
+				activeOptions.onFinish?.();
+			}
+		};
+	};
+
+	const enhanced = enhance(formElement, submit);
+
+	return {
+		update(nextOptions: EnhanceValidatedFormOptions = {}) {
+			currentOptions = nextOptions;
+		},
+		destroy() {
+			enhanced?.destroy?.();
+			formElement.noValidate = false;
+		}
 	};
 }

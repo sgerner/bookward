@@ -1,14 +1,14 @@
 <script lang="ts">
-	import { enhance, type SubmitFunction } from '$app/forms';
 	import FormField from '#lib/components/FormField.svelte';
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
 	import ProfileField from '#lib/components/ProfileField.svelte';
 	import {
-		createGuardedFormEnhance,
+		enhanceValidatedForm,
 		fieldError,
 		formErrorBanner,
 		formSuccessBanner,
 		formValue,
+		type EnhanceValidatedFormOptions,
 		type StructuredFormState
 	} from '#lib/form-errors.js';
 	import type { ActionData, PageData } from './$types';
@@ -151,11 +151,11 @@
 		hookForm = next ? { base: form, state: next } : null;
 	};
 
-	const enhanceForm: SubmitFunction = createGuardedFormEnhance({
+	const accountEnhanceOptions: EnhanceValidatedFormOptions = {
 		setFormError: setHookFormError
-	});
+	};
 
-	const enhanceDeleteAccount: SubmitFunction = createGuardedFormEnhance({
+	const deleteAccountEnhanceOptions: EnhanceValidatedFormOptions = {
 		formId: 'deleteAccount',
 		setFormError: setHookFormError,
 		onResult: (result) => {
@@ -170,7 +170,7 @@
 				}
 			}
 		}
-	});
+	};
 </script>
 
 <svelte:head><title>Account · Bookward</title></svelte:head>
@@ -194,8 +194,8 @@
 	{:else if data.enrollConfirmed && !localLoginReady}
 		<p class="mt-5 rounded-xl p-4 text-sm preset-tonal-success" role="status">Single sign-on confirmed. Choose your local credentials within 10 minutes.</p>
 	{/if}
-	<section class="mt-8 rounded-2xl border border-surface-300-700 p-6">
-		<h2 class="text-xl font-semibold">Password</h2>
+	<section class="mt-8 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-password-heading">
+		<h2 id="account-password-heading" class="text-xl font-semibold">Password</h2>
 		<p class="mt-1 text-sm text-surface-700-300">
 			{#if localLoginReady}
 				Change your local password.
@@ -209,7 +209,7 @@
 			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(activeForm, 'changePassword')}</p>
 		{/if}
 		{#if localLoginReady || enrollmentVerified}
-			<form method="POST" action="?/changePassword" use:enhance={enhanceForm} class="mt-5 grid gap-4">
+			<form method="POST" action="?/changePassword" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
 				<ProfileField profileId={data.user?.profile_id} />
 				{#if !hasLocalUsername}
 					<FormField
@@ -237,6 +237,7 @@
 					<FormField
 						id="account-current-password"
 						label="Current password"
+						srLabel="to change your password"
 						error={fieldError(activeForm, 'changePassword', 'current_password')}
 					>
 						{#snippet children(field)}
@@ -287,8 +288,8 @@
 			</div>
 		{/if}
 	</section>
-	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6">
-		<h2 class="text-xl font-semibold">Single sign-on</h2>
+	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-sso-heading">
+		<h2 id="account-sso-heading" class="text-xl font-semibold">Single sign-on</h2>
 		<p class="mt-1 text-sm text-surface-700-300">Link your provider once. Future SSO sign-ins open this profile automatically.</p>
 		{#if formSuccessBanner(activeForm, 'unlink')}
 			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(activeForm, 'unlink')}</p>
@@ -304,7 +305,7 @@
 						{#if canUnlinkSso}
 							<details>
 								<summary class="btn btn-sm btn-reflow cursor-pointer preset-tonal-error" aria-label={`Disconnect ${identity.email || identity.issuer} from this account`}>Disconnect</summary>
-								<form method="POST" action="?/unlink" use:enhance={enhanceForm} class="mt-2 grid max-w-xs justify-items-start gap-2">
+								<form method="POST" action="?/unlink" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-2 grid max-w-xs justify-items-start gap-2">
 									<ProfileField profileId={data.user?.profile_id} />
 									<input type="hidden" name="id" value={identity.id} />
 									<p class="text-xs text-surface-700-300">You will need another sign-in method to access this profile.</p>
@@ -331,8 +332,8 @@
 			<p class="mt-2 text-xs text-surface-700-300">Linking requires a sign-in within the last 10 minutes. Sign out and back in if asked to confirm.</p>
 		{/if}
 	</section>
-	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6">
-		<h2 class="text-xl font-semibold">Active sessions</h2>
+	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-sessions-heading">
+		<h2 id="account-sessions-heading" class="text-xl font-semibold">Active sessions</h2>
 		<p class="mt-1 text-sm text-surface-700-300">Review browsers and devices currently signed in to this profile, and sign out sessions you no longer use.</p>
 		{#if formSuccessBanner(activeForm, 'revokeSession')}
 			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(activeForm, 'revokeSession')}</p>
@@ -373,7 +374,7 @@
 								<form
 									method="POST"
 									action="?/revokeSession"
-									use:enhance={enhanceForm}
+									use:enhanceValidatedForm={accountEnhanceOptions}
 									class="mt-2 grid min-w-0 max-w-xs justify-items-start gap-2"
 								>
 									<ProfileField profileId={data.user?.profile_id} />
@@ -399,7 +400,7 @@
 				<form
 					method="POST"
 					action="?/revokeOtherSessions"
-					use:enhance={enhanceForm}
+					use:enhanceValidatedForm={accountEnhanceOptions}
 					class="mt-3 grid min-w-0 max-w-md justify-items-start gap-2"
 				>
 					<ProfileField profileId={data.user?.profile_id} />
@@ -411,18 +412,19 @@
 			</details>
 		{/if}
 	</section>
-	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6">
-		<h2 class="text-xl font-semibold">Reset reading history</h2>
+	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-reset-history-heading">
+		<h2 id="account-reset-history-heading" class="text-xl font-semibold">Reset reading history</h2>
 		<p class="mt-1 text-sm text-surface-700-300">Clear your read books, imported shelf history, curation feedback, derived candidate scores, and recommendation decision evidence, disconnect automatic Goodreads RSS polling, and queue fresh recommendations while keeping your Shortlist, login account, configured sources, and profile backup snapshots.</p>
 		{#if formSuccessBanner(activeForm, 'resetHistory')}
 			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(activeForm, 'resetHistory')}</p>
 		{/if}
-		<form method="POST" action="?/resetHistory" use:enhance={enhanceForm} class="mt-5 grid gap-4">
+		<form method="POST" action="?/resetHistory" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
 			<ProfileField profileId={data.user?.profile_id} />
 			{#if data.methods.password_enabled}
 				<FormField
 					id="reset-history-current-password"
 					label="Current password"
+					srLabel="to reset your reading history"
 					error={fieldError(activeForm, 'resetHistory', 'current_password')}
 				>
 					{#snippet children(field)}
@@ -435,11 +437,12 @@
 			<FormField
 				id="reset-history-confirm"
 				label="Confirmation"
+				srLabel="to reset your reading history"
 				hint="Type RESET in uppercase to confirm."
 				error={fieldError(activeForm, 'resetHistory', 'confirm')}
 			>
 				{#snippet children(field)}
-					<input {...field} class="input" name="confirm" autocomplete="off" pattern="RESET" required />
+					<input {...field} class="input" name="confirm" autocomplete="off" pattern="RESET" title="Type RESET in uppercase to confirm." required />
 				{/snippet}
 			</FormField>
 			{#if formErrorBanner(activeForm, 'resetHistory')}
@@ -455,13 +458,13 @@
 			<button class="btn btn-reflow preset-tonal-error justify-self-start" type="submit">Reset reading history</button>
 		</form>
 	</section>
-	<section class="mt-6 rounded-2xl border border-error-500/40 p-6">
-		<h2 class="text-xl font-semibold">Delete account</h2>
+	<section class="mt-6 rounded-2xl border border-error-500/40 p-6" aria-labelledby="account-delete-heading">
+		<h2 id="account-delete-heading" class="text-xl font-semibold">Delete account</h2>
 		<p class="mt-1 text-sm text-surface-700-300">Permanently erase this account, connected SSO identities, active sessions, API tokens, personal profile database, encryption key, and profile backup snapshots. This cannot be undone.</p>
 		<form
 			method="POST"
 			action="?/deleteAccount"
-			use:enhance={enhanceDeleteAccount}
+			use:enhanceValidatedForm={deleteAccountEnhanceOptions}
 			class="mt-5 grid gap-4"
 		>
 			<ProfileField profileId={data.user?.profile_id} />
@@ -469,6 +472,7 @@
 				<FormField
 					id="delete-account-current-password"
 					label="Current password"
+					srLabel="to delete your account"
 					error={fieldError(activeForm, 'deleteAccount', 'current_password')}
 				>
 					{#snippet children(field)}
@@ -481,11 +485,12 @@
 			<FormField
 				id="delete-account-confirm"
 				label="Confirmation"
+				srLabel="to delete your account"
 				hint="Type DELETE in uppercase to confirm."
 				error={fieldError(activeForm, 'deleteAccount', 'confirm')}
 			>
 				{#snippet children(field)}
-					<input {...field} class="input" name="confirm" autocomplete="off" pattern="DELETE" required />
+					<input {...field} class="input" name="confirm" autocomplete="off" pattern="DELETE" title="Type DELETE in uppercase to confirm." required />
 				{/snippet}
 			</FormField>
 			{#if formErrorBanner(activeForm, 'deleteAccount')}

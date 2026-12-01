@@ -1,15 +1,15 @@
 <script lang="ts">
-	import { enhance, type SubmitFunction } from '$app/forms';
 	import type { ActionData, PageData } from './$types';
 	import { ArrowRight, BookOpen, Check, KeyRound, RefreshCw, Sparkles } from '@lucide/svelte';
 	import FormField from '#lib/components/FormField.svelte';
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
 	import {
-		createGuardedFormEnhance,
+		enhanceValidatedForm,
 		fieldError,
 		formErrorBanner,
 		formValue,
 		isCredentialError,
+		type EnhanceValidatedFormOptions,
 		type StructuredFormState
 	} from '#lib/form-errors.js';
 	import bookwardMark from '#lib/assets/bookward-mark.svg';
@@ -28,14 +28,17 @@
 				activeForm.rateLimited
 		)
 	);
-	const trackSubmission: SubmitFunction = createGuardedFormEnhance({
+	const loginEnhanceOptions: EnhanceValidatedFormOptions = {
 		setFormError: (next) => {
 			hookForm = next ? { base: form, state: next } : null;
 		},
-		setPending: (pending) => {
-			submitting = pending;
+		onStart: () => {
+			submitting = true;
+		},
+		onFinish: () => {
+			submitting = false;
 		}
-	});
+	};
 </script>
 
 <svelte:head>
@@ -110,7 +113,7 @@
 					<p id="setup-description" class="mt-3 text-base leading-7 text-surface-700-300">
 						Choose a username and password for the first administrator. Setup closes as soon as this account is created.
 					</p>
-					<form class="mt-8 grid gap-5" method="POST" action="?/setup" use:enhance={trackSubmission} aria-describedby="setup-description">
+					<form class="mt-8 grid gap-5" method="POST" action="?/setup" use:enhanceValidatedForm={loginEnhanceOptions} aria-describedby="setup-description">
 						<FormField
 							id="setup-username"
 							label="Username"
@@ -164,7 +167,7 @@
 					<p class="mt-3 text-base leading-7 text-surface-700-300">Your Bookward profile opens automatically after you sign in.</p>
 					{#if data.notice}<p class="mt-5 rounded-xl border border-surface-300-700/60 p-3 text-sm leading-6 preset-tonal-surface" role="status">{data.notice}</p>{/if}
 					{#if data.error}<InlineAlert message={data.error} class="mt-5 border border-error-500/30 leading-6" />{/if}
-					<form class="mt-8 grid gap-5" method="POST" action="?/login" use:enhance={trackSubmission}>
+					<form class="mt-8 grid gap-5" method="POST" action="?/login" use:enhanceValidatedForm={loginEnhanceOptions}>
 						<input type="hidden" name="next" value={data.next} />
 						{#if loginBanner}
 							{#if loginRateLimited}
@@ -283,11 +286,5 @@
 
 	.login-submit:active {
 		transform: translateY(1px);
-	}
-
-	@media (prefers-reduced-motion: reduce) {
-		.login-submit {
-			transition: none;
-		}
 	}
 </style>
