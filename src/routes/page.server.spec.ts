@@ -382,6 +382,9 @@ describe("page actions", () => {
 
     expect(result).toEqual({
       message: "Marked Read and added to your history with a 5-star rating.",
+      delta: {
+        books: [{ id: 42, status: "read" }],
+      },
     });
     expect(fetchMock).toHaveBeenCalledWith(
       expect.stringContaining("/api/recommendations/42/read"),
@@ -447,7 +450,12 @@ describe("page actions", () => {
           body: revokeBody,
         }),
       } as never),
-    ).resolves.toEqual({ message: "API token revoked." });
+    ).resolves.toEqual({
+      message: "API token revoked.",
+      delta: {
+        apiTokenRevokedId: 4,
+      },
+    });
     expect(fetchMock.mock.calls[0][0]).toBe(
       "http://127.0.0.1:8000/api/settings/api-tokens",
     );
@@ -472,7 +480,12 @@ describe("page actions", () => {
     const result = await actions.decide!({
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
-    expect(result).toEqual({ message: "Saved to your shortlist." });
+    expect(result).toEqual({
+      message: "Saved to your shortlist.",
+      delta: {
+        books: [{ id: 7, status: "saved" }],
+      },
+    });
     expect(fetchMock).toHaveBeenCalledWith(
       "http://127.0.0.1:8000/api/recommendations/7/feedback",
       expect.objectContaining({
@@ -523,6 +536,9 @@ describe("page actions", () => {
       undo_id: 55,
       id: 9,
       undo_label: "setting this book aside",
+      delta: {
+        books: [{ id: 9, status: "maybe_later" }],
+      },
     });
     expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
       action: "maybe_later",
@@ -544,7 +560,12 @@ describe("page actions", () => {
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
 
-    expect(result).toEqual({ message: "Decision undone." });
+    expect(result).toEqual({
+      message: "Decision undone.",
+      delta: {
+        books: [{ id: 9, status: "recommended" }],
+      },
+    });
     expect(fetchMock).toHaveBeenCalledWith(
       "http://127.0.0.1:8000/api/recommendations/9/undo",
       expect.objectContaining({
@@ -574,6 +595,9 @@ describe("page actions", () => {
       undo_id: 61,
       id: 9,
       undo_label: "restoring this book",
+      delta: {
+        books: [{ id: 9, status: "recommended" }],
+      },
     });
     expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
       action: "restore",
@@ -606,7 +630,15 @@ describe("page actions", () => {
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
 
-    expect(result).toEqual({ message: "Decisions undone." });
+    expect(result).toEqual({
+      message: "Decisions undone.",
+      delta: {
+        books: [
+          { id: 7, status: "recommended" },
+          { id: 8, status: "recommended" },
+        ],
+      },
+    });
     expect(fetchMock).toHaveBeenCalledWith(
       "http://127.0.0.1:8000/api/recommendations/bulk-undo",
       expect.objectContaining({
@@ -717,6 +749,23 @@ describe("page actions", () => {
     expect(result).toEqual({
       message:
         "Permanent source added; its first scan is queued (3 books detected).",
+      delta: {
+        sourceUpsert: {
+          id: 12,
+          name: "newsletter.example",
+          label: "newsletter.example",
+          url: "https://feeds.newsletter.example/books.atom",
+          enabled: 1,
+          kind: "web",
+          is_default: 0,
+          is_custom: true,
+          lifecycle: "permanent",
+          filters: { include_genres: [], exclude_genres: [] },
+          last_status: null,
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
     });
     expect(fetchMock).toHaveBeenNthCalledWith(
       1,
@@ -742,6 +791,24 @@ describe("page actions", () => {
         }),
       }),
     );
+  });
+
+  it("looks up the existing feed without requesting a recommendation overview", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json([{ id: 7, kind: "web", url: "https://books.example/list" }]))
+      .mockResolvedValueOnce(Response.json({ count: 3 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.set("id", "7");
+    body.set("intent", "preview");
+    const result = await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(result).toMatchObject({ message: expect.stringContaining("Preview matched 3") });
+    expect(fetchMock.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      "/api/sources",
+      "/api/sources/preview",
+    ]);
   });
 
   it("saves normalized source genre filters after previewing matches", async () => {
@@ -771,6 +838,17 @@ describe("page actions", () => {
     } as never);
     expect(result).toEqual({
       message: "Source filters updated (3 books matched); a fresh scan is queued.",
+      delta: {
+        sourcePatch: {
+          id: 7,
+          filters: {
+            include_genres: ["Science fiction", "fantasy"],
+            exclude_genres: ["romance"],
+          },
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
     });
     expect(fetchMock).toHaveBeenNthCalledWith(
       1,
@@ -861,6 +939,17 @@ describe("page actions", () => {
     expect(saved).toEqual({
       message:
         "Zero-match source filters confirmed and saved; a fresh scan is queued.",
+      delta: {
+        sourcePatch: {
+          id: 7,
+          filters: {
+            include_genres: ["cyberpunk"],
+            exclude_genres: [],
+          },
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
     });
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
@@ -923,6 +1012,15 @@ describe("page actions", () => {
     } as never);
     expect(saveResult).toEqual({
       message: "Source updated (5 books matched); a fresh scan is queued.",
+      delta: {
+        sourcePatch: {
+          id: 7,
+          filters: { include_genres: [], exclude_genres: [] },
+          url: "https://books.example/new-feed",
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
     });
     expect(fetchMock).toHaveBeenNthCalledWith(
       3,
@@ -946,6 +1044,9 @@ describe("page actions", () => {
     } as never);
     expect(permanentResult).toEqual({
       message: "Source changed to a permanent feed; a fresh scan is queued.",
+      delta: {
+        sourcePatch: { id: 7, lifecycle: "permanent" },
+      },
     });
 
     fetchMock
@@ -984,6 +1085,15 @@ describe("page actions", () => {
     } as never);
     expect(disabledSaveResult).toEqual({
       message: "Source updated (4 books matched).",
+      delta: {
+        sourcePatch: {
+          id: 7,
+          filters: { include_genres: [], exclude_genres: [] },
+          url: "https://books.example/disabled-feed",
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
     });
 
     const disabledPermanentForm = new FormData();
@@ -996,6 +1106,9 @@ describe("page actions", () => {
     } as never);
     expect(disabledPermanentResult).toEqual({
       message: "Source changed to a permanent feed.",
+      delta: {
+        sourcePatch: { id: 7, lifecycle: "permanent" },
+      },
     });
   });
 
@@ -1059,6 +1172,9 @@ describe("page actions", () => {
     expect(deferred).toEqual({
       message:
         "Google Books was temporarily unreachable; key saved without live verification. Metadata refresh queued.",
+      delta: {
+        profile: { google_books_api_key_set: true },
+      },
     });
 
     const goodForm = new FormData();
@@ -1071,6 +1187,9 @@ describe("page actions", () => {
     } as never);
     expect(accepted).toEqual({
       message: "Google Books API key verified and saved; metadata refresh queued.",
+      delta: {
+        profile: { google_books_api_key_set: true },
+      },
     });
   });
 
@@ -1089,6 +1208,9 @@ describe("page actions", () => {
     } as never);
     expect(result).toEqual({
       message: "Permanent sources will be scanned daily (UTC).",
+      delta: {
+        profile: { source_sync_interval_hours: 24 },
+      },
     });
     expect(fetchMock).toHaveBeenCalledWith(
       "http://127.0.0.1:8000/api/sources/schedule",
@@ -1114,7 +1236,16 @@ describe("page actions", () => {
     const result = await actions.configureLibrar!({
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
-    expect(result).toEqual({ message: "Librarr connection saved for ebooks." });
+    expect(result).toEqual({
+      message: "Librarr connection saved for ebooks.",
+      delta: {
+        profile: {
+          librarr_url: "http://librarr:5050",
+          librar_url: "http://librarr:5050",
+          librarr_media_type: "ebook",
+        },
+      },
+    });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][0]).toBe("http://127.0.0.1:8000/api/settings");
     expect(fetchMock.mock.calls[0][0]).not.toContain("/api/overview");
@@ -1149,6 +1280,7 @@ describe("page actions", () => {
     const result = await actions.rebuildEmbeddings!({} as never);
     expect(result).toEqual({
       message: "Embeddings rebuilt and recommendations refreshed.",
+      reloadWorkspace: true,
     });
     expect(fetchMock.mock.calls[0][0]).toBe(
       "http://127.0.0.1:8000/api/embeddings/rebuild",
@@ -1243,6 +1375,7 @@ describe("page actions", () => {
 
     expect(result).toEqual({
       message: "Embedding rebuild is still running (job-1234).",
+      reloadWorkspace: true,
     });
     expect(fetchMock).toHaveBeenCalledTimes(21);
   });
@@ -1275,6 +1408,7 @@ describe("page actions", () => {
 
     expect(result).toEqual({
       message: "Sources scanned and recommendations refreshed.",
+      reloadWorkspace: true,
     });
     expect(fetchMock.mock.calls[0][0]).toBe(
       "http://127.0.0.1:8000/api/sync",
@@ -1326,12 +1460,14 @@ describe("page actions", () => {
     await vi.advanceTimersByTimeAsync(500);
     await expect(singlePromise).resolves.toEqual({
       message: "Sources refreshed with 1 source needing attention.",
+      reloadWorkspace: true,
     });
 
     const multiPromise = actions.runSync!({} as never);
     await vi.advanceTimersByTimeAsync(500);
     await expect(multiPromise).resolves.toEqual({
       message: "Sources refreshed with 2 sources needing attention.",
+      reloadWorkspace: true,
     });
   });
 
@@ -1361,6 +1497,7 @@ describe("page actions", () => {
     await vi.advanceTimersByTimeAsync(500);
     await expect(pending).resolves.toEqual({
       message: "Sources scanned and recommendations refreshed.",
+      reloadWorkspace: true,
     });
   });
 
@@ -1449,6 +1586,7 @@ describe("page actions", () => {
 
     expect(result).toEqual({
       message: "Refresh is still running (sync-123).",
+      reloadWorkspace: true,
     });
     expect(fetchMock).toHaveBeenCalledTimes(21);
   });
@@ -1579,7 +1717,15 @@ describe("page actions", () => {
     const result = await actions.shortlistBulk!({
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
-    expect(result).toEqual({ message: "2 books added to your shortlist." });
+    expect(result).toEqual({
+      message: "2 books added to your shortlist.",
+      delta: {
+        books: [
+          { id: 7, status: "saved" },
+          { id: 8, status: "saved" },
+        ],
+      },
+    });
     expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
       ids: [7, 8],
       action: "save",
@@ -1668,7 +1814,25 @@ describe("page actions", () => {
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
 
-    expect(result).toEqual({ message: "Source updated." });
+    expect(result).toEqual({
+      message: "Source updated.",
+      delta: {
+        sourceUpsert: {
+          id: 14,
+          name: "Sci-Fi Shelf",
+          label: "Sci-Fi Shelf",
+          url: "https://books.example/feed.xml",
+          enabled: 1,
+          kind: "web",
+          is_default: 0,
+          is_custom: true,
+          lifecycle: "permanent",
+          filters: { include_genres: ["Sci-Fi"], exclude_genres: [] },
+          last_status: "ok:4",
+          last_scanned_at: "2026-10-01T00:00:00Z",
+        },
+      },
+    });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock.mock.calls[0][0]).toBe("http://127.0.0.1:8000/api/sources");
     expect(fetchMock.mock.calls[1][0]).toBe("http://127.0.0.1:8000/api/sources/14");
@@ -1729,6 +1893,23 @@ describe("page actions", () => {
     expect(result).toEqual({
       message:
         "Source updated; a fresh scan is queued (3 books detected). Earlier books stay attributed to this source.",
+      delta: {
+        sourceUpsert: {
+          id: 14,
+          name: "Moved Fantasy Feed",
+          label: "Moved Fantasy Feed",
+          url: "https://books.example/new.xml",
+          enabled: 1,
+          kind: "web",
+          is_default: 0,
+          is_custom: true,
+          lifecycle: "permanent",
+          filters: { include_genres: ["Fantasy"], exclude_genres: ["Horror"] },
+          last_status: "error:404",
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
     });
     expect(fetchMock.mock.calls[1][0]).toBe(
       "http://127.0.0.1:8000/api/sources/preview",
@@ -1827,6 +2008,23 @@ describe("page actions", () => {
     expect(updated).toEqual({
       message:
         "Source updated; a fresh scan is queued (4 books detected). Earlier books stay attributed to this source.",
+      delta: {
+        sourceUpsert: {
+          id: 14,
+          name: "Book Dispatches",
+          label: "Book Dispatches",
+          url: "https://feeds.bookdispatches.example/books.atom",
+          enabled: 1,
+          kind: "web",
+          is_default: 0,
+          is_custom: true,
+          lifecycle: "permanent",
+          filters: { include_genres: [], exclude_genres: [] },
+          last_status: "ok:2",
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
     });
     expect(fetchMock.mock.calls[2][0]).toBe("http://127.0.0.1:8000/api/sources/14");
     expect(
@@ -1999,7 +2197,17 @@ describe("page actions", () => {
           body: toOneTime,
         }),
       } as never),
-    ).resolves.toEqual({ message: "Source changed to a one-time import." });
+    ).resolves.toEqual({
+      message: "Source changed to a one-time import.",
+      delta: {
+        sourcePatch: {
+          id: 14,
+          lifecycle: "one_time",
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
+    });
 
     const toPermanent = new FormData();
     toPermanent.set("id", "14");
@@ -2011,7 +2219,15 @@ describe("page actions", () => {
           body: toPermanent,
         }),
       } as never),
-    ).resolves.toEqual({ message: "Source restored to a permanent feed." });
+    ).resolves.toEqual({
+      message: "Source restored to a permanent feed.",
+      delta: {
+        sourcePatch: {
+          id: 14,
+          lifecycle: "permanent",
+        },
+      },
+    });
 
     const refresh = new FormData();
     refresh.set("id", "14");
@@ -2022,7 +2238,12 @@ describe("page actions", () => {
           body: refresh,
         }),
       } as never),
-    ).resolves.toEqual({ message: "Source refresh queued." });
+    ).resolves.toEqual({
+      message: "Source refresh queued.",
+      delta: {
+        sourcePatch: { id: 14 },
+      },
+    });
 
     expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
       lifecycle: "one_time",
@@ -2279,6 +2500,15 @@ describe("page actions", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
+    const discover = await load({
+      url: new URL("http://afterword.test/"),
+      locals: { user: null },
+    } as never);
+    expect(discover?.backupStatus).toBeNull();
+    expect(discover?.catalogQuality).toBeNull();
+    expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/api/candidates/quality"))).toBe(false);
+    expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/api/backups"))).toBe(false);
+
     const loaded = (await load({
       url: new URL("http://afterword.test/?view=settings"),
       locals: { user: null },
@@ -2297,6 +2527,12 @@ describe("page actions", () => {
     const compactResult = await actions.compactStorage!({} as never);
     expect(compactResult).toEqual({
       message: "Storage compacted; reclaimed 2.0 MB. Live database: 10.0 MB.",
+      delta: {
+        backupStatus: {
+          live_size_bytes: 10 * 1024 * 1024,
+          reclaimable_bytes: 0,
+        },
+      },
     });
     expect(fetchMock).toHaveBeenCalledWith(
       "http://127.0.0.1:8000/api/backups/compact",
@@ -2306,6 +2542,12 @@ describe("page actions", () => {
     const alreadyCompact = await actions.compactStorage!({} as never);
     expect(alreadyCompact).toEqual({
       message: "Database already compact. Live database: 10.0 MB.",
+      delta: {
+        backupStatus: {
+          live_size_bytes: 10 * 1024 * 1024,
+          reclaimable_bytes: 0,
+        },
+      },
     });
 
     const pauseForm = new FormData();
@@ -2313,7 +2555,10 @@ describe("page actions", () => {
     const paused = await actions.setStorageRetention!({
       request: new Request("http://afterword.test", { method: "POST", body: pauseForm }),
     } as never);
-    expect(paused).toEqual({ message: "Automatic storage retention paused." });
+    expect(paused).toEqual({
+      message: "Automatic storage retention paused.",
+      delta: { backupStatus },
+    });
     expect(fetchMock).toHaveBeenCalledWith(
       "http://127.0.0.1:8000/api/backups/retention",
       expect.objectContaining({
@@ -2327,14 +2572,20 @@ describe("page actions", () => {
     const resumed = await actions.setStorageRetention!({
       request: new Request("http://afterword.test", { method: "POST", body: resumeForm }),
     } as never);
-    expect(resumed).toEqual({ message: "Automatic storage retention enabled." });
+    expect(resumed).toEqual({
+      message: "Automatic storage retention enabled.",
+      delta: { backupStatus },
+    });
 
     const rotationForm = new FormData();
     rotationForm.set("enabled", "1");
     const rotationEnabled = await actions.setEvidenceRotation!({
       request: new Request("http://afterword.test", { method: "POST", body: rotationForm }),
     } as never);
-    expect(rotationEnabled).toEqual({ message: "Replay evidence rotation enabled." });
+    expect(rotationEnabled).toEqual({
+      message: "Replay evidence rotation enabled.",
+      delta: { backupStatus },
+    });
     expect(fetchMock).toHaveBeenCalledWith(
       "http://127.0.0.1:8000/api/backups/evidence-rotation",
       expect.objectContaining({
@@ -2365,6 +2616,9 @@ describe("page actions", () => {
       undo_id: 77,
       id: 12,
       undo_label: "restoring this book",
+      delta: {
+        books: [{ id: 12, status: "recommended" }],
+      },
     });
     expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
       action: "restore",
@@ -2387,7 +2641,12 @@ describe("page actions", () => {
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
 
-    expect(result).toEqual({ message: "Book added to the Librarr wishlist." });
+    expect(result).toEqual({
+      message: "Book added to the Librarr wishlist.",
+      delta: {
+        books: [{ id: 12, status: "imported" }],
+      },
+    });
     expect(fetchMock).toHaveBeenCalledWith(
       "http://127.0.0.1:8000/api/recommendations/12/import",
       expect.objectContaining({
@@ -2428,6 +2687,12 @@ describe("page actions", () => {
         { id: 8, decision_id: 22 },
       ],
       undo_label: "shortlisting 2 books",
+      delta: {
+        books: [
+          { id: 7, status: "saved" },
+          { id: 8, status: "saved" },
+        ],
+      },
     });
     expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
       ids: [7, 8],
@@ -2486,6 +2751,18 @@ describe("page actions", () => {
 
     expect(result).toEqual({
       message: "Added past read to your reading history with a 4-star rating.",
+      delta: {
+        books: [{ id: 42, status: "read" }],
+        read: {
+          id: 12,
+          candidate_id: 42,
+          title: "",
+          author: "",
+          rating: 4,
+          read_at: null,
+          already_present: false,
+        },
+      },
     });
     expect(fetchMock).toHaveBeenCalledWith(
       "http://127.0.0.1:8000/api/recommendations/42/read",
@@ -2633,6 +2910,17 @@ describe("page actions", () => {
     await vi.advanceTimersByTimeAsync(2 * 250);
     await expect(fullPending).resolves.toEqual({
       message: "Full catalog audit queued in bounded 50-book batches (120 books remaining).",
+      reloadWorkspace: false,
+      delta: {
+        catalogAuditPatch: {
+          status: "queued",
+          active: true,
+          mode: "full",
+          remaining: 120,
+          job_id: "12345678-audit",
+          last_error: null,
+        },
+      },
     });
     expect(fetchMock.mock.calls[0][0]).toBe(
       "http://127.0.0.1:8000/api/candidates/audit",
@@ -2646,6 +2934,18 @@ describe("page actions", () => {
     await expect(retryPending).resolves.toEqual({
       message:
         "Catalog audit retry batch finished; 20 books remaining in the background.",
+      reloadWorkspace: false,
+      delta: {
+        catalogAuditPatch: {
+          status: "queued",
+          active: true,
+          mode: "full",
+          remaining: 20,
+          job_id: "87654321-retry",
+          last_error: null,
+          can_retry: false,
+        },
+      },
     });
     expect(JSON.parse(String((fetchMock.mock.calls[3][1] as RequestInit).body))).toEqual({
       retry: true,
@@ -2768,6 +3068,7 @@ describe("page actions", () => {
     } as never);
     expect(result).toEqual({
       message: "Imported 3 books from The StoryGraph.",
+      reloadWorkspace: true,
     });
     expect(fetchMock.mock.calls[0][0]).toBe(
       "http://127.0.0.1:8000/api/import/csv",
@@ -2812,6 +3113,7 @@ describe("page actions", () => {
       } as never),
     ).resolves.toEqual({
       message: "Imported 1 book from Goodreads.",
+      reloadWorkspace: true,
     });
 
     const invalidBody = new FormData();
@@ -2955,7 +3257,10 @@ describe("page actions", () => {
       actions.importGoodreadsCsv!({
         request: new Request("http://afterword.test", { method: "POST", body: validForm }),
       } as never),
-    ).resolves.toEqual({ message: "Imported 3 books from Goodreads." });
+    ).resolves.toEqual({
+      message: "Imported 3 books from Goodreads.",
+      reloadWorkspace: true,
+    });
   });
 
   it("forwards missing initial Librarr API key validation from the engine without pre-fetching overview", async () => {
@@ -3001,7 +3306,17 @@ describe("page actions", () => {
     const result = await actions.configureEmbeddings!({
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
-    expect(result).toEqual({ message: "Embedding provider saved and checked." });
+    expect(result).toEqual({
+      message: "Embedding provider saved and checked.",
+      delta: {
+        profile: {
+          embedding_backend: "ollama",
+          embedding_model: "qwen3-embedding:0.6b",
+          embedding_url: "http://ollama:11434",
+          embedding_api_key_set: true,
+        },
+      },
+    });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][0]).toBe("http://127.0.0.1:8000/api/settings");
     expect(fetchMock.mock.calls[0][0]).not.toContain("/api/overview");
@@ -3033,7 +3348,21 @@ describe("page actions", () => {
     const toggled = await actions.toggleDefault!({
       request: new Request("http://afterword.test", { method: "POST" }),
     } as never);
-    expect(toggled).toEqual({ message: "Upcoming-book source updated." });
+    expect(toggled).toEqual({
+      message: "Upcoming-book source updated.",
+      reloadWorkspace: false,
+      delta: {
+        profile: { default_source_enabled: 0 },
+        sourceToggle: {
+          id: 1,
+          enabled: 0,
+          isDefault: true,
+          demotedCandidates: 0,
+          affectedRecommended: 0,
+          purgedDemo: 0,
+        },
+      },
+    });
 
     const missing = (await actions.toggleDefault!({
       request: new Request("http://afterword.test", { method: "POST" }),
@@ -3050,5 +3379,411 @@ describe("page actions", () => {
     expect(fetchMock.mock.calls[1][0]).toBe(
       "http://127.0.0.1:8000/api/sources/default/toggle",
     );
+  });
+
+  it("validates OPML file presence and 2 MB size cap before calling the engine", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    for (const badFile of [null, "", new File([], "empty.opml")]) {
+      const body = new FormData();
+      if (badFile !== null) body.set("file", badFile);
+      const result = await actions.importOpml!({
+        request: new Request("http://afterword.test", { method: "POST", body }),
+      } as never);
+      expect(result).toMatchObject({
+        status: 400,
+        data: { message: "Choose an OPML or XML subscription file.", error: true },
+      });
+    }
+
+    const oversized = new FormData();
+    oversized.set(
+      "file",
+      new File([new Uint8Array(2_000_001)], "huge.opml", {
+        type: "text/x-opml",
+      }),
+    );
+    const tooLarge = await actions.importOpml!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: oversized,
+      }),
+    } as never);
+    expect(tooLarge).toMatchObject({
+      status: 413,
+      data: {
+        message:
+          "OPML files must be 2 MB or smaller (up to 250 feeds). Choose a smaller OPML file and try again.",
+        error: true,
+      },
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("forwards OPML uploads with lifecycle and normalized genre filters and formats batch summaries", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 2,
+            duplicates: 1,
+            skipped: 1,
+            skip_reasons: [
+              {
+                url: "http://insecure.example/feed.xml",
+                reason: "Only public HTTPS feed URLs are allowed.",
+              },
+            ],
+            job_id: "job-opml-1",
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 0,
+            duplicates: 2,
+            skipped: 0,
+            skip_reasons: [],
+            job_id: null,
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const xml = '<opml version="2.0"><body><outline xmlUrl="https://books.example/feed.xml"/></body></opml>';
+    const body = new FormData();
+    body.set("file", new File([xml], "feeds.opml", { type: "application/xml" }));
+    body.set("lifecycle", "one_time");
+    body.set("includeGenres", " Science Fiction, fantasy, science fiction ");
+    body.set("excludeGenres", " romance ");
+
+    const imported = await actions.importOpml!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(imported).toEqual({
+      message:
+        "Added 2 one-time imports (1 duplicate, 1 skipped); background scan queued.",
+      reloadWorkspace: true,
+      opmlImport: {
+        imported: 2,
+        duplicates: 1,
+        skipped: 1,
+        skipReasons: [
+          {
+            url: "http://insecure.example/feed.xml",
+            reason: "Only public HTTPS feed URLs are allowed.",
+          },
+        ],
+      },
+    });
+
+    const [target, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(target).toBe("http://127.0.0.1:8000/api/sources/opml");
+    expect(init.method).toBe("POST");
+    const forwardedForm = init.body as FormData;
+    expect(forwardedForm.get("lifecycle")).toBe("one_time");
+    expect(JSON.parse(String(forwardedForm.get("filters")))).toEqual({
+      include_genres: ["Science Fiction", "fantasy"],
+      exclude_genres: ["romance"],
+    });
+    const uploadedFile = forwardedForm.get("file") as File;
+    expect(uploadedFile.name).toBe("feeds.opml");
+
+    const reupload = await actions.importOpml!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(reupload).toEqual({
+      message: "No new sources added (2 duplicates).",
+      opmlImport: {
+        imported: 0,
+        duplicates: 2,
+        skipped: 0,
+        skipReasons: [],
+      },
+    });
+  });
+
+  it("fetches /api/sources instead of /api/overview when configureSourceFilters omits url", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            {
+              id: 3,
+              name: "Science Fiction Association",
+              url: "https://sfwa.example/awards",
+              enabled: 1,
+              kind: "association",
+              is_default: 0,
+              lifecycle: "permanent",
+              filters: { include_genres: [], exclude_genres: [] },
+              last_status: "ok:18",
+              last_scanned_at: "2026-10-01T00:00:00Z",
+            },
+          ]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 3,
+            job_id: "job-filter-3",
+            source: {
+              id: 3,
+              name: "Science Fiction Association",
+              url: "https://sfwa.example/awards",
+              enabled: 1,
+              kind: "association",
+              is_default: 0,
+              lifecycle: "permanent",
+              filters: { include_genres: ["Sci-Fi"], exclude_genres: ["Horror"] },
+              last_status: "ok:18",
+              last_scanned_at: null,
+              last_attempted_at: null,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const body = new FormData();
+    body.set("id", "3");
+    body.set("includeGenres", "Sci-Fi");
+    body.set("excludeGenres", "Horror");
+    const result = await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+
+    expect(result).toEqual({
+      message: "Source filters updated; a fresh scan is queued.",
+      delta: {
+        sourceUpsert: {
+          id: 3,
+          name: "Science Fiction Association",
+          label: "Science Fiction Association",
+          url: "https://sfwa.example/awards",
+          enabled: 1,
+          kind: "association",
+          is_default: 0,
+          is_custom: false,
+          lifecycle: "permanent",
+          filters: { include_genres: ["Sci-Fi"], exclude_genres: ["Horror"] },
+          last_status: "ok:18",
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][0]).toBe("http://127.0.0.1:8000/api/sources");
+    expect(fetchMock.mock.calls[1][0]).toBe("http://127.0.0.1:8000/api/sources/3");
+    for (const [calledUrl] of fetchMock.mock.calls) {
+      expect(String(calledUrl)).not.toContain("/api/overview");
+    }
+  });
+
+  it("signals reloadWorkspace only when disabling a candidate-owning source or completing an audit", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              id: 9,
+              enabled: 0,
+              demoted_candidates: 4,
+              affected_recommended: 6,
+              purged_demo: 0,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              id: 9,
+              enabled: 1,
+              demoted_candidates: 0,
+              affected_recommended: 6,
+              purged_demo: 0,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({ job_id: "audit-done", mode: "incremental", remaining: 5 }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              status: "complete",
+              error: null,
+              result: JSON.stringify({
+                remaining: 0,
+                quality_summary: {
+                  statuses: [{ quality_status: "accepted", count: 50 }],
+                  identifiers: { total: 50, with_isbn13: 45, with_catalog_match: 48 },
+                  flags: {},
+                  version: "v4",
+                  audit: { status: "complete", active: false, mode: "incremental", remaining: 0, progress: 1 },
+                },
+              }),
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      vi.stubGlobal("fetch", fetchMock);
+
+      const toggleForm = new FormData();
+      toggleForm.set("id", "9");
+      const disabledOwning = await actions.toggleSource!({
+        request: new Request("http://afterword.test", { method: "POST", body: toggleForm }),
+      } as never);
+      expect(disabledOwning).toMatchObject({
+        message: "Source preference updated.",
+        reloadWorkspace: true,
+        delta: {
+          sourcePatch: { id: 9, enabled: 0 },
+          sourceToggle: {
+            id: 9,
+            enabled: 0,
+            isDefault: false,
+            demotedCandidates: 4,
+            affectedRecommended: 6,
+            purgedDemo: 0,
+          },
+        },
+      });
+
+      const reenabled = await actions.toggleSource!({
+        request: new Request("http://afterword.test", { method: "POST", body: toggleForm }),
+      } as never);
+      expect(reenabled).toMatchObject({
+        message: "Source preference updated.",
+        reloadWorkspace: false,
+        delta: {
+          sourcePatch: { id: 9, enabled: 1 },
+        },
+      });
+
+      const auditForm = new FormData();
+      auditForm.set("mode", "incremental");
+      const auditPromise = actions.auditCatalog!({
+        request: new Request("http://afterword.test", { method: "POST", body: auditForm }),
+      } as never);
+      await vi.advanceTimersByTimeAsync(250);
+      const completedAudit = await auditPromise;
+      expect(completedAudit).toMatchObject({
+        message: "Incremental catalog audit complete and recommendations queued for refresh.",
+        reloadWorkspace: true,
+        delta: {
+          catalogQuality: {
+            audit: { status: "complete", active: false, remaining: 0, progress: 1 },
+          },
+        },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("includes non-secret API token metadata in createApiToken and revokeApiToken deltas", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 11,
+            name: "Kobo Sync",
+            token_prefix: "bkw_live_abc",
+            created_at: "2026-11-28T10:00:00Z",
+            last_used_at: null,
+            revoked_at: null,
+            token: "bkw_live_abcdef1234567890",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            revoked: true,
+            id: 11,
+            tokens: [
+              {
+                id: 11,
+                name: "Kobo Sync",
+                token_prefix: "bkw_live_abc",
+                created_at: "2026-11-28T10:00:00Z",
+                last_used_at: null,
+                revoked_at: "2026-11-28T10:05:00Z",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const createBody = new FormData();
+    createBody.set("name", "Kobo Sync");
+    const created = (await actions.createApiToken!({
+      request: new Request("http://afterword.test", { method: "POST", body: createBody }),
+    } as never)) as {
+      token: string;
+      delta: { apiTokenAdded: Record<string, unknown> };
+    };
+    expect(created.token).toBe("bkw_live_abcdef1234567890");
+    expect(created.delta.apiTokenAdded).toEqual({
+      id: 11,
+      name: "Kobo Sync",
+      token_prefix: "bkw_live_abc",
+      created_at: "2026-11-28T10:00:00Z",
+      last_used_at: null,
+      revoked_at: null,
+    });
+    expect(JSON.stringify(created.delta)).not.toContain("bkw_live_abcdef1234567890");
+
+    const revokeBody = new FormData();
+    revokeBody.set("id", "11");
+    const revoked = await actions.revokeApiToken!({
+      request: new Request("http://afterword.test", { method: "POST", body: revokeBody }),
+    } as never);
+    expect(revoked).toEqual({
+      message: "API token revoked.",
+      delta: {
+        apiTokenRevokedId: 11,
+        profile: {
+          api_tokens: [
+            {
+              id: 11,
+              name: "Kobo Sync",
+              token_prefix: "bkw_live_abc",
+              created_at: "2026-11-28T10:00:00Z",
+              last_used_at: null,
+              revoked_at: "2026-11-28T10:05:00Z",
+            },
+          ],
+        },
+      },
+    });
   });
 });
