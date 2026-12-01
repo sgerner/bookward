@@ -2,6 +2,7 @@
 	import { enhance, type SubmitFunction } from '$app/forms';
 	import { tick } from 'svelte';
 	import FormField from '#lib/components/FormField.svelte';
+	import InlineAlert from '#lib/components/InlineAlert.svelte';
 	import ProfileField from '#lib/components/ProfileField.svelte';
 	import {
 		fieldError,
@@ -12,7 +13,24 @@
 	} from '#lib/form-errors.js';
 	import type { ActionData, PageData } from './$types';
 
-	let { data, form }: { data: PageData; form: ActionData } = $props();
+	type AccountPageData = Omit<PageData, 'sessions'> & { sessions?: PageData['sessions'] };
+	let { data, form }: { data: AccountPageData; form: ActionData } = $props();
+	const sessionTime = new Intl.DateTimeFormat('en', {
+		dateStyle: 'medium',
+		timeStyle: 'short',
+		timeZone: 'UTC'
+	});
+	const formatSessionTimestamp = (value: string) => {
+		const parsed = new Date(value);
+		if (Number.isNaN(parsed.getTime())) return value;
+		return `${sessionTime.format(parsed)} UTC`;
+	};
+	const sessionAuthMethodLabel = (method: string) =>
+		method === 'oidc' ? 'Single sign-on' : 'Password';
+	const activeSessions = $derived(data.sessions ?? []);
+	const otherSessionsCount = $derived(
+		activeSessions.filter((session) => !session.is_current).length
+	);
 	const isFormRateLimited = (formId: string) =>
 		Boolean(form && form.formId === formId && 'rateLimited' in form && form.rateLimited);
 	const changePasswordRateLimited = $derived(isFormRateLimited('changePassword'));
@@ -30,6 +48,97 @@
 	const localLoginReady = $derived(Boolean(data.methods.password_enabled && hasLocalUsername));
 	const enrollmentVerified = $derived(Boolean(data.enrollmentVerified ?? data.methods.enrollment_verified));
 	const canUnlinkSso = $derived(localLoginReady || data.methods.oidc_identities.length > 1);
+
+	function resolveLinkAlert(
+		reason: PageData['linkError'] | boolean | undefined
+	): { message: string; tone: 'error' | 'warning' } | null {
+		if (!reason) return null;
+		switch (reason) {
+			case 'conflict':
+				return {
+					tone: 'error',
+					message:
+						'This single sign-on identity is already linked to another Bookward account. Sign in with a different provider account.'
+				};
+			case 'expired':
+				return {
+					tone: 'error',
+					message:
+						'The single sign-on link attempt expired or could not be verified. Select Link SSO identity to try again.'
+				};
+			case 'rate_limited':
+				return {
+					tone: 'warning',
+					message:
+						'Too many single sign-on attempts are in progress. Wait a moment before linking again.'
+				};
+			case 'unavailable':
+				return {
+					tone: 'error',
+					message:
+						'Single sign-on is temporarily unavailable because the provider could not be reached or returned an invalid response. Try linking again shortly.'
+				};
+			default:
+				return {
+					tone: 'error',
+					message:
+						'Single sign-on could not verify that identity for linking. Try again from this page.'
+				};
+		}
+	}
+
+	function resolveEnrollAlert(
+		reason: PageData['enrollError'] | boolean | undefined
+	): { message: string; tone: 'error' | 'warning' } | null {
+		if (!reason) return null;
+		switch (reason) {
+			case 'mismatch':
+				return {
+					tone: 'error',
+					message:
+						'That single sign-on identity is not linked to this account. Confirm using an SSO identity already connected below.'
+				};
+			case 'no_identity':
+				return {
+					tone: 'error',
+					message:
+						'Link a single sign-on identity to this account before confirming enrollment with SSO.'
+				};
+			case 'stale_auth':
+				return {
+					tone: 'error',
+					message:
+						'The SSO provider did not confirm a fresh sign-in (missing or older authentication time). Sign in again at your provider when prompted.'
+				};
+			case 'expired':
+				return {
+					tone: 'error',
+					message:
+						'The single sign-on confirmation expired or could not be verified. Select Confirm with SSO to try again.'
+				};
+			case 'rate_limited':
+				return {
+					tone: 'warning',
+					message:
+						'Too many single sign-on attempts are in progress. Wait a moment before confirming again.'
+				};
+			case 'unavailable':
+				return {
+					tone: 'error',
+					message:
+						'Single sign-on confirmation is temporarily unavailable because the provider could not be reached or returned an invalid response. Try again shortly.'
+				};
+			default:
+				return {
+					tone: 'error',
+					message:
+						'Single sign-on could not be confirmed. Complete a fresh sign-in with your connected SSO account and try again.'
+				};
+		}
+	}
+
+	const linkAlert = $derived(resolveLinkAlert(data.linkError));
+	const enrollAlert = $derived(resolveEnrollAlert(data.enrollError));
 
 	const enhanceForm: SubmitFunction = ({ formElement }) => {
 		return async ({ result, update }) => {
@@ -49,6 +158,9 @@
 				} catch {
 					/* Server session is already cleared. */
 				}
+				if (typeof window !== 'undefined') {
+					window.dispatchEvent(new CustomEvent('bookward:logout'));
+				}
 			}
 			await update({ reset: result.type === 'success' });
 			if (result.type === 'failure') {
@@ -66,17 +178,17 @@
 	<a href="/" class="inline-flex min-h-11 items-center text-primary-600-400">← Bookward</a>
 	<h1 class="mt-6 text-3xl font-semibold">Account</h1>
 	<p class="mt-2 text-surface-700-300">Signed in as <strong>{activeDisplayName}</strong>. Your recommendations and reading lists are private to this profile.</p>
-	{#if data.forcePasswordChange}<p class="mt-5 rounded-xl p-4 preset-tonal-warning" role="alert">Set a personal password before continuing. Your administrator supplied a temporary password for this first sign-in.</p>{/if}
+	{#if data.forcePasswordChange}<InlineAlert tone="warning" class="mt-5" message="Set a personal password before continuing. Your administrator supplied a temporary password for this first sign-in." />{/if}
 	{#if data.reauthenticationRequired}
-		<p class="mt-5 rounded-xl p-4 preset-tonal-warning" role="alert">For security, sign out and sign back in before linking single sign-on.</p>
-	{:else if data.linkError}
-		<p class="mt-5 rounded-xl p-4 preset-tonal-error" role="alert">The identity could not be linked. Check that the provider identity is not already linked to another account, then try again.</p>
-	{:else if data.enrollError}
-		<p class="mt-5 rounded-xl p-4 preset-tonal-error" role="alert">Single sign-on could not be confirmed. Sign in with an identity already linked to this profile, then try again.</p>
+		<InlineAlert tone="warning" class="mt-5" message="For security, sign out and sign back in before linking single sign-on." />
+	{:else if linkAlert}
+		<InlineAlert tone={linkAlert.tone} class="mt-5" message={linkAlert.message} />
+	{:else if enrollAlert}
+		<InlineAlert tone={enrollAlert.tone} class="mt-5" message={enrollAlert.message} />
 	{:else if data.identityLinked}
-		<p class="mt-5 rounded-xl p-4 preset-tonal-success" role="status">Single sign-on is linked to this profile.</p>
+		<p class="mt-5 rounded-xl p-4 text-sm preset-tonal-success" role="status">Single sign-on is linked to this profile.</p>
 	{:else if data.enrollConfirmed && !localLoginReady}
-		<p class="mt-5 rounded-xl p-4 preset-tonal-success" role="status">Single sign-on confirmed. Choose your local credentials within 10 minutes.</p>
+		<p class="mt-5 rounded-xl p-4 text-sm preset-tonal-success" role="status">Single sign-on confirmed. Choose your local credentials within 10 minutes.</p>
 	{/if}
 	<section class="mt-8 rounded-2xl border border-surface-300-700 p-6">
 		<h2 class="text-xl font-semibold">Password</h2>
@@ -216,8 +328,88 @@
 		{/if}
 	</section>
 	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6">
+		<h2 class="text-xl font-semibold">Active sessions</h2>
+		<p class="mt-1 text-sm text-surface-700-300">Review browsers and devices currently signed in to this profile, and sign out sessions you no longer use.</p>
+		{#if formSuccessBanner(form, 'revokeSession')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'revokeSession')}</p>
+		{/if}
+		{#if formSuccessBanner(form, 'revokeOtherSessions')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'revokeOtherSessions')}</p>
+		{/if}
+		{#if formErrorBanner(form, 'revokeSession')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'revokeSession')}</p>
+		{/if}
+		{#if formErrorBanner(form, 'revokeOtherSessions')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'revokeOtherSessions')}</p>
+		{/if}
+		{#if activeSessions.length}
+			<div class="mt-4 grid gap-3">
+				{#each activeSessions as session (session.session_id)}
+					<div class="flex flex-wrap items-start justify-between gap-3 rounded-xl bg-surface-100-800 p-3">
+						<div class="grid min-w-0 gap-1">
+							<div class="flex flex-wrap items-center gap-2">
+								<p class="text-reflow font-medium">{session.client_label}</p>
+								{#if session.is_current}
+									<span class="badge text-reflow preset-tonal-primary">Current session</span>
+								{/if}
+							</div>
+							<p class="text-reflow text-sm text-surface-700-300">
+								{sessionAuthMethodLabel(session.auth_method)}{#if session.ip_prefix}{' '}<span aria-hidden="true">·</span> Network <code class="url-reflow font-mono text-xs">{session.ip_prefix}</code>{/if}
+							</p>
+							<p class="text-reflow text-xs text-surface-700-300">
+								Signed in {formatSessionTimestamp(session.created_at)} <span aria-hidden="true">·</span> Last active {formatSessionTimestamp(session.last_seen_at)}
+							</p>
+						</div>
+						{#if !session.is_current}
+							<details class="min-w-0 max-w-full">
+								<summary
+									class="btn btn-sm btn-reflow cursor-pointer preset-tonal-error"
+									aria-label={`Revoke ${session.client_label} session`}
+								>Revoke</summary>
+								<form
+									method="POST"
+									action="?/revokeSession"
+									use:enhance={enhanceForm}
+									class="mt-2 grid min-w-0 max-w-xs justify-items-start gap-2"
+								>
+									<ProfileField profileId={data.user?.profile_id} />
+									<input type="hidden" name="session_id" value={session.session_id} />
+									<p class="text-reflow text-xs text-surface-700-300">This browser or device will need to sign in again.</p>
+									<button
+										class="btn btn-sm btn-reflow preset-filled-error-500"
+										type="submit"
+										aria-label={`Confirm revoke: ${session.client_label}`}
+									>Confirm revoke</button>
+								</form>
+							</details>
+						{/if}
+					</div>
+				{/each}
+			</div>
+		{:else}
+			<p class="mt-4 text-sm text-surface-700-300">No active sessions found for this profile.</p>
+		{/if}
+		{#if otherSessionsCount > 0}
+			<details class="mt-5 min-w-0 max-w-full">
+				<summary class="btn btn-reflow cursor-pointer preset-tonal-error">Sign out other sessions</summary>
+				<form
+					method="POST"
+					action="?/revokeOtherSessions"
+					use:enhance={enhanceForm}
+					class="mt-3 grid min-w-0 max-w-md justify-items-start gap-2"
+				>
+					<ProfileField profileId={data.user?.profile_id} />
+					<p class="text-reflow text-xs text-surface-700-300">
+						Sign out {otherSessionsCount === 1 ? '1 other active session' : `all ${otherSessionsCount} other active sessions`} while keeping this browser signed in.
+					</p>
+					<button class="btn btn-sm btn-reflow preset-filled-error-500" type="submit">Confirm sign out other sessions</button>
+				</form>
+			</details>
+		{/if}
+	</section>
+	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6">
 		<h2 class="text-xl font-semibold">Reset reading history</h2>
-		<p class="mt-1 text-sm text-surface-700-300">Clear your read books, imported shelf history, derived candidate scores, and recommendation decision evidence while keeping your login account, configured sources, and profile backup snapshots.</p>
+		<p class="mt-1 text-sm text-surface-700-300">Clear your read books, imported shelf history, curation feedback, derived candidate scores, and recommendation decision evidence, disconnect automatic Goodreads RSS polling, and queue fresh recommendations while keeping your Shortlist, login account, configured sources, and profile backup snapshots.</p>
 		{#if formSuccessBanner(form, 'resetHistory')}
 			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'resetHistory')}</p>
 		{/if}

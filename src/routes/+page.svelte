@@ -204,10 +204,21 @@
     commit?: () => void;
     rollback?: () => void;
   };
-  type OptimisticFactory = (formData: FormData) => OptimisticChange | void;
+  type OptimisticContext = {
+    action: URL;
+    submitter: HTMLElement | null;
+  };
+  type OptimisticFactory = (
+    formData: FormData,
+    context?: OptimisticContext,
+  ) => OptimisticChange | void;
 
   let { data, form } = $props();
   type PageBook = (typeof data.books)[number];
+  const restoreFenced = $derived(Boolean(data.restoreFenced));
+  const restoreFenceDetail = $derived(
+    typeof data.restoreFenceDetail === "string" ? data.restoreFenceDetail : "",
+  );
   type PageSource = (typeof data.sources)[number];
   type PageHistoryItem = (typeof data.history)[number];
   type PageProfile = typeof data.profile;
@@ -254,7 +265,11 @@
       data.digestReview.requested,
     ),
   );
-  let activeView = $state<View>(initialUrlState.view);
+  let activeView = $state<View>(
+    untrack(() => (data.restoreFenced ? "settings" : initialUrlState.view)),
+  );
+  let backupRecoverySection = $state<HTMLElement | null>(null);
+  let wasRestoreFenced = untrack(() => Boolean(data.restoreFenced));
   let markReadBook = $state<PageBook | null>(null);
   let markReadRating = $state<number | null>(0);
   let markReadHistorical = $state(false);
@@ -907,7 +922,7 @@
     return () => controller.abort();
   });
   $effect(() => {
-    if (activeView !== "settings" || data.catalogQuality) return;
+    if (activeView !== "settings" || data.catalogQuality || restoreFenced) return;
     const controller = new AbortController();
     void fetch("/api/candidates/quality", { headers: profileHeaders, signal: controller.signal })
       .then(async (response) => {
@@ -953,7 +968,7 @@
   );
   $effect(() => {
     if (typeof window === "undefined") return;
-    if (!shouldPollCatalogAudit(activeView, catalogAudit)) return;
+    if (restoreFenced || !shouldPollCatalogAudit(activeView, catalogAudit)) return;
     const expectedProfileId = data.user?.profile_id ?? "";
     let cancelled = false;
     let pollInFlight = false;
@@ -1428,6 +1443,10 @@
     },
   });
   function syncFromUrl(url: Parameters<typeof readUrlViewState>[0]) {
+    if (restoreFenced) {
+      activeView = "settings";
+      return;
+    }
     urlNavigation.syncFromUrl(url);
   }
   function selectDecisionFilter(nextFilter: DecisionFilter) {
@@ -1496,6 +1515,10 @@
       : date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
   }
   function go(view: View, nextDecisionFilter?: DecisionFilter) {
+    if (restoreFenced && view !== "settings") {
+      activeView = "settings";
+      return;
+    }
     urlNavigation.go(view, nextDecisionFilter);
   }
   function onHomeClick(event: MouseEvent) {
@@ -1510,6 +1533,11 @@
       return;
     }
     event.preventDefault();
+    if (restoreFenced) {
+      activeView = "settings";
+      backupRecoverySection?.focus();
+      return;
+    }
     urlNavigation.goHome();
   }
   async function goToLibrarrSettings() {
@@ -2463,7 +2491,43 @@
     };
   }
 
-  function optimisticLibrarr(formData: FormData) {
+  const DEFAULT_EMBEDDING_MODELS: Record<string, string> = {
+    local: "hashing-768",
+    fastembed: "BAAI/bge-small-en-v1.5",
+    ollama: "qwen3-embedding:0.6b",
+    "openai-compatible": "",
+  };
+
+  function handleEmbeddingBackendChange(event: Event) {
+    const nextBackend = (event.currentTarget as HTMLSelectElement).value;
+    if (nextBackend === workspaceProfile.embedding_backend) {
+      embeddingBackendOverride = null;
+      embeddingModelOverride = null;
+      return;
+    }
+    embeddingBackendOverride = nextBackend;
+    embeddingModelOverride = DEFAULT_EMBEDDING_MODELS[nextBackend] ?? "";
+  }
+
+  function optimisticLibrarr(formData: FormData, context?: OptimisticContext) {
+    const isDisconnect =
+      context?.action.search.includes("/disconnectLibrar") ||
+      context?.submitter?.getAttribute("formaction")?.includes("disconnectLibrar");
+    if (isDisconnect) {
+      librarrUrlOverride = "";
+      librarrConnectedOverride = false;
+      return {
+        commit: () => {
+          if (librarrUrlOverride === "") librarrUrlOverride = null;
+          librarrConnectedOverride = null;
+        },
+        rollback: () => {
+          librarrUrlOverride = null;
+          librarrConnectedOverride = null;
+          librarrMediaTypeOverride = null;
+        },
+      };
+    }
     const nextUrl = String(formData.get("url") ?? "").trim();
     const nextMediaType = String(formData.get("mediaType")) as MediaType;
     librarrUrlOverride = nextUrl;
@@ -3571,7 +3635,32 @@
     }
   }
 
+  $effect(() => {
+    if (restoreFenced) {
+      if (activeView !== "settings") {
+        activeView = "settings";
+      }
+      const entering = !wasRestoreFenced;
+      wasRestoreFenced = true;
+      void tick().then(() => {
+        if (
+          entering ||
+          (typeof document !== "undefined" &&
+            document.activeElement === document.body)
+        ) {
+          backupRecoverySection?.focus();
+        }
+      });
+    } else if (wasRestoreFenced) {
+      wasRestoreFenced = false;
+      urlNavigation.syncFromUrl(page.shallow?.url ?? page.url);
+    }
+  });
+
   onMount(() => {
+    if (restoreFenced) {
+      backupRecoverySection?.focus();
+    }
     const onPopState = () => {
       syncFromUrl(new URL(window.location.href));
     };
@@ -3745,14 +3834,15 @@
       >
         {#each navItems as item}{@const Icon = item.icon}<button
             type="button"
-            class={`btn btn-sm min-h-11 ${activeView === item.id ? "preset-filled-primary-500" : "preset-tonal-surface text-surface-700-300"}`}
+            class={`btn btn-sm min-h-11 disabled:pointer-events-none disabled:opacity-45 ${activeView === item.id ? "preset-filled-primary-500" : "preset-tonal-surface text-surface-700-300"}`}
             aria-current={activeView === item.id ? "page" : undefined}
+            disabled={restoreFenced && item.id !== "settings"}
             onclick={() => go(item.id)}
             ><Icon size={16} strokeWidth={1.8} /><span>{item.label}</span>{#if item.id === "saved"}<span class="badge badge-sm preset-tonal-secondary">{shortlistTotalCount}</span>{/if}</button
       >{/each}
       </nav>
       <div class="ml-auto flex shrink-0 items-center gap-2">
-        {#if activeView === "discover" || activeView === "saved" || activeView === "sources"}<form
+        {#if !restoreFenced && (activeView === "discover" || activeView === "saved" || activeView === "sources")}<form
             method="POST"
             action="?/runSync"
             use:enhance={setPending("sync")}
@@ -4163,7 +4253,7 @@
                     {#if showSynopsisToggle}
                       <button
                         type="button"
-                        class="inline-flex min-h-8 items-center text-sm font-medium text-secondary-700-300 underline decoration-secondary-500/60 underline-offset-4 hover:text-secondary-900-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-secondary-500"
+                        class="focus-ring inline-flex min-h-8 items-center text-sm font-medium text-secondary-700-300 underline decoration-secondary-500/60 underline-offset-4 hover:text-secondary-900-100"
                         aria-expanded={synopsisExpanded}
                         aria-controls={`book-synopsis-${book.id}`}
                         onclick={() => toggleSynopsis(book.id)}
@@ -5328,13 +5418,21 @@
               </h1>
             </section>
             <section class="grid min-w-0 gap-5 lg:grid-cols-2">
-              <section class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2">
+              <section
+                id="backup-recovery"
+                bind:this={backupRecoverySection}
+                tabindex="-1"
+                class={`card preset-tonal-surface p-5 sm:p-6 lg:col-span-2 ${restoreFenced ? "border border-warning-500/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-warning-500" : ""}`}
+              >
                 {#if workspaceBackupStatus}
                 <div class="mb-5 flex items-start gap-3">
                   <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"><Database size={19} /></span>
                   <div class="min-w-0 flex-1">
                     <div class="flex flex-wrap items-center gap-3">
                       <h2 class="text-lg font-semibold text-surface-950-50">Backup &amp; recovery</h2>
+                      {#if restoreFenced}
+                        <span class="badge preset-tonal-warning">Recovery mode</span>
+                      {/if}
                       <span class={`badge ${workspaceBackupStatus.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
                         {workspaceBackupStatus.enabled ? `Every ${workspaceBackupStatus.interval_hours} hours` : "Scheduled backups off"}
                       </span>
@@ -5346,12 +5444,22 @@
                   </div>
                 </div>
 
+                {#if restoreFenced && restoreFenceDetail}
+                  <div class="mb-4 flex items-start gap-3 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm" role="alert">
+                    <TriangleAlert size={18} class="mt-0.5 shrink-0" />
+                    <div class="min-w-0 flex-1">
+                      <p class="font-semibold">Database recovery mode</p>
+                      <p class="mt-1 leading-6">{restoreFenceDetail}</p>
+                    </div>
+                  </div>
+                {/if}
+
                 <StatusRegion
                   message={workspaceBackupStatus.last_error ?? ""}
                   immediate
                   paused={activeView !== "settings"}
                 />
-                {#if workspaceBackupStatus.last_error}
+                {#if workspaceBackupStatus.last_error && (!restoreFenced || workspaceBackupStatus.last_error !== restoreFenceDetail)}
                   <p class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm">{workspaceBackupStatus.last_error}</p>
                 {/if}
 
@@ -5423,7 +5531,7 @@
                     <form method="POST" action="?/setEvidenceRotation" use:enhance={setPending("toggle-evidence-rotation")}>
                       <ProfileField profileId={data.user?.profile_id} />
                       <input type="hidden" name="enabled" value={workspaceBackupStatus.evidence_rotation_enabled ? "0" : "1"} />
-                      <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={isPending("toggle-evidence-rotation")} aria-busy={isPending("toggle-evidence-rotation")}>
+                      <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={restoreFenced || isPending("toggle-evidence-rotation")} aria-busy={isPending("toggle-evidence-rotation")}>
                         {workspaceBackupStatus.evidence_rotation_enabled ? "Pause evidence rotation" : "Enable evidence rotation"}
                       </button>
                     </form>
@@ -5444,14 +5552,14 @@
                     <div class="grid min-w-0 gap-2">
                       <form method="POST" action="?/compactStorage" use:enhance={setPending("compact-storage")}>
                         <ProfileField profileId={data.user?.profile_id} />
-                        <button class="btn btn-reflow min-h-11 w-full preset-tonal-primary" type="submit" disabled={isPending("compact-storage")} aria-busy={isPending("compact-storage")}>
+                        <button class="btn btn-reflow min-h-11 w-full preset-tonal-primary" type="submit" disabled={restoreFenced || isPending("compact-storage")} aria-busy={isPending("compact-storage")}>
                           <RefreshCw size={16} class={isPending("compact-storage") ? "animate-spin" : ""} /> Compact storage
                         </button>
                       </form>
                       <form method="POST" action="?/setStorageRetention" use:enhance={setPending("toggle-retention")}>
                         <ProfileField profileId={data.user?.profile_id} />
                         <input type="hidden" name="enabled" value={workspaceBackupStatus.retention_enabled ? "0" : "1"} />
-                        <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={isPending("toggle-retention")} aria-busy={isPending("toggle-retention")}>
+                        <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={restoreFenced || isPending("toggle-retention")} aria-busy={isPending("toggle-retention")}>
                           {workspaceBackupStatus.retention_enabled ? "Pause automatic retention" : "Enable automatic retention"}
                         </button>
                       </form>
@@ -5463,7 +5571,7 @@
                   <div class="min-w-0">
                     <form method="POST" action="?/createBackup" use:enhance={setPending("create-backup")}>
                       <ProfileField profileId={data.user?.profile_id} />
-                      <button class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500" type="submit" disabled={isPending("create-backup")} aria-busy={isPending("create-backup")}>
+                      <button class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500" type="submit" disabled={restoreFenced || isPending("create-backup")} aria-busy={isPending("create-backup")}>
                         {#if isPending("create-backup")}<RefreshCw size={16} class="animate-spin" />{:else}<Check size={16} />{/if} Create backup now
                       </button>
                     </form>
@@ -5483,7 +5591,7 @@
 
                   <div class="min-w-0 border border-surface-300-700/50 p-4">
                     <h3 class="font-semibold text-surface-950-50">Restore a backup</h3>
-                    <p class="mt-1 text-sm leading-6 text-surface-700-300">Restoring replaces the current database. Bookward first creates a safety backup of the current state.</p>
+                    <p class="mt-1 text-sm leading-6 text-surface-700-300">{restoreFenced ? "Choose a valid snapshot below to replace the interrupted database and restore full library access." : "Restoring replaces the current database. Bookward first creates a safety backup of the current state."}</p>
                     {#if workspaceBackupStatus.backups.length}
                       <form class="mt-4 space-y-3" method="POST" action="?/restoreBackup" use:enhance={setPending("restore-backup")}>
                         <ProfileField profileId={data.user?.profile_id} />
@@ -5497,6 +5605,8 @@
                           {#if isPending("restore-backup")}<RefreshCw size={16} class="animate-spin" />{:else}<RefreshCw size={16} />{/if} Restore selected backup
                         </button>
                       </form>
+                    {:else if restoreFenced}
+                      <p class="mt-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">No valid backup snapshots are available after the interrupted restore. Ask the host operator to clear the restore journal using the recovery CLI.</p>
                     {:else}
                       <p class="mt-4 text-sm text-surface-600-400">Create a backup before using restore.</p>
                     {/if}
@@ -5508,6 +5618,12 @@
                   <p class="mt-2 text-sm text-surface-700-300">Loading backup status…</p>
                 {/if}
               </section>
+              <div
+                class={`grid min-w-0 gap-5 lg:col-span-2 lg:grid-cols-2 ${restoreFenced ? "pointer-events-none opacity-50 select-none" : ""}`}
+                inert={restoreFenced || undefined}
+                aria-disabled={restoreFenced ? "true" : undefined}
+                data-recovery-locked={restoreFenced ? "true" : undefined}
+              >
               <form
                 in:fly={{
                   y: 12,
@@ -5717,6 +5833,15 @@
                       class="animate-spin"
                     />{:else}<Library size={16} />{/if} Save Librarr connection</button
                 >
+                {#if librarrConnected}
+                  <button
+                    class="btn btn-reflow mt-2 min-h-10 w-full preset-tonal-surface"
+                    type="submit"
+                    formaction="?/disconnectLibrar"
+                    formnovalidate
+                    disabled={isPending("librarr")}
+                  >Disconnect Librarr</button>
+                {/if}
               </form>
               <section
                 in:fly={{
@@ -5751,7 +5876,10 @@
                 >
                   <ProfileField profileId={data.user?.profile_id} />
                   <label class="block text-sm font-medium text-surface-800-200"
-                    >Provider<select class="select mt-2" name="backend"
+                    >Provider<select
+                      class="select mt-2"
+                      name="backend"
+                      onchange={handleEmbeddingBackendChange}
                       ><option
                         value="local"
                         selected={embeddingBackend === "local"}
@@ -5775,6 +5903,10 @@
                       class="input mt-2"
                       name="model"
                       value={embeddingModel}
+                      oninput={(event) =>
+                        (embeddingModelOverride = (
+                          event.currentTarget as HTMLInputElement
+                        ).value)}
                       placeholder="qwen3-embedding:0.6b"
                       required
                     /></label
@@ -5792,10 +5924,16 @@
                       name="apiKey"
                       type="password"
                       placeholder={workspaceProfile.embedding_api_key_set
-                        ? "Already configured"
+                        ? "Already configured · leave blank to keep"
                         : "Optional"}
                     /></label
-                  ><button
+                  >{#if workspaceProfile.embedding_api_key_set}
+                    <label
+                      class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"
+                      ><input class="checkbox size-6 shrink-0" type="checkbox" name="clearApiKey" />
+                      Clear saved embedding API key</label
+                    >
+                  {/if}<button
                     class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
                     type="submit"
                     disabled={isPending("embeddings")}
@@ -6645,6 +6783,7 @@
                     recommendations.
                   </p>{/if}
               </section>
+              </div>
             </section>
           </div>
         {/if}
@@ -6658,8 +6797,9 @@
   >
     {#each navItems as item}{@const Icon = item.icon}<button
         type="button"
-        class={`relative flex min-h-16 flex-1 flex-col items-center justify-center gap-1 px-1 py-1.5 text-xs sm:px-1.5 ${activeView === item.id ? "text-primary-600-400" : "text-surface-700-300"}`}
+        class={`relative flex min-h-16 flex-1 flex-col items-center justify-center gap-1 px-1 py-1.5 text-xs disabled:pointer-events-none disabled:opacity-45 sm:px-1.5 ${activeView === item.id ? "text-primary-600-400" : "text-surface-700-300"}`}
         aria-current={activeView === item.id ? "page" : undefined}
+        disabled={restoreFenced && item.id !== "settings"}
         onclick={() => go(item.id)}
         ><Icon
           size={19}
