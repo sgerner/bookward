@@ -11,7 +11,7 @@ import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from .config import settings
 from .covers import (
     METADATA_NORMALIZATION_VERSION,
@@ -1916,6 +1916,35 @@ MIGRATIONS = [
         DROP TABLE _migration_33_requeue;
         """,
     ),
+    (
+        34,
+        """
+        -- DYNAMIC_REPAIR_ZERO_READ_RATINGS
+        INSERT INTO jobs(id, kind, status)
+        SELECT 'migration-34-score-' || lower(hex(randomblob(8))), 'score', 'queued'
+        WHERE (
+            EXISTS (SELECT 1 FROM reads WHERE rating IS NOT NULL AND rating <= 0)
+            OR EXISTS (
+                SELECT 1 FROM recommendation_events
+                WHERE event_type = 'read' AND value IS NOT NULL AND value <= 0
+            )
+        )
+          AND NOT EXISTS (
+              SELECT 1 FROM jobs
+              WHERE kind = 'score' AND status IN ('queued', 'running')
+          );
+        UPDATE reads
+        SET rating = NULL
+        WHERE rating IS NOT NULL AND rating <= 0;
+        """,
+    ),
+    (
+        35,
+        """
+        CREATE INDEX IF NOT EXISTS idx_recommendation_events_candidate_type_time
+            ON recommendation_events(candidate_id, event_type, occurred_at DESC);
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -2012,7 +2041,7 @@ def _write_tombstone_marker(db_path: Path, **fields) -> None:
     payload = {
         **existing,
         "deleted_at": existing.get("deleted_at")
-        or datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        or datetime.now(UTC).isoformat(timespec="seconds"),
         "scrub_pending": existing.get("scrub_pending", True),
         **fields,
     }
@@ -2743,7 +2772,7 @@ def persist_metadata_field_provenance(
         sources = [{"provider": default_provider, "provider_id": default_provider_id}]
 
     payloads = provenance.get("source_payloads", []) if isinstance(provenance, dict) else []
-    now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    now = datetime.now(UTC).isoformat(timespec="microseconds")
     written = 0
     seen = set()
     for source in sources:
@@ -2983,6 +3012,94 @@ def _rebuild_goodreads_shelf_items_migration(con: sqlite3.Connection) -> None:
     )
 
 
+def _repair_zero_read_ratings_migration(con: sqlite3.Connection) -> None:
+    """Clear stored non-positive read ratings, resync read outcomes, and queue rescoring."""
+
+    from .learning import sync_read_rating_in_connection
+
+    previous_row_factory = con.row_factory
+    con.row_factory = sqlite3.Row
+    try:
+        affected_ids = [
+            int(item["id"])
+            for item in con.execute(
+                """
+                SELECT r.id
+                FROM reads r
+                WHERE (r.rating IS NOT NULL AND r.rating <= 0)
+                   OR EXISTS (
+                       SELECT 1 FROM recommendation_events e
+                       WHERE e.event_type = 'read'
+                         AND e.value IS NOT NULL
+                         AND e.value <= 0
+                         AND (
+                             e.event_key = printf('read:%08d', r.id)
+                             OR e.event_key GLOB printf('read:%08d:*', r.id)
+                             OR e.event_key GLOB printf('manual-read:*:%08d', r.id)
+                             OR e.id IN (
+                                 SELECT o.event_id FROM recommendation_outcomes o
+                                 WHERE o.read_id = r.id
+                             )
+                         )
+                   )
+                ORDER BY r.id
+                """
+            ).fetchall()
+        ]
+        con.execute(
+            "UPDATE reads SET rating = NULL WHERE rating IS NOT NULL AND rating <= 0"
+        )
+        for read_id in affected_ids:
+            read_row = con.execute(
+                "SELECT * FROM reads WHERE id = ?",
+                (read_id,),
+            ).fetchone()
+            if read_row is not None:
+                sync_read_rating_in_connection(con, dict(read_row))
+
+        orphan_events = [
+            dict(item)
+            for item in con.execute(
+                "SELECT id, event_key, run_id, candidate_id, source, occurred_at "
+                "FROM recommendation_events "
+                "WHERE event_type = 'read' AND value IS NOT NULL AND value <= 0 "
+                "ORDER BY id"
+            ).fetchall()
+        ]
+        if orphan_events:
+            from .decision_evidence import archive_recommendation_event
+
+            con.execute(
+                "UPDATE recommendation_events SET value = NULL "
+                "WHERE event_type = 'read' AND value IS NOT NULL AND value <= 0"
+            )
+            for ev in orphan_events:
+                archive_recommendation_event(
+                    con,
+                    event_key=str(ev["event_key"]),
+                    run_id=str(ev["run_id"]) if ev.get("run_id") is not None else None,
+                    candidate_id=int(ev["candidate_id"]),
+                    event_type="read",
+                    value=None,
+                    source=str(ev.get("source") or "read_import"),
+                    occurred_at=str(ev.get("occurred_at") or ""),
+                )
+
+        if affected_ids or orphan_events:
+            con.execute(
+                """
+                INSERT INTO jobs(id, kind, status)
+                SELECT 'migration-34-score-' || lower(hex(randomblob(8))), 'score', 'queued'
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM jobs
+                    WHERE kind = 'score' AND status IN ('queued', 'running')
+                )
+                """
+            )
+    finally:
+        con.row_factory = previous_row_factory
+
+
 def purge_demo_reads(con: sqlite3.Connection) -> int:
     """Purge synthetic cold-start demo reads, derived evidence, and stale candidate status."""
 
@@ -3188,6 +3305,9 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
 
     if "-- DYNAMIC_GOODREADS_SHELF_ITEMS_REBUILD" in script:
         _rebuild_goodreads_shelf_items_migration(con)
+        return
+    if "-- DYNAMIC_REPAIR_ZERO_READ_RATINGS" in script:
+        _repair_zero_read_ratings_migration(con)
         return
     start = 0
     for index, character in enumerate(script):

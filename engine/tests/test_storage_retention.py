@@ -7,7 +7,7 @@ import re
 import shutil
 import sqlite3
 from collections import namedtuple
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -158,7 +158,7 @@ def _build_complete_run(rec_id: int, idx: int) -> str:
             request_context={"status": "recommended", "limit": 20, "offset": 0},
         )
         ev["captured_at"] = (
-            datetime(2026, 10, 1, tzinfo=timezone.utc) + timedelta(minutes=idx)
+            datetime(2026, 10, 1, tzinfo=UTC) + timedelta(minutes=idx)
         ).isoformat()
     return create_recommendation_run(
         [cand], decision_evidence=ev, status="recommended", limit=20
@@ -247,7 +247,7 @@ def test_non_ranking_recommendation_statuses_skip_run_creation_and_preserve_attr
 
 
 def test_impression_fatigue_query_uses_partial_visible_index(database):
-    now = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
     with transaction() as con:
         _source_id, candidate_ids = _seed_source_and_candidates(con)
         rec_id = candidate_ids[0]
@@ -265,23 +265,89 @@ def test_impression_fatigue_query_uses_partial_visible_index(database):
         )
 
     with connect() as con:
-        plan_rows = con.execute(
-            """
-            EXPLAIN QUERY PLAN
-            SELECT i.candidate_id, COUNT(DISTINCT substr(i.visible_at, 1, 10)) AS visible_days
-            FROM recommendation_impressions i
-            JOIN candidates c ON c.id = i.candidate_id
-            WHERE c.status = 'recommended'
-              AND i.visible_at IS NOT NULL
-              AND i.visible_at >= ?
-            GROUP BY i.candidate_id
-            """,
-            ((now - timedelta(days=21)).isoformat(),),
-        ).fetchall()
-        plan_detail = " ".join(str(row["detail"]) for row in plan_rows)
-        assert "idx_recommendation_impressions_visible" in plan_detail
-        counts = load_unacted_visible_impression_counts(con, window_days=21, now=now)
+        index_names = {
+            str(row["name"])
+            for row in con.execute("PRAGMA index_list('recommendation_events')").fetchall()
+        }
+        assert "idx_recommendation_events_candidate_time" in index_names
+        assert "idx_recommendation_events_candidate_type_time" in index_names
+        applied_versions = {
+            int(row[0])
+            for row in con.execute("SELECT version FROM schema_migrations").fetchall()
+        }
+        assert 35 in applied_versions
+
+        traced_queries: list[str] = []
+        con.set_trace_callback(traced_queries.append)
+        try:
+            counts = load_unacted_visible_impression_counts(con, window_days=21, now=now)
+        finally:
+            con.set_trace_callback(None)
         assert counts == {rec_id: 1}
+
+        live_queries = [sql for sql in traced_queries if "recommendation_impressions" in sql]
+        assert len(live_queries) == 1
+        plan_rows = con.execute(f"EXPLAIN QUERY PLAN {live_queries[0]}").fetchall()
+        plan_details = [str(row["detail"]) for row in plan_rows]
+        plan_detail = " | ".join(plan_details)
+        assert (
+            "USING COVERING INDEX idx_recommendation_impressions_visible "
+            "(candidate_id=? AND visible_at>?)"
+        ) in plan_detail
+        assert (
+            "USING COVERING INDEX idx_recommendation_events_candidate_type_time "
+            "(candidate_id=? AND event_type=?)"
+        ) in plan_detail
+        assert any("MATERIALIZE" in detail for detail in plan_details)
+
+
+def test_migration_35_upgrades_pre_35_database_idempotently(tmp_path: Path, monkeypatch):
+    db_path = tmp_path / "upgrade-m35.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    pre_35 = [item for item in MIGRATIONS if item[0] < 35]
+    monkeypatch.setattr("afterword_engine.database.MIGRATIONS", pre_35)
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        pre_index_names = {
+            str(row["name"])
+            for row in con.execute("PRAGMA index_list('recommendation_events')").fetchall()
+        }
+        assert "idx_recommendation_events_candidate_type_time" not in pre_index_names
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) "
+            "VALUES(901, 'Feed', 'https://example.com/feed.xml', 'rss', 1)"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key) "
+            "VALUES(501, 901, 'Upgrade Book', 'Upgrade Author', 'recommended', 'upgrade book|upgrade author')"
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(event_key, candidate_id, event_type, source, occurred_at) "
+            "VALUES('vis:501', 501, 'visible', 'ui', '2026-11-18T10:00:00Z')"
+        )
+        con.commit()
+
+    monkeypatch.undo()
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    initialize(seed_demo=False)
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        versions = [
+            int(row[0])
+            for row in con.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
+        ]
+        assert versions == [version for version, _ in MIGRATIONS]
+        index_names = {
+            str(row["name"])
+            for row in con.execute("PRAGMA index_list('recommendation_events')").fetchall()
+        }
+        assert "idx_recommendation_events_candidate_time" in index_names
+        assert "idx_recommendation_events_candidate_type_time" in index_names
 
 
 def test_evidence_watermark_rotation_evicts_unattributed_and_protects_outcomes(
@@ -443,7 +509,7 @@ def test_telemetry_pruning_removes_aged_unattributed_rows_and_preserves_outcomes
     database, monkeypatch
 ):
     monkeypatch.setattr(settings, "retention_enabled", True)
-    now = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
     old_ts = (now - timedelta(days=TELEMETRY_RETENTION_DAYS + 30)).isoformat()
     recent_ts = (now - timedelta(days=TELEMETRY_RETENTION_DAYS - 15)).isoformat()
 
@@ -728,7 +794,7 @@ def test_operational_maintenance_honors_exact_retention_windows_and_protects_lea
     assert DELIVERIES_RETENTION_DAYS == 180
     assert DELIVERIES_KEEP_PER_CHANNEL == 2
 
-    now = datetime(2026, 11, 21, 15, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 21, 15, 0, tzinfo=UTC)
     today_sql = now.strftime("%Y-%m-%d %H:%M:%S")
     within_30d_sql = (now - timedelta(days=20)).strftime("%Y-%m-%d %H:%M:%S")
     beyond_30d_sql = (now - timedelta(days=45)).strftime("%Y-%m-%d %H:%M:%S")
@@ -862,7 +928,7 @@ def test_bounded_multi_transaction_maintenance_resumes_across_passes(
     database, monkeypatch
 ):
     monkeypatch.setattr(settings, "retention_enabled", True)
-    now = datetime(2026, 11, 21, 18, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 21, 18, 0, tzinfo=UTC)
     old_iso = (now - timedelta(days=120)).isoformat()
     old_sql = (now - timedelta(days=60)).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -976,7 +1042,7 @@ def test_migration_28_has_no_startup_deletes_and_maintenance_batches_orphan_clea
 def test_link_table_cleanup_preserves_attributed_runs_without_complete_capture(
     database, monkeypatch
 ):
-    now = datetime(2026, 11, 21, 16, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 21, 16, 0, tzinfo=UTC)
     old_ts = (now - timedelta(days=TELEMETRY_RETENTION_DAYS + 20)).isoformat()
 
     with transaction() as con:
@@ -1195,7 +1261,7 @@ def test_conservative_defaults_and_decoupled_rotation_and_retention_controls(
     assert is_storage_retention_enabled() is False
     assert is_evidence_rotation_enabled() is False
 
-    now = datetime(2026, 11, 21, 19, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 21, 19, 0, tzinfo=UTC)
     old_sql = (now - timedelta(days=60)).strftime("%Y-%m-%d %H:%M:%S")
     with transaction() as con:
         _source_id, candidate_ids = _seed_source_and_candidates(con)

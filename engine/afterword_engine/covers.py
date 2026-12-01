@@ -15,7 +15,7 @@ import hashlib
 import json
 import re
 import weakref
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from urllib.parse import urlencode, urlparse
 
 import httpx
@@ -24,6 +24,7 @@ from bs4 import BeautifulSoup
 from .config import settings
 from .http_bounds import JSON_CONTENT_TYPES, ResponseBoundsError, stream_response_async
 from .identity import (
+    _title_without_format_suffix,
     book_author_identity_key,
     book_catalog_title_identity_key,
     book_openlibrary_work_id,
@@ -106,7 +107,7 @@ def _classify_catalog_http_error(response: httpx.Response) -> str:
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 async def _openlibrary_rate_sleep(delay: float) -> None:
@@ -510,7 +511,7 @@ _MIN_WORK_PUBLICATION_YEAR = 1000
 
 
 def _max_work_publication_year(today: date | None = None) -> int:
-    current_year = (today or datetime.now(timezone.utc).date()).year
+    current_year = (today or datetime.now(UTC).date()).year
     return current_year + 1
 
 
@@ -552,8 +553,9 @@ async def _lookup_open_library_record(
     *,
     isbn: str = "",
 ) -> dict[str, object]:
+    query_title = _title_without_format_suffix(title) or title
     params = {
-        ("isbn" if isbn else "title"): isbn or title[:500],
+        ("isbn" if isbn else "title"): isbn or query_title[:500],
         **({} if isbn else {"author": author[:300]}),
         "limit": 5,
         "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,isbn,isbn13",
@@ -680,7 +682,8 @@ async def _lookup_google_books_record(
     isbn: str = "",
     google_books_api_key: str = "",
 ) -> dict[str, object]:
-    params = {"q": f"isbn:{isbn}" if isbn else f"intitle:{title[:300]} inauthor:{author[:200]}", "maxResults": 5}
+    query_title = _title_without_format_suffix(title) or title
+    params = {"q": f"isbn:{isbn}" if isbn else f"intitle:{query_title[:300]} inauthor:{author[:200]}", "maxResults": 5}
     if google_books_api_key:
         # Google Books accepts credentials as a query parameter. The URL is
         # intentionally excluded from traces and logs so this stays private.
