@@ -17,7 +17,7 @@ import secrets
 import sqlite3
 import threading
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -348,7 +348,7 @@ def invalidate_auth_caches(
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def iso(value: datetime) -> str:
@@ -387,7 +387,7 @@ def is_enrollment_verified(value: str | None, *, now: datetime | None = None) ->
     except (TypeError, ValueError):
         return False
     if verified_at.tzinfo is None:
-        verified_at = verified_at.replace(tzinfo=timezone.utc)
+        verified_at = verified_at.replace(tzinfo=UTC)
     reference = now or utc_now()
     age = reference - verified_at
     return timedelta(seconds=-60) <= age <= timedelta(minutes=ENROLLMENT_VERIFICATION_MINUTES)
@@ -854,7 +854,7 @@ def _parse_attempt_time(raw: str, fallback: datetime) -> datetime:
         parsed = datetime.fromisoformat(str(raw).replace(" ", "T").replace("Z", "+00:00"))
     except ValueError:
         return fallback
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 def _retry_after_from_attempt(tenth_attempt_raw: str, now_dt: datetime) -> tuple[int, str]:

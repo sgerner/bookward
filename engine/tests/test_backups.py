@@ -6,7 +6,7 @@ import stat
 import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -1009,7 +1009,7 @@ def test_backup_scheduler_interval_and_retention(database, monkeypatch):
     backups.create_backup()
     assert len(backups.list_backups()) == 2
     monkeypatch.setattr(settings, "backup_interval_hours", 0)
-    assert not backups.backup_is_due(datetime.now(timezone.utc) + timedelta(days=5))
+    assert not backups.backup_is_due(datetime.now(UTC) + timedelta(days=5))
 
 
 def test_backup_api_lists_only_safe_metadata_and_restores_selected_snapshot(database):
@@ -1045,7 +1045,7 @@ def test_backup_api_lists_only_safe_metadata_and_restores_selected_snapshot(data
 
 
 def _backdate_profile_snapshot(backup_id: str, target_time: datetime) -> str:
-    stamp = target_time.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = target_time.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
     suffix = backup_id.rsplit("-", 1)[-1]
     aged_id = f"bookward-{stamp}-{suffix}"
     directory = backups.backup_directory()
@@ -1059,7 +1059,7 @@ def _backdate_profile_snapshot(backup_id: str, target_time: datetime) -> str:
 
 
 def _backdate_auth_snapshot(backup_id: str, target_time: datetime) -> str:
-    stamp = target_time.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = target_time.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
     suffix = backup_id.rsplit("-", 1)[-1]
     aged_id = f"bookward-auth-{stamp}-{suffix}"
     directory = backups.auth_backup_directory()
@@ -1098,7 +1098,7 @@ def test_fresh_volume_boot_with_25h_snapshots_pauses_scheduler_across_retention(
     profiles.create_first_admin("owner", "owner-password-with-enough-length")
     alice = profiles.create_account("alice", "alice-password-with-enough-length")
 
-    aged_at = datetime.now(timezone.utc) - timedelta(hours=25)
+    aged_at = datetime.now(UTC) - timedelta(hours=25)
     with profile_scope("legacy"):
         initialize(seed_demo=False)
         with transaction() as con:
@@ -1228,8 +1228,8 @@ def test_multi_profile_recovery_hold_restore_and_dismissal_preserve_retention_on
     alice = profiles.create_account("alice", "alice-password-with-enough-length")
     bob = profiles.create_account("bob", "bob-password-with-enough-length")
 
-    aged_at = datetime.now(timezone.utc) - timedelta(hours=25)
-    older_at = datetime.now(timezone.utc) - timedelta(hours=50)
+    aged_at = datetime.now(UTC) - timedelta(hours=25)
+    older_at = datetime.now(UTC) - timedelta(hours=50)
 
     monkeypatch.setattr(settings, "backup_retention_count", 7)
     with profile_scope(alice["profile_id"]):
@@ -1279,7 +1279,7 @@ def test_multi_profile_recovery_hold_restore_and_dismissal_preserve_retention_on
     assert backups.auth_backup_is_due() is False
     assert (
         backups.auth_backup_is_due(
-            datetime.now(timezone.utc) + timedelta(hours=24, seconds=1)
+            datetime.now(UTC) + timedelta(hours=24, seconds=1)
         )
         is False
     )
@@ -1325,20 +1325,20 @@ def test_multi_profile_recovery_hold_restore_and_dismissal_preserve_retention_on
         )
         assert (
             backups.backup_is_due(
-                datetime.now(timezone.utc) + timedelta(hours=24, seconds=1)
+                datetime.now(UTC) + timedelta(hours=24, seconds=1)
             )
             is False
         )
         released_alice = backups.dismiss_recovery_hold(confirm=True)
         assert released_alice["recovery_hold"] is False
         assert backups.backup_is_due(
-            datetime.now(timezone.utc) + timedelta(hours=24, seconds=1)
+            datetime.now(UTC) + timedelta(hours=24, seconds=1)
         ) is True
 
     released_auth = backups.dismiss_auth_recovery_hold(confirm=True)
     assert released_auth["recovery_hold"] is False
     assert backups.auth_backup_is_due(
-        datetime.now(timezone.utc) + timedelta(hours=24, seconds=1)
+        datetime.now(UTC) + timedelta(hours=24, seconds=1)
     ) is True
 
     # Bob's hold remains active until Bob explicitly confirms dismissal or manual backup.
@@ -1378,11 +1378,11 @@ def test_recovery_hold_api_exposes_safe_metadata_and_requires_confirmation(
             )
         aged = _backdate_profile_snapshot(
             backups.create_backup()["id"],
-            datetime.now(timezone.utc) - timedelta(hours=25),
+            datetime.now(UTC) - timedelta(hours=25),
         )
     aged_auth = _backdate_auth_snapshot(
         backups.create_auth_backup()["id"],
-        datetime.now(timezone.utc) - timedelta(hours=25),
+        datetime.now(UTC) - timedelta(hours=25),
     )
 
     _wipe_live_data_volume(tmp_path)
@@ -1502,7 +1502,7 @@ def test_confirmed_create_skips_prune_when_clearing_hold_and_prunes_oldest_on_ne
         )
     pre_disaster = _backdate_profile_snapshot(
         backups.create_backup()["id"],
-        datetime.now(timezone.utc) - timedelta(hours=25),
+        datetime.now(UTC) - timedelta(hours=25),
     )
 
     _wipe_live_data_volume(tmp_path)
@@ -1541,7 +1541,7 @@ def test_confirmed_create_skips_prune_when_clearing_hold_and_prunes_oldest_on_ne
     # After explicit operator release, normal retention=2 pruning evicts only the oldest snapshot (pre_disaster).
     clearing_aged = _backdate_profile_snapshot(
         clearing["id"],
-        datetime.now(timezone.utc) - timedelta(hours=1),
+        datetime.now(UTC) - timedelta(hours=1),
     )
     assert backups.dismiss_recovery_hold(confirm=True)["recovery_hold"] is False
     monkeypatch.setattr(settings, "backup_retention_count", 2)
@@ -1572,11 +1572,11 @@ def test_recovery_hold_checks_fail_closed_on_sqlite_errors(
         initialize(seed_demo=False)
         legacy_snap = _backdate_profile_snapshot(
             backups.create_backup()["id"],
-            datetime.now(timezone.utc) - timedelta(hours=25),
+            datetime.now(UTC) - timedelta(hours=25),
         )
     auth_snap = _backdate_auth_snapshot(
         backups.create_auth_backup()["id"],
-        datetime.now(timezone.utc) - timedelta(hours=25),
+        datetime.now(UTC) - timedelta(hours=25),
     )
 
     assert backups.backup_is_due() is True
@@ -2070,7 +2070,7 @@ def test_restore_while_rebuild_embeddings_awaits_vectors_preserves_restored_embe
 
 
 def test_restore_and_startup_recovery_preserve_queued_jobs_and_requeue_running_rows(database):
-    today = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
+    today = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
     created_iso = today.isoformat()
     with transaction() as con:
         con.execute(
@@ -2496,7 +2496,7 @@ def test_rollback_after_replace_failure_advances_epoch_migrates_schema_and_prese
     database, monkeypatch
 ):
     selected = _prepare_distinct_backup_and_live_state(database)
-    created_iso = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc).isoformat()
+    created_iso = datetime(2026, 11, 21, 12, 0, tzinfo=UTC).isoformat()
     with transaction() as con:
         con.execute(
             "INSERT INTO jobs(id,kind,status,created_at) VALUES('live-queued','sync','queued',?)",
@@ -3711,7 +3711,7 @@ def test_scheduler_preserves_disabled_profile_snapshots_on_missing_data_volume_a
     monkeypatch.setattr(
         backups,
         "_utc_now",
-        lambda: datetime(2026, 1, 10, 0, 0, tzinfo=timezone.utc),
+        lambda: datetime(2026, 1, 10, 0, 0, tzinfo=UTC),
     )
     caplog.set_level("WARNING", logger="afterword_engine.backups")
 
@@ -3894,7 +3894,7 @@ def test_recovery_retention_preserves_all_snapshots_and_sidecars_until_explicit_
     monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
     monkeypatch.delenv("AFTERWORD_AUTH_PASSWORD", raising=False)
 
-    base_now = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    base_now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
     profiles.initialize_auth()
     profiles.create_first_admin("owner", f"owner-{uuid.uuid4().hex}")
     alice = profiles.create_account("alice", f"alice-{uuid.uuid4().hex}")
@@ -4076,7 +4076,7 @@ def test_recovery_retention_preserves_all_snapshots_and_sidecars_until_explicit_
             await orig_wait_for(backups.backup_scheduler_loop(stop), timeout=10)
 
     asyncio.run(run_one_scheduler_cycle())
-    future_now = datetime.now(timezone.utc) + timedelta(hours=30)
+    future_now = datetime.now(UTC) + timedelta(hours=30)
     monkeypatch.setattr(backups, "_utc_now", lambda: future_now)
     asyncio.run(run_one_scheduler_cycle())
 
