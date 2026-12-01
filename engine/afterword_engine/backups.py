@@ -15,6 +15,7 @@ import weakref
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from time import monotonic
 from cryptography.fernet import Fernet, InvalidToken
 
 from .config import settings
@@ -62,6 +63,7 @@ BACKUP_ID = re.compile(r"^bookward-(\d{8}T\d{6}Z)-([0-9a-f]{8})$")
 AUTH_BACKUP_ID = re.compile(r"^bookward-auth-(\d{8}T\d{6}Z)-([0-9a-f]{8})$")
 BACKUP_INTERVAL_MAX_HOURS = 24 * 30
 BACKUP_RETENTION_MAX = 100
+PROFILE_BACKUP_FAILURE_RETRY_SECONDS = 3600
 LAST_ERROR_KEY = "backup_last_error"
 RESTORE_JOURNAL_NAME = ".bookward-restore-in-progress.json"
 AUTH_BACKUP_ERROR_KEY = "auth_backup_last_error"
@@ -2495,8 +2497,9 @@ def _prune_disabled_profile_backups(
 
 
 async def backup_scheduler_loop(stop: asyncio.Event) -> None:
-    """Create hourly-polled backups without depending on host cron."""
+    """Poll for due backups and back off after a failed profile backup."""
 
+    profile_retry_at: dict[str, float] = {}
     try:
         await asyncio.wait_for(stop.wait(), timeout=BACKUP_INITIAL_DELAY_SECONDS)
     except TimeoutError:
@@ -2518,14 +2521,23 @@ async def backup_scheduler_loop(stop: asyncio.Event) -> None:
             LOGGER.exception("Could not enumerate profiles for scheduled backups")
             active_profiles = []
         active_set = set(active_profiles)
+        now = monotonic()
+        profile_retry_at = {
+            profile_id: retry_at
+            for profile_id, retry_at in profile_retry_at.items()
+            if retry_at > now
+        }
         for profile_id in active_profiles:
             if stop.is_set():
                 break
+            if profile_id in profile_retry_at:
+                continue
             try:
                 await asyncio.to_thread(_run_scheduled_profile_backup, profile_id)
             except ProfileDeletedError:
                 continue
             except Exception:
+                profile_retry_at[profile_id] = monotonic() + PROFILE_BACKUP_FAILURE_RETRY_SECONDS
                 LOGGER.exception("Scheduled Bookward backup failed for profile %s", profile_id)
         try:
             all_profiles = await asyncio.to_thread(profile_ids, False)
