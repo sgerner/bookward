@@ -1,5 +1,5 @@
 from afterword_engine.scoring import document
-from afterword_engine.subjects import normalize_subjects
+from afterword_engine.subjects import normalize_subjects, resolve_subject_label
 
 
 def test_subjects_drop_catalog_artifacts_and_deduplicate_normalized_labels():
@@ -26,6 +26,81 @@ def test_subjects_accept_json_and_schema_values_with_a_bounded_label_count():
         limit=3,
     ) == ["Fiction", "Historical fiction", "Fantasy"]
     assert normalize_subjects("not valid json") == ["not valid json"]
+
+
+def test_subjects_decode_html_entities_before_stripping_markup_and_deduplicating():
+    assert normalize_subjects(
+        [
+            "Mystery &amp; Detective",
+            "Mystery & Detective",
+            "&lt;i&gt;Historical Fiction&lt;/i&gt;",
+            "Historical fiction",
+            "Science &amp;amp; Technology",
+        ]
+    ) == [
+        "Mystery & Detective",
+        "Historical Fiction",
+        "Science & Technology",
+    ]
+    assert resolve_subject_label("Mystery &amp; Detective") == "Mystery & Detective"
+
+
+def test_subjects_split_bisac_category_paths_while_preserving_ratios_and_initialisms():
+    assert normalize_subjects(
+        [
+            "FICTION / Science Fiction / Space Opera",
+            "FICTION / Mystery &amp; Detective / General",
+            "BIOGRAPHY & AUTOBIOGRAPHY / Historical",
+            "Mystery/Thriller",
+            "9/11 Attacks",
+            "TCP/IP",
+        ],
+        limit=12,
+    ) == [
+        "Fiction",
+        "Science Fiction",
+        "Space Opera",
+        "Mystery & Detective",
+        "Biography & autobiography",
+        "Historical",
+        "Mystery",
+        "Thriller",
+        "9/11 Attacks",
+        "TCP/IP",
+    ]
+
+
+def test_subjects_remove_archive_lending_flags_system_tags_and_nyt_charts():
+    assert normalize_subjects(
+        [
+            "In library",
+            "Accessible book",
+            "Protected DAISY",
+            "Borrowable",
+            "Books to borrow",
+            "Lending library",
+            "Internet Archive",
+            "Internet Archive Wishlist",
+            "OverDrive",
+            "Printdisabled",
+            "Books for people with print disabilities",
+            "Readable",
+            "collection:printdisabled",
+            "ia:spaceopera00auth",
+            "openlibrary:work",
+            "https://archive.org/details/example",
+            "Hardcover Fiction",
+            "Combined Print and E-Book Nonfiction",
+            "Combined Print & E-Book Fiction",
+            "Trade Fiction Paperback",
+            "Children's Middle Grade Hardcover",
+            "Advice, How-To & Miscellaneous",
+            "Young Adult Hardcover",
+            "Space opera",
+            "History",
+        ],
+        limit=12,
+    ) == ["Space opera", "History"]
 
 
 def test_embedding_document_uses_clean_subject_text_not_raw_catalog_fields():

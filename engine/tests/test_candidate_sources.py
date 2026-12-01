@@ -258,7 +258,7 @@ def test_migration_backfills_candidate_sources_handles_null_and_dangling_sources
         == "2026-01-05 06:07:08"
     )
 
-    # Migration 34 recovers previously catalog-verified duplicate_identity candidates.
+    # Migration 36 recovers previously catalog-verified duplicate_identity candidates.
     assert (
         row("SELECT status FROM candidates WHERE id=?", (rejected_duplicate_cid,))["status"]
         == "recommended"

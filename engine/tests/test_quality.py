@@ -3973,7 +3973,7 @@ def test_reversible_overlap_reconciliation_across_undo_source_toggle_and_serving
     assert row("SELECT status FROM candidates WHERE id=?", (w3_b,))["status"] == "hidden"
 
 
-def test_migration_34_recovers_prior_overlap_rejections_without_exposing_malformed_or_user_passed_rows(
+def test_migration_36_recovers_prior_overlap_rejections_without_exposing_malformed_or_user_passed_rows(
     tmp_path, monkeypatch
 ):
     from afterword_engine.config import settings
@@ -3985,7 +3985,7 @@ def test_migration_34_recovers_prior_overlap_rejections_without_exposing_malform
     )
     from afterword_engine.learning import create_recommendation_run
 
-    monkeypatch.setattr(settings, "db", str(tmp_path / "migration_34.db"))
+    monkeypatch.setattr(settings, "db", str(tmp_path / "migration_36.db"))
     initialize(seed_demo=False)
 
     with transaction() as con:
@@ -4135,9 +4135,9 @@ def test_migration_34_recovers_prior_overlap_rejections_without_exposing_malform
 
     run_id = create_recommendation_run([active_cand_dict], decision_evidence=evidence)
     with transaction() as con:
-        con.execute("DELETE FROM schema_migrations WHERE version >= 34")
+        con.execute("DELETE FROM schema_migrations WHERE version >= 36")
 
-    # Run Migration 34 twice to verify both correctness and idempotency.
+    # Run Migration 36 twice to verify both correctness and idempotency.
     initialize(seed_demo=False)
     initialize(seed_demo=False)
 

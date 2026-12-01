@@ -405,3 +405,241 @@ def test_parse_smoke_url_and_external_url_mode(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "PASS: setup, sign-in/out" in captured.out
 
+
+def test_find_unlock_account_id_parses_rendered_admin_html():
+    admin_html = """
+    <html><body>
+      <form method="POST" action="?/create">
+        <input type="hidden" name="__profile_id" value="prof-1" />
+        <button type="submit">Create profile</button>
+      </form>
+      <article>
+        <h3>Temp Reader</h3>
+        <form method="POST" action="?/unlock">
+          <input type="hidden" name="__profile_id" value="prof-1" />
+          <input type="hidden" name="account_id" value="acct-temp-99" />
+          <button type="submit" aria-label="Unlock account Temp Reader">Unlock</button>
+        </form>
+      </article>
+      <article>
+        <h3>smoke-reader</h3>
+        <span class="badge">Rate-limited (1 source)</span>
+        <form method="POST" action="?/unlock">
+          <input type="hidden" name="__profile_id" value="prof-1" />
+          <input type="hidden" name="account_id" value="acct-smoke-42" />
+          <button type="submit" aria-label="Unlock account smoke-reader">Unlock</button>
+        </form>
+      </article>
+    </body></html>
+    """
+    assert smoke._find_unlock_account_id(admin_html, "smoke-reader") == "acct-smoke-42"
+    assert smoke._find_unlock_account_id(admin_html, "Temp Reader") == "acct-temp-99"
+    with pytest.raises(AssertionError, match="Missing unlock form"):
+        smoke._find_unlock_account_id(admin_html, "nonexistent")
+
+
+def test_env_flag_parses_bookward_smoke_full_stack(monkeypatch):
+    monkeypatch.delenv("BOOKWARD_SMOKE_FULL_STACK", raising=False)
+    assert smoke._env_flag("BOOKWARD_SMOKE_FULL_STACK") is False
+    for raw in ("", "0", "false", "FALSE", "no", "off"):
+        monkeypatch.setenv("BOOKWARD_SMOKE_FULL_STACK", raw)
+        assert smoke._env_flag("BOOKWARD_SMOKE_FULL_STACK") is False
+    for raw in ("1", "true", "TRUE", "yes", "on", " 1 "):
+        monkeypatch.setenv("BOOKWARD_SMOKE_FULL_STACK", raw)
+        assert smoke._env_flag("BOOKWARD_SMOKE_FULL_STACK") is True
+    monkeypatch.setenv("BOOKWARD_SMOKE_FULL_STACK", "invalid")
+    with pytest.raises(ValueError, match="BOOKWARD_SMOKE_FULL_STACK"):
+        smoke._env_flag("BOOKWARD_SMOKE_FULL_STACK")
+
+
+def test_external_url_full_stack_mode_runs_all_69_requests_without_engine_port(monkeypatch, capsys):
+    from urllib.parse import parse_qs
+    import httpx
+
+    origin = "http://127.0.0.1:3000"
+    accounts: dict[str, dict] = {}
+    sessions: dict[str, str] = {}
+    failed_buckets: dict[tuple[str, str], int] = {}
+    recorded_requests: list[tuple[str, str]] = []
+    real_client = httpx.Client
+
+    def client_ip(request: httpx.Request) -> str:
+        xff = request.headers.get("x-forwarded-for", "").strip()
+        if not xff:
+            return "127.0.0.1"
+        return [part.strip() for part in xff.split(",") if part.strip()][-1]
+
+    def session_username(request: httpx.Request) -> str | None:
+        raw_cookie = request.headers.get("cookie", "")
+        for chunk in raw_cookie.split(";"):
+            name, _, val = chunk.strip().partition("=")
+            if name == "bookward_session" and val in sessions:
+                return sessions[val]
+        return None
+
+    def render_page(profile_id: str, extra: str = "") -> httpx.Response:
+        body = (
+            "<html><body>"
+            f'<form method="post"><input type="hidden" name="__profile_id" value="{profile_id}" /></form>'
+            f"{extra}</body></html>"
+        )
+        return httpx.Response(
+            200,
+            text=body,
+            headers={"content-type": "text/html; charset=utf-8", "cache-control": "private, no-store"},
+        )
+
+    def render_admin(profile_id: str) -> httpx.Response:
+        rows = []
+        for username, acct in accounts.items():
+            label = acct["display_name"] or username
+            locked = sum(
+                1 for (u, _ip), count in failed_buckets.items() if u == username and count >= 10
+            )
+            badge = "<span>Rate-limited</span>" if locked else ""
+            rows.append(
+                f"<article><h3>{label}</h3>{badge}"
+                '<form method="POST" action="?/unlock">'
+                f'<input type="hidden" name="__profile_id" value="{profile_id}" />'
+                f'<input type="hidden" name="account_id" value="{acct["id"]}" />'
+                f'<button type="submit" aria-label="Unlock account {label}">Unlock</button>'
+                "</form></article>"
+            )
+        return render_page(profile_id, "".join(rows))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.raw_path.decode("ascii")
+        recorded_requests.append((request.method, path))
+        user = session_username(request)
+        acct = accounts.get(user) if user else None
+
+        if request.method == "GET":
+            if path == "/login":
+                return httpx.Response(200, text="<html><body>login</body></html>")
+            if path == "/api/v1/recommendations":
+                return httpx.Response(401, text="Unauthorized")
+            if path.startswith("/api/recommendations"):
+                if not acct:
+                    return httpx.Response(401, json={"detail": "Unauthorized"})
+                return httpx.Response(200, json={"items": []})
+            if not acct:
+                return httpx.Response(303, headers={"location": "/login"})
+            if acct["must_change"] and not path.startswith("/account"):
+                return httpx.Response(303, headers={"location": "/account?force_password_change=1"})
+            if path == "/admin":
+                return render_admin(acct["profile_id"])
+            if path in {"/", "/?view=sources", "/?view=settings", "/account", "/account?force_password_change=1"}:
+                return render_page(acct["profile_id"])
+            return httpx.Response(404, text="Not Found")
+
+        raw_body = request.content
+        if path == "/?/importGoodreadsCsv":
+            limit_msg = "Goodreads CSV exports must be 10 MB or smaller (up to 20,000 books)."
+            if len(raw_body) > 12_000_000:
+                if request.headers.get("x-sveltekit-action") == "true":
+                    return httpx.Response(413, json={"detail": limit_msg, "message": limit_msg})
+                return httpx.Response(
+                    413,
+                    text=f"<html><body>{limit_msg}</body></html>",
+                    headers={"content-type": "text/html; charset=utf-8"},
+                )
+            if len(raw_body) > 10_000_000 or b"oversized-10m.csv" in raw_body:
+                return httpx.Response(413, json={"type": "failure", "status": 413, "data": limit_msg})
+            if b"bad.csv" in raw_body:
+                return httpx.Response(400, json={"type": "failure", "status": 400})
+            return httpx.Response(200, json={"type": "success", "status": 200})
+
+        if request.headers.get("origin") != origin:
+            return httpx.Response(403, json={"detail": "Bad origin", "message": "Bad origin"})
+
+        form = {k: v[0] for k, v in parse_qs(raw_body.decode("utf-8")).items()}
+        if path == "/login?/setup":
+            username = form["username"]
+            accounts[username] = {
+                "id": "acct-admin-1",
+                "profile_id": "prof-admin-1",
+                "display_name": username,
+                "secret": form["password"],
+                "must_change": False,
+            }
+            sessions["tok-admin"] = username
+            return httpx.Response(
+                303,
+                headers={"location": "/", "set-cookie": "bookward_session=tok-admin; Path=/; HttpOnly"},
+            )
+
+        if path == "/login?/login":
+            username = form["username"]
+            bucket = (username, client_ip(request))
+            if failed_buckets.get(bucket, 0) >= 10:
+                return httpx.Response(
+                    429,
+                    text="Too many sign-in attempts from this address.",
+                    headers={"retry-after": "900"},
+                )
+            target = accounts.get(username)
+            if not target or form["password"] != target["secret"]:
+                failed_buckets[bucket] = failed_buckets.get(bucket, 0) + 1
+                return httpx.Response(401, text="Username or password is incorrect.")
+            failed_buckets.pop(bucket, None)
+            tok = f"tok-{username}-{len(sessions)}"
+            sessions[tok] = username
+            return httpx.Response(
+                303,
+                headers={"location": "/", "set-cookie": f"bookward_session={tok}; Path=/; HttpOnly"},
+            )
+
+        if not acct:
+            return httpx.Response(303, headers={"location": "/login"})
+        if form.get("__profile_id") != acct["profile_id"]:
+            return httpx.Response(409, text="Stale profile")
+
+        if path == "/auth/logout":
+            return httpx.Response(
+                303,
+                headers={"location": "/login", "set-cookie": "bookward_session=; Path=/; Max-Age=0"},
+            )
+        if path == "/admin?/create":
+            username = form["username"]
+            accounts[username] = {
+                "id": "acct-reader-2",
+                "profile_id": "prof-reader-2",
+                "display_name": form.get("display_name", username),
+                "secret": form["password"],
+                "must_change": True,
+            }
+            return render_admin(acct["profile_id"])
+        if path == "/admin?/unlock":
+            target_id = form["account_id"]
+            unlocked_user = next(u for u, a in accounts.items() if a["id"] == target_id)
+            assert unlocked_user == "smoke-reader"
+            for key in [key for key in failed_buckets if key[0] == unlocked_user]:
+                del failed_buckets[key]
+            return render_admin(acct["profile_id"])
+        if path == "/account?/changePassword":
+            assert form["current_password"] == acct["secret"]
+            acct["secret"] = form["new_password"]
+            acct["must_change"] = False
+            return render_page(acct["profile_id"], "<p>Password updated.</p>")
+
+        return httpx.Response(404, text="Not Found")
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        smoke.httpx,
+        "Client",
+        lambda *args, **kwargs: real_client(*args, transport=transport, **kwargs),
+    )
+    monkeypatch.setenv("BOOKWARD_SMOKE_URL", origin)
+    monkeypatch.setenv("BOOKWARD_SMOKE_FULL_STACK", "1")
+
+    smoke.main()
+
+    assert len(recorded_requests) == 69
+    captured = capsys.readouterr()
+    assert captured.out.strip() == (
+        "PASS: setup, sign-in/out, multi-IP isolation, HTTP 429 alerts, "
+        "forced password rotation under lockout, admin unlock, SSR form bindings, "
+        "CSV uploads, API authentication"
+    )
+    assert captured.err == ""

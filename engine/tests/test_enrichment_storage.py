@@ -677,6 +677,384 @@ def test_verified_catalog_synopsis_replaces_an_initial_source_blurb(database, mo
     assert provenance["provider_id"] == "/works/OL987W"
 
 
+def test_refresh_missing_candidate_metadata_heals_apple_price_table_blurbs_and_queues_rescore(
+    database, monkeypatch
+):
+    from afterword_engine.database import persist_metadata_field_provenance
+
+    checked_recently = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        apple_source_id = con.execute(
+            "SELECT id FROM sources WHERE url='https://itunes.apple.com/us/rss/topaudiobooks/limit=50/xml'"
+        ).fetchone()[0]
+        curated_source_id = con.execute(
+            "INSERT INTO sources(name,url) VALUES(?,?)",
+            ("Editorial list", "https://example.com/editorial"),
+        ).lastrowid
+        corrupted_id = con.execute(
+            """INSERT INTO candidates(
+                title,author,description,cover_url,release_date,date_kind,genres,
+                source_url,source_id,status,normalized_key
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "Corrupted Audiobook",
+                "Jane Narrator",
+                "Corrupted Audiobook Jane Narrator Genre: Sci-Fi & Fantasy Price: $14.99 Publish Date: November 1, 2026",
+                "https://is1-ssl.mzstatic.com/image/thumb/Publication/100x100bb.png",
+                "2026-11-01",
+                "source",
+                json.dumps(["Science Fiction"]),
+                "https://books.apple.com/us/audiobook/corrupted-audiobook/id555",
+                apple_source_id,
+                "recommended",
+                "corrupted audiobook jane narrator",
+            ),
+        ).lastrowid
+        pending_apple_id = con.execute(
+            """INSERT INTO candidates(
+                title,author,description,cover_url,release_date,date_kind,genres,
+                source_url,source_id,status,normalized_key
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "Pending Audiobook",
+                "Jane Narrator",
+                "Pending Audiobook Jane Narrator Genre: Mystery Price: $12.99 Publish Date: October 5, 2026",
+                "https://is1-ssl.mzstatic.com/image/thumb/Publication/100x100bb.png",
+                "2026-10-05",
+                "source",
+                json.dumps(["Mystery"]),
+                "https://books.apple.com/us/audiobook/pending-audiobook/id556",
+                apple_source_id,
+                "new",
+                "pending audiobook jane narrator",
+            ),
+        ).lastrowid
+        curated_id = con.execute(
+            """INSERT INTO candidates(
+                title,author,description,cover_url,release_date,date_kind,genres,
+                source_url,source_id,status,normalized_key
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "Curated Apple Ebook",
+                "Jane Narrator",
+                "A genuine Apple Books synopsis that must remain untouched.",
+                "https://is1-ssl.mzstatic.com/image/thumb/Publication/170x170bb.png",
+                "2026-11-01",
+                "source",
+                json.dumps(["Science Fiction"]),
+                "https://books.apple.com/us/book/curated-apple-ebook/id557",
+                apple_source_id,
+                "recommended",
+                "curated apple ebook jane narrator",
+            ),
+        ).lastrowid
+        editorial_id = con.execute(
+            """INSERT INTO candidates(
+                title,author,description,cover_url,release_date,date_kind,genres,
+                source_url,source_id,status,normalized_key
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "Non-Apple Review",
+                "Critic Writer",
+                "Review header Genre: Literary Price: $28 Publish Date: May 1, 2026",
+                "https://images.example.com/cover.jpg",
+                "2026-05-01",
+                "source",
+                json.dumps(["Literary Fiction"]),
+                "https://example.com/editorial/review-1",
+                curated_source_id,
+                "recommended",
+                "non-apple review critic writer",
+            ),
+        ).lastrowid
+        for cid, q_status in (
+            (corrupted_id, "accepted"),
+            (pending_apple_id, "pending"),
+            (curated_id, "accepted"),
+            (editorial_id, "accepted"),
+        ):
+            con.execute(
+                """UPDATE candidate_quality SET
+                    quality_status=?,metadata_version=?,metadata_checked_at=?
+                WHERE candidate_id=?""",
+                (q_status, METADATA_NORMALIZATION_VERSION, checked_recently, cid),
+            )
+        for cid, src_id in (
+            (corrupted_id, apple_source_id),
+            (pending_apple_id, apple_source_id),
+            (curated_id, apple_source_id),
+            (editorial_id, curated_source_id),
+        ):
+            persist_metadata_field_provenance(
+                con,
+                "candidate",
+                cid,
+                "description",
+                {
+                    "metadata_provenance": {
+                        "fields": {
+                            "description": {
+                                "provider": "source",
+                                "provider_id": str(src_id),
+                                "kind": "source_item",
+                            }
+                        },
+                        "source_payloads": [],
+                    }
+                },
+                default_provider="source",
+                default_provider_id=str(src_id),
+                default_confidence=1.0,
+            )
+
+    async def enrich(items):
+        assert [item["id"] for item in items] == [corrupted_id]
+        assert items[0]["description"] == ""
+        item = dict(items[0])
+        item.update(
+            {
+                "description": "Backfilled verified audiobook synopsis from Open Library.",
+                "_metadata_provider": "openlibrary",
+                "_metadata_provider_id": "/works/OL555W",
+                "_description_provider": "openlibrary",
+                "_description_provider_id": "/works/OL555W",
+                "_metadata_provenance": {
+                    "fetched_at": "2026-11-28T12:00:00Z",
+                    "fields": {
+                        "description": {
+                            "provider": "openlibrary",
+                            "provider_id": "/works/OL555W",
+                            "kind": "synopsis",
+                            "source_field": "description",
+                        }
+                    },
+                    "source_payloads": [
+                        {
+                            "provider": "openlibrary",
+                            "provider_id": "/works/OL555W",
+                            "payload": {
+                                "key": "/works/OL555W",
+                                "description": "Backfilled verified audiobook synopsis from Open Library.",
+                            },
+                        }
+                    ],
+                },
+            }
+        )
+        return [item]
+
+    monkeypatch.setattr(ingestion, "enrich_book_metadata", enrich)
+    assert ingestion.candidate_metadata_refresh_remaining() == 1
+
+    result = asyncio.run(handle_job("metadata"))
+    assert result["metadata"] == 2
+    assert result["remaining"] == 0
+    assert result["score_job_id"]
+
+    repaired = row("SELECT description FROM candidates WHERE id=?", (corrupted_id,))
+    assert repaired["description"] == "Backfilled verified audiobook synopsis from Open Library."
+    repaired_prov = rows(
+        "SELECT provider,provider_id FROM metadata_field_provenance "
+        "WHERE entity_type='candidate' AND entity_id=? AND field='description'",
+        (corrupted_id,),
+    )
+    assert [(item["provider"], item["provider_id"]) for item in repaired_prov] == [
+        ("openlibrary", "/works/OL555W")
+    ]
+
+    # Pending Apple row was cleared, had its source provenance deleted, and reset metadata_checked_at=NULL
+    # so once accepted it immediately qualifies for candidate_metadata_refresh_remaining.
+    pending_row = row("SELECT description FROM candidates WHERE id=?", (pending_apple_id,))
+    pending_quality = row(
+        "SELECT metadata_checked_at FROM candidate_quality WHERE candidate_id=?",
+        (pending_apple_id,),
+    )
+    pending_prov = rows(
+        "SELECT provider FROM metadata_field_provenance "
+        "WHERE entity_type='candidate' AND entity_id=? AND field='description'",
+        (pending_apple_id,),
+    )
+    assert pending_row["description"] == ""
+    assert pending_quality["metadata_checked_at"] is None
+    assert pending_prov == []
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+            (pending_apple_id,),
+        )
+    assert ingestion.candidate_metadata_refresh_remaining() == 1
+
+    # Genuine Apple blurbs and non-Apple source blurbs remain untouched with provider='source'.
+    assert (
+        row("SELECT description FROM candidates WHERE id=?", (curated_id,))["description"]
+        == "A genuine Apple Books synopsis that must remain untouched."
+    )
+    assert (
+        row("SELECT description FROM candidates WHERE id=?", (editorial_id,))["description"]
+        == "Review header Genre: Literary Price: $28 Publish Date: May 1, 2026"
+    )
+
+
+def test_scan_source_extends_truncated_source_blurbs_while_protecting_curated_and_catalog_blurbs(
+    database, monkeypatch
+):
+    from afterword_engine.database import persist_metadata_field_provenance
+
+    feed_items = [
+        {
+            "title": "Ellipsis Teaser Book",
+            "author": "Writer One",
+            "description": "In a city of glass towers, Mara discovers an ancient archive that threatens the council.",
+            "cover_url": "https://i.gr-assets.com/book1.jpg",
+            "source_url": "https://www.goodreads.com/book/show/1",
+            "release_date": "2026-01-01",
+            "genres": ["Science Fiction"],
+        },
+        {
+            "title": "Prefix Teaser Book",
+            "author": "Writer Two",
+            "description": "A quiet station on the edge of space receives a signal from Earth after forty years of silence.",
+            "cover_url": "https://i.gr-assets.com/book2.jpg",
+            "source_url": "https://www.goodreads.com/book/show/2",
+            "release_date": "2026-01-01",
+            "genres": ["Science Fiction"],
+        },
+        {
+            "title": "Curated Different Blurb",
+            "author": "Writer Three",
+            "description": "A completely different Goodreads summary that does not extend the curated review.",
+            "cover_url": "https://i.gr-assets.com/book3.jpg",
+            "source_url": "https://www.goodreads.com/book/show/3",
+            "release_date": "2026-01-01",
+            "genres": ["Science Fiction"],
+        },
+        {
+            "title": "Catalog Verified Book",
+            "author": "Writer Four",
+            "description": "Verified catalog teaser extended by a feed that must not overwrite catalog provenance.",
+            "cover_url": "https://i.gr-assets.com/book4.jpg",
+            "source_url": "https://www.goodreads.com/book/show/4",
+            "release_date": "2026-01-01",
+            "genres": ["Science Fiction"],
+        },
+    ]
+
+    async def fake_fetch(_url):
+        return "text/html", [dict(item) for item in feed_items]
+
+    async def passthrough(items):
+        return items
+
+    monkeypatch.setattr(ingestion, "_fetch_and_parse_source", fake_fetch)
+    monkeypatch.setattr(ingestion, "enrich_penguin_random_house_items", passthrough)
+    monkeypatch.setattr(ingestion, "enrich_book_metadata", passthrough)
+
+    with transaction() as con:
+        goodreads_id = con.execute(
+            "SELECT id FROM sources WHERE url='https://www.goodreads.com/genres/science-fiction'"
+        ).fetchone()[0]
+        pw_id = con.execute(
+            "SELECT id FROM sources WHERE url='https://www.publishersweekly.com/pw/reviews/starred.html'"
+        ).fetchone()[0]
+
+        ellipsis_cid = con.execute(
+            "INSERT INTO candidates(title,author,description,source_id,normalized_key) VALUES(?,?,?,?,?)",
+            (
+                "Ellipsis Teaser Book",
+                "Writer One",
+                "In a city of glass towers, Mara discovers...",
+                goodreads_id,
+                ingestion.normalize_key("Ellipsis Teaser Book", "Writer One"),
+            ),
+        ).lastrowid
+        prefix_cid = con.execute(
+            "INSERT INTO candidates(title,author,description,source_id,normalized_key) VALUES(?,?,?,?,?)",
+            (
+                "Prefix Teaser Book",
+                "Writer Two",
+                "A quiet station on the edge of space receives a signal",
+                goodreads_id,
+                ingestion.normalize_key("Prefix Teaser Book", "Writer Two"),
+            ),
+        ).lastrowid
+        curated_cid = con.execute(
+            "INSERT INTO candidates(title,author,description,source_id,normalized_key) VALUES(?,?,?,?,?)",
+            (
+                "Curated Different Blurb",
+                "Writer Three",
+                "Starred editorial review praising the novel's spare prose.",
+                pw_id,
+                ingestion.normalize_key("Curated Different Blurb", "Writer Three"),
+            ),
+        ).lastrowid
+        catalog_cid = con.execute(
+            "INSERT INTO candidates(title,author,description,source_id,normalized_key) VALUES(?,?,?,?,?)",
+            (
+                "Catalog Verified Book",
+                "Writer Four",
+                "Verified catalog teaser",
+                goodreads_id,
+                ingestion.normalize_key("Catalog Verified Book", "Writer Four"),
+            ),
+        ).lastrowid
+
+        for cid, provider, provider_id in (
+            (ellipsis_cid, "source", str(goodreads_id)),
+            (prefix_cid, "source", str(goodreads_id)),
+            (curated_cid, "source", str(pw_id)),
+            (catalog_cid, "openlibrary", "/works/OL444W"),
+        ):
+            persist_metadata_field_provenance(
+                con,
+                "candidate",
+                cid,
+                "description",
+                {
+                    "metadata_provenance": {
+                        "fields": {
+                            "description": {
+                                "provider": provider,
+                                "provider_id": provider_id,
+                                "kind": "source_item" if provider == "source" else "synopsis",
+                            }
+                        },
+                        "source_payloads": [],
+                    }
+                },
+                default_provider=provider,
+                default_provider_id=provider_id,
+                default_confidence=1.0,
+            )
+
+    source_row = row("SELECT * FROM sources WHERE id=?", (goodreads_id,))
+    assert asyncio.run(ingestion.scan_source(source_row)) == 4
+
+    assert (
+        row("SELECT description FROM candidates WHERE id=?", (ellipsis_cid,))["description"]
+        == "In a city of glass towers, Mara discovers an ancient archive that threatens the council."
+    )
+    assert (
+        row("SELECT description FROM candidates WHERE id=?", (prefix_cid,))["description"]
+        == "A quiet station on the edge of space receives a signal from Earth after forty years of silence."
+    )
+    assert (
+        row("SELECT description FROM candidates WHERE id=?", (curated_cid,))["description"]
+        == "Starred editorial review praising the novel's spare prose."
+    )
+    assert (
+        row("SELECT description FROM candidates WHERE id=?", (catalog_cid,))["description"]
+        == "Verified catalog teaser"
+    )
+    for cid in (ellipsis_cid, prefix_cid, curated_cid):
+        provs = rows(
+            "SELECT provider FROM metadata_field_provenance "
+            "WHERE entity_type='candidate' AND entity_id=? AND field='description'",
+            (cid,),
+        )
+        assert [item["provider"] for item in provs] == ["source"]
+
+
 def test_legacy_catalog_dates_are_normalized_only_when_valid(database):
     values = [
         ("Legacy year", "1998", "catalog"),
@@ -1999,7 +2377,7 @@ def test_migration_33_decouples_work_ids_verifies_source_isbns_and_requeues_only
     )
     con.commit()
 
-    # Verify Migration 33 standalone SQL requeues only unverified catalog-ISBN overlaps before Migration 34 runs.
+    # Verify Migration 33 standalone SQL requeues only unverified catalog-ISBN overlaps before Migration 36 runs.
     _execute_migration_script(con, dict(MIGRATIONS)[33])
     con.execute("INSERT INTO schema_migrations(version) VALUES(33)")
     con.commit()
@@ -2025,7 +2403,7 @@ def test_migration_33_decouples_work_ids_verifies_source_isbns_and_requeues_only
 
     assert row("SELECT version FROM schema_migrations WHERE version=32") == {"version": 32}
     assert row("SELECT version FROM schema_migrations WHERE version=33") == {"version": 33}
-    assert row("SELECT version FROM schema_migrations WHERE version=34") == {"version": 34}
+    assert row("SELECT version FROM schema_migrations WHERE version=36") == {"version": 36}
     quality_columns = {
         col["name"]: col for col in rows("PRAGMA table_info(candidate_quality)")
     }
@@ -2128,7 +2506,7 @@ def test_migration_33_decouples_work_ids_verifies_source_isbns_and_requeues_only
         (hard_flag_overlap,),
     ) == {"quality_status": "rejected"}
 
-    # Migration 34 recovers non-user-dismissed prior read_overlap rows out of permanent rejection.
+    # Migration 36 recovers non-user-dismissed prior read_overlap rows out of permanent rejection.
     for recovered_overlap_cid, expected_verified in (
         (no_quality_isbn_overlap, 0),
         (source_isbn_overlap, 1),
@@ -2862,3 +3240,66 @@ def test_aborted_quality_recovery_job_requeues_without_triggering_cooldown(
         )
     assert final_job == {"status": "complete", "attempts": 1}
     assert attempts == 2
+
+
+def test_metadata_job_scrubs_stored_candidate_subjects_and_queues_single_deduped_score_job(
+    database, monkeypatch
+):
+    with transaction() as con:
+        con.execute("DELETE FROM jobs WHERE kind='score'")
+        cid = con.execute(
+            "INSERT INTO candidates(title,author,description,cover_url,source_url,release_date,date_kind,genres,normalized_key) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                "Complete Candidate With Noisy Subjects",
+                "Steady Writer",
+                "Already has a verified synopsis.",
+                "https://covers.openlibrary.org/b/id/987654-L.jpg",
+                "https://example.com/noisy-book",
+                "2023-05-10",
+                "day",
+                json.dumps(
+                    [
+                        "In library",
+                        "Accessible book",
+                        "Protected DAISY",
+                        "Hardcover Fiction",
+                        "FICTION / Mystery &amp; Detective / Cozy",
+                    ]
+                ),
+                "complete candidate with noisy subjects steady writer",
+            ),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version=?,metadata_version=?,metadata_checked_at='2026-10-01T00:00:00+00:00' "
+            "WHERE candidate_id=?",
+            (QUALITY_VERSION, METADATA_NORMALIZATION_VERSION, cid),
+        )
+
+    provider_calls = []
+
+    async def fail_if_provider_called(items, **_kwargs):
+        provider_calls.append(items)
+        return items
+
+    from afterword_engine import ingestion as ingestion_mod
+
+    monkeypatch.setattr(ingestion_mod, "enrich_book_metadata", fail_if_provider_called)
+
+    first = asyncio.run(handle_job("metadata"))
+    assert first["metadata"] == 1
+    assert provider_calls == []
+    assert json.loads(row("SELECT genres FROM candidates WHERE id=?", (cid,))["genres"]) == [
+        "Fiction",
+        "Mystery & Detective",
+        "Cozy",
+    ]
+    queued_scores = row("SELECT COUNT(*) AS count FROM jobs WHERE kind='score' AND status='queued'")["count"]
+    assert queued_scores == 1
+
+    # Running metadata maintenance again with the score job still queued neither re-updates
+    # clean rows nor creates duplicate score jobs.
+    second = asyncio.run(handle_job("metadata"))
+    assert second["metadata"] == 0
+    assert provider_calls == []
+    assert row("SELECT COUNT(*) AS count FROM jobs WHERE kind='score' AND status='queued'")["count"] == 1

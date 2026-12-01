@@ -51,6 +51,7 @@ from .covers import (
 from .database import connect, persist_metadata_field_provenance, private_setting, row, rows, transaction
 from .http_bounds import JSON_CONTENT_TYPES, stream_response_async
 from .identity import (
+    AsymmetricIdentityLookup,
     ReadIdentityIndex,
     _AUTHOR_SUFFIXES,
     _OPEN_LIBRARY_EDITION,
@@ -3441,15 +3442,16 @@ def _dedupe_and_hide(con) -> int:
         ).fetchall()
     )
 
-    currently_reading_keys: set[tuple[str, ...]] = set()
+    currently_reading_rows: list[dict[str, Any]] = []
     try:
         for shelf_row in con.execute(
             "SELECT title, author, additional_authors, isbn, openlibrary_work_id "
             "FROM goodreads_shelf_items WHERE shelf='currently-reading'"
         ).fetchall():
-            currently_reading_keys.update(book_row_identity_match_keys(dict(shelf_row)))
+            currently_reading_rows.append(dict(shelf_row))
     except Exception:
         pass
+    currently_reading_lookup = AsymmetricIdentityLookup.from_rows(currently_reading_rows)
 
     dismissed_work_keys = book_identity_match_index(
         con.execute(
@@ -3486,7 +3488,7 @@ def _dedupe_and_hide(con) -> int:
             hide_candidate(item, "shortlisted_overlap")
             continue
         if str(item["status"]) == "hidden" and (
-            (keys & currently_reading_keys) or (keys & dismissed_work_keys)
+            currently_reading_lookup.matches(item) or (keys & dismissed_work_keys)
         ):
             continue
         eligible.append((item, keys))
