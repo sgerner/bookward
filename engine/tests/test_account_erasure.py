@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import logging
 from pathlib import Path
 import sqlite3
@@ -391,7 +391,7 @@ def test_self_delete_oidc_only_account_enforces_recent_authentication(identity_s
     _populate_profile_activity(sso_user["profile_id"])
     session_token, _ = profiles.create_session(sso_user["id"])
 
-    stale_created_at = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat(
+    stale_created_at = (datetime.now(UTC) - timedelta(minutes=15)).isoformat(
         timespec="seconds"
     )
     with profiles.auth_connect() as con:
@@ -1172,7 +1172,7 @@ def test_reset_reading_history_enforces_password_and_oidc_window_and_preserves_b
     )
     sso_seeded = _populate_profile_activity(sso_reader["profile_id"])
     stale_token, _ = profiles.create_session(sso_reader["id"])
-    stale_created_at = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat(
+    stale_created_at = (datetime.now(UTC) - timedelta(minutes=15)).isoformat(
         timespec="seconds"
     )
     with profiles.auth_connect() as con:
@@ -1219,7 +1219,7 @@ def test_backup_scheduler_prunes_expired_snapshots_for_disabled_profiles(
     monkeypatch.setattr(backups, "BACKUP_INITIAL_DELAY_SECONDS", 0)
     monkeypatch.setattr(backups, "BACKUP_POLL_SECONDS", 0.05)
 
-    base = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
+    base = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
     with profile_scope(profile_id):
         first_created = backups.create_backup()
         second_created = backups.create_backup()
@@ -1754,7 +1754,7 @@ def test_backup_scheduler_prunes_unregistered_orphan_backups_and_removes_empty_f
     monkeypatch.setattr(backups, "BACKUP_INITIAL_DELAY_SECONDS", 0)
     monkeypatch.setattr(backups, "BACKUP_POLL_SECONDS", 0.05)
 
-    base = datetime(2026, 2, 1, 0, 0, tzinfo=timezone.utc)
+    base = datetime(2026, 2, 1, 0, 0, tzinfo=UTC)
     monkeypatch.setattr(backups, "_utc_now", lambda: base + timedelta(days=4, hours=12))
     backups.restore_auth_backup(snap["id"])
 

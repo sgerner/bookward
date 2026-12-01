@@ -1,6 +1,6 @@
 """Protocol tests for the private typed-retrieval evaluator."""
 import asyncio
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 import sys
 
@@ -131,13 +131,13 @@ def test_description_projection_accepts_synopsis_text_only():
 
 
 def test_seed_policies_use_only_strictly_earlier_high_rated_reads():
-    start = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    start = datetime(2020, 1, 1, tzinfo=UTC)
     history = [
         record(index + 1, f"Book {index}", f"Writer {index}", start + timedelta(days=index))
         for index in range(6)
     ]
     boundary = date(2020, 1, 7)
-    history.append(record(7, "Boundary Book", "Boundary Writer", datetime(2020, 1, 7, tzinfo=timezone.utc)))
+    history.append(record(7, "Boundary Book", "Boundary Writer", datetime(2020, 1, 7, tzinfo=UTC)))
 
     current = study.choose_seed_reads(history, "current", boundary_day=boundary)
     recent = study.choose_seed_reads(history, "recent", boundary_day=boundary)
