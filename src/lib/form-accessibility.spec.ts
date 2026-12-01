@@ -1,9 +1,10 @@
 import { render } from 'svelte/server';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import LoginPage from '../routes/login/+page.svelte';
 import AccountPage from '../routes/account/+page.svelte';
 import AdminPage from '../routes/admin/+page.svelte';
+import { CdpBrowserSession, compileSvelteClientBundle } from './components/svelte-dom-test-harness';
 
 function duplicateIds(html: string): string[] {
 	const seen = new Set<string>();
@@ -14,6 +15,73 @@ function duplicateIds(html: string): string[] {
 		seen.add(id);
 	}
 	return [...duplicates];
+}
+
+function stripHtmlComments(html: string): string {
+	let out = '';
+	let cursor = 0;
+	while (cursor < html.length) {
+		const commentStart = html.indexOf('<!--', cursor);
+		if (commentStart === -1) {
+			out += html.slice(cursor);
+			break;
+		}
+		out += html.slice(cursor, commentStart);
+		const commentEnd = html.indexOf('-->', commentStart + 4);
+		if (commentEnd === -1) {
+			out += html.slice(commentStart);
+			break;
+		}
+		cursor = commentEnd + 3;
+	}
+	return out;
+}
+
+function labelInnerHtml(html: string, forId: string): string | null {
+	const marker = `<label for="${forId}"`;
+	const start = html.indexOf(marker);
+	if (start === -1) return null;
+	const afterMarker = html[start + marker.length];
+	if (afterMarker !== ' ' && afterMarker !== '>') return null;
+	const openEnd = html.indexOf('>', start + marker.length);
+	if (openEnd === -1) return null;
+	const closeStart = html.indexOf('</label>', openEnd + 1);
+	if (closeStart === -1) return null;
+	return stripHtmlComments(html.slice(openEnd + 1, closeStart));
+}
+
+function openingTagById(html: string, id: string): string | null {
+	const marker = `id="${id}"`;
+	const idPos = html.indexOf(marker);
+	if (idPos === -1) return null;
+	const tagStart = html.lastIndexOf('<', idPos);
+	if (tagStart === -1) return null;
+	const tagEnd = html.indexOf('>', idPos + marker.length);
+	if (tagEnd === -1) return null;
+	return html.slice(tagStart, tagEnd + 1);
+}
+
+function countOpeningTags(html: string, tagName: string, requiredAttr?: string): number {
+	const prefix = `<${tagName}`;
+	let count = 0;
+	let cursor = 0;
+	while (cursor < html.length) {
+		const start = html.indexOf(prefix, cursor);
+		if (start === -1) break;
+		const nextChar = html[start + prefix.length];
+		if (nextChar === ' ' || nextChar === '>' || nextChar === '\n' || nextChar === '\t') {
+			const end = html.indexOf('>', start + prefix.length);
+			if (end === -1) break;
+			const tag = html.slice(start, end + 1);
+			if (!requiredAttr || tag.includes(requiredAttr)) {
+				count += 1;
+			}
+			cursor = end + 1;
+		} else {
+			cursor = start + prefix.length;
+		}
+	}
+	return count;
 }
 
 const baseLoginData = {
@@ -311,5 +379,810 @@ describe('auth form accessibility SSR markup', () => {
 		}).body;
 		expect(unmatchedAccountHtml).toContain('Account not found.');
 		expect((unmatchedAccountHtml.match(/role="alert"/g) ?? []).length).toBe(1);
+	});
+
+	it('preserves native HTML constraints without static novalidate, adds pattern titles, and names /account and /admin landmarks in SSR HTML', () => {
+		const setupHtml = render(LoginPage, {
+			props: { data: { ...baseLoginData, setup_required: true }, form: null } as never
+		}).body;
+		const loginHtml = render(LoginPage, {
+			props: { data: baseLoginData, form: null } as never
+		}).body;
+		const accountHtml = render(AccountPage, {
+			props: {
+				data: {
+					user: {
+						id: 'u-1',
+						profile_id: 'prof-1',
+						username: 'alice',
+						display_name: 'Alice',
+						role: 'admin',
+						must_change_password: false
+					},
+					methods: { password_enabled: true, oidc_identities: [] },
+					oidcEnabled: true,
+					forcePasswordChange: false,
+					reauthenticationRequired: false,
+					identityLinked: false,
+					linkError: false
+				},
+				form: null
+			} as never
+		}).body;
+		const adminHtml = render(AdminPage, {
+			props: {
+				data: {
+					user: { id: 'admin-1', profile_id: 'prof-admin' },
+					current_user_id: 'admin-1',
+					identityBackup: null,
+					accounts: [
+						{
+							id: 'admin-1',
+							profile_id: 'prof-admin',
+							username: 'admin',
+							display_name: 'Admin',
+							role: 'admin',
+							status: 'active'
+						},
+						{
+							id: 'user-2',
+							profile_id: 'prof-2',
+							username: 'alice',
+							display_name: 'Alice',
+							role: 'user',
+							status: 'active'
+						}
+					]
+				},
+				form: null
+			} as never
+		}).body;
+
+		for (const html of [setupHtml, loginHtml, accountHtml, adminHtml]) {
+			expect(duplicateIds(html)).toEqual([]);
+			expect(html).not.toMatch(/\bnovalidate\b/i);
+		}
+
+		const setupUsernameTag = openingTagById(setupHtml, 'setup-username') ?? '';
+		expect(setupUsernameTag).toContain('required');
+		expect(setupUsernameTag).toContain('maxlength="160"');
+		const setupPasswordTag = openingTagById(setupHtml, 'setup-password') ?? '';
+		expect(setupPasswordTag).toContain('minlength="12"');
+		expect(setupPasswordTag).toContain('required');
+		const loginUsernameTag = openingTagById(loginHtml, 'login-username') ?? '';
+		expect(loginUsernameTag).toContain('required');
+		expect(loginUsernameTag).toContain('maxlength="160"');
+		const loginPasswordTag = openingTagById(loginHtml, 'login-password') ?? '';
+		expect(loginPasswordTag).toContain('required');
+
+		expect(labelInnerHtml(accountHtml, 'account-current-password')).toBe(
+			'Current password<span class="sr-only"> to change your password</span>'
+		);
+		expect(labelInnerHtml(accountHtml, 'reset-history-current-password')).toBe(
+			'Current password<span class="sr-only"> to reset your reading history</span>'
+		);
+		expect(labelInnerHtml(accountHtml, 'delete-account-current-password')).toBe(
+			'Current password<span class="sr-only"> to delete your account</span>'
+		);
+		expect(labelInnerHtml(accountHtml, 'reset-history-confirm')).toBe(
+			'Confirmation<span class="sr-only"> to reset your reading history</span>'
+		);
+		expect(labelInnerHtml(accountHtml, 'delete-account-confirm')).toBe(
+			'Confirmation<span class="sr-only"> to delete your account</span>'
+		);
+
+		const adversarialComments =
+			'<label for="account-current-password">Current password<!--' +
+			'--><!--'.repeat(5000) +
+			'X<span class="sr-only"> to change your password</span></label>';
+		expect(labelInnerHtml(adversarialComments, 'account-current-password')).toBe(
+			'Current password<!--X<span class="sr-only"> to change your password</span>'
+		);
+
+		const resetConfirmTag = openingTagById(accountHtml, 'reset-history-confirm') ?? '';
+		expect(resetConfirmTag).toContain('pattern="RESET"');
+		expect(resetConfirmTag).toContain('title="Type RESET in uppercase to confirm."');
+		expect(resetConfirmTag).toContain('required');
+
+		const deleteConfirmTag = openingTagById(accountHtml, 'delete-account-confirm') ?? '';
+		expect(deleteConfirmTag).toContain('pattern="DELETE"');
+		expect(deleteConfirmTag).toContain('title="Type DELETE in uppercase to confirm."');
+		expect(deleteConfirmTag).toContain('required');
+
+		for (const headingId of [
+			'account-password-heading',
+			'account-sso-heading',
+			'account-sessions-heading',
+			'account-reset-history-heading',
+			'account-delete-heading'
+		]) {
+			expect(accountHtml).toContain(`aria-labelledby="${headingId}"`);
+			expect(accountHtml).toContain(`id="${headingId}"`);
+		}
+		expect(countOpeningTags(accountHtml, 'section')).toBe(5);
+		expect(countOpeningTags(accountHtml, 'section', 'aria-labelledby="')).toBe(5);
+
+		for (const headingId of [
+			'admin-create-account-heading',
+			'admin-accounts-heading',
+			'admin-backups-heading',
+			'account-heading-admin-1',
+			'account-heading-user-2'
+		]) {
+			expect(adminHtml).toContain(`aria-labelledby="${headingId}"`);
+			expect(adminHtml).toContain(`id="${headingId}"`);
+		}
+		expect(countOpeningTags(adminHtml, 'section')).toBe(3);
+		expect(countOpeningTags(adminHtml, 'section', 'aria-labelledby="')).toBe(3);
+		expect(countOpeningTags(adminHtml, 'article')).toBe(2);
+		expect(countOpeningTags(adminHtml, 'article', 'aria-labelledby="')).toBe(2);
+	});
+});
+
+type RawAxNode = {
+	ignored?: boolean;
+	role?: { value?: string };
+	name?: { value?: string };
+};
+
+describe('auth form progressive validation and landmarks in Chromium AXTree', () => {
+	let session: CdpBrowserSession;
+
+	beforeAll(async () => {
+		const bundle = await compileSvelteClientBundle({
+			entryFile: 'src/lib/__virtual_form_a11y_entry.ts',
+			files: {
+				'src/lib/__virtual_FormA11yHost.svelte': `
+					<script lang="ts">
+						import LoginPage from '../routes/login/+page.svelte';
+						import AccountPage from '../routes/account/+page.svelte';
+						import AdminPage from '../routes/admin/+page.svelte';
+
+						let activeRoute = $state<'login' | 'account' | 'admin' | null>(null);
+						let routeData = $state<Record<string, unknown>>({});
+						let routeForm = $state<Record<string, unknown> | null>(null);
+
+						(window as unknown as Record<string, unknown>).__setRoute = (
+							nextRoute: 'login' | 'account' | 'admin' | null,
+							nextData: Record<string, unknown> = {},
+							nextForm: Record<string, unknown> | null = null,
+						) => {
+							activeRoute = nextRoute;
+							routeData = nextData;
+							routeForm = nextForm;
+						};
+
+						(window as unknown as Record<string, unknown>).__setForm = (
+							nextForm: Record<string, unknown> | null,
+						) => {
+							routeForm = nextForm;
+						};
+					</script>
+
+					{#if activeRoute === 'login'}
+						<LoginPage data={routeData as never} form={routeForm as never} />
+					{:else if activeRoute === 'account'}
+						<AccountPage data={routeData as never} form={routeForm as never} />
+					{:else if activeRoute === 'admin'}
+						<AdminPage data={routeData as never} form={routeForm as never} />
+					{/if}
+				`,
+				'src/lib/__virtual_form_a11y_entry.ts': `
+					import { flushSync, mount } from 'svelte';
+					import { enhanceValidatedForm } from './form-errors.ts';
+					import Host from './__virtual_FormA11yHost.svelte';
+
+					mount(Host, { target: document.getElementById('app')! });
+					(window as unknown as Record<string, unknown>).__flush = flushSync;
+					(window as unknown as Record<string, unknown>).__enhanceValidatedForm = enhanceValidatedForm;
+				`
+			}
+		});
+		session = await CdpBrowserSession.launch();
+		await session.loadBundle(bundle);
+	}, 60_000);
+
+	afterAll(async () => {
+		await session?.close();
+	});
+
+	async function getAxNodesByRole(role: string): Promise<Array<{ role: string; name: string }>> {
+		const res = (await session.send('Accessibility.getFullAXTree')) as { nodes?: RawAxNode[] };
+		return (res.nodes ?? [])
+			.filter((n) => !n.ignored && n.role?.value === role)
+			.map((n) => ({ role: String(n.role?.value ?? ''), name: String(n.name?.value ?? '') }));
+	}
+
+	it('exposes 5 named region landmarks, unique Current password and Confirmation names, and pattern title hints on /account', async () => {
+		await session.evaluate(`
+			(() => {
+				window.__setRoute('account', {
+					user: {
+						id: 'u-1',
+						profile_id: 'prof-1',
+						username: 'alice',
+						display_name: 'Alice',
+						role: 'admin',
+						must_change_password: false,
+					},
+					methods: {
+						password_enabled: true,
+						oidc_identities: [
+							{ id: 1, issuer: 'https://sso.example', email: 'alice@sso.example', created_at: '' },
+						],
+					},
+					oidcEnabled: true,
+					forcePasswordChange: false,
+					reauthenticationRequired: false,
+					identityLinked: false,
+					linkError: false,
+				}, null);
+				window.__flush();
+			})()
+		`);
+
+		const regions = await getAxNodesByRole('region');
+		expect(regions.map((r) => r.name)).toEqual([
+			'Password',
+			'Single sign-on',
+			'Active sessions',
+			'Reset reading history',
+			'Delete account'
+		]);
+
+		const textboxes = await getAxNodesByRole('textbox');
+		const textboxNames = textboxes.map((t) => t.name);
+		expect(new Set(textboxNames).size).toBe(textboxNames.length);
+		expect([...textboxNames].sort()).toEqual(
+			[
+				'Current password to change your password',
+				'New password',
+				'Current password to reset your reading history',
+				'Confirmation to reset your reading history',
+				'Current password to delete your account',
+				'Confirmation to delete your account'
+			].sort()
+		);
+
+		expect(await session.getAxSummary('#account-current-password')).toEqual({
+			role: 'textbox',
+			name: 'Current password to change your password',
+			description: ''
+		});
+		expect(await session.getAxSummary('#reset-history-current-password')).toEqual({
+			role: 'textbox',
+			name: 'Current password to reset your reading history',
+			description: ''
+		});
+		expect(await session.getAxSummary('#delete-account-current-password')).toEqual({
+			role: 'textbox',
+			name: 'Current password to delete your account',
+			description: ''
+		});
+		expect(await session.getAxSummary('#reset-history-confirm')).toEqual({
+			role: 'textbox',
+			name: 'Confirmation to reset your reading history',
+			description: 'Type RESET in uppercase to confirm.'
+		});
+		expect(await session.getAxSummary('#delete-account-confirm')).toEqual({
+			role: 'textbox',
+			name: 'Confirmation to delete your account',
+			description: 'Type DELETE in uppercase to confirm.'
+		});
+
+		for (const name of textboxNames.filter((n) => n.startsWith('Current password'))) {
+			expect(name.startsWith('Current password ')).toBe(true);
+		}
+		for (const name of textboxNames.filter((n) => n.startsWith('Confirmation'))) {
+			expect(name.startsWith('Confirmation ')).toBe(true);
+		}
+
+		const domCheck = await session.evaluate<{
+			resetTitle: string | null;
+			deleteTitle: string | null;
+			formNoValidateStates: Record<string, boolean>;
+			restoredOnDestroy: boolean;
+		}>(`
+			(() => {
+				const forms = Array.from(document.querySelectorAll('form'));
+				const formNoValidateStates = Object.fromEntries(
+					forms.map((f) => [f.getAttribute('action') ?? '', f.noValidate]),
+				);
+				const standalone = document.createElement('form');
+				const handle = window.__enhanceValidatedForm(standalone);
+				const mountedTrue = standalone.noValidate === true;
+				handle.destroy();
+				const restoredOnDestroy = mountedTrue && standalone.noValidate === false;
+				return {
+					resetTitle: document.getElementById('reset-history-confirm')?.getAttribute('title') ?? null,
+					deleteTitle: document.getElementById('delete-account-confirm')?.getAttribute('title') ?? null,
+					formNoValidateStates,
+					restoredOnDestroy,
+				};
+			})()
+		`);
+
+		expect(domCheck.resetTitle).toBe('Type RESET in uppercase to confirm.');
+		expect(domCheck.deleteTitle).toBe('Type DELETE in uppercase to confirm.');
+		expect(domCheck.formNoValidateStates['?/changePassword']).toBe(true);
+		expect(domCheck.formNoValidateStates['?/resetHistory']).toBe(true);
+		expect(domCheck.formNoValidateStates['?/deleteAccount']).toBe(true);
+		expect(domCheck.restoredOnDestroy).toBe(true);
+	});
+
+	it('exposes 3 named region landmarks and named per-account article landmarks on /admin', async () => {
+		await session.evaluate(`
+			(() => {
+				window.__setRoute('admin', {
+					user: { id: 'admin-1', profile_id: 'prof-admin' },
+					current_user_id: 'admin-1',
+					identityBackup: null,
+					accounts: [
+						{
+							id: 'admin-1',
+							profile_id: 'prof-admin',
+							username: 'admin',
+							display_name: 'Admin',
+							role: 'admin',
+							status: 'active',
+						},
+						{
+							id: 'user-2',
+							profile_id: 'prof-2',
+							username: 'alice',
+							display_name: 'Alice',
+							role: 'user',
+							status: 'active',
+						},
+						{
+							id: 'sso-3',
+							profile_id: 'prof-3',
+							username: '',
+							has_local_username: false,
+							display_name: 'Casey SSO',
+							role: 'user',
+							status: 'active',
+						},
+					],
+				}, null);
+				window.__flush();
+			})()
+		`);
+
+		const regions = await getAxNodesByRole('region');
+		expect(regions.map((r) => r.name)).toEqual([
+			'Create an account',
+			'Accounts',
+			'Account registry backups'
+		]);
+
+		const articles = await getAxNodesByRole('article');
+		expect(articles.map((a) => a.name)).toEqual(['Admin', 'Alice', 'Casey SSO']);
+	});
+
+	it('suppresses native popups via noValidate and focuses aria-invalid controls with #id-error across all 8 FormField forms', async () => {
+		async function submitFormAndInspect(options: {
+			formSelector: string;
+			fillValues?: Record<string, string>;
+			failureFormState: Record<string, unknown>;
+			expectedErrorControlId: string;
+		}) {
+			return session.evaluate<{
+				noValidate: boolean;
+				invalidEvents: number;
+				ariaInvalid: string | null;
+				errorElementText: string | null;
+				activeElementId: string | null;
+				sawBusyDuringSubmit: boolean;
+			}>(`
+				(async () => {
+					const opts = ${JSON.stringify(options)};
+					const formEl = document.querySelector(opts.formSelector);
+					if (!formEl) throw new Error('Missing form: ' + opts.formSelector);
+					const details = formEl.closest('details');
+					if (details) details.open = true;
+
+					let invalidEvents = 0;
+					const onInvalid = () => { invalidEvents += 1; };
+					formEl.addEventListener('invalid', onInvalid, true);
+
+					for (const [selector, val] of Object.entries(opts.fillValues ?? {})) {
+						const input = formEl.querySelector(selector);
+						if (input) input.value = val;
+					}
+
+					let sawBusyDuringSubmit = false;
+					let resolveDone;
+					const donePromise = new Promise((r) => { resolveDone = r; });
+
+					window.__mockFormAction = async ({ submitter, formElement: submittedForm }) => {
+						window.__flush();
+						const btn = submitter ?? submittedForm.querySelector('button[type="submit"]');
+						if (
+							btn &&
+							btn.getAttribute('aria-busy') === 'true' &&
+							!btn.disabled &&
+							btn.getAttribute('aria-disabled') === 'true'
+						) {
+							sawBusyDuringSubmit = true;
+						}
+						return {
+							result: { type: 'failure', status: 400, data: opts.failureFormState },
+							apply: async () => {
+								window.__setForm(opts.failureFormState);
+								window.__flush();
+							},
+						};
+					};
+
+					const origSubmitListener = formEl;
+					formEl.requestSubmit();
+					await new Promise((r) => setTimeout(r, 30));
+					window.__flush();
+					resolveDone(true);
+					await donePromise;
+					formEl.removeEventListener('invalid', onInvalid, true);
+
+					const ctrl = document.getElementById(opts.expectedErrorControlId);
+					const errEl = document.getElementById(opts.expectedErrorControlId + '-error');
+					return {
+						noValidate: formEl.noValidate,
+						invalidEvents,
+						ariaInvalid: ctrl ? ctrl.getAttribute('aria-invalid') : null,
+						errorElementText: errEl ? (errEl.textContent ?? '').trim() : null,
+						activeElementId: document.activeElement ? document.activeElement.id : null,
+						sawBusyDuringSubmit,
+					};
+				})()
+			`);
+		}
+
+		// 1. /login ?/setup
+		await session.evaluate(`
+			(() => {
+				window.__setRoute('login', {
+					setup_required: true,
+					local_login_enabled: true,
+					oidc_enabled: false,
+					next: '/',
+					auto_sso: false,
+					manual_login: false,
+					error: '',
+				}, null);
+				window.__flush();
+			})()
+		`);
+		const setupRes = await submitFormAndInspect({
+			formSelector: 'form[action="?/setup"]',
+			fillValues: { 'input[name="username"]': 'admin', 'input[name="password"]': 'short' },
+			failureFormState: {
+				formId: 'setup',
+				error: true,
+				message: 'Use a password between 12 and 1024 characters.',
+				fieldErrors: { password: 'Use a password between 12 and 1024 characters.' },
+				values: { username: 'admin' }
+			},
+			expectedErrorControlId: 'setup-password'
+		});
+		expect(setupRes).toEqual({
+			noValidate: true,
+			invalidEvents: 0,
+			ariaInvalid: 'true',
+			errorElementText: 'Use a password between 12 and 1024 characters.',
+			activeElementId: 'setup-password',
+			sawBusyDuringSubmit: true
+		});
+
+		// 2. /login ?/login
+		await session.evaluate(`
+			(() => {
+				window.__setRoute('login', {
+					setup_required: false,
+					local_login_enabled: true,
+					oidc_enabled: false,
+					next: '/',
+					auto_sso: false,
+					manual_login: false,
+					error: '',
+				}, null);
+				window.__flush();
+			})()
+		`);
+		const loginRes = await submitFormAndInspect({
+			formSelector: 'form[action="?/login"]',
+			fillValues: { 'input[name="username"]': '', 'input[name="password"]': '' },
+			failureFormState: {
+				formId: 'login',
+				error: true,
+				message: 'Enter your username and password.',
+				fieldErrors: {
+					username: 'Enter your username.',
+					password: 'Enter your password.'
+				},
+				values: { username: '' }
+			},
+			expectedErrorControlId: 'login-username'
+		});
+		expect(loginRes).toEqual({
+			noValidate: true,
+			invalidEvents: 0,
+			ariaInvalid: 'true',
+			errorElementText: 'Enter your username.',
+			activeElementId: 'login-username',
+			sawBusyDuringSubmit: true
+		});
+
+		// 3, 4, 5. /account ?/changePassword, ?/resetHistory, ?/deleteAccount (+ localStorage cleanup)
+		await session.evaluate(`
+			(() => {
+				window.__setRoute('account', {
+					user: {
+						id: 'u-1',
+						profile_id: 'prof-1',
+						username: 'alice',
+						display_name: 'Alice',
+						role: 'user',
+						must_change_password: false,
+					},
+					methods: { password_enabled: true, oidc_identities: [] },
+					oidcEnabled: false,
+					forcePasswordChange: false,
+					reauthenticationRequired: false,
+					identityLinked: false,
+					linkError: false,
+				}, null);
+				window.__flush();
+			})()
+		`);
+
+		const changePwRes = await submitFormAndInspect({
+			formSelector: 'form[action="?/changePassword"]',
+			fillValues: {
+				'input[name="current_password"]': 'CurrentValid123!',
+				'input[name="new_password"]': 'short'
+			},
+			failureFormState: {
+				formId: 'changePassword',
+				error: true,
+				message: 'Use a password between 12 and 1024 characters.',
+				fieldErrors: { new_password: 'Use a password between 12 and 1024 characters.' }
+			},
+			expectedErrorControlId: 'account-new-password'
+		});
+		expect(changePwRes).toMatchObject({
+			noValidate: true,
+			invalidEvents: 0,
+			ariaInvalid: 'true',
+			errorElementText: 'Use a password between 12 and 1024 characters.',
+			activeElementId: 'account-new-password'
+		});
+
+		await session.evaluate(`
+			(() => {
+				window.__setRoute('account', {
+					user: {
+						id: 'sso-1',
+						profile_id: 'prof-sso',
+						username: '',
+						has_local_username: false,
+						display_name: 'SSO Reader',
+						role: 'user',
+						must_change_password: false,
+					},
+					methods: {
+						password_enabled: false,
+						has_local_username: false,
+						enrollment_verified: true,
+						oidc_identities: [
+							{ id: 7, issuer: 'https://idp.example', email: 'sso@idp.example', created_at: '' },
+						],
+					},
+					oidcEnabled: true,
+					enrollmentVerified: true,
+					forcePasswordChange: false,
+					reauthenticationRequired: false,
+					identityLinked: false,
+					linkError: false,
+				}, null);
+				window.__flush();
+			})()
+		`);
+		const enrollUsernameRes = await submitFormAndInspect({
+			formSelector: 'form[action="?/changePassword"]',
+			fillValues: {
+				'input[name="username"]': '',
+				'input[name="new_password"]': 'ValidEnrollPass123!'
+			},
+			failureFormState: {
+				formId: 'changePassword',
+				error: true,
+				message: 'Choose a username for local sign-in.',
+				fieldErrors: { username: 'Choose a username for local sign-in.' },
+				values: { username: '' }
+			},
+			expectedErrorControlId: 'account-username'
+		});
+		expect(enrollUsernameRes).toMatchObject({
+			noValidate: true,
+			invalidEvents: 0,
+			ariaInvalid: 'true',
+			errorElementText: 'Choose a username for local sign-in.',
+			activeElementId: 'account-username'
+		});
+
+		await session.evaluate(`
+			(() => {
+				window.__setRoute('account', {
+					user: {
+						id: 'u-1',
+						profile_id: 'prof-1',
+						username: 'alice',
+						display_name: 'Alice',
+						role: 'user',
+						must_change_password: false,
+					},
+					methods: { password_enabled: true, oidc_identities: [] },
+					oidcEnabled: false,
+					forcePasswordChange: false,
+					reauthenticationRequired: false,
+					identityLinked: false,
+					linkError: false,
+				}, null);
+				window.__flush();
+			})()
+		`);
+
+		const resetHistoryRes = await submitFormAndInspect({
+			formSelector: 'form[action="?/resetHistory"]',
+			fillValues: {
+				'input[name="current_password"]': 'CurrentValid123!',
+				'input[name="confirm"]': 'reset'
+			},
+			failureFormState: {
+				formId: 'resetHistory',
+				error: true,
+				message: 'Type RESET to confirm resetting your reading history.',
+				fieldErrors: { confirm: 'Type RESET to confirm resetting your reading history.' }
+			},
+			expectedErrorControlId: 'reset-history-confirm'
+		});
+		expect(resetHistoryRes).toMatchObject({
+			noValidate: true,
+			invalidEvents: 0,
+			ariaInvalid: 'true',
+			errorElementText: 'Type RESET to confirm resetting your reading history.',
+			activeElementId: 'reset-history-confirm'
+		});
+
+		const deleteAccountRes = await submitFormAndInspect({
+			formSelector: 'form[action="?/deleteAccount"]',
+			fillValues: {
+				'input[name="current_password"]': 'CurrentValid123!',
+				'input[name="confirm"]': 'delete'
+			},
+			failureFormState: {
+				formId: 'deleteAccount',
+				error: true,
+				message: 'Type DELETE to confirm deleting your account.',
+				fieldErrors: { confirm: 'Type DELETE to confirm deleting your account.' }
+			},
+			expectedErrorControlId: 'delete-account-confirm'
+		});
+		expect(deleteAccountRes).toMatchObject({
+			noValidate: true,
+			invalidEvents: 0,
+			ariaInvalid: 'true',
+			errorElementText: 'Type DELETE to confirm deleting your account.',
+			activeElementId: 'delete-account-confirm'
+		});
+
+		const storageCleaned = await session.evaluate<boolean>(`
+			(async () => {
+				localStorage.setItem('bookward-active-profile', 'prof-1');
+				window.__mockFormAction = async () => ({
+					result: { type: 'redirect', status: 303, location: '/login?manual=1' },
+					apply: async () => {},
+				});
+				const formEl = document.querySelector('form[action="?/deleteAccount"]');
+				formEl.requestSubmit();
+				await new Promise((r) => setTimeout(r, 30));
+				return localStorage.getItem('bookward-active-profile') === null;
+			})()
+		`);
+		expect(storageCleaned).toBe(true);
+
+		// 6, 7, 8. /admin ?/create, ?/deleteAccount, ?/resetPassword
+		await session.evaluate(`
+			(() => {
+				window.__setRoute('admin', {
+					user: { id: 'admin-1', profile_id: 'prof-admin' },
+					current_user_id: 'admin-1',
+					identityBackup: null,
+					accounts: [
+						{
+							id: 'admin-1',
+							profile_id: 'prof-admin',
+							username: 'admin',
+							display_name: 'Admin',
+							role: 'admin',
+							status: 'active',
+						},
+						{
+							id: 'user-2',
+							profile_id: 'prof-2',
+							username: 'alice',
+							display_name: 'Alice',
+							role: 'user',
+							status: 'active',
+						},
+					],
+				}, null);
+				window.__flush();
+			})()
+		`);
+
+		const adminCreateRes = await submitFormAndInspect({
+			formSelector: 'form[action="?/create"]',
+			fillValues: { 'input[name="username"]': '', 'input[name="password"]': 'short' },
+			failureFormState: {
+				formId: 'create',
+				error: true,
+				message: 'Enter a valid username.',
+				fieldErrors: {
+					username: 'Enter a valid username.',
+					password: 'Use a password between 12 and 1024 characters.'
+				},
+				values: { username: '', display_name: '', role: 'user' }
+			},
+			expectedErrorControlId: 'create-username'
+		});
+		expect(adminCreateRes).toMatchObject({
+			noValidate: true,
+			invalidEvents: 0,
+			ariaInvalid: 'true',
+			errorElementText: 'Enter a valid username.',
+			activeElementId: 'create-username'
+		});
+
+		const adminDeleteRes = await submitFormAndInspect({
+			formSelector: 'form[action="?/deleteAccount"]',
+			fillValues: {
+				'input[name="current_password"]': 'AdminValid123!',
+				'input[name="confirm_username"]': ''
+			},
+			failureFormState: {
+				formId: 'deleteAccount-user-2',
+				error: true,
+				message: 'Type the username to confirm deleting this account.',
+				fieldErrors: { confirm_username: 'Type the username to confirm deleting this account.' }
+			},
+			expectedErrorControlId: 'delete-confirm-user-2'
+		});
+		expect(adminDeleteRes).toMatchObject({
+			noValidate: true,
+			invalidEvents: 0,
+			ariaInvalid: 'true',
+			errorElementText: 'Type the username to confirm deleting this account.',
+			activeElementId: 'delete-confirm-user-2'
+		});
+
+		const adminResetRes = await submitFormAndInspect({
+			formSelector: 'form[action="?/resetPassword"]',
+			fillValues: { 'input[name="password"]': 'short' },
+			failureFormState: {
+				formId: 'resetPassword-user-2',
+				error: true,
+				message: 'Use a password between 12 and 1024 characters.',
+				fieldErrors: { password: 'Use a password between 12 and 1024 characters.' }
+			},
+			expectedErrorControlId: 'reset-password-user-2'
+		});
+		expect(adminResetRes).toMatchObject({
+			noValidate: true,
+			invalidEvents: 0,
+			ariaInvalid: 'true',
+			errorElementText: 'Use a password between 12 and 1024 characters.',
+			activeElementId: 'reset-password-user-2'
+		});
 	});
 });

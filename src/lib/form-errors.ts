@@ -1,3 +1,6 @@
+import { enhance, type SubmitFunction } from '$app/forms';
+import { tick } from 'svelte';
+
 export type FieldErrorMap = Record<string, string>;
 
 export type StructuredFormState = {
@@ -120,4 +123,64 @@ export function focusFirstInvalidControl(
 		submitter.focus({ preventScroll: true });
 	}
 	return false;
+}
+
+type EnhanceCallback = Exclude<Awaited<ReturnType<SubmitFunction>>, void>;
+export type EnhanceResult = Parameters<EnhanceCallback>[0]['result'];
+
+export type EnhanceValidatedFormOptions = {
+	shouldCancel?: (params: {
+		submitter: HTMLElement | null;
+		formElement: HTMLFormElement;
+	}) => boolean;
+	onStart?: () => void;
+	onResult?: (result: EnhanceResult) => void | Promise<void>;
+	onFinish?: () => void;
+};
+
+export function enhanceValidatedForm(
+	formElement: HTMLFormElement,
+	options: EnhanceValidatedFormOptions = {}
+) {
+	let currentOptions = options;
+	formElement.noValidate = true;
+
+	const submit: SubmitFunction = (input) => {
+		const activeOptions = currentOptions;
+		const submitter = input?.submitter ?? null;
+		if (
+			activeOptions.shouldCancel?.({ submitter, formElement }) ||
+			submitter?.getAttribute?.('aria-disabled') === 'true'
+		) {
+			input?.cancel?.();
+			return;
+		}
+		const doc = formElement?.ownerDocument;
+		const hadSubmitterFocus = Boolean(submitter && doc?.activeElement === submitter);
+		activeOptions.onStart?.();
+		return async ({ result, update }) => {
+			try {
+				await activeOptions.onResult?.(result);
+				await update({ reset: result.type === 'success' });
+				if (result.type === 'failure' || result.type === 'error') {
+					await tick();
+					focusFirstInvalidControl(formElement, hadSubmitterFocus ? submitter : null);
+				}
+			} finally {
+				activeOptions.onFinish?.();
+			}
+		};
+	};
+
+	const enhanced = enhance(formElement, submit);
+
+	return {
+		update(nextOptions: EnhanceValidatedFormOptions = {}) {
+			currentOptions = nextOptions;
+		},
+		destroy() {
+			enhanced?.destroy?.();
+			formElement.noValidate = false;
+		}
+	};
 }
