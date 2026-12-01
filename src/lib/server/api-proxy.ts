@@ -173,7 +173,7 @@ export async function proxyApi(event: RequestEvent) {
       headers: responseHeaders,
     });
   }
-  for (const name of ["cache-control", "content-type", "etag", "location", "retry-after", "www-authenticate"]) {
+  for (const name of ["cache-control", "content-disposition", "content-type", "etag", "location", "retry-after", "www-authenticate"]) {
     const value = upstream.headers.get(name);
     if (value) responseHeaders.set(name, value);
   }
