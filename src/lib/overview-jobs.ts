@@ -102,25 +102,21 @@ export function shouldPollOverviewJobs(
 export type SourcePreviewSummaryInput = {
   count: number;
   rawCount: number;
-  pendingCatalogCount?: number;
+  untaggedCount?: number;
+  includeGenres: string;
 };
 
-export function formatSourcePreviewSummary({
-  count,
-  rawCount,
-  pendingCatalogCount = 0,
-}: SourcePreviewSummaryInput): string {
-  if (rawCount === 0 && pendingCatalogCount === 0) {
-    return "Preview found 0 recognizable books at that URL.";
+export function formatSourcePreviewSummary(
+  preview: SourcePreviewSummaryInput,
+): string {
+  const untaggedCount = preview.untaggedCount ?? 0;
+  const hasInclude = preview.includeGenres.trim().length > 0;
+  if (hasInclude && untaggedCount > 0 && preview.rawCount > 0) {
+    return preview.count === 0
+      ? `Preview matched 0 of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"} directly; ${untaggedCount} untagged book${untaggedCount === 1 ? "" : "s"} will be verified in catalog audits.`
+      : `Preview matched ${preview.count} of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"} (${untaggedCount} untagged queued for catalog verification).`;
   }
-  if (count === 0 && pendingCatalogCount > 0) {
-    return `Preview matched 0 confirmed genres across ${rawCount} book${rawCount === 1 ? "" : "s"}; ${pendingCatalogCount} untagged book${pendingCatalogCount === 1 ? "" : "s"} pending catalog verification during scanning.`;
-  }
-  if (count > 0 && pendingCatalogCount > 0) {
-    return `Preview matched ${count} of ${rawCount} book${rawCount === 1 ? "" : "s"} (${pendingCatalogCount} untagged book${pendingCatalogCount === 1 ? "" : "s"} pending catalog verification during scanning).`;
-  }
-  if (count === 0) {
-    return `Preview matched 0 of ${rawCount} book${rawCount === 1 ? "" : "s"}. Saving zero-match filters will keep existing candidates.`;
-  }
-  return `Preview matched ${count} of ${rawCount} book${rawCount === 1 ? "" : "s"}.`;
+  return preview.count === 0
+    ? `Preview matched 0 of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"}. Saving zero-match filters will keep existing candidates.`
+    : `Preview matched ${preview.count} of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"}.`;
 }

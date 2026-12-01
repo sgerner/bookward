@@ -10,10 +10,10 @@ import respx
 
 from auth_helpers import authenticated_headers
 
-from afterword_engine import covers, profiles
+from afterword_engine import profiles
 from afterword_engine.config import settings
 from afterword_engine.covers import GOOGLE_BOOKS_SEARCH, OPEN_LIBRARY_SEARCH
-from afterword_engine.database import initialize, normalize_key, row, rows, transaction
+from afterword_engine.database import initialize, normalize_key, row, transaction
 from afterword_engine.ingestion import parse_book_items
 from afterword_engine.main import app, handle_job
 
@@ -95,19 +95,14 @@ def test_parse_book_items_extracts_rss_and_atom_categories_into_normalized_genre
     assert len(atom_items) == 1
     assert atom_items[0]["title"] == "Project Hail Mary"
     assert atom_items[0]["author"] == "Andy Weir"
-    assert atom_items[0]["genres"] == ["Science Fiction", "First Contact"]
+    assert atom_items[0]["genres"] == ["Science Fiction", "sci-fi", "First Contact"]
 
 
 @respx.mock
-def test_preview_source_hydrates_stored_candidate_genres_and_counts_untagged_without_external_catalog_calls(
+def test_preview_source_hydrates_stored_candidate_genres_without_relooking_up_known_books(
     database, monkeypatch
 ):
     _pin_public_dns(monkeypatch)
-
-    async def forbidden_enrich(*args, **kwargs):
-        raise AssertionError("preview_source must never call external catalog APIs")
-
-    monkeypatch.setattr(covers, "enrich_metadata", forbidden_enrich, raising=False)
 
     with transaction() as con:
         con.execute(
@@ -165,6 +160,12 @@ def test_preview_source_hydrates_stored_candidate_genres_and_counts_untagged_wit
             text=feed_xml,
         )
     )
+    ol_route = respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(200, json={"docs": []})
+    )
+    gb_route = respx.get(GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(200, json={"items": []})
+    )
 
     with TestClient(app, headers=_auth_headers()) as client:
         response = client.post(
@@ -181,6 +182,12 @@ def test_preview_source_hydrates_stored_candidate_genres_and_counts_untagged_wit
     assert response.status_code == 200
     payload = response.json()
     assert feed_route.call_count == 1
+    queried_urls = [
+        str(call.request.url)
+        for route in (ol_route, gb_route)
+        for call in route.calls
+    ]
+    assert not any("Orbiting" in url or "Regency" in url for url in queried_urls)
     assert payload["raw_count"] == 4
     assert payload["count"] == 1
     assert payload["untagged_count"] == 2

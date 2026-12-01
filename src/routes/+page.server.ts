@@ -6,6 +6,7 @@ import {
   type CatalogQuality,
 } from "#lib/catalog-quality.js";
 import {
+  EngineError,
   GOODREADS_CSV_LIMIT_MESSAGE,
   GOODREADS_CSV_MAX_BYTES,
   OPML_LIMIT_MESSAGE,
@@ -14,6 +15,10 @@ import {
   engineStatus,
   isPayloadTooLarge,
 } from "#lib/server/engine.js";
+import {
+  RESTORE_FENCE_DETAIL,
+  isRestoreFenceMessage,
+} from "#lib/restore-fence.js";
 import { toPageBook } from "#lib/server/recommendations.js";
 import { normalizeOverviewJobs } from "#lib/overview-jobs.js";
 import { z } from "zod";
@@ -177,11 +182,13 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   const overviewRequest = engine<Overview>(
     "/api/overview?recommendation_limit=24&decision_limit=24",
   );
+  const fetchBackupStatus = () =>
+    engine<BackupStatus>("/api/backups")
+      .then((status) => ({ ...fallbackBackupStatus, ...status }))
+      .catch(() => fallbackBackupStatus);
   const isSettings = url.searchParams.get("view") === "settings";
   const backupStatusRequest = isSettings
-    ? engine<BackupStatus>("/api/backups")
-        .then((status) => ({ ...fallbackBackupStatus, ...status }))
-        .catch(() => fallbackBackupStatus)
+    ? fetchBackupStatus()
     : Promise.resolve(null);
   const catalogQualityRequest = isSettings
     ? engine<unknown>("/api/candidates/quality").catch(() => null)
@@ -199,7 +206,92 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   let overview: Overview;
   try {
     overview = await overviewRequest;
-  } catch {
+  } catch (error) {
+    if (
+      error instanceof EngineError &&
+      error.status === 503 &&
+      isRestoreFenceMessage(error.message)
+    ) {
+      const [initialBackupStatus] = await Promise.all([
+        backupStatusRequest,
+        catalogQualityRequest,
+        digestReviewRequest,
+      ]);
+      const backupStatus = initialBackupStatus ?? (await fetchBackupStatus());
+      const defaultDigest: DigestSettings = {
+        enabled: false,
+        channels: [],
+        day: 1,
+        time: "09:00",
+        timezone: "UTC",
+        minimum_score: 70,
+        maximum_books: 5,
+        only_new: true,
+        app_url: url.origin,
+        discord_webhook_set: false,
+        email_to: "",
+        email_from: "",
+        smtp_host: "",
+        smtp_port: 587,
+        smtp_security: "starttls",
+        smtp_username_set: false,
+        smtp_password_set: false,
+        last_period: "",
+        last_delivery: null,
+      };
+      return {
+        user: locals.user,
+        restoreFenced: true,
+        restoreFenceDetail: RESTORE_FENCE_DETAIL,
+        recommendation_run_id: "",
+        books: [],
+        recommendations_has_more: false,
+        recommendation_genres: [],
+        decisions: [],
+        decisions_has_more: false,
+        decision_genres: [],
+        history: [],
+        readCount: 0,
+        backupStatus,
+        catalogQuality: normalizeCatalogQuality(null),
+        overviewJobs: normalizeOverviewJobs(null),
+        digestReview: {
+          requested: false,
+          ids: [] as number[],
+          books: [],
+        },
+        sources: [],
+        profile: {
+          goodreads_url: "",
+          goodreads_rss_last_sync_at: "",
+          goodreads_rss_last_status: "",
+          goodreads_rss_last_attempt_at: "",
+          goodreads_rss_last_error: "",
+          default_source_enabled: 1,
+          librar_url: "",
+          librar_connected: 0,
+          embedding_backend: "local",
+          embedding_model: "",
+          embedding_url: "",
+          embedding_api_key_set: false,
+          librarr_url: "",
+          librarr_api_key_set: false,
+          nyt_api_key_set: false,
+          librarr_media_type: "audiobook" as const,
+          google_books_api_key_set: false,
+          source_sync_interval_hours: 24,
+          digest: defaultDigest,
+          llm_rerank: {
+            enabled: false,
+            provider: "",
+            api_url: "",
+            model: "",
+            api_key_set: false,
+          },
+          api_tokens: [],
+        },
+      };
+    }
     throw httpError(503, "Bookward's recommendation engine is unavailable.");
   }
   const [backupStatus, rawCatalogQuality] = await Promise.all([
@@ -281,6 +373,8 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   };
   return {
     user: locals.user,
+    restoreFenced: false,
+    restoreFenceDetail: "",
     recommendation_run_id: runId,
     books,
     recommendations_has_more: overview.recommendations_has_more === true,
@@ -377,19 +471,6 @@ const queuedJobFields = (
   String(payload.job_id).trim() !== ""
     ? { job_id: String(payload.job_id).trim() }
     : {};
-const formatPreviewDetectionDetail = (
-  count: number,
-  pendingCatalogCount: number,
-  matchedVerb = "detected",
-) => {
-  if (count === 0 && pendingCatalogCount > 0) {
-    return `${pendingCatalogCount} untagged book${pendingCatalogCount === 1 ? "" : "s"} pending catalog verification`;
-  }
-  if (count > 0 && pendingCatalogCount > 0) {
-    return `${count} genre match${count === 1 ? "" : "es"}, ${pendingCatalogCount} untagged book${pendingCatalogCount === 1 ? "" : "s"} pending catalog verification`;
-  }
-  return `${count} book${count === 1 ? "" : "s"} ${matchedVerb}`;
-};
 const optionalFormText = (data: FormData, key: string) => {
   const value = formText(data, key);
   return value || undefined;
@@ -704,12 +785,20 @@ export const actions: Actions = {
     if (formText(data, "confirm") !== "RESTORE")
       return fail(400, { message: 'Type RESTORE to confirm replacing the current database.' });
     try {
-      await engine(`/api/backups/${encodeURIComponent(id.data)}/restore`, {
+      const result = await engine<{
+        restored_backup?: string;
+        safety_backup?: { id?: string } | null;
+      }>(`/api/backups/${encodeURIComponent(id.data)}/restore`, {
         method: "POST",
         body: "{}",
       }, 10 * 60_000);
+      const recoveredWithoutSafetySnapshot =
+        Boolean(result?.restored_backup) &&
+        result?.safety_backup?.id === result?.restored_backup;
       return {
-        message: "Database restored. A safety backup of the previous database was created first.",
+        message: recoveredWithoutSafetySnapshot
+          ? "Database restored from snapshot and recovery mode cleared."
+          : "Database restored. A safety backup of the previous database was created first.",
         reloadWorkspace: true,
       };
     } catch (error) {
@@ -1003,23 +1092,21 @@ export const actions: Actions = {
         method: "POST",
         body: JSON.stringify({ url: url.data, filters }),
       });
-      const rawCount =
-        typeof preview.raw_count === "number" ? preview.raw_count : preview.count;
       const untaggedCount =
         typeof preview.untagged_count === "number" ? preview.untagged_count : 0;
-      const pendingCatalogCount =
-        filters.include_genres.length > 0 ? untaggedCount : 0;
-      if (rawCount === 0 && pendingCatalogCount === 0)
+      const rawCount =
+        typeof preview.raw_count === "number"
+          ? preview.raw_count
+          : preview.count + untaggedCount;
+      const hasDeferredUntagged =
+        filters.include_genres.length > 0 && untaggedCount > 0 && rawCount > 0;
+      if (preview.count === 0 && !hasDeferredUntagged)
         return fail(400, {
           message:
-            typeof preview.raw_count !== "number" &&
+            rawCount > 0 &&
             (filters.include_genres.length || filters.exclude_genres.length)
               ? "No books matched these filters."
               : "No recognizable books were found at that URL.",
-        });
-      if (preview.count === 0 && pendingCatalogCount === 0)
-        return fail(400, {
-          message: "No books matched these filters.",
         });
       const resolvedUrl =
         typeof preview.url === "string" && preview.url.trim()
@@ -1038,6 +1125,12 @@ export const actions: Actions = {
           filters,
         }),
       });
+      const detectedSummary =
+        filters.include_genres.length > 0 && untaggedCount > 0
+          ? preview.count > 0
+            ? `${preview.count} book${preview.count === 1 ? "" : "s"} matched, ${untaggedCount} untagged queued for catalog verification`
+            : `${untaggedCount} untagged book${untaggedCount === 1 ? "" : "s"} queued for catalog verification`
+          : `${preview.count} book${preview.count === 1 ? "" : "s"} detected`;
       const sourceUpsert = created?.source
         ? toPageSource(created.source)
         : typeof created?.id === "number"
@@ -1056,13 +1149,8 @@ export const actions: Actions = {
               last_attempted_at: null,
             })
           : null;
-      const detectionDetail = formatPreviewDetectionDetail(
-        preview.count,
-        pendingCatalogCount,
-        "detected",
-      );
       return {
-        message: `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${detectionDetail}).`,
+        message: `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${detectedSummary}).`,
         ...queuedJobFields(created),
         ...(sourceUpsert ? { delta: { sourceUpsert } } : {}),
       };
@@ -1129,24 +1217,25 @@ export const actions: Actions = {
             body: JSON.stringify({ url: url.data, filters }),
           },
         );
-        const rawCount =
-          typeof preview.raw_count === "number" ? preview.raw_count : preview.count;
         const untaggedCount =
-          typeof preview.untagged_count === "number" ? preview.untagged_count : 0;
-        const pendingCatalogCount =
-          filters.include_genres.length > 0 ? untaggedCount : 0;
-        if (rawCount === 0 && pendingCatalogCount === 0)
+          typeof preview.untagged_count === "number"
+            ? preview.untagged_count
+            : 0;
+        const rawCount =
+          typeof preview.raw_count === "number"
+            ? preview.raw_count
+            : preview.count + untaggedCount;
+        const hasDeferredUntagged =
+          filters.include_genres.length > 0 &&
+          untaggedCount > 0 &&
+          rawCount > 0;
+        if (preview.count === 0 && !hasDeferredUntagged)
           return fail(400, {
             message:
-              typeof preview.raw_count !== "number" &&
+              rawCount > 0 &&
               (filters.include_genres.length || filters.exclude_genres.length)
                 ? "No books matched these filters."
                 : "No recognizable books were found at that URL.",
-            editSource: editState,
-          });
-        if (preview.count === 0 && pendingCatalogCount === 0)
-          return fail(400, {
-            message: "No books matched these filters.",
             editSource: editState,
           });
         const resolvedUrl =
@@ -1177,16 +1266,17 @@ export const actions: Actions = {
         const provenanceNote = resolvedUrlChanged
           ? " Earlier books stay attributed to this source."
           : "";
-        const detectionDetail = formatPreviewDetectionDetail(
-          preview.count,
-          pendingCatalogCount,
-          "detected",
-        );
+        const detectedSummary =
+          filters.include_genres.length > 0 && untaggedCount > 0
+            ? preview.count > 0
+              ? `${preview.count} book${preview.count === 1 ? "" : "s"} matched, ${untaggedCount} untagged queued for catalog verification`
+              : `${untaggedCount} untagged book${untaggedCount === 1 ? "" : "s"} queued for catalog verification`
+            : `${preview.count} book${preview.count === 1 ? "" : "s"} detected`;
         return {
           message:
             current.enabled && resolvedUrlChanged
-              ? `Source updated; a fresh scan is queued (${detectionDetail}).${provenanceNote}`
-              : `Source updated (${detectionDetail}).${provenanceNote}`,
+              ? `Source updated; a fresh scan is queued (${detectedSummary}).${provenanceNote}`
+              : `Source updated (${detectedSummary}).${provenanceNote}`,
           ...queuedJobFields(updated),
           delta: {
             sourceUpsert: updated?.source
@@ -1261,8 +1351,9 @@ export const actions: Actions = {
 
       let previewCount: number | null = null;
       let previewRawCount: number | null = null;
-      let pendingCatalogCount = 0;
+      let previewUntaggedCount = 0;
       let resolvedTargetUrl = targetUrl;
+      const hasIncludeGenres = filters.include_genres.length > 0;
       if (!skipLivePreview) {
         const preview = await engine<SourcePreviewResponse>(
           "/api/sources/preview",
@@ -1278,26 +1369,26 @@ export const actions: Actions = {
           resolvedTargetUrl = preview.url.trim();
         }
         previewCount = preview.count;
+        previewUntaggedCount =
+          typeof preview.untagged_count === "number"
+            ? preview.untagged_count
+            : 0;
         previewRawCount =
           typeof preview.raw_count === "number"
             ? preview.raw_count
-            : preview.count;
-        const previewUntaggedCount =
-          typeof preview.untagged_count === "number" ? preview.untagged_count : 0;
-        pendingCatalogCount =
-          filters.include_genres.length > 0 ? previewUntaggedCount : 0;
+            : preview.count + previewUntaggedCount;
 
         if (intent === "preview") {
           const messageText =
-            previewRawCount === 0 && pendingCatalogCount === 0
-              ? "Preview found 0 recognizable books at that URL."
-              : previewCount === 0 && pendingCatalogCount > 0
-                ? `Preview matched 0 confirmed genres across ${previewRawCount} book${previewRawCount === 1 ? "" : "s"}; ${pendingCatalogCount} untagged book${pendingCatalogCount === 1 ? "" : "s"} pending catalog verification during scanning.`
-                : previewCount > 0 && pendingCatalogCount > 0
-                  ? `Preview matched ${previewCount} of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"} (${pendingCatalogCount} untagged book${pendingCatalogCount === 1 ? "" : "s"} pending catalog verification during scanning).`
-                  : previewCount === 0
-                    ? `Preview found ${previewRawCount} book${previewRawCount === 1 ? "" : "s"}, but 0 matched these filters.`
-                    : `Preview matched ${previewCount} of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"}.`;
+            hasIncludeGenres && previewUntaggedCount > 0 && previewRawCount > 0
+              ? previewCount === 0
+                ? `Preview matched 0 of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"} directly; ${previewUntaggedCount} untagged book${previewUntaggedCount === 1 ? "" : "s"} will be verified in catalog audits.`
+                : `Preview matched ${previewCount} of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"} (${previewUntaggedCount} untagged queued for catalog verification).`
+              : previewCount === 0
+                ? previewRawCount > 0
+                  ? `Preview found ${previewRawCount} book${previewRawCount === 1 ? "" : "s"}, but 0 matched these filters.`
+                  : "Preview found 0 recognizable books at that URL."
+                : `Preview matched ${previewCount} of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"}.`;
           return {
             message: messageText,
             sourcePreview: {
@@ -1306,7 +1397,6 @@ export const actions: Actions = {
               count: previewCount,
               rawCount: previewRawCount,
               untaggedCount: previewUntaggedCount,
-              pendingCatalogCount,
               includeGenres: includeGenresRaw,
               excludeGenres: excludeGenresRaw,
             },
@@ -1316,18 +1406,15 @@ export const actions: Actions = {
         const urlChanged = Boolean(
           submittedUrlRaw && (!currentUrlRaw || submittedUrlRaw !== currentUrlRaw),
         );
-        if (previewRawCount === 0 && pendingCatalogCount === 0 && urlChanged) {
+        if (previewRawCount === 0 && urlChanged) {
           return fail(400, {
             message: "No recognizable books were found at that URL.",
           });
         }
-        if (previewCount === 0 && pendingCatalogCount === 0 && urlChanged) {
-          return fail(400, {
-            message: "No books matched these filters.",
-          });
-        }
 
-        if (previewCount === 0 && pendingCatalogCount === 0 && !confirmZeroMatch) {
+        const hasDeferredUntagged =
+          hasIncludeGenres && previewUntaggedCount > 0 && previewRawCount > 0;
+        if (previewCount === 0 && !hasDeferredUntagged && !confirmZeroMatch) {
           const hasFilters = Boolean(
             filters.include_genres.length || filters.exclude_genres.length,
           );
@@ -1381,44 +1468,36 @@ export const actions: Actions = {
         !("job_id" in updated) || Boolean(updated.job_id)
           ? "; a fresh scan is queued."
           : ".";
+      const matchSummary =
+        previewCount === null
+          ? null
+          : hasIncludeGenres && previewUntaggedCount > 0
+            ? previewCount > 0
+              ? `${previewCount} book${previewCount === 1 ? "" : "s"} matched, ${previewUntaggedCount} untagged queued for catalog verification`
+              : `${previewUntaggedCount} untagged book${previewUntaggedCount === 1 ? "" : "s"} queued for catalog verification`
+            : `${previewCount} book${previewCount === 1 ? "" : "s"} matched`;
       if (updatePayload.url) {
-        const matchDetail =
-          previewCount === null
-            ? ""
-            : formatPreviewDetectionDetail(
-                previewCount,
-                pendingCatalogCount,
-                "matched",
-              );
         return {
           message:
-            previewCount === null
+            matchSummary === null
               ? `Source URL and filters updated${scanSuffix}`
-              : `Source updated (${matchDetail})${scanSuffix}`,
+              : `Source updated (${matchSummary})${scanSuffix}`,
           ...jobFields,
           delta: sourceDelta,
         };
       }
-      if (previewCount === 0 && pendingCatalogCount === 0) {
+      if (previewCount === 0 && !(hasIncludeGenres && previewUntaggedCount > 0)) {
         return {
           message: `Zero-match source filters confirmed and saved${scanSuffix}`,
           ...jobFields,
           delta: sourceDelta,
         };
       }
-      const filterDetail =
-        previewCount === null
-          ? ""
-          : formatPreviewDetectionDetail(
-              previewCount,
-              pendingCatalogCount,
-              "matched",
-            );
       return {
         message:
-          previewCount === null
+          matchSummary === null
             ? `Source filters updated${scanSuffix}`
-            : `Source filters updated (${filterDetail})${scanSuffix}`,
+            : `Source filters updated (${matchSummary})${scanSuffix}`,
         ...jobFields,
         delta: sourceDelta,
       };
@@ -1780,6 +1859,31 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
+  disconnectLibrar: async () => {
+    try {
+      await engine("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          librarr_url: "",
+          librarr_api_key: "",
+          clear_librarr_api_key: true,
+        }),
+      });
+      return {
+        message: "Librarr disconnected.",
+        delta: {
+          profile: {
+            librarr_url: "",
+            librar_url: "",
+            librarr_api_key_set: false,
+            librar_connected: 0,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
   importLibrar: async ({ request }) => {
     const data = await request.formData();
     const id = idSchema.safeParse(data.get("id"));
@@ -1822,7 +1926,8 @@ export const actions: Actions = {
     if (!backend.success || !model.success)
       return fail(400, { message: "Choose an embedding backend and model." });
     const submittedUrl = String(data.get("url") || "");
-    const submittedKey = String(data.get("apiKey") || "");
+    const clearApiKey = data.get("clearApiKey") === "on";
+    const submittedKey = clearApiKey ? "" : String(data.get("apiKey") || "");
     try {
       const saved = await engine<{
         embedding?: { model?: string };
@@ -1832,15 +1937,21 @@ export const actions: Actions = {
           embedding_url?: string;
           embedding_api_key_set?: boolean;
         };
-      }>("/api/settings", {
-        method: "PUT",
-        body: JSON.stringify({
-          embedding_backend: backend.data,
-          embedding_model: model.data,
-          embedding_url: submittedUrl,
-          embedding_api_key: submittedKey,
-        }),
-      });
+      }>(
+        "/api/settings",
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            embedding_backend: backend.data,
+            embedding_model: model.data,
+            embedding_url: submittedUrl,
+            embedding_api_key: submittedKey,
+            ...(clearApiKey ? { clear_embedding_api_key: true } : {}),
+          }),
+          ...(request.signal ? { signal: request.signal } : {}),
+        },
+        120_000,
+      );
       const resolvedModel =
         saved?.settings?.embedding_model ??
         saved?.embedding?.model ??
@@ -1848,9 +1959,11 @@ export const actions: Actions = {
       const apiKeySet =
         typeof saved?.settings?.embedding_api_key_set === "boolean"
           ? saved.settings.embedding_api_key_set
-          : submittedKey.trim()
-            ? true
-            : undefined;
+          : clearApiKey
+            ? false
+            : submittedKey.trim()
+              ? true
+              : undefined;
       return {
         message: "Embedding provider saved and checked.",
         delta: {

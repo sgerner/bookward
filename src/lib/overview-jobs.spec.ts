@@ -103,36 +103,31 @@ describe("overview-jobs helpers", () => {
     expect(
       formatSourcePreviewSummary({
         count: 0,
-        rawCount: 0,
-        pendingCatalogCount: 0,
-      }),
-    ).toBe("Preview found 0 recognizable books at that URL.");
-
-    expect(
-      formatSourcePreviewSummary({
-        count: 0,
         rawCount: 4,
-        pendingCatalogCount: 4,
+        untaggedCount: 4,
+        includeGenres: "Science fiction",
       }),
     ).toBe(
-      "Preview matched 0 confirmed genres across 4 books; 4 untagged books pending catalog verification during scanning.",
+      "Preview matched 0 of 4 books directly; 4 untagged books will be verified in catalog audits.",
     );
 
     expect(
       formatSourcePreviewSummary({
         count: 1,
         rawCount: 2,
-        pendingCatalogCount: 1,
+        untaggedCount: 1,
+        includeGenres: "Science fiction",
       }),
     ).toBe(
-      "Preview matched 1 of 2 books (1 untagged book pending catalog verification during scanning).",
+      "Preview matched 1 of 2 books (1 untagged queued for catalog verification).",
     );
 
     expect(
       formatSourcePreviewSummary({
         count: 0,
         rawCount: 6,
-        pendingCatalogCount: 0,
+        untaggedCount: 3,
+        includeGenres: " ",
       }),
     ).toBe(
       "Preview matched 0 of 6 books. Saving zero-match filters will keep existing candidates.",
@@ -142,7 +137,8 @@ describe("overview-jobs helpers", () => {
       formatSourcePreviewSummary({
         count: 3,
         rawCount: 5,
-        pendingCatalogCount: 0,
+        untaggedCount: 0,
+        includeGenres: "",
       }),
     ).toBe("Preview matched 3 of 5 books.");
   });
