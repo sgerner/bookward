@@ -492,14 +492,15 @@ describe('auth form accessibility SSR markup', () => {
 		for (const headingId of [
 			'account-password-heading',
 			'account-sso-heading',
+			'account-sessions-heading',
 			'account-reset-history-heading',
 			'account-delete-heading'
 		]) {
 			expect(accountHtml).toContain(`aria-labelledby="${headingId}"`);
 			expect(accountHtml).toContain(`id="${headingId}"`);
 		}
-		expect(countOpeningTags(accountHtml, 'section')).toBe(4);
-		expect(countOpeningTags(accountHtml, 'section', 'aria-labelledby="')).toBe(4);
+		expect(countOpeningTags(accountHtml, 'section')).toBe(5);
+		expect(countOpeningTags(accountHtml, 'section', 'aria-labelledby="')).toBe(5);
 
 		for (const headingId of [
 			'admin-create-account-heading',

@@ -325,8 +325,8 @@
 			<p class="mt-2 text-xs text-surface-700-300">Linking requires a sign-in within the last 10 minutes. Sign out and back in if asked to confirm.</p>
 		{/if}
 	</section>
-	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6">
-		<h2 class="text-xl font-semibold">Active sessions</h2>
+	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-sessions-heading">
+		<h2 id="account-sessions-heading" class="text-xl font-semibold">Active sessions</h2>
 		<p class="mt-1 text-sm text-surface-700-300">Review browsers and devices currently signed in to this profile, and sign out sessions you no longer use.</p>
 		{#if formSuccessBanner(form, 'revokeSession')}
 			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'revokeSession')}</p>
