@@ -60,7 +60,7 @@
   } from "#lib/api-token-clipboard.js";
   import { actionResultMessage } from "#lib/action-result-message.js";
   import {
-    didCatalogAuditComplete,
+    createCatalogQualityPoller,
     EMPTY_CATALOG_QUALITY,
     normalizeCatalogQuality,
     shouldPollCatalogAudit,
@@ -146,6 +146,11 @@
     type View,
   } from "#lib/page-state.js";
   import { formatSourceScanStatus, sourceScanTone } from "#lib/source-health.js";
+  import {
+    motionDelay,
+    motionDuration,
+    motionScrollBehavior,
+  } from "#lib/motion.js";
   import bookwardMark from "#lib/assets/bookward-mark.svg";
 
   type FilterableView = "discover" | "saved" | "decisions";
@@ -177,6 +182,7 @@
       url: string;
       count: number;
       rawCount: number;
+      untaggedCount?: number;
       includeGenres: string;
       excludeGenres: string;
     };
@@ -194,6 +200,20 @@
       skipReasons: Array<{ url: string; reason: string }>;
     };
   } | null | undefined;
+  function formatSourcePreviewSummary(
+    preview: NonNullable<NonNullable<FormState>["sourcePreview"]>,
+  ): string {
+    const untaggedCount = preview.untaggedCount ?? 0;
+    const hasInclude = preview.includeGenres.trim().length > 0;
+    if (hasInclude && untaggedCount > 0 && preview.rawCount > 0) {
+      return preview.count === 0
+        ? `Preview matched 0 of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"} directly; ${untaggedCount} untagged book${untaggedCount === 1 ? "" : "s"} will be verified in catalog audits.`
+        : `Preview matched ${preview.count} of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"} (${untaggedCount} untagged queued for catalog verification).`;
+    }
+    return preview.count === 0
+      ? `Preview matched 0 of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"}. Saving zero-match filters will keep existing candidates.`
+      : `Preview matched ${preview.count} of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"}.`;
+  }
   type MediaType = "ebook" | "audiobook";
   type SourceFilter = "all" | "permanent" | "one_time";
   type ReadingHistoryItem = {
@@ -489,6 +509,8 @@
   let llmProviderOverride = $state<string | null>(null);
   let llmApiUrlOverride = $state<string | null>(null);
   let llmModelOverride = $state<string | null>(null);
+  let catalogQualityPollStopped = $state(false);
+  let initialCatalogQualityAbortController: AbortController | null = null;
   let revokedApiTokenIds = $state(new Set<number>());
   let bookStatusOverrides = $state<Record<number, string>>({});
   let profileHeaders = $derived({ "x-bookward-profile": data.user?.profile_id ?? "" });
@@ -560,7 +582,7 @@
     const genre = selectedGenre.trim().toLowerCase();
     return (
       (!query ||
-        `${book.title} ${book.author} ${book.genres.join(" ")} ${book.synopsis}`
+        `${book.title} ${book.author} ${book.series_label ?? ""} ${book.genres.join(" ")} ${book.synopsis}`
           .toLowerCase()
           .includes(query)) &&
       (!genre ||
@@ -950,8 +972,10 @@
   });
   $effect(() => {
     if (activeView !== "settings" || data.catalogQuality || restoreFenced) return;
+    const headers = profileHeaders;
     const controller = new AbortController();
-    void fetch("/api/candidates/quality", { headers: profileHeaders, signal: controller.signal })
+    initialCatalogQualityAbortController = controller;
+    void fetch("/api/candidates/quality", { headers, signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) return;
         const quality = normalizeCatalogQuality(await response.json());
@@ -959,11 +983,22 @@
       })
       .catch(() => {
         // Settings remains usable if catalog status is temporarily unavailable.
+      })
+      .finally(() => {
+        if (initialCatalogQualityAbortController === controller) {
+          initialCatalogQualityAbortController = null;
+        }
       });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      if (initialCatalogQualityAbortController === controller) {
+        initialCatalogQualityAbortController = null;
+      }
+    };
   });
   const catalogQuality = $derived(workspaceCatalogQuality);
   const catalogAudit = $derived(catalogQuality.audit);
+  const isCatalogAuditActive = $derived(catalogAudit.active);
   const catalogStatusCounts = $derived.by(() => {
     const counts: Record<string, number> = {};
     for (const item of catalogQuality.statuses) {
@@ -993,45 +1028,33 @@
             ? "Catalog audit has books due."
             : "Catalog audit up to date.",
   );
+  const catalogQualityPoller = createCatalogQualityPoller({
+    getProfileHeaders: () => profileHeaders,
+    onUpdate: (next) => {
+      workspaceCatalogQuality = next;
+    },
+    onResetOverride: () => {
+      catalogQualityPollStopped = false;
+    },
+    onStop: () => {
+      catalogQualityPollStopped = true;
+    },
+    onInvalidate: async () => {
+      await refreshAll();
+      if (hasActiveDiscoverFilter) reloadFilteredDiscover();
+      if (isQueriedDecisionMode) reloadQueriedDecisions();
+    },
+  });
   $effect(() => {
     if (typeof window === "undefined") return;
-    if (restoreFenced || !shouldPollCatalogAudit(activeView, catalogAudit)) return;
-    const expectedProfileId = data.user?.profile_id ?? "";
-    let cancelled = false;
-    let pollInFlight = false;
-    const controller = new AbortController();
-    const timer = window.setInterval(async () => {
-      if (cancelled || pollInFlight) return;
-      pollInFlight = true;
-      try {
-        const response = await fetch("/api/candidates/quality", {
-          headers: { "x-bookward-profile": expectedProfileId },
-          signal: controller.signal,
-        });
-        if (!response.ok || cancelled) return;
-        const payload = await response.json().catch(() => null);
-        if (cancelled || (data.user?.profile_id ?? "") !== expectedProfileId) {
-          return;
-        }
-        const nextQuality = normalizeCatalogQuality(payload);
-        const completed = didCatalogAuditComplete(true, nextQuality.audit);
-        workspaceCatalogQuality = nextQuality;
-        if (completed) {
-          await refreshAll();
-          if (hasActiveDiscoverFilter) reloadFilteredDiscover();
-          if (isQueriedDecisionMode) reloadQueriedDecisions();
-        }
-      } catch {
-        // Ignore transient poll errors; the next interval tick or manual retry can recover.
-      } finally {
-        pollInFlight = false;
-      }
-    }, 4000);
-    return () => {
-      cancelled = true;
-      controller.abort();
-      window.clearInterval(timer);
-    };
+    if (
+      restoreFenced ||
+      !shouldPollCatalogAudit(activeView, { active: isCatalogAuditActive }) ||
+      catalogQualityPollStopped
+    ) {
+      return;
+    }
+    return catalogQualityPoller.start();
   });
   $effect(() => {
     if (typeof window === "undefined") return;
@@ -1578,9 +1601,7 @@
     const section = document.getElementById("librarr-settings");
     if (!section) return;
     section.scrollIntoView({
-      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
-        ? "auto"
-        : "smooth",
+      behavior: motionScrollBehavior(),
       block: "start",
     });
     section.focus({ preventScroll: true });
@@ -1591,9 +1612,7 @@
     const section = document.getElementById("csv-import-settings");
     if (!section) return;
     section.scrollIntoView({
-      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
-        ? "auto"
-        : "smooth",
+      behavior: motionScrollBehavior(),
       block: "start",
     });
     section.focus({ preventScroll: true });
@@ -1951,6 +1970,7 @@
     }
     if (delta.catalogQuality) {
       workspaceCatalogQuality = delta.catalogQuality;
+      catalogQualityPoller.reset();
     } else if (delta.catalogAuditPatch) {
       workspaceCatalogQuality = {
         ...workspaceCatalogQuality,
@@ -1959,6 +1979,7 @@
           ...delta.catalogAuditPatch,
         },
       };
+      catalogQualityPoller.reset();
     }
   }
 
@@ -2197,6 +2218,10 @@
       startOptimistic: optimistic,
       announceError: announceActionError,
       onBeforeOptimistic: ({ formData, submitter }) => {
+        if (key.startsWith("catalog-audit-")) {
+          initialCatalogQualityAbortController?.abort();
+          catalogQualityPoller.abortInFlight();
+        }
         const rawFormId = Number(formData.get("id"));
         const formSourceId =
           (key.startsWith("source-") ||
@@ -2266,6 +2291,7 @@
           localScanningQueued = false;
           if (responseData?.delta?.catalogQuality) {
             workspaceCatalogQuality = responseData.delta.catalogQuality;
+            catalogQualityPoller.reset();
           }
         }
         const rawFormId = Number(formData.get("id"));
@@ -2854,19 +2880,6 @@
       },
     };
   }
-  function motionDuration(duration: number) {
-    if (
-      typeof window === "undefined" ||
-      typeof window.matchMedia !== "function"
-    )
-      return duration;
-    return window.matchMedia("(prefers-reduced-motion: reduce)").matches
-      ? 0
-      : duration;
-  }
-  function motionDelay(index: number, step = 36) {
-    return motionDuration(Math.min(index * step, 180));
-  }
   function formatRelease(value: string | null, kind: string | null = null) {
     if (!value) return "";
     const date = new Date(`${value}T00:00:00`);
@@ -3397,6 +3410,8 @@
     if (previousProfileId === nextProfileId) return;
     previousProfileId = nextProfileId;
     jobTracker.reset();
+    workspaceCatalogQuality = data.catalogQuality ?? EMPTY_CATALOG_QUALITY;
+    catalogQualityPoller.reset();
     localScanningQueued = false;
     resetClientPagination();
     resetReadingHistory();
@@ -3532,6 +3547,7 @@
     if (previousDataCatalogQuality === nextCatalogQuality) return;
     previousDataCatalogQuality = nextCatalogQuality;
     workspaceCatalogQuality = nextCatalogQuality ?? EMPTY_CATALOG_QUALITY;
+    catalogQualityPoller.reset();
   });
 
   $effect(() => {
@@ -4005,6 +4021,8 @@
       if (decisionQueryDebounceTimer) clearTimeout(decisionQueryDebounceTimer);
       discoverFilterAbortController?.abort();
       decisionQueryAbortController?.abort();
+      initialCatalogQualityAbortController?.abort();
+      catalogQualityPoller.stop();
       void telemetry.flush({ beacon: true });
       telemetry.destroy();
       window.removeEventListener("popstate", onPopState);
@@ -4453,6 +4471,7 @@
                   {#if view === "decisions"}<span class={`badge badge-sm ${decisionVariant}`}>{decisionLabel}</span>{/if}
                   {#if book.status === "imported"}<span class="badge badge-sm preset-tonal-success">Added to Librarr</span>{/if}
                   {#if releaseLabel}<span>{releaseLabel}</span>{/if}
+                  {#if book.series_label}<span class="badge badge-sm preset-tonal-secondary max-w-full whitespace-normal text-left" data-series-badge>{book.series_label}</span>{/if}
                   {#each book.genres.slice(0, 2) as genre (genre)}{@const genrePressed = viewGenre.trim().toLowerCase() === genre.trim().toLowerCase()}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => setGenreForView(view, next ? canonicalGenreForView(view, genre) : "")} />{/each}
                   {#if typeof book.metadata_confidence === "number" && book.metadata_confidence < 0.65}<span class="badge badge-sm preset-tonal-warning" title="Sparse catalog details reduced this recommendation's score">Limited metadata</span>{/if}
                   {#if book.source_url}<a
@@ -5008,9 +5027,7 @@
                 <div id="source-filter-panel" role="tabpanel" aria-labelledby={`source-tab-${sourceFilter}`} tabindex="0" class="min-w-0 divide-y divide-surface-200-800">
                   <StatusRegion
                     message={formState?.sourcePreview
-                      ? formState.sourcePreview.count === 0
-                        ? `Preview matched 0 of ${formState.sourcePreview.rawCount} book${formState.sourcePreview.rawCount === 1 ? "" : "s"}. Saving zero-match filters will keep existing candidates.`
-                        : `Preview matched ${formState.sourcePreview.count} of ${formState.sourcePreview.rawCount} book${formState.sourcePreview.rawCount === 1 ? "" : "s"}.`
+                      ? formatSourcePreviewSummary(formState.sourcePreview)
                       : ""}
                     immediate
                     paused={activeView !== "sources"}
@@ -5261,17 +5278,13 @@
                                       />
                                     </label>
                                     <p class="text-xs leading-5 text-surface-600-400">
-                                      Separate genres with commas. An include filter requires a matching genre tag; untagged books remain eligible with exclusions alone.
+                                      Separate genres with commas. Include filters verify untagged books in the background before recommending them; exclusions allow untagged books until catalog tags arrive.
                                     </p>
                                     {#if formState?.sourcePreview?.id === source.id}
                                       <div
-                                        class={`border-l-2 p-2.5 text-xs leading-5 ${formState.sourcePreview.count === 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+                                        class={`border-l-2 p-2.5 text-xs leading-5 ${formState.sourcePreview.count === 0 && !(formState.sourcePreview.includeGenres.trim().length > 0 && (formState.sourcePreview.untaggedCount ?? 0) > 0) ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
                                       >
-                                        {#if formState.sourcePreview.count === 0}
-                                          Preview matched 0 of {formState.sourcePreview.rawCount} book{formState.sourcePreview.rawCount === 1 ? "" : "s"}. Saving zero-match filters will keep existing candidates.
-                                        {:else}
-                                          Preview matched {formState.sourcePreview.count} of {formState.sourcePreview.rawCount} book{formState.sourcePreview.rawCount === 1 ? "" : "s"}.
-                                        {/if}
+                                        {formatSourcePreviewSummary(formState.sourcePreview)}
                                       </div>
                                     {/if}
                                     {#if formState?.zeroMatchConfirm?.id === source.id}
@@ -5491,7 +5504,7 @@
                         />
                       </label>
                       <p class="text-xs leading-5 text-surface-600-400">
-                        Comma-separated. An include filter requires a matching genre tag; untagged books remain eligible with exclusions alone.
+                        Comma-separated. Include filters verify untagged books in the background before recommending them; exclusions allow untagged books until catalog tags arrive.
                       </p>
                     </div>
                   </details
@@ -6941,7 +6954,7 @@
                 {#if digestSettings.last_delivery}
                   {@const delivery = digestSettings.last_delivery}
                   <div class={`mt-4 flex flex-wrap items-center gap-3 border-l-2 p-3 text-sm ${delivery.status === "failed" ? "border-error-500 preset-tonal-error" : delivery.status === "sent" ? "border-success-500 preset-tonal-success" : "border-secondary-500 preset-tonal-secondary"}`}>
-                    {#if delivery.status === "sent"}<Check size={16} class="shrink-0" />{:else if delivery.status === "failed"}<TriangleAlert size={16} class="shrink-0" />{:else}<RefreshCw size={16} class="shrink-0 animate-spin" />{/if}
+                    {#if delivery.status === "sent"}<Check size={16} class="shrink-0" />{:else if delivery.status === "failed"}<TriangleAlert size={16} class="shrink-0" />{:else}<Clock size={16} class="shrink-0" aria-hidden="true" />{/if}
                     <span class="min-w-0 flex-1">Last {delivery.channel} delivery: <strong>{delivery.status}</strong>{#if delivery.sent_at} · {formatDeliveryDate(delivery.sent_at)}{:else if delivery.updated_at} · {formatDeliveryDate(delivery.updated_at)}{/if}{#if delivery.error}<span class="mt-1 block text-xs">{delivery.error}</span>{/if}</span>
                     {#if delivery.status === "failed"}<form method="POST" action="?/retryDigest" use:enhance={setPending("digest-retry")}>
                       <ProfileField profileId={data.user?.profile_id} /><input type="hidden" name="id" value={delivery.id} /><button class="btn btn-sm min-h-9 preset-tonal-secondary" type="submit" disabled={isPending("digest-retry")} aria-busy={isPending("digest-retry")}><RefreshCw size={14} /> Retry</button></form>{/if}

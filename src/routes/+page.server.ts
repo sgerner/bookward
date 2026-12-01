@@ -499,9 +499,13 @@ const parseReadAtDateInput = (
 };
 const toPageSource = (source: Overview["sources"][number]) => ({
   ...source,
-  last_status: source.last_status?.startsWith("error:")
-    ? `error:${sanitizeJobError(source.last_status.slice("error:".length)) ?? ""}`
-    : source.last_status,
+  ...(source.last_status !== undefined
+    ? {
+        last_status: source.last_status?.startsWith("error:")
+          ? `error:${sanitizeJobError(source.last_status.slice("error:".length)) ?? ""}`
+          : source.last_status,
+      }
+    : {}),
   label: source.name,
   is_custom: source.is_custom ?? source.kind === "web",
 });
@@ -1108,15 +1112,30 @@ export const actions: Actions = {
       return fail(400, { message: "Add a valid name and public URL." });
     const name = label.data ?? new URL(url.data).hostname.replace(/^www\./i, "");
     try {
-      const preview = await engine<{ count: number; url?: string }>("/api/sources/preview", {
+      const preview = await engine<{
+        count: number;
+        raw_count?: number;
+        untagged_count?: number;
+        url?: string;
+      }>("/api/sources/preview", {
         method: "POST",
         body: JSON.stringify({ url: url.data, filters }),
       });
-      if (preview.count === 0)
+      const untaggedCount =
+        typeof preview.untagged_count === "number" ? preview.untagged_count : 0;
+      const rawCount =
+        typeof preview.raw_count === "number"
+          ? preview.raw_count
+          : preview.count + untaggedCount;
+      const hasDeferredUntagged =
+        filters.include_genres.length > 0 && untaggedCount > 0 && rawCount > 0;
+      if (preview.count === 0 && !hasDeferredUntagged)
         return fail(400, {
-          message: filters.include_genres.length || filters.exclude_genres.length
-            ? "No books matched these filters."
-            : "No recognizable books were found at that URL.",
+          message:
+            rawCount > 0 &&
+            (filters.include_genres.length || filters.exclude_genres.length)
+              ? "No books matched these filters."
+              : "No recognizable books were found at that URL.",
         });
       const resolvedUrl =
         typeof preview.url === "string" && preview.url.trim()
@@ -1136,6 +1155,12 @@ export const actions: Actions = {
         }),
       });
       const jobId = normalizeQueuedJobId(created?.job_id);
+      const detectedSummary =
+        filters.include_genres.length > 0 && untaggedCount > 0
+          ? preview.count > 0
+            ? `${preview.count} book${preview.count === 1 ? "" : "s"} matched, ${untaggedCount} untagged queued for catalog verification`
+            : `${untaggedCount} untagged book${untaggedCount === 1 ? "" : "s"} queued for catalog verification`
+          : `${preview.count} book${preview.count === 1 ? "" : "s"} detected`;
       const sourceUpsert = created?.source
         ? toPageSource(created.source)
         : typeof created?.id === "number"
@@ -1155,7 +1180,7 @@ export const actions: Actions = {
             })
           : null;
       return {
-        message: `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${preview.count} book${preview.count === 1 ? "" : "s"} detected).`,
+        message: `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${detectedSummary}).`,
         ...(sourceUpsert ? { delta: { sourceUpsert } } : {}),
         ...(jobId ? { job_id: jobId } : {}),
         ...(jobId && typeof created?.id === "number" ? { source_id: created.id } : {}),
@@ -1216,17 +1241,35 @@ export const actions: Actions = {
           include_genres: [],
           exclude_genres: [],
         };
-        const preview = await engine<{ count: number; url?: string }>(
+        const preview = await engine<{
+          count: number;
+          raw_count?: number;
+          untagged_count?: number;
+          url?: string;
+        }>(
           "/api/sources/preview",
           {
             method: "POST",
             body: JSON.stringify({ url: url.data, filters }),
           },
         );
-        if (preview.count === 0)
+        const untaggedCount =
+          typeof preview.untagged_count === "number"
+            ? preview.untagged_count
+            : 0;
+        const rawCount =
+          typeof preview.raw_count === "number"
+            ? preview.raw_count
+            : preview.count + untaggedCount;
+        const hasDeferredUntagged =
+          filters.include_genres.length > 0 &&
+          untaggedCount > 0 &&
+          rawCount > 0;
+        if (preview.count === 0 && !hasDeferredUntagged)
           return fail(400, {
             message:
-              filters.include_genres.length || filters.exclude_genres.length
+              rawCount > 0 &&
+              (filters.include_genres.length || filters.exclude_genres.length)
                 ? "No books matched these filters."
                 : "No recognizable books were found at that URL.",
             editSource: editState,
@@ -1259,12 +1302,18 @@ export const actions: Actions = {
         const provenanceNote = resolvedUrlChanged
           ? " Earlier books stay attributed to this source."
           : "";
+        const detectedSummary =
+          filters.include_genres.length > 0 && untaggedCount > 0
+            ? preview.count > 0
+              ? `${preview.count} book${preview.count === 1 ? "" : "s"} matched, ${untaggedCount} untagged queued for catalog verification`
+              : `${untaggedCount} untagged book${untaggedCount === 1 ? "" : "s"} queued for catalog verification`
+            : `${preview.count} book${preview.count === 1 ? "" : "s"} detected`;
         return withQueuedJobId(
           {
             message:
               current.enabled && resolvedUrlChanged
-                ? `Source updated; a fresh scan is queued (${preview.count} book${preview.count === 1 ? "" : "s"} detected).${provenanceNote}`
-                : `Source updated (${preview.count} book${preview.count === 1 ? "" : "s"} detected).${provenanceNote}`,
+                ? `Source updated; a fresh scan is queued (${detectedSummary}).${provenanceNote}`
+                : `Source updated (${detectedSummary}).${provenanceNote}`,
             delta: {
               sourceUpsert: updated?.source
                 ? toPageSource(updated.source)
@@ -1342,11 +1391,14 @@ export const actions: Actions = {
 
       let previewCount: number | null = null;
       let previewRawCount: number | null = null;
+      let previewUntaggedCount = 0;
       let resolvedTargetUrl = targetUrl;
+      const hasIncludeGenres = filters.include_genres.length > 0;
       if (!skipLivePreview) {
         const preview = await engine<{
           count: number;
           raw_count?: number;
+          untagged_count?: number;
           url?: string;
         }>(
           "/api/sources/preview",
@@ -1362,18 +1414,26 @@ export const actions: Actions = {
           resolvedTargetUrl = preview.url.trim();
         }
         previewCount = preview.count;
+        previewUntaggedCount =
+          typeof preview.untagged_count === "number"
+            ? preview.untagged_count
+            : 0;
         previewRawCount =
           typeof preview.raw_count === "number"
             ? preview.raw_count
-            : preview.count;
+            : preview.count + previewUntaggedCount;
 
         if (intent === "preview") {
           const messageText =
-            previewCount === 0
-              ? previewRawCount > 0
-                ? `Preview found ${previewRawCount} book${previewRawCount === 1 ? "" : "s"}, but 0 matched these filters.`
-                : "Preview found 0 recognizable books at that URL."
-              : `Preview matched ${previewCount} of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"}.`;
+            hasIncludeGenres && previewUntaggedCount > 0 && previewRawCount > 0
+              ? previewCount === 0
+                ? `Preview matched 0 of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"} directly; ${previewUntaggedCount} untagged book${previewUntaggedCount === 1 ? "" : "s"} will be verified in catalog audits.`
+                : `Preview matched ${previewCount} of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"} (${previewUntaggedCount} untagged queued for catalog verification).`
+              : previewCount === 0
+                ? previewRawCount > 0
+                  ? `Preview found ${previewRawCount} book${previewRawCount === 1 ? "" : "s"}, but 0 matched these filters.`
+                  : "Preview found 0 recognizable books at that URL."
+                : `Preview matched ${previewCount} of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"}.`;
           return {
             message: messageText,
             sourcePreview: {
@@ -1381,6 +1441,7 @@ export const actions: Actions = {
               url: resolvedTargetUrl,
               count: previewCount,
               rawCount: previewRawCount,
+              untaggedCount: previewUntaggedCount,
               includeGenres: includeGenresRaw,
               excludeGenres: excludeGenresRaw,
             },
@@ -1396,7 +1457,9 @@ export const actions: Actions = {
           });
         }
 
-        if (previewCount === 0 && !confirmZeroMatch) {
+        const hasDeferredUntagged =
+          hasIncludeGenres && previewUntaggedCount > 0 && previewRawCount > 0;
+        if (previewCount === 0 && !hasDeferredUntagged && !confirmZeroMatch) {
           const hasFilters = Boolean(
             filters.include_genres.length || filters.exclude_genres.length,
           );
@@ -1449,19 +1512,27 @@ export const actions: Actions = {
         !("job_id" in updated) || Boolean(updated.job_id)
           ? "; a fresh scan is queued."
           : ".";
+      const matchSummary =
+        previewCount === null
+          ? null
+          : hasIncludeGenres && previewUntaggedCount > 0
+            ? previewCount > 0
+              ? `${previewCount} book${previewCount === 1 ? "" : "s"} matched, ${previewUntaggedCount} untagged queued for catalog verification`
+              : `${previewUntaggedCount} untagged book${previewUntaggedCount === 1 ? "" : "s"} queued for catalog verification`
+            : `${previewCount} book${previewCount === 1 ? "" : "s"} matched`;
       if (updatePayload.url) {
         return withQueuedJobId(
           {
             message:
-              previewCount === null
+              matchSummary === null
                 ? `Source URL and filters updated${scanSuffix}`
-                : `Source updated (${previewCount} book${previewCount === 1 ? "" : "s"} matched)${scanSuffix}`,
+                : `Source updated (${matchSummary})${scanSuffix}`,
             delta: sourceDelta,
           },
           updated?.job_id,
         );
       }
-      if (previewCount === 0) {
+      if (previewCount === 0 && !(hasIncludeGenres && previewUntaggedCount > 0)) {
         return withQueuedJobId(
           {
             message: `Zero-match source filters confirmed and saved${scanSuffix}`,
@@ -1473,9 +1544,9 @@ export const actions: Actions = {
       return withQueuedJobId(
         {
           message:
-            previewCount === null
+            matchSummary === null
               ? `Source filters updated${scanSuffix}`
-              : `Source filters updated (${previewCount} book${previewCount === 1 ? "" : "s"} matched)${scanSuffix}`,
+              : `Source filters updated (${matchSummary})${scanSuffix}`,
           delta: sourceDelta,
         },
         updated?.job_id,

@@ -3,14 +3,10 @@
   import { fly, scale } from 'svelte/transition';
   import { ArrowRight } from '@lucide/svelte';
   import bookwardMark from '#lib/assets/bookward-mark.svg';
+  import { motionDuration } from '#lib/motion.js';
   import { isRestoreFenceMessage } from '#lib/restore-fence.js';
 
   const isRestoreFence = $derived(isRestoreFenceMessage(page.error?.message));
-
-  function motionDuration(duration: number) {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return duration;
-    return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : duration;
-  }
 </script>
 
 <svelte:head>
