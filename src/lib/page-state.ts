@@ -1694,4 +1694,3 @@ export function shouldReloadForSourceToggle<
         : book.source_id === toggle.id),
   );
 }
-

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { applyAction, deserialize, enhance, type SubmitFunction } from "$app/forms";
+  import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
   import { invalidateAll, pushState } from "$app/navigation";
   import { page } from "$app/state";
   import { onMount, tick, untrack } from "svelte";
@@ -12,28 +13,29 @@
     Bookmark,
     Check,
     ChevronDown,
-    Clock,
-    CircleHelp,
+    CircleQuestionMark,
     CircleUserRound,
+    Clock,
     Compass,
     Copy,
     Database,
+    Download,
     EllipsisVertical,
     ExternalLink,
-    History,
     KeyRound,
     Library,
     Link2,
     Mail,
     MessageCircle,
     RefreshCw,
+    RotateCcwClock,
     Search,
     Send,
     Settings2,
     Sparkles,
     ThumbsDown,
+    Trash,
     TriangleAlert,
-    Trash2,
     Upload,
     X,
   } from "@lucide/svelte";
@@ -174,6 +176,12 @@
       includeGenres: string;
       excludeGenres: string;
     };
+    opmlImport?: {
+      imported: number;
+      duplicates: number;
+      skipped: number;
+      skipReasons: Array<{ url: string; reason: string }>;
+    };
   } | null | undefined;
   type MediaType = "ebook" | "audiobook";
   type SourceFilter = "all" | "permanent" | "one_time";
@@ -202,7 +210,7 @@
   type PageSource = (typeof data.sources)[number];
   type PageHistoryItem = (typeof data.history)[number];
   type PageProfile = typeof data.profile;
-  type PageBackupStatus = typeof data.backupStatus;
+  type PageBackupStatus = BackupStatus;
   type ApiTokenEntry = PageProfile["api_tokens"][number];
   type ActionDeltaPayload = {
     books?: BookStatusDelta[];
@@ -231,7 +239,7 @@
   let workspaceReadCount = $state<number>(untrack(() => data.readCount));
   let workspaceSources = $state<PageSource[]>(untrack(() => data.sources));
   let workspaceProfile = $state<PageProfile>(untrack(() => data.profile));
-  let workspaceBackupStatus = $state<PageBackupStatus>(
+  let workspaceBackupStatus = $state<PageBackupStatus | null>(
     untrack(() => data.backupStatus),
   );
   let workspaceCatalogQuality = $state<CatalogQuality>(
@@ -453,7 +461,7 @@
       id: "decisions",
       label: "History",
       shortLabel: "History",
-      icon: History,
+      icon: RotateCcwClock,
     },
     { id: "sources", label: "Sources", shortLabel: "Sources", icon: Link2 },
     {
@@ -843,6 +851,35 @@
   const llmProvider = $derived(llmProviderOverride ?? llmRerank.provider);
   const llmApiUrl = $derived(llmApiUrlOverride ?? llmRerank.api_url);
   const llmModel = $derived(llmModelOverride ?? llmRerank.model);
+  $effect(() => {
+    if (activeView !== "settings" || data.backupStatus) return;
+    workspaceBackupStatus = null;
+    const controller = new AbortController();
+    void fetch("/api/backups", { headers: profileHeaders, signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Backup status unavailable");
+        const status: BackupStatus = await response.json();
+        if (!controller.signal.aborted) workspaceBackupStatus = status;
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) workspaceBackupStatus = fallbackBackupStatus;
+      });
+    return () => controller.abort();
+  });
+  $effect(() => {
+    if (activeView !== "settings" || data.catalogQuality) return;
+    const controller = new AbortController();
+    void fetch("/api/candidates/quality", { headers: profileHeaders, signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) return;
+        const quality = normalizeCatalogQuality(await response.json());
+        if (!controller.signal.aborted) workspaceCatalogQuality = quality;
+      })
+      .catch(() => {
+        // Settings remains usable if catalog status is temporarily unavailable.
+      });
+    return () => controller.abort();
+  });
   const catalogQuality = $derived(workspaceCatalogQuality);
   const catalogAudit = $derived(catalogQuality.audit);
   const catalogStatusCounts = $derived.by(() => {
@@ -1777,7 +1814,7 @@
     }
     if (delta.backupStatus) {
       workspaceBackupStatus = {
-        ...workspaceBackupStatus,
+        ...(workspaceBackupStatus ?? fallbackBackupStatus),
         ...delta.backupStatus,
       };
     }
@@ -3740,7 +3777,7 @@
                         aria-busy={isPending(undoBanner.key)}
                         aria-label={`Undo ${undoBanner.undo_label ?? "this decision"}`}
                       >
-                        {#if isPending(undoBanner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<History size={14} />{/if}
+                        {#if isPending(undoBanner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} />{/if}
                         Undo
                       </button>
                     </form>
@@ -3782,7 +3819,7 @@
                       class={`mt-0.5 grid size-9 shrink-0 place-items-center rounded-xl ${formIsError ? "preset-tonal-error" : "preset-tonal-success"}`}
                       aria-hidden="true"
                     >
-                      {#if formIsError}<CircleHelp size={18} />{:else}<Check size={18} />{/if}
+                      {#if formIsError}<CircleQuestionMark size={18} />{:else}<Check size={18} />{/if}
                     </span>
                     <div class="min-w-0 flex-1">
                       <p
@@ -5024,6 +5061,124 @@
                       />{:else}<Link2 size={16} />{/if} Add source</button
                   >
                 </form>
+                <section
+                  in:fly={{
+                    y: 12,
+                    duration: motionDuration(300),
+                    delay: motionDelay(3),
+                  }}
+                  class="card h-fit min-w-0 preset-tonal-surface p-4 sm:p-6"
+                >
+                  <div class="flex items-center gap-3">
+                    <span
+                      class="grid size-10 shrink-0 place-items-center preset-tonal-secondary"
+                      ><Upload size={18} /></span
+                    >
+                    <h2 class="text-reflow text-lg font-semibold text-surface-950-50">
+                      OPML import &amp; export
+                    </h2>
+                  </div>
+                  <p class="mt-3 text-sm leading-6 text-surface-700-300">
+                    Upload an OPML or XML subscription file (up to 2 MB or 250
+                    feeds), or export your enabled custom sources.
+                  </p>
+                  <form
+                    class="mt-4"
+                    method="POST"
+                    action="?/importOpml"
+                    enctype="multipart/form-data"
+                    use:enhance={setPending("opml-import")}
+                  >
+                    <ProfileField profileId={data.user?.profile_id} />
+                    <label
+                      class="block min-w-0 text-sm font-medium text-surface-800-200"
+                      >OPML or XML file<input
+                        class="input mt-2 w-full min-w-0 max-w-full"
+                        name="file"
+                        type="file"
+                        accept=".opml,.xml,text/x-opml,application/xml,text/xml"
+                        required
+                      /></label
+                    ><label
+                      class="mt-4 block text-sm font-medium text-surface-800-200"
+                      >Source type<select
+                        class="select mt-2 w-full min-w-0 max-w-full"
+                        name="lifecycle"
+                      >
+                        <option value="permanent">Permanent feed · keep it fresh</option>
+                        <option value="one_time">One-time import · scan once</option>
+                      </select></label
+                    ><details class="mt-4 border-l-2 border-secondary-500/30 pl-3">
+                      <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-secondary-600-400 hover:text-secondary-500-300">
+                        Optional filters
+                      </summary>
+                      <div class="mt-3 space-y-3">
+                        <label class="block text-xs font-medium text-surface-800-200">
+                          Include genres
+                          <input
+                            class="input mt-1 w-full min-w-0 max-w-full text-sm"
+                            name="includeGenres"
+                            placeholder="science fiction, fantasy"
+                          />
+                        </label>
+                        <label class="block text-xs font-medium text-surface-800-200">
+                          Exclude genres
+                          <input
+                            class="input mt-1 w-full min-w-0 max-w-full text-sm"
+                            name="excludeGenres"
+                            placeholder="romance, cookbook"
+                          />
+                        </label>
+                        <p class="text-xs leading-5 text-surface-600-400">
+                          Applied to every newly added source in this OPML upload.
+                        </p>
+                      </div>
+                    </details><button
+                      class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-secondary-500"
+                      type="submit"
+                      disabled={isPending("opml-import")}
+                      aria-busy={isPending("opml-import")}
+                      >{#if isPending("opml-import")}<RefreshCw
+                          size={16}
+                          class="animate-spin"
+                        />{:else}<Upload size={16} />{/if} Import OPML</button
+                    >
+                  </form>
+                  <StatusRegion
+                    message={formState?.opmlImport
+                      ? `${formState.opmlImport.imported} added, ${formState.opmlImport.duplicates} duplicate${formState.opmlImport.duplicates === 1 ? "" : "s"}, ${formState.opmlImport.skipped} skipped.`
+                      : ""}
+                    immediate
+                    paused={activeView !== "sources"}
+                  />
+                  {#if formState?.opmlImport}
+                    <div
+                      class={`mt-4 border-l-2 p-3 text-xs leading-5 ${formState.opmlImport.skipped > 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+                    >
+                      <p class="text-reflow font-medium">
+                        {formState.opmlImport.imported} added · {formState.opmlImport.duplicates} duplicate{formState.opmlImport.duplicates === 1 ? "" : "s"} · {formState.opmlImport.skipped} skipped
+                      </p>
+                      {#if formState.opmlImport.skipReasons.length > 0}
+                        <ul class="mt-2 space-y-1.5">
+                          {#each formState.opmlImport.skipReasons as item, idx (idx)}
+                            <li class="text-reflow">
+                              {#if item.url}<span class="url-reflow font-medium">{item.url}</span>{" — "}{/if}{item.reason}
+                            </li>
+                          {/each}
+                        </ul>
+                      {/if}
+                    </div>
+                  {/if}
+                  <div class="mt-5 border-t border-surface-200-800 pt-4">
+                    <a
+                      class="btn btn-reflow min-h-11 w-full preset-tonal-surface"
+                      href="/api/sources/opml"
+                      download="bookward-sources.opml"
+                      data-sveltekit-reload
+                      ><Download size={16} /> Export custom sources (.opml)</a
+                    >
+                  </div>
+                </section>
               </div>
             </section>
           </div>
@@ -5045,6 +5200,7 @@
             </section>
             <section class="grid min-w-0 gap-5 lg:grid-cols-2">
               <section class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2">
+                {#if workspaceBackupStatus}
                 <div class="mb-5 flex items-start gap-3">
                   <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"><Database size={19} /></span>
                   <div class="min-w-0 flex-1">
@@ -5217,6 +5373,11 @@
                     {/if}
                   </div>
                 </div>
+                {:else}
+                  <h2 class="text-lg font-semibold text-surface-950-50">Backup &amp; recovery</h2>
+                  <StatusRegion message="Loading backup status…" immediate />
+                  <p class="mt-2 text-sm text-surface-700-300">Loading backup status…</p>
+                {/if}
               </section>
               <form
                 in:fly={{
@@ -6095,7 +6256,7 @@
                             <span class="badge preset-tonal-error">Revoked</span>
                           {:else}
                             <details>
-                              <summary class="btn btn-sm btn-reflow min-h-9 cursor-pointer preset-tonal-error" aria-label={`Revoke API token ${token.name}`}><Trash2 size={14} /> Revoke</summary>
+                              <summary class="btn btn-sm btn-reflow min-h-9 cursor-pointer preset-tonal-error" aria-label={`Revoke API token ${token.name}`}><Trash size={14} /> Revoke</summary>
                               <form method="POST" action="?/revokeApiToken" use:enhance={setPending(`revoke-api-token-${token.id}`, optimisticRevokeToken)} class="mt-2 grid max-w-xs justify-items-start gap-2">
                                 <ProfileField profileId={data.user?.profile_id} />
                                 <input type="hidden" name="id" value={token.id} />
@@ -6607,7 +6768,7 @@
               role="alert"
             >
               <div class="flex min-w-0 flex-1 items-start gap-2">
-                <CircleHelp size={16} class="mt-0.5 shrink-0" />
+                <CircleQuestionMark size={16} class="mt-0.5 shrink-0" />
                 <span>{librarrSearchError}</span>
               </div>
               {#if canRetryLibrarrSearch(librarrSearchState, librarrQuery)}

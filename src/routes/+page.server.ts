@@ -8,42 +8,19 @@ import {
 import {
   GOODREADS_CSV_LIMIT_MESSAGE,
   GOODREADS_CSV_MAX_BYTES,
+  OPML_LIMIT_MESSAGE,
+  OPML_MAX_BYTES,
   engine,
   engineStatus,
   isPayloadTooLarge,
 } from "#lib/server/engine.js";
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
+import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
 
 type SourceFilters = {
   include_genres: string[];
   exclude_genres: string[];
-};
-
-type BackupStatus = {
-  enabled: boolean;
-  interval_hours: number;
-  retention_count: number;
-  last_success_at: string | null;
-  last_error: string | null;
-  next_backup_at: string | null;
-  backups: Array<{ id: string; created_at: string; size_bytes: number }>;
-  retention_enabled?: boolean;
-  evidence_rotation_enabled?: boolean;
-  database_size_bytes?: number;
-  wal_size_bytes?: number;
-  live_size_bytes?: number;
-  reclaimable_bytes?: number;
-  backup_total_size_bytes?: number;
-  auto_vacuum_mode?: "none" | "full" | "incremental";
-  evidence_used_bytes?: number;
-  evidence_quota_bytes?: number;
-  evidence_high_watermark_bytes?: number;
-  evidence_low_watermark_bytes?: number;
-  evidence_usage_ratio?: number;
-  evidence_status?: "healthy" | "warning" | "exceeded";
-  evidence_complete_runs?: number;
-  evidence_incomplete_runs?: number;
 };
 
 type Overview = {
@@ -177,40 +154,18 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   if (locals?.engineUnavailable) {
     throw httpError(503, "Bookward's recommendation engine is unavailable.");
   }
-  const fallbackBackupStatus: BackupStatus = {
-    enabled: false,
-    interval_hours: 0,
-    retention_count: 0,
-    last_success_at: null,
-    last_error: null,
-    next_backup_at: null,
-    backups: [],
-    retention_enabled: false,
-    evidence_rotation_enabled: false,
-    database_size_bytes: 0,
-    wal_size_bytes: 0,
-    live_size_bytes: 0,
-    reclaimable_bytes: 0,
-    backup_total_size_bytes: 0,
-    auto_vacuum_mode: "incremental",
-    evidence_used_bytes: 0,
-    evidence_quota_bytes: 512 * 1024 * 1024,
-    evidence_high_watermark_bytes: Math.floor(512 * 1024 * 1024 * 0.8),
-    evidence_low_watermark_bytes: Math.floor(512 * 1024 * 1024 * 0.65),
-    evidence_usage_ratio: 0,
-    evidence_status: "healthy",
-    evidence_complete_runs: 0,
-    evidence_incomplete_runs: 0,
-  };
   const overviewRequest = engine<Overview>(
     "/api/overview?recommendation_limit=24&decision_limit=24",
   );
-  const backupStatusRequest = engine<BackupStatus>("/api/backups")
-    .then((status) => ({ ...fallbackBackupStatus, ...status }))
-    .catch(() => fallbackBackupStatus);
-  const catalogQualityRequest = engine<unknown>("/api/candidates/quality").catch(
-    () => null,
-  );
+  const isSettings = url.searchParams.get("view") === "settings";
+  const backupStatusRequest = isSettings
+    ? engine<BackupStatus>("/api/backups")
+        .then((status) => ({ ...fallbackBackupStatus, ...status }))
+        .catch(() => fallbackBackupStatus)
+    : Promise.resolve(null);
+  const catalogQualityRequest = isSettings
+    ? engine<unknown>("/api/candidates/quality").catch(() => null)
+    : Promise.resolve(null);
   let digestPeriod = url.searchParams.get("digest_period");
   const digestReviewRequest = digestPeriod
     ? engine<{
@@ -231,7 +186,7 @@ export const load: PageServerLoad = async ({ url, locals }) => {
     backupStatusRequest,
     catalogQualityRequest,
   ]);
-  const catalogQuality = normalizeCatalogQuality(rawCatalogQuality);
+  const catalogQuality = isSettings ? normalizeCatalogQuality(rawCatalogQuality) : null;
   const builtIn = overview.sources.find((source) => source.is_default);
   const runId = overview.recommendation_run_id ?? "";
   const books = overview.recommendations.map((book) =>
@@ -449,6 +404,87 @@ async function handleCsvImport(request: Request) {
     return {
       message: `Imported ${result.imported} ${noun} from ${provider}.`,
       reloadWorkspace: true,
+    };
+  } catch (error) {
+    return fail(engineStatus(error), { message: message(error) });
+  }
+}
+type OpmlEngineResponse = {
+  imported: number;
+  duplicates: number;
+  skipped: number;
+  skip_reasons?: Array<{ url: string; reason: string }>;
+  job_id?: string | null;
+};
+async function handleOpmlImport(request: Request) {
+  let incoming: FormData;
+  try {
+    incoming = await request.formData();
+  } catch (error) {
+    if (isPayloadTooLarge(error)) {
+      return fail(413, { message: OPML_LIMIT_MESSAGE });
+    }
+    throw error;
+  }
+  const file = incoming.get("file");
+  if (!(file instanceof File) || file.size === 0) {
+    return fail(400, { message: "Choose an OPML or XML subscription file." });
+  }
+  if (file.size > OPML_MAX_BYTES) {
+    return fail(413, { message: OPML_LIMIT_MESSAGE });
+  }
+  const lifecycle = z
+    .enum(["permanent", "one_time"])
+    .catch("permanent")
+    .parse(incoming.get("lifecycle"));
+  const filters = sourceFiltersFromForm(incoming);
+  const body = new FormData();
+  body.set("file", file, file.name);
+  body.set("lifecycle", lifecycle);
+  body.set("filters", JSON.stringify(filters));
+  try {
+    const result = await engine<OpmlEngineResponse>("/api/sources/opml", {
+      method: "POST",
+      body,
+    });
+    const imported = Math.max(0, Number(result.imported ?? 0));
+    const duplicates = Math.max(0, Number(result.duplicates ?? 0));
+    const skipped = Math.max(0, Number(result.skipped ?? 0));
+    const skipReasons = Array.isArray(result.skip_reasons)
+      ? result.skip_reasons.slice(0, 25).map((entry) => ({
+          url: String(entry?.url ?? ""),
+          reason: String(entry?.reason ?? ""),
+        }))
+      : [];
+    const notes: string[] = [];
+    if (duplicates > 0) {
+      notes.push(`${duplicates} duplicate${duplicates === 1 ? "" : "s"}`);
+    }
+    if (skipped > 0) {
+      notes.push(`${skipped} skipped`);
+    }
+    const suffix = notes.length ? ` (${notes.join(", ")})` : "";
+    const noun =
+      lifecycle === "one_time"
+        ? imported === 1
+          ? "one-time import"
+          : "one-time imports"
+        : imported === 1
+          ? "permanent source"
+          : "permanent sources";
+    const summary =
+      imported > 0
+        ? `Added ${imported} ${noun}${suffix}; background scan queued.`
+        : `No new sources added${suffix}.`;
+    return {
+      message: summary,
+      ...(imported > 0 ? { reloadWorkspace: true } : {}),
+      opmlImport: {
+        imported,
+        duplicates,
+        skipped,
+        skipReasons,
+      },
     };
   } catch (error) {
     return fail(engineStatus(error), { message: message(error) });
@@ -929,6 +965,9 @@ export const actions: Actions = {
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
+  },
+  importOpml: async ({ request }) => {
+    return handleOpmlImport(request);
   },
   editSource: async ({ request }) => {
     const data = await request.formData();
