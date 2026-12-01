@@ -62,6 +62,27 @@ def identity_store(tmp_path: Path, monkeypatch):
     return admin
 
 
+def test_recent_session_lookup_does_not_wait_for_auth_writer(identity_store, monkeypatch):
+    now = profiles.utc_now()
+    monkeypatch.setattr(profiles, "utc_now", lambda: now)
+    raw, _ = profiles.create_session(identity_store["id"])
+    with profiles.auth_connect() as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert profiles.resolve_session(raw)["id"] == identity_store["id"]
+
+    now += timedelta(minutes=2)
+    account = profiles.resolve_session(raw)
+    with profiles.auth_connect() as con:
+        row = con.execute(
+            "SELECT last_seen_at,idle_expires_at FROM auth_sessions WHERE token_hash=?",
+            (account["session_token_hash"],),
+        ).fetchone()
+    assert row["last_seen_at"] == profiles.iso(now)
+    assert row["idle_expires_at"] == profiles.iso(now + timedelta(hours=profiles.SESSION_IDLE_HOURS))
+    profiles.revoke_session(raw)
+    assert profiles.resolve_session(raw) is None
+
+
 def test_private_api_selects_data_from_the_authenticated_profile(identity_store):
     alice = profiles.create_account("alice", "alice-password-with-enough-length")
     with profile_scope(alice["profile_id"]):
