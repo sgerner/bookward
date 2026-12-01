@@ -783,12 +783,17 @@ def test_chart_pruning_preserves_shared_and_fk_protected_rows_and_maintains_null
     assert chart_saved["id"] in audit_ids
     assert fresh_arrival["id"] in audit_ids
 
-    # A zero-match filter scan records filtered:0 without pruning existing memberships or candidates.
+    # Untagged include-filtered items remain retained for catalog verification, while a
+    # known non-matching genre scan records filtered:0 without pruning existing memberships.
     with transaction() as con:
         con.execute(
             "UPDATE sources SET filters=? WHERE id=?",
             (json.dumps({"include_genres": ["Nonexistent Genre"]}), chart_id),
         )
+    assert asyncio.run(scan_source(row("SELECT * FROM sources WHERE id=?", (chart_id,)))) == 1
+    items_by_url["https://example.com/chart-a"] = [
+        {"title": "Fresh Chart Arrival", "author": "Author Five", "genres": ["Romance"]}
+    ]
     assert asyncio.run(scan_source(row("SELECT * FROM sources WHERE id=?", (chart_id,)))) == 0
     assert row("SELECT last_status FROM sources WHERE id=?", (chart_id,))["last_status"] == "filtered:0"
     assert [
