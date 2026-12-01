@@ -229,6 +229,16 @@ def _metadata_confidence(candidate: dict[str, Any]) -> float:
     )
 
 
+def _duplicate_read_sort_key(read: dict[str, Any]) -> tuple[int, int, Any]:
+    day = _read_day(read.get("read_at"))
+    read_id = read.get("id", 0)
+    return (
+        0 if day is not None else 1,
+        -day.toordinal() if day is not None else 0,
+        0 if read_id is None else read_id,
+    )
+
+
 def rank_candidates(
     reads: Sequence[dict[str, Any]],
     read_vectors: Sequence[Sequence[float]],
@@ -243,7 +253,8 @@ def rank_candidates(
 
     The returned rows contain the original candidate fields plus ``score`` and
     ``explanation``. Duplicate read identities are deterministically reduced to
-    the lowest read id, which keeps repeated imports from overweighting history.
+    the newest valid completion day (falling back to the lowest read id), which
+    keeps repeated imports from overweighting history.
     ``exclude_candidate_identity`` supports leave-one-out scoring for books that
     are already in the read history.
     """
@@ -259,9 +270,8 @@ def rank_candidates(
         if not 1 <= float(read.get("rating") or 0) <= 5:
             continue
         identity = book_identity(read.get("title", ""), read.get("author", ""))
-        read_id = read.get("id", 0)
         previous = unique.get(identity)
-        if previous is None or read_id < previous[0].get("id", 0):
+        if previous is None or _duplicate_read_sort_key(read) < _duplicate_read_sort_key(previous[0]):
             unique[identity] = (read, vector)
     # Ignore unrated/out-of-range values and resolve similarity ties by read id.
     history = sorted(unique.values(), key=lambda pair: pair[0].get("id", 0))
