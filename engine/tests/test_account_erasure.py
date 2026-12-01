@@ -1772,11 +1772,16 @@ def test_backup_scheduler_prunes_unregistered_orphan_backups_and_removes_empty_f
     class _SingleTickStopEvent(asyncio.Event):
         def __init__(self) -> None:
             super().__init__()
-            self._wait_calls = 0
+            self._tick_started = False
+
+        def is_set(self) -> bool:
+            if not super().is_set():
+                self._tick_started = True
+                return False
+            return True
 
         async def wait(self) -> bool:
-            self._wait_calls += 1
-            if self._wait_calls >= 2:
+            if self._tick_started:
                 self.set()
             return await super().wait()
 

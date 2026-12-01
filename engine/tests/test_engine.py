@@ -71,8 +71,8 @@ from afterword_engine.main import (
 from afterword_engine.digest import digest_is_due, digest_preview, send_digest, validate_digest_config
 
 @pytest.fixture()
-def database(tmp_path: Path):
-    settings.db = str(tmp_path / "test.db")
+def database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "test.db"))
     initialize()
     profiles.initialize_auth()
     return settings.db
@@ -2132,7 +2132,7 @@ def test_private_source_addresses_are_rejected(monkeypatch):
     with pytest.raises(ValueError, match="Private"):
         validate_public_url("https://books.example.test/list")
 
-def test_nyt_source_endpoints_reject_inline_credentials():
+def test_nyt_source_endpoints_reject_inline_credentials(database):
     url = "https://api.nytimes.com/svc/books/v3/lists/overview.json?api-key=never-store-this"
     with TestClient(app, headers=authenticated_headers()) as client:
         preview = client.post("/api/sources/preview", json={"url": url})
@@ -3058,7 +3058,7 @@ def test_book_metadata_lookup_supplies_summary_and_year():
 
 
 @respx.mock
-def test_metadata_enrichment_reuses_duplicate_provider_lookups():
+def test_metadata_enrichment_reuses_duplicate_provider_lookups(database):
     route = respx.get(OPEN_LIBRARY_SEARCH).mock(
         return_value=httpx.Response(
             200,
