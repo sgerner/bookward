@@ -2464,11 +2464,11 @@ def test_heartbeat_defers_lease_renewal_while_profile_database_lock_is_held(
 def test_live_profile_restore_fences_and_quiesces_without_blocking_other_tenants(
     identity_store,
 ):
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
 
     alice = profiles.create_account("tenant-alice", "tenant-alice-password-long")
     bob = profiles.create_account("tenant-bob", "tenant-bob-password-long")
-    sync_time = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
+    sync_time = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
 
     for account, rss_url in (
         (alice, "https://www.goodreads.com/review/list_rss/alice"),
@@ -5184,3 +5184,198 @@ def test_lease_expiry_cancellation_preserves_attempts_when_lock_releases_immedia
     assert exhausted["status"] == "failed"
     assert exhausted["attempts"] == 2
     assert exhausted["error"] == "Job lease expired after maximum attempts"
+
+
+@respx.mock
+def test_admin_create_account_and_oidc_callback_queue_deduplicated_sync_for_unscanned_profiles(
+    identity_store, monkeypatch
+):
+    issuer = "https://identity.example"
+    client_id = "bookward-client"
+    monkeypatch.setattr(settings, "oidc_issuer", issuer)
+    monkeypatch.setattr(settings, "oidc_client_id", client_id)
+    monkeypatch.setattr(settings, "oidc_client_secret", "test-client-secret")
+    monkeypatch.setattr(
+        settings, "oidc_redirect_uri", "https://bookward.example/auth/oidc/callback"
+    )
+    monkeypatch.setattr(settings, "oidc_auto_provision", True)
+    monkeypatch.setattr(settings, "source_sync_interval_hours", 24)
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public = private_key.public_key().public_numbers()
+
+    def encoded_integer(value: int) -> str:
+        raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    respx.get(f"{issuer}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}/authorize",
+                "token_endpoint": f"{issuer}/token",
+                "jwks_uri": f"{issuer}/jwks",
+            },
+        )
+    )
+    respx.get(f"{issuer}/jwks").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "keys": [
+                    {
+                        "kty": "RSA",
+                        "use": "sig",
+                        "alg": "RS256",
+                        "kid": "sync-signing-key",
+                        "n": encoded_integer(public.n),
+                        "e": encoded_integer(public.e),
+                    }
+                ]
+            },
+        )
+    )
+    nonces: dict[str, str] = {}
+
+    def issue_token(request):
+        form = parse_qs(request.content.decode())
+        code = form["code"][0]
+        now = int(time.time())
+        signed = jwt.encode(
+            {
+                "iss": issuer,
+                "sub": "sso-sync-subject",
+                "aud": client_id,
+                "iat": now,
+                "exp": now + 600,
+                "nonce": nonces[code],
+                "email": "sso-sync@example.test",
+                "email_verified": True,
+                "name": "SSO Sync Reader",
+            },
+            private_key,
+            algorithm="RS256",
+            headers={"kid": "sync-signing-key"},
+        )
+        return httpx.Response(200, json={"id_token": signed})
+
+    respx.post(f"{issuer}/token").mock(side_effect=issue_token)
+    admin_session, _ = profiles.create_session(identity_store["id"])
+
+    with TestClient(app) as client:
+        # 1. Admin account creation queues one deduplicated sync job and surfaces scanning state.
+        created = client.post(
+            "/admin/accounts",
+            headers={"x-bookward-session": admin_session},
+            json={
+                "username": "household-reader",
+                "password": "household-reader-password-123",
+                "display_name": "Household Reader",
+                "role": "user",
+            },
+        )
+        assert created.status_code == 200
+        household_account = created.json()
+        household_pid = household_account["profile_id"]
+        household_session, _ = profiles.create_session(household_account["id"])
+
+        with profile_scope(household_pid), connect() as con:
+            sync_jobs = con.execute(
+                "SELECT id, status FROM jobs WHERE kind='sync'"
+            ).fetchall()
+            assert len(sync_jobs) == 1
+            assert sync_jobs[0]["status"] == "queued"
+
+        household_overview = client.get(
+            "/api/overview",
+            headers={"x-bookward-session": household_session},
+        )
+        assert household_overview.status_code == 200
+        overview_json = household_overview.json()
+        assert overview_json["preparation"] == {
+            "active": True,
+            "scanning": True,
+            "scoring": False,
+        }
+        assert overview_json["counts"]["reads"] == 0
+        assert overview_json["counts"]["decision_candidates"] == 0
+
+        # Legacy admin profile remains isolated and idle.
+        admin_overview = client.get(
+            "/api/overview",
+            headers={"x-bookward-session": admin_session},
+        )
+        assert admin_overview.status_code == 200
+        assert admin_overview.json()["preparation"] == {
+            "active": False,
+            "scanning": False,
+            "scoring": False,
+        }
+
+        # 2. OIDC provisioning queues one sync job and deduplicates across repeated logins.
+        oidc_sessions: list[str] = []
+        oidc_profile_id = ""
+        for idx in range(2):
+            code = f"oidc-sync-{idx}"
+            start = client.get("/auth/oidc/start")
+            assert start.status_code == 200
+            authorization = parse_qs(urlparse(start.json()["authorization_url"]).query)
+            nonces[code] = authorization["nonce"][0]
+            callback = client.get(
+                "/auth/oidc/callback",
+                params={"code": code, "state": authorization["state"][0]},
+                headers={"x-oidc-state": start.json()["csrf"]},
+            )
+            assert callback.status_code == 200
+            oidc_sessions.append(callback.json()["session_token"])
+            oidc_profile_id = callback.json()["account"]["profile_id"]
+
+        with profile_scope(oidc_profile_id), connect() as con:
+            oidc_jobs = con.execute(
+                "SELECT id, status FROM jobs WHERE kind='sync'"
+            ).fetchall()
+            assert len(oidc_jobs) == 1
+            assert oidc_jobs[0]["status"] == "queued"
+
+        # Once a source has been scanned/attempted and the initial sync completes,
+        # subsequent OIDC logins do NOT re-enqueue sync.
+        with profile_scope(oidc_profile_id), transaction() as con:
+            con.execute(
+                "UPDATE jobs SET status='done' WHERE kind='sync'"
+            )
+            con.execute(
+                "UPDATE sources SET last_scanned_at='2026-11-28T00:00:00+00:00' "
+                "WHERE kind NOT IN ('builtin', 'association')"
+            )
+
+        start = client.get("/auth/oidc/start")
+        authorization = parse_qs(urlparse(start.json()["authorization_url"]).query)
+        nonces["oidc-sync-after-scan"] = authorization["nonce"][0]
+        resigned = client.get(
+            "/auth/oidc/callback",
+            params={"code": "oidc-sync-after-scan", "state": authorization["state"][0]},
+            headers={"x-oidc-state": start.json()["csrf"]},
+        )
+        assert resigned.status_code == 200
+        with profile_scope(oidc_profile_id), connect() as con:
+            queued_sync = con.execute(
+                "SELECT COUNT(*) FROM jobs WHERE kind='sync' AND status IN ('queued', 'running')"
+            ).fetchone()[0]
+            assert queued_sync == 0
+
+        # 3. Manual-only cadence (source_sync_interval_hours == 0) does not auto-queue sync.
+        monkeypatch.setattr(settings, "source_sync_interval_hours", 0)
+        manual_only = client.post(
+            "/admin/accounts",
+            headers={"x-bookward-session": admin_session},
+            json={
+                "username": "manual-only-reader",
+                "password": "manual-only-password-123",
+                "display_name": "Manual Only Reader",
+                "role": "user",
+            },
+        )
+        assert manual_only.status_code == 200
+        with profile_scope(manual_only.json()["profile_id"]), connect() as con:
+            assert con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0

@@ -70,7 +70,10 @@ describe('shared StarRating component', () => {
 			},
 		});
 
-		expect(body).toContain('aria-busy="true"');
+		expect(body).not.toMatch(/<div[^>]*data-rating-group="recent-10"[^>]*aria-busy/);
+		expect(body).toMatch(/<div[^>]*role="radiogroup"[^>]*aria-busy="true"/);
+		expect(body).toMatch(/<button[^>]*aria-busy="true"[^>]*data-rating-clear="recent-10"/);
+		expect(body).not.toContain('aria-describedby=');
 		expect(body.match(/data-active="true"/g)).toHaveLength(4);
 		expect(body.match(/data-active="false"/g)).toHaveLength(1);
 		expect(body.match(/aria-checked="true"/g)).toHaveLength(1);
@@ -80,7 +83,7 @@ describe('shared StarRating component', () => {
 		expect(body).toContain('Clear rating');
 	});
 
-	it('renders seeded Piranesi (4.5) with four full stars, a half-filled fifth star, 4.5 selected in the fine-step selector, and Clear rating', () => {
+	it('renders seeded Piranesi (4.5) with four full stars, a half-filled fifth star, fractional sr-only description, rounded checked radio, 4.5 selected in the fine-step selector, and Clear rating', () => {
 		const { body } = render(StarRating, {
 			props: {
 				value: 4.5,
@@ -89,21 +92,30 @@ describe('shared StarRating component', () => {
 			},
 		});
 
+		const describedByMatch = body.match(/role="radiogroup"[^>]*aria-describedby="([^"]+)"/);
+		expect(describedByMatch).not.toBeNull();
+		const describedById = describedByMatch![1];
+		expect(body).toContain(`id="${describedById}" class="sr-only"`);
+		expect(body).toContain('4.5 out of 5 stars');
+		expect(body.match(/data-active="true"/g)).toHaveLength(4);
 		expect(body.match(/data-fill="100"/g)).toHaveLength(4);
 		expect(body.match(/data-fill="50"/g)).toHaveLength(1);
 		expect(body).toContain('data-rating-star="history-3-5" data-active="false" data-partial="true" data-fill="50"');
 		expect(body).toContain('clip-path: inset(0 50% 0 0)');
-		expect(body.match(/aria-checked="true"/g)).toBeNull();
+		expect(body.match(/aria-checked="true"/g)).toHaveLength(1);
+		expect(body).toContain('aria-label="5 stars" aria-checked="true" tabindex="0"');
 		expect(body).toContain('data-rating-select="history-3"');
 		expect(body).toMatch(/<option value="4\.5" selected(?:="")?>4\.5 stars<\/option>/);
 		expect(body).toContain('data-rating-clear="history-3"');
 		expect(body).toContain('Clear rating');
 	});
 
-	it('renders proportional 25% and 75% partial star fills, enables Clear rating for sub-1-star ratings, and ignores invalid non-quarter decimals', () => {
+	it('renders proportional 25% and 75% partial star fills, attaches fractional descriptions, enables Clear rating for sub-1-star ratings, and ignores invalid non-quarter decimals', () => {
 		const quarter = render(StarRating, {
 			props: { value: 0.25, label: 'Rating for Disliked Book', groupKey: 'history-12' },
 		}).body;
+		expect(quarter).toContain('0.25 out of 5 stars');
+		expect(quarter).toContain('aria-label="1 star" aria-checked="true" tabindex="0"');
 		expect(quarter).toContain('data-rating-star="history-12-1" data-active="false" data-partial="true" data-fill="25"');
 		expect(quarter).toContain('clip-path: inset(0 75% 0 0)');
 		expect(quarter.match(/data-fill="0"/g)).toHaveLength(4);
@@ -113,6 +125,8 @@ describe('shared StarRating component', () => {
 		const threeQuarters = render(StarRating, {
 			props: { value: 3.75, label: 'Rating for Imported Book', groupKey: 'history-13' },
 		}).body;
+		expect(threeQuarters).toContain('3.75 out of 5 stars');
+		expect(threeQuarters).toContain('aria-label="4 stars" aria-checked="true" tabindex="0"');
 		expect(threeQuarters.match(/data-fill="100"/g)).toHaveLength(3);
 		expect(threeQuarters).toContain('data-rating-star="history-13-4" data-active="false" data-partial="true" data-fill="75"');
 		expect(threeQuarters).toContain('clip-path: inset(0 25% 0 0)');
@@ -124,6 +138,7 @@ describe('shared StarRating component', () => {
 			props: { value: 3.33, label: 'Malformed Rating', groupKey: 'history-14' },
 		}).body;
 		expect(invalidDecimal.match(/data-fill="0"/g)).toHaveLength(5);
+		expect(invalidDecimal).not.toContain('aria-describedby=');
 		expect(invalidDecimal).not.toContain('Clear rating');
 		expect(invalidDecimal).toMatch(/<option value="" selected(?:="")?>Unrated<\/option>/);
 	});

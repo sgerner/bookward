@@ -35,22 +35,29 @@
 	}: Props = $props();
 
 	const fallbackLabelId = $props.id();
-	const fineSelectId = $derived(`${fallbackLabelId}-fine-select`);
+	const fractionalDescriptionId = `${fallbackLabelId}-fractional`;
+	const fineSelectId = `${fallbackLabelId}-fine-select`;
 	const resolvedLabelledBy = $derived(labelledBy ?? fallbackLabelId);
 	const resolvedSize = $derived(size ?? (groupKey ? 'sm' : 'md'));
 	const resolvedSelectOnMove = $derived(selectOnMove ?? onchange === undefined);
 	const ratings = $derived(Array.from({ length: max }, (_, index) => index + 1));
 	const quarterRatings = $derived(Array.from({ length: max * 4 }, (_, index) => (index + 1) / 4));
 	const normalizedValue = $derived(isQuarterStarRating(value, max) ? value : null);
-	const wholeStarValue = $derived(
-		normalizedValue !== null && Number.isInteger(normalizedValue) ? normalizedValue : null,
+	const hasRating = $derived(normalizedValue !== null);
+	const isFractional = $derived(
+		normalizedValue !== null && !Number.isInteger(normalizedValue),
+	);
+	const checkedValue = $derived(
+		normalizedValue !== null
+			? Math.min(max, Math.max(1, Math.round(normalizedValue)))
+			: null,
 	);
 	const fineSelectValue = $derived(normalizedValue === null ? '' : String(normalizedValue));
 	const fineSelectLabel = $derived(`${label} in 0.25-star steps`);
 
 	let ratingGroup = $state<{ focusFirst: () => void } | null>(null);
 	let lastRadioTrigger: HTMLElement | null = null;
-	let clearToNull = $state(value === null);
+	let clearToNull = $state(value !== 0);
 
 	$effect(() => {
 		if (value === null) {
@@ -93,7 +100,7 @@
 	}
 
 	function clearFromRadio(trigger: HTMLElement | null) {
-		if (normalizedValue === null) {
+		if (!hasRating) {
 			lastRadioTrigger = null;
 			return;
 		}
@@ -129,20 +136,27 @@
 
 <div
 	class={`flex flex-wrap items-center ${resolvedSize === 'sm' ? 'gap-1.5' : 'mt-3 gap-2'}`}
-	aria-busy={busy}
 	data-rating-group={groupKey}
 >
 	{#if !labelledBy}
 		<span id={fallbackLabelId} class="sr-only">{label}</span>
 	{/if}
+	{#if isFractional}
+		<span id={fractionalDescriptionId} class="sr-only">
+			Current rating: {normalizedValue} out of {max} stars. Selecting a star saves a whole-star rating.
+		</span>
+	{/if}
 	<RadioGroup
 		bind:this={ratingGroup}
 		items={ratings}
-		value={wholeStarValue}
+		value={checkedValue}
 		labelledBy={resolvedLabelledBy}
+		describedBy={isFractional ? fractionalDescriptionId : undefined}
+		{busy}
 		columns={1}
 		selectOnMove={resolvedSelectOnMove}
 		clearable
+		clearOnReselect={!isFractional}
 		class={`flex flex-wrap items-center ${resolvedSize === 'sm' ? 'gap-1.5' : 'gap-2'}`}
 		onSelect={(rating) => selectRating(rating, resolveRadioTrigger())}
 		onClear={() => clearFromRadio(resolveRadioTrigger())}
@@ -221,10 +235,11 @@
 			</option>
 		{/each}
 	</select>
-	{#if normalizedValue !== null}
+	{#if hasRating}
 		<button
 			type="button"
 			{disabled}
+			aria-busy={busy}
 			data-rating-clear={groupKey}
 			class={`star-rating-clear btn btn-sm btn-reflow preset-tonal-surface ${
 				resolvedSize === 'sm' ? 'min-h-9 text-xs' : 'min-h-11'

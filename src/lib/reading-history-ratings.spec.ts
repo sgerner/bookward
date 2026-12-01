@@ -444,4 +444,189 @@ describe("reading history rating focus handling", () => {
     });
     expect(starOne.focus).not.toHaveBeenCalled();
   });
+
+  it("focuses Math.min(previousIndex, remainingCount - 1) on card unmount or sort demotion and #reading-history-rating-filter when empty", async () => {
+    function buildSurfaceDoc(surface: "history" | "recent", initialIds: number[]) {
+      const body = {};
+      const filterSelect = createFocusTarget(true);
+      const recentHistoryBtn = createFocusTarget(true);
+      let mountedIds = [...initialIds];
+
+      const groupsById = new Map(
+        initialIds.map((id) => {
+          const activeRadio = createFocusTarget(true);
+          const firstStar = createFocusTarget(true);
+          const clearBtn = createFocusTarget(true);
+          return [
+            id,
+            {
+              id,
+              activeRadio,
+              firstStar,
+              clearBtn,
+              groupNode: {
+                getAttribute: (name: string) =>
+                  name === "data-rating-group" ? `${surface}-${id}` : null,
+                contains: (node: unknown) =>
+                  node === activeRadio || node === firstStar || node === clearBtn,
+                querySelector: (selector: string) => {
+                  if (selector === '[role="radio"][tabindex="0"]') return activeRadio;
+                  if (selector === '[data-rating-star$="-1"]') return firstStar;
+                  return null;
+                },
+              },
+            },
+          ];
+        }),
+      );
+
+      const doc: FocusDocumentLike = {
+        activeElement: body,
+        body,
+        querySelectorAll: (selector) => {
+          if (selector === `[data-rating-group^="${surface}-"]`) {
+            return mountedIds.map((id) => groupsById.get(id)!.groupNode);
+          }
+          return [];
+        },
+        querySelector: (selector) => {
+          if (selector === "#reading-history-rating-filter") return filterSelect;
+          if (selector === "#recent-reads-view-history") return recentHistoryBtn;
+          for (const id of mountedIds) {
+            if (selector === `[data-rating-star="${surface}-${id}-1"]`) {
+              return groupsById.get(id)!.firstStar;
+            }
+          }
+          return null;
+        },
+      };
+
+      return {
+        doc,
+        groupsById,
+        filterSelect,
+        recentHistoryBtn,
+        setMountedIds(nextIds: number[]) {
+          mountedIds = [...nextIds];
+        },
+      };
+    }
+
+    // 1. Middle card (index 1 of [10, 20, 30]) unmounts -> focuses card 30 shifting into index 1 (not card 10)
+    const middleHarness = buildSurfaceDoc("history", [10, 20, 30]);
+    const card20Clear = middleHarness.groupsById.get(20)!.clearBtn;
+    middleHarness.doc.activeElement = card20Clear;
+
+    const middleController = createReadingHistoryRatingController({
+      saveRating: vi.fn().mockResolvedValue(null),
+      afterDomUpdate: async () => {
+        card20Clear.isConnected = false;
+        middleHarness.setMountedIds([10, 30]);
+        middleHarness.doc.activeElement = middleHarness.doc.body;
+      },
+      doc: middleHarness.doc,
+    });
+
+    await middleController.update(
+      { id: 20, title: "Middle Book", rating: 4 },
+      null,
+      "history",
+      card20Clear,
+      true,
+    );
+    expect(middleHarness.groupsById.get(30)!.activeRadio.focus).toHaveBeenCalledTimes(1);
+    expect(middleHarness.groupsById.get(10)!.activeRadio.focus).not.toHaveBeenCalled();
+
+    // 2. Last card (index 2 of [10, 20, 30]) unmounts -> focuses Math.min(2, 2 - 1) = index 1 (card 20)
+    const tailHarness = buildSurfaceDoc("history", [10, 20, 30]);
+    const card30Radio = tailHarness.groupsById.get(30)!.activeRadio;
+    tailHarness.doc.activeElement = card30Radio;
+
+    const tailController = createReadingHistoryRatingController({
+      saveRating: vi.fn().mockResolvedValue(5),
+      afterDomUpdate: async () => {
+        card30Radio.isConnected = false;
+        tailHarness.setMountedIds([10, 20]);
+        tailHarness.doc.activeElement = tailHarness.doc.body;
+      },
+      doc: tailHarness.doc,
+    });
+
+    await tailController.update(
+      { id: 30, title: "Tail Book", rating: null },
+      5,
+      "history",
+      card30Radio,
+      false,
+    );
+    expect(tailHarness.groupsById.get(20)!.activeRadio.focus).toHaveBeenCalledTimes(1);
+    expect(tailHarness.groupsById.get(10)!.activeRadio.focus).not.toHaveBeenCalled();
+
+    // 3. Sort demotion (card 10 at index 0 demotes to index 2 in [20, 30, 10]) -> focuses card 20 at slot 0
+    const sortHarness = buildSurfaceDoc("history", [10, 20, 30]);
+    const card10Clear = sortHarness.groupsById.get(10)!.clearBtn;
+    sortHarness.doc.activeElement = card10Clear;
+
+    const sortController = createReadingHistoryRatingController({
+      saveRating: vi.fn().mockResolvedValue(null),
+      afterDomUpdate: async () => {
+        card10Clear.isConnected = false;
+        sortHarness.setMountedIds([20, 30, 10]);
+        sortHarness.doc.activeElement = sortHarness.doc.body;
+      },
+      doc: sortHarness.doc,
+    });
+
+    await sortController.update(
+      { id: 10, title: "Top Book", rating: 5 },
+      null,
+      "history",
+      card10Clear,
+      true,
+    );
+    expect(sortHarness.groupsById.get(20)!.activeRadio.focus).toHaveBeenCalledTimes(1);
+    expect(sortHarness.groupsById.get(10)!.firstStar.focus).not.toHaveBeenCalled();
+
+    // 4. Last visible card unmounts leaving zero cards -> focuses #reading-history-rating-filter (and #recent-reads-view-history on recent)
+    const emptyHistoryHarness = buildSurfaceDoc("history", [10]);
+    const lastHistoryRadio = emptyHistoryHarness.groupsById.get(10)!.activeRadio;
+    emptyHistoryHarness.doc.activeElement = lastHistoryRadio;
+
+    const emptyHistoryController = createReadingHistoryRatingController({
+      saveRating: vi.fn().mockResolvedValue(4),
+      afterDomUpdate: async () => {
+        lastHistoryRadio.isConnected = false;
+        emptyHistoryHarness.setMountedIds([]);
+        emptyHistoryHarness.doc.activeElement = emptyHistoryHarness.doc.body;
+      },
+      doc: emptyHistoryHarness.doc,
+    });
+
+    await emptyHistoryController.update(
+      { id: 10, title: "Only Unrated Book", rating: null },
+      4,
+      "history",
+      lastHistoryRadio,
+      false,
+    );
+    expect(emptyHistoryHarness.filterSelect.focus).toHaveBeenCalledTimes(1);
+
+    const emptyRecentHarness = buildSurfaceDoc("recent", [10]);
+    const lastRecentClear = emptyRecentHarness.groupsById.get(10)!.clearBtn;
+    emptyRecentHarness.doc.activeElement = lastRecentClear;
+
+    preserveRatingFocusAfterUpdate({
+      doc: (() => {
+        emptyRecentHarness.setMountedIds([]);
+        emptyRecentHarness.doc.activeElement = emptyRecentHarness.doc.body;
+        return emptyRecentHarness.doc;
+      })(),
+      surface: "recent",
+      itemId: 10,
+      hadFocus: true,
+      clearedViaButton: true,
+      previousIndex: 0,
+    });
+    expect(emptyRecentHarness.recentHistoryBtn.focus).toHaveBeenCalledTimes(1);
+  });
 });
