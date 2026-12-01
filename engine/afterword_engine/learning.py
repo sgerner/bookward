@@ -16,7 +16,7 @@ import sqlite3
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from .database import transaction
@@ -31,10 +31,11 @@ from .decision_evidence import (
     build_decision_evidence,
 )
 from .identity import (
+    AsymmetricIdentityLookup,
     _isbn_match_keys,
     book_identity,
-    book_row_exact_and_prefix_match_keys,
     book_row_identity_match_keys,
+    book_rows_match_asymmetrically,
 )
 from .run_metadata import (
     DISCOVERY_RUN_STATUSES,
@@ -75,7 +76,7 @@ MAX_METADATA_BYTES = 4096
 
 
 def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _json_metadata(metadata: dict[str, Any] | None) -> str:
@@ -295,12 +296,18 @@ def create_recommendation_run(
             )
         try:
             con.execute("SAVEPOINT archive_served_exposures")
+            precomputed_identities = (
+                decision_evidence.get("_identity_hashes")
+                if isinstance(decision_evidence, Mapping)
+                else None
+            )
             archive_served_exposures(
                 con,
                 run_id=resolved_run_id,
                 recommendations=items,
                 presented_at=now,
                 offset=page_offset,
+                identity_hashes=precomputed_identities,
             )
             con.execute("RELEASE SAVEPOINT archive_served_exposures")
         except Exception:
@@ -693,14 +700,14 @@ def _read_time(value: Any):
                 parsed = datetime.fromisoformat(raw)
             except ValueError:
                 parsed = datetime.strptime(raw, "%Y/%m/%d")
-            return parsed.replace(tzinfo=timezone.utc), True
+            return parsed.replace(tzinfo=UTC), True
         try:
             parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
             parsed = datetime.strptime(raw, "%Y/%m/%d")
     except (TypeError, ValueError):
         return None, False
-    return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).astimezone(timezone.utc), False
+    return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC), False
 
 
 def _impression_precedes(impression, read_time: datetime, day_precision: bool) -> bool:
@@ -720,9 +727,11 @@ def _read_label(read: dict[str, Any]):
         rating = float(rating)
     except (TypeError, ValueError):
         return 0.75, "completed_unrated", 0.4
+    if not math.isfinite(rating) or rating <= 0:
+        return 0.75, "completed_unrated", 0.4
     if rating >= 4:
         return 1.0, "rating_positive", 1.0
-    if rating <= 2:
+    if 0 < rating <= 2:
         return 0.0, "rating_negative", 1.0
     return 0.5, "rating_neutral", 0.25
 
@@ -757,7 +766,7 @@ def _impression_sort_key(impression) -> tuple[int, datetime, int]:
     raw_time = impression["visible_at"] or impression["presented_at"]
     parsed, _ = _read_time(raw_time)
     if parsed is None:
-        parsed = datetime.min.replace(tzinfo=timezone.utc)
+        parsed = datetime.min.replace(tzinfo=UTC)
     is_discover = (
         int(impression["is_discover"])
         if hasattr(impression, "keys") and "is_discover" in impression.keys()
@@ -817,15 +826,7 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
             "ORDER BY c.id"
         ).fetchall()
     ]
-    by_any_match_key: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
-    by_exact_match_key: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
-    for item in candidates:
-        cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(item)
-        for key in cand_exact:
-            by_exact_match_key[key].append(item)
-            by_any_match_key[key].append(item)
-        for key in cand_prefix:
-            by_any_match_key[key].append(item)
+    candidate_lookup = AsymmetricIdentityLookup.from_rows(candidates)
 
     existing_read_events_by_read_id: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for event_row in con.execute(
@@ -859,14 +860,9 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
     for read in reads:
         scanned += 1
         read_id = int(read["id"])
-        read_exact, read_prefix = book_row_exact_and_prefix_match_keys(read)
-        matched_by_id: dict[int, dict[str, Any]] = {}
-        for key in read_exact:
-            for item in by_any_match_key.get(key, ()):
-                matched_by_id[int(item["id"])] = item
-        for key in read_prefix:
-            for item in by_exact_match_key.get(key, ()):
-                matched_by_id[int(item["id"])] = item
+        matched_by_id: dict[int, dict[str, Any]] = {
+            int(item["id"]): item for item in candidate_lookup.matching_rows(read)
+        }
 
         read_time, day_precision = _read_time(read.get("read_at"))
         source = str(read.get("source") or "").strip().casefold()
@@ -975,7 +971,7 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
             imp_sort = (
                 _impression_sort_key(imp)
                 if imp is not None
-                else (0, datetime.min.replace(tzinfo=timezone.utc), 0)
+                else (0, datetime.min.replace(tzinfo=UTC), 0)
             )
             return (
                 1 if book_identity(item["title"], item["author"]) == exact_identity else 0,
@@ -1380,7 +1376,6 @@ def reconcile_read_outcomes_in_connection(
             chosen = None
     if candidate_id is None:
         target_identity = book_identity(read_row.get("title", ""), read_row.get("author", ""))
-        read_exact, read_prefix = book_row_exact_and_prefix_match_keys(read_row)
         quality_projection = _candidate_quality_attribution_projection(con)
         for item in con.execute(
             "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,"
@@ -1389,11 +1384,9 @@ def reconcile_read_outcomes_in_connection(
             "ORDER BY c.id ASC"
         ).fetchall():
             row_dict = dict(item)
-            cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(row_dict)
             if (
                 book_identity(row_dict["title"], row_dict["author"]) == target_identity
-                or bool(read_exact & (cand_exact | cand_prefix))
-                or bool(read_prefix & cand_exact)
+                or book_rows_match_asymmetrically(read_row, row_dict)
             ):
                 candidate_id = int(row_dict["id"])
                 event_key = f"read:{read_id:08d}"

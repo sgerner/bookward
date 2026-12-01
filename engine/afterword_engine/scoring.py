@@ -1,13 +1,13 @@
 import json
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import numpy as np
 
 from .database import fenced_async, rows, transaction, connect
 from .embeddings import get_embedder, content_hash, vector_blob
-from .ranking import normalized_vector_matrix as _normalized_vectors, rank_candidates
+from .ranking import rank_candidates
 from .identity import ReadIdentityIndex
 from .subjects import normalize_subjects
 SCORING_BATCH_SIZE = 256
@@ -184,24 +184,6 @@ def _provider_vector_values(vectors):
     return validated, dimensions
 
 
-def _max_cosine_similarities(vectors, references, default):
-    if not vectors:
-        return np.empty(0, dtype=np.float32)
-    if not references:
-        return np.full(len(vectors), default, dtype=np.float32)
-
-    normalized_vectors = _normalized_vectors(vectors)
-    normalized_references = _normalized_vectors(references)
-    best = np.empty(len(vectors), dtype=np.float32)
-    reference_transpose = normalized_references.T
-
-    for start in range(0, len(vectors), SCORING_BATCH_SIZE):
-        end = start + SCORING_BATCH_SIZE
-        similarities = normalized_vectors[start:end] @ reference_transpose
-        best[start:end] = similarities.max(axis=1)
-
-    return best
-
 @fenced_async
 async def score_all(backend=None, model=None, url=None, api_key=None, embedder=None):
     reads = rows("SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id")
@@ -210,14 +192,28 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
         "FROM read_metadata WHERE verified_work_id!=''"
     )
-    from .ingestion import read_identity_rows_with_current_verified_work_ids
+    from .ingestion import (
+        apply_eligible_source_attribution,
+        has_candidate_sources_table,
+        read_identity_rows_with_current_verified_work_ids,
+        resolve_eligible_candidate_sources,
+    )
 
     read_identity_history = read_identity_rows_with_current_verified_work_ids(
         read_history, read_metadata_rows
     )
     read_identity_index = ReadIdentityIndex.from_reads(read_identity_history)
+    cs_enabled_clause = (
+        "    OR EXISTS ("
+        "        SELECT 1 FROM candidate_sources cs "
+        "        JOIN sources s2 ON s2.id=cs.source_id "
+        "        WHERE cs.candidate_id=c.id AND s2.enabled=1"
+        "    )"
+        if has_candidate_sources_table()
+        else ""
+    )
     candidates = rows(
-        "SELECT c.*, s.name source_name, s.weight source_weight, "
+        "SELECT c.*, s.name source_name, COALESCE(s.weight, 1.0) source_weight, "
         "q.openlibrary_work_id quality_openlibrary_work_id,"
         "q.work_id quality_work_id,q.provider quality_provider,"
         "q.provider_id AS quality_provider_id,"
@@ -226,26 +222,40 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         "q.quality_status quality_status,q.audit_version quality_audit_version,"
         "CASE WHEN q.quality_score>0 THEN q.quality_score "
         "WHEN q.quality_status='accepted' THEN 0.85 ELSE 0 END AS catalog_confidence "
-        "FROM candidates c JOIN sources s ON s.id=c.source_id "
+        "FROM candidates c LEFT JOIN sources s ON s.id=c.source_id "
         "JOIN candidate_quality q ON q.candidate_id=c.id "
         "WHERE c.status IN ('new','recommended','maybe_later') AND q.quality_status='accepted' "
-        "AND s.enabled=1"
+        "AND ("
+        f"    COALESCE(s.enabled, 0)=1 {cs_enabled_clause}"
+        ")"
     )
-    candidates = [
-        item for item in candidates
-        if not read_identity_index.matches(item)
+    eligible_sources = resolve_eligible_candidate_sources(candidates)
+    eligible_ids = set(eligible_sources.keys())
+    demote_ids = [
+        int(item["id"])
+        for item in rows("SELECT id FROM candidates WHERE status='recommended'")
+        if int(item["id"]) not in eligible_ids
     ]
-    with transaction() as con:
-        con.execute(
-            """UPDATE candidates SET status='new', score=0, explanation='[]',
-            score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
-            WHERE status='recommended' AND id IN (
-                SELECT c.id FROM candidates c
-                LEFT JOIN sources s ON s.id=c.source_id
-                LEFT JOIN candidate_quality q ON q.candidate_id=c.id
-                WHERE COALESCE(s.enabled, 0)=0 OR COALESCE(q.quality_status, 'pending')!='accepted'
-            )"""
+    if demote_ids:
+        with transaction() as con:
+            for start in range(0, len(demote_ids), 400):
+                batch = demote_ids[start : start + 400]
+                placeholders = ",".join("?" for _ in batch)
+                con.execute(
+                    f"""UPDATE candidates SET status='new', score=0, explanation='[]',
+                    score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
+                    WHERE status='recommended' AND id IN ({placeholders})""",
+                    batch,
+                )
+    eligible_candidates = []
+    for item in candidates:
+        eligible_source = eligible_sources.get(int(item["id"]))
+        if eligible_source is None or read_identity_index.matches(item):
+            continue
+        eligible_candidates.append(
+            apply_eligible_source_attribution(dict(item), eligible_source)
         )
+    candidates = eligible_candidates
     if not candidates: return 0
     interaction_candidates = rows(
         """SELECT DISTINCT c.* FROM candidates c WHERE c.id IN (
@@ -255,6 +265,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                 UNION ALL
                 SELECT f.candidate_id,f.created_at FROM feedback f
                 WHERE f.action IN ('save','reject','restore')
+                  AND f.undone_at IS NULL
                   AND NOT EXISTS (
                     SELECT 1 FROM recommendation_events e
                     WHERE e.event_key='feedback:' || f.id
@@ -282,27 +293,28 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         for item, vector in zip(candidate_items, all_candidate_vectors)
     }
     candidate_vectors = [vectors_by_id[int(item["id"])] for item in candidates]
-    from .identity import book_row_identity_match_keys
+    from .identity import AsymmetricIdentityLookup
     with connect() as con:
         shelf_rows = con.execute(
             "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id FROM goodreads_shelf_items"
         ).fetchall()
-    to_read_keys: set[tuple[str, ...]] = set()
-    currently_reading_keys: set[tuple[str, ...]] = set()
+    currently_reading_rows: list[dict] = []
+    to_read_rows: list[dict] = []
     for srow in shelf_rows:
-        target = currently_reading_keys if srow["shelf"] == "currently-reading" else to_read_keys
-        target.update(book_row_identity_match_keys(dict(srow)))
+        target = currently_reading_rows if srow["shelf"] == "currently-reading" else to_read_rows
+        target.append(dict(srow))
+    currently_reading_lookup = AsymmetricIdentityLookup.from_rows(currently_reading_rows)
+    to_read_lookup = AsymmetricIdentityLookup.from_rows(to_read_rows)
 
     ranked = rank_candidates(reads, read_vectors, candidates, candidate_vectors)
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
     batch_id = uuid.uuid4().hex
-    captured_at = datetime.now(timezone.utc).isoformat()
+    captured_at = datetime.now(UTC).isoformat()
     with transaction() as con:
         written = []
         to_read_written_ids: list[int] = []
         for candidate in ranked:
-            cand_keys = set(book_row_identity_match_keys(candidate))
-            if cand_keys & currently_reading_keys and candidate.get("status") in {"new", "recommended"}:
+            if currently_reading_lookup.matches(candidate) and candidate.get("status") in {"new", "recommended"}:
                 con.execute(
                     "UPDATE candidates SET status='hidden', score=0, explanation='[]', score_batch_id=NULL, "
                     "updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('new', 'recommended')",
@@ -310,7 +322,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                 )
                 continue
             base_score = float(candidate["score"])
-            on_to_read = bool(cand_keys & to_read_keys)
+            on_to_read = to_read_lookup.matches(candidate)
             if on_to_read:
                 candidate["score"] = round(min(100.0, base_score + 10.0), 1)
                 explanation = list(candidate.get("explanation") or [])

@@ -56,17 +56,17 @@ async function buildDiscoverContinuationBundle(): Promise<{ js: string; css: str
       if (id === virtualNavId) {
         return `
           import { setHarnessUrl } from '$app/state';
-          export async function goto(url) {
+          export async function goto(url, opts = {}) {
             const resolved = new URL(url, window.location.href);
-            window.history.replaceState({}, '', resolved);
+            const state = opts?.state ?? {};
+            if (opts?.replace) {
+              window.history.replaceState(state, '', resolved);
+            } else {
+              window.history.pushState(state, '', resolved);
+            }
             setHarnessUrl(resolved.href);
           }
-          export function pushState(url) {
-            const resolved = new URL(url, window.location.href);
-            window.history.replaceState({}, '', resolved);
-            setHarnessUrl(resolved.href);
-          }
-          export async function invalidateAll() {}
+          export async function refreshAll() {}
         `;
       }
       if (id === virtualFormsId) {

@@ -1,27 +1,12 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { build, type Plugin, type Rollup } from 'vite';
+import { resolveChromeBinary, spawnIsolatedChrome } from '../test-chrome';
 
-const CHROME_CANDIDATES = [
-	process.env.CHROME_BIN,
-	'/usr/bin/google-chrome',
-	'/usr/bin/google-chrome-stable',
-	'/usr/bin/chromium',
-	'/usr/bin/chromium-browser',
-	'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-].filter((entry): entry is string => Boolean(entry));
-
-export function resolveChromeBinary(): string {
-	for (const candidate of CHROME_CANDIDATES) {
-		if (existsSync(candidate)) return candidate;
-	}
-	throw new Error(
-		`No Chrome/Chromium binary found for Svelte DOM tests (checked: ${CHROME_CANDIDATES.join(', ')})`,
-	);
-}
+export { resolveChromeBinary };
 
 type VirtualFiles = Record<string, string>;
 
@@ -39,17 +24,76 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 		};
 	`,
 	'$app/navigation': `
-		export async function invalidateAll() {}
-		export function pushState(url, state) {
+		export async function refreshAll() {}
+		export async function goto(url, opts = {}) {
 			if (typeof window !== 'undefined' && url) {
-				window.history.pushState(state ?? {}, '', String(url));
+				const state = opts?.state ?? {};
+				if (opts?.replace) {
+					window.history.replaceState(state, '', String(url));
+				} else {
+					window.history.pushState(state, '', String(url));
+				}
 			}
 		}
-		export async function goto() {}
 	`,
 	'$app/forms': `
-		export function enhance() {
-			return { destroy() {} };
+		export function enhance(formElement, submit) {
+			if (!formElement || typeof formElement.addEventListener !== 'function') {
+				return { destroy() {} };
+			}
+			const handleSubmit = async (event) => {
+				event.preventDefault();
+				let cancelled = false;
+				const action = new URL(
+					formElement.getAttribute('action') || window.location.href,
+					window.location.href,
+				);
+				const formData = new FormData(formElement);
+				const callback =
+					typeof submit === 'function'
+						? await submit({
+								action,
+								formData,
+								formElement,
+								controller: new AbortController(),
+								submitter: event.submitter ?? null,
+								cancel: () => {
+									cancelled = true;
+								},
+							})
+						: undefined;
+				if (cancelled) return;
+				const mockHandler =
+					typeof window !== 'undefined' ? window.__mockFormAction : undefined;
+				if (typeof mockHandler !== 'function') return;
+				const outcome = await mockHandler({
+					action,
+					formData,
+					formElement,
+					submitter: event.submitter ?? null,
+				});
+				if (!outcome || typeof callback !== 'function') return;
+				await callback({
+					action,
+					formData,
+					formElement,
+					result: outcome.result,
+					update: async (opts) => {
+						if (opts?.reset && typeof formElement.reset === 'function') {
+							formElement.reset();
+						}
+						if (typeof outcome.apply === 'function') {
+							await outcome.apply(opts);
+						}
+					},
+				});
+			};
+			formElement.addEventListener('submit', handleSubmit);
+			return {
+				destroy() {
+					formElement.removeEventListener('submit', handleSubmit);
+				},
+			};
 		}
 		export async function applyAction() {}
 		export function deserialize(text) {
@@ -58,11 +102,15 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 	`,
 };
 
+const NON_DEFAULT_SKELETON_THEME_RE =
+	/^@skeletonlabs\/skeleton\/themes\/(?!cerberus(?:$|\?))[a-z0-9-]+$/;
+
 export async function compileSvelteClientBundle(options: {
 	entryFile: string;
 	files: VirtualFiles;
 	includeTailwindAndLayoutCss?: boolean;
 }): Promise<{ js: string; css: string }> {
+	resolveChromeBinary();
 	const rootDir = process.cwd();
 	const virtualMap = new Map<string, string>();
 	for (const [relPath, code] of Object.entries(options.files)) {
@@ -77,10 +125,27 @@ export async function compileSvelteClientBundle(options: {
 			if (source in SVELTEKIT_SHIMS) {
 				return `\0shim:${source}`;
 			}
+			if (source === '#lib') {
+				const tsIdx = join(rootDir, 'src/lib/index.ts');
+				if (existsSync(tsIdx)) return tsIdx;
+				return join(rootDir, 'src/lib/index.js');
+			}
+			if (source.startsWith('#lib/')) {
+				const sub = source.slice('#lib/'.length);
+				const direct = join(rootDir, 'src/lib', sub);
+				if (existsSync(direct)) return direct;
+				if (sub.endsWith('.js')) {
+					const tsPath = join(rootDir, 'src/lib', `${sub.slice(0, -3)}.ts`);
+					if (existsSync(tsPath)) return tsPath;
+				}
+			}
 			if (source.endsWith('.svg')) {
 				return '\0shim:svg';
 			}
-			if (source.endsWith('.css?raw')) {
+			if (
+				source.endsWith('.css?raw') ||
+				(NON_DEFAULT_SKELETON_THEME_RE.test(source) && !importer?.endsWith('.css'))
+			) {
 				return '\0shim:css-raw';
 			}
 			if (virtualMap.has(source)) {
@@ -182,6 +247,7 @@ export type AxSummary = {
 export class CdpBrowserSession {
 	private proc: ChildProcess;
 	private pipeWrite: Writable;
+	private closeProcess: () => Promise<void>;
 	private nextId = 1;
 	private pending = new Map<
 		number,
@@ -189,10 +255,20 @@ export class CdpBrowserSession {
 	>();
 	private listeners = new Map<string, Set<(params: Record<string, unknown>) => void>>();
 	private sessionId = '';
+	private terminalError: Error | null = null;
 
-	private constructor(proc: ChildProcess, pipeWrite: Writable, pipeRead: Readable) {
+	private constructor(
+		proc: ChildProcess,
+		pipeWrite: Writable,
+		pipeRead: Readable,
+		closeProcess: () => Promise<void>,
+	) {
 		this.proc = proc;
 		this.pipeWrite = pipeWrite;
+		this.closeProcess = closeProcess;
+
+		pipeWrite.on('error', () => {});
+		pipeRead.on('error', () => {});
 
 		let buffer = '';
 		pipeRead.setEncoding('utf8');
@@ -208,37 +284,49 @@ export class CdpBrowserSession {
 				nullIdx = buffer.indexOf('\0');
 			}
 		});
-		proc.on('exit', () => {
+
+		const rejectPending = (err: Error) => {
+			this.terminalError ??= err;
 			for (const [, waiter] of this.pending) {
-				waiter.reject(new Error('Chrome process exited unexpectedly'));
+				waiter.reject(this.terminalError);
 			}
 			this.pending.clear();
+		};
+		proc.on('error', (err) => {
+			rejectPending(new Error(`Chrome process error: ${err.message}`));
+		});
+		proc.on('exit', () => {
+			rejectPending(new Error('Chrome process exited unexpectedly'));
 		});
 	}
 
-	static async launch(viewport = { width: 1280, height: 900 }): Promise<CdpBrowserSession> {
+	static async launch(
+		viewport = { width: 1280, height: 900 },
+		options: { forceReducedMotion?: boolean } = {},
+	): Promise<CdpBrowserSession> {
 		const chromeBin = resolveChromeBinary();
-		const proc = spawn(
-			chromeBin,
-			[
+		const { proc, close } = spawnIsolatedChrome({
+			binary: chromeBin,
+			profilePrefix: 'bookward-dom-harness-',
+			args: [
 				'--headless',
-				'--no-sandbox',
-				'--disable-gpu',
-				'--disable-dev-shm-usage',
 				'--disable-background-networking',
-				'--force-prefers-reduced-motion',
+				...(options.forceReducedMotion === false ? [] : ['--force-prefers-reduced-motion']),
 				'--remote-debugging-pipe',
 				'about:blank',
 			],
-			{
-				stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'],
-			},
-		);
+			stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'],
+		});
 		const pipeWrite = proc.stdio[3] as Writable;
 		const pipeRead = proc.stdio[4] as Readable;
-		const session = new CdpBrowserSession(proc, pipeWrite, pipeRead);
-		await session.init(viewport);
-		return session;
+		const session = new CdpBrowserSession(proc, pipeWrite, pipeRead, close);
+		try {
+			await session.init(viewport);
+			return session;
+		} catch (err) {
+			await session.close();
+			throw err;
+		}
 	}
 
 	private handleMessage(msg: CdpMessage) {
@@ -275,6 +363,11 @@ export class CdpBrowserSession {
 		params: Record<string, unknown> = {},
 		useSession = true,
 	): Promise<Record<string, unknown>> {
+		if (this.terminalError || this.proc.exitCode !== null || this.proc.signalCode !== null) {
+			return Promise.reject(
+				this.terminalError ?? new Error('Chrome process exited unexpectedly'),
+			);
+		}
 		const id = this.nextId++;
 		const payload: Record<string, unknown> = { id, method, params };
 		if (useSession && this.sessionId) {
@@ -282,7 +375,18 @@ export class CdpBrowserSession {
 		}
 		return new Promise((resolve, reject) => {
 			this.pending.set(id, { resolve, reject });
-			this.pipeWrite.write(`${JSON.stringify(payload)}\0`);
+			this.pipeWrite.write(`${JSON.stringify(payload)}\0`, (err) => {
+				if (err) {
+					const waiter = this.pending.get(id);
+					if (waiter) {
+						this.pending.delete(id);
+						waiter.reject(
+							this.terminalError ??
+								new Error(`Chrome process exited unexpectedly (${err.message})`),
+						);
+					}
+				}
+			});
 		});
 	}
 
@@ -435,18 +539,11 @@ export class CdpBrowserSession {
 	}
 
 	async close() {
-		if (this.proc.exitCode === null && !this.proc.killed) {
-			this.proc.kill('SIGTERM');
-			await new Promise<void>((resolve) => {
-				const timer = setTimeout(() => {
-					if (this.proc.exitCode === null) this.proc.kill('SIGKILL');
-					resolve();
-				}, 1000);
-				this.proc.once('exit', () => {
-					clearTimeout(timer);
-					resolve();
-				});
-			});
+		this.terminalError ??= new Error('CDP session closed');
+		for (const [, waiter] of this.pending) {
+			waiter.reject(this.terminalError);
 		}
+		this.pending.clear();
+		await this.closeProcess();
 	}
 }

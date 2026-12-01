@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vitest/config';
@@ -14,38 +14,82 @@ const SKELETON_THEMES_DIR = join(
 	CONFIG_DIR,
 	'node_modules/@skeletonlabs/skeleton/src/themes',
 );
-const SKELETON_THEME_SPECIFIER_RE = /^@skeletonlabs\/skeleton\/themes\/([a-z0-9-]+)\?raw$/;
-const SKELETON_RAW_THEME_PATH_RE =
-	/[/\\]@skeletonlabs[/\\]skeleton[/\\]src[/\\]themes[/\\]([a-z0-9-]+)\.css\?raw(?:&.*)?$/;
-const VIRTUAL_THEME_PREFIX = '\0bookward-calibrated-theme:';
+const DEFAULT_SKELETON_THEME = 'cerberus';
+const SKELETON_THEME_SPECIFIER_RE = /^@skeletonlabs\/skeleton\/themes\/([a-z0-9-]+)$/;
+const CSS_IMPORTER_RE =
+	/\.(?:css|less|sass|scss|styl|stylus|pcss|postcss|sss)(?:$|\?)|&lang\.css\b|(?:^|[/\\])__placeholder__\.ts$/i;
+const VIRTUAL_CLIENT_THEME_PREFIX = '\0bookward-calibrated-theme/client/';
+const VIRTUAL_SSR_THEME_PREFIX = '\0bookward-calibrated-theme/ssr/';
 
-function calibratedSkeletonThemes(): Plugin {
+export function calibratedSkeletonThemes(): Plugin {
 	const cache = new Map<string, string>();
+	const loadCalibratedCss = (
+		theme: string,
+		addWatchFile: (filePath: string) => void,
+	): string => {
+		const filePath = join(SKELETON_THEMES_DIR, `${theme}.css`);
+		addWatchFile(filePath);
+		const cached = cache.get(theme);
+		if (cached !== undefined) return cached;
+		const rawCss = readFileSync(filePath, 'utf8');
+		const calibratedCss = calibrateThemeStylesheet(theme, rawCss);
+		cache.set(theme, calibratedCss);
+		return calibratedCss;
+	};
+
 	return {
 		name: 'bookward-calibrated-skeleton-themes',
 		enforce: 'pre',
-		resolveId(source) {
+		watchChange(id) {
+			for (const theme of cache.keys()) {
+				if (join(SKELETON_THEMES_DIR, `${theme}.css`) === id) {
+					cache.delete(theme);
+				}
+			}
+		},
+		resolveId(source, importer, options) {
 			const specMatch = source.match(SKELETON_THEME_SPECIFIER_RE);
-			if (specMatch) return `${VIRTUAL_THEME_PREFIX}${specMatch[1]}`;
-			const pathMatch = source.match(SKELETON_RAW_THEME_PATH_RE);
-			if (pathMatch) return `${VIRTUAL_THEME_PREFIX}${pathMatch[1]}`;
-			return null;
+			if (!specMatch) return null;
+			const theme = specMatch[1];
+			if (theme === DEFAULT_SKELETON_THEME) return null;
+			if (importer && CSS_IMPORTER_RE.test(importer)) return null;
+			const filePath = join(SKELETON_THEMES_DIR, `${theme}.css`);
+			if (!existsSync(filePath)) return null;
+			const isServer = Boolean(
+				options?.ssr || this.environment?.config.consumer === 'server',
+			);
+			return isServer
+				? `${VIRTUAL_SSR_THEME_PREFIX}${theme}.js`
+				: `${VIRTUAL_CLIENT_THEME_PREFIX}${theme}.css`;
 		},
 		load(id) {
-			if (!id.startsWith(VIRTUAL_THEME_PREFIX)) return null;
-			const theme = id.slice(VIRTUAL_THEME_PREFIX.length);
-			const cached = cache.get(theme);
-			if (cached) return cached;
-			const filePath = join(SKELETON_THEMES_DIR, `${theme}.css`);
-			this.addWatchFile(filePath);
-			const rawCss = readFileSync(filePath, 'utf8');
-			const calibratedCss = calibrateThemeStylesheet(theme, rawCss);
-			const moduleCode = `export default ${JSON.stringify(calibratedCss)};`;
-			cache.set(theme, moduleCode);
-			return moduleCode;
-		}
+			if (id.startsWith(VIRTUAL_CLIENT_THEME_PREFIX) && id.endsWith('.css')) {
+				const theme = id.slice(VIRTUAL_CLIENT_THEME_PREFIX.length, -'.css'.length);
+				return loadCalibratedCss(theme, (filePath) => this.addWatchFile(filePath));
+			}
+			if (id.startsWith(VIRTUAL_SSR_THEME_PREFIX) && id.endsWith('.js')) {
+				const theme = id.slice(VIRTUAL_SSR_THEME_PREFIX.length, -'.js'.length);
+				const calibratedCss = loadCalibratedCss(theme, (filePath) =>
+					this.addWatchFile(filePath),
+				);
+				return `export default ${JSON.stringify(calibratedCss)};`;
+			}
+			return null;
+		},
 	};
 }
+
+const CHROMIUM_SPEC_FILES = [
+	'src/lib/actions/modal-focus.spec.ts',
+	'src/lib/components/BookCoverTrigger.spec.ts',
+	'src/lib/components/LabeledSelect.spec.ts',
+	'src/lib/components/StatusRegion.spec.ts',
+	'src/lib/components/aria-primitives.spec.ts',
+	'src/lib/motion.spec.ts',
+	'src/lib/form-accessibility.spec.ts',
+	'src/lib/text-resize-spacing.spec.ts',
+	'src/routes/discover-continuation.spec.ts',
+];
 
 export default defineConfig({
 	plugins: [
@@ -67,12 +111,23 @@ export default defineConfig({
 				test: {
 					name: 'server',
 					environment: 'node',
-					// Real-Chromium specs launch a browser in beforeAll and drive it over CDP,
-					// which can exceed the 10s hook / 5s test defaults on a loaded CI runner.
-					hookTimeout: 60_000,
-					testTimeout: 30_000,
+					hookTimeout: 10_000,
+					testTimeout: 5_000,
 					include: ['src/**/*.{test,spec}.{js,ts}'],
-					exclude: ['src/**/*.svelte.{test,spec}.{js,ts}']
+					exclude: ['src/**/*.svelte.{test,spec}.{js,ts}', ...CHROMIUM_SPEC_FILES]
+				}
+			},
+			{
+				extends: './vite.config.ts',
+				test: {
+					name: 'chromium',
+					environment: 'node',
+					fileParallelism: false,
+					maxWorkers: 1,
+					sequence: { groupOrder: 1 },
+					hookTimeout: 45_000,
+					testTimeout: 30_000,
+					include: CHROMIUM_SPEC_FILES
 				}
 			}
 		]

@@ -9,8 +9,7 @@ pool and where they were ranked in recommendation runs prior to being read.
 from __future__ import annotations
 
 import argparse
-import collections
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from email.utils import parsedate_to_datetime
 import json
 import math
@@ -21,10 +20,14 @@ import sys
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from afterword_engine.identity import book_row_identity_match_keys
+from afterword_engine.identity import (
+    AsymmetricIdentityLookup,
+    book_openlibrary_work_id,
+    read_metadata_identity_hash,
+)
 from afterword_engine.ingestion import read_identity_rows_with_current_verified_work_ids
 from afterword_engine.learning import HISTORICAL_READ_SOURCES
-from afterword_engine.read_dates import read_day
+from afterword_engine.read_dates import day_precision_pre_read_cutoff, read_day
 
 
 DEFAULT_SINCE = "2026-09-21"
@@ -52,7 +55,7 @@ def _parse_utc_timestamp(value: Any) -> tuple[datetime | None, bool]:
         day = read_day(raw)
         if day is None:
             return None, False
-        return datetime(day.year, day.month, day.day, tzinfo=timezone.utc), True
+        return datetime(day.year, day.month, day.day, tzinfo=UTC), True
     try:
         parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
     except ValueError:
@@ -70,21 +73,21 @@ def _parse_utc_timestamp(value: Any) -> tuple[datetime | None, bool]:
         ):
             try:
                 utc_day = (
-                    parsed.replace(tzinfo=timezone.utc).date()
+                    parsed.replace(tzinfo=UTC).date()
                     if parsed.tzinfo is None
-                    else parsed.astimezone(timezone.utc).date()
+                    else parsed.astimezone(UTC).date()
                 )
             except OverflowError:
                 return None, False
             return (
-                datetime(utc_day.year, utc_day.month, utc_day.day, tzinfo=timezone.utc),
+                datetime(utc_day.year, utc_day.month, utc_day.day, tzinfo=UTC),
                 True,
             )
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
     else:
         try:
-            parsed = parsed.astimezone(timezone.utc)
+            parsed = parsed.astimezone(UTC)
         except OverflowError:
             return None, False
     return parsed, False
@@ -107,10 +110,62 @@ def _read_cutoff(read: dict[str, Any] | sqlite3.Row) -> datetime | None:
     if read_ts is None:
         return None
     if day_precision:
-        if created_ts is not None and read_ts.date() == created_ts.date():
-            return created_ts
-        return datetime(read_ts.year, read_ts.month, read_ts.day, tzinfo=timezone.utc)
+        return day_precision_pre_read_cutoff(
+            read_ts, created_ts, source=read["source"]
+        )
     return read_ts
+
+
+def _project_read_metadata_identities(
+    reads: list[sqlite3.Row],
+    metadata_rows: list[sqlite3.Row],
+) -> list[dict[str, Any]]:
+    """Project fresh Open Library and provider-consistent work IDs onto reads."""
+    projected = read_identity_rows_with_current_verified_work_ids(reads, metadata_rows)
+    metadata_by_read_id: dict[int, dict[str, Any]] = {}
+    for row in metadata_rows:
+        try:
+            metadata_by_read_id[int(row["read_id"])] = dict(row)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+
+    for item in projected:
+        if item.get("quality_work_id") or item.get("quality_provider_id"):
+            continue
+        metadata = metadata_by_read_id.get(int(item["id"]))
+        if metadata is None:
+            continue
+        if str(metadata.get("identity_hash") or "") != read_metadata_identity_hash(item):
+            continue
+        provider = (
+            str(metadata.get("identity_provider") or "")
+            .strip()
+            .casefold()
+            .replace(" ", "_")
+        )
+        if not provider or provider == "openlibrary":
+            continue
+        verified_work_id = str(metadata.get("verified_work_id") or "").strip()
+        provider_id = str(metadata.get("identity_provider_id") or "").strip()
+        if book_openlibrary_work_id(item):
+            continue
+        if book_openlibrary_work_id({"openlibrary_work_id": verified_work_id}):
+            continue
+        if provider == "apple_books":
+            if not provider_id or (verified_work_id and verified_work_id != provider_id):
+                continue
+            item.update(
+                quality_work_id=verified_work_id,
+                quality_provider="apple_books",
+                quality_provider_id=provider_id,
+            )
+        elif verified_work_id and verified_work_id == provider_id:
+            item.update(
+                quality_work_id=verified_work_id,
+                quality_provider=provider,
+                quality_provider_id=provider_id,
+            )
+    return projected
 
 
 def _normalized_rating(value: Any) -> float | None:
@@ -152,8 +207,8 @@ def evaluate_organic_reads(db_path: Path, *, since: str = DEFAULT_SINCE) -> dict
     con = _connect_readonly(db_path)
     try:
         raw_reads = con.execute(
-            "SELECT id, title, author, rating, read_at, source, created_at, isbn, "
-            "openlibrary_work_id "
+            "SELECT id, title, author, additional_authors, rating, read_at, source, "
+            "created_at, isbn, openlibrary_work_id "
             "FROM reads "
             "ORDER BY created_at, id"
         ).fetchall()
@@ -173,7 +228,7 @@ def evaluate_organic_reads(db_path: Path, *, since: str = DEFAULT_SINCE) -> dict
         filtered_reads.sort(
             key=lambda row: (
                 _parse_utc_timestamp(row["created_at"])[0]
-                or datetime.min.replace(tzinfo=timezone.utc),
+                or datetime.min.replace(tzinfo=UTC),
                 int(row["id"]),
             )
         )
@@ -182,29 +237,56 @@ def evaluate_organic_reads(db_path: Path, *, since: str = DEFAULT_SINCE) -> dict
             "SELECT read_id, verified_work_id, identity_provider, "
             "identity_provider_id, identity_hash "
             "FROM read_metadata "
-            "WHERE verified_work_id != ''"
+            "WHERE verified_work_id != '' OR identity_provider_id != ''"
         ).fetchall()
-        reads = read_identity_rows_with_current_verified_work_ids(
-            filtered_reads, read_metadata_rows
-        )
+        reads = _project_read_metadata_identities(filtered_reads, read_metadata_rows)
 
+        quality_cols = {
+            str(col[1])
+            for col in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
+        }
+        ol_expr = "q.openlibrary_work_id" if "openlibrary_work_id" in quality_cols else "''"
+        verified_expr = (
+            "COALESCE(q.isbn_verified, 0)" if "isbn_verified" in quality_cols else "NULL"
+        )
+        version_expr = "q.audit_version" if "audit_version" in quality_cols else "''"
         candidates = con.execute(
             "SELECT c.id, c.title, c.author, c.source_id, c.source_url, c.created_at, "
             "c.isbn13, c.isbn10, "
+            f"{ol_expr} AS quality_openlibrary_work_id, "
             "q.work_id AS quality_work_id, q.provider AS quality_provider, "
-            "q.isbn13 AS quality_isbn13, q.isbn10 AS quality_isbn10 "
+            "q.provider_id AS quality_provider_id, "
+            "q.isbn13 AS quality_isbn13, q.isbn10 AS quality_isbn10, "
+            f"{verified_expr} AS quality_isbn_verified, "
+            f"q.quality_status AS quality_status, {version_expr} AS quality_audit_version "
             "FROM candidates c "
-            "JOIN sources s ON s.id = c.source_id "
+            "LEFT JOIN sources s ON s.id = c.source_id "
             "JOIN candidate_quality q ON q.candidate_id = c.id "
-            "WHERE s.enabled = 1 AND q.quality_status = 'accepted'"
+            "WHERE q.quality_status = 'accepted' AND ("
+            "  s.enabled = 1 "
+            "  OR s.lifecycle = 'one_time' "
+            "  OR EXISTS ("
+            "    SELECT 1 FROM candidate_sources cs "
+            "    JOIN sources s2 ON s2.id = cs.source_id "
+            "    WHERE cs.candidate_id = c.id "
+            "      AND (s2.enabled = 1 OR s2.lifecycle = 'one_time')"
+            "  ) "
+            "  OR c.source_id IS NULL "
+            "  OR c.status != 'new' "
+            "  OR EXISTS (SELECT 1 FROM recommendation_impressions i WHERE i.candidate_id = c.id) "
+            "  OR EXISTS (SELECT 1 FROM recommendation_evidence_exposures e WHERE e.candidate_id = c.id) "
+            "  OR EXISTS (SELECT 1 FROM recommendation_run_evidence_candidates rc WHERE rc.candidate_id = c.id) "
+            "  OR EXISTS (SELECT 1 FROM scoring_batch_candidates sbc WHERE sbc.candidate_id = c.id) "
+            "  OR EXISTS (SELECT 1 FROM feedback f WHERE f.candidate_id = c.id) "
+            "  OR EXISTS (SELECT 1 FROM librarr_imports li WHERE li.candidate_id = c.id) "
+            "  OR EXISTS (SELECT 1 FROM recommendation_events re WHERE re.candidate_id = c.id)"
+            ")"
         ).fetchall()
-        cand_created_by_id: dict[int, datetime | None] = {}
-        by_key: dict[tuple[str, ...], list[sqlite3.Row]] = collections.defaultdict(list)
-        for cand in candidates:
-            cand_id = int(cand["id"])
-            cand_created_by_id[cand_id] = _parse_utc_timestamp(cand["created_at"])[0]
-            for key in book_row_identity_match_keys(cand):
-                by_key[key].append(cand)
+        cand_created_by_id: dict[int, datetime | None] = {
+            int(cand["id"]): _parse_utc_timestamp(cand["created_at"])[0]
+            for cand in candidates
+        }
+        candidate_lookup = AsymmetricIdentityLookup.from_rows(candidates)
 
         details: list[dict[str, Any]] = []
         in_pool = 0
@@ -219,12 +301,11 @@ def evaluate_organic_reads(db_path: Path, *, since: str = DEFAULT_SINCE) -> dict
             assert read_cutoff is not None
 
             matched_by_id: dict[int, sqlite3.Row] = {}
-            for key in book_row_identity_match_keys(read):
-                for cand in by_key.get(key, ()):
-                    cand_id = int(cand["id"])
-                    cand_created = cand_created_by_id.get(cand_id)
-                    if cand_created is not None and cand_created < read_cutoff:
-                        matched_by_id[cand_id] = cand
+            for cand in candidate_lookup.matching_rows(read):
+                cand_id = int(cand["id"])
+                cand_created = cand_created_by_id.get(cand_id)
+                if cand_created is not None and cand_created < read_cutoff:
+                    matched_by_id[cand_id] = cand
 
             best_rank: int | None = None
             best_score: float | None = None

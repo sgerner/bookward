@@ -82,27 +82,33 @@ describe('MarkReadErrorAlert and createMarkReadSubmit', () => {
 			result: { type: 'success', status: 200, data: { message: 'Marked as read.' } }
 		});
 
-		expect(update).toHaveBeenCalledWith({ reset: false, navigate: false });
-		expect(onSuccess).toHaveBeenCalledTimes(1);
+		expect(update).toHaveBeenCalledWith({
+			reset: false,
+			navigate: false,
+			invalidateAll: false
+		});
+		expect(onSuccess).toHaveBeenCalledWith(
+			{ message: 'Marked as read.' },
+			expect.any(FormData)
+		);
 		expect(commit).toHaveBeenCalledTimes(1);
 		expect(rollback).not.toHaveBeenCalled();
 		expect(errors).toEqual(['']);
 	});
 
-	it('propagates active view and runs view-aware refresh before non-refreshAll update when configured', async () => {
-		const refreshView = vi.fn().mockResolvedValue(undefined);
+	it('propagates active view while keeping delta-only non-invalidating update on success', async () => {
 		const update = vi.fn().mockResolvedValue(undefined);
+		const onSuccess = vi.fn();
 		const action = new URL('http://afterword.test/?/markRead');
 		const formData = new FormData();
 
 		const submit = createMarkReadSubmit({
 			bookId: 9,
 			getView: () => 'saved',
-			refreshView,
 			setError: () => {},
 			setPending: () => {},
 			startOptimistic: () => {},
-			onSuccess: () => {}
+			onSuccess
 		});
 
 		const callback = submit({
@@ -117,7 +123,11 @@ describe('MarkReadErrorAlert and createMarkReadSubmit', () => {
 			update,
 			result: { type: 'success', status: 200, data: { message: 'Marked Read.' } }
 		});
-		expect(refreshView).toHaveBeenCalledTimes(1);
-		expect(update).toHaveBeenCalledWith({ reset: false, refreshAll: false, navigate: false });
+		expect(update).toHaveBeenCalledWith({
+			reset: false,
+			navigate: false,
+			invalidateAll: false
+		});
+		expect(onSuccess).toHaveBeenCalledWith({ message: 'Marked Read.' }, formData);
 	});
 });

@@ -18,17 +18,23 @@ _SERIES_WORD_NUMBER = (
     r"first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|"
     r"i{1,3}|iv|vi{0,3}|ix|x)"
 )
-_SERIES_NUMBER = rf"(?:\d+|{_SERIES_WORD_NUMBER})"
+_SERIES_NUMBER = rf"(?:\d+(?:\.\d+)?|{_SERIES_WORD_NUMBER})"
 _AUDIO_SERIES = re.compile(
-    rf"(?:\s*:\s*|\s+(?:-|–|—)\s+)[^:]+,\s*(?:book|vol(?:ume)?\.?)\s+#?\s*{_SERIES_NUMBER}\s*$",
+    rf"^(?P<base>.+?)(?:\s*:\s*|\s+(?:-|–|—)\s+)(?P<series>[^:]+?),\s*(?P<unit>book|vol(?:ume)?\.?)\s+#?\s*(?P<num>{_SERIES_NUMBER})\s*$",
     re.IGNORECASE,
 )
 _COLON_BOOK_OF_SERIES = re.compile(
-    rf"^(.*?)(?:\s*:\s*|\s+(?:-|–|—)\s+)(?:book|vol(?:ume)?\.?)\s+({_SERIES_NUMBER})\s+of\s+([^:()]+?)\s*$",
+    rf"^(?P<base>.+?)(?:\s*:\s*|\s+(?:-|–|—)\s+)(?P<unit>book|vol(?:ume)?\.?)\s+#?\s*(?P<num>{_SERIES_NUMBER})\s+of\s+(?P<series>[^:()]+?)\s*$",
     re.IGNORECASE,
 )
 _PARENTHETICAL_SERIES = re.compile(
-    rf"\s*\([^()]*?(?:#\s*\d+|\bbook\s+#?\s*{_SERIES_NUMBER}|\bvol(?:ume)?\.?\s+#?\s*{_SERIES_NUMBER})\s*\)\s*$",
+    rf"^(?P<base>.+?)\s*\(\s*(?:(?P<series>[^()]*?)(?:\s*[,;:\-–—]\s*|\s+))?"
+    rf"(?:#\s*(?P<hash_num>\d+(?:\.\d+)?)|\b(?P<unit>book|vol(?:ume)?\.?)\s+#?\s*(?P<unit_num>{_SERIES_NUMBER}))\s*\)\s*$",
+    re.IGNORECASE,
+)
+_BARE_TRAILING_VOLUME = re.compile(
+    rf"^(?P<base>.+?)(?:\s*[,;:\-–—]\s*|\s+)"
+    rf"(?:#\s*(?P<hash_num>\d+(?:\.\d+)?)|\b(?P<unit>book|vol(?:ume)?\.?)\s+#?\s*(?P<unit_num>{_SERIES_NUMBER}))\s*$",
     re.IGNORECASE,
 )
 _TRAILING_PAREN = re.compile(r"^(.*?)\s*\(([^()]+)\)\s*$")
@@ -64,6 +70,84 @@ _SERIES_LABEL_NOUNS = {
     "chronicles",
     "chronicle",
     "sequence",
+}
+_GENERIC_SERIES_PLACEHOLDERS = _SERIES_LABEL_NOUNS | {
+    "book",
+    "books",
+    "vol",
+    "vols",
+    "volume",
+    "volumes",
+}
+_SERIES_WORD_TO_NUMBER: dict[str, str] = {
+    "one": "1",
+    "first": "1",
+    "i": "1",
+    "two": "2",
+    "second": "2",
+    "ii": "2",
+    "three": "3",
+    "third": "3",
+    "iii": "3",
+    "four": "4",
+    "fourth": "4",
+    "iv": "4",
+    "five": "5",
+    "fifth": "5",
+    "v": "5",
+    "six": "6",
+    "sixth": "6",
+    "vi": "6",
+    "seven": "7",
+    "seventh": "7",
+    "vii": "7",
+    "eight": "8",
+    "eighth": "8",
+    "viii": "8",
+    "nine": "9",
+    "ninth": "9",
+    "ix": "9",
+    "ten": "10",
+    "tenth": "10",
+    "x": "10",
+    "eleven": "11",
+    "twelve": "12",
+    "thirteen": "13",
+    "fourteen": "14",
+    "fifteen": "15",
+    "sixteen": "16",
+    "seventeen": "17",
+    "eighteen": "18",
+    "nineteen": "19",
+    "twenty": "20",
+    "twenty one": "21",
+    "twenty two": "22",
+    "twenty three": "23",
+    "twenty four": "24",
+    "twenty five": "25",
+    "twenty six": "26",
+    "twenty seven": "27",
+    "twenty eight": "28",
+    "twenty nine": "29",
+}
+_SMALL_TITLE_WORDS = {
+    "a",
+    "an",
+    "and",
+    "as",
+    "at",
+    "by",
+    "for",
+    "from",
+    "in",
+    "into",
+    "nor",
+    "of",
+    "on",
+    "or",
+    "the",
+    "to",
+    "with",
 }
 _OPEN_LIBRARY_WORK = re.compile(
     r"(?:^|/)works/(OL\d+W)(?:\.json)?(?:[/?#]|$)", re.IGNORECASE
@@ -147,6 +231,76 @@ def _without_leading_article(text: str) -> str:
     return text
 
 
+def _without_trailing_series_noun(text: str) -> str:
+    words = text.split()
+    if len(words) >= 2 and words[-1] in _SERIES_LABEL_NOUNS:
+        return " ".join(words[:-1])
+    return text
+
+
+def _normalize_series_number(raw: object) -> str | None:
+    text = unicodedata.normalize("NFKC", str(raw or "")).strip().casefold()
+    if not text:
+        return None
+    if re.fullmatch(r"\d+", text):
+        return str(int(text))
+    if re.fullmatch(r"\d+\.\d+", text):
+        integer_part, frac_part = text.split(".", 1)
+        frac_trimmed = frac_part.rstrip("0")
+        return str(int(integer_part)) if not frac_trimmed else f"{int(integer_part)}.{frac_trimmed}"
+    word_key = canonical_part(text)
+    return _SERIES_WORD_TO_NUMBER.get(word_key)
+
+
+def _base_title_cores(base_raw: str) -> set[str]:
+    cores: set[str] = set()
+    candidates = [base_raw.strip()]
+    current = base_raw.strip()
+    while current:
+        paren_match = _TRAILING_PAREN.match(current)
+        if paren_match and _is_explicit_genre_or_edition_subtitle(paren_match.group(2)):
+            stripped = paren_match.group(1).strip()
+            if stripped and stripped != current:
+                candidates.append(stripped)
+                current = stripped
+                continue
+        right_match = _RIGHT_TITLE_SEPARATOR.match(current)
+        if right_match and _is_explicit_genre_or_edition_subtitle(right_match.group(2)):
+            stripped = right_match.group(1).strip()
+            if stripped and stripped != current:
+                candidates.append(stripped)
+                current = stripped
+                continue
+        break
+    for candidate in candidates:
+        norm = canonical_part(candidate)
+        if not norm:
+            continue
+        core = _without_leading_article(norm)
+        cores.add(core)
+        without_noun = _without_trailing_series_noun(core)
+        if without_noun:
+            cores.add(without_noun)
+    return cores
+
+
+def _series_matches_base_title(base_raw: str, series_raw: object) -> bool:
+    base_cores = _base_title_cores(base_raw)
+    if not base_cores:
+        return False
+    series_norm = canonical_part(series_raw)
+    if not series_norm:
+        return True
+    series_core = _without_leading_article(series_norm)
+    if series_core in _GENERIC_SERIES_PLACEHOLDERS:
+        return True
+    series_cores = {series_core}
+    without_noun = _without_trailing_series_noun(series_core)
+    if without_noun:
+        series_cores.add(without_noun)
+    return bool(base_cores & series_cores)
+
+
 def _strip_repeated_series_parenthetical(value: str) -> str:
     match = _TRAILING_PAREN.match(value)
     if not match:
@@ -171,18 +325,45 @@ def _strip_repeated_series_parenthetical(value: str) -> str:
     return value
 
 
+def _strip_parenthetical_series(value: str) -> str:
+    match = _PARENTHETICAL_SERIES.match(value)
+    if not match:
+        return value
+    base_raw = (match.group("base") or "").strip()
+    series_raw = (match.group("series") or "").strip()
+    num_raw = match.group("hash_num") or match.group("unit_num") or ""
+    volume = _normalize_series_number(num_raw)
+    if not base_raw or not volume:
+        return value
+    if volume != "1" and _series_matches_base_title(base_raw, series_raw):
+        return value
+    return base_raw
+
+
+def _strip_audio_series(value: str) -> str:
+    match = _AUDIO_SERIES.match(value)
+    if not match:
+        return value
+    base_raw = (match.group("base") or "").strip()
+    series_raw = (match.group("series") or "").strip()
+    volume = _normalize_series_number(match.group("num"))
+    if not base_raw or not volume:
+        return value
+    if volume != "1" and _series_matches_base_title(base_raw, series_raw):
+        return value
+    return base_raw
+
+
 def _strip_colon_book_of_series(value: str) -> str:
     match = _COLON_BOOK_OF_SERIES.match(value)
     if not match:
         return value
-    base_raw = match.group(1).strip()
-    number_raw = canonical_part(match.group(2))
-    series_raw = match.group(3).strip()
-    base_core = _without_leading_article(canonical_part(base_raw))
-    series_core = _without_leading_article(canonical_part(series_raw))
-    if not base_core or not series_core:
+    base_raw = (match.group("base") or "").strip()
+    volume = _normalize_series_number(match.group("num"))
+    series_raw = (match.group("series") or "").strip()
+    if not base_raw or not canonical_part(series_raw) or not volume:
         return value
-    if base_core == series_core and number_raw not in {"1", "one", "first", "i"}:
+    if volume != "1" and _series_matches_base_title(base_raw, series_raw):
         return value
     return base_raw
 
@@ -191,14 +372,163 @@ def _title_without_format_suffix(title: object) -> str:
     value = unicodedata.normalize("NFKC", str(title or "")).strip()
     while value:
         updated = _UNABRIDGED.sub("", value).strip()
-        updated = _PARENTHETICAL_SERIES.sub("", updated).strip()
+        updated = _strip_parenthetical_series(updated).strip()
         updated = _strip_repeated_series_parenthetical(updated).strip()
-        updated = _AUDIO_SERIES.sub("", updated).strip()
+        updated = _strip_audio_series(updated).strip()
         updated = _strip_colon_book_of_series(updated).strip()
         if updated == value:
             break
         value = updated
     return value
+
+
+def _title_for_catalog_query(title: object) -> str:
+    """Strip pure format/edition suffixes while preserving explicit volume numbers."""
+
+    value = unicodedata.normalize("NFKC", str(title or "")).strip()
+    while value:
+        updated = _UNABRIDGED.sub("", value).strip()
+        updated = _strip_repeated_series_parenthetical(updated).strip()
+        if updated == value:
+            break
+        value = updated
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class SeriesTitleInfo:
+    base_title: str
+    series_name: str
+    volume: str | None
+    volume_unit: str
+    base_matches_series: bool
+
+
+def extract_series_info(title: object) -> SeriesTitleInfo:
+    """Parse explicit series name and volume markers without guessing unnumbered order."""
+
+    cleaned = unicodedata.normalize("NFKC", str(title or "")).strip()
+    while cleaned:
+        next_cleaned = _UNABRIDGED.sub("", cleaned).strip()
+        if next_cleaned == cleaned:
+            break
+        cleaned = next_cleaned
+    if not cleaned:
+        return SeriesTitleInfo("", "", None, "", False)
+
+    for pattern, kind in (
+        (_PARENTHETICAL_SERIES, "paren"),
+        (_AUDIO_SERIES, "audio"),
+        (_COLON_BOOK_OF_SERIES, "colon_of"),
+        (_BARE_TRAILING_VOLUME, "bare"),
+    ):
+        match = pattern.match(cleaned)
+        if not match:
+            continue
+        groups = match.groupdict()
+        base_raw = (groups.get("base") or "").strip()
+        series_raw = (groups.get("series") or "").strip()
+        num_raw = groups.get("hash_num") or groups.get("unit_num") or groups.get("num") or ""
+        volume = _normalize_series_number(num_raw)
+        if not base_raw or not volume:
+            continue
+        raw_unit = (groups.get("unit") or "#").strip().casefold().rstrip(".")
+        unit = "vol" if raw_unit.startswith("vol") else "book" if raw_unit == "book" else "#"
+        series_clean = "" if canonical_part(series_raw) in _GENERIC_SERIES_PLACEHOLDERS else series_raw
+        matches_base = _series_matches_base_title(base_raw, series_raw if kind != "bare" else "")
+        return SeriesTitleInfo(
+            base_title=base_raw,
+            series_name=series_clean,
+            volume=volume,
+            volume_unit=unit,
+            base_matches_series=matches_base,
+        )
+
+    paren_match = _TRAILING_PAREN.match(cleaned)
+    if paren_match:
+        base_raw = paren_match.group(1).strip()
+        paren_raw = paren_match.group(2).strip()
+        paren_norm = canonical_part(paren_raw)
+        paren_core = _without_leading_article(paren_norm)
+        paren_words = paren_core.split()
+        if _strip_repeated_series_parenthetical(cleaned) != cleaned or (
+            len(paren_words) >= 2
+            and paren_words[-1] in _SERIES_LABEL_NOUNS
+            and not _is_explicit_genre_or_edition_subtitle(paren_raw)
+            and not re.search(r"\b(?:edition|collector|archive|classics?|translation|translated)\b", paren_raw, re.IGNORECASE)
+        ):
+            return SeriesTitleInfo(
+                base_title=base_raw,
+                series_name=paren_raw,
+                volume=None,
+                volume_unit="",
+                base_matches_series=_series_matches_base_title(base_raw, paren_raw),
+            )
+
+    return SeriesTitleInfo(cleaned, "", None, "", False)
+
+
+def format_series_name(raw_name: object) -> str:
+    """Format a raw series label or `series:` tag into clean display text."""
+
+    text = unicodedata.normalize("NFKC", str(raw_name or "")).strip()
+    text = re.sub(r"^series\s*:\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+", " ", text.replace("_", " ")).strip(" \t\r\n,;|_/-")
+    if not text:
+        return ""
+    words = text.split()
+    if len(words) >= 2 and words[-1].casefold() == "series":
+        words = words[:-1]
+        text = " ".join(words)
+    has_alpha = any(ch.isalpha() for ch in text)
+    if has_alpha and (text == text.lower() or text == text.upper()):
+        styled: list[str] = []
+        for idx, word in enumerate(text.split()):
+            lower = word.casefold()
+            if 0 < idx < len(words) - 1 and lower in _SMALL_TITLE_WORDS:
+                styled.append(lower)
+            else:
+                styled.append(
+                    re.sub(
+                        r"[A-Za-zÀ-ÖØ-öø-ÿ]+",
+                        lambda m: m.group(0)[:1].upper() + m.group(0)[1:].lower(),
+                        word,
+                    )
+                )
+        text = " ".join(styled)
+    return text[:96].strip()
+
+
+def derive_series_label(title: object, raw_subjects: object = None) -> str | None:
+    """Derive a stateless read-only series badge from title markers or `series:` tags."""
+
+    from .subjects import extract_series_subjects
+
+    info = extract_series_info(title)
+    tag_series_name = ""
+    tag_volume: str | None = None
+    for raw_tag in extract_series_subjects(raw_subjects, limit=2):
+        tag_body = re.sub(r"^series\s*:\s*", "", raw_tag, flags=re.IGNORECASE).strip()
+        tag_info = extract_series_info(tag_body)
+        if tag_info.volume and (tag_info.series_name or tag_info.base_title):
+            tag_series_name = format_series_name(tag_info.series_name or tag_info.base_title)
+            tag_volume = tag_info.volume
+            break
+        formatted = format_series_name(tag_body)
+        if formatted:
+            tag_series_name = formatted
+            break
+
+    series_display = format_series_name(info.series_name) or tag_series_name
+    volume = info.volume or tag_volume
+    if series_display and volume:
+        return f"{series_display} #{volume}"
+    if volume:
+        prefix = "Vol." if info.volume_unit == "vol" else "Book"
+        return f"{prefix} {volume}"
+    if series_display:
+        return series_display
+    return None
 
 
 def canonical_part(value: object) -> str:
@@ -216,9 +546,20 @@ def book_catalog_title_identity_key(value: object) -> str:
 
     The suffix rules cover parenthetical series numbering and common audiobook
     labels. The function deliberately keeps all substantive title and subtitle
-    words, so ``Dune`` and ``Dune: Messiah`` remain distinct.
+    words, so ``Dune`` and ``Dune: Messiah`` remain distinct, and normalizes
+    series-named Volume 2+ markers (e.g. ``Heartstopper (Heartstopper, #2)`` and
+    ``Heartstopper (Vol. 2)``) to a shared volume-scoped key.
     """
 
+    series_info = extract_series_info(value)
+    if (
+        series_info.volume
+        and series_info.volume != "1"
+        and series_info.base_matches_series
+    ):
+        base_canon = canonical_part(_title_without_format_suffix(series_info.base_title))
+        if base_canon:
+            return canonical_part(f"{base_canon} volume {series_info.volume}")
     return canonical_part(_title_without_format_suffix(value))
 
 
@@ -365,15 +706,32 @@ def _split_title_match_keys(value: object) -> tuple[set[str], set[str]]:
                 continue
         break
 
+    series_info = extract_series_info(value)
+    if series_info.volume and series_info.base_matches_series:
+        base_canon = canonical_part(_title_without_format_suffix(series_info.base_title))
+        if base_canon:
+            exact_raw.add(canonical_part(f"{base_canon} volume {series_info.volume}"))
+            if series_info.volume == "1":
+                exact_raw.add(base_canon)
+
     for variant in variants:
         normalized = canonical_part(variant)
         if normalized:
             exact_raw.add(normalized)
+        variant_series = extract_series_info(variant)
         parts = _TITLE_SEPARATOR.split(variant, maxsplit=1)
         if len(parts) == 2:
             prefix = canonical_part(_title_without_format_suffix(parts[0]))
             subtitle = parts[1].strip()
             if not prefix:
+                continue
+            prefix_series = extract_series_info(parts[0])
+            has_unstripped_sequel_marker = bool(
+                variant_series.volume
+                and variant_series.volume != "1"
+                and prefix_series.volume != variant_series.volume
+            )
+            if has_unstripped_sequel_marker:
                 continue
             if _is_explicit_genre_or_edition_subtitle(subtitle):
                 exact_raw.add(prefix)
@@ -710,6 +1068,94 @@ def book_identity_match_keys(
         additional_authors,
         include_individual_contributors=False,
     )
+
+
+def book_rows_match_asymmetrically(left, right) -> bool:
+    """Return whether two rows match without prefix-to-prefix sequel collisions."""
+
+    left_exact, left_prefix = book_row_exact_and_prefix_match_keys(left)
+    right_exact, right_prefix = book_row_exact_and_prefix_match_keys(right)
+    return bool(
+        (left_exact & (right_exact | right_prefix))
+        or (left_prefix & right_exact)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class AsymmetricIdentityLookup:
+    """Asymmetric identity index avoiding prefix-to-prefix sequel collisions.
+
+    Indexed rows contribute ``exact_keys`` to both ``exact_match_keys`` and
+    ``any_match_keys``, while ``prefix_keys`` enter ``any_match_keys`` only.
+    Query rows match ``query_exact`` against ``any_match_keys`` and
+    ``query_prefix`` against ``exact_match_keys``, preserving bare-to-subtitled
+    edition matches in both directions while rejecting collisions between two
+    distinct subtitled series volumes.
+    """
+
+    exact_match_keys: frozenset[tuple[str, ...]]
+    any_match_keys: frozenset[tuple[str, ...]]
+    rows_by_exact_key: dict[tuple[str, ...], tuple[object, ...]]
+    rows_by_any_key: dict[tuple[str, ...], tuple[object, ...]]
+
+    @classmethod
+    def from_rows(cls, items) -> "AsymmetricIdentityLookup":
+        exact_keys_set: set[tuple[str, ...]] = set()
+        any_keys_set: set[tuple[str, ...]] = set()
+        by_exact: dict[tuple[str, ...], list[object]] = {}
+        by_any: dict[tuple[str, ...], list[object]] = {}
+        for item in items:
+            item_exact, item_prefix = book_row_exact_and_prefix_match_keys(item)
+            for key in item_exact:
+                exact_keys_set.add(key)
+                any_keys_set.add(key)
+                by_exact.setdefault(key, []).append(item)
+                by_any.setdefault(key, []).append(item)
+            for key in item_prefix:
+                any_keys_set.add(key)
+                by_any.setdefault(key, []).append(item)
+        return cls(
+            exact_match_keys=frozenset(exact_keys_set),
+            any_match_keys=frozenset(any_keys_set),
+            rows_by_exact_key={key: tuple(rows) for key, rows in by_exact.items()},
+            rows_by_any_key={key: tuple(rows) for key, rows in by_any.items()},
+        )
+
+    def __bool__(self) -> bool:
+        return bool(self.any_match_keys)
+
+    def matches(self, item) -> bool:
+        """Return whether ``item`` matches any indexed row asymmetrically."""
+
+        if not self.any_match_keys:
+            return False
+        query_exact, query_prefix = book_row_exact_and_prefix_match_keys(item)
+        return bool(
+            (query_exact & self.any_match_keys)
+            or (query_prefix & self.exact_match_keys)
+        )
+
+    def matching_rows(self, item) -> list[object]:
+        """Return deduplicated indexed rows matching ``item`` in insertion order."""
+
+        if not self.any_match_keys:
+            return []
+        query_exact, query_prefix = book_row_exact_and_prefix_match_keys(item)
+        seen_object_ids: set[int] = set()
+        matched: list[object] = []
+        for key in query_exact:
+            for row in self.rows_by_any_key.get(key, ()):
+                marker = id(row)
+                if marker not in seen_object_ids:
+                    seen_object_ids.add(marker)
+                    matched.append(row)
+        for key in query_prefix:
+            for row in self.rows_by_exact_key.get(key, ()):
+                marker = id(row)
+                if marker not in seen_object_ids:
+                    seen_object_ids.add(marker)
+                    matched.append(row)
+        return matched
 
 
 def book_identity_match_index(items) -> set[tuple[str, ...]]:

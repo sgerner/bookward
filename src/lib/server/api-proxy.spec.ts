@@ -335,4 +335,33 @@ describe("public API proxy", () => {
       detail: "API token verification is busy. Try again shortly.",
     });
   });
+
+  it("forwards content-disposition and XML content-type for OPML exports", async () => {
+    const opmlXml = '<?xml version="1.0" encoding="utf-8"?><opml version="2.0"><head><title>Bookward sources</title></head><body/></opml>';
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(opmlXml, {
+          status: 200,
+          headers: {
+            "content-type": "application/xml; charset=utf-8",
+            "content-disposition": 'attachment; filename="bookward-sources.opml"',
+          },
+        }),
+      ),
+    );
+
+    const request = new Request("http://bookward.test/api/v1/sources/opml", {
+      headers: { authorization: "Bearer bkw_test" },
+    });
+    const response = await proxyApi(eventFor(request, "sources/opml"));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe(
+      "application/xml; charset=utf-8",
+    );
+    expect(response.headers.get("content-disposition")).toBe(
+      'attachment; filename="bookward-sources.opml"',
+    );
+    expect(await response.text()).toBe(opmlXml);
+  });
 });

@@ -124,39 +124,49 @@ export const THEME_SWATCHES: Record<SkeletonThemeName, ThemeSwatch> = {
 /**
  * Keep the default palette in the critical stylesheet. Alternate palettes are
  * pre-calibrated at Vite build time (`vite.config.ts`) and loaded lazily only
- * when selected (or during SSR for the active palette), so the client neither
- * downloads unused palettes nor runs contrast calibration at runtime.
+ * when selected (as minified CSS assets on the client or string modules during
+ * SSR for the active palette), so the client neither downloads unused palettes
+ * nor runs contrast calibration at runtime.
  */
 export const THEME_LOADERS: Record<SkeletonThemeName, () => Promise<unknown>> = {
-	catppuccin: () => import('@skeletonlabs/skeleton/themes/catppuccin?raw'),
+	catppuccin: () => import('@skeletonlabs/skeleton/themes/catppuccin'),
 	cerberus: () => Promise.resolve(),
-	concord: () => import('@skeletonlabs/skeleton/themes/concord?raw'),
-	crimson: () => import('@skeletonlabs/skeleton/themes/crimson?raw'),
-	dracula: () => import('@skeletonlabs/skeleton/themes/dracula?raw'),
-	fennec: () => import('@skeletonlabs/skeleton/themes/fennec?raw'),
-	hamlindigo: () => import('@skeletonlabs/skeleton/themes/hamlindigo?raw'),
-	legacy: () => import('@skeletonlabs/skeleton/themes/legacy?raw'),
-	mint: () => import('@skeletonlabs/skeleton/themes/mint?raw'),
-	modern: () => import('@skeletonlabs/skeleton/themes/modern?raw'),
-	mona: () => import('@skeletonlabs/skeleton/themes/mona?raw'),
-	nosh: () => import('@skeletonlabs/skeleton/themes/nosh?raw'),
-	nouveau: () => import('@skeletonlabs/skeleton/themes/nouveau?raw'),
-	pine: () => import('@skeletonlabs/skeleton/themes/pine?raw'),
-	reign: () => import('@skeletonlabs/skeleton/themes/reign?raw'),
-	rocket: () => import('@skeletonlabs/skeleton/themes/rocket?raw'),
-	rose: () => import('@skeletonlabs/skeleton/themes/rose?raw'),
-	rosepine: () => import('@skeletonlabs/skeleton/themes/rosepine?raw'),
-	sahara: () => import('@skeletonlabs/skeleton/themes/sahara?raw'),
-	seafoam: () => import('@skeletonlabs/skeleton/themes/seafoam?raw'),
-	terminus: () => import('@skeletonlabs/skeleton/themes/terminus?raw'),
-	vintage: () => import('@skeletonlabs/skeleton/themes/vintage?raw'),
-	vox: () => import('@skeletonlabs/skeleton/themes/vox?raw'),
-	wintry: () => import('@skeletonlabs/skeleton/themes/wintry?raw'),
+	concord: () => import('@skeletonlabs/skeleton/themes/concord'),
+	crimson: () => import('@skeletonlabs/skeleton/themes/crimson'),
+	dracula: () => import('@skeletonlabs/skeleton/themes/dracula'),
+	fennec: () => import('@skeletonlabs/skeleton/themes/fennec'),
+	hamlindigo: () => import('@skeletonlabs/skeleton/themes/hamlindigo'),
+	legacy: () => import('@skeletonlabs/skeleton/themes/legacy'),
+	mint: () => import('@skeletonlabs/skeleton/themes/mint'),
+	modern: () => import('@skeletonlabs/skeleton/themes/modern'),
+	mona: () => import('@skeletonlabs/skeleton/themes/mona'),
+	nosh: () => import('@skeletonlabs/skeleton/themes/nosh'),
+	nouveau: () => import('@skeletonlabs/skeleton/themes/nouveau'),
+	pine: () => import('@skeletonlabs/skeleton/themes/pine'),
+	reign: () => import('@skeletonlabs/skeleton/themes/reign'),
+	rocket: () => import('@skeletonlabs/skeleton/themes/rocket'),
+	rose: () => import('@skeletonlabs/skeleton/themes/rose'),
+	rosepine: () => import('@skeletonlabs/skeleton/themes/rosepine'),
+	sahara: () => import('@skeletonlabs/skeleton/themes/sahara'),
+	seafoam: () => import('@skeletonlabs/skeleton/themes/seafoam'),
+	terminus: () => import('@skeletonlabs/skeleton/themes/terminus'),
+	vintage: () => import('@skeletonlabs/skeleton/themes/vintage'),
+	vox: () => import('@skeletonlabs/skeleton/themes/vox'),
+	wintry: () => import('@skeletonlabs/skeleton/themes/wintry'),
 };
 
-const themeLoads = new Map<SkeletonThemeName, Promise<void>>([
-	[DEFAULT_THEME, Promise.resolve()],
-]);
+const themeLoadsByDocument = new WeakMap<object, Map<SkeletonThemeName, Promise<void>>>();
+
+function getThemeLoads(doc: object): Map<SkeletonThemeName, Promise<void>> {
+	let loads = themeLoadsByDocument.get(doc);
+	if (!loads) {
+		loads = new Map<SkeletonThemeName, Promise<void>>([
+			[DEFAULT_THEME, Promise.resolve()],
+		]);
+		themeLoadsByDocument.set(doc, loads);
+	}
+	return loads;
+}
 
 function extractStylesheet(theme: SkeletonThemeName, module: unknown): string | null {
 	const stylesheet = typeof module === 'string'
@@ -172,7 +182,108 @@ function extractStylesheet(theme: SkeletonThemeName, module: unknown): string | 
 	);
 }
 
-/** Resolve pre-calibrated CSS text for non-default themes during SSR and client loading. */
+function getLinkHref(link: unknown): string {
+	if (!link || typeof link !== 'object') return '';
+	const candidate = link as {
+		href?: unknown;
+		getAttribute?: (name: string) => string | null;
+	};
+	if (typeof candidate.href === 'string' && candidate.href) return candidate.href;
+	if (typeof candidate.getAttribute === 'function') {
+		return candidate.getAttribute('href') ?? '';
+	}
+	return '';
+}
+
+function isThemeStylesheetLink(link: unknown, theme: SkeletonThemeName): boolean {
+	if (!link || typeof link !== 'object') return false;
+	const candidate = link as {
+		rel?: unknown;
+		dataset?: Record<string, unknown>;
+		getAttribute?: (name: string) => string | null;
+	};
+	const dataTheme =
+		candidate.dataset?.bookwardTheme ??
+		(typeof candidate.getAttribute === 'function'
+			? candidate.getAttribute('data-bookward-theme')
+			: undefined);
+	if (dataTheme === theme) return true;
+
+	const rel =
+		typeof candidate.rel === 'string'
+			? candidate.rel
+			: typeof candidate.getAttribute === 'function'
+				? (candidate.getAttribute('rel') ?? '')
+				: '';
+	if (!rel.split(/\s+/).includes('stylesheet')) return false;
+
+	const href = getLinkHref(link);
+	if (!href) return false;
+	return new RegExp(
+		`(?:^|/)(?:bookward-theme-)?${theme}(?:[.-][A-Za-z0-9_-]+)?\\.css(?:$|[?#])`,
+	).test(href);
+}
+
+function hasThemeStylesheet(doc: Document, theme: SkeletonThemeName): boolean {
+	const head = doc.head;
+	if (!head) return false;
+	if (typeof head.querySelector === 'function') {
+		if (head.querySelector(`style[data-bookward-theme="${theme}"]`)) return true;
+		if (head.querySelector(`link[data-bookward-theme="${theme}"]`)) return true;
+	}
+	if (typeof head.querySelectorAll === 'function') {
+		for (const link of head.querySelectorAll('link')) {
+			if (isThemeStylesheetLink(link, theme)) return true;
+		}
+	} else if (typeof head.querySelector === 'function') {
+		const link = head.querySelector('link[rel="stylesheet"]');
+		if (isThemeStylesheetLink(link, theme)) return true;
+	}
+	return false;
+}
+
+function removeFailedThemeLinks(doc: Document, theme: SkeletonThemeName, error: unknown): void {
+	const preloadPrefix = 'Unable to preload CSS for ';
+	const failedHref =
+		error instanceof Error && error.message.startsWith(preloadPrefix)
+			? error.message.slice(preloadPrefix.length).trim()
+			: '';
+	const candidates = new Set<unknown>();
+	const head = doc.head as
+		| (HTMLHeadElement & { removeChild?: (node: unknown) => void })
+		| undefined;
+
+	if (typeof head?.querySelectorAll === 'function') {
+		for (const link of head.querySelectorAll('link')) candidates.add(link);
+	} else if (typeof doc.querySelectorAll === 'function') {
+		for (const link of doc.querySelectorAll('link')) candidates.add(link);
+	} else if (typeof doc.getElementsByTagName === 'function') {
+		for (const link of Array.from(doc.getElementsByTagName('link'))) candidates.add(link);
+	} else if (typeof head?.querySelector === 'function') {
+		const byAttr = head.querySelector(`link[data-bookward-theme="${theme}"]`);
+		if (byAttr) candidates.add(byAttr);
+		const byRel = head.querySelector('link[rel="stylesheet"]');
+		if (byRel) candidates.add(byRel);
+	}
+
+	for (const link of candidates) {
+		const matchesFailedHref = Boolean(failedHref) && getLinkHref(link) === failedHref;
+		if (!isThemeStylesheetLink(link, theme) && !matchesFailedHref) continue;
+		const removable = link as {
+			remove?: () => void;
+			parentNode?: { removeChild?: (node: unknown) => void } | null;
+		};
+		if (typeof removable.remove === 'function') {
+			removable.remove();
+		} else if (typeof removable.parentNode?.removeChild === 'function') {
+			removable.parentNode.removeChild(link);
+		} else if (typeof head?.removeChild === 'function') {
+			head.removeChild(link);
+		}
+	}
+}
+
+/** Resolve pre-calibrated CSS text for non-default themes during SSR and Node testing. */
 export async function loadThemeCss(theme: SkeletonThemeName): Promise<string | null> {
 	const nextTheme = isThemeName(theme) ? theme : DEFAULT_THEME;
 	if (nextTheme === DEFAULT_THEME) return null;
@@ -182,34 +293,43 @@ export async function loadThemeCss(theme: SkeletonThemeName): Promise<string | n
 /** Load a palette stylesheet once before applying its data-theme attribute. */
 export function loadTheme(theme: SkeletonThemeName): Promise<void> {
 	const nextTheme = isThemeName(theme) ? theme : DEFAULT_THEME;
-	if (nextTheme === DEFAULT_THEME || typeof document === 'undefined') {
+	if (nextTheme === DEFAULT_THEME || typeof document === 'undefined' || !document) {
 		return Promise.resolve();
 	}
-	if (
-		typeof document.head?.querySelector === 'function' &&
-		document.head.querySelector(`style[data-bookward-theme="${nextTheme}"]`)
-	) {
-		return Promise.resolve();
-	}
-	const existing = themeLoads.get(nextTheme);
+	const doc = document;
+	const loads = getThemeLoads(doc);
+	const existing = loads.get(nextTheme);
 	if (existing) return existing;
+	if (hasThemeStylesheet(doc, nextTheme)) {
+		return Promise.resolve();
+	}
 
-	const pending = loadThemeCss(nextTheme).then(
-		(stylesheet) => {
-			if (typeof document === 'undefined') return;
-			if (document.head.querySelector(`style[data-bookward-theme="${nextTheme}"]`)) return;
-			if (typeof stylesheet !== 'string') throw new Error(`Theme stylesheet for ${nextTheme} was unavailable`);
-			const style = document.createElement('style');
+	let loaderResult: Promise<unknown>;
+	try {
+		loaderResult = Promise.resolve(THEME_LOADERS[nextTheme]());
+	} catch (error) {
+		loaderResult = Promise.reject(error);
+	}
+
+	const pending = loaderResult.then(
+		(module) => {
+			if (typeof document === 'undefined' || document !== doc) return;
+			const stylesheet = extractStylesheet(nextTheme, module);
+			if (!stylesheet) return;
+			if (hasThemeStylesheet(doc, nextTheme)) return;
+			if (!doc.head || typeof doc.createElement !== 'function') return;
+			const style = doc.createElement('style');
 			style.dataset.bookwardTheme = nextTheme;
 			style.textContent = stylesheet;
-			document.head.append(style);
+			doc.head.append(style);
 		},
 		(error) => {
-			themeLoads.delete(nextTheme);
+			loads.delete(nextTheme);
+			removeFailedThemeLinks(doc, nextTheme, error);
 			throw error;
 		},
 	);
-	themeLoads.set(nextTheme, pending);
+	loads.set(nextTheme, pending);
 	return pending;
 }
 
@@ -368,13 +488,11 @@ export function initAppearance(): () => void {
 
 	sync();
 	if (media && typeof media.addEventListener === 'function') media.addEventListener('change', handleSystemChange);
-	else if (media && typeof media.addListener === 'function') media.addListener(handleSystemChange);
 	window.addEventListener('storage', sync);
 	return () => {
 		active = false;
 		generation += 1;
 		if (media && typeof media.removeEventListener === 'function') media.removeEventListener('change', handleSystemChange);
-		else if (media && typeof media.removeListener === 'function') media.removeListener(handleSystemChange);
 		window.removeEventListener('storage', sync);
 	};
 }

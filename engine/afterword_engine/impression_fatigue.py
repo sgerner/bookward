@@ -9,7 +9,7 @@ impressions into negative training labels.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .database import connect
@@ -24,74 +24,100 @@ def load_unacted_visible_impression_counts(
     """Return distinct visible impression days in the window per unacted candidate."""
     if window_days <= 0:
         return {}
-    reference = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    cutoff = (reference - timedelta(days=int(window_days))).isoformat()
+    min_utc = datetime.min.replace(tzinfo=UTC)
+    reference = (now or datetime.now(UTC)).astimezone(UTC)
+    try:
+        cutoff_dt = reference - timedelta(days=int(window_days))
+    except OverflowError:
+        cutoff_dt = min_utc
+    try:
+        floor_dt = cutoff_dt - timedelta(days=1)
+    except OverflowError:
+        floor_dt = min_utc
+    cutoff = cutoff_dt.isoformat()
+    visible_floor = floor_dt.date().isoformat()
     query = """
-        SELECT i.candidate_id, COUNT(DISTINCT substr(i.visible_at, 1, 10)) AS visible_days
-        FROM recommendation_impressions i
-        JOIN candidates c ON c.id = i.candidate_id
-        WHERE c.status = 'recommended'
-          AND i.visible_at IS NOT NULL
-          AND julianday(i.visible_at) >= julianday(?)
-          AND julianday(i.visible_at) > COALESCE(
-              (
-                  SELECT MAX(reset_day)
-                  FROM (
-                      SELECT julianday(e.occurred_at) AS reset_day
-                      FROM recommendation_events e
-                      WHERE e.candidate_id = i.candidate_id
-                        AND e.event_type IN ('maybe_later', 'restore')
-                      UNION ALL
-                      SELECT julianday(f.created_at) AS reset_day
-                      FROM feedback f
-                      WHERE f.candidate_id = i.candidate_id
-                        AND f.action IN ('maybe_later', 'restore')
-                        AND f.undone_at IS NULL
-                        AND NOT EXISTS (
-                            SELECT 1 FROM recommendation_events fe
-                            WHERE fe.event_key = 'feedback:' || f.id
-                        )
-                  )
-                  WHERE reset_day IS NOT NULL
-              ),
-              -1e9
-          )
-          AND NOT EXISTS (
-              SELECT 1
-              FROM recommendation_events e
-              WHERE e.candidate_id = i.candidate_id
-                AND e.event_type IN ('save', 'reject', 'librarr_import', 'read')
-                AND julianday(e.occurred_at) > COALESCE(
+        WITH active_candidates AS MATERIALIZED (
+            SELECT
+                c.id AS candidate_id,
+                COALESCE(
                     (
-                        SELECT MAX(restore_day)
+                        SELECT MAX(reset_day)
                         FROM (
-                            SELECT julianday(r.occurred_at) AS restore_day
-                            FROM recommendation_events r
-                            WHERE r.candidate_id = i.candidate_id
-                              AND r.event_type = 'restore'
+                            SELECT julianday(e.occurred_at) AS reset_day
+                            FROM recommendation_events e
+                            WHERE e.candidate_id = c.id
+                              AND e.event_type IN ('maybe_later', 'restore')
                             UNION ALL
-                            SELECT julianday(rf.created_at) AS restore_day
-                            FROM feedback rf
-                            WHERE rf.candidate_id = i.candidate_id
-                              AND rf.action = 'restore'
-                              AND rf.undone_at IS NULL
+                            SELECT julianday(f.created_at) AS reset_day
+                            FROM feedback f
+                            WHERE f.candidate_id = c.id
+                              AND f.action IN ('maybe_later', 'restore')
+                              AND f.undone_at IS NULL
                               AND NOT EXISTS (
-                                  SELECT 1 FROM recommendation_events rfe
-                                  WHERE rfe.event_key = 'feedback:' || rf.id
+                                  SELECT 1 FROM recommendation_events fe
+                                  WHERE fe.event_key = 'feedback:' || f.id
                               )
                         )
-                        WHERE restore_day IS NOT NULL
+                        WHERE reset_day IS NOT NULL
                     ),
                     -1e9
-                )
-          )
-        GROUP BY i.candidate_id
+                ) AS reset_day
+            FROM candidates c
+            WHERE c.status = 'recommended'
+              AND EXISTS (
+                  SELECT 1
+                  FROM recommendation_impressions wi
+                  WHERE wi.candidate_id = c.id
+                    AND wi.visible_at IS NOT NULL
+                    AND wi.visible_at >= ?
+                    AND julianday(wi.visible_at) >= julianday(?)
+              )
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM recommendation_events e
+                  WHERE e.candidate_id = c.id
+                    AND e.event_type IN ('save', 'reject', 'librarr_import', 'read')
+                    AND julianday(e.occurred_at) > COALESCE(
+                        (
+                            SELECT MAX(restore_day)
+                            FROM (
+                                SELECT julianday(r.occurred_at) AS restore_day
+                                FROM recommendation_events r
+                                WHERE r.candidate_id = c.id
+                                  AND r.event_type = 'restore'
+                                UNION ALL
+                                SELECT julianday(rf.created_at) AS restore_day
+                                FROM feedback rf
+                                WHERE rf.candidate_id = c.id
+                                  AND rf.action = 'restore'
+                                  AND rf.undone_at IS NULL
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM recommendation_events rfe
+                                      WHERE rfe.event_key = 'feedback:' || rf.id
+                                  )
+                            )
+                            WHERE restore_day IS NOT NULL
+                        ),
+                        -1e9
+                    )
+              )
+        )
+        SELECT ac.candidate_id, COUNT(DISTINCT substr(i.visible_at, 1, 10)) AS visible_days
+        FROM active_candidates ac
+        JOIN recommendation_impressions i ON i.candidate_id = ac.candidate_id
+        WHERE i.visible_at IS NOT NULL
+          AND i.visible_at >= ?
+          AND julianday(i.visible_at) >= julianday(?)
+          AND julianday(i.visible_at) > ac.reset_day
+        GROUP BY ac.candidate_id
         """
+    params = (visible_floor, cutoff, visible_floor, cutoff)
     if connection is None:
         with connect() as con:
-            rows = con.execute(query, (cutoff,)).fetchall()
+            rows = con.execute(query, params).fetchall()
     else:
-        rows = connection.execute(query, (cutoff,)).fetchall()
+        rows = connection.execute(query, params).fetchall()
     return {int(row["candidate_id"]): int(row["visible_days"]) for row in rows}
 
 

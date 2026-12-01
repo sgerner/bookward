@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 from pathlib import Path
 
@@ -395,6 +395,67 @@ def test_rating_edits_synchronize_attributed_outcomes_telemetry_and_evidence(dat
     ]
 
 
+def test_unrated_csv_reimports_preserve_inline_ratings_and_attributed_outcomes(database):
+    from afterword_engine.ingestion import import_csv, import_goodreads_csv
+
+    headers = authenticated_headers()
+    recs, _run_id = tracked_recommendations(limit=5)
+    assert recs
+    exposed_candidate = recs[0]
+    candidate_id = int(exposed_candidate["id"])
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2025-01-01T00:00:00+00:00' "
+            "WHERE candidate_id=?",
+            (candidate_id,),
+        )
+
+    client = TestClient(app, headers=headers)
+    mark_resp = client.post(f"/api/recommendations/{candidate_id}/read", json={})
+    assert mark_resp.status_code == 200
+    read_id = int(
+        row(
+            "SELECT id FROM reads WHERE title=? AND author=?",
+            (exposed_candidate["title"], exposed_candidate["author"]),
+        )["id"]
+    )
+
+    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 5}).status_code == 200
+    assert row("SELECT label_kind FROM recommendation_outcomes WHERE read_id=?", (read_id,))[
+        "label_kind"
+    ] == "rating_positive"
+
+    gr_csv = (
+        "Title,Author,Additional Authors,My Rating,Date Read,Exclusive Shelf\n"
+        f'"{exposed_candidate["title"]}","{exposed_candidate["author"]}",Coauthor Credit,0,2025/06/15,read\n'
+    ).encode("utf-8")
+    assert import_goodreads_csv(gr_csv) == 1
+
+    sg_csv = (
+        "Title,Authors,Read Status,Last Date Read,Star Rating\n"
+        f'"{exposed_candidate["title"]} (Unabridged)","{exposed_candidate["author"]}",read,2025/06/15,\n'
+    ).encode("utf-8")
+    assert import_csv(sg_csv) == {"imported": 1, "source": "storygraph_csv"}
+
+    preserved_read = row(
+        "SELECT id, rating, additional_authors, read_at FROM reads WHERE id=?",
+        (read_id,),
+    )
+    assert preserved_read == {
+        "id": read_id,
+        "rating": 5.0,
+        "additional_authors": "Coauthor Credit",
+        "read_at": "2025/06/15",
+    }
+    assert row("SELECT COUNT(*) count FROM reads")["count"] == 1
+
+    outcome = row("SELECT * FROM recommendation_outcomes WHERE read_id=?", (read_id,))
+    assert outcome["label_kind"] == "rating_positive"
+    assert outcome["label"] == pytest.approx(1.0)
+    assert outcome["confidence"] == pytest.approx(1.0)
+
+
 def test_rerating_succeeds_when_existing_read_event_has_run_id_without_live_impression(database):
     headers = authenticated_headers()
     recs, run_id = tracked_recommendations(limit=5)
@@ -488,7 +549,7 @@ def test_rapid_rating_edits_coalesce_and_running_score_queues_single_followup(da
 
 def test_rating_edits_preserve_cached_metadata_and_embeddings_without_lookup_jobs(database):
     headers = authenticated_headers()
-    checked_at = datetime.now(timezone.utc).isoformat()
+    checked_at = datetime.now(UTC).isoformat()
     client = TestClient(app, headers=headers)
     with transaction() as con:
         con.execute("DELETE FROM jobs")
@@ -577,3 +638,368 @@ def test_rating_edits_preserve_cached_metadata_and_embeddings_without_lookup_job
         "SELECT kind FROM jobs WHERE kind IN ('read_metadata','read_work_identities')"
     )
     assert lookup_jobs == []
+
+
+def test_inline_rating_edits_survive_unrated_goodreads_rss_and_csv_syncs(
+    database, monkeypatch
+):
+    import afterword_engine.ingestion as ingestion_module
+    from afterword_engine.ingestion import import_goodreads_rss
+
+    headers = authenticated_headers()
+    recs, _run_id = tracked_recommendations(limit=5)
+    assert recs
+    exposed = recs[0]
+    candidate_id = int(exposed["id"])
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2026-01-01T00:00:00+00:00' "
+            "WHERE candidate_id=?",
+            (candidate_id,),
+        )
+
+    client = TestClient(app, headers=headers)
+    mark_resp = client.post(f"/api/recommendations/{candidate_id}/read", json={})
+    assert mark_resp.status_code == 200
+    read_id = int(mark_resp.json()["read_id"])
+
+    rate_resp = client.put(f"/api/reading-history/{read_id}", json={"rating": 4})
+    assert rate_resp.status_code == 200
+
+    rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>{exposed["title"]}</title>
+        <author_name>{exposed["author"]}</author_name>
+        <user_rating>0</user_rating>
+        <user_read_at>2026/02/01</user_read_at>
+      </item>
+    </channel></rss>""".encode("utf-8")
+
+    async def fake_fetch_bytes(*_args, **_kwargs):
+        return rss_xml, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion_module, "fetch_bytes", fake_fetch_bytes)
+    assert (
+        asyncio.run(
+            import_goodreads_rss(
+                "https://www.goodreads.com/review/list_rss/reader?shelf=read"
+            )
+        )
+        == 1
+    )
+
+    csv_payload = (
+        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        f'"{exposed["title"]}","{exposed["author"]}",0,2026/02/01,read\n'
+    ).encode("utf-8")
+    upload_resp = client.post(
+        "/api/import/csv",
+        files={"file": ("goodreads_export.csv", csv_payload, "text/csv")},
+    )
+    assert upload_resp.status_code == 200
+
+    history_resp = client.get("/api/reading-history")
+    assert history_resp.status_code == 200
+    stored_item = next(item for item in history_resp.json() if item["id"] == read_id)
+    assert stored_item["rating"] == 4
+    assert row("SELECT rating FROM reads WHERE id=?", (read_id,))["rating"] == pytest.approx(4.0)
+
+    outcome = row("SELECT * FROM recommendation_outcomes WHERE read_id=?", (read_id,))
+    assert outcome["label_kind"] == "rating_positive"
+    assert outcome["label"] == pytest.approx(1.0)
+    assert outcome["confidence"] == pytest.approx(1.0)
+    assert row(
+        "SELECT value FROM recommendation_events WHERE id=?",
+        (outcome["event_id"],),
+    )["value"] == pytest.approx(4.0)
+
+
+def test_migration_34_repairs_stored_zero_ratings_updates_outcomes_preserves_metadata_and_is_idempotent(
+    tmp_path: Path, monkeypatch
+):
+    import hashlib
+    import sqlite3
+    import zlib
+    from afterword_engine.database import MIGRATIONS, _execute_migration_script, connect
+    from afterword_engine.decision_evidence import (
+        EVIDENCE_SCHEMA_VERSION,
+        POLICY,
+        POLICY_VERSION,
+        archive_recommendation_event,
+        archive_recommendation_outcome,
+        load_decision_evidence,
+    )
+
+    affected_db = tmp_path / "upgrade_v33_zero_ratings.db"
+    monkeypatch.setattr(settings, "db", str(affected_db))
+
+    run_id = "run-v33-0001"
+    checked_at = "2026-08-01T12:00:00+00:00"
+
+    raw_con = sqlite3.connect(affected_db)
+    try:
+        raw_con.execute(
+            "CREATE TABLE schema_migrations ("
+            "version INTEGER PRIMARY KEY, "
+            "applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        for version, script in MIGRATIONS:
+            if version >= 34:
+                break
+            _execute_migration_script(raw_con, script)
+            raw_con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
+
+        raw_con.row_factory = sqlite3.Row
+        source_id = raw_con.execute(
+            "INSERT INTO sources(name, url, kind, enabled) "
+            "VALUES('Feed', 'https://example.com/rss', 'rss', 1) RETURNING id"
+        ).fetchone()[0]
+        candidate_id = raw_con.execute(
+            "INSERT INTO candidates(source_id, title, author, status, score, normalized_key) "
+            "VALUES(?, 'Piranesi', 'Susanna Clarke', 'read', 84.0, 'piranesi susanna clarke') "
+            "RETURNING id",
+            (source_id,),
+        ).fetchone()[0]
+        raw_con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', metadata_confidence=1.0 "
+            "WHERE candidate_id=?",
+            (candidate_id,),
+        )
+        raw_con.execute(
+            "INSERT INTO recommendation_runs("
+            "id, policy, policy_version, session_id, candidate_count, metadata, created_at"
+            ") VALUES(?, ?, ?, '', 1, '{}', '2026-07-01T10:00:00+00:00')",
+            (run_id, POLICY, POLICY_VERSION),
+        )
+        empty_payload = json.dumps(
+            {
+                "schema_version": EVIDENCE_SCHEMA_VERSION,
+                "stage_inputs": {"impression_fatigue": {}, "llm_rerank": {}},
+            }
+        ).encode("utf-8")
+        compressed_payload = zlib.compress(empty_payload)
+        raw_con.execute(
+            "INSERT INTO recommendation_run_evidence("
+            "run_id, schema_version, capture_status, captured_at, payload_encoding, "
+            "payload, payload_sha256, payload_bytes, vector_count"
+            ") VALUES(?, ?, 'complete', '2026-07-01T10:00:00+00:00', 'zlib-json', ?, ?, ?, 0)",
+            (
+                run_id,
+                EVIDENCE_SCHEMA_VERSION,
+                compressed_payload,
+                hashlib.sha256(empty_payload).hexdigest(),
+                len(empty_payload),
+            ),
+        )
+        impression_id = raw_con.execute(
+            "INSERT INTO recommendation_impressions("
+            "run_id, candidate_id, rank, score, propensity, presented_at"
+            ") VALUES(?, ?, 1, 84.0, 1.0, '2026-07-01T10:00:00+00:00') RETURNING id",
+            (run_id, candidate_id),
+        ).fetchone()[0]
+        impression_row = dict(
+            raw_con.execute(
+                "SELECT id, run_id, rank, score, propensity, presented_at, visible_at "
+                "FROM recommendation_impressions WHERE id=?",
+                (impression_id,),
+            ).fetchone()
+        )
+
+        # Row 1: Exposed read stored with buggy 0.0 rating, negative outcome, and cached metadata
+        read_1_id = raw_con.execute(
+            "INSERT INTO reads("
+            "title, author, rating, read_at, isbn, source, openlibrary_work_id, "
+            "openlibrary_lookup_attempted_at"
+            ") VALUES('Piranesi', 'Susanna Clarke', 0.0, '2026/07/10', '9781635575637', "
+            "'goodreads_rss', '/works/OL20899838W', ?) RETURNING id",
+            (checked_at,),
+        ).fetchone()[0]
+        read_1_pre = dict(raw_con.execute("SELECT * FROM reads WHERE id=?", (read_1_id,)).fetchone())
+        expected_identity_hash = read_metadata_identity_hash(read_1_pre)
+        raw_con.execute(
+            "INSERT INTO read_metadata("
+            "read_id, verified_work_id, identity_provider, identity_provider_id, "
+            "identity_hash, description, genres, metadata_checked_at"
+            ") VALUES(?, '/works/OL20899838W', 'openlibrary', '/works/OL20899838W', ?, "
+            "'A house of infinite halls.', '[\"Fantasy\"]', ?)",
+            (read_1_id, expected_identity_hash, checked_at),
+        )
+        raw_con.execute(
+            "INSERT INTO metadata_field_provenance("
+            "entity_type, entity_id, field, provider, provider_id, confidence, source_payload, verified_at"
+            ") VALUES('read', ?, 'description', 'openlibrary', '/works/OL20899838W', 0.95, '{}', ?)",
+            (read_1_id, checked_at),
+        )
+
+        event_key = f"read:{read_1_id:08d}"
+        event_id = raw_con.execute(
+            "INSERT INTO recommendation_events("
+            "event_key, run_id, candidate_id, event_type, value, source, occurred_at, metadata"
+            ") VALUES(?, ?, ?, 'read', 0.0, 'read_import', '2026/07/10', "
+            "'{\"read_source\":\"goodreads_rss\",\"time_precision\":\"day\"}') RETURNING id",
+            (event_key, run_id, candidate_id),
+        ).fetchone()[0]
+        raw_con.execute(
+            "INSERT INTO recommendation_outcomes("
+            "impression_id, event_id, read_id, label, label_kind, confidence, attributed_at"
+            ") VALUES(?, ?, ?, 0.0, 'rating_negative', 1.0, '2026-07-10T12:00:00+00:00')",
+            (impression_id, event_id, read_1_id),
+        )
+        rev_1 = archive_recommendation_event(
+            raw_con,
+            event_key=event_key,
+            run_id=run_id,
+            candidate_id=candidate_id,
+            event_type="read",
+            value=0.0,
+            source="read_import",
+            occurred_at="2026/07/10",
+        )
+        assert rev_1 == 1
+        assert archive_recommendation_outcome(
+            raw_con,
+            event_key=event_key,
+            event_revision=rev_1,
+            candidate_id=candidate_id,
+            impression=impression_row,
+            label=0.0,
+            label_kind="rating_negative",
+            confidence=1.0,
+            attributed_at="2026-07-10T12:00:00+00:00",
+        )
+
+        # Row 2: Unexposed read stored with 0.0 rating
+        read_2_id = raw_con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('Unexposed RSS Book', 'Other Author', 0.0, '2026/07/11', 'goodreads_rss') "
+            "RETURNING id"
+        ).fetchone()[0]
+
+        # Row 3 & Row 4: Quarter-star StoryGraph rating (0.25) and positive rating (4.5) must stay intact
+        read_3_id = raw_con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('Quarter Star StoryGraph', 'SG Author', 0.25, '2026/07/12', 'storygraph_csv') "
+            "RETURNING id"
+        ).fetchone()[0]
+        read_4_id = raw_con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('Loved StoryGraph', 'SG Author', 4.5, '2026/07/13', 'storygraph_csv') "
+            "RETURNING id"
+        ).fetchone()[0]
+        raw_con.commit()
+    finally:
+        raw_con.close()
+
+    initialize(seed_demo=False)
+
+    assert row("SELECT COUNT(*) AS count FROM schema_migrations")["count"] == len(MIGRATIONS)
+    assert row("SELECT 1 FROM schema_migrations WHERE version=34") is not None
+
+    assert row("SELECT rating FROM reads WHERE id=?", (read_1_id,))["rating"] is None
+    assert row("SELECT rating FROM reads WHERE id=?", (read_2_id,))["rating"] is None
+    assert row("SELECT rating FROM reads WHERE id=?", (read_3_id,))["rating"] == pytest.approx(0.25)
+    assert row("SELECT rating FROM reads WHERE id=?", (read_4_id,))["rating"] == pytest.approx(4.5)
+
+    # Cached read_metadata and provenance survive rating repair untouched
+    read_1_post = row("SELECT * FROM reads WHERE id=?", (read_1_id,))
+    assert read_1_post["openlibrary_work_id"] == "/works/OL20899838W"
+    assert read_metadata_identity_hash(read_1_post) == expected_identity_hash
+    assert row("SELECT description FROM read_metadata WHERE read_id=?", (read_1_id,)) == {
+        "description": "A house of infinite halls."
+    }
+    assert (
+        row(
+            "SELECT COUNT(*) AS count FROM metadata_field_provenance "
+            "WHERE entity_type='read' AND entity_id=?",
+            (read_1_id,),
+        )["count"]
+        == 1
+    )
+
+    # Telemetry event and mutable outcome are repaired to completed_unrated
+    assert row("SELECT value FROM recommendation_events WHERE id=?", (event_id,))["value"] is None
+    repaired_outcome = row("SELECT * FROM recommendation_outcomes WHERE read_id=?", (read_1_id,))
+    assert repaired_outcome["label_kind"] == "completed_unrated"
+    assert repaired_outcome["label"] == pytest.approx(0.75)
+    assert repaired_outcome["confidence"] == pytest.approx(0.4)
+
+    # Append-only evidence tables kept rev 1 and appended rev 2
+    evidence_events = rows(
+        "SELECT revision, value FROM recommendation_evidence_events "
+        "WHERE event_key=? ORDER BY revision",
+        (event_key,),
+    )
+    assert evidence_events == [
+        {"revision": 1, "value": 0.0},
+        {"revision": 2, "value": None},
+    ]
+    evidence_outcomes = rows(
+        "SELECT event_revision, label_kind, label, confidence "
+        "FROM recommendation_evidence_outcomes WHERE event_key=? ORDER BY event_revision",
+        (event_key,),
+    )
+    assert evidence_outcomes == [
+        {
+            "event_revision": 1,
+            "label_kind": "rating_negative",
+            "label": pytest.approx(0.0),
+            "confidence": pytest.approx(1.0),
+        },
+        {
+            "event_revision": 2,
+            "label_kind": "completed_unrated",
+            "label": pytest.approx(0.75),
+            "confidence": pytest.approx(0.4),
+        },
+    ]
+    with connect() as con:
+        replayed = load_decision_evidence(con, run_id)["outcomes"]
+    assert len(replayed) == 1
+    assert replayed[0]["event_revision"] == 2
+    assert replayed[0]["label_kind"] == "completed_unrated"
+    assert replayed[0]["label"] == pytest.approx(0.75)
+
+    # Score job queued once; repeated initialize() is idempotent
+    queued_scores = rows("SELECT id, kind, status FROM jobs WHERE kind='score'")
+    assert len(queued_scores) == 1
+    assert queued_scores[0]["status"] == "queued"
+
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+    initialize(seed_demo=False)
+    assert rows("SELECT id FROM jobs WHERE kind='score'") == []
+    assert (
+        row(
+            "SELECT COUNT(*) AS count FROM recommendation_evidence_outcomes WHERE event_key=?",
+            (event_key,),
+        )["count"]
+        == 2
+    )
+
+    # Clean v33 database without stored <= 0 ratings does not queue an unnecessary score job
+    clean_db = tmp_path / "upgrade_v33_clean.db"
+    monkeypatch.setattr(settings, "db", str(clean_db))
+    clean_con = sqlite3.connect(clean_db)
+    try:
+        clean_con.execute(
+            "CREATE TABLE schema_migrations ("
+            "version INTEGER PRIMARY KEY, "
+            "applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        for version, script in MIGRATIONS:
+            if version >= 34:
+                break
+            _execute_migration_script(clean_con, script)
+            clean_con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
+        clean_con.execute(
+            "INSERT INTO reads(title, author, rating, source) "
+            "VALUES('Clean Book', 'Clean Author', 5.0, 'goodreads_csv')"
+        )
+        clean_con.commit()
+    finally:
+        clean_con.close()
+
+    initialize(seed_demo=False)
+    assert rows("SELECT id FROM jobs WHERE kind='score'") == []

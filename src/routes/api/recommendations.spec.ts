@@ -42,6 +42,7 @@ const PAGE_BOOK_KEYS = [
   "reason",
   "recommendation_run_id",
   "score",
+  "series_label",
   "source_enabled",
   "source_id",
   "source_name",
@@ -119,6 +120,7 @@ describe("recommendations endpoint", () => {
           published_on: "2026-10-01",
           published_kind: "day",
           genres: ["Fantasy"],
+          series_label: null,
           score: 91,
           metadata_confidence: null,
           synopsis: "A description",
@@ -180,6 +182,7 @@ describe("recommendations endpoint", () => {
       published_on: null,
       published_kind: "unknown",
       genres: ["Mystery"],
+      series_label: null,
       score: 77,
       metadata_confidence: 0.52,
       synopsis: "Summary text",
@@ -631,5 +634,59 @@ describe("recommendations endpoint", () => {
           item.recommendation_run_id === "run-cont-terminal",
       ),
     ).toBe(true);
+  });
+
+  it("maps stateless series_label and strips raw series: tags from genres without guessing unnumbered order", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: [
+        {
+          ...recommendation(41),
+          status: "recommended",
+          title: "Caliban's War (The Expanse, #2)",
+          genres: ["Science Fiction", "Space Opera"],
+          series_label: "The Expanse #2",
+        },
+        {
+          ...recommendation(42),
+          status: "recommended",
+          title: "Hell Bent",
+          genres: ["Fantasy", "series:alex_stern", "nyt:combined-print=2023-01-29", "Dark Academia"],
+        },
+        {
+          ...recommendation(43),
+          status: "recommended",
+          title: "Foundation (Foundation, #2)",
+          genres: ["Science Fiction"],
+        },
+      ],
+      headers: new Headers({
+        "x-bookward-has-more": "false",
+        "x-bookward-recommendation-run": "run-series",
+      }),
+    });
+
+    const response = await GET({
+      url: new URL("http://bookward.test/api/recommendations?status=recommended&limit=8"),
+    } as never);
+    const payload = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(payload.items).toEqual([
+      expect.objectContaining({
+        id: 41,
+        series_label: "The Expanse #2",
+        genres: ["Science Fiction", "Space Opera"],
+      }),
+      expect.objectContaining({
+        id: 42,
+        series_label: "Alex Stern",
+        genres: ["Fantasy", "Dark Academia"],
+      }),
+      expect.objectContaining({
+        id: 43,
+        series_label: "Foundation #2",
+        genres: ["Science Fiction"],
+      }),
+    ]);
   });
 });

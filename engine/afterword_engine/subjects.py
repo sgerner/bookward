@@ -3,22 +3,96 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import html
 import json
 import re
 import unicodedata
 
 
 _CLASSIFICATION_PREFIX = re.compile(r"^\s*\d{2,3}\.\d{1,3}\s+")
+_SERIES_PREFIX = re.compile(r"^series\s*:\s*", re.IGNORECASE)
+_NYT_PREFIX = re.compile(r"^nyt\s*:", re.IGNORECASE)
 _WHITESPACE = re.compile(r"\s+")
 _HTML_TAG = re.compile(r"<[^>]*>")
-_NOISE_SUBJECTS = {
-    "new york times bestseller",
-    "new york times best seller",
-    "nyt bestseller",
-    "nyt best seller",
-    "open library staff picks",
-    "staff picks",
-}
+_SPACED_SLASH = re.compile(r"\s+/\s+")
+_NUMERIC_RATIO = re.compile(r"^\d+(?:/\d+)+$")
+_DIGIT_SLASH = re.compile(r"\d/\d")
+_UPPER_INITIALISM_SLASH = re.compile(r"^[A-Z0-9]{1,4}(?:/[A-Z0-9]{1,4})+$")
+_SYSTEM_SUBJECT_PREFIXES = (
+    "nyt:",
+    "collection:",
+    "collectionid:",
+    "ia:",
+    "internetarchive:",
+    "openlibrary:",
+    "lcc:",
+    "ddc:",
+    "dewey:",
+    "oclc:",
+    "isbn:",
+    "asin:",
+    "urn:",
+    "http://",
+    "https://",
+)
+
+
+def _iter_raw_subjects(value: object) -> list[str]:
+    if isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except (TypeError, ValueError):
+            values: list[object] = [value]
+        else:
+            values = list(decoded) if isinstance(decoded, (list, tuple)) else [decoded]
+    elif isinstance(value, (list, tuple, set)):
+        values = list(value)
+    else:
+        return []
+
+    cleaned: list[str] = []
+    for raw in values:
+        if isinstance(raw, dict):
+            raw = (
+                raw.get("name")
+                or raw.get("subject")
+                or raw.get("value")
+                or raw.get("@value")
+                or raw.get("term")
+                or raw.get("label")
+                or raw.get("text")
+                or ""
+            )
+        decoded_text = _decode_html_entities(str(raw or ""))
+        subject = unicodedata.normalize("NFKC", decoded_text)
+        subject = _WHITESPACE.sub(" ", _HTML_TAG.sub(" ", subject)).strip(" \t\r\n,;|")
+        if subject:
+            cleaned.append(subject)
+    return cleaned
+
+
+def extract_series_subjects(value: object, limit: int = 4) -> list[str]:
+    """Return cleaned series tag values extracted from raw `series:` subjects."""
+
+    if limit <= 0:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for subject in _iter_raw_subjects(value):
+        if not _SERIES_PREFIX.match(subject):
+            continue
+        series_raw = _SERIES_PREFIX.sub("", subject).strip(" \t\r\n,;|_/-")
+        series_clean = _WHITESPACE.sub(" ", series_raw.replace("_", " ")).strip()
+        if not series_clean or len(series_clean) > 120:
+            continue
+        key = _subject_key(series_clean)
+        if not key or len(key) < 2 or key in seen:
+            continue
+        seen.add(key)
+        found.append(f"series:{series_clean}")
+        if len(found) >= limit:
+            break
+    return found
 
 
 def _subject_key(value: str) -> str:
@@ -28,46 +102,177 @@ def _subject_key(value: str) -> str:
     )
 
 
+_RAW_NOISE_SUBJECTS = (
+    # General category filler
+    "general",
+    # Curated/staff list labels & generic bestseller tags
+    "new york times bestseller",
+    "new york times best seller",
+    "nyt bestseller",
+    "nyt best seller",
+    "bestseller",
+    "best seller",
+    "bestsellers",
+    "best sellers",
+    "open library staff picks",
+    "staff picks",
+    # Internet Archive / Open Library lending, accessibility & system flags
+    "accessible book",
+    "books for people with print disabilities",
+    "books to borrow",
+    "borrowable",
+    "daisy",
+    "in library",
+    "internet archive",
+    "internet archive wishlist",
+    "large print",
+    "large print books",
+    "large type",
+    "large type books",
+    "lending library",
+    "open library",
+    "overdrive",
+    "people with print disabilities",
+    "print disabled",
+    "printdisabled",
+    "protected daisy",
+    "readable",
+    "readable book",
+    # New York Times bestseller chart names
+    "Advice, How-To & Miscellaneous",
+    "Advice How-To and Miscellaneous",
+    "Audio Fiction",
+    "Audio Non-Fiction",
+    "Audio Nonfiction",
+    "Children's Middle Grade E-Book",
+    "Children's Middle Grade Hardcover",
+    "Children's Middle Grade Paperback",
+    "Childrens Middle Grade E-Book",
+    "Childrens Middle Grade Hardcover",
+    "Childrens Middle Grade Paperback",
+    "Combined Print & E-Book Fiction",
+    "Combined Print & E-Book Nonfiction",
+    "Combined Print and E-Book Fiction",
+    "Combined Print and E-Book Nonfiction",
+    "E-Book Fiction",
+    "E-Book Non-Fiction",
+    "E-Book Nonfiction",
+    "Hardcover Advice",
+    "Hardcover Advice & Misc.",
+    "Hardcover Business Books",
+    "Hardcover Fiction",
+    "Hardcover Graphic Books",
+    "Hardcover Non-Fiction",
+    "Hardcover Nonfiction",
+    "Hardcover Political Books",
+    "Mass Market Monthly",
+    "Mass Market Paperback",
+    "Paperback Advice",
+    "Paperback Advice & Misc.",
+    "Paperback Business Books",
+    "Paperback Graphic Books",
+    "Paperback Non-Fiction",
+    "Paperback Nonfiction",
+    "Paperback Trade Fiction",
+    "Trade Fiction Paperback",
+    "Young Adult E-Book",
+    "Young Adult Hardcover",
+    "Young Adult Paperback",
+    "Young Adult Paperback Monthly",
+)
+NOISE_SUBJECTS: frozenset[str] = frozenset(
+    _subject_key(label) for label in _RAW_NOISE_SUBJECTS
+)
+_NOISE_SUBJECTS = NOISE_SUBJECTS
+
+
+def _decode_html_entities(value: str) -> str:
+    text = value
+    for _ in range(2):
+        if "&" not in text:
+            break
+        decoded = html.unescape(text)
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
+def _is_system_subject(value: str) -> bool:
+    lowered = value.casefold()
+    return bool(
+        lowered.startswith(_SYSTEM_SUBJECT_PREFIXES)
+        or _NYT_PREFIX.match(value)
+        or _SERIES_PREFIX.match(value)
+    )
+
+
+def _normalize_bisac_segment_case(segment: str) -> str:
+    letters = [char for char in segment if char.isalpha()]
+    if len(letters) > 4 and all(char.isupper() for char in letters):
+        return segment[:1].upper() + segment[1:].lower()
+    return segment
+
+
+def _split_unspaced_slashes(segment: str) -> list[str]:
+    if "/" not in segment:
+        return [segment]
+    stripped = segment.strip()
+    if (
+        _NUMERIC_RATIO.fullmatch(stripped)
+        or _DIGIT_SLASH.search(stripped)
+        or _UPPER_INITIALISM_SLASH.fullmatch(stripped)
+    ):
+        return [segment]
+    parts = [part.strip(" \t\r\n,;|") for part in stripped.split("/")]
+    non_empty = [part for part in parts if part]
+    if len(non_empty) <= 1 or any(len(part) < 2 for part in non_empty):
+        return [segment]
+    return non_empty
+
+
+def _split_subject_segments(subject: str) -> list[str]:
+    if "/" not in subject:
+        return [subject]
+    coarse_parts = (
+        [part.strip(" \t\r\n,;|") for part in _SPACED_SLASH.split(subject)]
+        if _SPACED_SLASH.search(subject)
+        else [subject]
+    )
+    segments: list[str] = []
+    for coarse in coarse_parts:
+        if not coarse:
+            continue
+        segments.extend(_split_unspaced_slashes(coarse))
+    if len(segments) > 1:
+        return [_normalize_bisac_segment_case(seg) for seg in segments if seg]
+    return segments
+
+
 def normalize_subjects(value: object, limit: int = 8) -> list[str]:
     """Return concise topical labels, dropping catalog codes and list metadata."""
 
     if limit <= 0:
         return []
 
-    if isinstance(value, str):
-        try:
-            decoded = json.loads(value)
-        except (TypeError, ValueError):
-            values = [value]
-        else:
-            values = decoded if isinstance(decoded, (list, tuple)) else [decoded]
-    elif isinstance(value, (list, tuple)):
-        values = list(value)
-    else:
-        return []
-
     subjects: list[str] = []
     seen: set[str] = set()
-    for raw in values:
-        if isinstance(raw, dict):
-            raw = raw.get("name") or raw.get("subject") or raw.get("value") or raw.get("text") or ""
-        subject = unicodedata.normalize("NFKC", str(raw or ""))
-        subject = _WHITESPACE.sub(" ", _HTML_TAG.sub(" ", subject)).strip(" \t\r\n,;|")
-        subject = subject[:160].strip()
-        if not subject or subject.casefold().startswith("nyt:"):
+    for cleaned in _iter_raw_subjects(value):
+        if _is_system_subject(cleaned):
             continue
-        subject = _CLASSIFICATION_PREFIX.sub("", subject).strip()
-        if not subject or len(subject) > 80:
-            continue
-        key = _subject_key(subject)
-        if not key or key in _NOISE_SUBJECTS or key in seen:
-            continue
-        if len(key) < 2 or all(token.isdigit() for token in key.split()):
-            continue
-        seen.add(key)
-        subjects.append(subject)
-        if len(subjects) >= max(0, limit):
-            break
+        for segment in _split_subject_segments(cleaned):
+            subject = _CLASSIFICATION_PREFIX.sub("", segment[:160].strip()).strip(" \t\r\n,;|")
+            if not subject or len(subject) > 80 or _is_system_subject(subject):
+                continue
+            key = _subject_key(subject)
+            if not key or key in _NOISE_SUBJECTS or key in seen:
+                continue
+            if len(key) < 2 or all(token.isdigit() for token in key.split()):
+                continue
+            seen.add(key)
+            subjects.append(subject)
+            if len(subjects) >= max(0, limit):
+                return subjects
     return subjects
 
 
@@ -94,7 +299,13 @@ def resolve_subject_label(
 ) -> str:
     """Resolve a display-cased subject label without falling back to lowercase."""
 
-    cleaned = str(raw_subject or "").strip()
+    cleaned = _WHITESPACE.sub(
+        " ",
+        _HTML_TAG.sub(
+            " ",
+            unicodedata.normalize("NFKC", _decode_html_entities(str(raw_subject or ""))),
+        ),
+    ).strip()
     if not cleaned:
         return ""
     key = _subject_key(cleaned)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 import hashlib
 import json
 import logging
@@ -65,7 +65,7 @@ def _parse_datetime(value: object) -> datetime | None:
                 return None
     else:
         return None
-    return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).astimezone(timezone.utc)
+    return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
 
 
 def _safe_int(value: object, default: int = 0) -> int:
@@ -323,7 +323,7 @@ def _build_rerank_prompt_data(
         entry = {"title": title, "author": author, "rating": rating}
         if rating >= 4.0 and len(liked) < cap_items:
             liked.append(entry)
-        elif rating <= 2.0 and len(disliked) < disliked_cap:
+        elif 0.0 < rating <= 2.0 and len(disliked) < disliked_cap:
             disliked.append(entry)
 
     active_decisions = _resolve_active_discovery_decisions(interaction_events)
@@ -348,7 +348,7 @@ def _build_rerank_prompt_data(
                 read_entry = {"title": title, "author": author, "rating": rating}
                 if rating >= 4.0 and len(liked) < cap_items:
                     liked.append(read_entry)
-                elif rating <= 2.0 and len(disliked) < disliked_cap:
+                elif 0.0 < rating <= 2.0 and len(disliked) < disliked_cap:
                     disliked.append(read_entry)
             continue
 

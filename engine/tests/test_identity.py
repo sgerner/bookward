@@ -1287,3 +1287,209 @@ def test_article_led_subtitle_sequels_do_not_match_each_other(database):
         gunslinger_cid: "rejected",
         drawing_cid: "recommended",
     }
+
+
+def test_series_volume_two_plus_guards_preserve_sequels_across_identity_and_serving(database):
+    from afterword_engine.identity import derive_series_label
+
+    # Series-named Volume 2+ titles remain distinct from Volume 1 / bare series title
+    # across parenthetical, audio, colon-book-of, and bare volume notations.
+    assert book_identity("Foundation (Foundation, #1)", "Isaac Asimov") == book_identity(
+        "Foundation", "Isaac Asimov"
+    )
+    assert book_identity("Foundation (Foundation, #2)", "Isaac Asimov") != book_identity(
+        "Foundation", "Isaac Asimov"
+    )
+    assert book_identity("Heartstopper (Heartstopper, Book Two)", "Alice Oseman") != book_identity(
+        "Heartstopper", "Alice Oseman"
+    )
+    assert book_identity("Heartstopper (Vol. 2)", "Alice Oseman") == book_identity(
+        "Heartstopper (Heartstopper, #2)", "Alice Oseman"
+    )
+    assert book_identity(
+        "The Expanse: The Expanse, Book 2 (Unabridged)", "James S. A. Corey"
+    ) != book_identity("The Expanse", "James S. A. Corey")
+    assert book_identity(
+        "The Expanse: Books, Book 2 (Unabridged)", "James S. A. Corey"
+    ) != book_identity("The Expanse: Books, Book 1 (Unabridged)", "James S. A. Corey")
+    assert book_identity("Dune: Book II of the Dune Series", "Frank Herbert") != book_identity(
+        "Dune", "Frank Herbert"
+    )
+
+    # Distinct standalone sequel titles still match their bare title.
+    assert book_identity("Caliban's War (The Expanse, #2)", "James S. A. Corey") == book_identity(
+        "Caliban's War", "James S. A. Corey"
+    )
+
+    # ReadIdentityIndex returns False for unread Volume 2+ when only Volume 1 is read.
+    vol1_reads = ReadIdentityIndex.from_reads(
+        [
+            {"title": "Foundation (Foundation, #1)", "author": "Isaac Asimov"},
+            {"title": "Heartstopper, Volume 1", "author": "Alice Oseman"},
+            {"title": "The Expanse: Books, Book 1", "author": "James S. A. Corey"},
+        ]
+    )
+    assert vol1_reads.matches({"title": "Foundation", "author": "Isaac Asimov"})
+    assert not vol1_reads.matches({"title": "Foundation (Foundation, #2)", "author": "Isaac Asimov"})
+    assert not vol1_reads.matches(
+        {"title": "Heartstopper (Heartstopper, #2)", "author": "Alice Oseman"}
+    )
+    assert not vol1_reads.matches({"title": "Heartstopper (Vol. 2)", "author": "Alice Oseman"})
+    assert not vol1_reads.matches(
+        {"title": "The Expanse: Books, Book 2 (Unabridged)", "author": "James S. A. Corey"}
+    )
+
+    # Stateless series_label extraction formats series & volume without guessing unnumbered order.
+    assert derive_series_label("Caliban's War (The Expanse, #2)") == "The Expanse #2"
+    assert derive_series_label("Heartstopper (Vol. 2)") == "Vol. 2"
+    assert derive_series_label("Heartstopper (Vol. 2)", ["series:heartstopper"]) == "Heartstopper #2"
+    assert derive_series_label("Hell Bent", ["Fantasy", "series:alex_stern"]) == "Alex Stern"
+    assert derive_series_label("Standalone Book", ["Literary Fiction"]) is None
+
+    # Serving layer keeps unread Volume 2+ visible in Discover while hiding read Volume 1.
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,5,'goodreads_csv')",
+            ("Heartstopper, Volume 1", "Alice Oseman"),
+        )
+
+    vol1_cid = add_candidate("Heartstopper (Heartstopper, #1)", "Alice Oseman", score=97)
+    vol2_cid = add_candidate("Heartstopper (Heartstopper, #2)", "Alice Oseman", score=95)
+    vol3_cid = add_candidate("Heartstopper: Heartstopper, Book 3 (Unabridged)", "Alice Oseman", score=93)
+    with transaction() as con:
+        con.executemany(
+            "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+            [(vol1_cid,), (vol2_cid,), (vol3_cid,)],
+        )
+
+    served = recommendation_list(status="recommended", limit=None)
+    assert [item["id"] for item in served] == [vol2_cid, vol3_cid]
+    assert [item["series_label"] for item in served] == ["Heartstopper #2", "Heartstopper #3"]
+
+
+def test_asymmetric_identity_lookup_rejects_sequel_prefix_collisions_and_keeps_bare_matches():
+    from afterword_engine.identity import (
+        AsymmetricIdentityLookup,
+        book_rows_match_asymmetrically,
+    )
+
+    gunslinger = {
+        "id": 1,
+        "title": "The Dark Tower: The Gunslinger",
+        "author": "Stephen King",
+    }
+    drawing = {
+        "id": 2,
+        "title": "The Dark Tower: The Drawing of the Three",
+        "author": "Stephen King",
+    }
+    bare = {
+        "id": 3,
+        "title": "The Dark Tower",
+        "author": "Stephen King",
+    }
+    coauthored = {
+        "id": 4,
+        "title": "This Is How You Lose the Time War",
+        "author": "Amal El-Mohtar",
+        "additional_authors": "Max Gladstone",
+    }
+    apple_cand = {
+        "id": 5,
+        "title": "Localized Apple Title",
+        "author": "Catalog Byline",
+        "quality_provider": "apple_books",
+        "quality_work_id": "",
+        "quality_provider_id": "1440858654",
+    }
+
+    assert not book_rows_match_asymmetrically(gunslinger, drawing)
+    assert not book_rows_match_asymmetrically(drawing, gunslinger)
+    assert book_rows_match_asymmetrically(bare, gunslinger)
+    assert book_rows_match_asymmetrically(gunslinger, bare)
+
+    lookup = AsymmetricIdentityLookup.from_rows([gunslinger, coauthored, apple_cand])
+    assert lookup.matches(bare)
+    assert not lookup.matches(drawing)
+    assert [row["id"] for row in lookup.matching_rows(bare)] == [1]
+    assert lookup.matching_rows(drawing) == []
+    assert [
+        row["id"]
+        for row in lookup.matching_rows(
+            {"title": "This Is How You Lose the Time War", "author": "Max Gladstone"}
+        )
+    ] == [4]
+    assert [
+        row["id"]
+        for row in lookup.matching_rows(
+            {
+                "title": "Different Read Title",
+                "author": "Different Read Author",
+                "quality_provider": "apple_books",
+                "quality_work_id": "",
+                "quality_provider_id": "1440858654",
+            }
+        )
+    ] == [5]
+
+
+def test_score_all_shelf_boost_and_currently_reading_do_not_collide_across_series_sequels(
+    database,
+):
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM goodreads_shelf_items")
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,5,'goodreads_csv')",
+            ("Anchor Novel", "Anchor Author"),
+        )
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author) VALUES(?,?,?,?)",
+            [
+                ("to-read", "goodreads_rss", "The Dark Tower: The Gunslinger", "Stephen King"),
+                (
+                    "currently-reading",
+                    "goodreads_rss",
+                    "The Broken Earth: The Stone Sky",
+                    "N. K. Jemisin",
+                ),
+            ],
+        )
+
+    drawing_cid = add_candidate(
+        "The Dark Tower: The Drawing of the Three",
+        "Stephen King",
+        status="new",
+    )
+    obelisk_cid = add_candidate(
+        "The Broken Earth: The Obelisk Gate",
+        "N. K. Jemisin",
+        status="new",
+    )
+    with transaction() as con:
+        con.executemany(
+            "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+            [(drawing_cid,), (obelisk_cid,)],
+        )
+
+    class FakeEmbedder:
+        name, model = "test", "shelf-sequel-isolation"
+
+        async def embed(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    assert asyncio.run(score_all(embedder=FakeEmbedder())) == 2
+    with transaction() as con:
+        rows_by_id = {
+            row["id"]: dict(row)
+            for row in con.execute(
+                "SELECT id, status, explanation FROM candidates WHERE id IN (?,?)",
+                (drawing_cid, obelisk_cid),
+            ).fetchall()
+        }
+    assert rows_by_id[drawing_cid]["status"] == "recommended"
+    assert "On your Goodreads to-read shelf" not in rows_by_id[drawing_cid]["explanation"]
+    assert rows_by_id[obelisk_cid]["status"] == "recommended"

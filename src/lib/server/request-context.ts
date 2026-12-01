@@ -1,8 +1,98 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
-export type RequestContext = { sessionToken?: string; clientIp?: string };
+export type RequestContext = { sessionToken?: string; clientIp?: string; clientLabel?: string };
 const requestContext = new AsyncLocalStorage<RequestContext>();
 const formDataByRequest = new WeakMap<Request, Promise<FormData>>();
+
+export const DEFAULT_CLIENT_LABEL = 'Web browser';
+
+const EREADER_PATTERNS: ReadonlyArray< readonly [RegExp, string] > = [
+	[/\bKobo\b/i, 'Kobo e-reader'],
+	[/\b(?:Kindle|Silk|KF[A-Z]{2,})\b/i, 'Kindle'],
+	[/\bPocketBook\b/i, 'PocketBook e-reader'],
+	[/\bTolino\b/i, 'Tolino e-reader'],
+	[/\b(?:BOOX|Onyx)\b/i, 'Boox e-reader'],
+	[/\b(?:Ebook|eReader)\b/i, 'e-Reader']
+];
+
+const BROWSER_PATTERNS: ReadonlyArray< readonly [RegExp, string] > = [
+	[/\b(?:Edg|EdgiOS|EdgA|Edge)\//i, 'Edge'],
+	[/\b(?:OPR|Opera)\//i, 'Opera'],
+	[/\bVivaldi\//i, 'Vivaldi'],
+	[/\bSamsungBrowser\//i, 'Samsung Internet'],
+	[/\b(?:Firefox|FxiOS)\//i, 'Firefox'],
+	[/\b(?:CriOS|Chrome|Chromium)\//i, 'Chrome'],
+	[/\bSafari\//i, 'Safari']
+];
+
+const PLATFORM_PATTERNS: ReadonlyArray< readonly [RegExp, string] > = [
+	[/\b(?:iPhone|iPod)\b/i, 'iPhone'],
+	[/\biPad\b/i, 'iPad'],
+	[/\bAndroid\b/i, 'Android'],
+	[/\bCrOS\b/i, 'ChromeOS'],
+	[/\b(?:Macintosh|Mac OS X)\b/i, 'macOS'],
+	[/\bWindows\b/i, 'Windows'],
+	[/\bLinux\b/i, 'Linux']
+];
+
+export const ALLOWED_CLIENT_LABELS: ReadonlySet<string> = new Set([
+	DEFAULT_CLIENT_LABEL,
+	...EREADER_PATTERNS.map(([, label]) => label),
+	...BROWSER_PATTERNS.map(([, browser]) => browser),
+	...PLATFORM_PATTERNS.map(([, platform]) => `Browser on ${platform}`),
+	...BROWSER_PATTERNS.flatMap(([, browser]) =>
+		PLATFORM_PATTERNS.map(([, platform]) => `${browser} on ${platform}`)
+	)
+]);
+
+const CANONICAL_CLIENT_LABELS = new Map<string, string>(
+	[...ALLOWED_CLIENT_LABELS].map((label) => [label, label])
+);
+
+export function normalizeClientLabel(value: string | null | undefined): string {
+	if (!value) return DEFAULT_CLIENT_LABEL;
+	return CANONICAL_CLIENT_LABELS.get(value.trim()) ?? DEFAULT_CLIENT_LABEL;
+}
+
+export function parseClientLabel(userAgent: string | null | undefined): string {
+	if (!userAgent) return DEFAULT_CLIENT_LABEL;
+	const direct = CANONICAL_CLIENT_LABELS.get(userAgent.trim());
+	if (direct) return direct;
+	const bounded = userAgent.slice(0, 512);
+	for (const [pattern, label] of EREADER_PATTERNS) {
+		if (pattern.test(bounded)) return label;
+	}
+	let browser = '';
+	for (const [pattern, candidate] of BROWSER_PATTERNS) {
+		if (pattern.test(bounded)) {
+			browser = candidate;
+			break;
+		}
+	}
+	let platform = '';
+	for (const [pattern, candidate] of PLATFORM_PATTERNS) {
+		if (pattern.test(bounded)) {
+			platform = candidate;
+			break;
+		}
+	}
+	if (browser && platform) {
+		return CANONICAL_CLIENT_LABELS.get(`${browser} on ${platform}`) ?? DEFAULT_CLIENT_LABEL;
+	}
+	if (browser) return CANONICAL_CLIENT_LABELS.get(browser) ?? DEFAULT_CLIENT_LABEL;
+	if (platform) {
+		return CANONICAL_CLIENT_LABELS.get(`Browser on ${platform}`) ?? DEFAULT_CLIENT_LABEL;
+	}
+	return DEFAULT_CLIENT_LABEL;
+}
+
+export function resolveClientLabel(event: {
+	request?: { headers?: { get?: (name: string) => string | null } };
+}): string | undefined {
+	if (typeof event.request?.headers?.get !== 'function') return undefined;
+	const raw = event.request.headers.get('user-agent');
+	return parseClientLabel(raw);
+}
 
 type SocketPlatform = {
 	req?: {
@@ -64,13 +154,15 @@ export function withRequestContext<T>(context: RequestContext, callback: () => T
 export function withSessionToken<T>(
 	sessionToken: string | undefined,
 	callback: () => T,
-	clientIp?: string
+	clientIp?: string,
+	clientLabel?: string
 ): T {
 	const parent = requestContext.getStore();
 	return requestContext.run(
 		{
 			sessionToken,
-			clientIp: clientIp !== undefined ? clientIp : parent?.clientIp
+			clientIp: clientIp !== undefined ? clientIp : parent?.clientIp,
+			clientLabel: clientLabel !== undefined ? clientLabel : parent?.clientLabel
 		},
 		callback
 	);
@@ -89,6 +181,10 @@ export function setCurrentSessionToken(sessionToken: string | undefined): void {
 
 export function currentClientIp(): string | undefined {
 	return requestContext.getStore()?.clientIp;
+}
+
+export function currentClientLabel(): string | undefined {
+	return requestContext.getStore()?.clientLabel;
 }
 
 export function requestFormData(request: Request): Promise<FormData> {
