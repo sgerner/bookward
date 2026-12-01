@@ -37,10 +37,13 @@ from .covers import (
     wait_for_openlibrary_request_slot,
 )
 from .database import (
+    ProfileDeletedError,
+    database_lock,
     demote_orphaned_recommended_candidates,
     normalize_key,
     persist_metadata_field_provenance,
     private_setting,
+    profile_database_path,
     purge_demo_reads,
     recompute_candidate_sources,
     row,
@@ -5642,9 +5645,14 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
 def _load_stored_preview_candidates(possible_keys: list[str]) -> dict[str, dict]:
     if not possible_keys:
         return {}
+    db_path = profile_database_path()
+    if database_lock(db_path).is_deleted:
+        raise ProfileDeletedError("Profile has been deleted")
     try:
+        if not db_path.exists():
+            return {}
         return _load_stored_scan_candidates(possible_keys)
-    except sqlite3.OperationalError:
+    except (sqlite3.OperationalError, OSError):
         return {}
 
 
