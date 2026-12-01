@@ -144,4 +144,3 @@ def test_subjects_exclude_raw_series_tags_and_extract_series_subjects_separately
     assert "series:" not in text.lower()
     assert "alex_stern" not in text.lower()
     assert "Subjects: Fantasy; Dark Academia" in text
-

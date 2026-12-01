@@ -490,4 +490,3 @@ def test_format_recommendation_item_emits_series_label_and_strips_raw_series_tag
     assert formatted["genres"] == ["Fantasy", "Dark Academia"]
     assert formatted["series_label"] == "Alex Stern"
 
-

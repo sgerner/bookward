@@ -10,6 +10,28 @@ function loginErrorLocation(next: string) {
 	return `/login?${query}`;
 }
 
+function accountStartErrorLocation(intent: 'link' | 'enroll', error: unknown): string {
+	const param = intent === 'enroll' ? 'enroll_error' : 'link_error';
+	if (error instanceof EngineError) {
+		if (error.status === 401) {
+			if (intent === 'link' && error.code !== 'session_required') {
+				return '/account?reauth=1';
+			}
+			return '/login?next=%2Faccount';
+		}
+		if (error.code === 'rate_limited' || error.status === 429) {
+			return `/account?${param}=rate_limited`;
+		}
+		if (intent === 'enroll' && error.code === 'no_linked_identity') {
+			return '/account?enroll_error=no_identity';
+		}
+		if (intent === 'enroll' && error.status === 400 && !error.code) {
+			return '/account?enroll_error=1';
+		}
+	}
+	return `/account?${param}=unavailable`;
+}
+
 export const GET: RequestHandler = async ({ url, cookies }) => {
 	const rawIntent = url.searchParams.get('intent');
 	const intent = rawIntent === 'link' || rawIntent === 'enroll' ? rawIntent : 'login';
@@ -18,17 +40,8 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
 	try {
 		result = await engine<{ authorization_url: string; csrf: string }>(`/auth/oidc/start?intent=${intent}`);
 	} catch (error) {
-		if (intent === 'link' && error instanceof EngineError && error.status === 401) {
-			throw redirect(303, '/account?reauth=1');
-		}
-		if (intent === 'enroll' && error instanceof EngineError && error.status === 401) {
-			throw redirect(303, '/login?next=%2Faccount');
-		}
-		if (intent === 'enroll' && error instanceof EngineError && error.status === 400) {
-			throw redirect(303, '/account?enroll_error=1');
-		}
 		if (intent === 'login') throw redirect(303, loginErrorLocation(next));
-		throw error;
+		throw redirect(303, accountStartErrorLocation(intent, error));
 	}
 	let destination: URL;
 	try {
@@ -38,7 +51,10 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
 		}
 	} catch {
 		if (intent === 'login') throw redirect(303, loginErrorLocation(next));
-		throw new Error('The SSO provider returned an invalid authorization URL.');
+		throw redirect(
+			303,
+			intent === 'enroll' ? '/account?enroll_error=unavailable' : '/account?link_error=unavailable'
+		);
 	}
 	const cookieOptions = oidcCookieOptions(url);
 	cookies.set('oidc_state', result.csrf, cookieOptions);

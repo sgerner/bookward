@@ -1037,4 +1037,3 @@ def test_open_library_ingestion_strips_series_tags_from_genres_and_surfaces_seri
     assert len(served) == 1
     assert served[0]["genres"] == ["Science Fiction", "Fantasy"]
     assert served[0]["series_label"] == "The Broken Earth"
-

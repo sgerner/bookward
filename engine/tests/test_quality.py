@@ -3818,4 +3818,3 @@ def test_local_audit_rejects_bundles_and_derivatives_without_network_and_keeps_s
     assert recommendation_list(status="recommended", limit=None) == []
     shortlist_ids = {item["id"] for item in recommendation_list(status="saved", limit=None)}
     assert {saved_bundle_id, imported_guide_id} <= shortlist_ids
-
