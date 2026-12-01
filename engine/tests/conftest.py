@@ -1,23 +1,49 @@
-"""Shared offline defaults and non-loopback socket guard for engine tests."""
+"""Shared offline defaults, lightweight KDF fixtures, and socket guard for engine tests."""
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import ipaddress
+import secrets
 import socket
+import sys
 import threading
 from typing import Any
 
 import anyio
 import anyio._core._sockets as anyio_sockets
+from argon2 import PasswordHasher
 import httpcore._backends.anyio as httpcore_anyio
 import httpcore._backends.sync as httpcore_sync
 import pytest
 
-from afterword_engine import covers
+from afterword_engine import api_tokens, covers, profiles
 from afterword_engine.config import settings
 
 pytest_plugins = ("pytester",)
+
+_ROOT_CONFTEST = sys.modules.get("conftest")
+PRODUCTION_PASSWORD_HASHER = getattr(
+    _ROOT_CONFTEST, "PRODUCTION_PASSWORD_HASHER", profiles.PASSWORD_HASHER
+)
+PRODUCTION_DUMMY_PASSWORD_HASH = getattr(
+    _ROOT_CONFTEST, "PRODUCTION_DUMMY_PASSWORD_HASH", profiles.DUMMY_PASSWORD_HASH
+)
+PRODUCTION_TOKEN_HASH_ITERATIONS = getattr(
+    _ROOT_CONFTEST, "PRODUCTION_TOKEN_HASH_ITERATIONS", api_tokens.TOKEN_HASH_ITERATIONS
+)
+
+FAST_PASSWORD_HASHER = PasswordHasher(time_cost=1, memory_cost=1024, parallelism=1)
+FAST_DUMMY_PASSWORD_HASH = FAST_PASSWORD_HASHER.hash(secrets.token_urlsafe(32))
+FAST_TOKEN_HASH_ITERATIONS = 1_000
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "production_kdf: run test with unpatched production Argon2id and PBKDF2 KDF parameters.",
+    )
 
 
 class ExternalSocketBlockedError(pytest.fail.Exception):
@@ -72,6 +98,52 @@ def _format_target(target: Any) -> str:
 def disable_background_loops(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep TestClient startup synchronous and worker-free unless opted in."""
     monkeypatch.setattr(settings, "enable_background_loops", False)
+
+
+@pytest.fixture(autouse=True)
+def fast_kdf_defaults(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+):
+    """Use lightweight Argon2id and PBKDF2 work factors unless @pytest.mark.production_kdf is set."""
+    profiles.invalidate_auth_caches(clear_all=True)
+    if request.node.get_closest_marker("production_kdf") is not None:
+        if profiles.PASSWORD_HASHER is not PRODUCTION_PASSWORD_HASHER:
+            monkeypatch.setattr(profiles, "PASSWORD_HASHER", PRODUCTION_PASSWORD_HASHER)
+        if profiles.DUMMY_PASSWORD_HASH != PRODUCTION_DUMMY_PASSWORD_HASH:
+            monkeypatch.setattr(
+                profiles, "DUMMY_PASSWORD_HASH", PRODUCTION_DUMMY_PASSWORD_HASH
+            )
+        if api_tokens.TOKEN_HASH_ITERATIONS != PRODUCTION_TOKEN_HASH_ITERATIONS:
+            monkeypatch.setattr(
+                api_tokens, "TOKEN_HASH_ITERATIONS", PRODUCTION_TOKEN_HASH_ITERATIONS
+            )
+    else:
+        monkeypatch.setattr(profiles, "PASSWORD_HASHER", FAST_PASSWORD_HASHER)
+        monkeypatch.setattr(profiles, "DUMMY_PASSWORD_HASH", FAST_DUMMY_PASSWORD_HASH)
+        monkeypatch.setattr(
+            api_tokens, "TOKEN_HASH_ITERATIONS", FAST_TOKEN_HASH_ITERATIONS
+        )
+    try:
+        yield
+    finally:
+        profiles.invalidate_auth_caches(clear_all=True)
+
+
+@pytest.fixture
+def restore_production_kdf(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
+    """Restore production Argon2id and PBKDF2 parameters mid-test and flush cached token digests."""
+
+    def _restore() -> None:
+        monkeypatch.setattr(profiles, "PASSWORD_HASHER", PRODUCTION_PASSWORD_HASHER)
+        monkeypatch.setattr(
+            profiles, "DUMMY_PASSWORD_HASH", PRODUCTION_DUMMY_PASSWORD_HASH
+        )
+        monkeypatch.setattr(
+            api_tokens, "TOKEN_HASH_ITERATIONS", PRODUCTION_TOKEN_HASH_ITERATIONS
+        )
+        profiles.invalidate_auth_caches(clear_all=True)
+
+    return _restore
 
 
 @pytest.fixture(autouse=True)
