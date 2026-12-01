@@ -4,7 +4,7 @@ import sqlite3
 import stat
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -1005,7 +1005,7 @@ def test_backup_scheduler_interval_and_retention(database, monkeypatch):
     backups.create_backup()
     assert len(backups.list_backups()) == 2
     monkeypatch.setattr(settings, "backup_interval_hours", 0)
-    assert not backups.backup_is_due(datetime.now(timezone.utc) + timedelta(days=5))
+    assert not backups.backup_is_due(datetime.now(UTC) + timedelta(days=5))
 
 
 def test_backup_api_lists_only_safe_metadata_and_restores_selected_snapshot(database):
@@ -1151,7 +1151,7 @@ def test_restore_while_rebuild_embeddings_awaits_vectors_preserves_restored_embe
 
 
 def test_restore_and_startup_recovery_preserve_queued_jobs_and_requeue_running_rows(database):
-    today = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
+    today = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
     created_iso = today.isoformat()
     with transaction() as con:
         con.execute(
@@ -1577,7 +1577,7 @@ def test_rollback_after_replace_failure_advances_epoch_migrates_schema_and_prese
     database, monkeypatch
 ):
     selected = _prepare_distinct_backup_and_live_state(database)
-    created_iso = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc).isoformat()
+    created_iso = datetime(2026, 11, 21, 12, 0, tzinfo=UTC).isoformat()
     with transaction() as con:
         con.execute(
             "INSERT INTO jobs(id,kind,status,created_at) VALUES('live-queued','sync','queued',?)",
