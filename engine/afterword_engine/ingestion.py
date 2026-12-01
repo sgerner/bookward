@@ -10,8 +10,10 @@ import re
 import math
 import unicodedata
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from typing import NamedTuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 import xml.etree.ElementTree as ET
 import feedparser
@@ -1319,6 +1321,23 @@ def import_csv(content: bytes) -> dict[str, int | str]:
 def import_goodreads_csv(content: bytes):
     return int(import_csv(content)["imported"])
 
+SOURCE_SYNC_CONCURRENCY = 8
+
+
+class _SourceSyncSlot(NamedTuple):
+    client: httpx.AsyncClient
+    fetch_semaphore: asyncio.Semaphore
+    commit_gate: asyncio.Event
+
+
+_ACTIVE_SOURCE_CLIENT: ContextVar[httpx.AsyncClient | None] = ContextVar(
+    "bookward_active_source_client", default=None
+)
+_ACTIVE_SOURCE_SYNC_SLOT: ContextVar[_SourceSyncSlot | None] = ContextVar(
+    "bookward_active_source_sync_slot", default=None
+)
+
+
 def _source_client():
     return httpx.AsyncClient(
         timeout=settings.source_timeout_seconds,
@@ -1329,6 +1348,81 @@ def _source_client():
             "Accept-Encoding": "identity",
         },
     )
+
+
+class _SourceSyncBatch:
+    def __init__(
+        self,
+        client: httpx.AsyncClient | None,
+        fetch_semaphore: asyncio.Semaphore,
+        commit_gates: list[asyncio.Event],
+    ) -> None:
+        self.client = client
+        self.fetch_semaphore = fetch_semaphore
+        self._commit_gates = commit_gates
+
+    @asynccontextmanager
+    async def source_slot(self, index: int):
+        if self.client is None:
+            raise RuntimeError("Source sync batch has no active HTTP client")
+        commit_gate = self._commit_gates[index]
+        next_gate = self._commit_gates[index + 1]
+        slot = _SourceSyncSlot(
+            client=self.client,
+            fetch_semaphore=self.fetch_semaphore,
+            commit_gate=commit_gate,
+        )
+        token = _ACTIVE_SOURCE_SYNC_SLOT.set(slot)
+        try:
+            yield commit_gate
+        finally:
+            _ACTIVE_SOURCE_SYNC_SLOT.reset(token)
+            next_gate.set()
+
+
+@asynccontextmanager
+async def source_sync_context(
+    source_count: int, *, concurrency: int = SOURCE_SYNC_CONCURRENCY
+):
+    max_in_flight = max(1, int(concurrency))
+    semaphore = asyncio.Semaphore(max_in_flight)
+    gates = [asyncio.Event() for _ in range(max(0, int(source_count)) + 1)]
+    gates[0].set()
+    if source_count <= 0:
+        yield _SourceSyncBatch(None, semaphore, gates)
+        return
+    async with _source_client() as client:
+        yield _SourceSyncBatch(client, semaphore, gates)
+
+
+@asynccontextmanager
+async def _shared_or_owned_source_client():
+    shared_client = _ACTIVE_SOURCE_CLIENT.get()
+    if shared_client is not None:
+        yield shared_client
+        return
+    async with _source_client() as owned_client:
+        yield owned_client
+
+
+@asynccontextmanager
+async def _source_sync_fetch_scope():
+    slot = _ACTIVE_SOURCE_SYNC_SLOT.get()
+    if slot is None:
+        yield
+        return
+    async with slot.fetch_semaphore:
+        token = _ACTIVE_SOURCE_CLIENT.set(slot.client)
+        try:
+            yield
+        finally:
+            _ACTIVE_SOURCE_CLIENT.reset(token)
+
+
+async def _wait_for_source_commit_gate() -> None:
+    slot = _ACTIVE_SOURCE_SYNC_SLOT.get()
+    if slot is not None:
+        await slot.commit_gate.wait()
 
 
 @asynccontextmanager
@@ -2423,9 +2517,10 @@ async def _fetch_bytes_with_client(
 
 
 async def fetch_bytes(url: str, allow_goodreads_http=False, client=None, *, return_url=False):
-    if client is not None:
+    active_client = client if client is not None else _ACTIVE_SOURCE_CLIENT.get()
+    if active_client is not None:
         return await _fetch_bytes_with_client(
-            client, url, allow_goodreads_http, return_url=return_url
+            active_client, url, allow_goodreads_http, return_url=return_url
         )
     async with _source_client() as owned_client:
         return await _fetch_bytes_with_client(
@@ -2601,7 +2696,7 @@ async def _fetch_and_parse_source(url, *, include_resolved_url=False):
         candidates = discover_feed_urls(content, page_url, original_url=url)
         if candidates:
             fetched_feeds = 0
-            async with _source_client() as client:
+            async with _shared_or_owned_source_client() as client:
                 for candidate_url in candidates[:SOURCE_MAX_DISCOVERED_CANDIDATES]:
                     if fetched_feeds >= SOURCE_MAX_DISCOVERED_FEEDS:
                         break
@@ -5117,7 +5212,8 @@ def _finalize_scanned_source_items(
 
 
 async def scan_source(source):
-    _, items = await _fetch_and_parse_source(source["url"])
+    async with _source_sync_fetch_scope():
+        _, items = await _fetch_and_parse_source(source["url"])
     raw_count = len(items)
     configured_filters = normalize_source_filters(source.get("filters"))
     cleaned = _clean_parsed_subjects(items)
@@ -5147,6 +5243,7 @@ async def scan_source(source):
     # A prior scan or quality pass may already know identifiers and catalog
     # fields that the current feed omits. Hydrate stored metadata first and
     # skip recently checked items so warm scans do not repeat sparse lookups.
+    await _wait_for_source_commit_gate()
     scan_started_at = datetime.now(UTC)
     possible_keys = list(
         dict.fromkeys(
