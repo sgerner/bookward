@@ -15,9 +15,12 @@
 		value = null,
 		getValue = (entry: Item) => entry as unknown as string | number,
 		labelledBy,
+		describedBy,
+		busy,
 		columns = 1,
 		selectOnMove = false,
 		clearable = false,
+		clearOnReselect,
 		class: className = '',
 		onSelect,
 		onClear,
@@ -27,9 +30,12 @@
 		value?: string | number | null;
 		getValue?: (entry: Item) => string | number;
 		labelledBy: string;
+		describedBy?: string;
+		busy?: boolean;
 		columns?: number;
 		selectOnMove?: boolean;
 		clearable?: boolean;
+		clearOnReselect?: boolean;
 		class?: string;
 		onSelect?: (entry: Item) => void;
 		onClear?: () => void;
@@ -38,6 +44,7 @@
 
 	let root = $state<HTMLDivElement | null>(null);
 	let focusedIndex = $state<number | null>(null);
+	const resolvedClearOnReselect = $derived(clearOnReselect ?? clearable);
 
 	const selectedIndex = $derived(
 		value === null || value === undefined
@@ -79,7 +86,7 @@
 		const entry = items[index];
 		if (entry === undefined) return;
 		focusedIndex = index;
-		if (clearable && selectedIndex === index) {
+		if (resolvedClearOnReselect && selectedIndex === index) {
 			onClear?.();
 		} else {
 			onSelect?.(entry);
@@ -91,6 +98,8 @@
 	bind:this={root}
 	role="radiogroup"
 	aria-labelledby={labelledBy}
+	aria-describedby={describedBy}
+	aria-busy={busy}
 	class={className}
 	use:rovingFocus={{
 		columns,
