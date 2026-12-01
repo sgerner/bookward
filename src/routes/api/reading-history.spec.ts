@@ -561,6 +561,7 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
               backups: [],
             },
             digestReview: { requested: false, ids: [], books: [] },
+            catalogQuality: null,
             sources: [],
             profile: {
               goodreads_url: '',
