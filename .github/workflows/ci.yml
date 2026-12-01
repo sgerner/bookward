@@ -35,6 +35,9 @@ jobs:
         run: npm run check
 
       - name: Unit tests
+        env:
+          DBUS_SESSION_BUS_ADDRESS: /dev/null
+          DBUS_SYSTEM_BUS_ADDRESS: /dev/null
         run: npm test
 
       - name: Production build
@@ -66,8 +69,13 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: "0.13.10"
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+          working-directory: engine
+          require-checksums: true
           enable-cache: true
-          cache-dependency-glob: engine/uv.lock
+          cache-dependency-glob: uv.lock
+          prune-cache: true
 
       - name: Install engine dependencies
         run: uv sync --project engine --extra dev --locked
@@ -76,10 +84,116 @@ jobs:
         run: uv run --project engine python -c 'import pathlib, tomllib; d = tomllib.loads(pathlib.Path("engine/pyproject.toml").read_text(encoding="utf-8")); req, grp = d["build-system"]["requires"], d["dependency-groups"]["build"]; assert req == grp, f"build-system.requires ({req}) != dependency-groups.build ({grp})"'
 
       - name: Engine tests
-        run: uv run --project engine pytest -q engine/tests
+        run: uv run --project engine pytest -q -n auto --dist worksteal engine/tests
 
       - name: Python compilation
-        run: uv run --project engine python -m compileall -q engine/afterword_engine
+        run: uv run --project engine python -m compileall -q engine/afterword_engine engine/scripts engine/tests scripts
+
+      - name: Verify auth_admin CLI
+        run: |
+          uv run --project engine python -m afterword_engine.auth_admin --help >/dev/null
+          uv run --project engine python - <<'PY'
+          import os, subprocess, sys, tempfile, uuid
+
+          with tempfile.TemporaryDirectory() as tmp:
+              db_path = os.path.join(tmp, "data", "afterword.db")
+              backup_dir = os.path.join(tmp, "backups")
+              env = {k: v for k, v in os.environ.items() if k != "AFTERWORD_SECRET_KEY"}
+              env["AFTERWORD_DB"] = db_path
+              env["AFTERWORD_BACKUP_DIR"] = backup_dir
+              os.environ.pop("AFTERWORD_SECRET_KEY", None)
+              os.environ["AFTERWORD_DB"] = db_path
+              os.environ["AFTERWORD_BACKUP_DIR"] = backup_dir
+
+              empty = subprocess.run(
+                  [sys.executable, "-m", "afterword_engine.auth_admin", "list"],
+                  env=env, capture_output=True, text=True, check=True,
+              )
+              assert "No identity-registry snapshots found." in empty.stdout, empty.stdout
+
+              from afterword_engine import backups, profiles
+
+              profiles.initialize_auth()
+              admin = profiles.create_first_admin("cli-admin", f"cred-{uuid.uuid4().hex}")
+              session_id, _ = profiles.create_session(admin["id"])
+              issued_tok = profiles.create_profile_api_token(admin["profile_id"], "cli-smoke")["token"]
+              snapshot = backups.create_auth_backup()
+              later = profiles.create_account("cli-later", f"cred-{uuid.uuid4().hex}")
+
+              listed = subprocess.run(
+                  [sys.executable, "-m", "afterword_engine.auth_admin", "list"],
+                  env=env, capture_output=True, text=True, check=True,
+              )
+              assert f"{snapshot['id']}\t" in listed.stdout and "bytes" in listed.stdout, listed.stdout
+
+              unconfirmed = subprocess.run(
+                  [sys.executable, "-m", "afterword_engine.auth_admin", "restore", snapshot["id"]],
+                  env=env, capture_output=True, text=True,
+              )
+              assert unconfirmed.returncode != 0, unconfirmed
+              assert "--confirm" in unconfirmed.stderr, unconfirmed.stderr
+              assert profiles.account_by_id(later["id"]) is not None
+
+              restored = subprocess.run(
+                  [sys.executable, "-m", "afterword_engine.auth_admin", "restore", snapshot["id"], "--confirm"],
+                  env=env, capture_output=True, text=True, check=True,
+              )
+              assert "Identity registry restored." in restored.stdout, restored.stdout
+              assert profiles.account_by_id(later["id"]) is None
+              assert profiles.resolve_session(session_id) is None
+              assert profiles.authenticate_api_token(issued_tok) is None
+          PY
+
+      - name: Verify engine scripts
+        run: |
+          uv run --project engine python - <<'PY'
+          import ast, contextlib, importlib, io, pathlib, runpy, sys
+
+          engine_dir = pathlib.Path("engine").resolve()
+          scripts_dir = (engine_dir / "scripts").resolve()
+          for entry in (str(scripts_dir), str(engine_dir)):
+              if entry not in sys.path:
+                  sys.path.insert(0, entry)
+
+          script_paths = sorted(scripts_dir.glob("*.py"))
+          assert len(script_paths) >= 24, f"Expected >= 24 engine scripts, found {len(script_paths)}"
+
+          argparse_scripts = []
+          for path in script_paths:
+              importlib.import_module(path.stem)
+              tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+              uses_argparse = any(
+                  isinstance(node, ast.Call)
+                  and (
+                      (isinstance(node.func, ast.Attribute) and node.func.attr == "ArgumentParser")
+                      or (isinstance(node.func, ast.Name) and node.func.id == "ArgumentParser")
+                  )
+                  for node in ast.walk(tree)
+              )
+              if uses_argparse:
+                  argparse_scripts.append(path)
+
+          assert any(
+              path.name == "refresh_embedding_representation_private_aggregate.py"
+              for path in argparse_scripts
+          ), "Expected refresh_embedding_representation_private_aggregate.py in argparse scripts"
+
+          saved_argv = sys.argv[:]
+          try:
+              for path in argparse_scripts:
+                  buffer = io.StringIO()
+                  sys.argv = [str(path), "--help"]
+                  try:
+                      with contextlib.redirect_stdout(buffer):
+                          runpy.run_path(str(path), run_name="__main__")
+                  except SystemExit as exc:
+                      assert exc.code in (0, None), f"{path.name} --help exited with {exc.code}"
+                  else:
+                      raise AssertionError(f"{path.name} --help did not exit")
+                  assert "usage:" in buffer.getvalue().lower(), f"{path.name} --help missing usage"
+          finally:
+              sys.argv = saved_argv
+          PY
 
   smoke:
     name: First-run integration smoke
@@ -108,8 +222,13 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: "0.13.10"
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+          working-directory: engine
+          require-checksums: true
           enable-cache: true
-          cache-dependency-glob: engine/uv.lock
+          cache-dependency-glob: uv.lock
+          prune-cache: true
       - name: Install dependencies
         run: |
           npm ci --omit=dev --ignore-scripts
@@ -157,6 +276,25 @@ jobs:
       - name: Boot and smoke-test containers
         run: |
           docker image inspect bookward:ci bookward-engine:ci >/dev/null
+          wait_for_healthy() {
+            local container="$1"
+            local label="$2"
+            for _ in $(seq 1 30); do
+              local status
+              status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container")
+              if [[ "$status" == "healthy" ]]; then
+                return 0
+              fi
+              if [[ "$status" == "none" ]] || [[ "$status" == "unhealthy" ]] || [[ "$(docker inspect --format '{{.State.Running}}' "$container")" != "true" ]]; then
+                echo "$label container failed health check (status=$status)" >&2
+                return 1
+              fi
+              sleep 2
+            done
+            echo "$label container did not become healthy in time" >&2
+            return 1
+          }
+          service_id="$(openssl rand -hex 32)"
           docker network create bookward-smoke
           docker run -d \
             --name bookward-smoke-engine \
@@ -165,46 +303,44 @@ jobs:
             --health-interval=2s \
             --health-timeout=5s \
             --health-retries=15 \
-            -e AFTERWORD_SERVICE_SECRET=isolated-smoke-service \
+            -e "AFTERWORD_SERVICE_SECRET=$service_id" \
             -e AFTERWORD_PUBLIC_URL=http://127.0.0.1:3000 \
             -e AFTERWORD_BACKUP_INTERVAL_HOURS=0 \
             -e AFTERWORD_SOURCE_SYNC_INTERVAL_HOURS=0 \
             -e AFTERWORD_EMBEDDING_BACKEND=local \
             -e AFTERWORD_EMBEDDING_MODEL=hashing-768 \
             bookward-engine:ci
-          for _ in $(seq 1 30); do
-            status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' bookward-smoke-engine)
-            if [[ "$status" == "healthy" ]]; then
-              break
-            fi
-            if [[ "$status" == "unhealthy" ]] || [[ "$(docker inspect --format '{{.State.Running}}' bookward-smoke-engine)" != "true" ]]; then
-              echo "Engine container failed health check (status=$status)" >&2
-              exit 1
-            fi
-            sleep 2
-          done
-          if [[ "$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' bookward-smoke-engine)" != "healthy" ]]; then
-            echo "Engine container did not become healthy in time" >&2
-            exit 1
-          fi
+          wait_for_healthy bookward-smoke-engine Engine
           test "$(docker exec bookward-smoke-engine id -un)" = "afterword"
           docker exec bookward-smoke-engine python -c "import json, urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/health')) == {'ok': True}"
           docker run -d \
             --name bookward-smoke-web \
             --network bookward-smoke \
+            --health-interval=2s \
+            --health-timeout=5s \
+            --health-retries=15 \
             -p 127.0.0.1:3000:3000 \
             -e ORIGIN=http://127.0.0.1:3000 \
             -e ENGINE_URL=http://engine:8000 \
-            -e ENGINE_SERVICE_SECRET=isolated-smoke-service \
+            -e "ENGINE_SERVICE_SECRET=$service_id" \
+            -e ADDRESS_HEADER=x-forwarded-for \
+            -e XFF_DEPTH=1 \
             -e OIDC_AUTO_LOGIN=false \
             bookward:ci
+          wait_for_healthy bookward-smoke-web Web
+          test "$(docker exec bookward-smoke-web id -un)" = "node"
           docker run --rm \
             --network host \
             -e BOOKWARD_SMOKE_URL=http://127.0.0.1:3000 \
+            -e BOOKWARD_SMOKE_FULL_STACK=1 \
             -v "$PWD/scripts/community_smoke.py:/tmp/community_smoke.py:ro" \
             bookward-engine:ci \
             python /tmp/community_smoke.py
-          test "$(docker exec bookward-smoke-web id -un)" = "node"
+          lockout_warnings=$(docker logs bookward-smoke-engine 2>&1 | grep -c "Rate-limited login password verification" || true)
+          if [[ "$lockout_warnings" -ne 2 ]]; then
+            echo "Expected 2 lockout warnings in engine logs, got $lockout_warnings" >&2
+            exit 1
+          fi
 
       - name: Print container logs on failure
         if: failure()

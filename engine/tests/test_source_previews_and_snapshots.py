@@ -275,10 +275,15 @@ def test_completed_one_time_snapshot_reenable_preserves_scan_timestamp_and_resto
         # Disable completed one-time snapshot -> hides books while keeping snapshot metadata.
         disabled_resp = client.put(f"/api/sources/{source_id}/toggle")
         assert disabled_resp.status_code == 200
-        assert disabled_resp.json() == {
-            "id": source_id,
-            "job_id": None,
-        }
+        disabled_payload = disabled_resp.json()
+        assert disabled_payload["id"] == source_id
+        assert disabled_payload["enabled"] == 0
+        assert disabled_payload["job_id"] is None
+        assert disabled_payload["demoted_candidates"] == 2
+        assert disabled_payload["affected_recommended"] == 2
+        assert disabled_payload["purged_demo"] == 0
+        assert disabled_payload["source"]["last_scanned_at"] == original_scanned_at
+        assert disabled_payload["source"]["last_attempted_at"] == original_attempted_at
         after_disable_source = row("SELECT * FROM sources WHERE id=?", (source_id,))
         assert after_disable_source["enabled"] == 0
         assert after_disable_source["last_scanned_at"] == original_scanned_at

@@ -6,7 +6,7 @@ requires-python = ">=3.12"
 dependencies = [
   "fastapi==0.165.0",
   "uvicorn[standard]==0.54.0",
-  "httpx==0.28.1",
+  "httpx==0.29.0",
   "feedparser==6.0.14",
   "fastembed==0.9.1",
   "beautifulsoup4==4.15.0",
@@ -21,11 +21,10 @@ dependencies = [
 
 [project.optional-dependencies]
 local-model = ["sentence-transformers==6.3.0"]
-dev = ["pytest==9.2.0", "respx==0.23.1"]
+dev = ["pytest==9.2.0", "pytest-xdist==3.8.0", "respx==0.23.1"]
 
 [tool.uv]
-# FastEmbed currently caps Pillow below 13.0.0; this engine uses TextEmbedding only.
-override-dependencies = ["pillow==13.0.0"]
+required-version = "~=0.13.0"
 
 [dependency-groups]
 build = ["hatchling==1.33.0"]
