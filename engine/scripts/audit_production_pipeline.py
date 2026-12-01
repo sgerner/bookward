@@ -33,6 +33,7 @@ from afterword_engine.identity import (
     book_identity_match_index,
     book_row_identity_match_keys,
 )
+from afterword_engine.ingestion import read_identity_rows_with_current_verified_work_ids
 from afterword_engine.quality import active_decision_identity_index
 from afterword_engine.interaction_personalization import (
     load_cached_candidate_vectors,
@@ -99,15 +100,24 @@ def _fixture_connection(snapshot: Mapping[str, Any]) -> sqlite3.Connection:
         CREATE TABLE candidate_quality (
             candidate_id INTEGER PRIMARY KEY, quality_status TEXT NOT NULL DEFAULT 'pending',
             quality_score REAL NOT NULL DEFAULT 0, metadata_confidence REAL NOT NULL DEFAULT 0.5,
+            openlibrary_work_id TEXT NOT NULL DEFAULT '',
             work_id TEXT NOT NULL DEFAULT '', provider TEXT NOT NULL DEFAULT '',
             provider_id TEXT NOT NULL DEFAULT '',
             isbn13 TEXT NOT NULL DEFAULT '', isbn10 TEXT NOT NULL DEFAULT '',
+            isbn_verified INTEGER, audit_version TEXT NOT NULL DEFAULT '',
             title_match REAL NOT NULL DEFAULT 0, author_match REAL NOT NULL DEFAULT 0
         );
         CREATE TABLE reads (
             id INTEGER PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL,
+            additional_authors TEXT NOT NULL DEFAULT '',
             rating REAL, read_at TEXT, isbn TEXT, source TEXT NOT NULL DEFAULT '',
             created_at TEXT, openlibrary_work_id TEXT
+        );
+        CREATE TABLE read_metadata (
+            read_id INTEGER PRIMARY KEY, verified_work_id TEXT NOT NULL DEFAULT '',
+            identity_provider TEXT NOT NULL DEFAULT '',
+            identity_provider_id TEXT NOT NULL DEFAULT '',
+            identity_hash TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE feedback (
             id INTEGER PRIMARY KEY, candidate_id INTEGER NOT NULL, action TEXT NOT NULL,
@@ -161,33 +171,56 @@ def _fixture_connection(snapshot: Mapping[str, Any]) -> sqlite3.Connection:
     )
     con.executemany(
         """INSERT INTO candidate_quality(
-            candidate_id,quality_status,quality_score,metadata_confidence,work_id,
-            provider,provider_id,isbn13,isbn10,title_match,author_match
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            candidate_id,quality_status,quality_score,metadata_confidence,
+            openlibrary_work_id,work_id,provider,provider_id,isbn13,isbn10,
+            isbn_verified,audit_version,title_match,author_match
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         [
             (
                 int(item["candidate_id"]), str(item.get("quality_status") or "pending"),
                 float(item.get("quality_score") or 0),
-                float(item.get("metadata_confidence") or 0), str(item.get("work_id") or ""),
+                float(item.get("metadata_confidence") or 0),
+                str(item.get("openlibrary_work_id") or ""),
+                str(item.get("work_id") or ""),
                 str(item.get("provider") or ""), str(item.get("provider_id") or ""),
                 str(item.get("isbn13") or ""),
-                str(item.get("isbn10") or ""), float(item.get("title_match") or 0),
+                str(item.get("isbn10") or ""),
+                item.get("isbn_verified"),
+                str(item.get("audit_version") or ""),
+                float(item.get("title_match") or 0),
                 float(item.get("author_match") or 0),
             )
             for item in snapshot.get("candidate_quality", [])
         ],
     )
     con.executemany(
-        """INSERT INTO reads(id,title,author,rating,read_at,isbn,source,created_at,openlibrary_work_id)
-        VALUES(?,?,?,?,?,?,?,?,?)""",
+        """INSERT INTO reads(
+            id,title,author,additional_authors,rating,read_at,isbn,source,created_at,openlibrary_work_id
+        ) VALUES(?,?,?,?,?,?,?,?,?,?)""",
         [
             (
                 int(item["id"]), str(item.get("title") or ""),
-                str(item.get("author") or ""), item.get("rating"), item.get("read_at"),
+                str(item.get("author") or ""), str(item.get("additional_authors") or ""),
+                item.get("rating"), item.get("read_at"),
                 item.get("isbn"), str(item.get("source") or ""), item.get("created_at"),
                 item.get("openlibrary_work_id"),
             )
             for item in snapshot.get("reads", [])
+        ],
+    )
+    con.executemany(
+        """INSERT INTO read_metadata(
+            read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash
+        ) VALUES(?,?,?,?,?)""",
+        [
+            (
+                int(item["read_id"]), str(item.get("verified_work_id") or ""),
+                str(item.get("identity_provider") or ""),
+                str(item.get("identity_provider_id") or ""),
+                str(item.get("identity_hash") or ""),
+            )
+            for item in snapshot.get("read_metadata", [])
+            if item.get("read_id") is not None
         ],
     )
     con.executemany(
@@ -378,29 +411,48 @@ def _compare_reference(generated: Mapping[str, Any], reference: Mapping[str, Any
 def _score_eligible_candidates(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     query = """
         SELECT c.*, s.name source_name, s.weight source_weight,
+               q.openlibrary_work_id quality_openlibrary_work_id,
                q.work_id quality_work_id, q.provider quality_provider,
                q.provider_id AS quality_provider_id,
                q.isbn13 quality_isbn13, q.isbn10 quality_isbn10,
+               q.isbn_verified quality_isbn_verified,
+               q.quality_status quality_status, q.audit_version quality_audit_version,
                CASE WHEN q.quality_score>0 THEN q.quality_score
                     WHEN q.quality_status='accepted' THEN 0.85 ELSE 0 END
                     AS catalog_confidence
         FROM candidates c
         JOIN sources s ON s.id=c.source_id
         JOIN candidate_quality q ON q.candidate_id=c.id
-        WHERE c.status IN ('new','recommended')
+        WHERE c.status IN ('new','recommended','maybe_later')
           AND q.quality_status='accepted'
           AND s.enabled=1
     """
-    read_index = ReadIdentityIndex.from_reads(
-        [dict(item) for item in connection.execute("SELECT * FROM reads").fetchall()]
+    read_history = [dict(item) for item in connection.execute("SELECT * FROM reads").fetchall()]
+    try:
+        read_metadata_rows = [
+            dict(item)
+            for item in connection.execute(
+                "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
+                "FROM read_metadata WHERE verified_work_id!=''"
+            ).fetchall()
+        ]
+    except sqlite3.OperationalError as exc:
+        if "no such table: read_metadata" not in str(exc).casefold():
+            raise
+        read_metadata_rows = []
+    read_identity_index = ReadIdentityIndex.from_reads(
+        read_identity_rows_with_current_verified_work_ids(read_history, read_metadata_rows)
     )
     decision_index = active_decision_identity_index(connection)
     return [
         row_dict
         for item in connection.execute(query).fetchall()
         if (row_dict := dict(item))
-        and not read_index.matches(row_dict)
-        and not decision_index.matches(row_dict)
+        and not read_identity_index.matches(row_dict)
+        and not (
+            row_dict.get("status") != "maybe_later"
+            and decision_index.matches(row_dict)
+        )
     ]
 
 
