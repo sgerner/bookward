@@ -40,6 +40,7 @@ import {
 	resolveCalibratedThemeStylesheetVars,
 } from './server/theme-contrast';
 import { load as loadRootLayout } from '../routes/+layout.server';
+import { calibratedSkeletonThemes } from '../../vite.config';
 
 type MemoryStorage = {
 	getItem: (key: string) => string | null;
@@ -127,10 +128,83 @@ describe('theme preferences', () => {
 		const themeModuleSource = readFileSync(join(process.cwd(), 'src/lib/theme.ts'), 'utf8');
 		expect(themeModuleSource).not.toContain('theme-contrast');
 		expect(themeModuleSource).not.toContain('calibrateThemeStylesheet');
+		expect(themeModuleSource).not.toContain('?raw');
+		for (const theme of pickerThemes.filter((entry) => entry !== DEFAULT_THEME)) {
+			expect(themeModuleSource).toContain(`import('@skeletonlabs/skeleton/themes/${theme}')`);
+		}
+
+		const appDtsSource = readFileSync(join(process.cwd(), 'src/app.d.ts'), 'utf8');
+		expect(appDtsSource).not.toContain('?raw');
+		const skeletonThemesDts = readFileSync(
+			join(process.cwd(), 'src/skeleton-themes.d.ts'),
+			'utf8',
+		);
+		expect(skeletonThemesDts).toContain("declare module '@skeletonlabs/skeleton/themes/*'");
 
 		const viteConfigSource = readFileSync(join(process.cwd(), 'vite.config.ts'), 'utf8');
 		expect(viteConfigSource).toContain('fileURLToPath(import.meta.url)');
 		expect(viteConfigSource).not.toContain('process.cwd()');
+
+		const plugin = calibratedSkeletonThemes();
+		const resolveHook =
+			typeof plugin.resolveId === 'function' ? plugin.resolveId : plugin.resolveId?.handler;
+		const loadHook = typeof plugin.load === 'function' ? plugin.load : plugin.load?.handler;
+		expect(resolveHook).toEqual(expect.any(Function));
+		expect(loadHook).toEqual(expect.any(Function));
+		const clientCtx = {
+			environment: { config: { consumer: 'client' } },
+			addWatchFile: vi.fn(),
+		};
+		const serverCtx = {
+			environment: { config: { consumer: 'server' } },
+			addWatchFile: vi.fn(),
+		};
+		expect(
+			resolveHook!.call(
+				clientCtx as never,
+				`@skeletonlabs/skeleton/themes/${DEFAULT_THEME}`,
+				'/app/src/lib/theme.ts',
+				{ attributes: {}, isEntry: false, ssr: false },
+			),
+		).toBeNull();
+		expect(
+			resolveHook!.call(
+				clientCtx as never,
+				'@skeletonlabs/skeleton/themes/sahara',
+				'/app/src/routes/layout.css',
+				{ attributes: {}, isEntry: false, ssr: false },
+			),
+		).toBeNull();
+		expect(
+			resolveHook!.call(
+				clientCtx as never,
+				'@skeletonlabs/skeleton/themes/sahara',
+				'/app/src/routes/__placeholder__.ts',
+				{ attributes: {}, isEntry: false, ssr: false },
+			),
+		).toBeNull();
+		const clientVirtualId = resolveHook!.call(
+			clientCtx as never,
+			'@skeletonlabs/skeleton/themes/sahara',
+			'/app/src/lib/theme.ts',
+			{ attributes: {}, isEntry: false, ssr: false },
+		);
+		expect(clientVirtualId).toEqual(expect.stringMatching(/\/sahara\.css$/));
+		const clientLoadedCss = loadHook!.call(clientCtx as never, String(clientVirtualId));
+		expect(clientLoadedCss).toEqual(
+			expect.stringContaining(':root[data-theme="sahara"], [data-theme="sahara"]'),
+		);
+		expect(String(clientLoadedCss)).not.toContain('export default');
+
+		const ssrVirtualId = resolveHook!.call(
+			serverCtx as never,
+			'@skeletonlabs/skeleton/themes/sahara',
+			'/app/src/lib/theme.ts',
+			{ attributes: {}, isEntry: false, ssr: true },
+		);
+		expect(ssrVirtualId).toEqual(expect.stringMatching(/\/sahara\.js$/));
+		const ssrLoadedJs = loadHook!.call(serverCtx as never, String(ssrVirtualId));
+		expect(String(ssrLoadedJs)).toMatch(/^export default "/);
 
 		const stylesheetPath = join(process.cwd(), 'src/routes/layout.css');
 		const stylesheet = readFileSync(stylesheetPath, 'utf8');
@@ -534,27 +608,174 @@ describe('theme preferences', () => {
 		}
 	});
 
-	it('short-circuits loadTheme without downloading CSS when SSR already inlined the style tag', async () => {
-		const originalLoader = THEME_LOADERS.sahara;
-		const loaderSpy = vi.fn(() => Promise.resolve({ default: '[data-theme="sahara"] {}' }));
+	it('short-circuits loadTheme without downloading CSS when SSR style or client link tags exist', async () => {
+		const originalSaharaLoader = THEME_LOADERS.sahara;
+		const originalCrimsonLoader = THEME_LOADERS.crimson;
+		const originalRoseLoader = THEME_LOADERS.rose;
+		const originalPineLoader = THEME_LOADERS.pine;
+		const saharaSpy = vi.fn(() => Promise.resolve({}));
+		const crimsonSpy = vi.fn(() => Promise.resolve({}));
+		const roseSpy = vi.fn(() => Promise.resolve({}));
+		const pineSpy = vi.fn(() => Promise.resolve({}));
 		const append = vi.fn();
-		THEME_LOADERS.sahara = loaderSpy;
-		vi.stubGlobal('document', {
-			head: {
-				querySelector: vi.fn((selector: string) =>
-					selector === 'style[data-bookward-theme="sahara"]' ? { dataset: { bookwardTheme: 'sahara' } } : null,
-				),
-				append,
-			},
-			createElement: vi.fn(),
+		THEME_LOADERS.sahara = saharaSpy;
+		THEME_LOADERS.crimson = crimsonSpy;
+		THEME_LOADERS.rose = roseSpy;
+		THEME_LOADERS.pine = pineSpy;
+
+		try {
+			vi.stubGlobal('document', {
+				head: {
+					querySelector: vi.fn((selector: string) =>
+						selector === 'style[data-bookward-theme="sahara"]'
+							? { dataset: { bookwardTheme: 'sahara' } }
+							: null,
+					),
+					append,
+				},
+				createElement: vi.fn(),
+			});
+			await loadTheme('sahara');
+			expect(saharaSpy).not.toHaveBeenCalled();
+			expect(append).not.toHaveBeenCalled();
+
+			const links = [
+				{ rel: 'stylesheet', href: 'http://bookward.test/_app/immutable/assets/crimson.xUK7IG2O.css' },
+				{ rel: 'stylesheet', href: 'http://bookward.test/_app/immutable/assets/rosepine.CL4EcKud.css' },
+			];
+			vi.stubGlobal('document', {
+				head: {
+					querySelector: vi.fn(() => null),
+					querySelectorAll: vi.fn((selector: string) => (selector === 'link' ? links : [])),
+					append,
+				},
+				createElement: vi.fn(),
+			});
+
+			await loadTheme('crimson');
+			expect(crimsonSpy).not.toHaveBeenCalled();
+
+			await loadTheme('rose');
+			await loadTheme('pine');
+			expect(roseSpy).toHaveBeenCalledTimes(1);
+			expect(pineSpy).toHaveBeenCalledTimes(1);
+			expect(append).not.toHaveBeenCalled();
+		} finally {
+			THEME_LOADERS.sahara = originalSaharaLoader;
+			THEME_LOADERS.crimson = originalCrimsonLoader;
+			THEME_LOADERS.rose = originalRoseLoader;
+			THEME_LOADERS.pine = originalPineLoader;
+		}
+	});
+
+	it('resolves CSS asset module loaders without injecting style tags and deduplicates concurrent loads', async () => {
+		const originalCatppuccinLoader = THEME_LOADERS.catppuccin;
+		const loaderSpy = vi.fn(() => Promise.resolve({}));
+		const append = vi.fn();
+		const createElement = vi.fn();
+		THEME_LOADERS.catppuccin = loaderSpy;
+
+		try {
+			vi.unstubAllGlobals();
+			expect(typeof document).toBe('undefined');
+			await loadTheme('catppuccin');
+			expect(loaderSpy).not.toHaveBeenCalled();
+
+			vi.stubGlobal('document', {
+				head: {
+					querySelector: vi.fn(() => null),
+					querySelectorAll: vi.fn(() => []),
+					append,
+				},
+				createElement,
+			});
+
+			await Promise.all([loadTheme('catppuccin'), loadTheme('catppuccin')]);
+			await loadTheme('catppuccin');
+			expect(loaderSpy).toHaveBeenCalledTimes(1);
+			expect(createElement).not.toHaveBeenCalled();
+			expect(append).not.toHaveBeenCalled();
+		} finally {
+			THEME_LOADERS.catppuccin = originalCatppuccinLoader;
+		}
+	});
+
+	it('evicts cached promises, removes failed link tags on load errors, retries cleanly, and falls back to cerberus in initAppearance', async () => {
+		const originalDraculaLoader = THEME_LOADERS.dracula;
+		const originalFennecLoader = THEME_LOADERS.fennec;
+		type FakeLink = {
+			rel: string;
+			href: string;
+			remove: ReturnType<typeof vi.fn>;
+		};
+		const headLinks: FakeLink[] = [];
+		const makeLink = (href: string): FakeLink => {
+			const link: FakeLink = {
+				rel: 'stylesheet',
+				href,
+				remove: vi.fn(() => {
+					const idx = headLinks.indexOf(link);
+					if (idx >= 0) headLinks.splice(idx, 1);
+				}),
+			};
+			return link;
+		};
+		const criticalLink = makeLink('http://bookward.test/_app/immutable/assets/0.BjopQinc.css');
+		headLinks.push(criticalLink);
+
+		let attempts = 0;
+		THEME_LOADERS.dracula = vi.fn(() => {
+			attempts += 1;
+			const themeHref = 'http://bookward.test/_app/immutable/assets/dracula.OWSzYTVO.css';
+			const link = makeLink(themeHref);
+			headLinks.push(link);
+			if (attempts === 1) {
+				return Promise.reject(new Error(`Unable to preload CSS for ${themeHref}`));
+			}
+			return Promise.resolve({});
 		});
 
 		try {
-			await loadTheme('sahara');
-			expect(loaderSpy).not.toHaveBeenCalled();
-			expect(append).not.toHaveBeenCalled();
+			vi.stubGlobal('document', {
+				documentElement: root,
+				head: {
+					querySelector: vi.fn(() => null),
+					querySelectorAll: vi.fn((selector: string) => (selector === 'link' ? [...headLinks] : [])),
+					append: vi.fn(),
+				},
+				createElement: vi.fn(),
+			});
+
+			await expect(loadTheme('dracula')).rejects.toThrow('Unable to preload CSS');
+			expect(attempts).toBe(1);
+			expect(criticalLink.remove).not.toHaveBeenCalled();
+			expect(headLinks).toEqual([criticalLink]);
+
+			await loadTheme('dracula');
+			expect(attempts).toBe(2);
+			expect(headLinks).toHaveLength(2);
+
+			THEME_LOADERS.fennec = vi.fn(() => Promise.reject(new Error('offline')));
+			storage.values.set(THEME_STORAGE_KEY, 'fennec');
+			storage.values.set(MODE_STORAGE_KEY, 'light');
+			vi.stubGlobal('window', {
+				localStorage: storage,
+				matchMedia: vi.fn(() => ({ matches: false })),
+				addEventListener: vi.fn(),
+				removeEventListener: vi.fn(),
+			});
+			const cleanup = initAppearance();
+			try {
+				await new Promise<void>((resolve) => setTimeout(resolve, 0));
+				expect(root.dataset.theme).toBe(DEFAULT_THEME);
+				expect(root.dataset.mode).toBe('light');
+				expect(root.dataset.colorScheme).toBe('light');
+			} finally {
+				cleanup();
+			}
 		} finally {
-			THEME_LOADERS.sahara = originalLoader;
+			THEME_LOADERS.dracula = originalDraculaLoader;
+			THEME_LOADERS.fennec = originalFennecLoader;
 		}
 	});
 
