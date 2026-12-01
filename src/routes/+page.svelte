@@ -1940,7 +1940,7 @@
       jobTrackerState = next;
     },
     onSettled: async ({ completed }) => {
-      await invalidateAll();
+      await refreshAll();
       if (completed.length === 0) return;
 
       const resetsPagination = completed.some(
