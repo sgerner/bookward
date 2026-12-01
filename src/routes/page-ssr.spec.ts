@@ -248,6 +248,172 @@ describe("+page.svelte URL state & Read history initial render", () => {
     );
   });
 
+  it("renders Librarr disconnect and embedding key clear controls only when configured and restores Set up Librarr when disconnected", () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const disconnectedSettings = render(Page, {
+      props: {
+        data: createPageData() as never,
+        form: null,
+      },
+    }).body;
+    expect(disconnectedSettings).not.toContain("Disconnect Librarr");
+    expect(disconnectedSettings).not.toContain("Clear saved embedding API key");
+
+    const configuredData = createPageData();
+    configuredData.profile.librar_url = "http://librarr:5050";
+    configuredData.profile.librar_connected = 1;
+    configuredData.profile.librarr_url = "http://librarr:5050";
+    configuredData.profile.librarr_api_key_set = true;
+    configuredData.profile.embedding_api_key_set = true;
+
+    const connectedSettings = render(Page, {
+      props: {
+        data: configuredData as never,
+        form: null,
+      },
+    }).body;
+    expect(connectedSettings).toContain('formaction="?/disconnectLibrar"');
+    expect(connectedSettings).toContain("Disconnect Librarr");
+    expect(connectedSettings).toContain("Clear saved embedding API key");
+
+    mockPage.url = new URL("http://bookward.test/?view=saved");
+    const disconnectedShortlistData = createPageData();
+    disconnectedShortlistData.books = [
+      {
+        id: 11,
+        title: "Saved Book",
+        author: "Author One",
+        synopsis: "Synopsis",
+        cover_url: "",
+        source_url: "https://example.org/saved",
+        published_on: "2026-01-01",
+        published_kind: "published",
+        genres: ["Fiction"],
+        score: 88,
+        metadata_confidence: 0.9,
+        reason: "Reason",
+        status: "saved",
+        source_name: "Feed",
+        recommendation_run_id: "run-1",
+      },
+      {
+        id: 12,
+        title: "Imported Book",
+        author: "Author Two",
+        synopsis: "Synopsis",
+        cover_url: "",
+        source_url: "https://example.org/imported",
+        published_on: "2026-01-01",
+        published_kind: "published",
+        genres: ["Fiction"],
+        score: 91,
+        metadata_confidence: 0.9,
+        reason: "Reason",
+        status: "imported",
+        source_name: "Feed",
+        recommendation_run_id: "run-1",
+      },
+    ] as never;
+
+    const disconnectedShortlist = render(Page, {
+      props: {
+        data: disconnectedShortlistData as never,
+        form: null,
+      },
+    }).body;
+    expect(disconnectedShortlist).toContain("Set up Librarr");
+    expect(disconnectedShortlist).not.toContain("Find in Librarr");
+    expect(disconnectedShortlist).toContain("Imported Book");
+  });
+
+  it("forces Settings recovery mode on /, disables library views and non-recovery actions, and renders available snapshots", () => {
+    const fenceDetail =
+      "Profile database is unavailable because an interrupted restore has not been recovered. Restore a valid backup or ask an administrator to clear the restore journal.";
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+
+    const fencedData = {
+      ...createPageData(),
+      restoreFenced: true,
+      restoreFenceDetail: fenceDetail,
+      backupStatus: {
+        ...createPageData().backupStatus,
+        last_error: "That backup is no longer available.",
+        backups: [
+          {
+            id: "bookward-20261128T120000Z-a1b2c3d4",
+            created_at: "2026-11-28T12:00:00Z",
+            size_bytes: 65536,
+          },
+        ],
+      },
+    };
+
+    const { body } = render(Page, {
+      props: {
+        data: fencedData as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain('data-view="settings"');
+    expect(body).toContain("Recovery mode");
+    expect(body).toContain(fenceDetail);
+    expect(body).toContain("That backup is no longer available.");
+    expect(body).toContain("Restore selected backup");
+    expect(body).toContain('value="bookward-20261128T120000Z-a1b2c3d4"');
+    expect(body).toContain('data-recovery-locked="true"');
+    expect(body).not.toContain("Find your next favorite.");
+    expect(body).not.toContain('aria-label="Refresh recommendations"');
+    // Library nav buttons have disabled="" while Settings has aria-current="page" and no disabled="".
+    const primaryNavMatch = body.match(
+      /<nav[^>]*aria-label="Primary navigation"[^>]*>([\s\S]*?)<\/nav>/,
+    );
+    expect(primaryNavMatch).not.toBeNull();
+    const navButtons = primaryNavMatch![1]!.split("<button").slice(1);
+    expect(navButtons).toHaveLength(5);
+    const settingsBtn = navButtons.find((chunk) => chunk.includes("<span>Settings</span>"));
+    const discoverBtn = navButtons.find((chunk) => chunk.includes("<span>Discover</span>"));
+    const shortlistBtn = navButtons.find((chunk) => chunk.includes("<span>Shortlist</span>"));
+    expect(discoverBtn).toContain('disabled=""');
+    expect(shortlistBtn).toContain('disabled=""');
+    expect(settingsBtn).toContain('aria-current="page"');
+    expect(settingsBtn).not.toContain('disabled=""');
+  });
+
+  it("explains the interrupted restore and directs readers to an administrator when zero valid snapshots exist", () => {
+    const fenceDetail =
+      "Profile database is unavailable because an interrupted restore has not been recovered. Restore a valid backup or ask an administrator to clear the restore journal.";
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const fencedEmptyData = {
+      ...createPageData(),
+      restoreFenced: true,
+      restoreFenceDetail: fenceDetail,
+      backupStatus: {
+        ...createPageData().backupStatus,
+        last_error: fenceDetail,
+        backups: [],
+      },
+    };
+
+    const { body } = render(Page, {
+      props: {
+        data: fencedEmptyData as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain(fenceDetail);
+    expect(body).toContain(
+      "No valid backup snapshots are available after the interrupted restore. Ask the host operator to clear the restore journal",
+    );
+    expect(body).not.toContain("Create a backup before using restore.");
+  });
+
   it("renders OPML import, export, profile guard, and skip reasons in ?view=sources", () => {
     mockPage.url = new URL("http://bookward.test/?view=sources");
     mockPage.shallow = null;
@@ -280,5 +446,125 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain("2 added · 1 duplicate · 1 skipped");
     expect(body).toContain("http://insecure.example/feed.xml");
     expect(body).toContain("Only public HTTPS feed URLs are allowed.");
+  });
+
+  it("shows cold-start setup guidance with import and source actions on empty Discover when readCount is 0 and no prior decisions exist", () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+
+    const { body } = render(Page, {
+      props: {
+        data: {
+          ...createPageData(),
+          readCount: 0,
+          priorDecisionCount: 0,
+          preparation: { active: false, scanning: false, scoring: false },
+        } as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain("Set up your recommendations");
+    expect(body).toContain("Import reading history");
+    expect(body).toContain("Manage sources");
+    expect(body).toContain("Scan feeds");
+    expect(body).not.toContain("You are all caught up");
+  });
+
+  it("shows background preparation states for feed scans and catalog rescoring on empty Discover", () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+
+    const scanRender = render(Page, {
+      props: {
+        data: {
+          ...createPageData(),
+          readCount: 0,
+          priorDecisionCount: 0,
+          preparation: { active: true, scanning: true, scoring: false },
+        } as never,
+        form: null,
+      },
+    });
+    expect(scanRender.body).toContain("Scanning starter feeds");
+    expect(scanRender.body).toContain("Import reading history");
+    expect(scanRender.body).toContain("Manage sources");
+    expect(scanRender.body).not.toContain("You are all caught up");
+
+    const scoreRender = render(Page, {
+      props: {
+        data: {
+          ...createPageData(),
+          readCount: 0,
+          priorDecisionCount: 0,
+          preparation: { active: true, scanning: false, scoring: true },
+        } as never,
+        form: null,
+      },
+    });
+    expect(scoreRender.body).toContain("Preparing recommendations");
+    expect(scoreRender.body).not.toContain("You are all caught up");
+  });
+
+  it("displays 'You are all caught up' on empty Discover only when reads or prior candidate decisions exist", () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+
+    const withReads = render(Page, {
+      props: {
+        data: {
+          ...createPageData(),
+          readCount: 12,
+          priorDecisionCount: 0,
+          preparation: { active: false, scanning: false, scoring: false },
+        } as never,
+        form: null,
+      },
+    });
+    expect(withReads.body).toContain("You are all caught up");
+    expect(withReads.body).toContain("Refresh recommendations");
+
+    const withPriorDecisionsOnly = render(Page, {
+      props: {
+        data: {
+          ...createPageData(),
+          readCount: 0,
+          priorDecisionCount: 3,
+          preparation: { active: false, scanning: false, scoring: false },
+        } as never,
+        form: null,
+      },
+    });
+    expect(withPriorDecisionsOnly.body).toContain("You are all caught up");
+    expect(withPriorDecisionsOnly.body).toContain("Refresh recommendations");
+  });
+
+  it("renders #csv-import-settings in Settings without duplicating CSV or RSS import forms on Discover", () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+    const discoverRender = render(Page, {
+      props: {
+        data: {
+          ...createPageData(),
+          readCount: 0,
+          priorDecisionCount: 0,
+          preparation: { active: false, scanning: false, scoring: false },
+        } as never,
+        form: null,
+      },
+    });
+    expect(discoverRender.body).not.toContain('action="?/importCsv"');
+    expect(discoverRender.body).not.toContain('action="?/configureGoodreads"');
+
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+    const settingsRender = render(Page, {
+      props: {
+        data: createPageData() as never,
+        form: null,
+      },
+    });
+    expect(settingsRender.body).toContain('id="csv-import-settings"');
+    expect(settingsRender.body).toContain('action="?/importCsv"');
   });
 });

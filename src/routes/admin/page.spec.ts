@@ -152,4 +152,65 @@ describe('admin page SSR', () => {
 		);
 		expect(body.match(/Registry snapshot temporarily deferred\./g)).toHaveLength(1);
 	});
+
+	it('renders Restore fenced warning badges as read-only status for fenced accounts and unattached profiles', () => {
+		const { body } = render(AdminPage, {
+			props: {
+				data: {
+					theme: DEFAULT_THEME,
+					mode: DEFAULT_MODE,
+					themeCss: null,
+					themeColor: getThemeColor(DEFAULT_THEME, 'dark'),
+					user: {
+						id: 'admin-2',
+						profile_id: 'profile-admin-2',
+						username: 'second-admin',
+						has_local_username: true,
+						display_name: 'Second Admin',
+						role: 'admin',
+						must_change_password: false
+					},
+					current_user_id: 'admin-2',
+					accounts: [
+						{
+							id: 'admin-2',
+							profile_id: 'profile-admin-2',
+							username: 'second-admin',
+							has_local_username: true,
+							display_name: 'Second Admin',
+							role: 'admin',
+							status: 'active',
+							has_restore_journal: false
+						},
+						{
+							id: 'fenced-user',
+							profile_id: 'profile-fenced',
+							username: 'fenced-reader',
+							has_local_username: true,
+							display_name: 'Fenced Reader',
+							role: 'user',
+							status: 'disabled',
+							has_restore_journal: true
+						}
+					],
+					unattached_fenced_profiles: [
+						{
+							profile_id: 'legacy',
+							profile_status: 'disabled',
+							has_restore_journal: true
+						}
+					],
+					identityBackup: null,
+					password_enabled: true
+				},
+				form: null
+			}
+		});
+
+		expect(body).toContain('Restore fenced');
+		expect(body.match(/Restore fenced/g) ?? []).toHaveLength(2);
+		expect(body).not.toContain('Clear restore journal');
+		expect(body).not.toContain('clearRestoreJournal');
+		expect(body).not.toContain('Type CLEAR to confirm.');
+	});
 });
