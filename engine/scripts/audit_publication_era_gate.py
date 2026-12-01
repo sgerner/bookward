@@ -22,7 +22,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from afterword_engine.decision_evidence import _runtime_source_lineage
 from afterword_engine.embeddings import content_hash
-from afterword_engine.identity import book_identity_match_index, book_row_identity_match_keys
+from afterword_engine.identity import ReadIdentityIndex
+from afterword_engine.ingestion import read_identity_rows_with_current_verified_work_ids
 from afterword_engine.publication_year_metadata import attach_publication_years
 from afterword_engine.ranking import rank_candidates
 from afterword_engine.scoring import document
@@ -30,13 +31,49 @@ from afterword_engine.scoring import document
 
 def audit(capture: dict, provenance: dict) -> dict:
     reads = [dict(item) for item in capture['reads'] if 1 <= float(item.get('rating') or 0) <= 5]
-    excluded = book_identity_match_index(capture['reads'])
+    excluded = ReadIdentityIndex.from_reads(
+        read_identity_rows_with_current_verified_work_ids(
+            capture['reads'], capture.get('read_metadata', [])
+        )
+    )
+    quality_by_candidate_id = {
+        int(item['candidate_id']): item
+        for item in capture.get('candidate_quality', [])
+        if item.get('candidate_id') is not None
+    }
     enabled = {int(item['id']) for item in capture['sources'] if item.get('enabled')}
-    candidates = [dict(item) for item in capture['candidates']
-                  if item.get('status') in {'new', 'recommended'}
-                  and item.get('quality_status') == 'accepted'
-                  and int(item['source_id']) in enabled
-                  and not book_row_identity_match_keys(item) & excluded]
+    candidates = []
+    for raw_item in capture['candidates']:
+        item = dict(raw_item)
+        if item.get('status') not in {'new', 'recommended', 'maybe_later'}:
+            continue
+        if int(item['source_id']) not in enabled:
+            continue
+        qrow = quality_by_candidate_id.get(int(item['id']), {})
+        quality_status = item.get('quality_status') or qrow.get('quality_status')
+        if quality_status != 'accepted':
+            continue
+        isbn_verified = item.get('quality_isbn_verified')
+        if isbn_verified is None:
+            isbn_verified = qrow.get('isbn_verified')
+        match_item = {
+            **item,
+            'quality_openlibrary_work_id': (
+                item.get('quality_openlibrary_work_id') or qrow.get('openlibrary_work_id') or ''
+            ),
+            'quality_work_id': item.get('quality_work_id') or qrow.get('work_id') or '',
+            'quality_provider': item.get('quality_provider') or qrow.get('provider') or '',
+            'quality_provider_id': item.get('quality_provider_id') or qrow.get('provider_id') or '',
+            'quality_isbn13': item.get('quality_isbn13') or qrow.get('isbn13') or '',
+            'quality_isbn10': item.get('quality_isbn10') or qrow.get('isbn10') or '',
+            'quality_isbn_verified': isbn_verified,
+            'quality_status': quality_status,
+            'quality_audit_version': (
+                item.get('quality_audit_version') or qrow.get('audit_version') or ''
+            ),
+        }
+        if not excluded.matches(match_item):
+            candidates.append(item)
     db = sqlite3.connect(':memory:')
     db.row_factory = sqlite3.Row
     db.executescript('''
