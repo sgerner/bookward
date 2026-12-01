@@ -1289,6 +1289,135 @@ def test_article_led_subtitle_sequels_do_not_match_each_other(database):
     }
 
 
+def test_asymmetric_identity_lookup_rejects_sequel_prefix_collisions_and_keeps_bare_matches():
+    from afterword_engine.identity import (
+        AsymmetricIdentityLookup,
+        BookIdentityProfile,
+        book_rows_match_asymmetrically,
+    )
+
+    gunslinger = {
+        "id": 1,
+        "title": "The Dark Tower: The Gunslinger",
+        "author": "Stephen King",
+    }
+    drawing = {
+        "id": 2,
+        "title": "The Dark Tower: The Drawing of the Three",
+        "author": "Stephen King",
+    }
+    bare = {
+        "id": 3,
+        "title": "The Dark Tower",
+        "author": "Stephen King",
+    }
+    coauthored = {
+        "id": 4,
+        "title": "This Is How You Lose the Time War",
+        "author": "Amal El-Mohtar",
+        "additional_authors": "Max Gladstone",
+    }
+    apple_cand = {
+        "id": 5,
+        "title": "Localized Apple Title",
+        "author": "Catalog Byline",
+        "quality_provider": "apple_books",
+        "quality_work_id": "",
+        "quality_provider_id": "1440858654",
+    }
+
+    assert not book_rows_match_asymmetrically(gunslinger, drawing)
+    assert not book_rows_match_asymmetrically(drawing, gunslinger)
+    assert book_rows_match_asymmetrically(bare, gunslinger)
+    assert book_rows_match_asymmetrically(gunslinger, bare)
+
+    lookup = AsymmetricIdentityLookup.from_rows([gunslinger, coauthored, apple_cand])
+    assert lookup.matches(bare)
+    assert lookup.matches_profile(BookIdentityProfile.from_row(bare))
+    assert not lookup.matches(drawing)
+    assert not lookup.matches_profile(BookIdentityProfile.from_row(drawing))
+    assert [row["id"] for row in lookup.matching_rows(bare)] == [1]
+    assert lookup.matching_rows(drawing) == []
+    assert [
+        row["id"]
+        for row in lookup.matching_rows(
+            {"title": "This Is How You Lose the Time War", "author": "Max Gladstone"}
+        )
+    ] == [4]
+    assert [
+        row["id"]
+        for row in lookup.matching_rows(
+            {
+                "title": "Different Read Title",
+                "author": "Different Read Author",
+                "quality_provider": "apple_books",
+                "quality_work_id": "",
+                "quality_provider_id": "1440858654",
+            }
+        )
+    ] == [5]
+
+
+def test_score_all_shelf_boost_and_currently_reading_do_not_collide_across_series_sequels(
+    database,
+):
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM goodreads_shelf_items")
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,5,'goodreads_csv')",
+            ("Anchor Novel", "Anchor Author"),
+        )
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author) VALUES(?,?,?,?)",
+            [
+                ("to-read", "goodreads_rss", "The Dark Tower: The Gunslinger", "Stephen King"),
+                (
+                    "currently-reading",
+                    "goodreads_rss",
+                    "The Broken Earth: The Stone Sky",
+                    "N. K. Jemisin",
+                ),
+            ],
+        )
+
+    drawing_cid = add_candidate(
+        "The Dark Tower: The Drawing of the Three",
+        "Stephen King",
+        status="new",
+    )
+    obelisk_cid = add_candidate(
+        "The Broken Earth: The Obelisk Gate",
+        "N. K. Jemisin",
+        status="new",
+    )
+    with transaction() as con:
+        con.executemany(
+            "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+            [(drawing_cid,), (obelisk_cid,)],
+        )
+
+    class FakeEmbedder:
+        name, model = "test", "shelf-sequel-isolation"
+
+        async def embed(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    assert asyncio.run(score_all(embedder=FakeEmbedder())) == 2
+    with transaction() as con:
+        rows_by_id = {
+            row["id"]: dict(row)
+            for row in con.execute(
+                "SELECT id, status, explanation FROM candidates WHERE id IN (?,?)",
+                (drawing_cid, obelisk_cid),
+            ).fetchall()
+        }
+    assert rows_by_id[drawing_cid]["status"] == "recommended"
+    assert "On your Goodreads to-read shelf" not in rows_by_id[drawing_cid]["explanation"]
+    assert rows_by_id[obelisk_cid]["status"] == "recommended"
+
+
 def test_book_identity_profile_parses_once_and_matches_legacy_helpers(monkeypatch):
     from afterword_engine import identity as identity_module
     from afterword_engine.identity import (
@@ -1692,7 +1821,7 @@ def test_overview_recommendations_digest_scoring_and_dedupe_parse_each_row_once(
 
     deduped_count, dedupe_counts, dedupe_rows = measure_parses(run_dedupe)
     assert deduped_count == 3  # read_dup_id, shortlist_dup_id, dup_low_id
+    assert deduped_count > 0
     assert dedupe_counts == {"from_row": 11, "split_title": 11, "author_keys": 11}
     assert max(dedupe_rows.values()) == 1
     assert saved_id != imported_id
-
