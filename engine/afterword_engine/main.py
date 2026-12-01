@@ -90,6 +90,13 @@ from .http_bounds import (
     stream_json_async,
 )
 from .security import safe_error_message, validate_public_url, validate_service_url
+from .opml import (
+    OPML_FILENAME,
+    OPML_MAX_BYTES,
+    OPMLTooLargeError,
+    export_sources_opml,
+    import_opml_sources,
+)
 from .jobs import enqueue_job, worker_loop
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, _vector_dimensions
 from .ranking import normalize_explanation_items, rank_candidates
@@ -191,7 +198,7 @@ QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS = 120.0
 QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY = "candidate_quality_recovery_chain_started_at"
 QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY = "candidate_quality_recovery_deferred_until"
 QUALITY_RETRY_QUARANTINED_BEFORE_KEY = "candidate_quality_retry_quarantined_before"
-GOODREADS_RSS_SYNC_HOUR_UTC = 2
+from .read_dates import GOODREADS_RSS_SYNC_HOUR_UTC
 LOGGER = logging.getLogger(__name__)
 _recovery_clock = time.time
 
@@ -899,13 +906,16 @@ def _prepare_candidate_quality_recovery_job() -> tuple[str, float, str]:
 
 
 def _finish_candidate_quality_recovery_job(
-    profile_key: str, started: float
-) -> bool:
+    profile_key: str,
+    started: float,
+    quality: dict[str, Any],
+) -> tuple[bool, str | None]:
     after_ts = _recovery_clock()
     followup_deferred = False
+    followup_job_id = None
     if _has_due_quality_recovery():
         if (after_ts - started) < QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS:
-            _enqueue_candidate_quality_followup()
+            followup_job_id = _enqueue_candidate_quality_followup()
         else:
             _set_quality_recovery_settings(
                 **{
@@ -927,8 +937,18 @@ def _finish_candidate_quality_recovery_job(
                 QUALITY_RETRY_QUARANTINED_BEFORE_KEY: "",
             }
         )
-    enqueue_job("read_work_identities", dedupe=True)
-    return followup_deferred
+    if quality.get("audited", 0) > 0:
+        enqueue_job("read_work_identities", dedupe=True)
+    pool_changed = bool(
+        quality.get("status_changed", 0) > 0
+        or quality.get("rejected", 0) > 0
+        or quality.get("deduped", 0) > 0
+        or quality.get("enriched", 0) > 0
+    )
+    should_score_inline = followup_job_id is None and quality.get("audited", 0) > 0
+    if not should_score_inline and pool_changed:
+        enqueue_job("score", dedupe=True)
+    return followup_deferred, followup_job_id
 
 
 def _load_source_job_context(
@@ -1076,17 +1096,21 @@ async def handle_job(kind: str):
             )
         else:
             quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
-        followup_deferred = await asyncio.to_thread(
+        followup_deferred, followup_job_id = await asyncio.to_thread(
             _finish_candidate_quality_recovery_job,
             profile_key,
             started,
+            quality,
         )
-        scored = await score_all(
-            config.get("embedding_backend"),
-            config.get("embedding_model"),
-            config.get("embedding_url"),
-            config.get("embedding_api_key"),
-        )
+        if followup_job_id is None and quality.get("audited", 0) > 0:
+            scored = await score_all(
+                config.get("embedding_backend"),
+                config.get("embedding_model"),
+                config.get("embedding_url"),
+                config.get("embedding_api_key"),
+            )
+        else:
+            scored = 0
         return {**quality, "scored": scored, "followup_deferred": followup_deferred}
     if kind.startswith("source:"):
         try:
@@ -2554,11 +2578,10 @@ def _load_llm_rerank_inputs(connection, interaction_events: list[dict[str, Any]]
         if not batch:
             continue
         marks = ",".join("?" for _ in batch)
+        projection = _candidate_quality_identity_projection(connection)
         try:
             found = fetch(
-                "SELECT c.id,c.source_url,c.isbn13,c.isbn10,"
-                "q.work_id quality_work_id,q.provider quality_provider,"
-                "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10 "
+                f"SELECT c.id,c.source_url,c.isbn13,c.isbn10,{projection} "
                 "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                 f"WHERE c.id IN ({marks})",
                 batch,
@@ -3447,8 +3470,43 @@ def _load_reading_history_rater_inputs(
     return config, rated_reads, read_embedding_rows
 
 
+_SQLITE_MAX_INTEGER = (1 << 63) - 1
+_POSITIVE_SCORE_ID_RE = re.compile(r"[1-9]\d*")
+
+
+def _parse_reading_history_score_ids(raw_values: Sequence[str | int]) -> list[int]:
+    tokens: list[str] = []
+    for raw in raw_values:
+        if isinstance(raw, bool):
+            raise HTTPException(400, "Invalid reading history score IDs.")
+        if isinstance(raw, int):
+            if raw < 1 or raw > _SQLITE_MAX_INTEGER:
+                raise HTTPException(400, "Invalid reading history score IDs.")
+            tokens.append(str(raw))
+            continue
+        if not isinstance(raw, str):
+            raise HTTPException(400, "Invalid reading history score IDs.")
+        parts = raw.split(",")
+        if not parts or any(not part.strip() for part in parts):
+            raise HTTPException(400, "Invalid reading history score IDs.")
+        tokens.extend(part.strip() for part in parts)
+    if not (1 <= len(tokens) <= READING_HISTORY_SCORE_MAX_LIMIT):
+        raise HTTPException(400, "Invalid reading history score IDs.")
+    parsed: list[int] = []
+    for token in tokens:
+        if not token.isascii() or not _POSITIVE_SCORE_ID_RE.fullmatch(token):
+            raise HTTPException(400, "Invalid reading history score IDs.")
+        value = int(token)
+        if value < 1 or value > _SQLITE_MAX_INTEGER:
+            raise HTTPException(400, "Invalid reading history score IDs.")
+        parsed.append(value)
+    return list(dict.fromkeys(parsed))
+
+
 def _load_reading_history_score_inputs(
-    offset: int, limit: int
+    offset: int,
+    limit: int,
+    requested_ids: Sequence[int] | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -3457,11 +3515,30 @@ def _load_reading_history_score_inputs(
     list[dict[str, Any]],
 ]:
     with connect() as connection:
-        items = [dict(item) for item in connection.execute(
-            "SELECT id,title,author,rating,read_at,source,created_at FROM reads "
-            f"ORDER BY {READS_RECENT_ORDER_SQL} LIMIT ? OFFSET ?",
-            (limit, offset),
-        ).fetchall()]
+        if requested_ids is not None:
+            unique_ids = list(dict.fromkeys(requested_ids))
+            if not unique_ids:
+                return [], [], {}, [], []
+            id_placeholders = ",".join("?" for _ in unique_ids)
+            rows_by_id = {
+                int(item["id"]): dict(item)
+                for item in connection.execute(
+                    "SELECT id,title,author,rating,read_at,source,created_at FROM reads "
+                    f"WHERE id IN ({id_placeholders})",
+                    unique_ids,
+                ).fetchall()
+            }
+            items = [
+                rows_by_id[read_id]
+                for read_id in unique_ids
+                if read_id in rows_by_id
+            ]
+        else:
+            items = [dict(item) for item in connection.execute(
+                "SELECT id,title,author,rating,read_at,source,created_at FROM reads "
+                f"ORDER BY {READS_RECENT_ORDER_SQL} LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()]
         if not items:
             return [], [], {}, [], []
         candidate_keys = list(dict.fromkeys(
@@ -3489,21 +3566,26 @@ def _load_reading_history_score_inputs(
 
 @app.get("/api/reading-history/scores")
 async def reading_history_scores(
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(
-        default=READING_HISTORY_SCORE_MAX_LIMIT,
-        ge=1,
-        le=READING_HISTORY_SCORE_MAX_LIMIT,
-    ),
+    ids: Annotated[list[str] | None, Query()] = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[
+        int,
+        Query(ge=1, le=READING_HISTORY_SCORE_MAX_LIMIT),
+    ] = READING_HISTORY_SCORE_MAX_LIMIT,
 ):
     """Rank a bounded slice of read books against the current reading profile."""
+    requested_ids = (
+        _parse_reading_history_score_ids(ids) if ids is not None else None
+    )
     (
         items,
         existing_candidates,
         config,
         rated_reads,
         read_embedding_rows,
-    ) = await asyncio.to_thread(_load_reading_history_score_inputs, offset, limit)
+    ) = await asyncio.to_thread(
+        _load_reading_history_score_inputs, offset, limit, requested_ids
+    )
     if not items:
         return []
     candidates_by_identity = {}
@@ -3580,6 +3662,50 @@ async def reading_history_scores(
         LOGGER.exception("Could not calculate current-profile reading history scores")
         raise
 
+def _candidate_quality_identity_projection(connection=None) -> str:
+    if connection is None:
+        return (
+            "q.openlibrary_work_id quality_openlibrary_work_id,"
+            "q.work_id quality_work_id,q.provider quality_provider,"
+            "q.provider_id AS quality_provider_id,"
+            "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
+            "COALESCE(q.isbn_verified,0) quality_isbn_verified,"
+            "q.quality_status quality_status,q.audit_version quality_audit_version"
+        )
+    available = {
+        str(col[1])
+        for col in connection.execute("PRAGMA table_info(candidate_quality)").fetchall()
+    }
+    ol_expr = (
+        "q.openlibrary_work_id"
+        if "openlibrary_work_id" in available
+        else "''"
+    )
+    provider_id_expr = (
+        "q.provider_id"
+        if "provider_id" in available
+        else "''"
+    )
+    verified_expr = (
+        "COALESCE(q.isbn_verified,0)"
+        if "isbn_verified" in available
+        else "0"
+    )
+    version_expr = (
+        "q.audit_version"
+        if "audit_version" in available
+        else "''"
+    )
+    return (
+        f"{ol_expr} quality_openlibrary_work_id,"
+        "q.work_id quality_work_id,q.provider quality_provider,"
+        f"{provider_id_expr} AS quality_provider_id,"
+        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
+        f"{verified_expr} quality_isbn_verified,"
+        f"q.quality_status quality_status,{version_expr} quality_audit_version"
+    )
+
+
 def _recommendation_identity_context(connection=None):
     fetch = (
         lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()]
@@ -3600,10 +3726,9 @@ def _recommendation_identity_context(connection=None):
         read_rows, read_metadata_rows
     )
     read_identity_index = ReadIdentityIndex.from_reads(read_identity_rows)
+    projection = _candidate_quality_identity_projection(connection)
     shortlist_rows = fetch(
-        "SELECT c.*,q.work_id quality_work_id,q.provider quality_provider,"
-        "q.provider_id AS quality_provider_id,"
-        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10 "
+        f"SELECT c.*,{projection} "
         "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
         "WHERE c.status IN ('saved','imported')"
     )
@@ -3666,13 +3791,10 @@ def _recommendation_rows(
         if is_decision_archive
         else " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, c.score DESC, c.id DESC"
     )
+    projection = _candidate_quality_identity_projection(connection)
     query = (
-        "SELECT c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
-        "q.metadata_confidence,q.quality_status,"
-        "q.work_id quality_work_id,"
-        "q.provider quality_provider,q.provider_id AS quality_provider_id,"
-        "q.isbn13 quality_isbn13,"
-        f"q.isbn10 quality_isbn10{decision_select} "
+        f"SELECT c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
+        f"q.metadata_confidence,{projection}{decision_select} "
         "FROM candidates c "
         "LEFT JOIN sources s ON s.id=c.source_id "
         "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
@@ -4226,6 +4348,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
     with transaction() as con:
         candidate = con.execute(
             "SELECT c.id,c.title,c.author,c.source_url,"
+            "q.openlibrary_work_id quality_openlibrary_work_id,"
             "q.work_id quality_work_id,q.provider quality_provider,"
             "COALESCE(NULLIF(q.isbn13,''),NULLIF(c.isbn13,''),'') quality_isbn13,"
             "COALESCE(NULLIF(q.isbn10,''),NULLIF(c.isbn10,''),'') quality_isbn10 "
@@ -4777,6 +4900,215 @@ def add_source(payload: SourceIn):
         except Exception as exc: raise HTTPException(409,"Source already exists") from exc
     job_id = enqueue_job(f"source:{cursor.lastrowid}", dedupe=True) if payload.enabled else None
     return {"id":cursor.lastrowid, "filters": payload.filters.model_dump(), "job_id":job_id}
+
+
+def _split_genre_query_values(values: Sequence[object]) -> list[str]:
+    parts: list[str] = []
+    for raw in values:
+        if not isinstance(raw, str):
+            continue
+        for item in raw.split(","):
+            cleaned = item.strip()
+            if cleaned:
+                parts.append(cleaned)
+    return parts
+
+
+def _parse_opml_filters(
+    *,
+    raw_filters_json: str | None = None,
+    include_values: Sequence[object] = (),
+    exclude_values: Sequence[object] = (),
+) -> dict[str, list[str]]:
+    if raw_filters_json is not None and raw_filters_json.strip():
+        try:
+            decoded = json.loads(raw_filters_json)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(400, "Invalid source filters") from exc
+        if not isinstance(decoded, dict):
+            raise HTTPException(400, "Invalid source filters")
+        try:
+            return SourceFilters.model_validate(decoded).model_dump()
+        except ValidationError as exc:
+            raise HTTPException(400, "Invalid source filters") from exc
+    try:
+        return SourceFilters(
+            include_genres=_split_genre_query_values(include_values),
+            exclude_genres=_split_genre_query_values(exclude_values),
+        ).model_dump()
+    except ValidationError as exc:
+        raise HTTPException(400, "Invalid source filters") from exc
+
+
+_OPML_IMPORT_OPENAPI_EXTRA: dict[str, Any] = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            "multipart/form-data": {
+                "schema": {
+                    "type": "object",
+                    "required": ["file"],
+                    "properties": {
+                        "file": {"type": "string", "format": "binary"},
+                        "lifecycle": {
+                            "type": "string",
+                            "enum": ["permanent", "one_time"],
+                            "default": "permanent",
+                        },
+                        "filters": {"type": "string"},
+                        "include_genres": {"type": "string"},
+                        "exclude_genres": {"type": "string"},
+                    },
+                }
+            },
+            "application/xml": {"schema": {"type": "string"}},
+            "text/xml": {"schema": {"type": "string"}},
+            "text/x-opml": {"schema": {"type": "string"}},
+        },
+    }
+}
+
+
+def _export_sources_opml_response() -> Response:
+    payload = export_sources_opml()
+    return Response(
+        content=payload,
+        media_type="application/xml; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{OPML_FILENAME}"',
+        },
+    )
+
+
+@fenced_async
+async def _import_opml_request(
+    request: Request,
+    *,
+    lifecycle_query: str | None = None,
+    include_genres_query: list[str] | None = None,
+    exclude_genres_query: list[str] | None = None,
+) -> dict[str, Any]:
+    content_type = (request.headers.get("content-type") or "").lower()
+    raw_content_length = request.headers.get("content-length")
+    is_multipart = content_type.startswith("multipart/form-data")
+    if raw_content_length is not None and raw_content_length.strip():
+        try:
+            declared_length = int(raw_content_length.strip())
+        except ValueError as exc:
+            raise HTTPException(400, "Invalid Content-Length header") from exc
+        max_wire_bytes = OPML_MAX_BYTES + (65_536 if is_multipart else 0)
+        if declared_length > max_wire_bytes:
+            raise HTTPException(413, "OPML file is larger than 2 MB")
+
+    if is_multipart:
+        try:
+            form_ctx = request.form(
+                max_files=4,
+                max_fields=16,
+                max_part_size=OPML_MAX_BYTES + 1024,
+            )
+            async with form_ctx as form:
+                part = form.get("file")
+                if part is None:
+                    raise HTTPException(400, "Choose an OPML file to import")
+                if hasattr(part, "read"):
+                    buf = bytearray()
+                    while chunk := await part.read(256 * 1024):  # type: ignore[union-attr]
+                        buf.extend(chunk)
+                        if len(buf) > OPML_MAX_BYTES:
+                            raise HTTPException(413, "OPML file is larger than 2 MB")
+                    content = bytes(buf)
+                elif isinstance(part, str):
+                    content = part.encode("utf-8")
+                    if len(content) > OPML_MAX_BYTES:
+                        raise HTTPException(413, "OPML file is larger than 2 MB")
+                else:
+                    raise HTTPException(400, "Choose an OPML file to import")
+
+                form_lifecycle = form.get("lifecycle")
+                raw_lifecycle = (
+                    form_lifecycle.strip()
+                    if isinstance(form_lifecycle, str) and form_lifecycle.strip()
+                    else (lifecycle_query or "permanent")
+                )
+                raw_filters_field = form.get("filters")
+                raw_filters_json = (
+                    raw_filters_field if isinstance(raw_filters_field, str) else None
+                )
+                include_values: list[object] = [
+                    *form.getlist("include_genres"),
+                    *form.getlist("includeGenres"),
+                    *(include_genres_query or []),
+                ]
+                exclude_values: list[object] = [
+                    *form.getlist("exclude_genres"),
+                    *form.getlist("excludeGenres"),
+                    *(exclude_genres_query or []),
+                ]
+        except HTTPException:
+            raise
+        except Exception as exc:
+            if "413" in str(exc) or "too large" in str(exc).lower():
+                raise HTTPException(413, "OPML file is larger than 2 MB") from exc
+            raise HTTPException(400, "Invalid multipart OPML upload") from exc
+    else:
+        buf = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > OPML_MAX_BYTES:
+                raise HTTPException(413, "OPML file is larger than 2 MB")
+        content = bytes(buf)
+        raw_lifecycle = (lifecycle_query or "permanent").strip()
+        raw_filters_json = None
+        include_values = list(include_genres_query or [])
+        exclude_values = list(exclude_genres_query or [])
+
+    if raw_lifecycle not in {"permanent", "one_time"}:
+        raise HTTPException(400, "Source lifecycle must be 'permanent' or 'one_time'")
+    lifecycle_literal: Literal["permanent", "one_time"] = (
+        "one_time" if raw_lifecycle == "one_time" else "permanent"
+    )
+    filters = _parse_opml_filters(
+        raw_filters_json=raw_filters_json,
+        include_values=include_values,
+        exclude_values=exclude_values,
+    )
+
+    try:
+        return await asyncio.to_thread(
+            import_opml_sources,
+            content,
+            lifecycle=lifecycle_literal,
+            filters=filters,
+            reject_inline_nyt_key=_reject_inline_nyt_key,
+            validate_url=validate_public_url,
+        )
+    except OPMLTooLargeError as exc:
+        raise HTTPException(413, safe_error_message(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, safe_error_message(exc)) from exc
+
+
+@app.get("/api/sources/opml")
+def export_opml_sources():
+    return _export_sources_opml_response()
+
+
+@app.post("/api/sources/opml", openapi_extra=_OPML_IMPORT_OPENAPI_EXTRA)
+async def import_opml(
+    request: Request,
+    lifecycle: str | None = Query(default=None),
+    include_genres: list[str] | None = Query(default=None),
+    exclude_genres: list[str] | None = Query(default=None),
+):
+    return await _import_opml_request(
+        request,
+        lifecycle_query=lifecycle,
+        include_genres_query=include_genres,
+        exclude_genres_query=exclude_genres,
+    )
 
 
 def _is_builtin_demo_source(source) -> bool:
@@ -5440,15 +5772,12 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
         items: list[dict[str, Any]] = []
         if ids:
             placeholders = ",".join("?" for _ in ids)
+            projection = _candidate_quality_identity_projection(connection)
             candidate_rows = {
                 int(item["id"]): dict(item)
                 for item in connection.execute(
-                    "SELECT c.*,s.name source_name,COALESCE(s.enabled,1) source_enabled,"
-                    "q.metadata_confidence,q.quality_status,"
-                    "q.work_id quality_work_id,"
-                    "q.provider quality_provider,q.provider_id AS quality_provider_id,"
-                    "q.isbn13 quality_isbn13,"
-                    "q.isbn10 quality_isbn10 "
+                    f"SELECT c.*,s.name source_name,COALESCE(s.enabled,1) source_enabled,"
+                    f"q.metadata_confidence,{projection} "
                     "FROM candidates c "
                     "JOIN sources s ON s.id=c.source_id "
                     "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
@@ -6022,6 +6351,8 @@ def api_root():
             "undo": "POST /api/v1/recommendations/{id}/undo",
             "mark_read": "POST /api/v1/recommendations/{id}/read",
             "sources": "GET /api/v1/sources",
+            "sources_opml_export": "GET /api/v1/sources/opml",
+            "sources_opml_import": "POST /api/v1/sources/opml",
             "sync": "POST /api/v1/sync",
         },
     }
@@ -6118,6 +6449,26 @@ async def api_source_preview(payload: SourcePreviewIn):
 @api_v1.post("/sources")
 def api_add_source(payload: SourceIn):
     return add_source(payload)
+
+
+@api_v1.get("/sources/opml")
+def api_export_opml_sources():
+    return export_opml_sources()
+
+
+@api_v1.post("/sources/opml", openapi_extra=_OPML_IMPORT_OPENAPI_EXTRA)
+async def api_import_opml(
+    request: Request,
+    lifecycle: str | None = Query(default=None),
+    include_genres: list[str] | None = Query(default=None),
+    exclude_genres: list[str] | None = Query(default=None),
+):
+    return await import_opml(
+        request,
+        lifecycle=lifecycle,
+        include_genres=include_genres,
+        exclude_genres=exclude_genres,
+    )
 
 
 @api_v1.put("/sources/{source_id}/toggle")
