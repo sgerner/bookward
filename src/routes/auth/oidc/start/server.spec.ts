@@ -4,11 +4,20 @@ const { engine } = vi.hoisted(() => ({ engine: vi.fn() }));
 
 vi.mock('#lib/server/engine.js', () => ({
 	EngineError: class EngineError extends Error {
-		status = 500;
+		constructor(
+			message = 'Engine error',
+			readonly status = 500,
+			readonly retryAfterSeconds?: number | boolean,
+			readonly unavailable?: boolean,
+			readonly code?: string
+		) {
+			super(message);
+		}
 	},
 	engine,
 }));
 
+import { EngineError } from '#lib/server/engine.js';
 import { GET } from './+server';
 
 describe('OIDC login start route', () => {
@@ -71,5 +80,57 @@ describe('OIDC login start route', () => {
 			url: new URL('https://bookward.test/auth/oidc/start?intent=login&next=%2Faccount'),
 			cookies: { set: vi.fn(), delete: vi.fn() },
 		} as never)).rejects.toMatchObject({ status: 303, location: '/login?error=sso&next=%2Faccount' });
+	});
+
+	it('redirects link and enroll start failures and unsafe URLs to /account via HTTP 303 instead of HTTP 500', async () => {
+		const cookies = { set: vi.fn(), delete: vi.fn() };
+
+		engine.mockRejectedValueOnce(new EngineError('The SSO provider could not be reached', 502, undefined, undefined, 'oidc_provider_unavailable'));
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/start?intent=link'),
+			cookies,
+		} as never)).rejects.toMatchObject({ status: 303, location: '/account?link_error=unavailable' });
+
+		engine.mockRejectedValueOnce(new EngineError('Single sign-on is not configured', 404, undefined, undefined, 'oidc_not_configured'));
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/start?intent=enroll'),
+			cookies,
+		} as never)).rejects.toMatchObject({ status: 303, location: '/account?enroll_error=unavailable' });
+
+		engine.mockRejectedValueOnce(new EngineError('Too many pending SSO sign-ins.', 429, undefined, undefined, 'rate_limited'));
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/start?intent=link'),
+			cookies,
+		} as never)).rejects.toMatchObject({ status: 303, location: '/account?link_error=rate_limited' });
+
+		engine.mockRejectedValueOnce(new EngineError('Sign in again before linking', 401, undefined, undefined, 'reauth_required'));
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/start?intent=link'),
+			cookies,
+		} as never)).rejects.toMatchObject({ status: 303, location: '/account?reauth=1' });
+
+		engine.mockRejectedValueOnce(new EngineError('Authentication required', 401, undefined, undefined, 'session_required'));
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/start?intent=link'),
+			cookies,
+		} as never)).rejects.toMatchObject({ status: 303, location: '/login?next=%2Faccount' });
+
+		engine.mockRejectedValueOnce(new EngineError('Link an SSO identity first', 400, undefined, undefined, 'no_linked_identity'));
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/start?intent=enroll'),
+			cookies,
+		} as never)).rejects.toMatchObject({ status: 303, location: '/account?enroll_error=no_identity' });
+
+		engine.mockResolvedValueOnce({ authorization_url: 'http://auth.example/authorize', csrf: 'csrf-value' });
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/start?intent=link'),
+			cookies,
+		} as never)).rejects.toMatchObject({ status: 303, location: '/account?link_error=unavailable' });
+
+		engine.mockResolvedValueOnce({ authorization_url: 'not-a-valid-url', csrf: 'csrf-value' });
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/start?intent=enroll'),
+			cookies,
+		} as never)).rejects.toMatchObject({ status: 303, location: '/account?enroll_error=unavailable' });
 	});
 });

@@ -37,6 +37,7 @@ function sampleBook(overrides: Record<string, unknown> = {}) {
     published_on: "1969-03-01",
     published_kind: "published",
     genres: ["Science fiction", "Speculative"],
+    series_label: null,
     score: 81.24,
     metadata_confidence: 0.95,
     explanation: [
@@ -235,5 +236,44 @@ describe("recommendation card presentation", () => {
     expect(body).toContain(
       "This book has not passed Discover catalog quality checks, so it stays off Discover. You can still shortlist it—and remove it later—or mark it read.",
     );
+  });
+
+  it("renders a read-only series badge alongside clean topical genre chips on Discover cards when series_label is present", () => {
+    mockedView = "discover";
+    const { body } = render(Page, {
+      props: {
+        data: basePageData({
+          books: [
+            sampleBook({
+              id: 301,
+              title: "Caliban's War",
+              series_label: "The Expanse #2",
+              genres: ["Science fiction", "Space opera"],
+            }),
+            sampleBook({
+              id: 302,
+              title: "Hell Bent",
+              series_label: "Alex Stern",
+              genres: ["Fantasy", "Dark academia"],
+            }),
+            sampleBook({
+              id: 303,
+              title: "Standalone Novel",
+              series_label: null,
+              genres: ["Literary fiction"],
+            }),
+          ],
+        }) as never,
+        form: null,
+      },
+    });
+
+    const badgeMatches = body.match(/data-series-badge/g) ?? [];
+    expect(badgeMatches).toHaveLength(2);
+    expect(body).toContain("The Expanse #2");
+    expect(body).toContain("Alex Stern");
+    expect(body).toContain("Space opera");
+    expect(body).toContain("Dark academia");
+    expect(body).not.toContain("series:alex_stern");
   });
 });
