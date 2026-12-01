@@ -1,5 +1,6 @@
 <script lang="ts">
   import { applyAction, deserialize, enhance, type SubmitFunction } from "$app/forms";
+  import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
   import { invalidateAll, pushState } from "$app/navigation";
   import { page } from "$app/state";
   import { onMount, tick, untrack } from "svelte";
@@ -209,7 +210,7 @@
   type PageSource = (typeof data.sources)[number];
   type PageHistoryItem = (typeof data.history)[number];
   type PageProfile = typeof data.profile;
-  type PageBackupStatus = typeof data.backupStatus;
+  type PageBackupStatus = BackupStatus;
   type ApiTokenEntry = PageProfile["api_tokens"][number];
   type ActionDeltaPayload = {
     books?: BookStatusDelta[];
@@ -238,7 +239,7 @@
   let workspaceReadCount = $state<number>(untrack(() => data.readCount));
   let workspaceSources = $state<PageSource[]>(untrack(() => data.sources));
   let workspaceProfile = $state<PageProfile>(untrack(() => data.profile));
-  let workspaceBackupStatus = $state<PageBackupStatus>(
+  let workspaceBackupStatus = $state<PageBackupStatus | null>(
     untrack(() => data.backupStatus),
   );
   let workspaceCatalogQuality = $state<CatalogQuality>(
@@ -850,6 +851,21 @@
   const llmProvider = $derived(llmProviderOverride ?? llmRerank.provider);
   const llmApiUrl = $derived(llmApiUrlOverride ?? llmRerank.api_url);
   const llmModel = $derived(llmModelOverride ?? llmRerank.model);
+  $effect(() => {
+    if (activeView !== "settings" || data.backupStatus) return;
+    workspaceBackupStatus = null;
+    const controller = new AbortController();
+    void fetch("/api/backups", { headers: profileHeaders, signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Backup status unavailable");
+        const status: BackupStatus = await response.json();
+        if (!controller.signal.aborted) workspaceBackupStatus = status;
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) workspaceBackupStatus = fallbackBackupStatus;
+      });
+    return () => controller.abort();
+  });
   const catalogQuality = $derived(workspaceCatalogQuality);
   const catalogAudit = $derived(catalogQuality.audit);
   const catalogStatusCounts = $derived.by(() => {
@@ -1784,7 +1800,7 @@
     }
     if (delta.backupStatus) {
       workspaceBackupStatus = {
-        ...workspaceBackupStatus,
+        ...(workspaceBackupStatus ?? fallbackBackupStatus),
         ...delta.backupStatus,
       };
     }
@@ -5170,6 +5186,7 @@
             </section>
             <section class="grid min-w-0 gap-5 lg:grid-cols-2">
               <section class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2">
+                {#if workspaceBackupStatus}
                 <div class="mb-5 flex items-start gap-3">
                   <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"><Database size={19} /></span>
                   <div class="min-w-0 flex-1">
@@ -5342,6 +5359,11 @@
                     {/if}
                   </div>
                 </div>
+                {:else}
+                  <h2 class="text-lg font-semibold text-surface-950-50">Backup &amp; recovery</h2>
+                  <StatusRegion message="Loading backup status…" immediate />
+                  <p class="mt-2 text-sm text-surface-700-300">Loading backup status…</p>
+                {/if}
               </section>
               <form
                 in:fly={{
