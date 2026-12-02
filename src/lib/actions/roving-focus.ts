@@ -66,7 +66,12 @@ export function rovingFocus(node: HTMLElement, initialOptions: RovingFocusOption
 		) {
 			return options.selectedIndex;
 		}
-		const checkedIndex = items.findIndex((item) => item.getAttribute('aria-checked') === 'true');
+		const checkedIndex = items.findIndex(
+			(item) =>
+				item.getAttribute('aria-checked') === 'true' ||
+				item.getAttribute('aria-selected') === 'true' ||
+				item.getAttribute('aria-pressed') === 'true',
+		);
 		return checkedIndex >= 0 ? checkedIndex : 0;
 	};
 
