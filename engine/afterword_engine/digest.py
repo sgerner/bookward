@@ -26,7 +26,7 @@ import httpx
 from .config import settings
 from .database import RestoreEpochError, fenced_async, row, rows, transaction, upsert_setting
 from .http_bounds import stream_bytes_async
-from .identity import ReadIdentityIndex, book_row_identity_match_keys
+from .identity import ReadIdentityIndex, book_row_exact_and_prefix_match_keys
 from .ingestion import (
     apply_eligible_source_attribution,
     read_identity_rows_with_current_verified_work_ids,
@@ -405,8 +405,15 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
     selected = []
     seen_keys = set()
     for item in result:
-        keys = book_row_identity_match_keys(item)
-        if read_index.matches(item) or shortlist_index.matches(item) or keys & seen_keys:
+        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
+        candidate_keys = (exact_keys, prefix_keys)
+        if (
+            read_index.matches(item, candidate_keys=candidate_keys)
+            or shortlist_index.matches(item, candidate_keys=candidate_keys)
+        ):
+            continue
+        keys = exact_keys | prefix_keys
+        if keys & seen_keys:
             continue
         selected.append(item)
         seen_keys.update(keys)
