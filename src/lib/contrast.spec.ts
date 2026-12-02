@@ -277,6 +277,7 @@ describe('WCAG 2.2 non-text and focus contrast across all 48 theme-mode pairs', 
 		expect(layoutCss).toContain('.input-ghost');
 		expect(layoutCss).toContain('.input:has(.input-ghost:focus)');
 		expect(layoutCss).toContain('.focus-ring:not(:disabled):focus-visible');
+		expect(layoutCss).toContain('.focus-ring.preset-filled-primary-500:not(:disabled):focus-visible');
 		expect(layoutCss).toContain('.focus-ring-inset:not(:disabled):focus-visible');
 		expect(layoutCss).toContain('forced-color-adjust: none');
 		expect(layoutCss).toContain('inset 0 0 0 2px Highlight');
@@ -405,7 +406,7 @@ describe('WCAG 2.2 non-text and focus contrast across all 48 theme-mode pairs', 
 	);
 
 	it.each(themeModePairs)(
-		'achieves >= 3:1 ChipToggle active fill contrast against inactive chips and card surfaces plus >= 4.5:1 / >= 3:1 selector labels and icons in $theme ($mode)',
+		'achieves >= 3:1 shared selector borders and active indicators plus >= 4.5:1 active and inactive selector labels across surfaces and tonal cards in $theme ($mode)',
 		async ({ theme, mode }) => {
 			const vars = await loadThemeVars(theme, mode);
 			const surfaceBg = resolveColorExpr('var(--color-surface-50-950)', vars, mode);
@@ -426,61 +427,48 @@ describe('WCAG 2.2 non-text and focus contrast across all 48 theme-mode pairs', 
 			const secondaryTonalBg = resolveColorExpr('var(--color-secondary-50-950)', vars, mode);
 			const secondaryTonalFg = resolveColorExpr('var(--color-secondary-950-50)', vars, mode);
 			const surfaceMutedFg = resolveColorExpr('var(--color-surface-700-300)', vars, mode);
+			const restingBorder = resolveColorExpr('var(--control-border)', vars, mode);
 			const activeBorder = resolveColorExpr('var(--control-border-strong)', vars, mode);
 
-			// WCAG 2.2 SC 1.4.11 / G209: active ChipToggle fill (`--color-secondary-500`) >= 3:1
-			// against inactive `preset-tonal-secondary`, `preset-tonal-surface`, root, 8% card gradients,
-			// 10% `preset-tonal`, and Past Decisions tonal cards (`warning`, `error`, `success`).
-			expect(contrastRatio(secondary500, secondaryTonalBg)).toBeGreaterThanOrEqual(3);
-			expect(contrastRatio(secondary500, surfaceBg)).toBeGreaterThanOrEqual(3);
-			expect(contrastRatio(secondary500, rootBg)).toBeGreaterThanOrEqual(3);
-			expect(
-				contrastRatio(
-					secondary500,
-					resolveColorExpr(
-						'color-mix(in oklab, var(--color-primary-500) 8%, var(--color-surface-50-950))',
-						vars,
-						mode,
-					),
-				),
-			).toBeGreaterThanOrEqual(3);
-			expect(
-				contrastRatio(
-					secondary500,
-					resolveColorExpr(
-						'color-mix(in oklab, var(--color-secondary-500) 8%, var(--color-surface-50-950))',
-						vars,
-						mode,
-					),
-				),
-			).toBeGreaterThanOrEqual(3);
-			expect(
-				contrastRatio(
-					secondary500,
-					{
-						L: surfaceBg.L * 0.9 + oppositeSurfaceBg.L * 0.1,
-						a: surfaceBg.a * 0.9 + oppositeSurfaceBg.a * 0.1,
-						b: surfaceBg.b * 0.9 + oppositeSurfaceBg.b * 0.1,
-					},
-				),
-			).toBeGreaterThanOrEqual(3);
-			for (const decisionRole of ['warning', 'error', 'success'] as const) {
-				const decisionCardBg = resolveColorExpr(
-					`var(--color-${decisionRole}-50-950)`,
+			// WCAG 2.2 SC 1.4.11 / G209: resting 1px (`--control-border`) and active 2px
+			// (`--control-border-strong`) selector perimeters achieve >= 3:1 against surfaces,
+			// inactive tonal chips, 8%-10% card tints, and Past Decisions tonal cards.
+			const selectorBackgrounds = [
+				surfaceBg,
+				rootBg,
+				secondaryTonalBg,
+				resolveColorExpr(
+					'color-mix(in oklab, var(--color-primary-500) 8%, var(--color-surface-50-950))',
 					vars,
 					mode,
-				);
-				expect(contrastRatio(secondary500, decisionCardBg)).toBeGreaterThanOrEqual(3);
+				),
+				resolveColorExpr(
+					'color-mix(in oklab, var(--color-secondary-500) 8%, var(--color-surface-50-950))',
+					vars,
+					mode,
+				),
+				{
+					L: surfaceBg.L * 0.9 + oppositeSurfaceBg.L * 0.1,
+					a: surfaceBg.a * 0.9 + oppositeSurfaceBg.a * 0.1,
+					b: surfaceBg.b * 0.9 + oppositeSurfaceBg.b * 0.1,
+				},
+				resolveColorExpr('var(--color-warning-50-950)', vars, mode),
+				resolveColorExpr('var(--color-error-50-950)', vars, mode),
+				resolveColorExpr('var(--color-success-50-950)', vars, mode),
+			];
+			for (const bg of selectorBackgrounds) {
+				expect(contrastRatio(restingBorder, bg)).toBeGreaterThanOrEqual(3);
+				expect(contrastRatio(activeBorder, bg)).toBeGreaterThanOrEqual(3);
 			}
 
-			// WCAG 2.2 SC 1.4.11 / G207 (>= 3:1 icons, active bars, dots, and 2px borders)
-			// and SC 1.4.3 (>= 4.5:1 active labels and opaque SegmentedTabs counts).
+			// Active primary/secondary fills achieve >= 3:1 against solid surfaceBg, and
+			// foreground labels/checkmarks/2px indicator bars achieve >= 4.5:1 (SC 1.4.3 & G207).
+			expect(contrastRatio(primary500, surfaceBg)).toBeGreaterThanOrEqual(3);
+			expect(contrastRatio(secondary500, surfaceBg)).toBeGreaterThanOrEqual(3);
 			expect(contrastRatio(secondaryContrast500, secondary500)).toBeGreaterThanOrEqual(4.5);
 			expect(contrastRatio(primaryContrast500, primary500)).toBeGreaterThanOrEqual(4.5);
 			expect(contrastRatio(secondaryTonalFg, secondaryTonalBg)).toBeGreaterThanOrEqual(4.5);
 			expect(contrastRatio(surfaceMutedFg, surfaceBg)).toBeGreaterThanOrEqual(4.5);
-			expect(contrastRatio(activeBorder, surfaceBg)).toBeGreaterThanOrEqual(3);
-			expect(contrastRatio(activeBorder, rootBg)).toBeGreaterThanOrEqual(3);
 		},
 	);
 });

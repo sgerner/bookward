@@ -14,6 +14,9 @@
 		pressed = $bindable(false),
 		label = '',
 		ariaLabel,
+		ariaLabelledBy,
+		ariaDescribedBy,
+		tabIndex,
 		activeClass = 'preset-filled-secondary-500',
 		inactiveClass = 'preset-tonal-secondary',
 		focusClass = 'focus-ring',
@@ -25,6 +28,9 @@
 		pressed?: boolean;
 		label?: string;
 		ariaLabel?: string;
+		ariaLabelledBy?: string;
+		ariaDescribedBy?: string;
+		tabIndex?: 0 | -1;
 		activeClass?: string;
 		inactiveClass?: string;
 		focusClass?: string;
@@ -45,7 +51,10 @@
 <button
 	type="button"
 	{disabled}
+	tabindex={tabIndex}
 	aria-label={ariaLabel}
+	aria-labelledby={ariaLabelledBy}
+	aria-describedby={ariaDescribedBy}
 	aria-pressed={pressed}
 	data-pressed={pressed ? 'true' : 'false'}
 	class={`chip-toggle inline-flex items-center gap-1 ${className} ${pressed ? `font-semibold ${activeClass}` : `font-normal ${inactiveClass}`} ${focusClass}`.trim()}
@@ -77,28 +86,25 @@
 		border: 2px solid var(--control-border-strong, currentColor);
 	}
 
-	.chip-toggle:not(:disabled):focus-visible {
-		position: relative;
-		z-index: 1;
-		outline: 2px solid var(--focus-ring-outer);
-		outline-offset: 2px;
-		box-shadow:
-			0 0 0 2px var(--focus-ring-inner),
-			0 0 0 4px var(--focus-ring-outer);
-	}
-
 	@media (forced-colors: active) {
 		.chip-toggle {
+			forced-color-adjust: none;
 			border: 1px solid ButtonText;
+			background-color: ButtonFace;
+			color: ButtonText;
 		}
 
 		.chip-toggle[data-pressed='true'] {
 			border: 2px solid Highlight;
+			background-color: Highlight;
+			color: HighlightText;
 		}
 
-		.chip-toggle:not(:disabled):focus-visible {
-			outline: 2px solid Highlight;
-			outline-offset: 2px;
+		.chip-toggle:disabled {
+			border-color: GrayText;
+			background-color: ButtonFace;
+			color: GrayText;
+			opacity: 1;
 		}
 	}
 </style>

@@ -3,112 +3,159 @@
 		value: Value;
 		label: string;
 		ariaLabel?: string;
+		describedBy?: string;
 		disabled?: boolean;
 		class?: string;
 	};
 </script>
 
 <script lang="ts" generics="Value extends string | number | boolean = string | number | boolean">
-	import { Check } from '@lucide/svelte';
-	import { fade, scale } from 'svelte/transition';
-	import { motionDuration } from '#lib/motion.js';
+	import { rovingFocus } from '#lib/actions/roving-focus.js';
+	import ChipToggle from './ChipToggle.svelte';
 
 	let {
 		options,
 		value = $bindable(),
-		ariaLabel,
+		label,
+		labelClass = 'sr-only',
+		labelledBy,
 		ariaLabelledBy,
+		ariaLabel,
+		describedBy,
+		columns = 1,
+		selectOnMove = false,
+		clearable = false,
 		activeClass = 'preset-filled-primary-500',
 		inactiveClass = 'preset-tonal-surface',
-		buttonClass = 'btn btn-sm btn-reflow min-h-10',
+		focusClass = 'focus-ring',
+		buttonClass = 'btn btn-sm btn-reflow min-h-10 min-w-0',
 		class: className = 'flex flex-wrap gap-2',
 		disabled = false,
 		onSelect,
+		onClear,
 	}: {
 		options: readonly ToggleButtonOption<Value>[];
 		value: Value;
-		ariaLabel?: string;
+		label?: string;
+		labelClass?: string;
+		labelledBy?: string;
 		ariaLabelledBy?: string;
+		ariaLabel?: string;
+		describedBy?: string;
+		columns?: number;
+		selectOnMove?: boolean;
+		clearable?: boolean;
 		activeClass?: string;
 		inactiveClass?: string;
+		focusClass?: string;
 		buttonClass?: string;
 		class?: string;
 		disabled?: boolean;
 		onSelect?: (nextValue: Value) => void;
+		onClear?: () => void;
 	} = $props();
 
-	function selectOption(option: ToggleButtonOption<Value>) {
-		if (disabled || option.disabled) return;
+	const fallbackLabelId = $props.id();
+	const explicitLabelledBy = $derived(labelledBy ?? ariaLabelledBy);
+	const resolvedLabelledBy = $derived(
+		explicitLabelledBy ?? (label ? fallbackLabelId : undefined),
+	);
+	const resolvedAriaLabel = $derived(resolvedLabelledBy ? undefined : ariaLabel);
+
+	let root = $state<HTMLDivElement | null>(null);
+	let focusedEnabledPos = $state<number | null>(null);
+
+	const enabledIndices = $derived(
+		options.flatMap((option, index) => (disabled || option.disabled ? [] : [index])),
+	);
+	const selectedIndex = $derived(options.findIndex((option) => option.value === value));
+	const enabledSelectedPos = $derived(
+		selectedIndex >= 0 ? enabledIndices.indexOf(selectedIndex) : -1,
+	);
+	const activeEnabledPos = $derived.by(() => {
+		if (enabledIndices.length === 0) return -1;
+		if (
+			focusedEnabledPos !== null &&
+			focusedEnabledPos >= 0 &&
+			focusedEnabledPos < enabledIndices.length
+		) {
+			return focusedEnabledPos;
+		}
+		return enabledSelectedPos >= 0 ? enabledSelectedPos : 0;
+	});
+	const activeOptionIndex = $derived(
+		activeEnabledPos >= 0 ? (enabledIndices[activeEnabledPos] ?? -1) : -1,
+	);
+
+	$effect(() => {
+		if (enabledSelectedPos >= 0) {
+			focusedEnabledPos = enabledSelectedPos;
+		} else if (
+			typeof document !== 'undefined' &&
+			root &&
+			(!document.activeElement || !root.contains(document.activeElement))
+		) {
+			focusedEnabledPos = null;
+		}
+	});
+
+	function activateOptionIndex(index: number) {
+		const option = options[index];
+		if (!option || disabled || option.disabled) return;
+		const enabledPos = enabledIndices.indexOf(index);
+		if (enabledPos >= 0) {
+			focusedEnabledPos = enabledPos;
+		}
+		if (clearable && value === option.value) {
+			onClear?.();
+			return;
+		}
 		value = option.value;
 		onSelect?.(option.value);
 	}
 </script>
 
-<div role="group" aria-label={ariaLabel} aria-labelledby={ariaLabelledBy} class={className}>
-	{#each options as option (option.value)}
+{#if !explicitLabelledBy && label}
+	<span id={fallbackLabelId} class={labelClass}>{label}</span>
+{/if}
+<div
+	bind:this={root}
+	role="group"
+	aria-label={resolvedAriaLabel}
+	aria-labelledby={resolvedLabelledBy}
+	aria-describedby={describedBy}
+	class={className}
+	use:rovingFocus={{
+		columns,
+		selectedIndex: enabledSelectedPos,
+		itemSelector: 'button[aria-pressed]:not(:disabled)',
+		onActiveIndexChange: (enabledPos) => {
+			focusedEnabledPos = enabledPos;
+		},
+		onMove: selectOnMove
+			? (enabledPos) => {
+					const targetIndex = enabledIndices[enabledPos];
+					if (targetIndex !== undefined) activateOptionIndex(targetIndex);
+				}
+			: undefined,
+		onClear: clearable ? () => onClear?.() : undefined,
+	}}
+>
+	{#each options as option, index (option.value)}
 		{@const pressed = value === option.value}
 		{@const isDisabled = disabled || Boolean(option.disabled)}
-		<button
-			type="button"
+		<ChipToggle
+			{pressed}
 			disabled={isDisabled}
-			aria-label={option.ariaLabel}
-			aria-pressed={pressed}
-			data-pressed={pressed ? 'true' : 'false'}
-			class={`toggle-group-btn ${buttonClass} ${pressed ? `font-semibold ${activeClass}` : `font-normal ${inactiveClass}`} ${option.class ?? ''}`.trim()}
-			onclick={() => selectOption(option)}
-		>{#if pressed}<span
-					in:scale={{ duration: motionDuration(150) }}
-					out:fade={{ duration: motionDuration(90) }}
-					class="inline-flex shrink-0"
-					aria-hidden="true"><Check size={14} strokeWidth={2.4} aria-hidden="true" /></span
-				>{/if}<span class="text-reflow">{option.label}</span></button
-		>
+			tabIndex={!isDisabled && activeOptionIndex === index ? 0 : -1}
+			label={option.label}
+			ariaLabel={option.ariaLabel}
+			ariaDescribedBy={option.describedBy}
+			{activeClass}
+			{inactiveClass}
+			{focusClass}
+			class={`${buttonClass} ${option.class ?? ''}`.trim()}
+			onToggle={() => activateOptionIndex(index)}
+		/>
 	{/each}
 </div>
-
-<style>
-	.toggle-group-btn {
-		min-width: 0;
-		border: 1px solid var(--control-border, currentColor);
-		transition:
-			background-color 140ms ease,
-			border-color 140ms ease,
-			color 140ms ease,
-			box-shadow 140ms ease;
-	}
-
-	.toggle-group-btn[data-pressed='true'] {
-		border: 2px solid var(--control-border-strong, currentColor);
-	}
-
-	.toggle-group-btn:not(:disabled):focus-visible {
-		position: relative;
-		z-index: 1;
-		outline: 2px solid var(--focus-ring-outer);
-		outline-offset: 2px;
-		box-shadow:
-			0 0 0 2px var(--focus-ring-inner),
-			0 0 0 4px var(--focus-ring-outer);
-	}
-
-	.toggle-group-btn[data-pressed='true']:not(:disabled):focus-visible {
-		box-shadow:
-			0 0 0 2px var(--focus-ring-swatch-inner),
-			0 0 0 4px var(--focus-ring-outer);
-	}
-
-	@media (forced-colors: active) {
-		.toggle-group-btn {
-			border: 1px solid ButtonText;
-		}
-
-		.toggle-group-btn[data-pressed='true'] {
-			border: 2px solid Highlight;
-		}
-
-		.toggle-group-btn:not(:disabled):focus-visible {
-			outline: 2px solid Highlight;
-			outline-offset: 2px;
-		}
-	}
-</style>

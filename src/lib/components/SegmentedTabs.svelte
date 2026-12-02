@@ -15,79 +15,118 @@
 	let {
 		tabs,
 		value = $bindable(),
-		ariaLabel,
+		label,
+		labelClass = 'sr-only',
+		labelledBy,
 		ariaLabelledBy,
+		ariaLabel,
+		describedBy,
 		idPrefix = 'tab',
 		panelId,
 		selectOnMove = true,
 		activeClass = 'preset-filled-secondary-500',
 		inactiveClass = 'preset-tonal-surface text-surface-700-300 hover:preset-tonal-secondary',
+		focusClass = 'focus-ring',
 		class: className = 'flex min-w-0 w-full flex-wrap items-center gap-1 rounded-container preset-tonal-surface p-1 sm:w-auto',
 		onSelect,
 	}: {
 		tabs: readonly SegmentedTabOption<Value>[];
 		value: Value;
-		ariaLabel?: string;
+		label?: string;
+		labelClass?: string;
+		labelledBy?: string;
 		ariaLabelledBy?: string;
+		ariaLabel?: string;
+		describedBy?: string;
 		idPrefix?: string;
 		panelId?: string;
 		selectOnMove?: boolean;
 		activeClass?: string;
 		inactiveClass?: string;
+		focusClass?: string;
 		class?: string;
 		onSelect?: (nextValue: Value) => void;
 	} = $props();
 
+	const fallbackLabelId = $props.id();
+	const explicitLabelledBy = $derived(labelledBy ?? ariaLabelledBy);
+	const resolvedLabelledBy = $derived(
+		explicitLabelledBy ?? (label ? fallbackLabelId : undefined),
+	);
+	const resolvedAriaLabel = $derived(resolvedLabelledBy ? undefined : ariaLabel);
+
 	let root = $state<HTMLDivElement | null>(null);
-	let focusedIndex = $state<number | null>(null);
+	let focusedEnabledPos = $state<number | null>(null);
 
+	const enabledIndices = $derived(
+		tabs.flatMap((entry, index) => (entry.disabled ? [] : [index])),
+	);
 	const selectedIndex = $derived(tabs.findIndex((entry) => entry.value === value));
+	const enabledSelectedPos = $derived(
+		selectedIndex >= 0 ? enabledIndices.indexOf(selectedIndex) : -1,
+	);
 
-	const activeIndex = $derived.by(() => {
-		if (tabs.length === 0) return -1;
-		if (focusedIndex !== null && focusedIndex >= 0 && focusedIndex < tabs.length) {
-			return focusedIndex;
+	const activeEnabledPos = $derived.by(() => {
+		if (enabledIndices.length === 0) return -1;
+		if (
+			focusedEnabledPos !== null &&
+			focusedEnabledPos >= 0 &&
+			focusedEnabledPos < enabledIndices.length
+		) {
+			return focusedEnabledPos;
 		}
-		return selectedIndex >= 0 ? selectedIndex : 0;
+		return enabledSelectedPos >= 0 ? enabledSelectedPos : 0;
 	});
 
+	const activeIndex = $derived(
+		activeEnabledPos >= 0 ? (enabledIndices[activeEnabledPos] ?? -1) : -1,
+	);
+
 	$effect(() => {
-		if (selectedIndex >= 0) {
-			focusedIndex = selectedIndex;
+		if (enabledSelectedPos >= 0) {
+			focusedEnabledPos = enabledSelectedPos;
 		} else if (
 			typeof document !== 'undefined' &&
 			root &&
 			(!document.activeElement || !root.contains(document.activeElement))
 		) {
-			focusedIndex = null;
+			focusedEnabledPos = null;
 		}
 	});
 
 	function activateIndex(index: number) {
 		const entry = tabs[index];
 		if (!entry || entry.disabled) return;
-		focusedIndex = index;
+		const enabledPos = enabledIndices.indexOf(index);
+		if (enabledPos >= 0) {
+			focusedEnabledPos = enabledPos;
+		}
 		value = entry.value;
 		onSelect?.(entry.value);
 	}
 </script>
 
+{#if !explicitLabelledBy && label}
+	<span id={fallbackLabelId} class={labelClass}>{label}</span>
+{/if}
 <div
 	bind:this={root}
 	role="tablist"
-	aria-label={ariaLabel}
-	aria-labelledby={ariaLabelledBy}
+	aria-label={resolvedAriaLabel}
+	aria-labelledby={resolvedLabelledBy}
+	aria-describedby={describedBy}
 	class={`segmented-tablist ${className}`.trim()}
 	use:rovingFocus={{
 		columns: 1,
-		selectedIndex,
+		selectedIndex: enabledSelectedPos,
 		itemSelector: '[role="tab"]:not(:disabled)',
-		onActiveIndexChange: (index) => {
-			focusedIndex = index;
+		onActiveIndexChange: (enabledPos) => {
+			focusedEnabledPos = enabledPos;
 		},
 		onMove: selectOnMove
-			? (index) => {
-					activateIndex(index);
+			? (enabledPos) => {
+					const targetIndex = enabledIndices[enabledPos];
+					if (targetIndex !== undefined) activateIndex(targetIndex);
 				}
 			: undefined,
 	}}
@@ -101,12 +140,12 @@
 			aria-controls={panelId}
 			aria-selected={selected}
 			disabled={tab.disabled}
-			tabindex={activeIndex === index ? 0 : -1}
+			tabindex={!tab.disabled && activeIndex === index ? 0 : -1}
 			data-selected={selected ? 'true' : 'false'}
-			class={`segmented-tab text-reflow relative flex min-h-9 min-w-0 flex-1 items-center justify-center gap-1 rounded-base px-2 py-1.5 pb-2 text-center text-xs leading-tight sm:flex-none sm:px-3 ${selected ? `font-semibold ${activeClass}` : `font-normal ${inactiveClass}`}`}
+			class={`segmented-tab text-reflow relative flex min-h-9 min-w-0 flex-1 items-center justify-center gap-1 rounded-base px-2 py-1.5 pb-2 text-center text-xs leading-tight sm:flex-none sm:px-3 ${selected ? `font-semibold ${activeClass}` : `font-normal ${inactiveClass}`} ${focusClass}`.trim()}
 			onclick={() => activateIndex(index)}
 		>
-			<span class="text-reflow">{tab.label}</span>{#if tab.count !== undefined}<span
+			<span class="text-reflow">{tab.label}</span>{#if tab.count !== undefined}{' '}<span
 					class="segmented-tab-count ml-0.5 tabular-nums">{tab.count}</span
 				>{/if}{#if selected}<span
 					in:scale={{ duration: motionDuration(150) }}
@@ -150,36 +189,34 @@
 		background-color: currentColor;
 	}
 
-	.segmented-tab:not(:disabled):focus-visible {
-		position: relative;
-		z-index: 1;
-		outline: 2px solid var(--focus-ring-outer);
-		outline-offset: 2px;
-		box-shadow:
-			0 0 0 2px var(--focus-ring-inner),
-			0 0 0 4px var(--focus-ring-outer);
-	}
-
 	@media (forced-colors: active) {
 		.segmented-tablist {
 			border: 1px solid ButtonText;
 		}
 
 		.segmented-tab {
+			forced-color-adjust: none;
 			border: 1px solid ButtonText;
+			background-color: ButtonFace;
+			color: ButtonText;
 		}
 
 		.segmented-tab[data-selected='true'] {
 			border: 2px solid Highlight;
+			background-color: Highlight;
+			color: HighlightText;
+		}
+
+		.segmented-tab:disabled {
+			border-color: GrayText;
+			background-color: ButtonFace;
+			color: GrayText;
+			opacity: 1;
 		}
 
 		.segmented-tab-bar {
-			background-color: Highlight;
-		}
-
-		.segmented-tab:not(:disabled):focus-visible {
-			outline: 2px solid Highlight;
-			outline-offset: 2px;
+			forced-color-adjust: none;
+			background-color: HighlightText;
 		}
 	}
 </style>

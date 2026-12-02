@@ -155,7 +155,7 @@
 						aria-checked={radio.checked}
 						tabindex={radio.tabIndex}
 						data-active={radio.checked ? 'true' : 'false'}
-						class={`theme-picker-option btn btn-reflow min-h-11 flex-col gap-1 px-2 ${radio.checked ? 'font-semibold preset-filled-primary-500' : 'font-normal preset-tonal-surface'}`}
+						class={`theme-picker-option focus-ring btn btn-reflow min-h-11 flex-col gap-1 px-2 ${radio.checked ? 'font-semibold preset-filled-primary-500' : 'font-normal preset-tonal-surface'}`}
 						title={entry.description}
 						onclick={radio.select}
 					>
@@ -190,11 +190,11 @@
 						aria-checked={radio.checked}
 						tabindex={radio.tabIndex}
 						data-active={radio.checked ? 'true' : 'false'}
-						class={`theme-picker-option flex min-h-11 min-w-0 items-center gap-2 rounded-container p-2 text-left text-sm transition-colors ${radio.checked ? 'preset-filled-primary-500' : 'preset-tonal-surface hover:preset-tonal-primary'}`}
+						class={`theme-picker-option focus-ring flex min-h-11 min-w-0 items-center gap-2 rounded-container p-2 text-left text-sm transition-colors ${radio.checked ? 'preset-filled-primary-500' : 'preset-tonal-surface hover:preset-tonal-primary'}`}
 						aria-label={`Use ${entry.label} theme`}
 						onclick={radio.select}
 					>
-						<span class="grid shrink-0 grid-cols-3 overflow-hidden rounded-container ring-1 ring-[var(--control-border)]" aria-hidden="true">
+						<span class="theme-picker-swatch grid shrink-0 grid-cols-3 overflow-hidden rounded-container ring-1 ring-[var(--control-border)]" aria-hidden="true">
 							<span class="size-3" style={`background-color: ${THEME_SWATCHES[entry.id].primary}`}></span>
 							<span class="size-3" style={`background-color: ${THEME_SWATCHES[entry.id].secondary}`}></span>
 							<span class="size-3" style={`background-color: ${THEME_SWATCHES[entry.id].tertiary}`}></span>
@@ -234,13 +234,28 @@
 	}
 
 	@media (forced-colors: active) {
-		.theme-picker-option[data-active='true'] {
-			border: 2px solid Highlight;
+		.theme-picker-option {
+			forced-color-adjust: none;
+			border: 1px solid ButtonText;
+			background-color: ButtonFace;
+			color: ButtonText;
 		}
 
-		.theme-picker-option:focus-visible {
+		.theme-picker-option[data-active='true'] {
+			border: 2px solid Highlight;
+			background-color: Highlight;
+			color: HighlightText;
+		}
+
+		.theme-picker-swatch {
+			forced-color-adjust: none;
+		}
+
+		.theme-picker-option:focus-visible,
+		.theme-picker-option[data-active='true']:focus-visible {
 			outline: 2px solid Highlight;
 			outline-offset: 2px;
+			box-shadow: none;
 		}
 	}
 </style>
