@@ -109,6 +109,10 @@ from .opml import (
 from .jobs import enqueue_job, worker_loop
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, _vector_dimensions
 from .ranking import normalize_explanation_items, rank_candidates
+from .secret_diagnostics import (
+    decode_setting_value,
+    filter_untouched_unreadable_writes,
+)
 from .secrets import (
     auth_registry_key,
     installation_key_path,
@@ -5396,16 +5400,13 @@ def update_goodreads_rss_settings(payload: GoodreadsRSSSettingsIn):
         previous_url = ""
         had_unreadable_previous = False
         if existing_row and existing_row["value"]:
-            raw_previous = str(existing_row["value"])
-            try:
-                previous_url = (
-                    unseal(raw_previous)
-                    if existing_row["secret"] or raw_previous.startswith("fernet:")
-                    else raw_previous
-                ).strip()
-            except Exception:
-                previous_url = ""
-                had_unreadable_previous = True
+            decoded_previous, had_unreadable_previous = decode_setting_value(
+                "goodreads_rss_url",
+                existing_row["value"],
+                existing_row["secret"],
+                default="",
+            )
+            previous_url = decoded_previous.strip()
         upsert_setting("goodreads_rss_url", url, connection=con)
         if not url or had_unreadable_previous or (previous_url and previous_url != url):
             previous_rss_shelves = [
@@ -6356,20 +6357,18 @@ def _save_digest_settings(updates: dict):
         "digest_smtp_username": merged["smtp_username"],
         "digest_smtp_password": merged["smtp_password"],
     }
-    secret_update_fields = {
-        "digest_discord_webhook_url": "discord_webhook_url",
-        "digest_smtp_username": "smtp_username",
-        "digest_smtp_password": "smtp_password",
-    }
-    filtered_storage = {
-        key: value
-        for key, value in storage.items()
-        if not (
-            key in secret_update_fields
-            and secret_update_fields[key] not in updates
-            and key in unreadable
-        )
-    }
+    untouched_digest_secrets = [
+        setting_key
+        for setting_key, update_key in {
+            "digest_discord_webhook_url": "discord_webhook_url",
+            "digest_smtp_username": "smtp_username",
+            "digest_smtp_password": "smtp_password",
+        }.items()
+        if update_key not in updates
+    ]
+    filtered_storage = filter_untouched_unreadable_writes(
+        storage, unreadable, untouched_digest_secrets
+    )
     upsert_settings(filtered_storage)
     return safe_digest_settings(private_settings())
 
@@ -6670,22 +6669,14 @@ async def update_association_settings(payload: AssociationSettingsIn):
         except ValueError as exc:
             raise HTTPException(400, safe_error_message(exc)) from exc
     requeued_quality = False
-    filtered_values = {
-        key: value
-        for key, value in values.items()
-        if not (
-            (
-                key == "association_librarything_api_key"
-                and payload.librarything_api_key is None
-                and key in unreadable
-            )
-            or (
-                key == "association_google_books_api_key"
-                and payload.google_books_api_key is None
-                and key in unreadable
-            )
-        )
-    }
+    untouched_assoc_secrets: list[str] = []
+    if payload.librarything_api_key is None:
+        untouched_assoc_secrets.append("association_librarything_api_key")
+    if payload.google_books_api_key is None:
+        untouched_assoc_secrets.append("association_google_books_api_key")
+    filtered_values = filter_untouched_unreadable_writes(
+        values, unreadable, untouched_assoc_secrets
+    )
     with transaction() as con:
         upsert_settings(filtered_values, connection=con)
         if submitted_new_google_key:
@@ -7074,24 +7065,14 @@ async def update_settings(payload: EngineSettings, request: Request):
                 and not final_values["librarr_api_key"].strip()
             ):
                 raise HTTPException(400, "Enter a Librarr API key for the first connection.")
-            to_write = {
-                key: value
-                for key, value in final_values.items()
-                if not (
-                    (
-                        key == "embedding_api_key"
-                        and not clear_embedding_key
-                        and not updates.get("embedding_api_key")
-                        and key in unreadable_tx
-                    )
-                    or (
-                        key == "librarr_api_key"
-                        and not clear_librarr_key
-                        and not updates.get("librarr_api_key")
-                        and key in unreadable_tx
-                    )
-                )
-            }
+            untouched_engine_secrets: list[str] = []
+            if not clear_embedding_key and not updates.get("embedding_api_key"):
+                untouched_engine_secrets.append("embedding_api_key")
+            if not clear_librarr_key and not updates.get("librarr_api_key"):
+                untouched_engine_secrets.append("librarr_api_key")
+            to_write = filter_untouched_unreadable_writes(
+                final_values, unreadable_tx, untouched_engine_secrets
+            )
             upsert_settings(to_write, connection=con)
             return final_values
 

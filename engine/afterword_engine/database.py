@@ -22,7 +22,7 @@ from .covers import (
 )
 from .identity import ReadIdentityIndex, book_identity, book_identity_matches, normalize_key
 from .isbn import isbn_parts_from_amazon_url
-from cryptography.fernet import InvalidToken
+from .secret_diagnostics import decode_setting_value, diagnose_private_settings
 from .secrets import installation_key_path, seal, unseal
 from .tenancy import (
     ProfileDeletedError,
@@ -3739,13 +3739,10 @@ def private_setting(key: str, default: str = "", connection=None) -> str:
         if not found:
             return default
         raw_value, secret = found["value"], found["secret"]
-    text_value = str(raw_value if raw_value is not None else "")
-    if secret or (key == "goodreads_rss_url" and text_value.startswith("fernet:")):
-        try:
-            return unseal(text_value)
-        except InvalidToken:
-            return default
-    return text_value
+    decoded, _ = decode_setting_value(
+        key, raw_value, secret, default=default, unseal_fn=unseal
+    )
+    return decoded
 
 
 def load_private_settings(connection=None) -> tuple[dict[str, str], list[str]]:
@@ -3756,28 +3753,7 @@ def load_private_settings(connection=None) -> tuple[dict[str, str], list[str]]:
         if connection is not None
         else rows("SELECT key,value,secret FROM settings")
     )
-    decoded: dict[str, str] = {}
-    unreadable: set[str] = set()
-    for item in items:
-        if isinstance(item, Mapping):
-            raw_key, value, secret = item["key"], item["value"], item["secret"]
-        else:
-            raw_key, value, secret = item[0], item[1], item[2]
-        key = str(raw_key)
-        raw_value = str(value if value is not None else "")
-        if secret or (key == "goodreads_rss_url" and raw_value.startswith("fernet:")):
-            try:
-                decoded[key] = unseal(raw_value)
-            except InvalidToken:
-                LOGGER.warning(
-                    "Stored setting %s could not be decrypted with the active profile key",
-                    key,
-                )
-                decoded[key] = ""
-                unreadable.add(key)
-        else:
-            decoded[key] = raw_value
-    return decoded, sorted(unreadable)
+    return diagnose_private_settings(items, unseal_fn=unseal)
 
 
 def private_settings(connection=None) -> dict[str, str]:
