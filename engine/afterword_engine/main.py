@@ -187,7 +187,7 @@ from .identity import (
     book_identity,
     book_identity_match_index,
     book_openlibrary_work_id,
-    book_row_identity_match_keys,
+    book_row_exact_and_prefix_match_keys,
     derive_series_label,
 )
 from .isbn import isbn_parts
@@ -4229,7 +4229,6 @@ def _recommendation_rows(
         if item["status"] == "saved":
             visible.append(item)
             continue
-        keys = book_row_identity_match_keys(item)
         if item["status"] == "imported":
             if not include_imported:
                 continue
@@ -4240,7 +4239,11 @@ def _recommendation_rows(
             if eligible_source is None:
                 continue
             item = apply_eligible_source_attribution(item, eligible_source)
-        if read_identity_index.matches(item) or keys & shortlisted_keys:
+        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
+        if read_identity_index.matches(item, candidate_keys=(exact_keys, prefix_keys)):
+            continue
+        keys = exact_keys | prefix_keys
+        if keys & shortlisted_keys:
             continue
         if item["status"] == "recommended" and keys & seen_recommendation_keys:
             continue
@@ -6281,8 +6284,11 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
                 candidate = candidate_rows.get(candidate_id)
                 if not candidate:
                     continue
-                keys = book_row_identity_match_keys(candidate)
-                if read_identity_index.matches(candidate) or keys & shortlisted_keys or keys & seen_keys:
+                exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(candidate)
+                if read_identity_index.matches(candidate, candidate_keys=(exact_keys, prefix_keys)):
+                    continue
+                keys = exact_keys | prefix_keys
+                if keys & shortlisted_keys or keys & seen_keys:
                     continue
                 seen_keys.update(keys)
                 items.append(_format_recommendation_item(candidate))
