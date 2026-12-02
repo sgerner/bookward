@@ -1244,24 +1244,14 @@ def _embedding_hashes(connection, backend: str, model: str, candidate_ids: list[
 
 def _base_score_provenance(
     connection,
-    base_items,
+    by_id: Mapping[int, Mapping[str, Any]],
+    batch_ids: set[str],
     actual_document_hashes,
     *,
     identity_hashes: Mapping[int, str] | None = None,
     state: _RawJsonState | None = None,
 ):
     """Verify each served materialized score against its immutable job link."""
-
-    by_id: dict[int, Mapping[str, Any]] = {}
-    batch_ids: set[str] = set()
-    for item in base_items:
-        candidate_id = _candidate_id(item)
-        if candidate_id is None:
-            continue
-        by_id[candidate_id] = item
-        batch_id = item.get("score_batch_id")
-        if isinstance(batch_id, str) and batch_id:
-            batch_ids.add(batch_id)
 
     batch_rows: dict[tuple[str, int], dict[str, Any]] = {}
     batch_status: dict[str, str] = {}
@@ -1443,15 +1433,35 @@ def build_decision_evidence(
         )
 
         raw_state = _RawJsonState()
-        base_snapshots = _TrackedList(
-            (_snapshot(item, POOL_FIELDS, state=raw_state) for item in base_items),
-            state=raw_state,
-        )
-        base_by_id = {
-            cid: snap
-            for snap in base_snapshots
-            if (cid := _candidate_id(snap)) is not None
-        }
+        base_by_id: dict[int, Mapping[str, Any]] = {}
+        provenance_by_id: dict[int, Mapping[str, Any]] = {}
+        provenance_batch_ids: set[str] = set()
+        candidate_by_id: dict[int, Mapping[str, Any]] = {}
+        pool_ids: set[int] = set()
+        identity_records: dict[int, tuple[str, str]] = {}
+
+        def snapshot_base_items():
+            for item in base_items:
+                snap = _snapshot(item, POOL_FIELDS, state=raw_state)
+                candidate_id = _candidate_id(snap)
+                if candidate_id is not None:
+                    # Delta reconstruction and score provenance historically
+                    # use the last row for duplicate ids, while vector/doc
+                    # identity lookup uses the first row.
+                    base_by_id[candidate_id] = snap
+                    provenance_by_id[candidate_id] = item
+                    candidate_by_id.setdefault(candidate_id, item)
+                    pool_ids.add(candidate_id)
+                    identity_records.setdefault(
+                        candidate_id,
+                        (str(item.get("title") or ""), str(item.get("author") or "")),
+                    )
+                    batch_id = item.get("score_batch_id")
+                    if isinstance(batch_id, str) and batch_id:
+                        provenance_batch_ids.add(batch_id)
+                yield snap
+
+        base_snapshots = _TrackedList(snapshot_base_items(), state=raw_state)
         pools = _TrackedDict(
             [
                 ("base", base_snapshots),
@@ -1482,19 +1492,6 @@ def build_decision_evidence(
             (_profile_snapshot(item, state=raw_state) for item in profile_items),
             state=raw_state,
         )
-        candidate_by_id: dict[int, Mapping[str, Any]] = {}
-        pool_ids: set[int] = set()
-        identity_records: dict[int, tuple[str, str]] = {}
-        for item in base_items:
-            candidate_id = _candidate_id(item)
-            if candidate_id is None:
-                continue
-            pool_ids.add(candidate_id)
-            candidate_by_id.setdefault(candidate_id, item)
-            identity_records.setdefault(
-                candidate_id,
-                (str(item.get("title") or ""), str(item.get("author") or "")),
-            )
         for items in (personalized_items, final_items):
             for item in items:
                 candidate_id = _candidate_id(item)
@@ -1757,7 +1754,8 @@ def build_decision_evidence(
         )
         provenance_block = _base_score_provenance(
             connection,
-            base_items,
+            provenance_by_id,
+            provenance_batch_ids,
             actual_document_hashes,
             identity_hashes=identity_hashes,
             state=raw_state,
