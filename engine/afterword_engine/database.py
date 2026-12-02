@@ -23,7 +23,13 @@ from .covers import (
 from .identity import ReadIdentityIndex, book_identity, book_identity_matches, normalize_key
 from .isbn import isbn_parts_from_amazon_url
 from .secret_diagnostics import decode_setting_value, diagnose_private_settings
-from .secrets import installation_key_path, seal, unseal
+from .secrets import (
+    auth_registry_key_path,
+    installation_key_path,
+    root_profile_key_path,
+    seal,
+    unseal,
+)
 from .tenancy import (
     ProfileDeletedError,
     active_restore_epoch_binding,
@@ -3921,7 +3927,7 @@ def erase_profile_database(
             _RESTORE_JOURNAL_ERRORS.pop(str(journal), None)
             with profile_scope(profile_id):
                 key_path = installation_key_path()
-            if key_path != Path(settings.db).with_name("secret.key"):
+            if key_path not in {root_profile_key_path(), auth_registry_key_path()}:
                 key_path.unlink(missing_ok=True)
             record_restore_epoch(0, db_path)
             _fsync_directory_if_present(db_path.parent)

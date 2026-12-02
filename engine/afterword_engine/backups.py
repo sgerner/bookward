@@ -50,10 +50,15 @@ from .maintenance import (
     MAINTENANCE_LAST_RUN_KEY,
     run_storage_maintenance,
 )
+from .secret_migration import (
+    reseal_staged_database,
+    resolve_snapshot_key_sidecar,
+    validate_snapshot_secrets,
+)
 from .secrets import (
+    active_auth_registry_key_path,
     clear_auth_registry_key_cache,
     configured_secret_key,
-    existing_profile_fallback_key,
     installation_key,
     installation_key_path,
 )
@@ -1912,15 +1917,17 @@ def _rollback_key_for_snapshot(
     journal_key = _restore_journal_key_path(journal)
     if not journal_key.is_symlink() and journal_key.is_file():
         _validate_key_file(journal_key)
-        _validate_snapshot_key(
-            safety_path, None if _has_configured_key() else journal_key
-        )
-        return (
-            None if _has_configured_key() else journal_key,
-            _has_configured_key() and not had_key_file,
-        )
+        if _has_configured_key():
+            _validate_snapshot_key(safety_path, None, allow_unreadable=True)
+            return None, not had_key_file
+        _validate_snapshot_key(safety_path, journal_key)
+        return journal_key, False
     key_source = _restore_key_sidecar(safety_path)
-    _validate_snapshot_key(safety_path, key_source)
+    _validate_snapshot_key(
+        safety_path,
+        key_source,
+        allow_unreadable=_has_configured_key() and key_source is None,
+    )
     return key_source, (key_source is None or _has_configured_key()) and not had_key_file
 
 
@@ -1956,6 +1963,7 @@ def recover_interrupted_restore() -> bool:
                 minimum_epoch=_read_file_restore_epoch(live_path),
                 migrate=True,
                 source_key_sidecar=safety_key,
+                allow_unreadable_secrets=_has_configured_key() and safety_key is None,
             )
             live_safety_key = None if _has_configured_key() else safety_key
             try:
@@ -1993,79 +2001,23 @@ def recover_interrupted_restore() -> bool:
 
 
 def _restore_key_sidecar(backup_path: Path) -> Path | None:
-    sidecar = _key_sidecar(backup_path)
-    if sidecar.is_symlink():
-        raise BackupError(
-            "This backup has no generated encryption key. Restore it with the original data volume or configured key."
-        )
-    if sidecar.is_file():
-        try:
-            key = sidecar.read_bytes().strip()
-            Fernet(key)
-            sidecar.chmod(0o600)
-        except (OSError, ValueError) as exc:
-            raise BackupError("This backup's generated encryption key is invalid.") from exc
-        return sidecar
-    if _has_configured_key():
-        return None
-    raise BackupError(
-        "This backup has no generated encryption key. Restore it with the original data volume or configured key."
-    )
+    return resolve_snapshot_key_sidecar(backup_path, error_cls=BackupError)
 
 
-def _decrypt_with_ciphers(token: bytes, ciphers: list[Fernet]) -> bytes:
-    last_error: InvalidToken | None = None
-    for cipher in ciphers:
-        try:
-            return cipher.decrypt(token)
-        except InvalidToken as exc:
-            last_error = exc
-    if last_error is not None:
-        raise last_error
-    raise InvalidToken()
-
-
-def _validate_snapshot_key(backup_path: Path, key_sidecar: Path | None) -> None:
+def _validate_snapshot_key(
+    backup_path: Path,
+    key_sidecar: Path | None,
+    *,
+    allow_unreadable: bool = False,
+) -> None:
     """Catch mismatched recovery keys before touching the live installation."""
 
-    con = None
-    try:
-        if key_sidecar is not None:
-            ciphers = [Fernet(key_sidecar.read_bytes().strip())]
-        else:
-            ciphers = [Fernet(installation_key())]
-            fallback_key = existing_profile_fallback_key()
-            if fallback_key is not None:
-                ciphers.append(Fernet(fallback_key))
-        uri = backup_path.resolve().as_uri() + "?mode=ro"
-        con = sqlite3.connect(uri, uri=True, timeout=30)
-        tables = {
-            item[0]
-            for item in con.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )
-        }
-        queries = []
-        if "settings" in tables:
-            queries.append(
-                "SELECT value FROM settings WHERE value LIKE 'fernet:%' AND (secret=1 OR key='goodreads_rss_url')"
-            )
-        if "llm_connections" in tables:
-            queries.append(
-                "SELECT secret FROM llm_connections WHERE secret LIKE 'fernet:%'"
-            )
-        for query in queries:
-            for (value,) in con.execute(query):
-                _decrypt_with_ciphers(
-                    value.removeprefix("fernet:").encode(), ciphers
-                )
-    except (InvalidToken, ValueError, OSError, sqlite3.Error) as exc:
-        raise BackupError(
-            "The encryption key for this backup is missing or does not match its stored secrets."
-        ) from exc
-    finally:
-        if con is not None:
-            con.close()
+    validate_snapshot_secrets(
+        backup_path,
+        key_sidecar,
+        error_cls=BackupError,
+        allow_unreadable=allow_unreadable,
+    )
 
 
 def _is_sqlite_lock_error(exc: sqlite3.Error) -> bool:
@@ -2189,7 +2141,7 @@ def _replace_live_database(
                 LOGGER.exception("Failed to restore previous installation key")
         raise
     finally:
-        if key_mutated:
+        if key_mutated and key_path == active_auth_registry_key_path():
             clear_auth_registry_key_cache()
         if staged_key is not None:
             staged_key.unlink(missing_ok=True)
@@ -2229,68 +2181,6 @@ def _read_file_restore_epoch(path: Path) -> int:
             con.close()
 
 
-def _reseal_staged_secrets(
-    con: sqlite3.Connection,
-    tables: set[str],
-    source_key_sidecar: Path | None,
-) -> None:
-    if not _has_configured_key():
-        return
-    target_cipher = Fernet(installation_key())
-    source_ciphers: list[Fernet] = []
-    if source_key_sidecar is not None:
-        source_ciphers.append(Fernet(source_key_sidecar.read_bytes().strip()))
-    else:
-        fallback_key = existing_profile_fallback_key()
-        if fallback_key is not None:
-            source_ciphers.append(Fernet(fallback_key))
-    if not source_ciphers:
-        return
-    ciphers = [*source_ciphers, target_cipher]
-    if "settings" in tables:
-        setting_columns = {
-            item[1] for item in con.execute("PRAGMA table_info(settings)")
-        }
-        has_updated_at = "updated_at" in setting_columns
-        secret_rows = con.execute(
-            "SELECT key, value, secret FROM settings "
-            "WHERE value LIKE 'fernet:%' AND (secret=1 OR key='goodreads_rss_url')"
-        ).fetchall()
-        for key, raw_value, secret_flag in secret_rows:
-            plaintext = _decrypt_with_ciphers(
-                str(raw_value).removeprefix("fernet:").encode(), ciphers
-            )
-            if key == "goodreads_rss_url":
-                next_value = plaintext.decode("utf-8")
-                next_secret = 0
-            else:
-                next_value = "fernet:" + target_cipher.encrypt(plaintext).decode("utf-8")
-                next_secret = int(secret_flag or 1)
-            if has_updated_at:
-                con.execute(
-                    "UPDATE settings SET value=?, secret=?, updated_at=CURRENT_TIMESTAMP WHERE key=?",
-                    (next_value, next_secret, key),
-                )
-            else:
-                con.execute(
-                    "UPDATE settings SET value=?, secret=? WHERE key=?",
-                    (next_value, next_secret, key),
-                )
-    if "llm_connections" in tables:
-        connection_rows = con.execute(
-            "SELECT rowid, secret FROM llm_connections WHERE secret LIKE 'fernet:%'"
-        ).fetchall()
-        for row_id, raw_secret in connection_rows:
-            plaintext = _decrypt_with_ciphers(
-                str(raw_secret).removeprefix("fernet:").encode(), ciphers
-            )
-            resealed = "fernet:" + target_cipher.encrypt(plaintext).decode("utf-8")
-            con.execute(
-                "UPDATE llm_connections SET secret=? WHERE rowid=?",
-                (resealed, row_id),
-            )
-
-
 def _stage_restored_database(
     source: Path,
     directory: Path,
@@ -2298,6 +2188,7 @@ def _stage_restored_database(
     minimum_epoch: int,
     migrate: bool = True,
     source_key_sidecar: Path | None = None,
+    allow_unreadable_secrets: bool = False,
 ) -> tuple[Path, int]:
     staged = _copy_to_stage(source, directory)
     try:
@@ -2342,7 +2233,12 @@ def _stage_restored_database(
                 "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
             )
             tables.add("settings")
-            _reseal_staged_secrets(con, tables, source_key_sidecar)
+            reseal_staged_database(
+                con,
+                tables,
+                source_key_sidecar,
+                allow_unreadable=allow_unreadable_secrets,
+            )
             staged_epoch = read_restore_epoch(con)
             next_epoch = max(minimum_epoch, staged_epoch) + 1
             setting_columns = {
@@ -2395,7 +2291,18 @@ def restore_backup(backup_id: str) -> dict:
                 lock.exclusive(deadline),
             ):
                 try:
+                    prior_had_key_file = False
                     if _has_restore_journal():
+                        try:
+                            _, _, prior_had_key_file = _read_restore_journal_meta(
+                                _restore_journal_path()
+                            )
+                        except BackupError:
+                            with _key_file_lock(installation_key_path()):
+                                live_key = installation_key_path()
+                                prior_had_key_file = (
+                                    live_key.is_file() and not live_key.is_symlink()
+                                )
                         try:
                             recover_interrupted_restore()
                         except BackupError as exc:
@@ -2422,9 +2329,11 @@ def restore_backup(backup_id: str) -> dict:
 
                     if had_unrecoverable_journal:
                         safety_backup = source
-                        _write_restore_journal(safety_backup, source, False)
+                        _write_restore_journal(
+                            safety_backup, source, prior_had_key_file
+                        )
                         replaced = True
-                        if live_selected_key is None:
+                        if live_selected_key is None and not prior_had_key_file:
                             _replace_live_database(
                                 staged,
                                 live_selected_key,
@@ -2473,6 +2382,8 @@ def restore_backup(backup_id: str) -> dict:
                                     minimum_epoch=_read_file_restore_epoch(live_path),
                                     migrate=True,
                                     source_key_sidecar=safety_key,
+                                    allow_unreadable_secrets=_has_configured_key()
+                                    and safety_key is None,
                                 )
                                 live_safety_key = (
                                     None if _has_configured_key() else safety_key

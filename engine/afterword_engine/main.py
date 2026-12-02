@@ -113,7 +113,9 @@ from .secret_diagnostics import (
     decode_setting_value,
     filter_untouched_unreadable_writes,
 )
+from .secret_migration import migrate_profile_secrets
 from .secrets import (
+    active_auth_registry_key_path,
     auth_registry_key,
     installation_key_path,
     seal,
@@ -326,6 +328,13 @@ def _ensure_profile_database(profile_id: str, *, queue_initial_sync: bool = True
     with profile_scope(profile_id):
         recover_interrupted_restore()
         initialize(seed_demo=profile_id == "legacy")
+        try:
+            migrate_profile_secrets()
+        except Exception:
+            LOGGER.warning(
+                "Could not complete profile secret migration for %s; compatibility fallback keys remain active",
+                profile_id,
+            )
         if (
             queue_initial_sync
             and profile_id != "legacy"
@@ -1478,7 +1487,11 @@ async def lifespan(app):
         identity_store.recover_incomplete_account_erasures()
     except Exception:
         LOGGER.warning("Could not complete interrupted account erasures during startup")
-    if not has_restore_journal("legacy") or installation_key_path().is_file():
+    if (
+        not has_restore_journal("legacy")
+        or active_auth_registry_key_path().is_file()
+        or installation_key_path().is_file()
+    ):
         auth_registry_key()
     ready_profiles: set[str] = set()
     legacy_active = "legacy" in identity_store.profile_ids()
@@ -1492,7 +1505,14 @@ async def lifespan(app):
             with profile_scope("legacy"):
                 recover_interrupted_restore()
                 initialize(seed_demo=True)
+                try:
+                    migrate_profile_secrets()
+                except Exception:
+                    LOGGER.warning(
+                        "Could not complete profile secret migration for legacy; compatibility fallback keys remain active"
+                    )
                 legacy_tokens = rows("SELECT id,name,token_prefix,token_hash,created_at,last_used_at,revoked_at FROM api_tokens")
+            auth_registry_key()
             identity_store.migrate_legacy_api_tokens(legacy_tokens)
             ready_profiles.add("legacy")
         except Exception:
