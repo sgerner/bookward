@@ -2207,6 +2207,76 @@ def test_raw_json_reused_once_when_unmodified_and_reencoded_on_mutation(
     assert loaded_copy["decision"]["captured_at"] == "2026-02-02T00:00:00+00:00"
 
 
+def test_base_snapshot_indexing_reuses_pool_pass_and_keeps_duplicate_ids(database, monkeypatch):
+    with connect() as con:
+        candidate = _candidate(con, "Duplicate Snapshot", "Same Writer", score=75.0)
+        candidate_id = int(candidate["id"])
+        first = {
+            **candidate,
+            "id": np.int64(candidate_id),
+            "score_batch_id": "first-batch",
+        }
+        last = {
+            **candidate,
+            "id": str(candidate_id),
+            "score": 74.0,
+            "score_batch_id": "last-batch",
+        }
+        invalid = {
+            **candidate,
+            "id": "invalid-id",
+            "title": "Invalid Snapshot",
+            "score_batch_id": "ignored-invalid-batch",
+        }
+
+        observed = {}
+        original_provenance = decision_evidence_module._base_score_provenance
+
+        def capture_preindexed_base(
+            connection, by_id, batch_ids, actual_document_hashes, **kwargs
+        ):
+            observed["by_id"] = by_id
+            observed["batch_ids"] = batch_ids
+            return original_provenance(
+                connection, by_id, batch_ids, actual_document_hashes, **kwargs
+            )
+
+        monkeypatch.setattr(
+            decision_evidence_module,
+            "_base_score_provenance",
+            capture_preindexed_base,
+        )
+        evidence = _build(con, [first, last, invalid], [], {})
+
+    assert evidence["capture_status"] == "complete"
+    assert observed["by_id"][int(candidate["id"])] is last
+    assert observed["batch_ids"] == {"first-batch", "last-batch"}
+
+    raw = json.loads(evidence["_raw_json"])
+    pools = raw["pools"]
+    assert [item["id"] for item in pools["base"]] == [
+        candidate_id, str(candidate_id), "invalid-id"
+    ]
+    assert pools["personalized"][:2] == [
+        {"id": candidate_id, "score": 75.0},
+        {"id": str(candidate_id)},
+    ]
+    assert pools["personalized"][2]["id"] == "invalid-id"
+
+    provenance = raw["base_score_provenance"]
+    assert provenance["candidate_count"] == 1
+    assert provenance["candidates"] == [
+        {
+            "candidate_id": candidate["id"],
+            "score_batch_id": "last-batch",
+            "status": "batch_missing",
+            "score_matches_batch": False,
+            "identity_matches_batch": False,
+            "input_freshness": "unknown",
+        }
+    ]
+
+
 def test_shelf_match_indexing_hydrates_compact_deltas_without_mutating_tracked_state_or_decompressing_on_purge(
     database, monkeypatch
 ):
