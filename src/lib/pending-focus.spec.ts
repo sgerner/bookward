@@ -128,6 +128,25 @@ describe('reconcilePendingFocusAfterUpdate', () => {
 		});
 		expect(saveSourceBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
 		expect(doc.activeElement).toBe(saveSourceBtn);
+
+		// Unmounted zero-match confirm button falls back to persistent submitter in the same form
+		const zeroMatchConfirmBtn = createMockElement({
+			tagName: 'BUTTON',
+			isConnected: false
+		});
+		const primarySubmitBtn = createMockElement({
+			tagName: 'BUTTON',
+			isConnected: true
+		});
+		doc.activeElement = doc.body;
+		reconcilePendingFocusAfterUpdate({
+			doc,
+			submitter: zeroMatchConfirmBtn,
+			hadFocus: true,
+			fallback: () => primarySubmitBtn
+		});
+		expect(primarySubmitBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(primarySubmitBtn);
 	});
 
 	it('focuses an enabled sibling audit button during incremental audit and falls back to #catalog-audit-settings on full audit lock', () => {

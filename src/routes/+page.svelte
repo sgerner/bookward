@@ -61,6 +61,7 @@
   import { actionResultMessage } from "#lib/action-result-message.js";
   import {
     captureReadHistoryDateFocus,
+    isUsablePendingFocusTarget,
     reconcilePendingFocusAfterUpdate,
     reconcileReadHistoryDateFocus,
     type PendingFocusFallback,
@@ -2095,7 +2096,22 @@
       const id = key.slice("source-lifecycle-".length);
       return [`[data-source-lifecycle="${id}"]`, `#source-tab-${sourceFilter}`];
     }
-    if (key === "goodreads-rss" || key === "librarr") {
+    if (key.startsWith("source-filters-")) {
+      return () => {
+        const saveBtn =
+          formElement.querySelector<HTMLElement>(
+            'button[type="submit"][value="save"]:not(:disabled)',
+          ) ??
+          formElement.querySelector<HTMLElement>(
+            'button[type="submit"]:not(:disabled)',
+          );
+        if (saveBtn && isUsablePendingFocusTarget(saveBtn)) {
+          return saveBtn;
+        }
+        return formElement.closest("details")?.querySelector<HTMLElement>("summary") ?? null;
+      };
+    }
+    if (key === "goodreads-rss" || key === "librarr" || key === "source") {
       return () => formElement.querySelector<HTMLElement>('button[type="submit"]:not(:disabled)');
     }
     return undefined;
@@ -2355,14 +2371,23 @@
           localScanningQueued = true;
         }
       },
-      onFinally: async ({ submitter, state }) => {
+      onFinally: async ({ submitter, formElement, state }) => {
         if (state.hadFocus) {
           await tick();
           reconcilePendingFocusAfterUpdate({
             doc: state.doc,
             submitter,
             hadFocus: state.hadFocus,
-            fallback: () => state.detailsElement?.querySelector("summary") ?? null,
+            fallback: () => {
+              const openSubmit =
+                formElement?.querySelector<HTMLElement>(
+                  'button[type="submit"]:not(:disabled)',
+                ) ?? null;
+              if (openSubmit && isUsablePendingFocusTarget(openSubmit)) {
+                return openSubmit;
+              }
+              return state.detailsElement?.querySelector("summary") ?? null;
+            },
           });
         }
       },
@@ -5173,7 +5198,7 @@
                                           type="submit"
                                           name="confirmZeroMatch"
                                           value="1"
-                                          disabled={isPending(`edit-source-${source.id}`)}
+                                          aria-disabled={isPending(`edit-source-${source.id}`)}
                                           aria-busy={isPending(`edit-source-${source.id}`)}
                                         ><TriangleAlert size={14} /> Confirm &amp; save zero-match source</button>
                                       </div>
@@ -5482,7 +5507,7 @@
                         type="submit"
                         name="confirmZeroMatch"
                         value="1"
-                        disabled={isPending("source")}
+                        aria-disabled={isPending("source")}
                         aria-busy={isPending("source")}
                       ><TriangleAlert size={16} /> Confirm &amp; add zero-match source</button>
                     </div>{/if}<button

@@ -410,6 +410,14 @@ export function createSourceEditSubmit<
 			cancel?.();
 			return;
 		}
+		if (
+			typeof HTMLButtonElement !== 'undefined' &&
+			resolvedSubmitter instanceof HTMLButtonElement &&
+			resolvedSubmitter.name &&
+			!formData.has(resolvedSubmitter.name)
+		) {
+			formData.set(resolvedSubmitter.name, resolvedSubmitter.value);
+		}
 		const state = options.onBeforeSubmit?.({
 			formData,
 			submitter: resolvedSubmitter,
