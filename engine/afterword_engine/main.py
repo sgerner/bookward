@@ -2402,7 +2402,12 @@ def make_identity_backup(request: Request):
     try:
         created = create_auth_backup()
     except BackupError as exc:
-        raise HTTPException(400, str(exc)) from exc
+        raise HTTPException(400, safe_error_message(exc, limit=240)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        LOGGER.exception("Manual identity-registry backup failed")
+        raise HTTPException(
+            500, "The identity-registry backup could not be completed."
+        ) from exc
     return {"backup": created, "status": identity_backup_status()}
 
 
