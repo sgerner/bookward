@@ -275,6 +275,7 @@ def _runtime_source_lineage() -> dict[str, Any]:
         "identity.py",
         "ingestion.py",
         "learning.py",
+        "evidence_archive.py",
         "decision_evidence.py",
         "scoring_evidence.py",
     )
@@ -1715,6 +1716,7 @@ def persist_run_evidence(connection, *, run_id: str, evidence: Mapping[str, Any]
             non_vector_bytes=len(packed_json) + reference_bytes,
             max_bytes=MAX_STORED_EVIDENCE_BYTES,
             rotate_fn=rotate_recommendation_evidence_if_needed,
+            used_bytes_fn=_evidence_used_bytes,
             exclude_run_ids=(run_id,),
             error_cls=_EvidenceLimitError,
         )
