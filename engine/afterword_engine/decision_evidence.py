@@ -313,7 +313,17 @@ def _stage_delta_snapshot(
     pairs: list[tuple[str, Any]] = [("id", _json_value(item["id"], state=state))]
     for key in _STAGE_DELTA_MUTABLE_FIELDS:
         if key in item:
-            val = _json_value(item[key], state=state)
+            raw = item[key]
+            if (
+                key == "explanation"
+                and type(raw) is list
+                and isinstance(base_snap.get(key), list)
+                and all(type(reason) is str for reason in raw)
+                and raw == base_snap[key]
+            ):
+                # The same plain strings have already passed snapshot validation.
+                continue
+            val = _json_value(raw, state=state)
             if (
                 key not in base_snap
                 or type(val) is not type(base_snap[key])
@@ -945,7 +955,11 @@ def rotate_recommendation_evidence_if_needed(
     """
 
     used_before = _evidence_used_bytes(connection)
-    if not is_evidence_rotation_enabled(connection):
+    quota = MAX_STORED_EVIDENCE_BYTES if max_bytes is None else max(0, int(max_bytes))
+    additional = max(0, int(incoming_bytes))
+    high_watermark = evidence_high_watermark_bytes(quota)
+    low_watermark = evidence_low_watermark_bytes(quota)
+    if used_before <= high_watermark and used_before + additional <= high_watermark:
         return {
             "rotated_runs": 0,
             "rotated_scoring_batches": 0,
@@ -954,11 +968,7 @@ def rotate_recommendation_evidence_if_needed(
             "used_bytes_after": used_before,
         }
 
-    quota = MAX_STORED_EVIDENCE_BYTES if max_bytes is None else max(0, int(max_bytes))
-    additional = max(0, int(incoming_bytes))
-    high_watermark = evidence_high_watermark_bytes(quota)
-    low_watermark = evidence_low_watermark_bytes(quota)
-    if used_before <= high_watermark and used_before + additional <= high_watermark:
+    if not is_evidence_rotation_enabled(connection):
         return {
             "rotated_runs": 0,
             "rotated_scoring_batches": 0,
@@ -1159,12 +1169,12 @@ def _budget_allows(
     exclude_run_ids: Iterable[str] = (),
 ) -> bool:
     additional = max(0, int(additional_bytes))
-    rotate_recommendation_evidence_if_needed(
+    rotation = rotate_recommendation_evidence_if_needed(
         connection,
         incoming_bytes=additional,
         exclude_run_ids=exclude_run_ids,
     )
-    return _evidence_used_bytes(connection) + additional <= MAX_STORED_EVIDENCE_BYTES
+    return rotation["used_bytes_after"] + additional <= MAX_STORED_EVIDENCE_BYTES
 
 
 def _embedding_configuration(connection) -> tuple[str, str]:
