@@ -189,28 +189,6 @@ def test_lifespan_starts_and_stops_workers_schedulers_and_queues_backfills_when_
 def test_socket_guard_blocks_unmocked_external_socket_and_httpx_immediately(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    started = time.monotonic()
-
-    with pytest.raises(ExternalSocketBlockedError, match="93.184.216.34:443"):
-        socket.create_connection(("93.184.216.34", 443), timeout=5)
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as raw_sock:
-        with pytest.raises(ExternalSocketBlockedError, match="93.184.216.34:443"):
-            raw_sock.connect(("93.184.216.34", 443))
-        with pytest.raises(ExternalSocketBlockedError, match="93.184.216.34:443"):
-            raw_sock.connect_ex(("93.184.216.34", 443))
-
-    with pytest.raises(ExternalSocketBlockedError, match="openlibrary.org:443"):
-        httpx.get(OPEN_LIBRARY_SEARCH, timeout=5)
-
-    async def run_async_request() -> None:
-        async with httpx.AsyncClient(timeout=5) as client:
-            await client.get("https://www.googleapis.com/books/v1/volumes")
-
-    with pytest.raises(ExternalSocketBlockedError, match="www.googleapis.com:443"):
-        asyncio.run(run_async_request())
-
-    # Even provider callers wrapped in `except Exception:` fail immediately.
     monkeypatch.setattr(settings, "db", str(tmp_path / "guard-quality.db"))
     initialize(seed_demo=False)
     with transaction() as con:
@@ -222,10 +200,53 @@ def test_socket_guard_blocks_unmocked_external_socket_and_httpx_immediately(
             "VALUES('Unmocked Candidate','Real Author','https://example.com/book',?,'new','unmocked-candidate')",
             (source_id,),
         )
-    with pytest.raises(ExternalSocketBlockedError, match="openlibrary.org:443"):
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def assert_fails_immediately():
+        call_started = time.monotonic()
+        yield
+        assert time.monotonic() - call_started < 1.0
+
+    started = time.monotonic()
+
+    with assert_fails_immediately(), pytest.raises(
+        ExternalSocketBlockedError, match="93.184.216.34:443"
+    ):
+        socket.create_connection(("93.184.216.34", 443), timeout=5)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as raw_sock:
+        with assert_fails_immediately(), pytest.raises(
+            ExternalSocketBlockedError, match="93.184.216.34:443"
+        ):
+            raw_sock.connect(("93.184.216.34", 443))
+        with assert_fails_immediately(), pytest.raises(
+            ExternalSocketBlockedError, match="93.184.216.34:443"
+        ):
+            raw_sock.connect_ex(("93.184.216.34", 443))
+
+    with assert_fails_immediately(), pytest.raises(
+        ExternalSocketBlockedError, match="openlibrary.org:443"
+    ):
+        httpx.get(OPEN_LIBRARY_SEARCH, timeout=5)
+
+    async def run_async_request() -> None:
+        async with httpx.AsyncClient(timeout=5) as client:
+            await client.get("https://www.googleapis.com/books/v1/volumes")
+
+    with assert_fails_immediately(), pytest.raises(
+        ExternalSocketBlockedError, match="www.googleapis.com:443"
+    ):
+        asyncio.run(run_async_request())
+
+    # Even provider callers wrapped in `except Exception:` fail immediately.
+    with assert_fails_immediately(), pytest.raises(
+        ExternalSocketBlockedError, match="openlibrary.org:443"
+    ):
         asyncio.run(audit_candidates(only_pending=False))
 
-    assert time.monotonic() - started < 1.0
+    assert time.monotonic() - started < 2.5
 
 
 def test_socket_guard_allows_loopback_asgi_and_respx_transports(
