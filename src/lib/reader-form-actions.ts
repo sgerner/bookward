@@ -127,7 +127,7 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 				const payload =
 					result.type === 'success' ? (result.data as TData | undefined) : undefined;
 				options.onSuccess(payload, formData);
-				change?.commit?.();
+				change?.commit?.(result);
 			} catch (error) {
 				failed = true;
 				rollback();
@@ -226,7 +226,7 @@ export function createUndoDecisionSubmit<
 					const payload =
 						result.type === 'success' ? (result.data as TData | undefined) : undefined;
 					options.onSuccess?.(payload, formData);
-					change?.commit?.();
+					change?.commit?.(result);
 				}
 			} catch (error) {
 				failed = true;
@@ -260,6 +260,7 @@ export function createPendingActionSubmit<
 	) => OptimisticChange | void;
 	announceError: (message: string) => void;
 	flushTelemetry?: () => Promise<void> | void;
+	onBeforeReload?: () => void;
 	shouldReloadSourceToggle?: (resultData?: Record<string, unknown>, formData?: FormData) => boolean;
 	onSuccess?: (params: {
 		key: string;
@@ -346,6 +347,9 @@ export function createPendingActionSubmit<
 						})
 					: false;
 				const resetForm = succeeded && shouldResetPendingForm(options.key);
+				if (reloadWorkspace) {
+					options.onBeforeReload?.();
+				}
 				await update({
 					reset: resetForm,
 					navigate: false,
@@ -362,7 +366,7 @@ export function createPendingActionSubmit<
 						reloadedWorkspace: reloadWorkspace,
 						formElement
 					});
-					change?.commit?.();
+					change?.commit?.(result);
 				} else if (result.type === 'failure' && rawData) {
 					options.onFailureData?.({
 						key: options.key,

@@ -63,11 +63,7 @@ from .backups import (
     restore_backup,
     retry_pending_auth_backup_scrubs,
 )
-from .decision_evidence import (
-    EVIDENCE_SCHEMA_VERSION,
-    resolve_evidence_pools,
-    set_evidence_rotation_enabled,
-)
+from .decision_evidence import EVIDENCE_SCHEMA_VERSION, set_evidence_rotation_enabled
 from .maintenance import set_storage_retention_enabled
 from .embeddings import embedding_allowed_hosts, get_embedder
 from .covers import canonical_book_source_url, fallback_cover_url, validate_google_books_api_key
@@ -134,20 +130,11 @@ from .digest import (
     validate_digest_config,
 )
 from .decision_evidence import retract_recommendation_outcome_evidence
-from .run_metadata import (
-    DISCOVERY_RUN_STATUSES,
-    NON_DISCOVERY_ITEM_STATUSES,
-    is_discovery_run_metadata,
-)
 from .learning import (
     EVENT_TYPES,
     HISTORICAL_READ_SOURCES,
-    RUN_ID_RE,
-    active_profile_key,
-    append_recommendation_run_impressions,
     create_recommendation_run,
     build_decision_evidence,
-    is_matching_run_profile,
     reconcile_read_outcomes_in_connection,
     record_event_in_connection,
     record_events,
@@ -2741,45 +2728,6 @@ def api_token_list():
     return identity_store.list_profile_api_tokens(current_profile_id() or "legacy")
 
 
-def _is_valid_digest_period(period: str | None) -> bool:
-    return bool(
-        isinstance(period, str)
-        and len(period) == 8
-        and period[4] == "-"
-        and period[5] == "W"
-        and period[0:4].isdigit()
-        and period[6:8].isdigit()
-    )
-
-
-def _digest_period_candidate_ids(connection, period: str) -> tuple[list[int], bool]:
-    deliveries = (
-        connection.execute(
-            "SELECT candidate_ids FROM notification_deliveries WHERE period_key=? ORDER BY created_at DESC",
-            (period,),
-        ).fetchall()
-        if connection is not None
-        else rows(
-            "SELECT candidate_ids FROM notification_deliveries WHERE period_key=? ORDER BY created_at DESC",
-            (period,),
-        )
-    )
-    ids: list[int] = []
-    for delivery in deliveries:
-        try:
-            values = json.loads(delivery["candidate_ids"] or "[]")
-        except (TypeError, json.JSONDecodeError):
-            values = []
-        for value in values:
-            try:
-                candidate_id = int(value)
-            except (TypeError, ValueError):
-                continue
-            if candidate_id > 0 and candidate_id not in ids:
-                ids.append(candidate_id)
-    return ids, bool(deliveries)
-
-
 def _parse_json_list(raw: Any) -> list[Any]:
     if isinstance(raw, list):
         return raw
@@ -2892,27 +2840,17 @@ def _format_recommendation_item(
     return formatted
 
 
-def _load_llm_rerank_inputs(connection, interaction_events: list[dict[str, Any]]):
+def _load_llm_rerank_inputs(
+    connection, interaction_events: list[dict[str, Any]], *, projected_reads=None
+):
     fetch = (
         (lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()])
         if connection is not None
         else rows
     )
-    raw_reads = fetch(
-        "SELECT * FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC"
-    )
-    try:
-        read_metadata_rows = fetch(
-            "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
-            "FROM read_metadata WHERE verified_work_id!=''"
-        )
-    except sqlite3.OperationalError as exc:
-        if "no such table: read_metadata" not in str(exc).casefold():
-            raise
-        read_metadata_rows = []
-    read_rows = read_identity_rows_with_current_verified_work_ids(
-        raw_reads, read_metadata_rows
-    )
+    if projected_reads is None:
+        _, projected_reads = _load_recommendation_read_context(connection)
+    read_rows = [dict(item) for item in projected_reads]
 
     event_cids = sorted(
         {
@@ -2986,9 +2924,7 @@ def _prepare_tracked_recommendations(
     identity_context=None,
     include_imported: bool = False,
     private: dict | None = None,
-    track_run: bool = True,
-    impression_limit: int | None = None,
-    ensure_candidate_ids: Sequence[int] = (),
+    projected_reads=None,
     pool_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     ranking_at = datetime.now(UTC)
@@ -3028,7 +2964,6 @@ def _prepare_tracked_recommendations(
         "max_score_adjustment": 0.0,
     }
     can_personalize = status in (None, "", "all", "recommended")
-    ensure_set = {int(cid) for cid in ensure_candidate_ids if int(cid) > 0}
     fallback_triggered = False
     if can_personalize:
         try:
@@ -3102,18 +3037,14 @@ def _prepare_tracked_recommendations(
                     llm_active = bool(llm_cfg["enabled"] and str(llm_cfg["api_key"]).strip())
                     if llm_active:
                         read_rows, llm_events = _load_llm_rerank_inputs(
-                            connection, interaction_events
+                            connection, interaction_events, projected_reads=projected_reads
                         )
-                except RestoreEpochError:
-                    raise
                 except Exception as exc:
                     LOGGER.warning(
                         "Failed to load LLM rerank inputs; serving personalized base slate: %s",
                         safe_error_message(exc),
                     )
                     llm_active = False
-        except RestoreEpochError:
-            raise
         except Exception:
             LOGGER.exception(
                 "Interaction personalization failed; serving the base ranking"
@@ -3187,9 +3118,6 @@ def _prepare_tracked_recommendations(
         "recommended_limit": recommended_limit,
         "identity_context": identity_context,
         "include_imported": include_imported,
-        "track_run": track_run,
-        "impression_limit": impression_limit,
-        "ensure_set": ensure_set,
         "ranking_at": ranking_at,
         "can_personalize": can_personalize,
         "fallback_triggered": fallback_triggered,
@@ -3229,12 +3157,8 @@ def _complete_tracked_recommendations(
     is_filtered = prepared["is_filtered"]
     pool_summary = prepared["pool_summary"]
     recommended_limit = prepared["recommended_limit"]
-    impression_limit = prepared["impression_limit"]
-    ensure_set = prepared["ensure_set"]
     ranking_at = prepared["ranking_at"]
     can_personalize = prepared["can_personalize"]
-    should_track = bool(prepared["track_run"] and can_personalize)
-    fallback_triggered = bool(prepared["fallback_triggered"])
     base_pool = prepared["base_pool"]
     personalized_pool = prepared["personalized_pool"]
     ranked = prepared["ranked"]
@@ -3245,13 +3169,12 @@ def _complete_tracked_recommendations(
     fatigue_settings = prepared["fatigue_settings"]
     learning_metadata = prepared["learning_metadata"]
     discovery_metadata = prepared["discovery_metadata"]
-    logged_items: list[dict[str, Any]] | None = None
-    logged_ranks: list[int] | None = None
     llm_cfg = prepared["llm_cfg"]
     llm_rerank_output: dict[str, Any] | None = None
+    performance_logger = logging.getLogger("uvicorn.error.bookward.performance")
     final_pool = None
 
-    if can_personalize and not fallback_triggered and ranked is not None:
+    if can_personalize and not prepared["fallback_triggered"] and ranked is not None:
         try:
             recommended = [
                 item for item in ranked if item.get("status") == "recommended"
@@ -3265,6 +3188,7 @@ def _complete_tracked_recommendations(
                         if rerank_with_llm_sync is not _default_rerank_with_llm_sync
                         else llm_reranker.rerank_with_llm_sync
                     )
+                    rerank_started = time.perf_counter()
                     try:
                         recommended, llm_diag = rerank_fn(
                             prepared["read_rows"],
@@ -3275,8 +3199,6 @@ def _complete_tracked_recommendations(
                             api_key=llm_cfg["api_key"],
                             model=llm_cfg["model"],
                         )
-                    except RestoreEpochError:
-                        raise
                     except Exception as exc:
                         LOGGER.warning(
                             "LLM reranker failed; preserving personalized slate: %s",
@@ -3285,6 +3207,12 @@ def _complete_tracked_recommendations(
                         recommended = unreranked_recommended
                         llm_diag = {"applied": False, "reason": "fallback"}
                     llm_rerank_output = llm_diag
+                    cached = llm_diag.get("cached")
+                    performance_logger.info(
+                        "bookward_llm_rerank elapsed_ms=%.1f cache=%s",
+                        (time.perf_counter() - rerank_started) * 1000,
+                        "hit" if cached is True else "miss" if cached is False else "unavailable",
+                    )
                     learning_metadata["llm_rerank"] = {
                         key: value
                         for key, value in llm_diag.items()
@@ -3324,75 +3252,18 @@ def _complete_tracked_recommendations(
                     for item in ranked
                     if item.get("status") in {"saved", "imported", "new"}
                 ]
-                cap = max(0, int(recommended_limit))
-                served_recommended = list(recommended_out[:cap])
-                served_ranks = list(range(1, len(served_recommended) + 1))
-                if ensure_set:
-                    served_ids = {int(item["id"]) for item in served_recommended}
-                    for full_rank, item in enumerate(recommended_out[cap:], cap + 1):
-                        if int(item["id"]) in ensure_set and int(item["id"]) not in served_ids:
-                            served_recommended.append(item)
-                            served_ranks.append(full_rank)
-                            served_ids.add(int(item["id"]))
-                if should_track and settings.exploration_enabled and served_recommended:
-                    rank_by_id = {
-                        int(item["id"]): rank
-                        for rank, item in zip(served_ranks, served_recommended)
-                    }
-                    served_recommended = epsilon_tail_explore(
-                        served_recommended,
-                        epsilon=settings.exploration_epsilon,
-                        stable_top_k=settings.exploration_stable_top_k,
-                    )
-                    top_count = len(recommended_out[:cap])
-                    served_ranks = [
-                        idx if idx <= top_count else rank_by_id[int(item["id"])]
-                        for idx, item in enumerate(served_recommended, 1)
-                    ]
-                recommendations = served_recommended + remaining
-                logged_items = served_recommended
-                logged_ranks = served_ranks
+                recommendations = (
+                    recommended_out[: max(0, int(recommended_limit))] + remaining
+                )
             else:
                 start = max(0, int(offset))
                 end = None if limit is None else start + max(0, int(limit))
                 recommendations = ranked[start:end]
-                if should_track and settings.exploration_enabled:
-                    rec_only = [
-                        item for item in recommendations if item.get("status") == "recommended"
-                    ]
-                    if rec_only:
-                        explored_iter = iter(
-                            epsilon_tail_explore(
-                                rec_only,
-                                epsilon=settings.exploration_epsilon,
-                                stable_top_k=settings.exploration_stable_top_k,
-                            )
-                        )
-                        recommendations = [
-                            next(explored_iter) if item.get("status") == "recommended" else item
-                            for item in recommendations
-                        ]
-                imp_slice = (
-                    recommendations
-                    if impression_limit is None
-                    else recommendations[:max(0, int(impression_limit))]
-                )
-                logged_pairs = [
-                    (rank, item)
-                    for rank, item in enumerate(imp_slice, start + 1)
-                    if str(item.get("status") or "").strip().lower()
-                    not in NON_DISCOVERY_ITEM_STATUSES
-                ]
-                logged_items = [item for _, item in logged_pairs]
-                logged_ranks = [rank for rank, _ in logged_pairs]
             _format_recommendation_urls(recommendations)
-        except RestoreEpochError:
-            raise
         except Exception:
             LOGGER.exception(
                 "Post-personalization slate assembly failed; serving base ranking"
             )
-            fallback_triggered = True
             base_pool = personalized_pool = final_pool = None
             llm_rerank_output = None
             if pool_summary is not None:
@@ -3430,45 +3301,19 @@ def _complete_tracked_recommendations(
                 "base_ranker_fallback"
             )
 
-    if can_personalize and fallback_triggered and recommendations is not None:
-        if should_track and settings.exploration_enabled:
-            recommendations = epsilon_tail_explore(
-                recommendations,
-                epsilon=settings.exploration_epsilon,
-                stable_top_k=settings.exploration_stable_top_k,
-            )
-        if recommended_limit is not None and status is None and offset == 0:
-            logged_items = [
-                item for item in recommendations if item.get("status") == "recommended"
-            ]
-            logged_ranks = list(range(1, len(logged_items) + 1))
-        else:
-            start = max(0, int(offset))
-            imp_slice = (
-                recommendations
-                if impression_limit is None
-                else recommendations[:max(0, int(impression_limit))]
-            )
-            logged_pairs = [
-                (rank, item)
-                for rank, item in enumerate(imp_slice, start + 1)
-                if str(item.get("status") or "").strip().lower()
-                not in NON_DISCOVERY_ITEM_STATUSES
-            ]
-            logged_items = [item for _, item in logged_pairs]
-            logged_ranks = [rank for rank, _ in logged_pairs]
-
-    if not should_track:
-        # Non-ranking or untracked requests never create a recommendation run
-        # or explore the tail.
-        for item in recommendations:
-            item["recommendation_run_id"] = ""
+    if not can_personalize:
+        # Non-ranking requests (shortlist, history, decisions) never create a
+        # recommendation run or explore the tail.
         return recommendations, ""
-    items_to_log = [
-        item
-        for item in (logged_items if logged_items is not None else recommendations)
-        if str(item.get("status") or "").strip().lower() not in NON_DISCOVERY_ITEM_STATUSES
-    ]
+    # Keep exploration outside the scorer and behind an environment flag.  A
+    # disabled deployment receives the same deterministic order and scores as
+    # before, while enabled traffic records exact tail propensities.
+    if settings.exploration_enabled:
+        recommendations = epsilon_tail_explore(
+            recommendations,
+            epsilon=settings.exploration_epsilon,
+            stable_top_k=settings.exploration_stable_top_k,
+        )
     if is_filtered:
         decision_evidence = {
             "schema_version": EVIDENCE_SCHEMA_VERSION,
@@ -3488,7 +3333,7 @@ def _complete_tracked_recommendations(
             discovery_slate_metadata=discovery_metadata,
             request_context={
                 "status": status,
-                "limit": impression_limit if impression_limit is not None else limit,
+                "limit": limit,
                 "offset": offset,
                 "recommended_limit": recommended_limit,
                 "ranking_at": ranking_at.isoformat(),
@@ -3513,24 +3358,19 @@ def _complete_tracked_recommendations(
             "reason": "base_ranker_fallback" if can_personalize else "non_ranking_request",
             "captured_at": ranking_at.isoformat(),
         }
-    resolved_logged_ranks = (
-        logged_ranks
-        if logged_ranks is not None and len(logged_ranks) == len(items_to_log)
-        else list(range(max(0, int(offset)) + 1, max(0, int(offset)) + len(items_to_log) + 1))
-    )
+    persist_started = time.perf_counter()
     run_id = create_recommendation_run(
-        items_to_log,
+        recommendations,
         decision_evidence=decision_evidence,
         status=status,
-        limit=impression_limit if impression_limit is not None else limit,
-        offset=max(0, int(offset)),
+        limit=limit,
         ranking_metadata=learning_metadata,
         discovery_slate_metadata=discovery_metadata,
-        ranks=resolved_logged_ranks,
     )
-    logged_ids = {int(item["id"]) for item in items_to_log}
-    for item in recommendations:
-        item["recommendation_run_id"] = run_id if int(item["id"]) in logged_ids else ""
+    performance_logger.info(
+        "bookward_recommendation_persist elapsed_ms=%.1f",
+        (time.perf_counter() - persist_started) * 1000,
+    )
     return recommendations, run_id
 
 
@@ -3576,9 +3416,6 @@ def tracked_recommendations(
     identity_context=None,
     include_imported: bool = False,
     private: dict | None = None,
-    track_run: bool = True,
-    impression_limit: int | None = None,
-    ensure_candidate_ids: Sequence[int] = (),
     pool_summary: dict[str, Any] | None = None,
 ):
     if connection is not None:
@@ -3593,9 +3430,6 @@ def tracked_recommendations(
             identity_context=identity_context,
             include_imported=include_imported,
             private=private,
-            track_run=track_run,
-            impression_limit=impression_limit,
-            ensure_candidate_ids=ensure_candidate_ids,
             pool_summary=pool_summary,
         )
         return _complete_tracked_recommendations(prepared, connection=connection)
@@ -3612,9 +3446,6 @@ def tracked_recommendations(
             identity_context=identity_context,
             include_imported=include_imported,
             private=private,
-            track_run=track_run,
-            impression_limit=impression_limit,
-            ensure_candidate_ids=ensure_candidate_ids,
             pool_summary=pool_summary,
         )
         if not prepared["llm_active"]:
@@ -3623,171 +3454,132 @@ def tracked_recommendations(
     return _complete_tracked_recommendations(prepared, connection=None)
 
 
-def _load_frozen_run_recommended_pool(connection, run_id: str) -> list[dict[str, Any]] | None:
-    try:
-        evidence_row = connection.execute(
-            "SELECT capture_status,payload_encoding,payload FROM recommendation_run_evidence WHERE run_id=?",
-            (run_id,),
-        ).fetchone()
-        if (
-            evidence_row is None
-            or evidence_row["capture_status"] != "complete"
-            or evidence_row["payload_encoding"] != "zlib-json"
-            or evidence_row["payload"] is None
-        ):
-            return None
-        import zlib
-
-        payload = json.loads(zlib.decompress(bytes(evidence_row["payload"])))
-        pools_raw = payload.get("pools")
-        resolved_pools = (
-            resolve_evidence_pools(pools_raw)
-            if isinstance(pools_raw, Mapping)
-            else {}
-        )
-        final_items = resolved_pools.get("final")
-        if not isinstance(final_items, list):
-            return None
-        return [
-            item
-            for item in final_items
-            if isinstance(item, dict) and item.get("status") == "recommended"
-        ]
-    except RestoreEpochError:
-        raise
-    except Exception:
-        LOGGER.warning("Could not load frozen run pool; falling back to current ranking")
-        return None
-
-
-def _read_paginated_run_state(
-    connection, *, run_id: str, current_profile: str, target_status: str, start: int
-):
-    run_row = connection.execute(
-        "SELECT id, metadata FROM recommendation_runs WHERE id=?",
-        (run_id,),
-    ).fetchone()
-    if (
-        run_row is None
-        or not is_discovery_run_metadata(run_row["metadata"])
-        or not is_matching_run_profile(run_row["metadata"], current_profile)
-    ):
-        raise HTTPException(400, "Invalid recommendation run")
-
-    current_pool = recommendation_list(
-        connection,
-        status=target_status,
-        limit=None,
-        offset=0,
-        format_urls=False,
-    )
-    by_id = {int(item["id"]): dict(item) for item in current_pool}
-    existing_rows = connection.execute(
-        "SELECT candidate_id,rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
-        (run_id,),
-    ).fetchall()
-    impressed_ids = {int(r["candidate_id"]) for r in existing_rows}
-    prior_impressed_count = sum(1 for r in existing_rows if int(r["rank"]) <= start)
-    frozen_recommended = _load_frozen_run_recommended_pool(connection, run_id)
-    return by_id, impressed_ids, prior_impressed_count, frozen_recommended
-
-
-def paginated_run_recommendations(
+def _decision_archive_query(
+    connection,
     *,
-    connection=None,
-    run_id: str,
-    status: str | None = "recommended",
-    limit: int = 8,
-    offset: int = 0,
-    search: str | None = None,
-    genre: str | None = None,
-    track_run: bool = True,
-    impression_limit: int | None = None,
+    statuses: tuple[str, ...],
+    select_fields: str,
+    candidate_ids: Sequence[int] | None = None,
 ):
-    if not RUN_ID_RE.fullmatch(run_id):
-        raise HTTPException(400, "Invalid recommendation run")
-    normalized_status = (status or "").strip().lower()
-    if normalized_status not in DISCOVERY_RUN_STATUSES:
-        raise HTTPException(400, "Invalid recommendation run")
-    current_profile = active_profile_key()
-    target_status = "recommended"
-    start = max(0, int(offset))
-    if connection is not None:
-        by_id, impressed_ids, prior_impressed_count, frozen_recommended = (
-            _read_paginated_run_state(
-                connection,
-                run_id=run_id,
-                current_profile=current_profile,
-                target_status=target_status,
-                start=start,
-            )
+    """Build the ordered active-decision query shared by the archive readers."""
+    archive_terms = []
+    if "rejected" in statuses:
+        archive_terms.append(
+            "(c.status='rejected' AND EXISTS(SELECT 1 FROM feedback f "
+            "WHERE f.candidate_id=c.id AND f.action='reject' AND f.undone_at IS NULL))"
         )
-    else:
-        with connect() as read_con:
-            by_id, impressed_ids, prior_impressed_count, frozen_recommended = (
-                _read_paginated_run_state(
-                    read_con,
-                    run_id=run_id,
-                    current_profile=current_profile,
-                    target_status=target_status,
-                    start=start,
-                )
-            )
+    if "maybe_later" in statuses:
+        archive_terms.append("c.status='maybe_later'")
+    clauses = ["(" + " OR ".join(archive_terms) + ")"]
+    params: list[object] = []
+    if candidate_ids is not None:
+        if not candidate_ids:
+            return "", []
+        placeholders = ",".join("?" for _ in candidate_ids)
+        clauses.append(f"c.id IN ({placeholders})")
+        params.extend(candidate_ids)
 
-    if frozen_recommended is not None:
-        candidates: list[dict[str, Any]] = []
-        for snap in frozen_recommended[start:]:
-            try:
-                cid = int(snap["id"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            if cid not in by_id or cid in impressed_ids:
-                continue
-            item = dict(by_id[cid])
-            if snap.get("score") is not None:
-                item["score"] = float(snap["score"])
-            if not _matches_recommendation_filter(item, search=search, genre=genre):
-                continue
-            candidates.append(item)
-        page_items = candidates[: max(0, int(limit))]
-        _format_recommendation_urls(page_items)
-    else:
-        unlogged, _ = tracked_recommendations(
-            connection=connection,
-            status=target_status,
-            limit=1_000_000,
-            offset=0,
-            search=search,
-            genre=genre,
-            track_run=False,
-        )
-        unimpressed = [
-            dict(item) for item in unlogged if int(item["id"]) not in impressed_ids
-        ]
-        unimpressed_offset = max(0, start - prior_impressed_count)
-        page_items = unimpressed[
-            unimpressed_offset : unimpressed_offset + max(0, int(limit))
-        ]
-
-    imp_count = (
-        len(page_items)
-        if impression_limit is None
-        else min(len(page_items), max(0, int(impression_limit)))
+    decision_select = (
+        ",COALESCE((SELECT f.created_at FROM feedback f "
+        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
+        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
+        "ORDER BY f.id DESC LIMIT 1),c.updated_at,c.created_at) active_decision_at"
+        ",COALESCE((SELECT f.id FROM feedback f "
+        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
+        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
+        "ORDER BY f.id DESC LIMIT 1),0) active_decision_id"
     )
-    if track_run and imp_count > 0:
-        try:
-            appended = append_recommendation_run_impressions(
-                run_id,
-                page_items[:imp_count],
-                expected_profile_id=current_profile,
-            )
-        except ValueError as exc:
-            raise HTTPException(400, safe_error_message(exc)) from exc
-        if not appended:
-            raise HTTPException(400, "Invalid recommendation run")
-    for idx, item in enumerate(page_items):
-        item["recommendation_run_id"] = run_id if (track_run and idx < imp_count) else ""
-    return page_items, (run_id if track_run else "")
+    query = (
+        f"SELECT {select_fields}{decision_select} "
+        "FROM candidates c "
+        "LEFT JOIN sources s ON s.id=c.source_id "
+        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+        "WHERE "
+        + " AND ".join(clauses)
+        + " ORDER BY COALESCE(unixepoch(active_decision_at,'subsec'),0) DESC,"
+        "active_decision_at DESC,active_decision_id DESC,c.score DESC,c.id DESC"
+    )
+    return query, params
+
+
+def _overview_decision_archive(connection, *, limit: int, identity_context):
+    """Read the archive summary and page from one SQLite snapshot."""
+    connection.execute("SAVEPOINT overview_decision_archive")
+    try:
+        return _overview_decision_archive_in_snapshot(
+            connection, limit=limit, identity_context=identity_context
+        )
+    except Exception:
+        connection.execute("ROLLBACK TO overview_decision_archive")
+        raise
+    finally:
+        connection.execute("RELEASE overview_decision_archive")
+
+
+def _overview_decision_archive_in_snapshot(
+    connection, *, limit: int, identity_context
+):
+    """Summarize the full archive while materializing full rows only for its page."""
+    read_identity_index, shortlisted_keys = identity_context
+    quality_identity = _candidate_quality_identity_projection(connection)
+    scan_fields = (
+        "c.id,c.title,c.author,c.source_url,c.isbn10,c.isbn13,c.genres,"
+        f"{quality_identity}"
+    )
+    query, params = _decision_archive_query(
+        connection,
+        statuses=("rejected", "maybe_later"),
+        select_fields=scan_fields,
+    )
+
+    page_ids: list[int] = []
+    visible_count = 0
+    genre_names: dict[str, str] = {}
+    cursor = connection.execute(query, params)
+    while batch := cursor.fetchmany(256):
+        for item in batch:
+            exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
+            if read_identity_index.matches(
+                item, candidate_keys=(exact_keys, prefix_keys)
+            ) or (exact_keys | prefix_keys) & shortlisted_keys:
+                continue
+
+            visible_count += 1
+            if visible_count <= limit:
+                page_ids.append(int(item["id"]))
+            for genre in normalize_subjects(_parse_json_list(item["genres"]), limit=8):
+                cleaned = str(genre).strip()
+                if cleaned:
+                    genre_names.setdefault(cleaned.casefold(), cleaned)
+
+    decisions: list[dict[str, Any]] = []
+    if page_ids:
+        full_fields = (
+            "c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
+            f"q.metadata_confidence,{quality_identity}"
+        )
+        query, params = _decision_archive_query(
+            connection,
+            statuses=("rejected", "maybe_later"),
+            select_fields=full_fields,
+            candidate_ids=page_ids,
+        )
+        full_rows = {
+            int(item["id"]): dict(item)
+            for item in connection.execute(query, params).fetchall()
+        }
+        for candidate_id in page_ids:
+            item = full_rows.get(candidate_id)
+            if item is None:
+                continue
+            item.pop("active_decision_at", None)
+            item.pop("active_decision_id", None)
+            decisions.append(_format_recommendation_item(item))
+
+    decision_genres = sorted(
+        genre_names.values(), key=lambda value: (value.casefold(), value)
+    )
+    return decisions, visible_count > limit, decision_genres
 
 
 def overview_payload(
@@ -3795,8 +3587,6 @@ def overview_payload(
     include_api_tokens: bool = True,
     recommendation_limit: int | None = None,
     decision_limit: int = 24,
-    track_run: bool = True,
-    digest_period: str | None = None,
 ):
     deferred_prepared = None
     recommendations = None
@@ -3869,11 +3659,9 @@ def overview_payload(
             "scanning": scanning_active,
             "scoring": scoring_active,
         }
-        identity_context = _recommendation_identity_context(connection)
+        read_index, projected_reads = _load_recommendation_read_context(connection)
+        identity_context = _recommendation_identity_context(connection, read_index=read_index)
         private = private_settings(connection)
-        ensure_ids: list[int] = []
-        if _is_valid_digest_period(digest_period):
-            ensure_ids, _ = _digest_period_candidate_ids(connection, str(digest_period))
         prepared = _prepare_tracked_recommendations(
             connection=connection,
             limit=recommendation_limit or 100,
@@ -3881,8 +3669,7 @@ def overview_payload(
             identity_context=identity_context,
             include_imported=True,
             private=private,
-            track_run=track_run,
-            ensure_candidate_ids=ensure_ids,
+            projected_reads=projected_reads,
             pool_summary=pool_summary,
         )
         if prepared["llm_active"]:
@@ -3891,18 +3678,9 @@ def overview_payload(
             recommendations, run_id = _complete_tracked_recommendations(
                 prepared, connection=connection
             )
-        all_decision_rows = _recommendation_rows(
-            connection,
-            statuses=("rejected", "maybe_later"),
-            limit=None,
-            identity_context=identity_context,
+        decisions, decisions_has_more, decision_genres = _overview_decision_archive(
+            connection, limit=decision_limit, identity_context=identity_context
         )
-        decision_genres = _distinct_genres(all_decision_rows)
-        decisions_has_more = len(all_decision_rows) > decision_limit
-        decisions = [
-            _format_recommendation_item(item)
-            for item in all_decision_rows[:decision_limit]
-        ]
         sources_list = [
             _serialize_source(item)
             for item in connection.execute(
@@ -3958,14 +3736,10 @@ async def health():
 def overview(
     recommendation_limit: int | None = Query(default=None, ge=1, le=100),
     decision_limit: int = Query(default=24, ge=1, le=24),
-    track_run: bool = Query(default=True),
-    digest_period: str | None = Query(default=None, max_length=16),
 ):
     return overview_payload(
         recommendation_limit=recommendation_limit,
         decision_limit=decision_limit,
-        track_run=track_run,
-        digest_period=digest_period,
     )
 
 
@@ -4418,11 +4192,13 @@ def _candidate_quality_identity_projection(connection=None) -> str:
 
 
 _READ_IDENTITY_CACHE_MAX_ENTRIES = 8
-_READ_IDENTITY_CACHE: OrderedDict[str, tuple[bytes, ReadIdentityIndex]] = OrderedDict()
+_READ_IDENTITY_CACHE: OrderedDict[
+    str, tuple[bytes, ReadIdentityIndex, list[dict[str, Any]]]
+] = OrderedDict()
 _READ_IDENTITY_CACHE_LOCK = threading.Lock()
 
 
-def _cached_read_identity_index(read_rows, read_metadata_rows):
+def _cached_recommendation_read_context(read_rows, read_metadata_rows):
     # Fingerprint the actual inputs so external edits, restores, and uncommitted
     # changes on the caller's connection all produce the correct index.
     fingerprint = hashlib.sha256(
@@ -4433,26 +4209,25 @@ def _cached_read_identity_index(read_rows, read_metadata_rows):
         cached = _READ_IDENTITY_CACHE.get(database_path)
         if cached is not None and cached[0] == fingerprint:
             _READ_IDENTITY_CACHE.move_to_end(database_path)
-            return cached[1]
+            return cached[1], cached[2]
 
-    index = ReadIdentityIndex.from_reads(
-        read_identity_rows_with_current_verified_work_ids(read_rows, read_metadata_rows)
-    )
+    projected = read_identity_rows_with_current_verified_work_ids(read_rows, read_metadata_rows)
+    index = ReadIdentityIndex.from_reads(projected)
     with _READ_IDENTITY_CACHE_LOCK:
-        _READ_IDENTITY_CACHE[database_path] = (fingerprint, index)
+        _READ_IDENTITY_CACHE[database_path] = (fingerprint, index, projected)
         _READ_IDENTITY_CACHE.move_to_end(database_path)
         if len(_READ_IDENTITY_CACHE) > _READ_IDENTITY_CACHE_MAX_ENTRIES:
             _READ_IDENTITY_CACHE.popitem(last=False)
-    return index
+    return index, projected
 
 
-def _recommendation_identity_context(connection=None):
+def _load_recommendation_read_context(connection=None):
     fetch = (
         lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()]
         if connection is not None
         else rows(sql, values)
     )
-    read_rows = fetch("SELECT * FROM reads ORDER BY id")
+    read_rows = fetch("SELECT * FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC")
     try:
         read_metadata_rows = fetch(
             "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
@@ -4462,7 +4237,17 @@ def _recommendation_identity_context(connection=None):
         if "no such table: read_metadata" not in str(exc).casefold():
             raise
         read_metadata_rows = []
-    read_identity_index = _cached_read_identity_index(read_rows, read_metadata_rows)
+    return _cached_recommendation_read_context(read_rows, read_metadata_rows)
+
+
+def _recommendation_identity_context(connection=None, *, read_index=None):
+    if read_index is None:
+        read_index, _ = _load_recommendation_read_context(connection)
+    fetch = (
+        lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()]
+        if connection is not None
+        else rows(sql, values)
+    )
     projection = _candidate_quality_identity_projection(connection)
     shortlist_rows = fetch(
         f"SELECT c.*,{projection} "
@@ -4470,7 +4255,7 @@ def _recommendation_identity_context(connection=None):
         "WHERE c.status IN ('saved','imported')"
     )
     shortlisted_keys = book_identity_match_index(shortlist_rows)
-    return read_identity_index, shortlisted_keys
+    return read_index, shortlisted_keys
 
 
 def _recommendation_rows(
@@ -4508,49 +4293,31 @@ def _recommendation_rows(
         ]
     params: list[object] = []
     if statuses:
-        if is_decision_archive:
-            archive_terms = []
-            if "rejected" in statuses:
-                archive_terms.append(
-                    "(c.status='rejected' AND EXISTS(SELECT 1 FROM feedback f "
-                    "WHERE f.candidate_id=c.id AND f.action='reject' AND f.undone_at IS NULL))"
-                )
-            if "maybe_later" in statuses:
-                archive_terms.append("c.status='maybe_later'")
-            clauses.append("(" + " OR ".join(archive_terms) + ")")
-        else:
+        if not is_decision_archive:
             placeholders = ",".join("?" for _ in statuses)
             clauses.append(f"c.status IN ({placeholders})")
             params.extend(statuses)
-    decision_select = (
-        ",COALESCE((SELECT f.created_at FROM feedback f "
-        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
-        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
-        "ORDER BY f.id DESC LIMIT 1),c.updated_at,c.created_at) active_decision_at"
-        ",COALESCE((SELECT f.id FROM feedback f "
-        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
-        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
-        "ORDER BY f.id DESC LIMIT 1),0) active_decision_id"
-        if is_decision_archive
-        else ""
-    )
-    order_clause = (
-        " ORDER BY COALESCE(unixepoch(active_decision_at,'subsec'),0) DESC,"
-        "active_decision_at DESC,active_decision_id DESC,c.score DESC,c.id DESC"
-        if is_decision_archive
-        else " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, c.score DESC, c.id DESC"
-    )
     projection = _candidate_quality_identity_projection(connection)
-    query = (
-        f"SELECT c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
-        f"q.metadata_confidence,{projection}{decision_select} "
-        "FROM candidates c "
-        "LEFT JOIN sources s ON s.id=c.source_id "
-        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE "
-        + " AND ".join(clauses)
-        + order_clause
+    select_fields = (
+        f"c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
+        f"q.metadata_confidence,{projection}"
     )
+    if is_decision_archive:
+        query, params = _decision_archive_query(
+            connection,
+            statuses=statuses,
+            select_fields=select_fields,
+        )
+    else:
+        query = (
+            f"SELECT {select_fields} "
+            "FROM candidates c "
+            "LEFT JOIN sources s ON s.id=c.source_id "
+            "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+            "WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, c.score DESC, c.id DESC"
+        )
     result = (
         [dict(item) for item in connection.execute(query, params).fetchall()]
         if connection is not None
@@ -4705,54 +4472,6 @@ def recommendation_list(
         _format_recommendation_urls(result)
     return result
 
-def _recommendations_response(
-    response: Response,
-    *,
-    status: str | None = None,
-    limit: int = 100,
-    offset: int = 0,
-    search: str | None = None,
-    genre: str | None = None,
-    run_id: str | None = None,
-    track_run: bool = True,
-    impression_limit: int | None = None,
-):
-    clean_run_id = (run_id or "").strip() or None
-    if clean_run_id is not None:
-        values, resolved_run_id = paginated_run_recommendations(
-            connection=None,
-            run_id=clean_run_id,
-            status=status,
-            limit=limit,
-            offset=offset,
-            search=search,
-            genre=genre,
-            track_run=track_run,
-            impression_limit=impression_limit,
-        )
-    else:
-        values, resolved_run_id = tracked_recommendations(
-            status=status,
-            limit=limit,
-            offset=offset,
-            search=search,
-            genre=genre,
-            include_imported=status in {"saved", "imported", "all"},
-            track_run=track_run,
-            impression_limit=impression_limit,
-        )
-    for idx, item in enumerate(values):
-        if "recommendation_run_id" not in item:
-            item["recommendation_run_id"] = (
-                resolved_run_id
-                if resolved_run_id and (impression_limit is None or idx < impression_limit)
-                else ""
-            )
-    if resolved_run_id:
-        response.headers["X-Bookward-Recommendation-Run"] = resolved_run_id
-    return values
-
-
 @app.get("/api/recommendations")
 def recommendations(
     response: Response,
@@ -4761,21 +4480,20 @@ def recommendations(
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,
     genre: Annotated[str | None, Query(max_length=100)] = None,
-    run_id: Annotated[str | None, Query(max_length=128)] = None,
-    track_run: Annotated[bool, Query()] = True,
-    impression_limit: Annotated[int | None, Query(ge=1, le=100)] = None,
 ):
-    return _recommendations_response(
-        response,
+    values, run_id = tracked_recommendations(
         status=status,
         limit=limit,
         offset=offset,
         search=search,
         genre=genre,
-        run_id=run_id,
-        track_run=track_run,
-        impression_limit=impression_limit,
+        include_imported=status in {"saved", "imported", "all"},
     )
+    for item in values:
+        item["recommendation_run_id"] = run_id
+    if run_id:
+        response.headers["X-Bookward-Recommendation-Run"] = run_id
+    return values
 
 
 def _mark_candidate_read_in_connection(
@@ -4896,20 +4614,15 @@ def _mark_candidate_read_in_connection(
     impression = None
     if not historical and read_time is not None:
         prior_impressions = con.execute(
-            "SELECT i.id,i.run_id,i.rank,i.score,i.propensity,i.presented_at,i.visible_at,"
-            "r.metadata AS run_metadata "
-            "FROM recommendation_impressions i "
-            "LEFT JOIN recommendation_runs r ON r.id=i.run_id "
-            "WHERE i.candidate_id=? "
-            "ORDER BY COALESCE(i.visible_at,i.presented_at) DESC,i.id DESC",
+            "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
+            "FROM recommendation_impressions WHERE candidate_id=? "
+            "ORDER BY COALESCE(visible_at,presented_at) DESC,id DESC",
             (candidate["id"],),
         ).fetchall()
         impression = next(
             (
-                item
-                for item in prior_impressions
-                if is_discovery_run_metadata(item["run_metadata"])
-                and _impression_precedes(item, read_time, day_precision)
+                item for item in prior_impressions
+                if _impression_precedes(item, read_time, day_precision)
             ),
             None,
         )
@@ -6619,11 +6332,30 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
     data into a notification URL.
     """
 
-    if not _is_valid_digest_period(period):
+    if len(period) != 8 or period[4] != "-" or period[5] != "W" or not period[0:4].isdigit() or not period[6:8].isdigit():
         raise HTTPException(400, "Invalid digest period")
+    ids: list[int] = []
     with connect() as connection:
-        ids, found = _digest_period_candidate_ids(connection, period)
-        if not found:
+        deliveries = [
+            dict(item)
+            for item in connection.execute(
+                "SELECT candidate_ids FROM notification_deliveries WHERE period_key=? ORDER BY created_at DESC",
+                (period,),
+            ).fetchall()
+        ]
+        for delivery in deliveries:
+            try:
+                values = json.loads(delivery["candidate_ids"] or "[]")
+            except (TypeError, json.JSONDecodeError):
+                values = []
+            for value in values:
+                try:
+                    candidate_id = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if candidate_id not in ids:
+                    ids.append(candidate_id)
+        if not deliveries:
             # ``found`` lets the web app distinguish a valid digest with zero
             # books from a stale link whose delivery history has been pruned or
             # never existed.
@@ -7335,21 +7067,8 @@ def api_recommendations(
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,
     genre: Annotated[str | None, Query(max_length=100)] = None,
-    run_id: Annotated[str | None, Query(max_length=128)] = None,
-    track_run: Annotated[bool, Query()] = True,
-    impression_limit: Annotated[int | None, Query(ge=1, le=100)] = None,
 ):
-    return _recommendations_response(
-        response,
-        status=status,
-        limit=limit,
-        offset=offset,
-        search=search,
-        genre=genre,
-        run_id=run_id,
-        track_run=track_run,
-        impression_limit=impression_limit,
-    )
+    return recommendations(response, status, limit, offset, search=search, genre=genre)
 
 
 @api_v1.post("/recommendations/bulk-feedback")

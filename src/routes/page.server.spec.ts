@@ -2058,10 +2058,28 @@ describe("page actions", () => {
     });
   });
 
-  it("gates recommendation run creation on non-Discover views", async () => {
+  it("gates recommendation impression tracking on non-Discover views", async () => {
     const overview = {
-      recommendation_run_id: "",
-      recommendations: [],
+      recommendation_run_id: "run-untracked-preview",
+      recommendations: [
+        {
+          id: 12,
+          title: "Preview Pick",
+          author: "A Writer",
+          description: "",
+          cover_url: "",
+          source_url: "",
+          release_date: null,
+          date_kind: "unknown",
+          genres: [],
+          score: 82,
+          metadata_confidence: 1,
+          explanation: [],
+          status: "recommended",
+          source_name: "Source",
+          recommendation_run_id: "run-untracked-preview",
+        },
+      ],
       decisions: [],
       history: [],
       sources: [],
@@ -2088,13 +2106,17 @@ describe("page actions", () => {
       const result = (await load({
         url: new URL(`http://afterword.test/?view=${view}`),
         locals: { user: null },
-      } as never)) as { recommendation_run_id: string };
+      } as never)) as {
+        recommendation_run_id: string;
+        books: Array<{ id: number; recommendation_run_id: string }>;
+      };
       expect(result.recommendation_run_id).toBe("");
-      expect(fetchMock.mock.calls[0][0]).toContain("track_run=false");
+      expect(result.books[0]?.recommendation_run_id).toBe("");
+      expect(fetchMock.mock.calls[0][0]).toContain("track_impressions=false");
     }
   });
 
-  it("passes digest_period to overview so fatigued active digest picks are loaded", async () => {
+  it("hydrates digest_period review picks via /api/digest/review without passing digest_period to /api/overview", async () => {
     const overview = {
       recommendation_run_id: "run-digest-99",
       recommendations: [
@@ -2159,8 +2181,11 @@ describe("page actions", () => {
       books: Array<{ id: number; recommendation_run_id: string }>;
     };
 
-    expect(fetchMock.mock.calls[0][0]).toContain("digest_period=2026-W42");
-    expect(fetchMock.mock.calls[0][0]).not.toContain("track_run=false");
+    expect(fetchMock.mock.calls[0][0]).not.toContain("digest_period=");
+    expect(fetchMock.mock.calls[0][0]).not.toContain("track_impressions=false");
+    expect(fetchMock.mock.calls[1][0]).toContain(
+      "/api/digest/review?period=2026-W42",
+    );
     expect(result.recommendation_run_id).toBe("run-digest-99");
     expect(result.digestReview).toEqual({
       requested: true,
@@ -4158,65 +4183,71 @@ describe("page actions", () => {
 
     // 1. Real SvelteKit `/__data.json` data request (where respond() already
     // stripped `x-sveltekit-invalidated` from `event.url` and set `isDataRequest: true`)
-    await load({
+    const r1 = (await load({
       url: new URL("http://afterword.test/"),
       request: new Request("http://afterword.test/__data.json?x-sveltekit-invalidated=01"),
       isDataRequest: true,
       locals: { user: null },
-    } as never);
+    } as never)) as { recommendation_run_id: string };
+    expect(r1.recommendation_run_id).toBe("");
 
     // 2. Direct `isDataRequest: true` with plain Request URL
-    await load({
+    const r2 = (await load({
       url: new URL("http://afterword.test/"),
       request: new Request("http://afterword.test/"),
       isDataRequest: true,
       locals: { user: null },
-    } as never);
+    } as never)) as { recommendation_run_id: string };
+    expect(r2.recommendation_run_id).toBe("");
 
-    // 3. Client invalidation via header on `/` must pass track_run=false
-    await load({
+    // 3. Client invalidation via header on `/` must pass track_impressions=false
+    const r3 = (await load({
       url: new URL("http://afterword.test/"),
       request: new Request("http://afterword.test/", {
         headers: { "x-sveltekit-invalidated": "1" },
       }),
       isDataRequest: false,
       locals: { user: null },
-    } as never);
+    } as never)) as { recommendation_run_id: string };
+    expect(r3.recommendation_run_id).toBe("");
 
-    // 4. Non-refresh no-JS POST fallback on `/` (e.g. ?/decide) must pass track_run=false
-    await load({
+    // 4. Non-refresh no-JS POST fallback on `/` (e.g. ?/decide) must pass track_impressions=false
+    const r4 = (await load({
       url: new URL("http://afterword.test/?/decide"),
       request: new Request("http://afterword.test/?/decide", { method: "POST" }),
       isDataRequest: false,
       locals: { user: null },
-    } as never);
+    } as never)) as { recommendation_run_id: string };
+    expect(r4.recommendation_run_id).toBe("");
 
-    // 5. Initial SSR GET on `/` tracks Discover run (no track_run=false)
-    await load({
+    // 5. Initial SSR GET on `/` tracks Discover run (no track_impressions=false)
+    const r5 = (await load({
       url: new URL("http://afterword.test/"),
       request: new Request("http://afterword.test/", { method: "GET" }),
       isDataRequest: false,
       locals: { user: null },
-    } as never);
+    } as never)) as { recommendation_run_id: string };
+    expect(r5.recommendation_run_id).toBe("run-ssr-1");
 
     // 6. No-JS POST fallback for ?/runSync on `/` tracks fresh Discover run
-    await load({
+    const r6 = (await load({
       url: new URL("http://afterword.test/?/runSync"),
       request: new Request("http://afterword.test/?/runSync", { method: "POST" }),
       isDataRequest: false,
       locals: { user: null },
-    } as never);
+    } as never)) as { recommendation_run_id: string };
+    expect(r6.recommendation_run_id).toBe("run-ssr-1");
 
     const overviewCalls = fetchMock.mock.calls
       .map(([input]) => String(input))
       .filter((calledUrl) => calledUrl.includes("/api/overview"));
     expect(overviewCalls).toHaveLength(6);
-    expect(overviewCalls[0]).toContain("track_run=false");
-    expect(overviewCalls[1]).toContain("track_run=false");
-    expect(overviewCalls[2]).toContain("track_run=false");
-    expect(overviewCalls[3]).toContain("track_run=false");
-    expect(overviewCalls[4]).not.toContain("track_run=false");
-    expect(overviewCalls[5]).not.toContain("track_run=false");
+    expect(overviewCalls[0]).toContain("track_impressions=false");
+    expect(overviewCalls[1]).toContain("track_impressions=false");
+    expect(overviewCalls[2]).toContain("track_impressions=false");
+    expect(overviewCalls[3]).toContain("track_impressions=false");
+    expect(overviewCalls[4]).not.toContain("track_impressions=false");
+    expect(overviewCalls[5]).not.toContain("track_impressions=false");
   });
 
   it("disconnects Librarr by clearing URL and setting clear_librarr_api_key", async () => {

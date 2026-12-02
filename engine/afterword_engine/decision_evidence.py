@@ -389,9 +389,6 @@ def _resolve_pools(pools: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-resolve_evidence_pools = _resolve_pools
-
-
 def _bounded_materialize(values: Iterable[Any], *, limit: int, reason: str) -> list[Any]:
     result = []
     for value in values:
@@ -1216,24 +1213,14 @@ def _embedding_hashes(connection, backend: str, model: str, candidate_ids: list[
 
 def _base_score_provenance(
     connection,
-    base_items,
+    by_id: Mapping[int, Mapping[str, Any]],
+    batch_ids: set[str],
     actual_document_hashes,
     *,
     identity_hashes: Mapping[int, str] | None = None,
     state: _RawJsonState | None = None,
 ):
     """Verify each served materialized score against its immutable job link."""
-
-    by_id: dict[int, Mapping[str, Any]] = {}
-    batch_ids: set[str] = set()
-    for item in base_items:
-        candidate_id = _candidate_id(item)
-        if candidate_id is None:
-            continue
-        by_id[candidate_id] = item
-        batch_id = item.get("score_batch_id")
-        if isinstance(batch_id, str) and batch_id:
-            batch_ids.add(batch_id)
 
     batch_rows: dict[tuple[str, int], dict[str, Any]] = {}
     batch_status: dict[str, str] = {}
@@ -1415,15 +1402,35 @@ def build_decision_evidence(
         )
 
         raw_state = _RawJsonState()
-        base_snapshots = _TrackedList(
-            (_snapshot(item, POOL_FIELDS, state=raw_state) for item in base_items),
-            state=raw_state,
-        )
-        base_by_id = {
-            cid: snap
-            for snap in base_snapshots
-            if (cid := _candidate_id(snap)) is not None
-        }
+        base_by_id: dict[int, Mapping[str, Any]] = {}
+        provenance_by_id: dict[int, Mapping[str, Any]] = {}
+        provenance_batch_ids: set[str] = set()
+        candidate_by_id: dict[int, Mapping[str, Any]] = {}
+        pool_ids: set[int] = set()
+        identity_records: dict[int, tuple[str, str]] = {}
+
+        def snapshot_base_items():
+            for item in base_items:
+                snap = _snapshot(item, POOL_FIELDS, state=raw_state)
+                candidate_id = _candidate_id(snap)
+                if candidate_id is not None:
+                    # Delta reconstruction and score provenance historically
+                    # use the last row for duplicate ids, while vector/doc
+                    # identity lookup uses the first row.
+                    base_by_id[candidate_id] = snap
+                    provenance_by_id[candidate_id] = item
+                    candidate_by_id.setdefault(candidate_id, item)
+                    pool_ids.add(candidate_id)
+                    identity_records.setdefault(
+                        candidate_id,
+                        (str(item.get("title") or ""), str(item.get("author") or "")),
+                    )
+                    batch_id = item.get("score_batch_id")
+                    if isinstance(batch_id, str) and batch_id:
+                        provenance_batch_ids.add(batch_id)
+                yield snap
+
+        base_snapshots = _TrackedList(snapshot_base_items(), state=raw_state)
         pools = _TrackedDict(
             [
                 ("base", base_snapshots),
@@ -1454,19 +1461,6 @@ def build_decision_evidence(
             (_snapshot(item, PROFILE_FIELDS, state=raw_state) for item in profile_items),
             state=raw_state,
         )
-        candidate_by_id: dict[int, Mapping[str, Any]] = {}
-        pool_ids: set[int] = set()
-        identity_records: dict[int, tuple[str, str]] = {}
-        for item in base_items:
-            candidate_id = _candidate_id(item)
-            if candidate_id is None:
-                continue
-            pool_ids.add(candidate_id)
-            candidate_by_id.setdefault(candidate_id, item)
-            identity_records.setdefault(
-                candidate_id,
-                (str(item.get("title") or ""), str(item.get("author") or "")),
-            )
         for items in (personalized_items, final_items):
             for item in items:
                 candidate_id = _candidate_id(item)
@@ -1729,7 +1723,8 @@ def build_decision_evidence(
         )
         provenance_block = _base_score_provenance(
             connection,
-            base_items,
+            provenance_by_id,
+            provenance_batch_ids,
             actual_document_hashes,
             identity_hashes=identity_hashes,
             state=raw_state,
@@ -1810,44 +1805,19 @@ def archive_served_exposures(
     run_id: str,
     recommendations: Iterable[Mapping[str, Any]],
     presented_at: str,
-    offset: int = 0,
-    ranks: Sequence[int] | None = None,
     identity_hashes: Mapping[int, str] | None = None,
 ) -> int:
     """Copy actual returned slots into the cleanup-independent evidence tables."""
 
-    if isinstance(offset, bool) or int(offset) < 0:
-        raise ValueError("Exposure offset must be a non-negative integer")
     items = list(recommendations)
-    if not items:
-        return 0
-    start_rank = int(offset) + 1
-    resolved_ranks = (
-        [int(rank) for rank in ranks]
-        if ranks is not None
-        else list(range(start_rank, start_rank + len(items)))
-    )
-    if len(resolved_ranks) != len(items):
-        LOGGER.warning("Recommendation exposure ranks did not match recommendation count")
-        return 0
-    existing_rows = connection.execute(
-        "SELECT candidate_id FROM recommendation_evidence_exposures WHERE run_id=?",
-        (run_id,),
-    ).fetchall()
-    existing_ids = {int(row["candidate_id"]) for row in existing_rows}
-    pending = [
-        (rank, item)
-        for rank, item in zip(resolved_ranks, items)
-        if (_cid := _candidate_id(item)) is not None and _cid not in existing_ids
-    ]
-    if len(existing_ids) + len(pending) > MAX_EXPOSURES_PER_RUN:
+    if len(items) > MAX_EXPOSURES_PER_RUN:
         LOGGER.warning("Recommendation evidence exposure cap exceeded")
         return 0
     archived = 0
-    for rank, item in pending:
+    for rank, item in enumerate(items, 1):
         try:
             candidate_id = _candidate_id(item)
-            if candidate_id is None or candidate_id in existing_ids:
+            if candidate_id is None:
                 continue
             propensity = float(item.get("propensity", 1.0))
             score = float(item.get("score") or 0.0)
@@ -1881,7 +1851,7 @@ def archive_served_exposures(
                     run_id,
                     candidate_id,
                     identity_hash,
-                    int(rank),
+                    rank,
                     score,
                     propensity,
                     presented_at,
@@ -1889,7 +1859,6 @@ def archive_served_exposures(
                     snapshot_status,
                 ),
             )
-            existing_ids.add(candidate_id)
             archived += 1
         except Exception:
             # Serving telemetry is best-effort; the canonical impression insert

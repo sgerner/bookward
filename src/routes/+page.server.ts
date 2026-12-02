@@ -177,37 +177,33 @@ export const load: PageServerLoad = async ({
   if (locals?.engineUnavailable) {
     throw httpError(503, "Bookward's recommendation engine is unavailable.");
   }
-  const viewParam = url.searchParams.get("view");
+  const viewParam = url.searchParams.get("view")?.trim() || null;
   const isSettings = viewParam === "settings";
   const isDiscover =
     !viewParam ||
     !["saved", "decisions", "sources", "settings"].includes(viewParam);
   let digestPeriod = url.searchParams.get("digest_period");
-  const validDigestPeriod =
-    digestPeriod && /^\d{4}-W\d{2}$/.test(digestPeriod) ? digestPeriod : null;
-  const overviewParams = new URLSearchParams({
-    recommendation_limit: "24",
-    decision_limit: "24",
-  });
   // SvelteKit's respond() deletes `x-sveltekit-invalidated` from `event.url` on
-  // `/__data.json` requests while setting `isDataRequest = true`. Gate run
-  // creation on data requests as well as explicit invalidation params/headers so
-  // shallow-routed (#311) client updates never mint phantom Discover runs.
+  // `/__data.json` requests while setting `isDataRequest = true`. Gate Discover
+  // session run tracking on data requests as well as explicit invalidation
+  // params/headers so shallow-routed (#311) client updates never mint phantom
+  // Discover session runs.
   const isClientInvalidation =
     Boolean(isDataRequest) ||
     Boolean(request?.url && request.url.includes("/__data.json")) ||
     url.searchParams.has("x-sveltekit-invalidated") ||
-    Boolean(request?.headers?.get("x-sveltekit-invalidated"));
+    Boolean(request?.headers?.get("x-sveltekit-invalidated")?.trim());
   const isPostFallbackWithoutRefresh =
     request?.method === "POST" &&
     !url.searchParams.has("/runSync") &&
     !url.searchParams.has("/rebuildEmbeddings");
-  const shouldTrackRun =
+  const shouldTrackDiscoverRun =
     isDiscover && !isClientInvalidation && !isPostFallbackWithoutRefresh;
-  if (!shouldTrackRun) overviewParams.set("track_run", "false");
-  if (isDiscover && validDigestPeriod) {
-    overviewParams.set("digest_period", validDigestPeriod);
-  }
+  const overviewParams = new URLSearchParams({
+    recommendation_limit: "24",
+    decision_limit: "24",
+    ...(shouldTrackDiscoverRun ? {} : { track_impressions: "false" }),
+  });
   const overviewRequest = engine<Overview>(
     `/api/overview?${overviewParams.toString()}`,
   );
@@ -326,16 +322,19 @@ export const load: PageServerLoad = async ({
   ]);
   const catalogQuality = isSettings ? normalizeCatalogQuality(rawCatalogQuality) : null;
   const builtIn = overview.sources.find((source) => source.is_default);
-  const runId = overview.recommendation_run_id ?? "";
+  const runId = shouldTrackDiscoverRun
+    ? (overview.recommendation_run_id ?? "").trim()
+    : "";
   const books = overview.recommendations.map((book) =>
     toPageBook({
       ...book,
       recommendation_run_id:
-        typeof book.recommendation_run_id === "string"
-          ? book.recommendation_run_id
-          : book.status === "recommended"
-            ? runId
-            : "",
+        shouldTrackDiscoverRun && book.status === "recommended"
+          ? typeof book.recommendation_run_id === "string" &&
+            book.recommendation_run_id.trim()
+            ? book.recommendation_run_id.trim()
+            : runId
+          : "",
     }),
   );
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));

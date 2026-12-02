@@ -315,7 +315,7 @@ describe("recommendations endpoint", () => {
     expect(payload.has_more).toBe(true);
   });
 
-  it("attaches paginated Discover slices to an active session run with impression_limit", async () => {
+  it("forwards seed_run_id on paginated Discover slices and surfaces recommendation_run_id strictly for recommended items", async () => {
     engineMock.mockResolvedValue([
       {
         ...recommendation(25),
@@ -336,14 +336,14 @@ describe("recommendations endpoint", () => {
 
     const response = await GET({
       url: new URL(
-        "http://bookward.test/api/recommendations?status=recommended&limit=2&offset=24&run_id=run-session-42",
+        "http://bookward.test/api/recommendations?status=recommended&limit=2&offset=24&seed_run_id=run-session-42",
       ),
     } as never);
     const payload = await response.json();
 
     expect(response.status).toBe(200);
     expect(engineMock).toHaveBeenCalledWith(
-      "/api/recommendations?status=recommended&limit=3&offset=24&run_id=run-session-42&impression_limit=2",
+      "/api/recommendations?status=recommended&limit=3&offset=24&seed_run_id=run-session-42",
     );
     expect(payload.recommendation_run_id).toBe("run-session-42");
     expect(payload.has_more).toBe(true);
@@ -351,27 +351,36 @@ describe("recommendations endpoint", () => {
     expect(payload.items[0].recommendation_run_id).toBe("run-session-42");
   });
 
-  it("passes impression_limit and surfaces recommendation_run_id when start_run=1 is requested", async () => {
+  it("rejects malformed seed_run_id and clears recommendation_run_id on non-recommended items", async () => {
+    const invalidSeed = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&seed_run_id=bad",
+      ),
+    } as never);
+    expect(invalidSeed.status).toBe(400);
+    expect(engineMock).not.toHaveBeenCalled();
+
     engineMock.mockResolvedValue([
       {
         ...recommendation(1),
-        status: "recommended",
-        recommendation_run_id: "run-started-99",
+        status: "saved",
+        recommendation_run_id: "stale-run-99",
       },
     ]);
 
-    const response = await GET({
+    const savedResponse = await GET({
       url: new URL(
-        "http://bookward.test/api/recommendations?status=recommended&limit=24&offset=0&start_run=1",
+        "http://bookward.test/api/recommendations?status=saved&limit=8&offset=0",
       ),
     } as never);
-    const payload = await response.json();
+    const savedPayload = await savedResponse.json();
 
-    expect(response.status).toBe(200);
+    expect(savedResponse.status).toBe(200);
     expect(engineMock).toHaveBeenCalledWith(
-      "/api/recommendations?status=recommended&limit=25&offset=0&impression_limit=24",
+      "/api/recommendations?status=saved&limit=9&offset=0",
     );
-    expect(payload.recommendation_run_id).toBe("run-started-99");
+    expect(savedPayload.recommendation_run_id).toBeUndefined();
+    expect(savedPayload.items[0].recommendation_run_id).toBe("");
   });
 
   it("maps maybe_later slice items and preserves source_enabled flags", async () => {

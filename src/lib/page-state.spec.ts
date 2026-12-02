@@ -1280,35 +1280,36 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
     expect(loadedCards).toEqual([]);
   });
 
-  it("serializes run_id, start_run, and track_run query flags and surfaces top-level recommendation_run_id", async () => {
+  it("serializes seed_run_id, reads recommendation headers, and clears recommendation_run_id on non-recommended deltas", async () => {
     expect(
       buildRecommendationsSearchParams({
         status: "recommended",
         limit: 8,
         offset: 24,
-        runId: "  run-session-42  ",
-        startRun: true,
+        seedRunId: "  run-session-42  ",
       }).toString(),
-    ).toBe("status=recommended&limit=8&offset=24&run_id=run-session-42");
+    ).toBe("status=recommended&limit=8&offset=24&seed_run_id=run-session-42");
 
     expect(
       buildRecommendationsSearchParams({
         status: "recommended",
         limit: 24,
         offset: 0,
-        startRun: true,
+        seedRunId: "short",
       }).toString(),
-    ).toBe("status=recommended&limit=24&offset=0&start_run=1");
+    ).toBe("status=recommended&limit=24&offset=0");
 
     expect(
       buildRecommendationsSearchParams({
         status: "recommended",
         limit: 8,
         offset: 0,
-        trackRun: false,
+        seedRunId: "run-session-42",
         search: "dune",
       }).toString(),
-    ).toBe("status=recommended&limit=8&offset=0&track_run=false&search=dune");
+    ).toBe(
+      "status=recommended&limit=8&offset=0&seed_run_id=run-session-42&search=dune",
+    );
 
     let controller: AbortController | null = null;
     const outcome = await runPagedRecommendationsRequest<TrackedTestBook>({
@@ -1316,14 +1317,22 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
         status: "recommended",
         limit: 8,
         offset: 24,
-        runId: "run-session-42",
+        seedRunId: "run-session-42",
       },
       fetchFn: vi.fn<typeof fetch>().mockResolvedValueOnce(
-        Response.json({
-          items: [trackedBook(25, "recommended", "run-session-42")],
-          has_more: false,
-          recommendation_run_id: "run-session-42",
-        }),
+        new Response(
+          JSON.stringify({
+            items: [trackedBook(25, "recommended", "run-session-42")],
+          }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-bookward-has-more": "false",
+              "x-bookward-recommendation-run": "run-session-42",
+            },
+          },
+        ),
       ),
       getController: () => controller,
       setController: (next) => {
@@ -1336,6 +1345,28 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
       hasMore: false,
       recommendationRunId: "run-session-42",
     });
+
+    const applied = applyBookStatusDeltas(
+      {
+        serverBooks: [
+          trackedBook(1, "recommended", "run-session-42"),
+          trackedBook(2, "recommended", "run-session-42"),
+        ],
+        serverDecisions: [],
+        digestReviewBooks: [trackedBook(1, "recommended", "run-session-42")],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [{ id: 1, status: "saved" }],
+    );
+    expect(applied.serverBooks.find((b) => b.id === 1)?.recommendation_run_id).toBe("");
+    expect(applied.serverBooks.find((b) => b.id === 2)?.recommendation_run_id).toBe(
+      "run-session-42",
+    );
+    expect(applied.unfilteredDiscoverOffset).toBe(1);
   });
 });
 
