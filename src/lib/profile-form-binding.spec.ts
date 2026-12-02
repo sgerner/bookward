@@ -1,13 +1,18 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parse } from "svelte/compiler";
 
 const authenticatedPages = [
   "../routes/+page.svelte",
+  "./components/reader/SourcesView.svelte",
+  "./components/reader/SettingsView.svelte",
+  "./components/reader/MarkReadModal.svelte",
   "../routes/account/+page.svelte",
   "../routes/admin/+page.svelte",
 ];
+
+const readerComponentDir = fileURLToPath(new URL("./components/reader/", import.meta.url));
 
 function postForms(node: unknown): Array<{ start: number; end: number }> {
   if (!node || typeof node !== "object") return [];
@@ -49,6 +54,16 @@ describe("authenticated native forms", () => {
         ({ start, end }) => !source.slice(start, end).includes("<ProfileField"),
       );
       expect(missing, `${page} has a POST form without __profile_id`).toEqual([]);
+    }
+
+    for (const entry of readdirSync(readerComponentDir)) {
+      if (!entry.endsWith(".svelte")) continue;
+      const source = readFileSync(new URL(`./components/reader/${entry}`, import.meta.url), "utf8");
+      const forms = postForms(parse(source, { modern: true }).fragment);
+      const missing = forms.filter(
+        ({ start, end }) => !source.slice(start, end).includes("<ProfileField"),
+      );
+      expect(missing, `reader/${entry} has a POST form without __profile_id`).toEqual([]);
     }
   });
 });
