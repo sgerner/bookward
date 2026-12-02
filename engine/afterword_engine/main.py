@@ -419,9 +419,17 @@ def _require_recent_authentication(
         raise HTTPException(401, message)
 
 
+def _request_disconnect_checker(request: Request):
+    return getattr(request.state, "is_client_disconnected", request.is_disconnected)
+
+
 async def _verify_account_confirmation(
-    account: dict, current_password: str, request: Request
-) -> None:
+    account: dict,
+    current_password: str,
+    request: Request,
+    *,
+    require_enrollment_when_unconfigured: bool = False,
+) -> dict:
     methods = await asyncio.to_thread(identity_store.auth_methods, account["id"])
     local_username = bool(
         methods.get(
@@ -433,9 +441,7 @@ async def _verify_account_confirmation(
         )
     )
     if methods["password_enabled"] and local_username:
-        session_hash = account.get("session_token_hash") or hashlib.sha256(
-            (request.headers.get("x-bookward-session") or "").encode()
-        ).hexdigest()
+        session_hash = _session_token_hash(account, request)
         try:
             verified = await identity_store.authenticate_local_async(
                 account["username"],
@@ -443,6 +449,7 @@ async def _verify_account_confirmation(
                 f"session:{session_hash}",
                 scope="session",
                 client_address=_request_client_ip(request),
+                is_disconnected=_request_disconnect_checker(request),
             )
         except identity_store.LoginRateLimitError as exc:
             raise HTTPException(
@@ -452,8 +459,11 @@ async def _verify_account_confirmation(
             ) from exc
         if not verified or verified["id"] != account["id"]:
             raise HTTPException(401, "Current password is incorrect")
+    elif require_enrollment_when_unconfigured:
+        _require_enrollment_verification(account)
     else:
         _require_recent_authentication(account, "Sign in again to confirm this change")
+    return methods
 
 
 def _require_enrollment_verification(account):
@@ -1575,6 +1585,17 @@ async def handle_password_hasher_busy_error(
     )
 
 
+@app.exception_handler(identity_store.PasswordRequestAbortedError)
+async def handle_password_request_aborted_error(
+    _request: Request, exc: identity_store.PasswordRequestAbortedError
+):
+    return JSONResponse(
+        {"detail": str(exc)},
+        status_code=499,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.exception_handler(CodedHTTPException)
 async def handle_coded_http_exception(_request: Request, exc: CodedHTTPException):
     return JSONResponse(
@@ -1832,6 +1853,7 @@ async def local_login(payload: LocalLoginIn, request: Request):
             payload.username,
             payload.password,
             _request_client_ip(request),
+            is_disconnected=_request_disconnect_checker(request),
         )
     except identity_store.LoginRateLimitError as exc:
         raise HTTPException(
@@ -1850,7 +1872,11 @@ async def local_login(payload: LocalLoginIn, request: Request):
 @app.post("/auth/setup")
 async def initial_admin_setup(payload: InitialAdminIn, request: Request):
     try:
-        account = await identity_store.create_first_admin_async(payload.username, payload.password)
+        account = await identity_store.create_first_admin_async(
+            payload.username,
+            payload.password,
+            is_disconnected=_request_disconnect_checker(request),
+        )
         await asyncio.to_thread(_ensure_profile_database, "legacy")
         raw, account = await asyncio.to_thread(
             _issue_session, account["id"], request, auth_method="password"
@@ -1936,32 +1962,19 @@ def auth_revoke_session(session_id: str, request: Request):
 @app.post("/auth/password/change")
 async def change_password(payload: PasswordChangeIn, request: Request):
     account = _principal(request)
-    methods = await asyncio.to_thread(identity_store.auth_methods, account["id"])
-    local_username = bool(methods["has_local_username"])
-    if methods["password_enabled"] and local_username:
-        session_hash = account.get("session_token_hash") or hashlib.sha256(
-            (request.headers.get("x-bookward-session") or "").encode()
-        ).hexdigest()
-        try:
-            verified = await identity_store.authenticate_local_async(
-                account["username"],
-                payload.current_password,
-                f"session:{session_hash}",
-                scope="session",
-                client_address=_request_client_ip(request),
-            )
-        except identity_store.LoginRateLimitError as exc:
-            raise HTTPException(
-                429,
-                str(exc),
-                headers={"Retry-After": str(exc.retry_after_seconds)},
-            ) from exc
-        if not verified or verified["id"] != account["id"]:
-            raise HTTPException(401, "Current password is incorrect")
-    else:
-        _require_enrollment_verification(account)
+    await _verify_account_confirmation(
+        account,
+        payload.current_password,
+        request,
+        require_enrollment_when_unconfigured=True,
+    )
     try:
-        await identity_store.update_password_async(account["id"], payload.new_password, payload.username)
+        await identity_store.update_password_async(
+            account["id"],
+            payload.new_password,
+            payload.username,
+            is_disconnected=_request_disconnect_checker(request),
+        )
     except sqlite3.IntegrityError as exc:
         raise HTTPException(409, "That username is already in use") from exc
     except ValueError as exc:
@@ -2082,7 +2095,11 @@ async def admin_create_account(payload: AccountCreateIn, request: Request):
     _require_admin(request)
     try:
         account = await identity_store.create_account_async(
-            payload.username, payload.password, payload.display_name, payload.role
+            payload.username,
+            payload.password,
+            payload.display_name,
+            payload.role,
+            is_disconnected=_request_disconnect_checker(request),
         )
     except sqlite3.IntegrityError as exc:
         raise HTTPException(409, "That username is already in use") from exc
@@ -2106,7 +2123,11 @@ async def admin_reset_password(account_id: str, payload: AccountPasswordIn, requ
     if admin["id"] == account_id:
         raise HTTPException(400, "Use Account settings to change your own password")
     try:
-        await identity_store.reset_password_async(account_id, payload.password)
+        await identity_store.reset_password_async(
+            account_id,
+            payload.password,
+            is_disconnected=_request_disconnect_checker(request),
+        )
     except (ValueError, LookupError) as exc:
         raise HTTPException(400 if isinstance(exc, ValueError) else 404, str(exc)) from exc
     return {"changed": True, "account_id": account_id}

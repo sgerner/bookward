@@ -5,8 +5,6 @@ stores only login identity and the opaque mapping that selects that file.
 """
 
 from collections import OrderedDict, defaultdict
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import asyncio
 import hashlib
@@ -21,12 +19,10 @@ import secrets
 import sqlite3
 import threading
 import uuid
-import weakref
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
-from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.hmac import HMAC
@@ -39,7 +35,43 @@ from .api_tokens import (
     legacy_hash_api_token,
     token_prefix,
 )
+from .auth_retention import (
+    AUTH_SESSION_RETENTION,
+    LOGIN_ATTEMPT_RETENTION,
+    LOGIN_ATTEMPTS_MAX_ROWS,
+    REVOKED_API_TOKEN_RETENTION,
+    cap_login_attempts,
+    prune_auth_registry,
+    prune_expired_auth_transactions,
+    prune_expired_lockout_notices,
+    prune_expired_login_attempts,
+)
+from .auth_unlock import (
+    LOCKOUT_NOTICE_PREFIX,
+    attempt_ip_matches_filter as _attempt_ip_matches_filter,
+    clear_account_lockout_notices as _clear_account_lockout_notices,
+    clear_all_lockout_notices as _clear_all_lockout_notices,
+    extract_attempt_ip as _extract_attempt_ip,
+    lockout_notice_key as _lockout_notice_key,
+    log_account_unlock as _log_account_unlock,
+    normalize_ip as _normalize_ip,
+    parse_unlock_ip_filter as _parse_unlock_ip_filter,
+    sanitize_log_field as _sanitize_log_field,
+    unlock_account,
+    unlock_all_accounts,
+    unlock_username,
+)
 from .config import settings
+from .password_hasher import (
+    DUMMY_PASSWORD_HASH,
+    PASSWORD_HASHER,
+    PASSWORD_HASHER_CONCURRENCY,
+    PASSWORD_HASHER_WAIT_SECONDS,
+    DisconnectChecker,
+    PasswordHasherBusyError,
+    PasswordRequestAbortedError,
+    run_password_hasher,
+)
 from .secrets import auth_registry_key
 
 LOGGER = logging.getLogger(__name__)
@@ -49,69 +81,38 @@ SESSION_ABSOLUTE_DAYS = 7
 ENROLLMENT_VERIFICATION_MINUTES = 10
 LOGIN_FAILURE_LIMIT = 10
 LOGIN_LOCKOUT_WINDOW = timedelta(minutes=15)
-LOGIN_ATTEMPT_RETENTION = timedelta(days=1)
-LOGIN_ATTEMPTS_MAX_ROWS = 10_000
-AUTH_SESSION_RETENTION = timedelta(days=7)
-REVOKED_API_TOKEN_RETENTION = timedelta(days=30)
-LOCKOUT_NOTICE_PREFIX = "lockout_notice:"
 AUTH_BUSY_TIMEOUT_MS = 5000
 TOKEN_CACHE_MAX_ENTRIES = 1024
 TOKEN_DERIVATION_CONCURRENCY = max(1, min(2, (os.cpu_count() or 2) // 2))
 TOKEN_DERIVATION_WAIT_SECONDS = 5.0
-PASSWORD_HASHER_CONCURRENCY = 2
-PASSWORD_HASHER_WAIT_SECONDS = 5.0
-PASSWORD_HASHER = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=2)
-DUMMY_PASSWORD_HASH = PASSWORD_HASHER.hash(secrets.token_urlsafe(32))
 ERASURE_PENDING_PREFIX = "erasure_pending:"
+_DEFAULT_HASHER_CONCURRENCY = PASSWORD_HASHER_CONCURRENCY
+_DEFAULT_HASHER_WAIT_SECONDS = PASSWORD_HASHER_WAIT_SECONDS
+_cap_login_attempts = cap_login_attempts
 
 
-class PasswordHasherBusyError(RuntimeError):
-    """Raised when the bounded Argon2id worker queue exceeds its wait budget."""
-
-    def __init__(self, retry_after_seconds: int = 1):
-        self.retry_after_seconds = max(1, int(retry_after_seconds))
-        super().__init__("Password verification is busy. Try again shortly.")
-
-
-_PASSWORD_HASHER_EXECUTOR = ThreadPoolExecutor(
-    max_workers=PASSWORD_HASHER_CONCURRENCY,
-    thread_name_prefix="bookward-argon2",
-)
-_PASSWORD_HASHER_LIMITERS: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, asyncio.Semaphore
-] = weakref.WeakKeyDictionary()
-
-
-def _password_hasher_limiter() -> asyncio.Semaphore:
-    loop = asyncio.get_running_loop()
-    limiter = _PASSWORD_HASHER_LIMITERS.get(loop)
-    if limiter is None:
-        limiter = asyncio.Semaphore(PASSWORD_HASHER_CONCURRENCY)
-        _PASSWORD_HASHER_LIMITERS[loop] = limiter
-    return limiter
-
-
-@asynccontextmanager
-async def _acquire_password_hasher_slot():
-    limiter = _password_hasher_limiter()
-    acquired = False
-    try:
-        try:
-            async with asyncio.timeout(PASSWORD_HASHER_WAIT_SECONDS):
-                await limiter.acquire()
-                acquired = True
-        except TimeoutError as exc:
-            raise PasswordHasherBusyError(1) from exc
-        yield
-    finally:
-        if acquired:
-            limiter.release()
-
-
-async def _run_password_hasher(fn, *args):
-    async with _acquire_password_hasher_slot():
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(_PASSWORD_HASHER_EXECUTOR, fn, *args)
+async def _run_password_hasher(
+    fn,
+    *args,
+    is_disconnected: DisconnectChecker | None = None,
+):
+    wait_override = (
+        PASSWORD_HASHER_WAIT_SECONDS
+        if PASSWORD_HASHER_WAIT_SECONDS != _DEFAULT_HASHER_WAIT_SECONDS
+        else None
+    )
+    concurrency_override = (
+        PASSWORD_HASHER_CONCURRENCY
+        if PASSWORD_HASHER_CONCURRENCY != _DEFAULT_HASHER_CONCURRENCY
+        else None
+    )
+    return await run_password_hasher(
+        fn,
+        *args,
+        wait_seconds=wait_override,
+        concurrency=concurrency_override,
+        is_disconnected=is_disconnected,
+    )
 
 
 def format_lockout_message(retry_after_seconds: int) -> str:
@@ -764,13 +765,27 @@ def create_first_admin(username: str, password: str):
     return _commit_first_admin(clean, password_hash)
 
 
-async def create_first_admin_async(username: str, password: str):
+async def create_first_admin_async(
+    username: str,
+    password: str,
+    *,
+    is_disconnected: DisconnectChecker | None = None,
+):
     if validate_credentials is not _DEFAULT_VALIDATE_CREDENTIALS:
         clean = await asyncio.to_thread(_precheck_first_admin, username, "x" * 12)
-        clean, password_hash = await _run_password_hasher(validate_credentials, username, password)
+        clean, password_hash = await _run_password_hasher(
+            validate_credentials,
+            username,
+            password,
+            is_disconnected=is_disconnected,
+        )
     else:
         clean = await asyncio.to_thread(_precheck_first_admin, username, password)
-        password_hash = await _run_password_hasher(_hash_password_sync, password)
+        password_hash = await _run_password_hasher(
+            _hash_password_sync,
+            password,
+            is_disconnected=is_disconnected,
+        )
     return await asyncio.to_thread(_commit_first_admin, clean, password_hash)
 
 
@@ -816,18 +831,32 @@ def create_account(username: str, password: str, display_name: str = "", role: s
 
 
 async def create_account_async(
-    username: str, password: str, display_name: str = "", role: str = "user"
+    username: str,
+    password: str,
+    display_name: str = "",
+    role: str = "user",
+    *,
+    is_disconnected: DisconnectChecker | None = None,
 ):
     if validate_credentials is not _DEFAULT_VALIDATE_CREDENTIALS:
         if role not in {"user", "admin"}:
             raise ValueError("Choose a valid account role.")
-        clean, password_hash = await _run_password_hasher(validate_credentials, username, password)
+        clean, password_hash = await _run_password_hasher(
+            validate_credentials,
+            username,
+            password,
+            is_disconnected=is_disconnected,
+        )
         display = (display_name.strip() or clean)[:160]
     else:
         clean, display = await asyncio.to_thread(
             _precheck_create_account, username, password, display_name, role
         )
-        password_hash = await _run_password_hasher(_hash_password_sync, password)
+        password_hash = await _run_password_hasher(
+            _hash_password_sync,
+            password,
+            is_disconnected=is_disconnected,
+        )
     return await asyncio.to_thread(_commit_create_account, clean, display, role, password_hash)
 
 
@@ -988,6 +1017,7 @@ async def _set_account_password_async(
     must_change_password: bool,
     allow_enrollment: bool,
     password_change_only: bool,
+    is_disconnected: DisconnectChecker | None = None,
 ) -> None:
     raw_username = await asyncio.to_thread(
         _precheck_account_password,
@@ -996,7 +1026,11 @@ async def _set_account_password_async(
         username=username,
         allow_enrollment=allow_enrollment,
     )
-    password_hash = await _run_password_hasher(_hash_password_sync, password)
+    password_hash = await _run_password_hasher(
+        _hash_password_sync,
+        password,
+        is_disconnected=is_disconnected,
+    )
     await asyncio.to_thread(
         _commit_account_password,
         account_id,
@@ -1020,7 +1054,11 @@ def update_password(account_id: str, password: str, username: str | None = None)
 
 
 async def update_password_async(
-    account_id: str, password: str, username: str | None = None
+    account_id: str,
+    password: str,
+    username: str | None = None,
+    *,
+    is_disconnected: DisconnectChecker | None = None,
 ) -> None:
     await _set_account_password_async(
         account_id,
@@ -1029,6 +1067,7 @@ async def update_password_async(
         must_change_password=False,
         allow_enrollment=True,
         password_change_only=True,
+        is_disconnected=is_disconnected,
     )
 
 
@@ -1042,13 +1081,19 @@ def reset_password(account_id: str, password: str) -> None:
     )
 
 
-async def reset_password_async(account_id: str, password: str) -> None:
+async def reset_password_async(
+    account_id: str,
+    password: str,
+    *,
+    is_disconnected: DisconnectChecker | None = None,
+) -> None:
     await _set_account_password_async(
         account_id,
         password,
         must_change_password=True,
         allow_enrollment=False,
         password_change_only=False,
+        is_disconnected=is_disconnected,
     )
 
 
@@ -1073,48 +1118,6 @@ def account_by_id(account_id: str):
     with auth_connect() as con:
         found = con.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
         return _account(found) if found else None
-
-
-def _sanitize_log_field(value: object) -> str:
-    return str(value).replace("\r", "").replace("\n", "")
-
-
-def _normalize_ip(value: str | None) -> str | None:
-    candidate = (value or "").strip()
-    if not candidate or len(candidate) > 80:
-        return None
-    if candidate.startswith("["):
-        if "]" not in candidate:
-            return None
-        host_part, _, remainder = candidate[1:].partition("]")
-        if remainder:
-            if not (remainder.startswith(":") and remainder[1:].isdigit()):
-                return None
-            port = int(remainder[1:])
-            if port < 1 or port > 65535:
-                return None
-        candidate = host_part
-    elif candidate.count(":") == 1:
-        host_part, port_part = candidate.split(":", 1)
-        if not port_part.isdigit():
-            return None
-        port = int(port_part)
-        if port < 1 or port > 65535:
-            return None
-        candidate = host_part
-    if "%" in candidate:
-        zone_stripped, zone_id = candidate.split("%", 1)
-        if not zone_id:
-            return None
-    else:
-        zone_stripped = candidate
-    try:
-        parsed = ipaddress.ip_address(zone_stripped)
-    except ValueError:
-        return None
-    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
-        parsed = parsed.ipv4_mapped
-    return str(parsed)
 
 
 def _login_bucket(remote_address: str, scope: Literal["login", "session"] = "login") -> str:
@@ -1211,37 +1214,6 @@ def _emit_rate_limit_warning(
     _log_rate_limited_verification(scope, normalized_username, bucket_label, retry_after)
 
 
-def _log_account_unlock(admin_id: str, target_account_id: str, cleared_attempts: int) -> None:
-    LOGGER.warning(
-        "Account unlock completed: admin_id=%s target_account_id=%s cleared_attempts=%d",
-        _sanitize_log_field(admin_id),
-        _sanitize_log_field(target_account_id),
-        int(cleared_attempts),
-    )
-
-
-def _lockout_notice_key(normalized_username: str, bucket: str) -> str:
-    return f"{LOCKOUT_NOTICE_PREFIX}{len(normalized_username)}:{normalized_username}:{bucket}"
-
-
-def _clear_account_lockout_notices(
-    con, normalized_username: str, *, password_change_only: bool = False
-) -> None:
-    prefix = f"{LOCKOUT_NOTICE_PREFIX}{len(normalized_username)}:{normalized_username}:"
-    if password_change_only:
-        con.execute(
-            "DELETE FROM auth_meta WHERE (key>=? AND key<?) OR (key>=? AND key<?)",
-            (f"{prefix}session:", f"{prefix}session;", f"{prefix}pwchange:", f"{prefix}pwchange;"),
-        )
-    else:
-        end = f"{LOCKOUT_NOTICE_PREFIX}{len(normalized_username)}:{normalized_username};"
-        con.execute("DELETE FROM auth_meta WHERE key>=? AND key<?", (prefix, end))
-
-
-def _clear_all_lockout_notices(con) -> None:
-    con.execute("DELETE FROM auth_meta WHERE key>='lockout_notice:' AND key<'lockout_notice;'")
-
-
 def _parse_attempt_time(raw: str, fallback: datetime) -> datetime:
     try:
         parsed = datetime.fromisoformat(str(raw).replace(" ", "T").replace("Z", "+00:00"))
@@ -1258,63 +1230,6 @@ def _retry_after_from_attempt(tenth_attempt_raw: str, now_dt: datetime) -> tuple
     return retry_after, iso(unlock_at)
 
 
-def _parse_unlock_ip_filter(
-    raw_value: str,
-) -> ipaddress.IPv4Address | ipaddress.IPv6Address | ipaddress.IPv4Network | ipaddress.IPv6Network:
-    candidate = (raw_value or "").strip()
-    if not candidate or len(candidate) > 80:
-        raise ValueError("Enter a valid IP address or /24 or /48 CIDR.")
-    if "/" in candidate:
-        if candidate.count("/") != 1:
-            raise ValueError("Enter a valid IP address or /24 or /48 CIDR.")
-        addr_part, prefix_part = candidate.split("/", 1)
-        if not prefix_part.isdigit():
-            raise ValueError("Enter a valid IP address or /24 or /48 CIDR.")
-        prefix = int(prefix_part)
-        try:
-            parsed_addr = ipaddress.ip_address(addr_part.strip())
-        except ValueError as exc:
-            raise ValueError("Enter a valid IP address or /24 or /48 CIDR.") from exc
-        if isinstance(parsed_addr, ipaddress.IPv6Address) and parsed_addr.ipv4_mapped is not None:
-            parsed_addr = parsed_addr.ipv4_mapped
-        if isinstance(parsed_addr, ipaddress.IPv4Address):
-            if prefix != 24:
-                raise ValueError("IPv4 CIDR unlocks only support /24 networks.")
-            return ipaddress.ip_network(f"{parsed_addr}/24", strict=False)
-        if prefix != 48:
-            raise ValueError("IPv6 CIDR unlocks only support /48 networks.")
-        return ipaddress.ip_network(f"{parsed_addr}/48", strict=False)
-    normalized_ip = _normalize_ip(candidate)
-    if normalized_ip is None:
-        raise ValueError("Enter a valid IP address or /24 or /48 CIDR.")
-    return ipaddress.ip_address(normalized_ip)
-
-
-def _extract_attempt_ip(
-    remote_address: str | None,
-) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    cleaned = (remote_address or "").strip()
-    if not cleaned or cleaned.startswith("session:"):
-        return None
-    if cleaned.startswith("pwchange:"):
-        cleaned = cleaned[9:].strip()
-    normalized = _normalize_ip(cleaned)
-    if normalized is None:
-        return None
-    return ipaddress.ip_address(normalized)
-
-
-def _attempt_ip_matches_filter(
-    parsed_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
-    ip_filter: ipaddress.IPv4Address | ipaddress.IPv6Address | ipaddress.IPv4Network | ipaddress.IPv6Network,
-) -> bool:
-    if parsed_ip is None:
-        return False
-    if isinstance(ip_filter, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
-        return parsed_ip.version == ip_filter.version and parsed_ip in ip_filter
-    return parsed_ip == ip_filter
-
-
 def _safe_has_restore_journal(profile_id: str) -> bool:
     from . import backups
 
@@ -1326,13 +1241,16 @@ def _safe_has_restore_journal(profile_id: str) -> bool:
 
 def accounts_list():
     now_dt = utc_now()
-    cutoff = iso(now_dt - LOGIN_LOCKOUT_WINDOW)
+    cutoff_dt = now_dt - LOGIN_LOCKOUT_WINDOW
+    cutoff = iso(cutoff_dt)
+    cutoff_index_lower = cutoff_dt.strftime("%Y-%m-%d %H:%M:%S")
     with auth_connect() as con:
         account_rows = con.execute("SELECT * FROM accounts ORDER BY created_at,username").fetchall()
         attempt_rows = con.execute(
             "SELECT normalized_username,remote_address,session_bucket,attempted_at FROM login_attempts "
-            "WHERE succeeded=0 AND attempted_at>? ORDER BY attempted_at DESC,id DESC",
-            (cutoff,),
+            "WHERE succeeded=0 AND attempted_at>=? AND COALESCE(julianday(attempted_at) > julianday(?), 0) "
+            "ORDER BY COALESCE(julianday(attempted_at), 0.0) DESC,id DESC",
+            (cutoff_index_lower, cutoff),
         ).fetchall()
     remote_buckets_by_user: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
     session_buckets_by_user: dict[str, dict[str, list[tuple[str, str]]]] = defaultdict(
@@ -1381,258 +1299,6 @@ def accounts_list():
     return result
 
 
-def unlock_account(account_id: str, *, admin_id: str = "cli") -> dict:
-    with auth_connect() as con:
-        con.execute("BEGIN IMMEDIATE")
-        target = con.execute(
-            "SELECT id,username,normalized_username,has_local_username,display_name FROM accounts WHERE id=?",
-            (account_id,),
-        ).fetchone()
-        if not target:
-            con.rollback()
-            raise LookupError("Account not found.")
-        cleared = con.execute(
-            "DELETE FROM login_attempts WHERE normalized_username=? AND succeeded=0",
-            (target["normalized_username"],),
-        ).rowcount
-        _clear_account_lockout_notices(con, target["normalized_username"])
-        con.commit()
-    _log_account_unlock(admin_id, target["id"], int(cleared))
-    return {
-        "unlocked": True,
-        "account_id": target["id"],
-        "username": target["username"],
-        "has_local_username": _row_has_local_username(target),
-        "display_name": target["display_name"],
-        "cleared_attempts": int(cleared),
-    }
-
-
-def unlock_username(
-    username: str,
-    remote_address: str | None = None,
-    *,
-    sessions_only: bool = False,
-    admin_id: str = "cli",
-) -> dict:
-    clean = username.strip()
-    if not clean:
-        raise ValueError("Enter a valid username.")
-    if sessions_only and remote_address is not None:
-        raise ValueError("Cannot combine --sessions with --ip.")
-    ip_filter = _parse_unlock_ip_filter(remote_address) if remote_address is not None else None
-    normalized = normalize_username(clean)
-    with auth_connect() as con:
-        con.execute("BEGIN IMMEDIATE")
-        target = con.execute(
-            "SELECT id,username,normalized_username FROM accounts WHERE normalized_username=? OR id=?",
-            (normalized, clean),
-        ).fetchone()
-        if not target:
-            con.rollback()
-            raise LookupError(f"Account not found: {clean}")
-        account_norm = target["normalized_username"]
-        if ip_filter is not None:
-            candidate_rows = con.execute(
-                "SELECT id,remote_address,session_bucket FROM login_attempts "
-                "WHERE normalized_username=? AND succeeded=0",
-                (account_norm,),
-            ).fetchall()
-            matched_ids: set[int] = set()
-            matched_buckets: set[str] = set()
-            paired_sessions: set[str] = set()
-            for row in candidate_rows:
-                parsed_ip = _extract_attempt_ip(row["remote_address"])
-                if _attempt_ip_matches_filter(parsed_ip, ip_filter):
-                    matched_ids.add(int(row["id"]))
-                    matched_buckets.add(row["remote_address"])
-                    if row["session_bucket"]:
-                        paired_sessions.add(row["session_bucket"])
-            if paired_sessions:
-                for row in candidate_rows:
-                    if row["session_bucket"] in paired_sessions:
-                        matched_ids.add(int(row["id"]))
-                        matched_buckets.add(row["remote_address"])
-            if matched_ids:
-                placeholders = ",".join("?" for _ in matched_ids)
-                cleared = con.execute(
-                    f"DELETE FROM login_attempts WHERE id IN ({placeholders})",
-                    tuple(sorted(matched_ids)),
-                ).rowcount
-            else:
-                cleared = 0
-            notice_buckets = set(matched_buckets) | set(paired_sessions)
-            if isinstance(ip_filter, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
-                canonical_ip = str(ip_filter)
-                notice_buckets.add(canonical_ip)
-                notice_buckets.add(f"pwchange:{canonical_ip}")
-            else:
-                prefix = f"{LOCKOUT_NOTICE_PREFIX}{len(account_norm)}:{account_norm}:"
-                end = f"{LOCKOUT_NOTICE_PREFIX}{len(account_norm)}:{account_norm};"
-                existing_notices = con.execute(
-                    "SELECT key FROM auth_meta WHERE key>=? AND key<?", (prefix, end)
-                ).fetchall()
-                for notice_row in existing_notices:
-                    bucket_suffix = str(notice_row["key"])[len(prefix):]
-                    if _attempt_ip_matches_filter(_extract_attempt_ip(bucket_suffix), ip_filter):
-                        notice_buckets.add(bucket_suffix)
-            if notice_buckets:
-                notice_keys = tuple(_lockout_notice_key(account_norm, b) for b in sorted(notice_buckets))
-                placeholders = ",".join("?" for _ in notice_keys)
-                con.execute(
-                    f"DELETE FROM auth_meta WHERE key IN ({placeholders})",
-                    notice_keys,
-                )
-        elif sessions_only:
-            cleared = con.execute(
-                "DELETE FROM login_attempts WHERE normalized_username=? AND succeeded=0 AND ("
-                "session_bucket IS NOT NULL OR "
-                "(remote_address>='session:' AND remote_address<'session;') OR "
-                "(remote_address>='pwchange:' AND remote_address<'pwchange;')"
-                ")",
-                (account_norm,),
-            ).rowcount
-            _clear_account_lockout_notices(con, account_norm, password_change_only=True)
-        else:
-            cleared = con.execute(
-                "DELETE FROM login_attempts WHERE normalized_username=? AND succeeded=0",
-                (account_norm,),
-            ).rowcount
-            _clear_account_lockout_notices(con, account_norm)
-        con.commit()
-    _log_account_unlock(admin_id, target["id"], int(cleared))
-    return {
-        "unlocked": True,
-        "account_id": target["id"],
-        "username": target["username"],
-        "cleared_attempts": int(cleared),
-    }
-
-
-def unlock_all_accounts(*, admin_id: str = "cli") -> dict:
-    with auth_connect() as con:
-        con.execute("BEGIN IMMEDIATE")
-        cleared = con.execute("DELETE FROM login_attempts WHERE succeeded=0").rowcount
-        _clear_all_lockout_notices(con)
-        con.commit()
-    _log_account_unlock(admin_id, "all", int(cleared))
-    return {"unlocked": True, "cleared_attempts": int(cleared)}
-
-
-def _cap_login_attempts(con: sqlite3.Connection, max_rows: int = LOGIN_ATTEMPTS_MAX_ROWS) -> int:
-    total = int(con.execute("SELECT COUNT(*) FROM login_attempts").fetchone()[0])
-    overflow = total - max_rows
-    if overflow <= 0:
-        return 0
-    return int(
-        con.execute(
-            "DELETE FROM login_attempts WHERE id IN ("
-            "SELECT id FROM login_attempts ORDER BY attempted_at ASC, id ASC LIMIT ?"
-            ")",
-            (overflow,),
-        ).rowcount
-    )
-
-
-def prune_auth_registry(
-    *,
-    now: datetime | None = None,
-    db_path: Path | None = None,
-    purge_all_sessions: bool = False,
-) -> dict:
-    """Prune expired/aged login attempts, sessions, and revoked API tokens."""
-    from .backups import _AUTH_BACKUP_LOCK
-
-    now_dt = now or utc_now()
-    if now_dt.tzinfo is None:
-        now_dt = now_dt.replace(tzinfo=UTC)
-    now_iso = iso(now_dt)
-    attempt_cutoff = iso(now_dt - LOGIN_ATTEMPT_RETENTION)
-    session_cutoff = iso(now_dt - AUTH_SESSION_RETENTION)
-    token_cutoff = iso(now_dt - REVOKED_API_TOKEN_RETENTION)
-    target = db_path if db_path is not None else auth_path()
-
-    with _AUTH_BACKUP_LOCK:
-        if not target.is_file():
-            return {
-                "pruned_login_attempts": 0,
-                "pruned_sessions": 0,
-                "pruned_api_tokens": 0,
-                "pruned_transactions": 0,
-                "pruned_lockout_notices": 0,
-            }
-        busy_ms = max(1, int(AUTH_BUSY_TIMEOUT_MS))
-        con = sqlite3.connect(target, timeout=30, factory=_AuthConnection)
-        try:
-            con.row_factory = sqlite3.Row
-            con.execute("PRAGMA foreign_keys=ON")
-            con.execute(f"PRAGMA busy_timeout={busy_ms}")
-            con.execute("BEGIN IMMEDIATE")
-            try:
-                pruned_attempts = int(
-                    con.execute(
-                        "DELETE FROM login_attempts WHERE attempted_at<?",
-                        (attempt_cutoff,),
-                    ).rowcount
-                )
-                pruned_attempts += _cap_login_attempts(con, LOGIN_ATTEMPTS_MAX_ROWS)
-                pruned_transactions = int(
-                    con.execute(
-                        "DELETE FROM auth_transactions WHERE expires_at<=?",
-                        (now_iso,),
-                    ).rowcount
-                )
-                pruned_notices = int(
-                    con.execute(
-                        "DELETE FROM auth_meta WHERE key>='lockout_notice:' AND key<'lockout_notice;' AND value<=?",
-                        (now_iso,),
-                    ).rowcount
-                )
-                if purge_all_sessions:
-                    pruned_sessions = int(con.execute("DELETE FROM auth_sessions").rowcount)
-                else:
-                    pruned_sessions = int(
-                        con.execute(
-                            "DELETE FROM auth_sessions WHERE "
-                            "(revoked_at IS NOT NULL AND COALESCE(julianday(revoked_at) < julianday(?), REPLACE(revoked_at, ' ', 'T') < ?)) "
-                            "OR COALESCE(julianday(idle_expires_at) < julianday(?), REPLACE(idle_expires_at, ' ', 'T') < ?) "
-                            "OR COALESCE(julianday(absolute_expires_at) < julianday(?), REPLACE(absolute_expires_at, ' ', 'T') < ?)",
-                            (
-                                session_cutoff,
-                                session_cutoff,
-                                session_cutoff,
-                                session_cutoff,
-                                session_cutoff,
-                                session_cutoff,
-                            ),
-                        ).rowcount
-                    )
-                pruned_tokens = int(
-                    con.execute(
-                        "DELETE FROM api_tokens WHERE revoked_at IS NOT NULL AND "
-                        "COALESCE(julianday(revoked_at) < julianday(?), REPLACE(revoked_at, ' ', 'T') < ?)",
-                        (token_cutoff, token_cutoff),
-                    ).rowcount
-                )
-                con.commit()
-            except Exception:
-                if con.in_transaction:
-                    con.rollback()
-                raise
-        finally:
-            con.close()
-        _restrict_auth_files(target)
-        if db_path is None and (purge_all_sessions or pruned_tokens > 0):
-            invalidate_auth_caches(clear_all=True)
-        return {
-            "pruned_login_attempts": pruned_attempts,
-            "pruned_sessions": pruned_sessions,
-            "pruned_api_tokens": pruned_tokens,
-            "pruned_transactions": pruned_transactions,
-            "pruned_lockout_notices": pruned_notices,
-        }
-
-
 def _rate_limit_bucket_specs(
     remote_address: str,
     scope: Literal["login", "session"],
@@ -1664,18 +1330,21 @@ def _inspect_rate_limit_buckets(
     locked_retry_after = 0
     first_unlogged_index: int | None = None
     is_locked = False
+    cutoff_index_lower = (now_dt - LOGIN_LOCKOUT_WINDOW).strftime("%Y-%m-%d %H:%M:%S")
     for idx, (column, bucket_key) in enumerate(bucket_specs):
         if column == "session_bucket":
             recent_rows = con.execute(
                 "SELECT attempted_at FROM login_attempts WHERE normalized_username=? AND session_bucket=? "
-                "AND succeeded=0 AND attempted_at>? ORDER BY attempted_at DESC,id DESC LIMIT ?",
-                (normalized, bucket_key, cutoff, LOGIN_FAILURE_LIMIT),
+                "AND succeeded=0 AND attempted_at>=? AND COALESCE(julianday(attempted_at) > julianday(?), 0) "
+                "ORDER BY COALESCE(julianday(attempted_at), 0.0) DESC,id DESC LIMIT ?",
+                (normalized, bucket_key, cutoff_index_lower, cutoff, LOGIN_FAILURE_LIMIT),
             ).fetchall()
         else:
             recent_rows = con.execute(
                 "SELECT attempted_at FROM login_attempts WHERE normalized_username=? AND remote_address=? "
-                "AND succeeded=0 AND attempted_at>? ORDER BY attempted_at DESC,id DESC LIMIT ?",
-                (normalized, bucket_key, cutoff, LOGIN_FAILURE_LIMIT),
+                "AND succeeded=0 AND attempted_at>=? AND COALESCE(julianday(attempted_at) > julianday(?), 0) "
+                "ORDER BY COALESCE(julianday(attempted_at), 0.0) DESC,id DESC LIMIT ?",
+                (normalized, bucket_key, cutoff_index_lower, cutoff, LOGIN_FAILURE_LIMIT),
             ).fetchall()
         rows_by_bucket[bucket_key] = recent_rows
         if len(recent_rows) >= LOGIN_FAILURE_LIMIT:
@@ -1688,7 +1357,13 @@ def _inspect_rate_limit_buckets(
             existing_notice = con.execute(
                 "SELECT value FROM auth_meta WHERE key=?", (notice_key,)
             ).fetchone()
-            if existing_notice is None or existing_notice["value"] <= now:
+            notice_expired = existing_notice is None or (
+                _parse_attempt_time(
+                    existing_notice["value"], datetime.min.replace(tzinfo=UTC)
+                )
+                <= now_dt
+            )
+            if notice_expired:
                 con.execute(
                     "INSERT INTO auth_meta(key,value) VALUES(?,?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -1716,14 +1391,8 @@ def _prepare_local_authentication(
     cutoff = iso(now_dt - LOGIN_LOCKOUT_WINDOW)
     with auth_connect() as con:
         con.execute("BEGIN IMMEDIATE")
-        con.execute(
-            "DELETE FROM login_attempts WHERE attempted_at<?",
-            (iso(now_dt - LOGIN_ATTEMPT_RETENTION),),
-        )
-        con.execute(
-            "DELETE FROM auth_meta WHERE key>='lockout_notice:' AND key<'lockout_notice;' AND value<=?",
-            (now,),
-        )
+        prune_expired_login_attempts(con, now_dt, retention=LOGIN_ATTEMPT_RETENTION)
+        prune_expired_lockout_notices(con, now)
         _, locked_info = _inspect_rate_limit_buckets(
             con, normalized, bucket_specs, cutoff, now_dt, now
         )
@@ -1827,7 +1496,12 @@ def _finalize_local_authentication(
                 "VALUES(?,?,?,1,?)",
                 (normalized, stored_remote, stored_session, now),
             )
-            _cap_login_attempts(con, LOGIN_ATTEMPTS_MAX_ROWS)
+            cap_login_attempts(
+                con,
+                LOGIN_ATTEMPTS_MAX_ROWS,
+                now_dt=now_dt,
+                lockout_window=LOGIN_LOCKOUT_WINDOW,
+            )
             con.commit()
             return _account(current_found)
 
@@ -1836,7 +1510,12 @@ def _finalize_local_authentication(
             "VALUES(?,?,?,0,?)",
             (normalized, stored_remote, stored_session, now),
         )
-        _cap_login_attempts(con, LOGIN_ATTEMPTS_MAX_ROWS)
+        cap_login_attempts(
+            con,
+            LOGIN_ATTEMPTS_MAX_ROWS,
+            now_dt=now_dt,
+            lockout_window=LOGIN_LOCKOUT_WINDOW,
+        )
         for idx, (_, bucket_key) in enumerate(bucket_specs):
             recent_rows = rows_by_bucket[bucket_key]
             if len(recent_rows) + 1 >= LOGIN_FAILURE_LIMIT:
@@ -1895,11 +1574,17 @@ async def authenticate_local_async(
     *,
     scope: Literal["login", "session"] = "login",
     client_address: str = "",
+    is_disconnected: DisconnectChecker | None = None,
 ):
     normalized, bucket_specs, stored_remote, stored_session, found = await asyncio.to_thread(
         _prepare_local_authentication, username, remote_address, scope, client_address
     )
-    valid, rehashed = await _run_password_hasher(_verify_local_password_sync, found, password)
+    valid, rehashed = await _run_password_hasher(
+        _verify_local_password_sync,
+        found,
+        password,
+        is_disconnected=is_disconnected,
+    )
     return await asyncio.to_thread(
         _finalize_local_authentication,
         normalized,
@@ -2560,7 +2245,7 @@ def create_oidc_transaction(*, state: str, csrf: str, nonce: str, verifier: str,
         raise ValueError("Invalid identity transaction.")
     session_hash = hashlib.sha256(session_token.encode()).hexdigest() if session_token else None
     with auth_connect() as con:
-        con.execute("DELETE FROM auth_transactions WHERE expires_at<=?", (iso(utc_now()),))
+        prune_expired_auth_transactions(con, iso(utc_now()))
         if con.execute("SELECT COUNT(*) FROM auth_transactions").fetchone()[0] >= 1000:
             raise RuntimeError("Too many pending SSO sign-ins")
         con.execute(
@@ -2580,7 +2265,8 @@ def consume_oidc_transaction(state: str, csrf: str, session_token: str | None = 
     with auth_connect() as con:
         con.execute("BEGIN IMMEDIATE")
         found = con.execute(
-            "SELECT * FROM auth_transactions WHERE state_hash=? AND csrf_hash=? AND expires_at>?",
+            "SELECT * FROM auth_transactions WHERE state_hash=? AND csrf_hash=? "
+            "AND COALESCE(julianday(expires_at) > julianday(?), 0)",
             (state_hash, csrf_hash, iso(utc_now())),
         ).fetchone()
         if not found:

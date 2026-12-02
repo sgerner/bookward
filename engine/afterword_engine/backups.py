@@ -1239,7 +1239,8 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
     if path.is_symlink() or not path.is_file() or path.resolve().parent != directory.resolve():
         raise BackupError("That identity-registry snapshot is unavailable.")
     _validate_auth_snapshot(path)
-    from .profiles import auth_path, iso, prune_auth_registry, utc_now
+    from .auth_retention import prune_auth_registry
+    from .profiles import auth_path, iso, utc_now
 
     live = auth_path()
     live.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2444,7 +2445,8 @@ def restore_backup(backup_id: str) -> dict:
 
 
 def _run_scheduled_auth_backup(stop: Any = None) -> dict | None:
-    from .profiles import auth_path, prune_auth_registry
+    from .auth_retention import prune_auth_registry
+    from .profiles import auth_path
 
     if _backup_stop_requested(stop):
         return None

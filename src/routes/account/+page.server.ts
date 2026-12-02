@@ -10,10 +10,7 @@ import {
 	SELF_DELETE_DEFERRED_MESSAGE,
 	engine
 } from '#lib/server/engine.js';
-import {
-	runPasswordConfirmedAction,
-	validateCurrentPassword
-} from '#lib/server/password-reauth.js';
+import { runPasswordConfirmedAction } from '#lib/server/password-reauth.js';
 import { setCurrentSessionToken } from '#lib/server/request-context.js';
 
 type IdentityInfo = { id: number; issuer: string; email: string; created_at: string };
@@ -160,7 +157,6 @@ export const actions: Actions = {
 		) {
 			fieldErrors.username = 'Username cannot be changed once set.';
 		}
-		validateCurrentPassword(form, fieldErrors, hasLocalUsername);
 		if (!new_password) {
 			fieldErrors.new_password = 'Enter a new password.';
 		} else if (new_password.length < 12 || new_password.length > 1024) {
@@ -172,6 +168,11 @@ export const actions: Actions = {
 			formId: 'changePassword',
 			requireCurrentPassword: hasLocalUsername,
 			fieldErrors,
+			validationMessage: (errors) =>
+				errors.username ??
+				errors.current_password ??
+				errors.new_password ??
+				'Password could not be updated.',
 			values: !hasLocalUsername ? { username } : undefined,
 			fallbackMessage: 'Password could not be updated.',
 			errorMatchers: [

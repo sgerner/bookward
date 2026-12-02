@@ -1,5 +1,8 @@
 import { fail, type ActionFailure } from '@sveltejs/kit';
-import { formatWaitDuration } from '#lib/lockout-ui.js';
+import {
+	DEFAULT_LOCKOUT_RETRY_AFTER_SECONDS,
+	formatPasswordLockoutMessage
+} from '#lib/lockout-ui.js';
 import { EngineError } from '#lib/server/engine.js';
 import {
 	currentClientIp,
@@ -11,7 +14,7 @@ import {
 } from '#lib/server/request-context.js';
 
 export const CURRENT_PASSWORD_REQUIRED_MESSAGE = 'Enter your current password.';
-export const DEFAULT_LOCKOUT_RETRY_AFTER_SECONDS = 900;
+export { DEFAULT_LOCKOUT_RETRY_AFTER_SECONDS, formatPasswordLockoutMessage };
 
 export type PasswordReauthEvent = {
 	request?: Request;
@@ -133,7 +136,7 @@ export async function runPasswordConfirmedAction<T>(
 				ok: false,
 				failure: fail(429, {
 					formId,
-					message: `Too many password attempts. Wait ${formatWaitDuration(retryAfterSeconds)} before trying again.`,
+					message: formatPasswordLockoutMessage(retryAfterSeconds),
 					error: true as const,
 					fieldErrors: {},
 					rateLimited: true as const,

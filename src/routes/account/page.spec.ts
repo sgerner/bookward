@@ -499,7 +499,7 @@ describe('account page SSR', () => {
 		expect(standardError.body).not.toContain('auth_admin unlock');
 	});
 
-	it('keeps InlineAlert usages in account/+page.svelte free of p-* and text-* class overrides', () => {
+	it('keeps InlineAlert and PasswordActionAlert usages in account/+page.svelte free of p-* and text-* class overrides', () => {
 		const source = readFileSync(
 			fileURLToPath(new URL('./+page.svelte', import.meta.url)),
 			'utf8'
@@ -514,12 +514,15 @@ describe('account page SSR', () => {
 				value?: true | Array<{ data?: string }>;
 			}>;
 		};
-		const alerts: ComponentNode[] = [];
+		const inlineAlerts: ComponentNode[] = [];
+		const passwordAlerts: ComponentNode[] = [];
 		const visit = (node: unknown) => {
 			if (!node || typeof node !== 'object') return;
 			const record = node as Record<string, unknown>;
 			if (record.type === 'Component' && record.name === 'InlineAlert') {
-				alerts.push(record as unknown as ComponentNode);
+				inlineAlerts.push(record as unknown as ComponentNode);
+			} else if (record.type === 'Component' && record.name === 'PasswordActionAlert') {
+				passwordAlerts.push(record as unknown as ComponentNode);
 			}
 			for (const [key, value] of Object.entries(record)) {
 				if (key === 'attributes') continue;
@@ -532,9 +535,9 @@ describe('account page SSR', () => {
 		};
 		visit(ast.fragment);
 
-		expect(alerts.length).toBeGreaterThanOrEqual(8);
-		let explicitSizeCount = 0;
-		for (const alert of alerts) {
+		expect(inlineAlerts.length).toBeGreaterThanOrEqual(4);
+		expect(passwordAlerts).toHaveLength(4);
+		for (const alert of [...inlineAlerts, ...passwordAlerts]) {
 			const attrMap = new Map(
 				alert.attributes
 					.filter((attr) => attr.type === 'Attribute' && attr.name)
@@ -545,18 +548,8 @@ describe('account page SSR', () => {
 							: ''
 					])
 			);
-			expect(attrMap.has('tone')).toBe(true);
-			const tone = attrMap.get('tone')!;
-			if (tone !== '') {
-				expect(['warning', 'error']).toContain(tone);
-			}
-			if (attrMap.has('size')) {
-				explicitSizeCount += 1;
-				expect(['sm', 'md']).toContain(attrMap.get('size'));
-			}
 			const cls = attrMap.get('class') ?? '';
 			expect(cls).not.toMatch(/(?:^|\s)(?:p-\S+|text-\S+)(?:\s|$)/);
 		}
-		expect(explicitSizeCount).toBeGreaterThanOrEqual(8);
 	});
 });

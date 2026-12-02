@@ -5,58 +5,28 @@ import logging
 import os
 import sys
 
+from .auth_unlock import (
+    format_zero_match_guidance as _format_zero_match_guidance,
+    parse_unlock_ip_filter as _parse_unlock_ip_filter,
+    sanitize_log_field as _sanitize_log_field,
+    unlock_all_accounts,
+    unlock_username,
+)
 from .backups import (
     AUTH_BACKUP_ID,
     auth_backup_directory,
     clear_interrupted_restore_journal,
     restore_auth_backup,
 )
-from .config import settings
 from .database import is_profile_tombstoned
 from .profiles import (
-    _parse_unlock_ip_filter,
-    _sanitize_log_field,
     auth_path,
     profile_ids,
     profiles_journal_summary,
-    unlock_all_accounts,
-    unlock_username,
 )
 from .tenancy import ProfileDeletedError, profile_scope
 
 LOGGER = logging.getLogger(__name__)
-
-
-def _format_zero_match_guidance(
-    username: str,
-    normalized_target: str | None,
-    *,
-    sessions_only: bool,
-) -> str:
-    safe_user = _sanitize_log_field(username)
-    if normalized_target is not None:
-        base = f"No failed sign-in attempts matched {_sanitize_log_field(normalized_target)} for account {safe_user}."
-    elif sessions_only:
-        base = f"No failed session password confirmation attempts matched account {safe_user}."
-    else:
-        base = f"No failed sign-in attempts matched account {safe_user}."
-    has_service_secret = bool(
-        settings.service_secret.strip() or os.environ.get("ENGINE_SERVICE_SECRET", "").strip()
-    )
-    if not has_service_secret:
-        return (
-            f"{base} ENGINE_SERVICE_SECRET is not set, so forwarded client IPs are ignored "
-            "and password rate limiting shares the caller peer IP bucket (for example a reverse "
-            "proxy, Docker bridge, or 127.0.0.1). Set ENGINE_SERVICE_SECRET (and ADDRESS_HEADER "
-            "behind a reverse proxy) for per-client IP buckets, pass --sessions for /account "
-            "session lockouts, or omit --ip to unlock all buckets for this account."
-        )
-    if normalized_target is not None:
-        return (
-            f"{base} Check the client IP or /24 or /48 CIDR logged by the engine, pass --sessions "
-            "for session-only /account lockouts, or omit --ip to unlock all buckets for this account."
-        )
-    return base
 
 
 def main(argv: list[str] | None = None):
