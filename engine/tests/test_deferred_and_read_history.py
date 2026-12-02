@@ -850,7 +850,8 @@ def test_passed_archive_requires_newest_non_undone_reject_and_excludes_quality_r
         json={"action": "reject"},
     ).status_code == 200
 
-    overview_decision_ids = {item["id"] for item in client.get("/api/overview").json()["decisions"]}
+    overview = client.get("/api/overview").json()
+    overview_decision_ids = {item["id"] for item in overview["decisions"]}
     decisions_ids = {
         item["id"]
         for item in client.get("/api/recommendations?status=decisions&limit=24&offset=0").json()
@@ -868,7 +869,130 @@ def test_passed_archive_requires_newest_non_undone_reject_and_excludes_quality_r
     }
 
     expected_passed = {restored_then_undone, active_passed}
+    assert overview["counts"]["decision_candidates"] == len(decisions_ids)
     for actual in (overview_decision_ids, decisions_ids, rejected_ids, v1_rejected_ids):
         assert expected_passed.issubset(actual)
         assert restored_then_quality_rejected not in actual
         assert reject_undone_then_quality_rejected not in actual
+
+
+def test_profile_local_undo_isolates_consecutive_book_decisions_across_profiles(database):
+    from afterword_engine.interaction_personalization import load_interaction_events
+
+    owner_headers = authenticated_headers()
+    owner_client = TestClient(app, headers=owner_headers)
+
+    alice = profiles.create_account("alice-undo", "alice-password-with-enough-length")
+    with profile_scope(alice["profile_id"]):
+        initialize(seed_demo=False)
+    alice_session, _ = profiles.create_session(alice["id"])
+    alice_client = TestClient(app, headers={"x-bookward-session": alice_session})
+
+    visible_iso = "2026-11-10T10:00:00+00:00"
+    now_dt = datetime(2026, 11, 15, 12, 0, tzinfo=UTC)
+
+    with transaction() as con:
+        owner_cid = _insert_accepted_candidate(con, title="Shared Candidate Slot Owner")
+        owner_extra_cid = _insert_accepted_candidate(con, title="Owner Extra Book")
+        owner_run = _insert_run_and_impression(con, owner_cid, visible_at=visible_iso)
+
+    with profile_scope(alice["profile_id"]):
+        with transaction() as con:
+            alice_cid = _insert_accepted_candidate(con, title="Shared Candidate Slot Alice")
+            alice_run = _insert_run_and_impression(con, alice_cid, visible_at=visible_iso)
+
+    # Both isolated SQLite profile DBs assign candidate id=1 and decision_ids 1 & 2.
+    assert owner_cid == alice_cid == 1
+
+    owner_save = owner_client.post(
+        f"/api/recommendations/{owner_cid}/feedback",
+        json={"action": "save", "run_id": owner_run},
+    ).json()
+    owner_reject = owner_client.post(
+        f"/api/recommendations/{owner_cid}/feedback",
+        json={"action": "reject", "run_id": owner_run},
+    ).json()
+    owner_extra_dec = owner_client.post(
+        f"/api/recommendations/{owner_extra_cid}/feedback",
+        json={"action": "save"},
+    ).json()
+
+    alice_save = alice_client.post(
+        f"/api/recommendations/{alice_cid}/feedback",
+        json={"action": "save", "run_id": alice_run},
+    ).json()
+    alice_reject = alice_client.post(
+        f"/api/recommendations/{alice_cid}/feedback",
+        json={"action": "reject", "run_id": alice_run},
+    ).json()
+
+    assert (owner_save["decision_id"], owner_reject["decision_id"]) == (
+        alice_save["decision_id"],
+        alice_reject["decision_id"],
+    )
+
+    # Alice cannot undo an Owner-only decision ID.
+    assert (
+        alice_client.post(
+            f"/api/recommendations/{owner_extra_cid}/undo",
+            json={"decision_id": owner_extra_dec["decision_id"]},
+        ).status_code
+        == 404
+    )
+
+    # Alice LIFO-undoes her reject -> saved, then undoes her save -> recommended.
+    alice_undo_1 = alice_client.post(
+        f"/api/recommendations/{alice_cid}/undo",
+        json={"decision_id": alice_reject["decision_id"]},
+    )
+    assert alice_undo_1.status_code == 200
+    assert alice_undo_1.json()["status"] == "saved"
+    alice_overview_mid = alice_client.get("/api/overview").json()
+    assert alice_overview_mid["decisions"] == []
+    assert alice_overview_mid["counts"]["decision_candidates"] == 1
+
+    alice_undo_2 = alice_client.post(
+        f"/api/recommendations/{alice_cid}/undo",
+        json={"decision_id": alice_save["decision_id"]},
+    )
+    assert alice_undo_2.status_code == 200
+    assert alice_undo_2.json()["status"] == "recommended"
+    assert alice_client.get("/api/overview").json()["counts"]["decision_candidates"] == 0
+
+    # Verify Alice's profile state is fully unwound back to recommended + unacted impression.
+    with profile_scope(alice["profile_id"]):
+        assert row("SELECT status FROM candidates WHERE id=?", (alice_cid,))["status"] == "recommended"
+        assert row("SELECT COUNT(*) count FROM recommendation_outcomes")["count"] == 0
+        with transaction() as con:
+            assert load_unacted_visible_impression_counts(con, window_days=21, now=now_dt) == {
+                alice_cid: 1
+            }
+
+    # Verify Owner's profile state was completely untouched by Alice's same-ID undo operations.
+    assert row("SELECT status FROM candidates WHERE id=?", (owner_cid,))["status"] == "rejected"
+    assert row("SELECT status FROM candidates WHERE id=?", (owner_extra_cid,))["status"] == "saved"
+    assert (
+        row("SELECT undone_at FROM feedback WHERE id=?", (owner_reject["decision_id"],))["undone_at"]
+        is None
+    )
+    assert (
+        row("SELECT COUNT(*) count FROM recommendation_outcomes")["count"] == 2
+    )
+    owner_outcome = row(
+        "SELECT ro.label, ro.label_kind FROM recommendation_outcomes ro "
+        "JOIN recommendation_impressions ri ON ri.id = ro.impression_id "
+        "WHERE ri.run_id=? AND ri.candidate_id=? "
+        "ORDER BY ro.id DESC LIMIT 1",
+        (owner_run, owner_cid),
+    )
+    assert owner_outcome == {"label": 0.0, "label_kind": "explicit_feedback"}
+    owner_overview = owner_client.get("/api/overview").json()
+    assert owner_cid in {item["id"] for item in owner_overview["decisions"]}
+    assert owner_overview["counts"]["decision_candidates"] == 2
+    owner_events = [
+        (item["candidate_id"], item["event_type"])
+        for item in load_interaction_events()
+        if not str(item.get("event_key") or "").startswith("undo-feedback:")
+    ]
+    assert (owner_cid, "reject") in owner_events
+

@@ -2505,16 +2505,23 @@ def test_undone_legacy_and_event_feedback_excluded_across_personalization_scorin
         )
 
     events = load_interaction_events()
-    leaked_ids = {
-        undone_save_cid,
-        undone_reject_cid,
-        legacy_undone_save_cid,
-        legacy_undone_reject_cid,
+    assert not (
+        {item["candidate_id"] for item in events}
+        & {legacy_undone_save_cid, legacy_undone_reject_cid}
+    )
+    assert {
+        (item["event_key"], item["event_type"])
+        for item in events
+        if item["candidate_id"] in {undone_save_cid, undone_reject_cid}
+    } == {
+        (f"undo-feedback:{s_dec['decision_id']}", "restore"),
+        (f"undo-feedback:{r_dec['decision_id']}", "restore"),
     }
-    assert not ({item["candidate_id"] for item in events} & leaked_ids)
 
     _, learning = personalize_recommendations([], events)
     assert learning["observed_books"] == 0
+    _, post_undo_run_id = tracked_recommendations()
+    assert verify_decision_evidence_replay_clean(post_undo_run_id)
 
     prompt_messages = build_rerank_prompt(
         [],
@@ -2586,16 +2593,29 @@ def test_undone_legacy_and_event_feedback_excluded_across_personalization_scorin
             );
             INSERT INTO candidates VALUES (1, 'Undone Legacy', 'Author A', '["Sci-Fi"]', 'Desc', '2026-01-01');
             INSERT INTO candidates VALUES (2, 'Active Legacy', 'Author B', '["Sci-Fi"]', 'Desc', '2026-01-01');
+            INSERT INTO candidates VALUES (3, 'Empty Undone Legacy', 'Author C', '["Sci-Fi"]', 'Desc', '2026-01-01');
             INSERT INTO feedback VALUES (10, 1, 'save', '2026-10-01T00:00:00Z', 'recommended', '2026-10-01T00:05:00Z');
             INSERT INTO feedback VALUES (11, 2, 'reject', '2026-10-02T00:00:00Z', 'recommended', NULL);
+            INSERT INTO feedback VALUES (12, 3, 'save', '2026-10-03T00:00:00Z', 'recommended', '');
             """
         )
         audit_events = load_interaction_events(audit_con)
         assert [(item["candidate_id"], item["event_type"]) for item in audit_events] == [
-            (2, "reject")
+            (3, "save"),
+            (2, "reject"),
         ]
     finally:
         audit_con.close()
+
+
+def verify_decision_evidence_replay_clean(target_run_id: str) -> bool:
+    from afterword_engine.decision_evidence import verify_decision_evidence_replay
+
+    with connect() as con:
+        archived = load_decision_evidence(con, target_run_id)
+    assert archived is not None
+    report = verify_decision_evidence_replay(archived)
+    return bool(report["matches_archived"])
 
 
 def test_unrated_rss_and_csv_syncs_preserve_attributed_rating_outcomes(database, monkeypatch):
@@ -2748,3 +2768,292 @@ def test_zero_ratings_are_guarded_across_learning_personalization_and_llm_rerank
     disliked_titles = {item["title"] for item in payload["rated_reads_disliked"]}
     assert liked_titles == {"Loved Book"}
     assert disliked_titles == {"Quarter Star Disliked", "One Star Event Book"}
+
+
+def test_consecutive_actions_on_one_book_lifo_undo_reconciles_all_consumers(database):
+    from afterword_engine.decision_evidence import verify_decision_evidence_replay
+    from afterword_engine.digest import digest_preview
+    from afterword_engine.evaluation import load_rows
+    from afterword_engine.impression_fatigue import load_unacted_visible_impression_counts
+    from afterword_engine.llm_reranker import build_rerank_prompt
+    from afterword_engine.maintenance import prune_stale_and_dismissed_embeddings
+
+    recommendations, run_id = tracked_recommendations()
+    target = recommendations[0]
+    cid = target["id"]
+    bulk_cid = recommendations[1]["id"]
+    superseded_cid = recommendations[2]["id"]
+
+    # Seed two visible exposure days on target so fatigue restoration is verified end-to-end.
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET visible_at='2026-11-10T10:00:00+00:00' "
+            "WHERE run_id=? AND candidate_id=?",
+            (run_id, cid),
+        )
+        prior_run = "prior-visible-run"
+        con.execute(
+            "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+            "VALUES(?, 'default', '1', 1, '2026-11-09T10:00:00+00:00')",
+            (prior_run,),
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id, candidate_id, rank, score, propensity, presented_at, visible_at) "
+            "VALUES(?, ?, 1, 85.0, 1.0, '2026-11-09T10:00:00+00:00', '2026-11-09T10:00:00+00:00')",
+            (prior_run, cid),
+        )
+
+    fatigue_now = "2026-11-15T12:00:00+00:00"
+    from datetime import datetime
+
+    parsed_now = datetime.fromisoformat(fatigue_now)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # Step 1: Consecutive actions on one book: save -> reject
+        save_dec = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "save", "run_id": run_id},
+        ).json()
+        reject_dec = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "reject", "run_id": run_id},
+        ).json()
+        assert save_dec["status"] == "saved"
+        assert reject_dec["status"] == "rejected"
+
+        # Out-of-order undo of the older save decision must fail with 409.
+        out_of_order = client.post(
+            f"/api/recommendations/{cid}/undo",
+            json={"decision_id": save_dec["decision_id"]},
+        )
+        assert out_of_order.status_code == 409
+        assert row("SELECT status FROM candidates WHERE id=?", (cid,))["status"] == "rejected"
+
+        # Step 2: LIFO undo #1 (undo reject -> back to saved)
+        undo_reject = client.post(
+            f"/api/recommendations/{cid}/undo",
+            json={"decision_id": reject_dec["decision_id"]},
+        )
+        assert undo_reject.status_code == 200
+        assert undo_reject.json()["status"] == "saved"
+
+        # Outcome must revert to displaced explicit save (label=1.0), not stay 0.0 or vanish.
+        eval_after_first_undo = [
+            item
+            for item in load_rows(database)
+            if item["run_id"] == run_id and item["candidate_id"] == cid
+        ]
+        assert len(eval_after_first_undo) == 1
+        assert eval_after_first_undo[0]["label"] == pytest.approx(1.0)
+        assert eval_after_first_undo[0]["label_kind"] == "explicit_feedback"
+
+        # Passed archive must no longer include cid while decision_candidates reflects active save (1).
+        overview_mid = client.get("/api/overview").json()
+        assert cid not in {item["id"] for item in overview_mid["decisions"]}
+        assert overview_mid["counts"]["decision_candidates"] == 1
+        assert cid not in {item["id"] for item in digest_preview({"max_recommendations": 20})["items"]}
+
+        # Personalization and LLM reranker must reflect active save (not undone reject).
+        events_mid = load_interaction_events()
+        _, learning_mid = personalize_recommendations([], events_mid)
+        assert learning_mid["observed_books"] == 1
+        rerank_mid = json.loads(
+            build_rerank_prompt(
+                [],
+                [{"id": 999999, "title": "Probe", "author": "Probe Author", "score": 80.0}],
+                interaction_events=events_mid,
+            )[1]["content"]
+        )
+        assert [b["title"] for b in rerank_mid["recent_discovery_saved_books"]] == [target["title"]]
+        assert rerank_mid["recent_discovery_rejected_books"] == []
+        with connect() as con:
+            assert cid not in load_unacted_visible_impression_counts(
+                con, window_days=21, now=parsed_now
+            )
+
+        # Step 3: LIFO undo #2 (undo save -> back to recommended)
+        undo_save = client.post(
+            f"/api/recommendations/{cid}/undo",
+            json={"decision_id": save_dec["decision_id"]},
+        )
+        assert undo_save.status_code == 200
+        assert undo_save.json()["status"] == "recommended"
+
+        eval_after_second_undo = [
+            item
+            for item in load_rows(database)
+            if item["run_id"] == run_id and item["candidate_id"] == cid
+        ]
+        assert len(eval_after_second_undo) == 1
+        assert eval_after_second_undo[0]["label"] is None
+        assert client.get("/api/overview").json()["counts"]["decision_candidates"] == 0
+
+        assert cid in {item["id"] for item in digest_preview({"max_recommendations": 20})["items"]}
+        events_end = load_interaction_events()
+        _, learning_end = personalize_recommendations([], events_end)
+        assert learning_end["observed_books"] == 0
+        rerank_end = json.loads(
+            build_rerank_prompt(
+                [],
+                [{"id": 999999, "title": "Probe", "author": "Probe Author", "score": 80.0}],
+                interaction_events=events_end,
+            )[1]["content"]
+        )
+        assert rerank_end["recent_discovery_saved_books"] == []
+        assert rerank_end["recent_discovery_rejected_books"] == []
+        with connect() as con:
+            assert (
+                load_unacted_visible_impression_counts(con, window_days=21, now=parsed_now).get(cid)
+                == 2
+            )
+
+        # Step 4: bulk-undo on consecutive decisions for the same book succeeds in LIFO order
+        # even when caller passes decision IDs oldest-first.
+        b1 = client.post(
+            f"/api/recommendations/{bulk_cid}/feedback",
+            json={"action": "save", "run_id": run_id},
+        ).json()
+        b2 = client.post(
+            f"/api/recommendations/{bulk_cid}/feedback",
+            json={"action": "maybe_later", "run_id": run_id},
+        ).json()
+        bulk_resp = client.post(
+            "/api/recommendations/bulk-undo",
+            json={
+                "decisions": [
+                    {"id": bulk_cid, "decision_id": b1["decision_id"]},
+                    {"id": bulk_cid, "decision_id": b2["decision_id"]},
+                ]
+            },
+        )
+        assert bulk_resp.status_code == 200
+        assert bulk_resp.json()["undone"] == 2
+        assert row("SELECT status FROM candidates WHERE id=?", (bulk_cid,))["status"] == "recommended"
+
+        # Step 5: An older undo-feedback:* 'save' compensation superseded by a later undo
+        # + catalog quality dismissal does not pin candidate embeddings forever.
+        sup_save = client.post(
+            f"/api/recommendations/{superseded_cid}/feedback",
+            json={"action": "save"},
+        ).json()
+        asyncio.run(score_all())
+        assert (
+            row(
+                "SELECT COUNT(*) count FROM embeddings WHERE entity_type='candidate' AND entity_id=?",
+                (superseded_cid,),
+            )["count"]
+            == 1
+        )
+        sup_rej1 = client.post(
+            f"/api/recommendations/{superseded_cid}/feedback",
+            json={"action": "reject"},
+        ).json()
+        assert client.post(
+            f"/api/recommendations/{superseded_cid}/undo",
+            json={"decision_id": sup_rej1["decision_id"]},
+        ).status_code == 200
+        # Undo the original save too, then dismiss candidate via catalog quality:
+        # undo-feedback:{sup_rej1} ('save') was superseded by undo-feedback:{sup_save} ('restore').
+        assert client.post(
+            f"/api/recommendations/{superseded_cid}/undo",
+            json={"decision_id": sup_save["decision_id"]},
+        ).status_code == 200
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status='rejected' WHERE id=?",
+            (superseded_cid,),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='rejected' WHERE candidate_id=?",
+            (superseded_cid,),
+        )
+
+    pruned = prune_stale_and_dismissed_embeddings()
+    assert pruned["removed_dismissed"] >= 1
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM embeddings WHERE entity_type='candidate' AND entity_id=?",
+            (superseded_cid,),
+        )["count"]
+        == 0
+    )
+    _, final_run_id = tracked_recommendations()
+    assert verify_decision_evidence_replay_clean(final_run_id)
+
+
+def test_undo_compensation_events_have_lowest_per_work_precedence_in_personalization_and_reranker():
+    from afterword_engine.interaction_personalization import _latest_observations
+    from afterword_engine.llm_reranker import build_rerank_prompt
+
+    synthetic_events = [
+        # Work 1: 1-star read followed by a newer synthetic undo-feedback save on the same work
+        {
+            "id": 10,
+            "event_key": "read:00000001",
+            "candidate_id": 101,
+            "title": "Disliked Work",
+            "author": "Author One",
+            "event_type": "read",
+            "value": 1.0,
+            "occurred_at": "2026-10-01T10:00:00Z",
+        },
+        {
+            "id": 25,
+            "event_key": "undo-feedback:99",
+            "candidate_id": 101,
+            "title": "Disliked Work",
+            "author": "Author One",
+            "event_type": "save",
+            "value": None,
+            "occurred_at": "2026-10-05T10:00:00Z",
+        },
+        # Work 2: Edition A active reject followed by a newer synthetic undo-feedback save on Edition B
+        {
+            "id": 12,
+            "event_key": "feedback:50",
+            "candidate_id": 201,
+            "title": "Multi Edition Novel",
+            "author": "Author Two",
+            "event_type": "reject",
+            "value": None,
+            "occurred_at": "2026-10-02T10:00:00Z",
+        },
+        {
+            "id": 30,
+            "event_key": "undo-feedback:88",
+            "candidate_id": 202,
+            "title": "Multi Edition Novel",
+            "author": "Author Two",
+            "event_type": "save",
+            "value": None,
+            "occurred_at": "2026-10-06T10:00:00Z",
+        },
+    ]
+
+    from datetime import UTC, datetime
+
+    observations = {
+        obs["candidate_id"]: obs["label"]
+        for obs in _latest_observations(
+            synthetic_events, now=datetime(2026, 10, 10, tzinfo=UTC)
+        )
+    }
+    assert observations == {
+        101: 0.0,
+        201: 0.0,
+    }
+
+    rerank_payload = json.loads(
+        build_rerank_prompt(
+            [],
+            [{"id": 999, "title": "Candidate", "author": "Writer", "score": 80.0}],
+            interaction_events=synthetic_events,
+        )[1]["content"]
+    )
+    assert [b["title"] for b in rerank_payload["rated_reads_disliked"]] == ["Disliked Work"]
+    assert [b["title"] for b in rerank_payload["recent_discovery_rejected_books"]] == [
+        "Multi Edition Novel"
+    ]
+    assert rerank_payload["recent_discovery_saved_books"] == []
+

@@ -130,6 +130,12 @@ from .digest import (
     validate_digest_config,
 )
 from .decision_evidence import retract_recommendation_outcome_evidence
+from .event_reversals import (
+    active_rejected_candidate_sql,
+    event_not_undo_compensation_sql,
+    event_not_undone_feedback_sql,
+    feedback_active_sql,
+)
 from .learning import (
     EVENT_TYPES,
     HISTORICAL_READ_SOURCES,
@@ -143,6 +149,7 @@ from .learning import (
     _impression_precedes,
     _read_label,
     _read_time,
+    _run_impression,
     _validate_identifier,
 )
 from .read_dates import read_day
@@ -3464,11 +3471,7 @@ def _decision_archive_query(
     """Build the ordered active-decision query shared by the archive readers."""
     archive_terms = []
     if "rejected" in statuses:
-        archive_terms.append(
-            "(c.status='rejected' AND COALESCE((SELECT f.action FROM feedback f "
-            "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
-            "ORDER BY f.id DESC LIMIT 1),'')='reject')"
-        )
+        archive_terms.append(active_rejected_candidate_sql("c", "f"))
     if "maybe_later" in statuses:
         archive_terms.append("c.status='maybe_later'")
     clauses = ["(" + " OR ".join(archive_terms) + ")"]
@@ -3481,12 +3484,12 @@ def _decision_archive_query(
         params.extend(candidate_ids)
 
     decision_select = (
-        ",COALESCE((SELECT f.created_at FROM feedback f "
-        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
+        f",COALESCE((SELECT f.created_at FROM feedback f "
+        f"WHERE f.candidate_id=c.id AND {feedback_active_sql('f')} "
         "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
         "ORDER BY f.id DESC LIMIT 1),c.updated_at,c.created_at) active_decision_at"
-        ",COALESCE((SELECT f.id FROM feedback f "
-        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
+        f",COALESCE((SELECT f.id FROM feedback f "
+        f"WHERE f.candidate_id=c.id AND {feedback_active_sql('f')} "
         "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
         "ORDER BY f.id DESC LIMIT 1),0) active_decision_id"
     )
@@ -3618,19 +3621,11 @@ def overview_payload(
             """
         ).fetchone()["count"]
         counts["decision_candidates"] = connection.execute(
-            """
+            f"""
             SELECT COUNT(*) count
             FROM candidates c
             WHERE c.status IN ('saved', 'imported', 'maybe_later')
-               OR (
-                   c.status = 'rejected'
-                   AND EXISTS (
-                       SELECT 1 FROM feedback f
-                       WHERE f.candidate_id = c.id
-                         AND f.action = 'reject'
-                         AND f.undone_at IS NULL
-                   )
-               )
+               OR {active_rejected_candidate_sql('c', 'f')}
             """
         ).fetchone()["count"]
         prep_row = connection.execute(
@@ -4837,12 +4832,13 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
         or decision["previous_status"] == "read"
     ):
         raise HTTPException(404, "Undo is no longer available")
-    if decision["undone_at"]:
+    if str(decision["undone_at"] or "").strip():
         raise HTTPException(409, "This decision has already been undone")
     if decision["action"] not in {"save", "reject", "maybe_later", "restore"}:
         raise HTTPException(404, "Undo is no longer available")
     latest = con.execute(
-        "SELECT id FROM feedback WHERE candidate_id=? "
+        f"SELECT id FROM feedback WHERE candidate_id=? "
+        f"AND {feedback_active_sql('feedback')} "
         "ORDER BY id DESC LIMIT 1",
         (candidate_id,),
     ).fetchone()
@@ -4892,13 +4888,106 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
             event_type=compensation,
             source="ui_undo",
         )
+    undone_event = con.execute(
+        "SELECT id,run_id FROM recommendation_events WHERE event_key=?",
+        (f"feedback:{decision_id}",),
+    ).fetchone()
+    undone_run_id = (
+        str(undone_event["run_id"])
+        if undone_event and undone_event["run_id"]
+        else None
+    )
+    if undone_run_id and _run_impression(con, undone_run_id, candidate_id) is None:
+        undone_run_id = None
+
+    undo_run_id: str | None = undone_run_id
+    undo_label: float | None = None
+    undo_label_kind: str | None = None
+    undo_confidence: float | None = None
+
+    if compensation in {"save", "reject", "maybe_later"}:
+        prior_event = con.execute(
+            "SELECT e.id,e.event_key,e.run_id,e.event_type "
+            "FROM recommendation_events e "
+            "WHERE e.candidate_id=? "
+            "AND e.event_type IN ('save','reject','maybe_later','restore') "
+            f"AND {event_not_undo_compensation_sql('e')} "
+            f"AND {event_not_undone_feedback_sql('e', 'f')} "
+            "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
+            (candidate_id,),
+        ).fetchone()
+        if prior_event is not None and str(prior_event["event_type"]) == compensation:
+            prior_run_id = (
+                str(prior_event["run_id"]) if prior_event["run_id"] else None
+            )
+            if prior_run_id and _run_impression(con, prior_run_id, candidate_id) is None:
+                prior_run_id = None
+            if compensation in {"save", "reject"}:
+                archived_prior = con.execute(
+                    "SELECT run_id,confidence "
+                    "FROM recommendation_evidence_outcomes "
+                    "WHERE event_key=? AND label_kind='explicit_feedback' "
+                    "ORDER BY event_revision DESC, id DESC LIMIT 1",
+                    (str(prior_event["event_key"]),),
+                ).fetchone()
+                if (
+                    prior_run_id is None
+                    and archived_prior is not None
+                    and archived_prior["run_id"]
+                    and _run_impression(con, str(archived_prior["run_id"]), candidate_id)
+                    is not None
+                ):
+                    prior_run_id = str(archived_prior["run_id"])
+                has_live_prior_outcome = (
+                    con.execute(
+                        "SELECT 1 FROM recommendation_outcomes "
+                        "WHERE label_kind='explicit_feedback' AND event_id IN ("
+                        "    SELECT id FROM recommendation_events WHERE candidate_id=?"
+                        ") LIMIT 1",
+                        (candidate_id,),
+                    ).fetchone()
+                    is not None
+                )
+                if not has_live_prior_outcome:
+                    undo_run_id = prior_run_id
+                    undo_label = 1.0 if compensation == "save" else 0.0
+                    undo_label_kind = "explicit_feedback"
+                    if (
+                        archived_prior is not None
+                        and prior_run_id == str(archived_prior["run_id"])
+                    ):
+                        undo_confidence = float(archived_prior["confidence"])
+                    else:
+                        undo_confidence = 0.8 if prior_run_id else 0.5
+                else:
+                    undo_run_id = undone_run_id or prior_run_id
+            else:
+                undo_run_id = undone_run_id or prior_run_id
+    elif compensation == "librarr_import" and undo_run_id is None:
+        prior_import = con.execute(
+            "SELECT e.run_id FROM recommendation_events e "
+            "WHERE e.candidate_id=? AND e.event_type='librarr_import' "
+            f"AND {event_not_undo_compensation_sql('e')} "
+            "AND e.run_id IS NOT NULL "
+            "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
+            (candidate_id,),
+        ).fetchone()
+        if prior_import and prior_import["run_id"]:
+            candidate_import_run = str(prior_import["run_id"])
+            if _run_impression(con, candidate_import_run, candidate_id) is not None:
+                undo_run_id = candidate_import_run
+
     try:
         record_event_in_connection(
             con,
             event_key=f"undo-feedback:{decision_id}",
             candidate_id=candidate_id,
             event_type=compensation,
+            run_id=undo_run_id,
             source="ui_undo",
+            label=undo_label,
+            label_kind=undo_label_kind,
+            confidence=undo_confidence,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -5062,10 +5151,23 @@ def bulk_feedback(payload: BulkFeedbackIn):
 
 @app.post("/api/recommendations/bulk-undo")
 def bulk_undo_feedback(payload: BulkUndoFeedbackIn):
-    items = list(dict.fromkeys((item.id, item.decision_id) for item in payload.decisions))
+    deduped = list(dict.fromkeys((item.id, item.decision_id) for item in payload.decisions))
+    by_candidate: dict[int, list[int]] = {}
+    for candidate_id, decision_id in deduped:
+        by_candidate.setdefault(candidate_id, []).append(decision_id)
+    for candidate_decisions in by_candidate.values():
+        candidate_decisions.sort(reverse=True)
+    ordered_items: list[tuple[int, int]] = []
+    seen_candidates: set[int] = set()
+    for candidate_id, _decision_id in deduped:
+        if candidate_id in seen_candidates:
+            continue
+        seen_candidates.add(candidate_id)
+        for sorted_decision_id in by_candidate[candidate_id]:
+            ordered_items.append((candidate_id, sorted_decision_id))
     restored = []
     with transaction() as con:
-        for candidate_id, decision_id in items:
+        for candidate_id, decision_id in ordered_items:
             restored.append(_undo_feedback_in_connection(con, candidate_id, decision_id))
     return {"undone": len(restored), "items": restored}
 

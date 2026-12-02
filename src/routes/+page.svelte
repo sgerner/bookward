@@ -74,6 +74,8 @@
     createPendingActionSubmit,
     createSourceEditSubmit,
     createUndoDecisionSubmit,
+    isTerminalUndoErrorStatus,
+    parseUndoFormIds,
     type OptimisticChange,
   } from "#lib/reader-form-actions.js";
   import { tokenForView } from "#lib/api-token-ui.js";
@@ -461,11 +463,14 @@
   let transientNotice = $state<TransientNotice | null>(null);
   let undoBanners = $state<UndoBanner[]>([]);
   let undoBanner = $state<UndoBanner | null>(null);
-  const notifications = createNotificationChannels((snapshot) => {
-    transientNotice = snapshot.transientNotice;
-    undoBanners = snapshot.undoBanners;
-    undoBanner = snapshot.announcedUndo;
-  });
+  const notifications = createNotificationChannels(
+    (snapshot) => {
+      transientNotice = snapshot.transientNotice;
+      undoBanners = snapshot.undoBanners;
+      undoBanner = snapshot.announcedUndo;
+    },
+    { profileId: untrack(() => data.user?.profile_id) },
+  );
   let defaultSourceEnabledOverride = $state<boolean | null>(null);
   let sourceEnabledOverrides = $state<Record<number, boolean>>({});
   let openSourceEditIds = $state(new Set<number>());
@@ -1319,6 +1324,7 @@
   }
 
   $effect(() => {
+    notifications.setProfile(data.user?.profile_id);
     notifications.applyForm(form as FormState);
   });
 
@@ -2032,15 +2038,15 @@
       startOptimistic: optimisticUndoDecision,
       clearUndoKey: (undoKey) => notifications.clearUndoKey(undoKey),
       announceError: announceActionError,
-      onBeforeOptimistic: ({ formData }) => {
-        const restoredIds = [
-          ...new Set(
-            formData
-              .getAll("id")
-              .map((value) => Number(value))
-              .filter((id) => Number.isInteger(id)),
-          ),
-        ];
+      onFailure: ({ status, formData }) => {
+        if (isTerminalUndoErrorStatus(status)) {
+          for (const id of parseUndoFormIds(formData)) {
+            undoBookSnapshots.delete(id);
+          }
+          notifications.clearUndoKey(key);
+        }
+      },
+      onBeforeOptimistic: ({ ids: restoredIds }) => {
         const preUndoSnapshot =
           restoredIds
             .map((id) => captureCardFocusSnapshot(undefined, id))
@@ -2065,11 +2071,6 @@
       },
       onSuccess: (responseData) => {
         applyActionDelta(responseData?.delta);
-      },
-      onFailure: ({ status }) => {
-        if (status === 404 || status === 409) {
-          notifications.clearUndoKey(key);
-        }
       },
       onFinally: async ({ failed, submitter, state }) => {
         await tick();
@@ -2549,17 +2550,9 @@
     }
   }
 
-  function optimisticImport(formData: FormData): OptimisticChange | undefined {
+  function optimisticImport(formData: FormData) {
     const id = Number(formData.get("id"));
-    if (!Number.isInteger(id)) return undefined;
-    const change = optimisticBookStatus(id, "imported");
-    return {
-      commit: () => {
-        change?.commit?.();
-        notifications.clearUndoForBook(id);
-      },
-      rollback: () => change?.rollback?.(),
-    };
+    return Number.isInteger(id) ? optimisticBookStatus(id, "imported") : undefined;
   }
 
   function optimisticShortlistBulk(formData: FormData) {
@@ -3302,11 +3295,13 @@
 
   $effect(() => {
     const nextProfileId = data.user?.profile_id;
+    notifications.setProfile(nextProfileId);
     if (previousProfileId === nextProfileId) return;
     previousProfileId = nextProfileId;
     workspaceCatalogQuality = data.catalogQuality ?? EMPTY_CATALOG_QUALITY;
     catalogQualityPoller.reset();
     localScanningQueued = false;
+    bookStatusOverrides = {};
     resetClientPagination();
     resetReadingHistory();
   });
@@ -3723,13 +3718,7 @@
       if (candidateId !== undefined && candidateStatus) {
         commitBookStatusDeltas([{ id: candidateId, status: candidateStatus }]);
       }
-      if (candidateId !== undefined) {
-        notifications.clearUndoForBook(candidateId);
-      }
-      if (librarrSearchBook) {
-        recordBookEvent(librarrSearchBook.id, "librarr_import", { result_index: index });
-        notifications.clearUndoForBook(librarrSearchBook.id);
-      }
+      if (librarrSearchBook) recordBookEvent(librarrSearchBook.id, "librarr_import", { result_index: index });
       librarrSearchMessage = `${resultTitle(result)} added to Librarr.`;
       if (closeAfter) {
         announceActionSuccess(`${resultTitle(result)} added to Librarr.`);
@@ -3859,7 +3848,7 @@
                   : {}),
               });
               const snapshot = { ...targetBook };
-              const change = optimisticBookStatus(id, "saved", true);
+              const change = optimisticBookStatus(id, "saved");
               try {
                 const response = await fetch("?/decide", {
                   method: "POST",
@@ -4096,7 +4085,7 @@
                       class="mt-3"
                       use:enhance={submitUndoDecision(banner.key)}
                     >
-                      <ProfileField profileId={data.user?.profile_id} />
+                      <ProfileField profileId={banner.profileId ?? data.user?.profile_id} />
                       {#each banner.decisions as item (`${item.id}-${item.decision_id}`)}
                         <input type="hidden" name="id" value={item.id} />
                         <input type="hidden" name="decision_id" value={item.decision_id} />

@@ -308,4 +308,113 @@ describe('split notification channels', () => {
 
 		channels.destroy();
 	});
+
+	it('tracks consecutive actions on one book while preserving unrelated Undo banners', () => {
+		const channels = createNotificationChannels(undefined, { profileId: 'owner' });
+
+		channels.applyForm({
+			message: 'Saved to your shortlist.',
+			id: 50,
+			undo_id: 301,
+			undo_label: 'shortlisting Book 50'
+		});
+		channels.applyForm({
+			message: 'Saved to your shortlist.',
+			id: 51,
+			undo_id: 302,
+			undo_label: 'shortlisting Book 51'
+		});
+		// Consecutive transitions on Book 51: saved -> maybe_later -> rejected -> recommended
+		channels.applyForm({
+			message: 'Saved for maybe later.',
+			id: 51,
+			undo_id: 303,
+			undo_label: 'setting Book 51 aside'
+		});
+		expect(channels.getState().undoBanners.map((b) => b.key)).toEqual(['undo-303', 'undo-301']);
+		expect(channels.getState().announcedUndo?.key).toBe('undo-303');
+
+		channels.applyForm({
+			message: 'Passed on this recommendation.',
+			id: 51,
+			undo_id: 304,
+			undo_label: 'passing on Book 51'
+		});
+		expect(channels.getState().undoBanners.map((b) => b.key)).toEqual(['undo-304', 'undo-301']);
+		expect(channels.getState().announcedUndo?.key).toBe('undo-304');
+
+		channels.applyForm({
+			message: 'Returned to Discover.',
+			id: 51,
+			undo_id: 305,
+			undo_label: 'restoring Book 51'
+		});
+		expect(channels.getState().undoBanners).toEqual([
+			expect.objectContaining({
+				key: 'undo-305',
+				profileId: 'owner',
+				decisions: [{ id: 51, decision_id: 305 }]
+			}),
+			expect.objectContaining({
+				key: 'undo-301',
+				profileId: 'owner',
+				decisions: [{ id: 50, decision_id: 301 }]
+			})
+		]);
+
+		channels.destroy();
+	});
+
+	it('isolates Undo banners and transient notices per profile when switching profiles', () => {
+		const channels = createNotificationChannels(undefined, { profileId: 'owner' });
+
+		const ownerUndoPayload = {
+			message: 'Saved to your shortlist.',
+			id: 77,
+			undo_id: 401,
+			undo_label: 'shortlisting this book',
+			profileId: 'owner'
+		};
+		channels.applyForm(ownerUndoPayload);
+		channels.applyForm({ message: 'Settings saved.', profileId: 'owner' });
+
+		expect(channels.getState().undoBanners).toHaveLength(1);
+		expect(channels.getState().undoBanners[0]?.profileId).toBe('owner');
+		expect(channels.getState().announcedUndo?.key).toBe('undo-401');
+		expect(channels.getState().transientNotice?.message).toBe('Settings saved.');
+
+		// Switching active profile immediately clears Undo banners, announcements, and notices.
+		channels.setProfile('alice');
+		expect(channels.getState().undoBanners).toEqual([]);
+		expect(channels.getState().undoBanner).toBeNull();
+		expect(channels.getState().announcedUndo).toBeNull();
+		expect(channels.getState().transientNotice).toBeNull();
+
+		// Stale payloads tagged for 'owner' (or same-reference form re-runs) are ignored under 'alice'.
+		channels.applyForm(ownerUndoPayload);
+		channels.applyForm({
+			message: 'Passed on this recommendation.',
+			id: 78,
+			undo_id: 402,
+			profileId: 'owner'
+		});
+		expect(channels.getState().undoBanners).toEqual([]);
+
+		// Payloads for 'alice' apply cleanly and record 'alice' as their profileId.
+		channels.applyForm({
+			message: 'Saved to your shortlist.',
+			id: 77,
+			undo_id: 1,
+			profileId: 'alice'
+		});
+		expect(channels.getState().undoBanners).toEqual([
+			expect.objectContaining({
+				key: 'undo-1',
+				profileId: 'alice',
+				decisions: [{ id: 77, decision_id: 1 }]
+			})
+		]);
+
+		channels.destroy();
+	});
 });

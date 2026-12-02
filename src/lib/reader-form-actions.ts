@@ -7,6 +7,39 @@ export type OptimisticChange = {
 	rollback?: () => void;
 };
 
+export function isTerminalUndoErrorStatus(status: number | undefined): boolean {
+	return status === 404 || status === 409;
+}
+
+export function parseUndoFormIds(formData: FormData): number[] {
+	const ids = new Set<number>();
+	for (const value of formData.getAll('id')) {
+		const id = Number(value);
+		if (Number.isInteger(id) && id > 0) {
+			ids.add(id);
+		}
+	}
+	const rawDecisions = formData.get('decisions');
+	if (typeof rawDecisions === 'string' && rawDecisions.trim()) {
+		try {
+			const parsed: unknown = JSON.parse(rawDecisions);
+			if (Array.isArray(parsed)) {
+				for (const entry of parsed) {
+					if (entry && typeof entry === 'object' && 'id' in entry) {
+						const id = Number((entry as { id: unknown }).id);
+						if (Number.isInteger(id) && id > 0) {
+							ids.add(id);
+						}
+					}
+				}
+			}
+		} catch {
+			// Fall back to explicit id fields when JSON is malformed.
+		}
+	}
+	return [...ids];
+}
+
 const FULL_RELOAD_PENDING_KEYS = new Set([
 	'sync',
 	'csv-import',
@@ -153,6 +186,7 @@ export function createUndoDecisionSubmit<
 	onBeforeOptimistic?: (params: {
 		formData: FormData;
 		submitter: HTMLElement | null;
+		ids: number[];
 	}) => TState;
 	onAfterOptimistic?: (state: TState) => void;
 	onFinally?: (params: {
@@ -163,9 +197,11 @@ export function createUndoDecisionSubmit<
 }): SubmitFunction {
 	return ({ formData, submitter }) => {
 		const resolvedSubmitter = submitter ?? null;
+		const ids = parseUndoFormIds(formData);
 		const state = options.onBeforeOptimistic?.({
 			formData,
-			submitter: resolvedSubmitter
+			submitter: resolvedSubmitter,
+			ids
 		}) as TState;
 		options.setPending(options.key, true);
 		let change: OptimisticChange | void;
@@ -200,11 +236,9 @@ export function createUndoDecisionSubmit<
 						formData
 					});
 				}
-				if (succeeded) {
-					options.clearUndoKey(options.key);
-				}
 				await update({ reset: false, navigate: false, invalidateAll: false });
 				if (succeeded) {
+					options.clearUndoKey(options.key);
 					const payload =
 						result.type === 'success' ? (result.data as TData | undefined) : undefined;
 					options.onSuccess?.(payload, formData);

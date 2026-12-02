@@ -20,6 +20,7 @@ export type UndoBanner = {
 	undo_id?: number;
 	message: string;
 	undo_label?: string;
+	profileId?: string;
 };
 
 export type NotificationSnapshot = {
@@ -36,7 +37,13 @@ export type NotificationFormPayload = {
 	undo_id?: number;
 	undo_decisions?: UndoDecisionItem[];
 	undo_label?: string;
+	profileId?: string;
 } | null | undefined;
+
+function normalizeProfileId(profileId: string | null | undefined): string | undefined {
+	const trimmed = profileId?.trim();
+	return trimmed ? trimmed : undefined;
+}
 
 function narrowBannerExcludingBooks(
 	banner: UndoBanner,
@@ -79,6 +86,7 @@ export function createNotificationChannels(
 		dismissMs?: number;
 		errorDismissMs?: number;
 		maxUndoBanners?: number;
+		profileId?: string | null;
 	}
 ) {
 	const dismissMs = options?.dismissMs ?? TRANSIENT_NOTICE_DISMISS_MS;
@@ -88,6 +96,7 @@ export function createNotificationChannels(
 	let transientNotice: TransientNotice | null = null;
 	let undoBanners: UndoBanner[] = [];
 	let announcedUndo: UndoBanner | null = null;
+	let activeProfileId: string | undefined = normalizeProfileId(options?.profileId);
 	let nextId = 0;
 	let timer: ReturnType<typeof setTimeout> | null = null;
 	let currentDelay = dismissMs;
@@ -159,9 +168,42 @@ export function createNotificationChannels(
 
 	return {
 		getState: snapshot,
+		setProfile(profileId: string | null | undefined) {
+			const nextProfileId = normalizeProfileId(profileId);
+			if (nextProfileId === activeProfileId) return;
+			const switchedFromBoundProfile = activeProfileId !== undefined;
+			activeProfileId = nextProfileId;
+			if (switchedFromBoundProfile) {
+				const hadState =
+					transientNotice !== null || undoBanners.length > 0 || announcedUndo !== null;
+				clearTimer();
+				resetPauseFlags();
+				transientNotice = null;
+				undoBanners = [];
+				announcedUndo = null;
+				if (hadState) emit();
+				return;
+			}
+			if (nextProfileId !== undefined) {
+				const filtered = undoBanners.filter(
+					(banner) => !banner.profileId || banner.profileId === nextProfileId
+				);
+				if (filtered.length !== undoBanners.length) {
+					undoBanners = filtered;
+					if (announcedUndo?.profileId && announcedUndo.profileId !== nextProfileId) {
+						announcedUndo = null;
+					}
+					emit();
+				}
+			}
+		},
 		applyForm(form: NotificationFormPayload) {
 			if (form === lastForm) return;
 			lastForm = form;
+			const formProfileId = normalizeProfileId(form?.profileId);
+			if (formProfileId && activeProfileId && formProfileId !== activeProfileId) {
+				return;
+			}
 			if (!form?.message || !form.message.trim()) return;
 			if (!form.error) {
 				const decisions: UndoDecisionItem[] = form.undo_decisions?.length
@@ -171,13 +213,15 @@ export function createNotificationChannels(
 						: [];
 				if (decisions.length) {
 					const single = decisions.length === 1 ? decisions[0] : undefined;
+					const resolvedProfileId = formProfileId ?? activeProfileId;
 					const nextBanner: UndoBanner = {
 						key: `undo-${decisions.map((item) => item.decision_id).join('-')}`,
 						decisions,
 						id: single?.id ?? form.id,
 						undo_id: single?.decision_id ?? form.undo_id,
 						message: form.message.trim(),
-						undo_label: form.undo_label
+						undo_label: form.undo_label,
+						...(resolvedProfileId ? { profileId: resolvedProfileId } : {})
 					};
 					const touchedBookIds = new Set(decisions.map((item) => item.id));
 					const pruned = undoBanners

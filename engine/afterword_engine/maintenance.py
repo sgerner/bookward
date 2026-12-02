@@ -409,9 +409,11 @@ def prune_stale_and_dismissed_embeddings(
                 ).rowcount
             )
 
+    from .event_reversals import event_active_embedding_signal_sql, feedback_active_sql
+
     removed_dismissed = runner.drain(
         lambda con, limit: con.execute(
-            """
+            f"""
             DELETE FROM embeddings
             WHERE rowid IN (
                 SELECT rowid
@@ -431,24 +433,12 @@ def prune_stale_and_dismissed_embeddings(
                           SELECT e.candidate_id, e.occurred_at
                           FROM recommendation_events e
                           WHERE e.event_type IN ('save', 'reject', 'maybe_later', 'restore', 'read', 'librarr_import')
-                            AND NOT (
-                                COALESCE(e.event_key, '') LIKE 'undo-feedback:%'
-                                AND e.event_type = 'restore'
-                            )
-                            AND NOT (
-                                COALESCE(e.event_key, '') LIKE 'feedback:%'
-                                AND EXISTS (
-                                    SELECT 1 FROM feedback uf
-                                    WHERE uf.id = CAST(substr(e.event_key, 10) AS INTEGER)
-                                      AND uf.undone_at IS NOT NULL
-                                      AND e.event_key = 'feedback:' || uf.id
-                                )
-                            )
+                            AND {event_active_embedding_signal_sql('e', 'uf', 'en', 'ufn')}
                           UNION ALL
                           SELECT f.candidate_id, f.created_at AS occurred_at
                           FROM feedback f
                           WHERE f.action IN ('save', 'reject', 'maybe_later', 'restore')
-                            AND f.undone_at IS NULL
+                            AND {feedback_active_sql('f')}
                             AND NOT EXISTS (
                                 SELECT 1 FROM recommendation_events e
                                 WHERE e.event_key = 'feedback:' || f.id
