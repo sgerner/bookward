@@ -528,5 +528,52 @@ describe('private engine client', () => {
 			}
 		);
 		expect(fetchMock).toHaveBeenCalledTimes(1);
+
+		// Upstream 5xx outages without post-auth markers record 'unavailable', whereas #437 restore_fence and private-scoped 5xx errors record 'authenticated'.
+		fetchMock.mockReset();
+		fetchMock
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ detail: 'Bad Gateway' }), {
+					status: 502,
+					headers: { 'content-type': 'application/json' }
+				})
+			)
+			.mockResolvedValueOnce(
+				new Response(
+					JSON.stringify({
+						detail:
+							'Profile database is unavailable because an interrupted restore has not been recovered. Restore a valid backup or ask an administrator to clear the restore journal.',
+						code: 'restore_fence'
+					}),
+					{
+						status: 503,
+						headers: {
+							'content-type': 'application/json',
+							'cache-control': 'private, no-store'
+						}
+					}
+				)
+			);
+
+		const outageTracker: EngineVerificationTracker = { outcome: 'not_called' };
+		await withRequestContext(
+			{ sessionToken: 'session-1', verification: outageTracker },
+			async () => {
+				await expect(engine('/api/telemetry/events')).rejects.toMatchObject({ status: 502 });
+			}
+		);
+		expect(outageTracker.outcome).toBe('unavailable');
+
+		const fenceTracker: EngineVerificationTracker = { outcome: 'not_called' };
+		await withRequestContext(
+			{ sessionToken: 'session-1', verification: fenceTracker },
+			async () => {
+				await expect(engine('/api/overview')).rejects.toMatchObject({
+					status: 503,
+					code: 'restore_fence'
+				});
+			}
+		);
+		expect(fenceTracker.outcome).toBe('authenticated');
 	});
 });

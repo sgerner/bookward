@@ -5,8 +5,7 @@ stores only login identity and the opaque mapping that selects that file.
 """
 
 from collections import OrderedDict, defaultdict
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import hashlib
 import hmac
 import ipaddress
@@ -50,8 +49,6 @@ LOGIN_ATTEMPT_RETENTION = timedelta(days=1)
 LOCKOUT_NOTICE_PREFIX = "lockout_notice:"
 AUTH_BUSY_TIMEOUT_MS = 5000
 TOKEN_CACHE_MAX_ENTRIES = 1024
-SESSION_CACHE_MAX_ENTRIES = 1024
-_SESSION_CACHE_SALT = b"bookward-session-v1\0"
 TOKEN_DERIVATION_CONCURRENCY = max(1, min(2, (os.cpu_count() or 2) // 2))
 TOKEN_DERIVATION_WAIT_SECONDS = 5.0
 PASSWORD_HASHER = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=2)
@@ -191,60 +188,11 @@ def _vacuum_auth_registry() -> None:
 class _AuthConnection(sqlite3.Connection):
     """Close identity-registry connections deterministically on context exit."""
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._last_committed_changes = 0
-        self._preserve_session_cache = False
-        self._closed = False
-
-    def commit(self):
-        before = self._last_committed_changes
-        super().commit()
-        after = self.total_changes
-        self._last_committed_changes = after
-        if after != before and not self._preserve_session_cache:
-            invalidate_auth_caches(clear_sessions=True)
-
-    def rollback(self):
-        super().rollback()
-        self._last_committed_changes = self.total_changes
-
-    def close(self):
-        if not self._closed:
-            try:
-                after = self.total_changes
-                in_tx = self.in_transaction
-            except sqlite3.ProgrammingError:
-                after = self._last_committed_changes
-                in_tx = False
-            if (
-                not in_tx
-                and after != self._last_committed_changes
-                and not self._preserve_session_cache
-            ):
-                self._last_committed_changes = after
-                invalidate_auth_caches(clear_sessions=True)
-            self._closed = True
-        super().close()
-
     def __exit__(self, exc_type, exc_value, traceback):
-        before = self._last_committed_changes
         try:
-            result = super().__exit__(exc_type, exc_value, traceback)
-            after = self.total_changes
-            self._last_committed_changes = after
-            if exc_type is None and after != before and not self._preserve_session_cache:
-                invalidate_auth_caches(clear_sessions=True)
-            return result
+            return super().__exit__(exc_type, exc_value, traceback)
         finally:
             self.close()
-
-
-def _mark_preserve_session_cache(con: object) -> None:
-    try:
-        setattr(con, "_preserve_session_cache", True)
-    except Exception:
-        pass
 
 
 def auth_connect(*, timeout: float = 10):
@@ -307,39 +255,10 @@ class _CachedTokenDigest:
     account_id: str | None
 
 
-@dataclass(frozen=True)
-class _CachedSession:
-    account_id: str
-    profile_id: str
-    username: str
-    has_local_username: bool
-    display_name: str
-    role: str
-    status: str
-    auth_version: int
-    must_change_password: bool
-    session_id: str
-    session_created_at: str
-    session_token_hash: str
-    enrollment_verified_at: str | None
-    last_seen_at: str
-    idle_expires_at: str
-    absolute_expires_at: str
-
-
-@dataclass
-class _InflightSessionSlot:
-    lock: threading.Lock = field(default_factory=threading.Lock)
-    waiters: int = 0
-
-
 _AUTH_CACHE_LOCK = threading.Lock()
 _CACHE_REGISTRY_IDENTITY: tuple[str, int, int] | None = None
 _CHMOD_WARNED_IDENTITIES: set[tuple[str, int, int]] = set()
 _VERIFIED_TOKEN_DIGESTS: OrderedDict[str, _CachedTokenDigest] = OrderedDict()
-_VERIFIED_SESSIONS: OrderedDict[str, _CachedSession] = OrderedDict()
-_SESSION_CACHE_EPOCH = 0
-_INFLIGHT_SESSION_LOCKS: dict[str, _InflightSessionSlot] = {}
 
 
 def _registry_file_identity(path: Path | None = None) -> tuple[str, int, int] | None:
@@ -357,12 +276,10 @@ def registry_file_identity(path: Path | None = None) -> tuple[str, int, int] | N
 
 
 def _sync_cache_registry_identity_unlocked() -> None:
-    global _CACHE_REGISTRY_IDENTITY, _SESSION_CACHE_EPOCH
+    global _CACHE_REGISTRY_IDENTITY
     identity = _registry_file_identity()
     if identity != _CACHE_REGISTRY_IDENTITY:
         _VERIFIED_TOKEN_DIGESTS.clear()
-        _VERIFIED_SESSIONS.clear()
-        _SESSION_CACHE_EPOCH += 1
         _CACHE_REGISTRY_IDENTITY = identity
 
 
@@ -379,101 +296,6 @@ def _token_cache_key(token: str) -> str:
     mac = HMAC(auth_registry_key(), hashes.SHA256())
     mac.update(token.encode("utf-8"))
     return mac.finalize().hex()
-
-
-def _session_cache_key(raw: str) -> str:
-    mac = HMAC(auth_registry_key(), hashes.SHA256())
-    mac.update(_SESSION_CACHE_SALT)
-    mac.update(raw.encode("utf-8"))
-    return mac.finalize().hex()
-
-
-@contextmanager
-def _session_singleflight(cache_key: str):
-    with _AUTH_CACHE_LOCK:
-        slot = _INFLIGHT_SESSION_LOCKS.get(cache_key)
-        if slot is None:
-            slot = _InflightSessionSlot()
-            _INFLIGHT_SESSION_LOCKS[cache_key] = slot
-        slot.waiters += 1
-    slot.lock.acquire()
-    try:
-        yield
-    finally:
-        slot.lock.release()
-        with _AUTH_CACHE_LOCK:
-            slot.waiters -= 1
-            if slot.waiters <= 0 and _INFLIGHT_SESSION_LOCKS.get(cache_key) is slot:
-                _INFLIGHT_SESSION_LOCKS.pop(cache_key, None)
-
-
-def _current_session_cache_epoch() -> int:
-    with _AUTH_CACHE_LOCK:
-        _sync_cache_registry_identity_unlocked()
-        return _SESSION_CACHE_EPOCH
-
-
-def _session_account_from_cache(entry: _CachedSession, now: datetime) -> dict:
-    return {
-        "id": entry.account_id,
-        "profile_id": entry.profile_id,
-        "username": entry.username,
-        "has_local_username": entry.has_local_username,
-        "display_name": entry.display_name,
-        "role": entry.role,
-        "status": entry.status,
-        "auth_version": entry.auth_version,
-        "must_change_password": entry.must_change_password,
-        "session_id": entry.session_id,
-        "session_created_at": entry.session_created_at,
-        "session_token_hash": entry.session_token_hash,
-        "enrollment_verified_at": entry.enrollment_verified_at,
-        "enrollment_verified": is_enrollment_verified(entry.enrollment_verified_at, now=now),
-    }
-
-
-def _session_entry_within_renewal_window(entry: _CachedSession, now: datetime) -> bool:
-    if not entry.session_id:
-        return False
-    if now.isoformat() >= min(entry.idle_expires_at, entry.absolute_expires_at):
-        return False
-    if not _session_timestamp_active(entry.idle_expires_at, now):
-        return False
-    if not _session_timestamp_active(entry.absolute_expires_at, now):
-        return False
-    try:
-        last_seen = datetime.fromisoformat(entry.last_seen_at)
-    except ValueError:
-        return False
-    if last_seen.tzinfo is None:
-        last_seen = last_seen.replace(tzinfo=UTC)
-    return now - last_seen < SESSION_RENEWAL_INTERVAL
-
-
-def _get_cached_session(cache_key: str, now: datetime) -> dict | None:
-    with _AUTH_CACHE_LOCK:
-        _sync_cache_registry_identity_unlocked()
-        entry = _VERIFIED_SESSIONS.get(cache_key)
-        if entry is None:
-            return None
-        if not _session_entry_within_renewal_window(entry, now):
-            _VERIFIED_SESSIONS.pop(cache_key, None)
-            return None
-        _VERIFIED_SESSIONS.move_to_end(cache_key)
-        return _session_account_from_cache(entry, now)
-
-
-def _store_cached_session(
-    cache_key: str, entry: _CachedSession, *, expected_epoch: int
-) -> None:
-    with _AUTH_CACHE_LOCK:
-        _sync_cache_registry_identity_unlocked()
-        if _SESSION_CACHE_EPOCH != expected_epoch:
-            return
-        _VERIFIED_SESSIONS[cache_key] = entry
-        _VERIFIED_SESSIONS.move_to_end(cache_key)
-        while len(_VERIFIED_SESSIONS) > SESSION_CACHE_MAX_ENTRIES:
-            _VERIFIED_SESSIONS.popitem(last=False)
 
 
 def has_cached_api_token(token: str | None) -> bool:
@@ -510,33 +332,16 @@ def invalidate_auth_caches(
     profile_id: str | None = None,
     token_id: int | None = None,
     cache_key: str | None = None,
-    session_cache_key: str | None = None,
-    raw_session: str | None = None,
-    session_token_hash: str | None = None,
-    session_id: str | None = None,
-    exclude_session_token_hash: str | None = None,
-    clear_sessions: bool = False,
     clear_all: bool = False,
 ) -> None:
-    """Immediately drop cached sessions and API token digests matching the invalidated scope."""
-    global _CACHE_REGISTRY_IDENTITY, _SESSION_CACHE_EPOCH
-    resolved_session_key = session_cache_key
-    if resolved_session_key is None and raw_session and len(raw_session) <= 256:
-        try:
-            resolved_session_key = _session_cache_key(raw_session)
-        except Exception:
-            resolved_session_key = None
+    """Immediately drop cached API token digests matching the invalidated scope."""
+    global _CACHE_REGISTRY_IDENTITY
     with _AUTH_CACHE_LOCK:
         if clear_all:
             _VERIFIED_TOKEN_DIGESTS.clear()
-            _VERIFIED_SESSIONS.clear()
             _CHMOD_WARNED_IDENTITIES.clear()
-            _SESSION_CACHE_EPOCH += 1
             _CACHE_REGISTRY_IDENTITY = _registry_file_identity()
             return
-        if clear_sessions:
-            _VERIFIED_SESSIONS.clear()
-            _SESSION_CACHE_EPOCH += 1
         if cache_key is not None:
             _VERIFIED_TOKEN_DIGESTS.pop(cache_key, None)
         if token_id is not None or profile_id is not None or account_id is not None:
@@ -549,37 +354,6 @@ def invalidate_auth_caches(
             ]
             for key in stale_keys:
                 _VERIFIED_TOKEN_DIGESTS.pop(key, None)
-        if resolved_session_key is not None:
-            _VERIFIED_SESSIONS.pop(resolved_session_key, None)
-            _SESSION_CACHE_EPOCH += 1
-        if (
-            account_id is not None
-            or profile_id is not None
-            or session_token_hash is not None
-            or session_id is not None
-        ):
-            _SESSION_CACHE_EPOCH += 1
-            stale_session_keys = [
-                key
-                for key, item in _VERIFIED_SESSIONS.items()
-                if (
-                    (account_id is not None and item.account_id == account_id)
-                    or (profile_id is not None and item.profile_id == profile_id)
-                    or (
-                        session_token_hash is not None
-                        and hmac.compare_digest(item.session_token_hash, session_token_hash)
-                    )
-                    or (session_id is not None and item.session_id == session_id)
-                )
-                and not (
-                    exclude_session_token_hash is not None
-                    and hmac.compare_digest(
-                        item.session_token_hash, exclude_session_token_hash
-                    )
-                )
-            ]
-            for key in stale_session_keys:
-                _VERIFIED_SESSIONS.pop(key, None)
 
 
 def utc_now() -> datetime:
@@ -879,7 +653,6 @@ def create_first_admin(username: str, password: str):
             raise PermissionError("Initial account setup has already completed.")
     clean, password_hash = validate_credentials(username, password)
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         con.execute("BEGIN IMMEDIATE")
         if con.execute("SELECT 1 FROM accounts LIMIT 1").fetchone():
             con.rollback()
@@ -902,7 +675,6 @@ def create_account(username: str, password: str, display_name: str = "", role: s
     profile_id = uuid.uuid4().hex
     display = (display_name.strip() or clean)[:160]
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         con.execute("BEGIN IMMEDIATE")
         con.execute(
             "INSERT INTO profiles(id,display_name) VALUES(?,?)", (profile_id, display)
@@ -965,7 +737,6 @@ def _set_account_password(
     password_hash = PASSWORD_HASHER.hash(password)
     must_change_flag = int(must_change_password)
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         con.execute("BEGIN IMMEDIATE")
         try:
             current, claimed_username = _resolve_password_target(
@@ -1267,7 +1038,6 @@ def accounts_list():
 
 def unlock_account(account_id: str, *, admin_id: str = "cli") -> dict:
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         con.execute("BEGIN IMMEDIATE")
         target = con.execute(
             "SELECT id,username,normalized_username,has_local_username,display_name FROM accounts WHERE id=?",
@@ -1301,7 +1071,6 @@ def unlock_username(
         raise ValueError("Enter a valid username.")
     normalized = normalize_username(clean)
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         con.execute("BEGIN IMMEDIATE")
         target = con.execute(
             "SELECT id,username,normalized_username FROM accounts WHERE normalized_username=? OR id=?",
@@ -1343,7 +1112,6 @@ def unlock_username(
 
 def unlock_all_accounts(*, admin_id: str = "cli") -> dict:
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         con.execute("BEGIN IMMEDIATE")
         cleared = con.execute("DELETE FROM login_attempts WHERE succeeded=0").rowcount
         _clear_all_lockout_notices(con)
@@ -1414,7 +1182,6 @@ def authenticate_local(
     now = iso(now_dt)
     cutoff = iso(now_dt - LOGIN_LOCKOUT_WINDOW)
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         con.execute("BEGIN IMMEDIATE")
         con.execute(
             "DELETE FROM login_attempts WHERE attempted_at<?",
@@ -1462,7 +1229,6 @@ def authenticate_local(
     log_bucket_index: int | None = None
     retry_after = 0
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         con.execute("BEGIN IMMEDIATE")
         rows_by_bucket, locked_info = _inspect_rate_limit_buckets(
             con, normalized, buckets, cutoff, now_dt, now
@@ -1505,8 +1271,6 @@ def authenticate_local(
                     (_lockout_notice_key(normalized, bucket_key),),
                 )
             con.commit()
-            if rehashed is not None:
-                invalidate_auth_caches(account_id=str(current_found["id"]))
             return _account(current_found)
 
         for idx, bucket_key in enumerate(buckets):
@@ -1557,7 +1321,6 @@ def create_session(
     )
     now = utc_now()
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         found = con.execute(
             "SELECT a.* FROM accounts a JOIN profiles p ON p.id=a.profile_id "
             "WHERE a.id=? AND a.status='active' AND p.status='active'",
@@ -1590,10 +1353,6 @@ def create_session(
 def resolve_session(raw: str | None):
     if not raw or len(raw) > 256:
         return None
-    cache_key = _session_cache_key(raw)
-    cached = _get_cached_session(cache_key, utc_now())
-    if cached is not None:
-        return cached
     digest = hashlib.sha256(raw.encode()).hexdigest()
     query = (
         "SELECT a.*,s.token_hash,s.session_id,s.created_at session_created_at,s.last_seen_at,s.idle_expires_at,"
@@ -1602,73 +1361,34 @@ def resolve_session(raw: str | None):
         "JOIN profiles p ON p.id=a.profile_id "
         "WHERE s.token_hash=? AND s.revoked_at IS NULL AND a.status='active' AND p.status='active'"
     )
-    with _session_singleflight(cache_key):
-        cached = _get_cached_session(cache_key, utc_now())
-        if cached is not None:
-            return cached
-        expected_epoch = _current_session_cache_epoch()
-        with auth_connect() as con:
-            _mark_preserve_session_cache(con)
-            while True:
-                found = con.execute(query, (digest,)).fetchone()
-                if not found or found["auth_version"] != found["session_auth_version"]:
-                    invalidate_auth_caches(session_cache_key=cache_key)
-                    return None
-                now = utc_now()
-                if now.isoformat() >= min(found["idle_expires_at"], found["absolute_expires_at"]):
-                    invalidate_auth_caches(session_cache_key=cache_key)
-                    return None
-                session_id = found["session_id"]
-                if session_id and now - datetime.fromisoformat(found["last_seen_at"]) < SESSION_RENEWAL_INTERVAL:
-                    last_seen_iso = str(found["last_seen_at"])
-                    idle_expires_iso = str(found["idle_expires_at"])
-                    break
-                if not con.in_transaction:
-                    con.execute("BEGIN IMMEDIATE")
-                    # Recheck after waiting for another writer to finish.
-                    continue
-                session_id = session_id or uuid.uuid4().hex
-                absolute_expiry = datetime.fromisoformat(found["absolute_expires_at"])
-                last_seen_iso = iso(now)
-                idle_expires_iso = iso(
-                    min(now + timedelta(hours=SESSION_IDLE_HOURS), absolute_expiry)
-                )
-                con.execute(
-                    "UPDATE auth_sessions SET session_id=?,last_seen_at=?,idle_expires_at=? WHERE token_hash=?",
-                    (session_id, last_seen_iso, idle_expires_iso, digest),
-                )
+    with auth_connect() as con:
+        while True:
+            found = con.execute(query, (digest,)).fetchone()
+            if not found or found["auth_version"] != found["session_auth_version"]:
+                return None
+            now = utc_now()
+            if now.isoformat() >= min(found["idle_expires_at"], found["absolute_expires_at"]):
+                return None
+            session_id = found["session_id"]
+            if session_id and now - datetime.fromisoformat(found["last_seen_at"]) < SESSION_RENEWAL_INTERVAL:
                 break
-            account = _account(found)
-            account["session_id"] = session_id
-            account["session_created_at"] = found["session_created_at"]
-            account["session_token_hash"] = found["token_hash"]
-            account["enrollment_verified_at"] = found["enrollment_verified_at"]
-            account["enrollment_verified"] = is_enrollment_verified(
-                found["enrollment_verified_at"], now=now
+            if not con.in_transaction:
+                con.execute("BEGIN IMMEDIATE")
+                # Recheck after waiting for another writer to finish.
+                continue
+            session_id = session_id or uuid.uuid4().hex
+            absolute_expiry = datetime.fromisoformat(found["absolute_expires_at"])
+            con.execute(
+                "UPDATE auth_sessions SET session_id=?,last_seen_at=?,idle_expires_at=? WHERE token_hash=?",
+                (session_id, iso(now), iso(min(now + timedelta(hours=SESSION_IDLE_HOURS), absolute_expiry)), digest),
             )
-            entry = _CachedSession(
-                account_id=str(account["id"]),
-                profile_id=str(account["profile_id"]),
-                username=str(account["username"]),
-                has_local_username=bool(account["has_local_username"]),
-                display_name=str(account["display_name"]),
-                role=str(account["role"]),
-                status=str(account["status"]),
-                auth_version=int(account["auth_version"]),
-                must_change_password=bool(account["must_change_password"]),
-                session_id=str(session_id),
-                session_created_at=str(found["session_created_at"]),
-                session_token_hash=str(found["token_hash"]),
-                enrollment_verified_at=(
-                    str(found["enrollment_verified_at"])
-                    if found["enrollment_verified_at"] is not None
-                    else None
-                ),
-                last_seen_at=last_seen_iso,
-                idle_expires_at=idle_expires_iso,
-                absolute_expires_at=str(found["absolute_expires_at"]),
-            )
-        _store_cached_session(cache_key, entry, expected_epoch=expected_epoch)
+            break
+        account = _account(found)
+        account["session_id"] = session_id
+        account["session_created_at"] = found["session_created_at"]
+        account["session_token_hash"] = found["token_hash"]
+        account["enrollment_verified_at"] = found["enrollment_verified_at"]
+        account["enrollment_verified"] = is_enrollment_verified(found["enrollment_verified_at"], now=now)
         return account
 
 
@@ -1737,7 +1457,6 @@ def revoke_account_session(
         raise LookupError("Session not found.")
     now = iso(utc_now())
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         con.execute("BEGIN IMMEDIATE")
         target = con.execute(
             "SELECT token_hash,client_label FROM auth_sessions "
@@ -1756,10 +1475,6 @@ def revoke_account_session(
             (now, account_id, clean_id),
         )
         con.commit()
-    invalidate_auth_caches(
-        session_token_hash=str(target["token_hash"]),
-        session_id=clean_id,
-    )
     LOGGER.info(
         "audit action=revoke_session account_id=%s client=%s",
         _sanitize_log_field(account_id),
@@ -1773,7 +1488,6 @@ def revoke_other_sessions(account_id: str, *, current_token_hash: str) -> int:
     now_dt = utc_now()
     now = iso(now_dt)
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         con.execute("BEGIN IMMEDIATE")
         candidates = con.execute(
             "SELECT s.idle_expires_at,s.absolute_expires_at,s.auth_version,a.auth_version AS current_auth_version "
@@ -1794,10 +1508,6 @@ def revoke_other_sessions(account_id: str, *, current_token_hash: str) -> int:
             (now, account_id, current_token_hash),
         )
         con.commit()
-    invalidate_auth_caches(
-        account_id=account_id,
-        exclude_session_token_hash=current_token_hash,
-    )
     LOGGER.info(
         "audit action=revoke_other_sessions account_id=%s revoked_count=%d",
         _sanitize_log_field(account_id),
@@ -1812,25 +1522,21 @@ def mark_session_enrollment_verified(raw: str | None) -> bool:
     digest = hashlib.sha256(raw.encode()).hexdigest()
     now = iso(utc_now())
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         updated = con.execute(
             "UPDATE auth_sessions SET enrollment_verified_at=? WHERE token_hash=? AND revoked_at IS NULL",
             (now, digest),
         ).rowcount
-    invalidate_auth_caches(raw_session=raw, session_token_hash=digest)
-    return bool(updated)
+        return bool(updated)
 
 
 def revoke_session(raw: str | None):
     if raw:
         digest = hashlib.sha256(raw.encode()).hexdigest()
         with auth_connect() as con:
-            _mark_preserve_session_cache(con)
             con.execute(
                 "UPDATE auth_sessions SET revoked_at=COALESCE(revoked_at,CURRENT_TIMESTAMP) WHERE token_hash=?",
                 (digest,),
             )
-        invalidate_auth_caches(raw_session=raw, session_token_hash=digest)
 
 
 def set_account_status(account_id: str, status: str):
@@ -1839,7 +1545,6 @@ def set_account_status(account_id: str, status: str):
     from .database import is_profile_tombstoned
 
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         con.execute("BEGIN IMMEDIATE")
         target = con.execute(
             "SELECT profile_id,role,status FROM accounts WHERE id=?", (account_id,)
@@ -1898,7 +1603,6 @@ def delete_account(
     actor_username = "direct"
 
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         con.execute("PRAGMA secure_delete=ON")
         con.execute("BEGIN IMMEDIATE")
         target = con.execute(
@@ -2009,7 +1713,6 @@ def delete_account(
 
     with backups._AUTH_BACKUP_LOCK:
         with auth_connect() as con:
-            _mark_preserve_session_cache(con)
             con.execute("PRAGMA secure_delete=ON")
             con.execute("BEGIN IMMEDIATE")
             con.execute(
@@ -2077,7 +1780,6 @@ def recover_incomplete_account_erasures() -> int:
         return 0
     pending_account_ids = backups.pending_auth_backup_scrub_account_ids()
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         candidates = [
             (str(row["id"]), str(row["profile_id"]))
             for row in con.execute(
@@ -2127,7 +1829,6 @@ def reset_profile_history(profile_id: str | None = None) -> dict:
 
 def link_oidc_identity(account_id: str, issuer: str, subject: str, email: str = "") -> None:
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         con.execute("BEGIN IMMEDIATE")
         existing = con.execute(
             "SELECT account_id FROM oidc_identities WHERE issuer=? AND subject=?",
@@ -2160,7 +1861,6 @@ def auth_methods(account_id: str):
 
 def unlink_oidc_identity(account_id: str, identity_id: int):
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         con.execute("BEGIN IMMEDIATE")
         account = con.execute("SELECT username,has_local_username,password_hash FROM accounts WHERE id=?", (account_id,)).fetchone()
         identity = con.execute(
@@ -2212,7 +1912,6 @@ def create_oidc_account(issuer: str, subject: str, email: str = "", display_name
     display = (display_name.strip() or email.strip() or "SSO user")[:160]
     stable_login = oidc_surrogate_username(issuer, subject)
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         con.execute("BEGIN IMMEDIATE")
         existing = con.execute(
             "SELECT a.*,p.status profile_status FROM oidc_identities i "
@@ -2247,7 +1946,6 @@ def create_oidc_transaction(*, state: str, csrf: str, nonce: str, verifier: str,
         raise ValueError("Invalid identity transaction.")
     session_hash = hashlib.sha256(session_token.encode()).hexdigest() if session_token else None
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         con.execute("DELETE FROM auth_transactions WHERE expires_at<=?", (iso(utc_now()),))
         if con.execute("SELECT COUNT(*) FROM auth_transactions").fetchone()[0] >= 1000:
             raise RuntimeError("Too many pending SSO sign-ins")
@@ -2266,7 +1964,6 @@ def consume_oidc_transaction(state: str, csrf: str, session_token: str | None = 
     state_hash = hashlib.sha256(state.encode()).hexdigest()
     csrf_hash = hashlib.sha256(csrf.encode()).hexdigest()
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         con.execute("BEGIN IMMEDIATE")
         found = con.execute(
             "SELECT * FROM auth_transactions WHERE state_hash=? AND csrf_hash=? AND expires_at>?",
@@ -2291,7 +1988,6 @@ def create_profile_api_token(profile_id: str, name: str):
         raise ValueError("Token name must contain 1 to 120 characters.")
     raw = generate_api_token()
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         cursor = con.execute(
             "INSERT INTO api_tokens(profile_id,name,token_prefix,token_hash) VALUES(?,?,?,?)",
             (profile_id, clean_name, token_prefix(raw), hash_api_token(raw)),
@@ -2313,7 +2009,6 @@ def list_profile_api_tokens(profile_id: str):
 
 def revoke_profile_api_token(profile_id: str, token_id: int):
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         changed = con.execute(
             "UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,CURRENT_TIMESTAMP) "
             "WHERE id=? AND profile_id=?", (token_id, profile_id)
@@ -2351,7 +2046,6 @@ def authenticate_api_token(token: str):
 
     if current_hash is not None:
         with auth_connect() as con:
-            _mark_preserve_session_cache(con)
             found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
             if found is not None:
                 return _complete_api_token_auth(
@@ -2372,7 +2066,6 @@ def authenticate_api_token(token: str):
     legacy_hash = legacy_hash_api_token(token)
 
     with auth_connect() as con:
-        _mark_preserve_session_cache(con)
         found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
         needs_upgrade = False
         expected_hash = current_hash

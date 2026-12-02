@@ -1813,7 +1813,7 @@ async def authenticate_engine_request(request: Request, call_next):
                     account["profile_id"],
                 )
                 return JSONResponse(
-                    {"detail": RESTORE_FENCE_DETAIL},
+                    {"detail": RESTORE_FENCE_DETAIL, "code": "restore_fence"},
                     status_code=503,
                     headers={"cache-control": "private, no-store"},
                 )

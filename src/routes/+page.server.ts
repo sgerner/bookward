@@ -1,4 +1,4 @@
-import { error as httpError, fail as kitFail } from "@sveltejs/kit";
+import { error as httpError, fail as kitFail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 import {
   normalizeCatalogQuality,
@@ -173,6 +173,9 @@ export const load: PageServerLoad = async ({ url, locals }) => {
     throw httpError(503, "Bookward's recommendation engine is unavailable.");
   }
   if ((await resolveDeferredSessionUser(locals)) === "failed") {
+    if (locals?.user?.must_change_password) {
+      throw redirect(303, "/account?force_password_change=1");
+    }
     throw httpError(503, "Bookward's recommendation engine is unavailable.");
   }
   const overviewRequest = engine<Overview>(

@@ -228,7 +228,12 @@ export function engineStatus(error: unknown, passthroughStatus?: number): number
   return 503;
 }
 
-function recordResponseVerification(status: number, code?: string): void {
+function recordResponseVerification(
+  response: Response,
+  sanitizedMessage: string,
+  code?: string
+): void {
+  const { status } = response;
   if (status === 401) {
     recordEngineVerification('unauthenticated');
     return;
@@ -239,6 +244,15 @@ function recordResponseVerification(status: number, code?: string): void {
   }
   if (status === 403 && code === 'must_change_password') {
     recordEngineVerification('must_change_password');
+    return;
+  }
+  if (status >= 500) {
+    const cacheControl = response.headers.get('cache-control')?.toLowerCase() ?? '';
+    const postAuthError =
+      code === 'restore_fence' ||
+      sanitizedMessage !== ENGINE_UNAVAILABLE_MESSAGE ||
+      cacheControl.includes('private');
+    recordEngineVerification(postAuthError ? 'authenticated' : 'unavailable');
     return;
   }
   recordEngineVerification('authenticated');
@@ -270,9 +284,10 @@ export async function engineFetch(
       code?: unknown;
     };
     const cleanCode = sanitizeEngineCode(payload.code);
-    recordResponseVerification(response.status, cleanCode);
+    const cleanMessage = sanitizeEngineMessage(payload.detail, response.status);
+    recordResponseVerification(response, cleanMessage, cleanCode);
     throw new EngineError(
-      sanitizeEngineMessage(payload.detail, response.status),
+      cleanMessage,
       response.status,
       parseRetryAfter(response.headers),
       undefined,
@@ -350,9 +365,10 @@ export async function engine<T>(path: string, init?: RequestInit, timeoutMs = 30
       code?: unknown;
     };
     const cleanCode = sanitizeEngineCode(payload.code);
-    recordResponseVerification(response.status, cleanCode);
+    const cleanMessage = sanitizeEngineMessage(payload.detail, response.status);
+    recordResponseVerification(response, cleanMessage, cleanCode);
     throw new EngineError(
-      sanitizeEngineMessage(payload.detail, response.status),
+      cleanMessage,
       response.status,
       parseRetryAfter(response.headers),
       undefined,
@@ -391,9 +407,10 @@ export async function engineStream(path: string, init?: RequestInit): Promise<Re
       code?: unknown;
     };
     const cleanCode = sanitizeEngineCode(payload.code);
-    recordResponseVerification(response.status, cleanCode);
+    const cleanMessage = sanitizeEngineMessage(payload.detail, response.status);
+    recordResponseVerification(response, cleanMessage, cleanCode);
     throw new EngineError(
-      sanitizeEngineMessage(payload.detail, response.status),
+      cleanMessage,
       response.status,
       parseRetryAfter(response.headers),
       undefined,

@@ -3,16 +3,28 @@ import http from 'node:http';
 import { registerHooks } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { forwardedAddress } from '@sveltejs/adapter-server/runtime';
-import { isRedirect } from '@sveltejs/kit';
+import { isActionFailure, isHttpError, isRedirect } from '@sveltejs/kit';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { handle, init, isPublicApiPath, withSecurityHeaders } from './hooks.server';
+import { RESTORE_FENCE_DETAIL } from '#lib/restore-fence.js';
 import {
 	currentClientIp,
 	currentSessionToken,
 	resetClientAddressFallbackWarning
 } from '#lib/server/request-context.js';
+import { load as layoutLoad } from './routes/+layout.server';
+import { actions as homeActions, load as homeLoad } from './routes/+page.server';
+import { load as accountLoad } from './routes/account/+page.server';
+import { load as adminLoad } from './routes/admin/+page.server';
+import { GET as getBackups } from './routes/api/backups/+server';
+import { GET as getCandidatesQuality } from './routes/api/candidates/quality/+server';
+import { PUT as putReadingHistoryItem } from './routes/api/reading-history/[id]/+server';
+import { GET as getReadingHistoryScores } from './routes/api/reading-history/scores/+server';
+import { GET as getRecommendations } from './routes/api/recommendations/+server';
+import { GET as getOpml } from './routes/api/sources/opml/+server';
+import { POST as postTelemetry } from './routes/api/telemetry/+server';
 import { actions as loginActions } from './routes/login/+page.server';
-import { engine, engineFetch } from './lib/server/engine';
+import { ENGINE_UNAVAILABLE_MESSAGE, engine, engineFetch } from './lib/server/engine';
 import { attachOriginGuard, prepareRuntimeEnv } from '../server.js';
 
 type AdapterResponder = (request: Request) => Promise<Response>;
@@ -1551,5 +1563,834 @@ describe('authentication boundary', () => {
 		expect(unauthRedirectRun.recorded).toEqual([
 			expect.objectContaining({ name: 'bookward_session', value: '', opts: expect.objectContaining({ maxAge: 0 }) })
 		]);
+	});
+
+	describe('SSR and direct API parity across auth, profile, restore, validation, and cookie renewal', () => {
+		type SimulatedSession = {
+			accountId: string;
+			profileId: string;
+			username: string;
+			displayName: string;
+			role: 'admin' | 'user';
+			mustChangePassword: boolean;
+		};
+
+		function createSimulatedEngine() {
+			const sessions = new Map<string, SimulatedSession>();
+			const deletedProfiles = new Set<string>();
+			const restoreFencedProfiles = new Set<string>();
+			let outageMode: 'none' | 'network' | 'bad_gateway' = 'none';
+			const engineCalls: Array<{ method: string; path: string; expectedProfile: string | null }> = [];
+
+			const jsonRes = (body: unknown, status = 200, privateCache = true) =>
+				new Response(JSON.stringify(body), {
+					status,
+					headers: {
+						'content-type': 'application/json',
+						...(privateCache ? { 'cache-control': 'private, no-store' } : {})
+					}
+				});
+
+			const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+				const rawUrl =
+					typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+				const parsed = new URL(rawUrl);
+				const pathWithSearch = `${parsed.pathname}${parsed.search}`;
+				const method = (init?.method || 'GET').toUpperCase();
+				const headers = new Headers(init?.headers);
+				const sessionToken = headers.get('x-bookward-session') || '';
+				const expectedProfile = headers.get('x-bookward-profile');
+				engineCalls.push({ method, path: pathWithSearch, expectedProfile });
+
+				if (outageMode === 'network') {
+					throw new TypeError('fetch failed: ECONNREFUSED');
+				}
+				if (outageMode === 'bad_gateway') {
+					return new Response(JSON.stringify({ detail: 'Upstream gateway unavailable' }), {
+						status: 503,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+
+				const session = sessions.get(sessionToken);
+				if (!session) {
+					return jsonRes({ detail: 'Authentication required' }, 401, false);
+				}
+				if (
+					expectedProfile !== null &&
+					(!expectedProfile || expectedProfile !== session.profileId)
+				) {
+					return jsonRes(
+						{
+							detail: 'This page belongs to a different profile. Reload before continuing.',
+							code: 'profile_mismatch'
+						},
+						409
+					);
+				}
+				if (session.mustChangePassword && !parsed.pathname.startsWith('/auth/')) {
+					return jsonRes(
+						{
+							detail: 'Update your temporary sign-in credential before continuing.',
+							code: 'must_change_password'
+						},
+						403
+					);
+				}
+				if (!parsed.pathname.startsWith('/auth/') && deletedProfiles.has(session.profileId)) {
+					return jsonRes({ detail: 'Authentication required' }, 401);
+				}
+				if (
+					!parsed.pathname.startsWith('/auth/') &&
+					!parsed.pathname.startsWith('/admin/') &&
+					restoreFencedProfiles.has(session.profileId) &&
+					!(method === 'GET' && parsed.pathname === '/api/backups')
+				) {
+					return jsonRes({ detail: RESTORE_FENCE_DETAIL, code: 'restore_fence' }, 503);
+				}
+
+				if (parsed.pathname === '/auth/me') {
+					return jsonRes({
+						id: session.accountId,
+						profile_id: session.profileId,
+						username: session.username,
+						display_name: session.displayName,
+						role: session.role,
+						must_change_password: session.mustChangePassword
+					});
+				}
+				if (parsed.pathname === '/auth/config') {
+					return jsonRes({ oidc_enabled: false });
+				}
+				if (parsed.pathname === '/auth/methods') {
+					return jsonRes({
+						password_enabled: true,
+						has_local_username: true,
+						enrollment_verified: false,
+						oidc_identities: []
+					});
+				}
+				if (parsed.pathname === '/auth/sessions') {
+					return jsonRes({ sessions: [] });
+				}
+				if (parsed.pathname === '/admin/accounts') {
+					if (session.role !== 'admin') return jsonRes({ detail: 'Forbidden' }, 403);
+					return jsonRes({ accounts: [], unattached_fenced_profiles: [] });
+				}
+				if (parsed.pathname === '/admin/auth-backups') {
+					return jsonRes({
+						enabled: false,
+						interval_hours: 24,
+						last_success_at: null,
+						last_attempt_at: null,
+						last_error: null,
+						last_restore_at: null,
+						backups: []
+					});
+				}
+				if (parsed.pathname === '/api/overview') {
+					return jsonRes({
+						recommendation_run_id: 'run-1',
+						recommendations: [],
+						recommendations_has_more: false,
+						decisions: [],
+						decisions_has_more: false,
+						history: [],
+						sources: [],
+						settings: {}
+					});
+				}
+				if (parsed.pathname === '/api/backups') {
+					return jsonRes({
+						enabled: false,
+						interval_hours: 24,
+						retention_count: 14,
+						last_success_at: null,
+						last_error: null,
+						next_backup_at: null,
+						backups: [
+							{ id: 'snap-1', created_at: '2026-11-01T00:00:00Z', size_bytes: 4096 }
+						]
+					});
+				}
+				if (parsed.pathname === '/api/recommendations') {
+					return jsonRes([]);
+				}
+				if (parsed.pathname === '/api/candidates/quality') {
+					return jsonRes({ total_candidates: 0, flagged_candidates: 0 });
+				}
+				if (parsed.pathname === '/api/reading-history/scores') {
+					return jsonRes([]);
+				}
+				if (parsed.pathname.startsWith('/api/reading-history/')) {
+					return jsonRes({
+						id: 7,
+						title: 'Book',
+						author: 'Author',
+						rating: 5,
+						read_at: '2026-01-15',
+						source: 'manual',
+						created_at: '2026-01-15T00:00:00Z',
+						job_id: null
+					});
+				}
+				if (parsed.pathname === '/api/telemetry/events') {
+					return jsonRes({ accepted: true });
+				}
+				if (parsed.pathname === '/api/sources/opml') {
+					return new Response('<opml version="2.0"></opml>', {
+						status: 200,
+						headers: {
+							'content-type': 'application/xml; charset=utf-8',
+							'cache-control': 'private, no-store'
+						}
+					});
+				}
+				if (parsed.pathname.startsWith('/api/candidates/') && parsed.pathname.endsWith('/decision')) {
+					return jsonRes({ ok: true, id: 7, status: 'saved' });
+				}
+				return jsonRes({ ok: true });
+			});
+
+			vi.stubGlobal('fetch', fetchMock);
+			return {
+				sessions,
+				deletedProfiles,
+				restoreFencedProfiles,
+				engineCalls,
+				setOutage(mode: 'none' | 'network' | 'bad_gateway') {
+					outageMode = mode;
+				},
+				snapshotAuth(): Map<string, SimulatedSession> {
+					return new Map(
+						[...sessions.entries()].map(([token, value]) => [token, { ...value }])
+					);
+				},
+				restoreAuth(snapshot: Map<string, SimulatedSession>) {
+					sessions.clear();
+					for (const [token, value] of snapshot.entries()) {
+						sessions.set(token, { ...value });
+					}
+				}
+			};
+		}
+
+		async function dispatchRealRoute(request: Request, sessionCookie?: string): Promise<Response> {
+			const url = new URL(request.url);
+			const newCookies = new Map<string, string>();
+			const cookies = {
+				get: (name: string) => (name === 'bookward_session' ? sessionCookie : undefined),
+				set(name: string, value: string, opts: Record<string, unknown>) {
+					newCookies.set(name, serializeCookie(name, value, opts as never));
+				},
+				delete(name: string, opts: Record<string, unknown>) {
+					cookies.set(name, '', { ...opts, maxAge: 0 });
+				},
+				serialize(name: string, value: string, opts: Record<string, unknown>) {
+					return serializeCookie(name, value, opts as never);
+				}
+			};
+			const event = {
+				url,
+				request,
+				locals: {} as App.Locals,
+				params: {} as Record<string, string>,
+				cookies
+			};
+
+			const appendRecordedCookies = (headers: Headers) => {
+				for (const serialized of newCookies.values()) {
+					headers.append('set-cookie', serialized);
+				}
+			};
+
+			try {
+				return await handle({
+					event: event as never,
+					resolve: async () => {
+						let response: Response;
+						try {
+							if (url.pathname === '/' && request.method === 'GET') {
+								const [layoutData, pageData] = await Promise.all([
+									layoutLoad(event as never),
+									homeLoad(event as never)
+								]);
+								const status = (pageData as { restoreFenced?: boolean })?.restoreFenced ? 503 : 200;
+								response = Response.json({ layoutData, pageData }, { status });
+							} else if (url.pathname === '/account' && request.method === 'GET') {
+								const [layoutData, pageData] = await Promise.all([
+									layoutLoad(event as never),
+									accountLoad(event as never)
+								]);
+								response = Response.json({ layoutData, pageData }, { status: 200 });
+							} else if (url.pathname === '/admin' && request.method === 'GET') {
+								const [layoutData, pageData] = await Promise.all([
+									layoutLoad(event as never),
+									adminLoad(event as never)
+								]);
+								response = Response.json({ layoutData, pageData }, { status: 200 });
+							} else if (url.pathname === '/' && request.method === 'POST') {
+								const actionResult = await homeActions.decide(event as never);
+								const isEnhanced = request.headers.get('x-sveltekit-action') === 'true';
+								if (isEnhanced) {
+									if (isActionFailure(actionResult)) {
+										response = Response.json(
+											{
+												type: 'failure',
+												status: actionResult.status,
+												data: actionResult.data
+											},
+											{ status: actionResult.status }
+										);
+									} else {
+										response = Response.json({
+											type: 'success',
+											status: 200,
+											data: actionResult
+										});
+									}
+								} else {
+									const [layoutData, pageData] = await Promise.all([
+										layoutLoad(event as never),
+										homeLoad(event as never)
+									]);
+									const status = isActionFailure(actionResult)
+										? actionResult.status
+										: (pageData as { restoreFenced?: boolean })?.restoreFenced
+											? 503
+											: 200;
+									response = new Response(
+										JSON.stringify({
+											actionResult: isActionFailure(actionResult)
+												? actionResult.data
+												: actionResult,
+											layoutData,
+											pageData
+										}),
+										{
+											status,
+											headers: { 'content-type': 'text/html; charset=utf-8' }
+										}
+									);
+								}
+							} else if (url.pathname === '/api/recommendations') {
+								response = await getRecommendations(event as never);
+							} else if (url.pathname === '/api/reading-history/scores') {
+								response = await getReadingHistoryScores(event as never);
+							} else if (url.pathname.startsWith('/api/reading-history/')) {
+								event.params.id = url.pathname.slice('/api/reading-history/'.length);
+								response = await putReadingHistoryItem(event as never);
+							} else if (url.pathname === '/api/telemetry') {
+								response = await postTelemetry(event as never);
+							} else if (url.pathname === '/api/candidates/quality') {
+								response = await getCandidatesQuality(event as never);
+							} else if (url.pathname === '/api/backups') {
+								response = await getBackups(event as never);
+							} else if (url.pathname === '/api/sources/opml') {
+								response = await getOpml(event as never);
+							} else {
+								response = new Response('not found', { status: 404 });
+							}
+							response = new Response(response.body, {
+								status: response.status,
+								headers: new Headers(response.headers)
+							});
+							appendRecordedCookies(response.headers);
+							return response;
+						} catch (err) {
+							if (isHttpError(err)) {
+								const errRes = Response.json({ message: err.body.message }, { status: err.status });
+								appendRecordedCookies(errRes.headers);
+								return errRes;
+							}
+							throw err;
+						} finally {
+							cookies.set = () => {
+								throw new Error(
+									'Cannot use `cookies.set(...)` after the response has been generated'
+								);
+							};
+						}
+					}
+				} as never);
+			} catch (err) {
+				if (isRedirect(err)) {
+					const redirectHeaders = new Headers({ location: err.location });
+					appendRecordedCookies(redirectHeaders);
+					return new Response(null, { status: err.status, headers: redirectHeaders });
+				}
+				if (isHttpError(err)) {
+					const errHeaders = new Headers({ 'content-type': 'application/json' });
+					appendRecordedCookies(errHeaders);
+					return new Response(JSON.stringify({ message: err.body.message }), {
+						status: err.status,
+						headers: errHeaders
+					});
+				}
+				throw err;
+			}
+		}
+
+		it('enforces forced-password redirects without renewing cookies across SSR loads, form actions, and direct API calls (including early validation)', async () => {
+			const sim = createSimulatedEngine();
+			sim.sessions.set('temp-session', {
+				accountId: 'u-temp',
+				profileId: 'temp-profile',
+				username: 'reader',
+				displayName: 'Reader',
+				role: 'admin',
+				mustChangePassword: true
+			});
+
+			// SSR GET / and GET /admin redirect 303 to /account?force_password_change=1 without renewing cookie or calling data routes.
+			for (const ssrUrl of ['https://books.test/', 'https://books.test/admin']) {
+				sim.engineCalls.length = 0;
+				const res = await dispatchRealRoute(new Request(ssrUrl), 'temp-session');
+				expect(res.status).toBe(303);
+				expect(res.headers.get('location')).toBe('/account?force_password_change=1');
+				expect(res.headers.get('set-cookie')).toBeNull();
+				expect(sim.engineCalls.map((c) => c.path)).toEqual(['/auth/me']);
+			}
+
+			// SSR GET /account succeeds (200) and renews bookward_session so the user can change their temporary credential.
+			const accountRes = await dispatchRealRoute(
+				new Request('https://books.test/account'),
+				'temp-session'
+			);
+			expect(accountRes.status).toBe(200);
+			expect(accountRes.headers.get('set-cookie')).toContain('bookward_session=temp-session');
+
+			// Unhydrated HTML POST /?/decide (both valid payload and early-validation payload) redirects 303 without renewing cookie.
+			for (const formBody of [
+				new URLSearchParams({ __profile_id: 'temp-profile', id: '7', status: 'saved' }),
+				new URLSearchParams({ __profile_id: 'temp-profile', id: 'not-a-number', status: 'saved' })
+			]) {
+				const htmlPostRes = await dispatchRealRoute(
+					new Request('https://books.test/?/decide', {
+						method: 'POST',
+						headers: {
+							origin: 'https://books.test',
+							accept: 'text/html',
+							'content-type': 'application/x-www-form-urlencoded'
+						},
+						body: formBody
+					}),
+					'temp-session'
+				);
+				expect(htmlPostRes.status).toBe(303);
+				expect(htmlPostRes.headers.get('location')).toBe('/account?force_password_change=1');
+				expect(htmlPostRes.headers.get('set-cookie')).toBeNull();
+			}
+
+			// Direct API calls: normal GET /api/recommendations, best-effort POST /api/telemetry, and early-validation GET /api/recommendations?limit=999 + empty POST /api/telemetry all redirect 303 without renewing cookie.
+			for (const apiReq of [
+				new Request('https://books.test/api/recommendations'),
+				new Request('https://books.test/api/recommendations?limit=999'),
+				new Request('https://books.test/api/telemetry', {
+					method: 'POST',
+					headers: { origin: 'https://books.test', 'content-type': 'application/json' },
+					body: JSON.stringify({
+						expected_profile_id: 'temp-profile',
+						events: [{ name: 'impression', candidate_id: 1 }]
+					})
+				}),
+				new Request('https://books.test/api/telemetry', {
+					method: 'POST',
+					headers: { origin: 'https://books.test', 'content-type': 'application/json' },
+					body: JSON.stringify({ expected_profile_id: 'temp-profile', events: [] })
+				})
+			]) {
+				const apiRes = await dispatchRealRoute(apiReq, 'temp-session');
+				expect(apiRes.status).toBe(303);
+				expect(apiRes.headers.get('location')).toBe('/account?force_password_change=1');
+				expect(apiRes.headers.get('set-cookie')).toBeNull();
+			}
+		});
+
+		it('covers missing, stale, and deleted profiles across SSR, form actions, and direct API calls', async () => {
+			const sim = createSimulatedEngine();
+			sim.sessions.set('alice-session', {
+				accountId: 'alice',
+				profileId: 'alice-profile',
+				username: 'alice',
+				displayName: 'Alice',
+				role: 'user',
+				mustChangePassword: false
+			});
+
+			// 1. SSR GET / with blank or mismatched x-bookward-profile returns 409 JSON without touching cookie.
+			for (const badHeader of ['', 'bob-profile']) {
+				const ssrMismatch = await dispatchRealRoute(
+					new Request('https://books.test/', {
+						headers: { 'x-bookward-profile': badHeader }
+					}),
+					'alice-session'
+				);
+				expect(ssrMismatch.status).toBe(409);
+				expect(ssrMismatch.headers.get('set-cookie')).toBeNull();
+			}
+
+			// 2. Unhydrated HTML POST /?/decide with missing __profile_id or stale __profile_id (including early validation) returns 409 HTML <main> without touching cookie.
+			for (const formBody of [
+				new URLSearchParams({ id: '7', status: 'saved' }),
+				new URLSearchParams({ __profile_id: 'bob-profile', id: '7', status: 'saved' }),
+				new URLSearchParams({ __profile_id: 'bob-profile', id: 'bad-id', status: 'saved' })
+			]) {
+				const htmlMismatch = await dispatchRealRoute(
+					new Request('https://books.test/?/decide', {
+						method: 'POST',
+						headers: {
+							origin: 'https://books.test',
+							accept: 'text/html',
+							'content-type': 'application/x-www-form-urlencoded'
+						},
+						body: formBody
+					}),
+					'alice-session'
+				);
+				expect(htmlMismatch.status).toBe(409);
+				expect(htmlMismatch.headers.get('content-type')).toContain('text/html');
+				await expect(htmlMismatch.text()).resolves.toContain('<main id="main-content"');
+				expect(htmlMismatch.headers.get('set-cookie')).toBeNull();
+			}
+
+			// 3. Direct API mutations missing expected_profile_id / x-bookward-profile and GETs with blank/stale x-bookward-profile return 409 JSON without touching cookie.
+			for (const apiReq of [
+				new Request('https://books.test/api/reading-history/7', {
+					method: 'PUT',
+					headers: { origin: 'https://books.test', 'content-type': 'application/json' },
+					body: JSON.stringify({ rating: 4 })
+				}),
+				new Request('https://books.test/api/telemetry', {
+					method: 'POST',
+					headers: { origin: 'https://books.test', 'content-type': 'application/json' },
+					body: JSON.stringify({ events: [{ name: 'view', candidate_id: 1 }] })
+				}),
+				new Request('https://books.test/api/recommendations', {
+					headers: { 'x-bookward-profile': '' }
+				}),
+				new Request('https://books.test/api/candidates/quality', {
+					headers: { 'x-bookward-profile': 'bob-profile' }
+				}),
+				new Request('https://books.test/api/recommendations?limit=999', {
+					headers: { 'x-bookward-profile': 'bob-profile' }
+				})
+			]) {
+				const apiMismatch = await dispatchRealRoute(apiReq, 'alice-session');
+				expect(apiMismatch.status).toBe(409);
+				expect(apiMismatch.headers.get('set-cookie')).toBeNull();
+			}
+
+			// 4. Deleted profile (ProfileDeletedError -> 401 in engine) clears cookie on direct API (401 JSON) and SSR after session revocation (303 /login).
+			sim.deletedProfiles.add('alice-profile');
+			const deletedApiRes = await dispatchRealRoute(
+				new Request('https://books.test/api/recommendations', {
+					headers: { 'x-bookward-profile': 'alice-profile' }
+				}),
+				'alice-session'
+			);
+			expect(deletedApiRes.status).toBe(401);
+			expect(deletedApiRes.headers.get('set-cookie')).toContain('Max-Age=0');
+
+			sim.sessions.delete('alice-session');
+			const deletedSsrRes = await dispatchRealRoute(
+				new Request('https://books.test/'),
+				'alice-session'
+			);
+			expect(deletedSsrRes.status).toBe(303);
+			expect(deletedSsrRes.headers.get('location')).toBe('/login?next=%2F');
+			expect(deletedSsrRes.headers.get('set-cookie')).toContain('Max-Age=0');
+		});
+
+		it('preserves #437 session revocation and auth-backup restore semantics across SSR and direct API calls', async () => {
+			const sim = createSimulatedEngine();
+			sim.sessions.set('keep-session', {
+				accountId: 'alice',
+				profileId: 'alice-profile',
+				username: 'alice',
+				displayName: 'Alice',
+				role: 'user',
+				mustChangePassword: false
+			});
+			const snap = sim.snapshotAuth();
+			sim.sessions.set('sibling-session', {
+				accountId: 'alice',
+				profileId: 'alice-profile',
+				username: 'alice',
+				displayName: 'Alice',
+				role: 'user',
+				mustChangePassword: false
+			});
+
+			// Both sessions work initially across SSR and direct API.
+			expect(
+				(await dispatchRealRoute(new Request('https://books.test/'), 'sibling-session')).status
+			).toBe(200);
+			expect(
+				(
+					await dispatchRealRoute(
+						new Request('https://books.test/api/recommendations'),
+						'sibling-session'
+					)
+				).status
+			).toBe(200);
+
+			// 1. Simulate #437 revoke_other_sessions / revoke_account_session: sibling-session is revoked while keep-session remains valid.
+			sim.sessions.delete('sibling-session');
+
+			const revokedSsr = await dispatchRealRoute(
+				new Request('https://books.test/?view=settings'),
+				'sibling-session'
+			);
+			expect(revokedSsr.status).toBe(303);
+			expect(revokedSsr.headers.get('location')).toBe('/login?next=%2F%3Fview%3Dsettings');
+			expect(revokedSsr.headers.get('set-cookie')).toContain('Max-Age=0');
+
+			const revokedHtmlPost = await dispatchRealRoute(
+				new Request('https://books.test/?/decide', {
+					method: 'POST',
+					headers: {
+						origin: 'https://books.test',
+						accept: 'text/html',
+						'content-type': 'application/x-www-form-urlencoded'
+					},
+					body: new URLSearchParams({ __profile_id: 'alice-profile', id: '7', status: 'saved' })
+				}),
+				'sibling-session'
+			);
+			expect(revokedHtmlPost.status).toBe(303);
+			expect(revokedHtmlPost.headers.get('location')).toBe('/login?next=%2F%3F%2Fdecide');
+			expect(revokedHtmlPost.headers.get('set-cookie')).toContain('Max-Age=0');
+
+			const revokedEnhancedPost = await dispatchRealRoute(
+				new Request('https://books.test/?/decide', {
+					method: 'POST',
+					headers: {
+						origin: 'https://books.test',
+						accept: 'application/json',
+						'x-sveltekit-action': 'true',
+						'content-type': 'application/x-www-form-urlencoded'
+					},
+					body: new URLSearchParams({ __profile_id: 'alice-profile', id: '7', status: 'saved' })
+				}),
+				'sibling-session'
+			);
+			expect(revokedEnhancedPost.status).toBe(401);
+			expect(revokedEnhancedPost.headers.get('set-cookie')).toContain('Max-Age=0');
+
+			for (const apiReq of [
+				new Request('https://books.test/api/recommendations'),
+				new Request('https://books.test/api/sources/opml'),
+				new Request('https://books.test/api/telemetry', {
+					method: 'POST',
+					headers: { origin: 'https://books.test', 'content-type': 'application/json' },
+					body: JSON.stringify({
+						expected_profile_id: 'alice-profile',
+						events: [{ name: 'view', candidate_id: 1 }]
+					})
+				}),
+				new Request('https://books.test/api/telemetry', {
+					method: 'POST',
+					headers: { origin: 'https://books.test', 'content-type': 'application/json' },
+					body: JSON.stringify({ expected_profile_id: 'alice-profile', events: [] })
+				}),
+				new Request('https://books.test/api/reading-history/not-an-int', {
+					method: 'PUT',
+					headers: {
+						origin: 'https://books.test',
+						'x-bookward-profile': 'alice-profile',
+						'content-type': 'application/json'
+					},
+					body: JSON.stringify({ rating: 5 })
+				})
+			]) {
+				const revokedApi = await dispatchRealRoute(apiReq, 'sibling-session');
+				expect(revokedApi.status).toBe(401);
+				expect(revokedApi.headers.get('set-cookie')).toContain('Max-Age=0');
+			}
+
+			// Current session continues succeeding and renewing cookies across SSR and direct API.
+			const keepSsr = await dispatchRealRoute(new Request('https://books.test/'), 'keep-session');
+			expect(keepSsr.status).toBe(200);
+			expect(keepSsr.headers.get('set-cookie')).toContain('bookward_session=keep-session');
+
+			const keepApi = await dispatchRealRoute(
+				new Request('https://books.test/api/recommendations'),
+				'keep-session'
+			);
+			expect(keepApi.status).toBe(200);
+			expect(keepApi.headers.get('set-cookie')).toContain('bookward_session=keep-session');
+
+			// 2. Simulate #437 restore_auth_backup: restoring an auth snapshot revokes ALL sessions (including pre-snapshot sessions).
+			expect(snap.has('keep-session')).toBe(true);
+			sim.sessions.clear();
+
+			const restoredSsr = await dispatchRealRoute(
+				new Request('https://books.test/'),
+				'keep-session'
+			);
+			expect(restoredSsr.status).toBe(303);
+			expect(restoredSsr.headers.get('location')).toBe('/login?next=%2F');
+			expect(restoredSsr.headers.get('set-cookie')).toContain('Max-Age=0');
+
+			const restoredApi = await dispatchRealRoute(
+				new Request('https://books.test/api/recommendations'),
+				'keep-session'
+			);
+			expect(restoredApi.status).toBe(401);
+			expect(restoredApi.headers.get('set-cookie')).toContain('Max-Age=0');
+		});
+
+		it('handles early validation, cookie renewal, and #437 restore-fence vs outage 5xx across SSR and direct API calls', async () => {
+			const sim = createSimulatedEngine();
+			sim.sessions.set('valid-session', {
+				accountId: 'alice',
+				profileId: 'alice-profile',
+				username: 'alice',
+				displayName: 'Alice',
+				role: 'user',
+				mustChangePassword: false
+			});
+
+			// 1. Valid session on early-validation routes returns route validation status (400 / 204) AND renews bookward_session cookie.
+			const badRecs = await dispatchRealRoute(
+				new Request('https://books.test/api/recommendations?limit=999'),
+				'valid-session'
+			);
+			expect(badRecs.status).toBe(400);
+			expect(badRecs.headers.get('cache-control')).toBe('private, no-store');
+			expect(badRecs.headers.get('set-cookie')).toContain('bookward_session=valid-session');
+			expect(badRecs.headers.get('set-cookie')).toContain('Max-Age=86400');
+			expect(badRecs.headers.get('set-cookie')).toContain('Secure');
+
+			const badScores = await dispatchRealRoute(
+				new Request('https://books.test/api/reading-history/scores?offset=-1'),
+				'valid-session'
+			);
+			expect(badScores.status).toBe(400);
+			expect(badScores.headers.get('set-cookie')).toContain('bookward_session=valid-session');
+
+			const badHistoryPut = await dispatchRealRoute(
+				new Request('https://books.test/api/reading-history/bad-id', {
+					method: 'PUT',
+					headers: {
+						origin: 'https://books.test',
+						'x-bookward-profile': 'alice-profile',
+						'content-type': 'application/json'
+					},
+					body: JSON.stringify({ rating: 5 })
+				}),
+				'valid-session'
+			);
+			expect(badHistoryPut.status).toBe(400);
+			expect(badHistoryPut.headers.get('set-cookie')).toContain('bookward_session=valid-session');
+
+			const emptyTelemetry = await dispatchRealRoute(
+				new Request('https://books.test/api/telemetry', {
+					method: 'POST',
+					headers: { origin: 'https://books.test', 'content-type': 'application/json' },
+					body: JSON.stringify({ expected_profile_id: 'alice-profile', events: [] })
+				}),
+				'valid-session'
+			);
+			expect(emptyTelemetry.status).toBe(204);
+			expect(emptyTelemetry.headers.get('set-cookie')).toContain('bookward_session=valid-session');
+
+			const badEnhancedDecide = await dispatchRealRoute(
+				new Request('https://books.test/?/decide', {
+					method: 'POST',
+					headers: {
+						origin: 'https://books.test',
+						accept: 'application/json',
+						'x-sveltekit-action': 'true',
+						'content-type': 'application/x-www-form-urlencoded'
+					},
+					body: new URLSearchParams({ __profile_id: 'alice-profile', id: 'bad', status: 'saved' })
+				}),
+				'valid-session'
+			);
+			expect(badEnhancedDecide.status).toBe(400);
+			expect(badEnhancedDecide.headers.get('set-cookie')).toContain('bookward_session=valid-session');
+
+			// 2. #437 restore fence preserves RESTORE_FENCE_DETAIL (not generic outage copy) AND renews bookward_session across SSR, form actions, and direct API calls.
+			sim.restoreFencedProfiles.add('alice-profile');
+
+			const fencedSsr = await dispatchRealRoute(
+				new Request('https://books.test/'),
+				'valid-session'
+			);
+			expect(fencedSsr.status).toBe(503);
+			await expect(fencedSsr.json()).resolves.toMatchObject({
+				pageData: {
+					restoreFenced: true,
+					restoreFenceDetail: RESTORE_FENCE_DETAIL,
+					backupStatus: { backups: [expect.objectContaining({ id: 'snap-1' })] }
+				}
+			});
+			expect(fencedSsr.headers.get('set-cookie')).toContain('bookward_session=valid-session');
+
+			const fencedDecide = await dispatchRealRoute(
+				new Request('https://books.test/?/decide', {
+					method: 'POST',
+					headers: {
+						origin: 'https://books.test',
+						accept: 'application/json',
+						'x-sveltekit-action': 'true',
+						'content-type': 'application/x-www-form-urlencoded'
+					},
+					body: new URLSearchParams({ __profile_id: 'alice-profile', id: '7', status: 'saved' })
+				}),
+				'valid-session'
+			);
+			expect(fencedDecide.status).toBe(503);
+			await expect(fencedDecide.json()).resolves.toMatchObject({
+				type: 'failure',
+				status: 503,
+				data: expect.objectContaining({ message: RESTORE_FENCE_DETAIL })
+			});
+			expect(fencedDecide.headers.get('set-cookie')).toContain('bookward_session=valid-session');
+
+			const fencedApiRecs = await dispatchRealRoute(
+				new Request('https://books.test/api/recommendations'),
+				'valid-session'
+			);
+			expect(fencedApiRecs.status).toBe(503);
+			await expect(fencedApiRecs.json()).resolves.toEqual({ message: RESTORE_FENCE_DETAIL });
+			expect(fencedApiRecs.headers.get('set-cookie')).toContain('bookward_session=valid-session');
+
+			const fencedApiBackups = await dispatchRealRoute(
+				new Request('https://books.test/api/backups'),
+				'valid-session'
+			);
+			expect(fencedApiBackups.status).toBe(200);
+			expect(fencedApiBackups.headers.get('set-cookie')).toContain('bookward_session=valid-session');
+
+			sim.restoreFencedProfiles.clear();
+
+			// 3. Real upstream 5xx / network outages fail closed with 503 ENGINE_UNAVAILABLE_MESSAGE (even on best-effort POST /api/telemetry and early-validation routes) WITHOUT renewing or deleting bookward_session.
+			for (const mode of ['bad_gateway', 'network'] as const) {
+				sim.setOutage(mode);
+				for (const req of [
+					new Request('https://books.test/'),
+					new Request('https://books.test/api/recommendations'),
+					new Request('https://books.test/api/recommendations?limit=999'),
+					new Request('https://books.test/api/telemetry', {
+						method: 'POST',
+						headers: { origin: 'https://books.test', 'content-type': 'application/json' },
+						body: JSON.stringify({
+							expected_profile_id: 'alice-profile',
+							events: [{ name: 'view', candidate_id: 1 }]
+						})
+					})
+				]) {
+					const outageRes = await dispatchRealRoute(req, 'valid-session');
+					expect(outageRes.status).toBe(503);
+					await expect(outageRes.json()).resolves.toMatchObject({
+						message: ENGINE_UNAVAILABLE_MESSAGE
+					});
+					expect(outageRes.headers.get('set-cookie')).toBeNull();
+				}
+			}
+		});
 	});
 });

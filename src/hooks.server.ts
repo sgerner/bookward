@@ -197,6 +197,13 @@ function applySessionCookieRefresh(
 	initialSet: CookieSetter,
 	response?: Response
 ): void {
+	if (
+		response?.headers
+			.getSetCookie?.()
+			.some((header) => header.startsWith(`${SESSION_COOKIE}=`))
+	) {
+		return;
+	}
 	const options = sessionRefreshCookieOptions(event.url);
 	if (event.cookies.set === initialSet) {
 		event.cookies.set(SESSION_COOKIE, session, options);
