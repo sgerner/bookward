@@ -203,6 +203,8 @@ function sanitizeJobValue(value: unknown, depth = 0): unknown {
       if (key === 'lease_token') continue;
       if ((key === 'error' || key === 'last_error') && entry !== null && entry !== undefined) {
         out[key] = sanitizeJobError(entry);
+      } else if (key === 'last_status' && typeof entry === 'string' && entry.startsWith('error:')) {
+        out[key] = `error:${sanitizeJobError(entry.slice('error:'.length)) ?? ''}`;
       } else {
         out[key] = sanitizeJobValue(entry, depth + 1);
       }

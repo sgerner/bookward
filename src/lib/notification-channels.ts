@@ -167,6 +167,13 @@ export function createNotificationChannels(
 		announceSuccess(message: string) {
 			showTransient(message, 'success');
 		},
+		clearPending() {
+			if (!transientNotice?.pending) return;
+			clearTimer();
+			resetPauseFlags();
+			transientNotice = null;
+			emit();
+		},
 		dismissTransient() {
 			clearTimer();
 			resetPauseFlags();

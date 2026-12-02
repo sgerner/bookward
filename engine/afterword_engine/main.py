@@ -103,6 +103,7 @@ from .opml import (
     OPMLTooLargeError,
     export_sources_opml,
     import_opml_sources,
+    shutdown_opml_resolver,
 )
 from .jobs import enqueue_job, worker_loop
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, _vector_dimensions
@@ -1359,7 +1360,7 @@ async def handle_job(kind: str):
             ):
                 enqueue_followup_job(kind)
 
-        def _reconcile_completed_source_scan() -> None:
+        def _reconcile_completed_source_scan() -> str | None:
             current, url_changed, needs_rescan = _concurrent_source_state()
             if needs_rescan and current:
                 with transaction() as con:
@@ -1374,7 +1375,8 @@ async def handle_job(kind: str):
                             (source_id,),
                         )
                 if current["enabled"] and current["kind"] not in {"builtin", "association"}:
-                    enqueue_followup_job(kind)
+                    return enqueue_followup_job(kind)
+            return None
 
         try:
             collected = await scan_source(source)
@@ -1384,14 +1386,24 @@ async def handle_job(kind: str):
             message = safe_error_message(exc)
             await asyncio.to_thread(_reconcile_failed_source_scan, message)
             raise
-        await asyncio.to_thread(_reconcile_completed_source_scan)
+        followup_job_id = await asyncio.to_thread(_reconcile_completed_source_scan)
         metadata = await refresh_missing_candidate_metadata()
         await asyncio.to_thread(_enqueue_metadata_if_remaining)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         await asyncio.to_thread(_enqueue_post_audit_jobs)
         scored = await score_all(config.get("embedding_backend"),config.get("embedding_model"),config.get("embedding_url"),config.get("embedding_api_key"))
         digest_job_id = await asyncio.to_thread(queue_digest_if_due)
-        return {"collected":collected,"metadata":metadata,"quality":quality,"scored":scored,"source_id":source_id,"digest_job_id":digest_job_id}
+        updated_source = await asyncio.to_thread(row, "SELECT * FROM sources WHERE id=?", (source_id,))
+        return {
+            "collected": collected,
+            "metadata": metadata,
+            "quality": quality,
+            "scored": scored,
+            "source_id": source_id,
+            "digest_job_id": digest_job_id,
+            "source": _serialize_source(updated_source) if updated_source else None,
+            **({"followup_job_id": followup_job_id} if followup_job_id else {}),
+        }
     if kind in {"sync", "sync_due"}:
         total = 0
         errors = []
@@ -1447,14 +1459,33 @@ async def handle_job(kind: str):
                 if error is not None:
                     errors.append(error)
         if kind == "sync_due" and len(errors) == len(sources):
-            return {"collected": total, "errors": errors, "skipped": "all_sources_failed"}
+            updated_sources = await asyncio.to_thread(
+                rows, "SELECT * FROM sources WHERE is_default=0 ORDER BY id ASC"
+            )
+            return {
+                "collected": total,
+                "errors": errors,
+                "skipped": "all_sources_failed",
+                "sources": [_serialize_source(item) for item in updated_sources],
+            }
         metadata = await refresh_missing_candidate_metadata()
         await asyncio.to_thread(_enqueue_metadata_if_remaining)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         await asyncio.to_thread(_enqueue_post_audit_jobs)
         scored = await score_all(config.get("embedding_backend"),config.get("embedding_model"),config.get("embedding_url"),config.get("embedding_api_key"))
         digest_job_id = await asyncio.to_thread(queue_digest_if_due)
-        return {"collected":total,"metadata":metadata,"quality":quality,"scored":scored,"errors":errors,"digest_job_id":digest_job_id}
+        updated_sources = await asyncio.to_thread(
+            rows, "SELECT * FROM sources WHERE is_default=0 ORDER BY id ASC"
+        )
+        return {
+            "collected": total,
+            "metadata": metadata,
+            "quality": quality,
+            "scored": scored,
+            "errors": errors,
+            "digest_job_id": digest_job_id,
+            "sources": [_serialize_source(item) for item in updated_sources],
+        }
     raise ValueError(f"Unsupported job kind: {kind}")
 
 @asynccontextmanager
@@ -1494,7 +1525,10 @@ async def lifespan(app):
                 # from serving. Its worker retries initialization with backoff.
                 LOGGER.exception("Could not initialize profile %s during startup", profile_id)
     if not settings.enable_background_loops:
-        yield
+        try:
+            yield
+        finally:
+            shutdown_opml_resolver()
         return
     stop = asyncio.Event()
     worker = asyncio.create_task(worker_loop(handle_job, stop))
@@ -1530,6 +1564,7 @@ async def lifespan(app):
     try:
         yield
     finally:
+        shutdown_opml_resolver()
         stop.set()
         try:
             done, pending = await asyncio.wait(
@@ -3198,6 +3233,7 @@ def _complete_tracked_recommendations(
                             api_url=llm_cfg["api_url"],
                             api_key=llm_cfg["api_key"],
                             model=llm_cfg["model"],
+                            background_on_miss=True,
                         )
                     except Exception as exc:
                         LOGGER.warning(
@@ -6560,6 +6596,29 @@ def rebuild_embeddings():
 def job(job_id:str):
     found=row("SELECT * FROM jobs WHERE id=?",(job_id,))
     if not found: raise HTTPException(404,"Job not found")
+    kind = str(found.get("kind") or "")
+    status = str(found.get("status") or "")
+    if status in {"complete", "failed"} and kind.startswith("source:"):
+        try:
+            source_id = int(kind.partition(":")[2])
+        except ValueError:
+            source_id = 0
+        if source_id > 0:
+            parsed_result: dict[str, Any] = {}
+            raw_result = found.get("result")
+            if isinstance(raw_result, str) and raw_result.strip():
+                try:
+                    loaded = json.loads(raw_result)
+                    if isinstance(loaded, dict):
+                        parsed_result = dict(loaded)
+                except Exception:
+                    parsed_result = {}
+            if "source" not in parsed_result:
+                source_row = row("SELECT * FROM sources WHERE id=?", (source_id,))
+                if source_row and not source_row.get("is_default"):
+                    parsed_result.setdefault("source_id", source_id)
+                    parsed_result["source"] = _serialize_source(source_row)
+                    found = {**found, "result": json.dumps(parsed_result)}
     return found
 
 

@@ -4621,6 +4621,7 @@ describe("page actions", () => {
     expect(imported).toEqual({
       message:
         "Added 2 one-time imports (1 duplicate, 1 skipped); background scan queued.",
+      job_id: "job-opml-1",
       reloadWorkspace: true,
       opmlImport: {
         imported: 2,

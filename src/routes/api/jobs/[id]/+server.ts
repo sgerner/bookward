@@ -46,9 +46,28 @@ function readCookieFromHeader(cookieHeader: string | null | undefined, name: str
 	return '';
 }
 
-function normalizeJobStatus(status: unknown): PublicJobStatus {
-	if (status === 'queued' || status === 'running' || status === 'complete' || status === 'failed') {
-		return status;
+function normalizeJobStatus(status: unknown, raw?: EngineJobRecord): PublicJobStatus {
+	const normalized = typeof status === 'string' ? status.trim().toLowerCase() : '';
+	if (normalized === 'queued' || normalized === 'running') {
+		return normalized;
+	}
+	if (normalized === 'complete' || normalized === 'completed' || normalized === 'done') {
+		return 'complete';
+	}
+	if (
+		normalized === 'failed' ||
+		normalized === 'error' ||
+		normalized === 'cancelled' ||
+		normalized === 'canceled' ||
+		normalized === 'aborted'
+	) {
+		return 'failed';
+	}
+	if (typeof raw?.error === 'string' && raw.error.trim()) {
+		return 'failed';
+	}
+	if (typeof raw?.finished_at === 'string' && raw.finished_at.trim()) {
+		return 'complete';
 	}
 	return 'queued';
 }
@@ -92,7 +111,7 @@ export const GET: RequestHandler = async ({ params, cookies, request, locals }) 
 			sessionCookie && !currentSessionToken()
 				? await withSessionToken(sessionCookie, fetchJob)
 				: await fetchJob();
-		const status = normalizeJobStatus(raw?.status);
+		const status = normalizeJobStatus(raw?.status, raw);
 		return Response.json(
 			{
 				id: typeof raw?.id === 'string' && raw.id.trim() ? raw.id : jobId,

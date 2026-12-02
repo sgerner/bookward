@@ -246,4 +246,368 @@ describe('job-tracker', () => {
 			})
 		).toBe('Source scan failed.');
 	});
+
+	it('leaves pending state on completed/cancelled/dropped jobs, guards self-referential follow-up cycles, and aborts stale polls on reset', async () => {
+		const BATCH_1_UUID = '990e8400-e29b-41d4-a716-446655440004';
+		const BATCH_2_UUID = 'aa0e8400-e29b-41d4-a716-446655440005';
+		const DROPPED_UUID = 'bb0e8400-e29b-41d4-a716-446655440006';
+		const CANCELLED_UUID = 'cc0e8400-e29b-41d4-a716-446655440007';
+
+		let pendingClearedCount = 0;
+		const completionNotices: string[] = [];
+		const failureNotices: string[] = [];
+
+		const fetchMock = vi
+			.fn()
+			// Batch 1 completes with remaining > 0, followup_job_id -> BATCH_2_UUID, plus self-referential job_id cycle attempt.
+			.mockResolvedValueOnce(
+				Response.json({
+					id: BATCH_1_UUID,
+					kind: 'candidate_quality',
+					status: 'completed',
+					result: {
+						remaining: 25,
+						followup_job_id: BATCH_2_UUID,
+						job_id: BATCH_1_UUID
+					},
+					error: null
+				})
+			)
+			// Dropped job returns 404.
+			.mockResolvedValueOnce(Response.json({ detail: 'Job not found' }, { status: 404 }))
+			// Cancelled job returns status: 'cancelled'.
+			.mockResolvedValueOnce(
+				Response.json({
+					id: CANCELLED_UUID,
+					kind: 'digest:manual',
+					status: 'cancelled',
+					result: null,
+					error: null
+				})
+			)
+			// Batch 2 completes with remaining: 0 and chains score_job_id -> SCORE_UUID.
+			.mockResolvedValueOnce(
+				Response.json({
+					id: BATCH_2_UUID,
+					kind: 'candidate_quality',
+					status: 'done',
+					result: {
+						remaining: 0,
+						followup_job_id: BATCH_1_UUID,
+						score_job_id: SCORE_UUID
+					},
+					error: null
+				})
+			)
+			// Chained score job finishes via finished_at fallback.
+			.mockResolvedValueOnce(
+				Response.json({
+					id: SCORE_UUID,
+					kind: 'score',
+					status: 'unknown_terminal',
+					finished_at: '2026-12-02T12:00:00Z',
+					result: { scored: 12 },
+					error: null
+				})
+			);
+
+		const tracker = createJobTracker({
+			fetchImpl: fetchMock as unknown as typeof fetch,
+			onCompletionNotice: (msg) => completionNotices.push(msg),
+			onFailureNotice: (msg) => failureNotices.push(msg),
+			onPendingCleared: () => {
+				pendingClearedCount += 1;
+			}
+		});
+
+		tracker.track({
+			jobIds: [BATCH_1_UUID],
+			actionKey: 'catalog-audit-full',
+			announceCompletion: true
+		});
+		tracker.track({
+			jobIds: [DROPPED_UUID],
+			actionKey: 'digest-retry',
+			announceCompletion: true
+		});
+		tracker.track({
+			jobIds: [CANCELLED_UUID],
+			actionKey: 'digest-run',
+			announceCompletion: true
+		});
+
+		expect(tracker.getState().catalogAuditRunning).toBe(true);
+		expect(tracker.getState().digestRunning).toBe(true);
+		expect(tracker.getState().pendingNoticeCount).toBe(3);
+		expect(tracker.getState().pendingActionKeys.has('catalog-audit-full')).toBe(true);
+		expect(tracker.getState().pendingActionKeys.has('digest-retry')).toBe(true);
+
+		// Poll 1: BATCH_1 chains to BATCH_2 (keeping pendingNoticeCount = 1), DROPPED_UUID drops, CANCELLED_UUID fails.
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(tracker.getState().pendingActionKeys.has('digest-retry')).toBe(false);
+		expect(tracker.getState().pendingActionKeys.has('digest-run')).toBe(false);
+		expect(tracker.getState().pendingActionKeys.has('catalog-audit-full')).toBe(true);
+		expect(tracker.getState().pendingNoticeCount).toBe(1);
+		expect(failureNotices).toEqual(['Digest could not be delivered.']);
+
+		// Poll 2: BATCH_2 completes (remaining: 0), emits audit completion notice, and chains SCORE_UUID with announceCompletion: false.
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(completionNotices).toEqual(['Catalog audit complete and recommendations queued for refresh.']);
+		expect(tracker.getState().pendingNoticeCount).toBe(0);
+		expect(tracker.getState().catalogAuditRunning).toBe(false);
+		expect(tracker.getState().scoringActive).toBe(true);
+		expect(tracker.hasJob(BATCH_1_UUID)).toBe(false);
+
+		// Poll 3: SCORE_UUID completes cleanly.
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(tracker.getState().activeCount).toBe(0);
+		expect(tracker.getState().scoringActive).toBe(false);
+
+		// Now verify a standalone dropped pending job triggers onPendingCleared so "In progress" never sticks.
+		fetchMock.mockResolvedValueOnce(Response.json({ detail: 'Gone' }, { status: 404 }));
+		tracker.track({
+			jobIds: [DROPPED_UUID],
+			actionKey: 'sync',
+			announceCompletion: true
+		});
+		expect(tracker.getState().pendingNoticeCount).toBe(1);
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(tracker.getState().pendingNoticeCount).toBe(0);
+		expect(tracker.getState().syncRunning).toBe(false);
+		expect(pendingClearedCount).toBe(1);
+
+		// Verify reset() aborts in-flight poll requests so stale responses cannot settle after profile switch.
+		let resolveSlowPoll: ((res: Response) => void) | null = null;
+		fetchMock.mockImplementationOnce(
+			() =>
+				new Promise<Response>((resolve) => {
+					resolveSlowPoll = resolve;
+				})
+		);
+		tracker.track({
+			jobIds: [SYNC_UUID],
+			actionKey: 'sync',
+			announceCompletion: true
+		});
+		const pollPromise = tracker.pollNow();
+		tracker.reset();
+		expect(tracker.getState().activeCount).toBe(0);
+		resolveSlowPoll!(
+			Response.json({
+				id: SYNC_UUID,
+				kind: 'sync',
+				status: 'complete',
+				result: {},
+				error: null
+			})
+		);
+		await pollPromise;
+		expect(completionNotices).toHaveLength(1);
+
+		tracker.destroy();
+	});
+
+	it('reuses #441 deltas without Discover reloads and fences stale or cross-view completions', async () => {
+		const { createActionJobCoordinator, createEmptyJobTrackerSnapshot } = await import(
+			'./job-tracker'
+		);
+
+		let activeView: 'discover' | 'sources' | 'settings' | 'decisions' | 'saved' = 'settings';
+		let trackerState = createEmptyJobTrackerSnapshot();
+		const appliedDeltas: unknown[] = [];
+		const discoverRefreshes: Array<{ resetPagination: boolean; refreshDecisions: boolean }> = [];
+		let historyReloads = 0;
+
+		const coordinator = createActionJobCoordinator({
+			getActiveView: () => activeView,
+			getTrackerState: () => trackerState,
+			applyDelta: (delta) => appliedDeltas.push(delta),
+			refreshDiscoverWorkspace: async (opts) => {
+				discoverRefreshes.push(opts);
+			},
+			reloadReadingHistoryItems: () => {
+				historyReloads += 1;
+			}
+		});
+
+		// 1. Digest and intermediate catalog-audit batches apply #441 deltas with zero Discover refreshes.
+		const digestJobSeq = coordinator.recordAction('digest-run');
+		await coordinator.handleSettledBatch({
+			completed: [
+				{
+					id: SYNC_UUID,
+					kind: 'digest:manual',
+					actionKey: 'digest-run',
+					sourceId: null,
+					announceCompletion: true,
+					trackedSeq: digestJobSeq,
+					result: { status: 'sent', items: 2, digest: { enabled: true, last_sent_at: '2026-12-02' } },
+					error: null
+				},
+				{
+					id: REBUILD_UUID,
+					kind: 'candidate_quality',
+					actionKey: 'catalog-audit-incremental',
+					sourceId: null,
+					announceCompletion: true,
+					trackedSeq: digestJobSeq,
+					result: {
+						remaining: 40,
+						followup_job_id: SCORE_UUID,
+						quality_summary: {
+							statuses: [{ quality_status: 'accepted', count: 10 }],
+							identifiers: { total: 10, with_isbn13: 8, with_catalog_match: 9 },
+							flags: {},
+							version: 'v1',
+							audit: { status: 'running', active: true, mode: 'incremental', remaining: 40, progress: 0.5 }
+						}
+					},
+					error: null
+				},
+				{
+					id: SOURCE_UUID,
+					kind: 'read_work_identities',
+					actionKey: 'history-rating',
+					sourceId: null,
+					announceCompletion: false,
+					trackedSeq: digestJobSeq,
+					result: { updated: 3, remaining: 0 },
+					error: null
+				}
+			],
+			failed: [],
+			dropped: []
+		});
+
+		expect(discoverRefreshes).toEqual([]);
+		expect(historyReloads).toBe(1);
+		expect(appliedDeltas).toHaveLength(2);
+
+		// 2. Stale digest job finishing after a newer digest-settings save must NOT overwrite profile.digest.
+		coordinator.recordAction('digest-settings');
+		await coordinator.handleSettledBatch({
+			completed: [
+				{
+					id: SYNC_UUID,
+					kind: 'digest:test:discord',
+					actionKey: 'digest-test-discord',
+					sourceId: null,
+					announceCompletion: true,
+					trackedSeq: digestJobSeq,
+					result: { status: 'sent', digest: { enabled: false, stale: true } },
+					error: null
+				}
+			],
+			failed: [],
+			dropped: []
+		});
+		expect(appliedDeltas).toHaveLength(2);
+
+		// 3. Stale source:<id> scan finishing after user disabled source #5 must NOT overwrite enabled: 0,
+		//    and cross-view completion on 'sources' defers Discover refresh until user returns to 'discover'.
+		activeView = 'sources';
+		const scanSeq = coordinator.recordAction('refresh-source-5', { sourceId: 5 });
+		// User disables source #5 while scan is in-flight:
+		coordinator.recordAction('toggle-source-5', { sourceId: 5 });
+
+		await coordinator.handleSettledBatch({
+			completed: [
+				{
+					id: SOURCE_UUID,
+					kind: 'source:5',
+					actionKey: 'refresh-source-5',
+					sourceId: 5,
+					announceCompletion: false,
+					trackedSeq: scanSeq,
+					result: {
+						collected: 6,
+						scored: 6,
+						source_id: 5,
+						source: {
+							id: 5,
+							name: 'Stale Feed',
+							url: 'https://books.example/feed.xml',
+							enabled: 1,
+							kind: 'web',
+							is_default: 0,
+							lifecycle: 'permanent',
+							last_status: 'ok:6',
+							last_scanned_at: '2026-12-02T12:00:00Z'
+						}
+					},
+					error: null
+				}
+			],
+			failed: [],
+			dropped: []
+		});
+
+		// Source #5 delta was skipped (stale), and Discover refresh was deferred (cross-view on 'sources')!
+		expect(appliedDeltas).toHaveLength(2);
+		expect(discoverRefreshes).toEqual([]);
+		expect(coordinator.hasPendingDiscoverRefresh()).toBe(true);
+
+		// Navigating back to 'discover' flushes the deferred refresh once.
+		activeView = 'discover';
+		await coordinator.flushDiscoverRefresh();
+		expect(discoverRefreshes).toEqual([{ resetPagination: false, refreshDecisions: true }]);
+		expect(coordinator.hasPendingDiscoverRefresh()).toBe(false);
+
+		// 4. Rapid consecutive rating mutations (#410 fence): older score job finishing while a newer
+		//    rating PUT request is still in-flight defers refresh until the newer mutation finishes.
+		activeView = 'discover';
+		const firstFence = coordinator.beginScoreMutation('history-rating');
+		firstFence.finish();
+		const secondFence = coordinator.beginScoreMutation('history-rating');
+
+		// First score job settles while second PUT /api/reading-history/[id] is still in-flight:
+		await coordinator.handleSettledBatch({
+			completed: [
+				{
+					id: SCORE_UUID,
+					kind: 'score',
+					actionKey: 'history-rating',
+					sourceId: null,
+					announceCompletion: false,
+					trackedSeq: firstFence.seq,
+					result: { scored: 20 },
+					error: null
+				}
+			],
+			failed: [],
+			dropped: []
+		});
+
+		// Must NOT refresh Discover yet while secondFence is in-flight!
+		expect(discoverRefreshes).toHaveLength(1);
+		expect(coordinator.hasPendingDiscoverRefresh()).toBe(true);
+
+		// Second PUT queues a second score job (scoringActive = true), then finishes HTTP PUT:
+		trackerState = { ...createEmptyJobTrackerSnapshot(), activeCount: 1, scoringActive: true };
+		secondFence.finish();
+		// Still deferred while second score job is actively running!
+		expect(discoverRefreshes).toHaveLength(1);
+
+		// Second score job settles -> flushes once with resetPagination: true!
+		trackerState = createEmptyJobTrackerSnapshot();
+		await coordinator.handleSettledBatch({
+			completed: [
+				{
+					id: REBUILD_UUID,
+					kind: 'score',
+					actionKey: 'history-rating',
+					sourceId: null,
+					announceCompletion: false,
+					trackedSeq: secondFence.seq,
+					result: { scored: 20 },
+					error: null
+				}
+			],
+			failed: [],
+			dropped: []
+		});
+		expect(discoverRefreshes).toHaveLength(2);
+		expect(discoverRefreshes[1]).toEqual({ resetPagination: true, refreshDecisions: false });
+		expect(coordinator.hasPendingDiscoverRefresh()).toBe(false);
+	});
 });

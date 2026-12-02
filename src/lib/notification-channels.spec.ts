@@ -260,4 +260,26 @@ describe('split notification channels', () => {
 
 		channels.destroy();
 	});
+
+	it('clears pending In progress notices via clearPending even when hover-paused without dismissing success or error notices', () => {
+		const channels = createNotificationChannels();
+
+		channels.announcePending('Refresh is still running (550e8400).');
+		channels.setPointerInside(true);
+		channels.setFocusInside(true);
+		expect(channels.getState().transientNotice?.pending).toBe(true);
+
+		channels.clearPending();
+		expect(channels.getState().transientNotice).toBeNull();
+
+		channels.announceSuccess('Sources scanned and recommendations refreshed.');
+		channels.clearPending();
+		expect(channels.getState().transientNotice?.heading).toBe('All set');
+
+		channels.announceError('Recommendation refresh failed.');
+		channels.clearPending();
+		expect(channels.getState().transientNotice?.heading).toBe('Action needs attention');
+
+		channels.destroy();
+	});
 });

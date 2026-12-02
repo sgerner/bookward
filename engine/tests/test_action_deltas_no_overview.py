@@ -240,7 +240,25 @@ def test_mutations_return_safe_deltas_and_do_not_grow_recommendation_runs(
         assert compact_res.status_code == 200
         assert "live_size_bytes" in compact_res.json()["status"]
 
-        # 7. None of these mutations triggered an overview rerank or persisted new run evidence!
+        # 7. Terminal source:<id> jobs enrich GET /api/jobs/{id} with serialized source deltas without overview runs.
+        failed_job_id = "99999999-8888-4777-8666-555555555555"
+        with transaction() as con:
+            con.execute(
+                "UPDATE sources SET last_status='error:Feed unavailable', last_attempted_at='2026-12-02T12:00:00Z' WHERE id=?",
+                (empty_source_id,),
+            )
+            con.execute(
+                "INSERT INTO jobs(id,kind,status,error,finished_at) VALUES(?,?, 'failed', 'Feed unavailable', '2026-12-02T12:00:00Z')",
+                (failed_job_id, f"source:{empty_source_id}"),
+            )
+        job_res = client.get(f"/api/jobs/{failed_job_id}", headers=headers)
+        assert job_res.status_code == 200
+        job_result = json.loads(job_res.json()["result"])
+        assert job_result["source_id"] == empty_source_id
+        assert job_result["source"]["id"] == empty_source_id
+        assert job_result["source"]["last_status"] == "error:Feed unavailable"
+
+        # 8. None of these mutations triggered an overview rerank or persisted new run evidence!
         after_runs, after_bytes = _run_and_evidence_totals()
         assert after_runs == baseline_runs
         assert after_bytes == baseline_bytes

@@ -167,4 +167,56 @@ describe('GET /api/jobs/[id]', () => {
 			message: 'Job not found'
 		});
 	});
+
+	it('normalizes completed/cancelled/finished_at terminal status variants and sanitizes nested source error statuses', async () => {
+		engineMock
+			.mockResolvedValueOnce({
+				id: VALID_UUID,
+				kind: 'source:7',
+				status: 'cancelled',
+				progress: 0.2,
+				result: JSON.stringify({
+					source_id: 7,
+					source: {
+						id: 7,
+						name: 'Private Feed',
+						url: 'https://books.example/feed.xml',
+						last_status:
+							'error:Client error for https://reader:topsecret@books.example/feed.xml at /var/lib/bookward/db.sqlite'
+					}
+				}),
+				error: null
+			})
+			.mockResolvedValueOnce({
+				id: VALID_UUID,
+				kind: 'score',
+				status: 'DONE',
+				progress: 0.7,
+				result: JSON.stringify({ scored: 9 }),
+				error: null,
+				finished_at: '2026-12-02T12:00:00Z'
+			});
+
+		const cancelledRes = await GET({
+			params: { id: VALID_UUID },
+			cookies: makeCookies('session-1'),
+			request: new Request(`http://bookward.test/api/jobs/${VALID_UUID}`),
+			locals: { user: { user_id: 'u1' } }
+		} as never);
+		const cancelledBody = await cancelledRes.json();
+		expect(cancelledBody.status).toBe('failed');
+		expect(JSON.stringify(cancelledBody)).not.toContain('topsecret');
+		expect(JSON.stringify(cancelledBody)).not.toContain('/var/lib/bookward');
+		expect(cancelledBody.result.source.last_status).toMatch(/^error:/);
+
+		const doneRes = await GET({
+			params: { id: VALID_UUID },
+			cookies: makeCookies('session-1'),
+			request: new Request(`http://bookward.test/api/jobs/${VALID_UUID}`),
+			locals: { user: { user_id: 'u1' } }
+		} as never);
+		const doneBody = await doneRes.json();
+		expect(doneBody.status).toBe('complete');
+		expect(doneBody.progress).toBe(1);
+	});
 });

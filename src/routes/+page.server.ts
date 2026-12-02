@@ -440,6 +440,15 @@ const withQueuedJobId = <T extends Record<string, unknown>>(
   const jobId = normalizeQueuedJobId(rawJobId);
   return jobId ? { ...payload, job_id: jobId } : payload;
 };
+const withQueuedJobIds = <T extends Record<string, unknown>>(
+  payload: T,
+  rawJobIds: readonly unknown[],
+) => {
+  const ids = collectQueuedJobIds(...rawJobIds);
+  if (ids.length === 0) return payload;
+  if (ids.length === 1) return { ...payload, job_id: ids[0] };
+  return { ...payload, job_id: ids[0], job_ids: ids };
+};
 const comparableSourceUrl = (value: string) => {
   try {
     return new URL(value).href;
@@ -658,16 +667,19 @@ async function handleOpmlImport(request: Request) {
       imported > 0
         ? `Added ${imported} ${noun}${suffix}; background scan queued.`
         : `No new sources added${suffix}.`;
-    return {
-      message: summary,
-      ...(imported > 0 ? { reloadWorkspace: true } : {}),
-      opmlImport: {
-        imported,
-        duplicates,
-        skipped,
-        skipReasons,
+    return withQueuedJobId(
+      {
+        message: summary,
+        ...(imported > 0 ? { reloadWorkspace: true } : {}),
+        opmlImport: {
+          imported,
+          duplicates,
+          skipped,
+          skipReasons,
+        },
       },
-    };
+      result.job_id,
+    );
   } catch (error) {
     return fail(engineStatus(error), { message: message(error) });
   }
@@ -2275,28 +2287,35 @@ export const actions: Actions = {
       );
       if (job.status === "complete") {
         const remaining = parseAuditRemaining(job.result);
+        const followupJobIds = parseAuditFollowupJobIds(job.result);
         if (remaining !== null && remaining > 0)
-          return {
-            message: `${modeLabel} batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
-            reloadWorkspace: false,
-            delta: qualityDelta
-              ? { catalogQuality: qualityDelta }
-              : {
-                  catalogAuditPatch: {
-                    status: "queued" as const,
-                    active: true,
-                    mode,
-                    remaining,
-                    job_id: queued.job_id,
-                    last_error: null,
+          return withQueuedJobIds(
+            {
+              message: `${modeLabel} batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
+              reloadWorkspace: false,
+              delta: qualityDelta
+                ? { catalogQuality: qualityDelta }
+                : {
+                    catalogAuditPatch: {
+                      status: "queued" as const,
+                      active: true,
+                      mode,
+                      remaining,
+                      job_id: queued.job_id,
+                      last_error: null,
+                    },
                   },
-                },
-          };
-        return {
-          message: `${modeLabel} complete and recommendations queued for refresh.`,
-          reloadWorkspace: true,
-          ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
-        };
+            },
+            followupJobIds,
+          );
+        return withQueuedJobIds(
+          {
+            message: `${modeLabel} complete and recommendations queued for refresh.`,
+            reloadWorkspace: true,
+            ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
+          },
+          followupJobIds,
+        );
       }
       const remainingSuffix =
         typeof queued.remaining === "number" && queued.remaining > 0
@@ -2352,29 +2371,36 @@ export const actions: Actions = {
       const retryMode = queued.mode === "full" ? ("full" as const) : ("incremental" as const);
       if (job.status === "complete") {
         const remaining = parseAuditRemaining(job.result);
+        const followupJobIds = parseAuditFollowupJobIds(job.result);
         if (remaining !== null && remaining > 0)
-          return {
-            message: `Catalog audit retry batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
-            reloadWorkspace: false,
-            delta: qualityDelta
-              ? { catalogQuality: qualityDelta }
-              : {
-                  catalogAuditPatch: {
-                    status: "queued" as const,
-                    active: true,
-                    mode: retryMode,
-                    remaining,
-                    job_id: queued.job_id,
-                    last_error: null,
-                    can_retry: false,
+          return withQueuedJobIds(
+            {
+              message: `Catalog audit retry batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
+              reloadWorkspace: false,
+              delta: qualityDelta
+                ? { catalogQuality: qualityDelta }
+                : {
+                    catalogAuditPatch: {
+                      status: "queued" as const,
+                      active: true,
+                      mode: retryMode,
+                      remaining,
+                      job_id: queued.job_id,
+                      last_error: null,
+                      can_retry: false,
+                    },
                   },
-                },
-          };
-        return {
-          message: "Catalog audit complete and recommendations queued for refresh.",
-          reloadWorkspace: true,
-          ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
-        };
+            },
+            followupJobIds,
+          );
+        return withQueuedJobIds(
+          {
+            message: "Catalog audit complete and recommendations queued for refresh.",
+            reloadWorkspace: true,
+            ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
+          },
+          followupJobIds,
+        );
       }
       return {
         message: `Catalog audit retry queued (${queued.job_id.slice(0, 8)}).`,
@@ -2769,6 +2795,19 @@ function parseAuditRemaining(result: string | null): number | null {
       : null;
   } catch {
     return null;
+  }
+}
+
+function parseAuditFollowupJobIds(result: string | null): string[] {
+  if (!result) return [];
+  try {
+    const parsed = JSON.parse(result) as {
+      followup_job_id?: unknown;
+      score_job_id?: unknown;
+    };
+    return collectQueuedJobIds(parsed?.followup_job_id, parsed?.score_job_id);
+  } catch {
+    return [];
   }
 }
 
