@@ -2762,6 +2762,62 @@ def _persist_llm_rerank_status(
     return updates
 
 
+def _record_llm_rerank_outcome(
+    llm_diag: Mapping[str, Any],
+    *,
+    profile_key: str,
+    llm_cfg: Mapping[str, Any],
+    top_k: int,
+    llm_mode: str,
+    error_override: Any = None,
+    private: dict | None = None,
+) -> None:
+    if llm_diag.get("applied") and not llm_diag.get("cached"):
+        llm_reranker.clear_circuit_breaker(profile_key)
+        _persist_llm_rerank_status(
+            status="succeeded",
+            error="",
+            private=private,
+        )
+    elif not llm_diag.get("applied") and llm_diag.get("reason") in {
+        "fallback",
+        "no_valid_ids",
+    }:
+        default_err = (
+            "LLM rankings did not match any candidate IDs"
+            if llm_diag.get("reason") == "no_valid_ids"
+            else "LLM reranking request failed"
+        )
+        raw_err = (
+            error_override
+            if error_override is not None and str(error_override).strip()
+            else (
+                (llm_reranker.last_rerank_error() or default_err)
+                if llm_diag.get("reason") == "fallback"
+                else default_err
+            )
+        )
+        err_msg = llm_reranker.sanitize_llm_error(
+            raw_err,
+            api_key=llm_cfg["api_key"],
+        )
+        llm_reranker.trip_circuit_breaker(
+            profile_key,
+            api_url=llm_cfg["api_url"],
+            api_key=llm_cfg["api_key"],
+            model=llm_cfg["model"],
+            error=err_msg,
+            top_k=top_k,
+            max_delta=settings.llm_rerank_max_delta,
+            mode=llm_mode,
+        )
+        _persist_llm_rerank_status(
+            status="failed",
+            error=err_msg,
+            private=private,
+        )
+
+
 def api_token_list():
     """Return token metadata without ever returning a token value."""
     return identity_store.list_profile_api_tokens(current_profile_id() or "legacy")
@@ -3308,6 +3364,23 @@ def _complete_tracked_recommendations(
                             if rerank_with_llm_sync is not _default_rerank_with_llm_sync
                             else llm_reranker.rerank_with_llm_sync
                         )
+
+                        def _on_background_llm_result(
+                            bg_diag: Mapping[str, Any], bg_error: str
+                        ) -> None:
+                            try:
+                                _record_llm_rerank_outcome(
+                                    bg_diag,
+                                    profile_key=profile_key,
+                                    llm_cfg=llm_cfg,
+                                    top_k=prepared["top_k"],
+                                    llm_mode=llm_mode,
+                                    error_override=bg_error or None,
+                                    private=None,
+                                )
+                            except (RestoreEpochError, ProfileDeletedError):
+                                return
+
                         direct_exception: Exception | None = None
                         try:
                             rerank_kwargs: dict[str, Any] = {
@@ -3316,9 +3389,13 @@ def _complete_tracked_recommendations(
                                 "api_url": llm_cfg["api_url"],
                                 "api_key": llm_cfg["api_key"],
                                 "model": llm_cfg["model"],
+                                "background_on_miss": True,
                             }
                             if rerank_fn is llm_reranker._DEFAULT_RERANK_SYNC_FN:
                                 rerank_kwargs["mode"] = llm_mode
+                                rerank_kwargs["on_background_result"] = (
+                                    _on_background_llm_result
+                                )
                             recommended, llm_diag = rerank_fn(
                                 prepared["read_rows"],
                                 recommended,
@@ -3335,46 +3412,15 @@ def _complete_tracked_recommendations(
                             recommended = unreranked_recommended
                             llm_diag = {"applied": False, "reason": "fallback"}
 
-                        if llm_diag.get("applied") and not llm_diag.get("cached"):
-                            llm_reranker.clear_circuit_breaker(profile_key)
-                            _persist_llm_rerank_status(
-                                status="succeeded",
-                                error="",
-                                private=prepared.get("private"),
-                            )
-                        elif not llm_diag.get("applied") and llm_diag.get("reason") in {
-                            "fallback",
-                            "no_valid_ids",
-                        }:
-                            default_err = (
-                                "LLM rankings did not match any candidate IDs"
-                                if llm_diag.get("reason") == "no_valid_ids"
-                                else "LLM reranking request failed"
-                            )
-                            raw_err = (
-                                direct_exception
-                                if direct_exception is not None
-                                else (llm_reranker.last_rerank_error() or default_err)
-                            )
-                            err_msg = llm_reranker.sanitize_llm_error(
-                                raw_err,
-                                api_key=llm_cfg["api_key"],
-                            )
-                            llm_reranker.trip_circuit_breaker(
-                                profile_key,
-                                api_url=llm_cfg["api_url"],
-                                api_key=llm_cfg["api_key"],
-                                model=llm_cfg["model"],
-                                error=err_msg,
-                                top_k=prepared["top_k"],
-                                max_delta=settings.llm_rerank_max_delta,
-                                mode=llm_mode,
-                            )
-                            _persist_llm_rerank_status(
-                                status="failed",
-                                error=err_msg,
-                                private=prepared.get("private"),
-                            )
+                        _record_llm_rerank_outcome(
+                            llm_diag,
+                            profile_key=profile_key,
+                            llm_cfg=llm_cfg,
+                            top_k=prepared["top_k"],
+                            llm_mode=llm_mode,
+                            error_override=direct_exception,
+                            private=prepared.get("private"),
+                        )
                     llm_rerank_output = llm_diag
                     cached = llm_diag.get("cached")
                     performance_logger.info(
@@ -3872,9 +3918,7 @@ def overview_payload(
         recommendations, run_id = _complete_tracked_recommendations(
             deferred_prepared, connection=None
         )
-        settings_payload["llm_rerank"] = safe_llm_rerank_settings(
-            connection=None, private=private
-        )
+        settings_payload["llm_rerank"] = safe_llm_rerank_settings(connection=None)
     served_recommended = sum(
         1 for item in recommendations if item.get("status") == "recommended"
     )
