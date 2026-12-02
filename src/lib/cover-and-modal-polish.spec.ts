@@ -23,6 +23,8 @@ type AstNode = {
 
 const routeTemplates = [
   "../routes/+page.svelte",
+  "./components/reader/MarkReadModal.svelte",
+  "./components/reader/LibrarrModal.svelte",
   "../routes/login/+page.svelte",
   "../routes/+error.svelte",
 ];
@@ -150,17 +152,22 @@ describe("cover proportions, intrinsic image sizes, and modal viewports", () => 
   });
 
   it("renders 2:3 modal cover boxes with underlying BookOpen fallbacks and 100dvh height caps", () => {
-    const source = readTemplate("../routes/+page.svelte");
+    const pageSource = readTemplate("../routes/+page.svelte");
+    const markReadSource = readTemplate("./components/reader/MarkReadModal.svelte");
+    const librarrSource = readTemplate("./components/reader/LibrarrModal.svelte");
     const modalPrimitiveSource = readTemplate("./components/ModalDialog.svelte");
-    expect(source).not.toContain("100vh");
+    expect(pageSource).not.toContain("100vh");
+    expect(markReadSource).not.toContain("100vh");
+    expect(librarrSource).not.toContain("100vh");
     expect(modalPrimitiveSource).not.toContain("100vh");
     expect(modalPrimitiveSource).toContain("max-h-[calc(100dvh-2rem)]");
     expect(modalPrimitiveSource).toContain("overflow-y-auto");
 
-    const ast = parse(source, { modern: true }).fragment;
+    const markReadAst = parse(markReadSource, { modern: true }).fragment;
+    const librarrAst = parse(librarrSource, { modern: true }).fragment;
 
     const markReadDialog = collectNodes(
-      ast,
+      markReadAst,
       (node) =>
         node.type === "Component" &&
         node.name === "ModalDialog" &&
@@ -172,14 +179,14 @@ describe("cover proportions, intrinsic image sizes, and modal viewports", () => 
     expect(markReadClass).toContain("overflow-y-auto");
 
     const librarrDialog = collectNodes(
-      ast,
+      librarrAst,
       (node) =>
         node.type === "Component" &&
         node.name === "ModalDialog" &&
         staticAttribute(node, "ariaLabelledby") === "librarr-search-title",
     )[0];
     expect(librarrDialog).toBeDefined();
-    const librarrSnippet = source.slice(librarrDialog.start, librarrDialog.end);
+    const librarrSnippet = librarrSource.slice(librarrDialog.start, librarrDialog.end);
     expect(librarrSnippet).toContain("max-h-[min(44rem,calc(100dvh-2rem))]");
     expect(librarrSnippet).toContain("max-h-[calc(100dvh-11rem)]");
 
