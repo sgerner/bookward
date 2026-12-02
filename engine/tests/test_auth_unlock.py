@@ -16,8 +16,8 @@ from afterword_engine.database import initialize
 from afterword_engine.main import app
 from afterword_engine.tenancy import profile_scope
 
-OWNER_CRED = f"owner-fixture-{uuid.uuid4().hex}"  # ggignore
-WRONG_CRED = f"wrong-fixture-{uuid.uuid4().hex}"  # ggignore
+OWNER_PASSWORD = f"owner-fixture-{uuid.uuid4().hex}"  # ggignore
+WRONG_PASSWORD = f"wrong-fixture-{uuid.uuid4().hex}"  # ggignore
 
 
 @pytest.fixture()
@@ -26,7 +26,7 @@ def identity_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "backup_dir", "")
     monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
     profiles.initialize_auth()
-    admin = profiles.create_first_admin("owner", OWNER_CRED)
+    admin = profiles.create_first_admin("owner", OWNER_PASSWORD)
     initialize(seed_demo=False)
     return admin
 
@@ -36,10 +36,10 @@ def test_single_row_session_attempts_shared_reauth_and_legacy_schema_upgrade(
 ):
     proxy_token = f"svc-{uuid.uuid4().hex}"
     monkeypatch.setattr(settings, "service_secret", proxy_token)
-    reader_cred = f"reader-{uuid.uuid4().hex}"
-    next_cred = f"next-{uuid.uuid4().hex}"
+    reader_password = f"reader-{uuid.uuid4().hex}"  # ggignore
+    next_password = f"next-{uuid.uuid4().hex}"  # ggignore
 
-    reader = profiles.create_account("single-row-reader", reader_cred)
+    reader = profiles.create_account("single-row-reader", reader_password)
     with profile_scope(reader["profile_id"]):
         initialize(seed_demo=False)
     session_1, _ = profiles.create_session(reader["id"])
@@ -54,17 +54,17 @@ def test_single_row_session_attempts_shared_reauth_and_legacy_schema_upgrade(
             (
                 "POST",
                 "/auth/password/change",
-                {"current_password": WRONG_CRED, "new_password": next_cred},
+                {"current_password": WRONG_PASSWORD, "new_password": next_password},
             ),
             (
                 "POST",
                 "/auth/account/reset-history",
-                {"current_password": WRONG_CRED, "confirm": "RESET"},
+                {"current_password": WRONG_PASSWORD, "confirm": "RESET"},
             ),
             (
                 "DELETE",
                 "/auth/account",
-                {"current_password": WRONG_CRED, "confirm": "DELETE"},
+                {"current_password": WRONG_PASSWORD, "confirm": "DELETE"},
             ),
         )
         for idx in range(profiles.LOGIN_FAILURE_LIMIT):
@@ -94,7 +94,7 @@ def test_single_row_session_attempts_shared_reauth_and_legacy_schema_upgrade(
         assert (
             client.post(
                 "/auth/password/change",
-                json={"current_password": reader_cred, "new_password": next_cred},
+                json={"current_password": reader_password, "new_password": next_password},
                 headers={
                     "x-bookward-service": proxy_token,
                     "x-bookward-client-ip": "198.51.100.200",
@@ -106,7 +106,7 @@ def test_single_row_session_attempts_shared_reauth_and_legacy_schema_upgrade(
         assert (
             client.post(
                 "/auth/password/change",
-                json={"current_password": reader_cred, "new_password": next_cred},
+                json={"current_password": reader_password, "new_password": next_password},
                 headers={
                     "x-bookward-service": proxy_token,
                     "x-bookward-client-ip": "203.0.113.44",
@@ -217,8 +217,8 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
 ):
     proxy_token = f"svc-{uuid.uuid4().hex}"
     monkeypatch.setattr(settings, "service_secret", proxy_token)
-    reader_cred = f"reader-{uuid.uuid4().hex}"
-    reader = profiles.create_account("cli-unlock-reader", reader_cred)
+    reader_password = f"reader-{uuid.uuid4().hex}"  # ggignore
+    reader = profiles.create_account("cli-unlock-reader", reader_password)
     with profile_scope(reader["profile_id"]):
         initialize(seed_demo=False)
 
@@ -240,7 +240,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
                 assert (
                     client.post(
                         "/auth/login",
-                        json={"username": "cli-unlock-reader", "password": WRONG_CRED},
+                        json={"username": "cli-unlock-reader", "password": WRONG_PASSWORD},  # ggignore
                         headers=headers,
                     ).status_code
                     == 401
@@ -248,7 +248,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
             assert (
                 client.post(
                     "/auth/login",
-                    json={"username": "cli-unlock-reader", "password": reader_cred},
+                    json={"username": "cli-unlock-reader", "password": reader_password},  # ggignore
                     headers=headers,
                 ).status_code
                 == 429
@@ -259,7 +259,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
             assert "Unlocked account cli-unlock-reader" in out
             recovered = client.post(
                 "/auth/login",
-                json={"username": "cli-unlock-reader", "password": reader_cred},
+                json={"username": "cli-unlock-reader", "password": reader_password},  # ggignore
                 headers=headers,
             )
             assert recovered.status_code == 200
@@ -275,7 +275,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
             assert (
                 client.post(
                     "/auth/account/reset-history",
-                    json={"current_password": WRONG_CRED, "confirm": "RESET"},
+                    json={"current_password": WRONG_PASSWORD, "confirm": "RESET"},
                     headers=acct_headers,
                 ).status_code
                 == 401
@@ -283,7 +283,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
         assert (
             client.post(
                 "/auth/account/reset-history",
-                json={"current_password": reader_cred, "confirm": "RESET"},
+                json={"current_password": reader_password, "confirm": "RESET"},
                 headers=acct_headers,
             ).status_code
             == 429
@@ -292,7 +292,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
         assert (
             client.post(
                 "/auth/account/reset-history",
-                json={"current_password": reader_cred, "confirm": "RESET"},
+                json={"current_password": reader_password, "confirm": "RESET"},
                 headers=acct_headers,
             ).status_code
             == 200
@@ -307,7 +307,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
             assert (
                 client.post(
                     "/auth/login",
-                    json={"username": "cli-unlock-reader", "password": WRONG_CRED},
+                    json={"username": "cli-unlock-reader", "password": WRONG_PASSWORD},  # ggignore
                     headers=login_headers,
                 ).status_code
                 == 401
@@ -315,7 +315,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
             assert (
                 client.post(
                     "/auth/account/reset-history",
-                    json={"current_password": WRONG_CRED, "confirm": "RESET"},
+                    json={"current_password": WRONG_PASSWORD, "confirm": "RESET"},
                     headers=acct_headers,
                 ).status_code
                 == 401
@@ -324,7 +324,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
         assert (
             client.post(
                 "/auth/account/reset-history",
-                json={"current_password": reader_cred, "confirm": "RESET"},
+                json={"current_password": reader_password, "confirm": "RESET"},
                 headers=acct_headers,
             ).status_code
             == 200
@@ -332,7 +332,7 @@ def test_auth_admin_unlock_ip_formats_cidrs_paired_sessions_and_exit_codes(
         assert (
             client.post(
                 "/auth/login",
-                json={"username": "cli-unlock-reader", "password": reader_cred},
+                json={"username": "cli-unlock-reader", "password": reader_password},  # ggignore
                 headers=login_headers,
             ).status_code
             == 429

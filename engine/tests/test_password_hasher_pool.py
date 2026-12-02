@@ -18,8 +18,8 @@ from afterword_engine.database import initialize
 from afterword_engine.main import app
 from afterword_engine.tenancy import profile_scope
 
-OWNER_CRED = f"owner-fixture-{uuid.uuid4().hex}"  # ggignore
-WRONG_CRED = f"wrong-fixture-{uuid.uuid4().hex}"  # ggignore
+OWNER_PASSWORD = f"owner-fixture-{uuid.uuid4().hex}"  # ggignore
+WRONG_PASSWORD = f"wrong-fixture-{uuid.uuid4().hex}"  # ggignore
 
 
 @pytest.fixture()
@@ -28,12 +28,11 @@ def identity_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "backup_dir", "")
     monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
     profiles.initialize_auth()
-    admin = profiles.create_first_admin("owner", OWNER_CRED)
+    admin = profiles.create_first_admin("owner", OWNER_PASSWORD)
     initialize(seed_demo=False)
     return admin
 
 
-@pytest.mark.production_kdf
 def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry_after(
     identity_store, monkeypatch
 ):
@@ -58,9 +57,9 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
 
     proxy_token = f"svc-{uuid.uuid4().hex}"
     monkeypatch.setattr(settings, "service_secret", proxy_token)
-    reader_cred = f"reader-{uuid.uuid4().hex}"
-    next_cred = f"next-{uuid.uuid4().hex}"
-    reader = profiles.create_account("pool-reader", reader_cred)
+    reader_password = f"reader-{uuid.uuid4().hex}"  # ggignore
+    next_password = f"next-{uuid.uuid4().hex}"  # ggignore
+    reader = profiles.create_account("pool-reader", reader_password)
     with profile_scope(reader["profile_id"]):
         initialize(seed_demo=False)
     reader_session, _ = profiles.create_session(reader["id"])
@@ -68,14 +67,14 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
 
     # Seed a rate-limited IP and rate-limited session so we can prove 429 returns before the semaphore.
     locked_ip = "198.51.100.77"
-    locked_reader = profiles.create_account("locked-reader", reader_cred)
+    locked_reader = profiles.create_account("locked-reader", reader_password)
     locked_session, _ = profiles.create_session(locked_reader["id"])
     for _ in range(profiles.LOGIN_FAILURE_LIMIT):
-        assert profiles.authenticate_local("owner", WRONG_CRED, locked_ip) is None
+        assert profiles.authenticate_local("owner", WRONG_PASSWORD, locked_ip) is None
         assert (
             profiles.authenticate_local(
                 "locked-reader",
-                WRONG_CRED,
+                WRONG_PASSWORD,
                 f"session:{hashlib.sha256(locked_session.encode()).hexdigest()}",
                 scope="session",
                 client_address="198.51.100.78",
@@ -131,14 +130,14 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
             holder_1 = asyncio.create_task(
                 ac.post(
                     "/auth/login",
-                    json={"username": "owner", "password": OWNER_CRED},
+                    json={"username": "owner", "password": OWNER_PASSWORD},  # ggignore
                     headers={"x-bookward-client-ip": "203.0.113.10"},
                 )
             )
             holder_2 = asyncio.create_task(
                 ac.post(
                     "/auth/login",
-                    json={"username": "unknown-person", "password": WRONG_CRED},
+                    json={"username": "unknown-person", "password": WRONG_PASSWORD},  # ggignore
                     headers={"x-bookward-client-ip": "203.0.113.11"},
                 )
             )
@@ -159,7 +158,7 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
             # Rate-limited login and /account endpoints return 429 immediately before semaphore wait.
             login_429 = await ac.post(
                 "/auth/login",
-                json={"username": "owner", "password": OWNER_CRED},
+                json={"username": "owner", "password": OWNER_PASSWORD},  # ggignore
                 headers={"x-bookward-client-ip": locked_ip},
             )
             assert login_429.status_code == 429
@@ -167,7 +166,7 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
 
             pw_429 = await ac.post(
                 "/auth/password/change",
-                json={"current_password": WRONG_CRED, "new_password": next_cred},
+                json={"current_password": WRONG_PASSWORD, "new_password": next_password},
                 headers={
                     "x-bookward-session": locked_session,
                     "x-bookward-client-ip": "198.51.100.78",
@@ -177,7 +176,7 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
 
             reset_429 = await ac.post(
                 "/auth/account/reset-history",
-                json={"current_password": WRONG_CRED, "confirm": "RESET"},
+                json={"current_password": WRONG_PASSWORD, "confirm": "RESET"},
                 headers={
                     "x-bookward-session": locked_session,
                     "x-bookward-client-ip": "198.51.100.78",
@@ -188,7 +187,7 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
             delete_429 = await ac.request(
                 "DELETE",
                 "/auth/account",
-                json={"current_password": WRONG_CRED, "confirm": "DELETE"},
+                json={"current_password": WRONG_PASSWORD, "confirm": "DELETE"},
                 headers={
                     "x-bookward-session": locked_session,
                     "x-bookward-client-ip": "198.51.100.78",
@@ -200,12 +199,12 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
             busy_checks = [
                 await ac.post(
                     "/auth/login",
-                    json={"username": "owner", "password": OWNER_CRED},
+                    json={"username": "owner", "password": OWNER_PASSWORD},  # ggignore
                     headers={"x-bookward-client-ip": "203.0.113.90"},
                 ),
                 await ac.post(
                     "/auth/password/change",
-                    json={"current_password": reader_cred, "new_password": next_cred},
+                    json={"current_password": reader_password, "new_password": next_password},
                     headers={
                         "x-bookward-session": reader_session,
                         "x-bookward-client-ip": "203.0.113.91",
@@ -213,7 +212,7 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
                 ),
                 await ac.post(
                     "/auth/account/reset-history",
-                    json={"current_password": reader_cred, "confirm": "RESET"},
+                    json={"current_password": reader_password, "confirm": "RESET"},
                     headers={
                         "x-bookward-session": reader_session,
                         "x-bookward-client-ip": "203.0.113.91",
@@ -222,7 +221,7 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
                 await ac.request(
                     "DELETE",
                     "/auth/account",
-                    json={"current_password": reader_cred, "confirm": "DELETE"},
+                    json={"current_password": reader_password, "confirm": "DELETE"},
                     headers={
                         "x-bookward-session": reader_session,
                         "x-bookward-client-ip": "203.0.113.91",
@@ -232,7 +231,7 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
                     "/admin/accounts",
                     json={
                         "username": "queued-user",
-                        "password": next_cred,
+                        "password": next_password,  # ggignore
                         "display_name": "Queued",
                         "role": "user",
                     },
@@ -240,7 +239,7 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
                 ),
                 await ac.post(
                     f"/admin/accounts/{reader['id']}/password",
-                    json={"password": next_cred},
+                    json={"password": next_password},
                     headers={"x-bookward-session": admin_session},
                 ),
                 await ac.request(
@@ -248,7 +247,7 @@ def test_password_routes_are_async_and_enforce_bounded_argon2_pool_and_503_retry
                     f"/admin/accounts/{reader['id']}",
                     json={
                         "confirm_username": "pool-reader",
-                        "current_password": OWNER_CRED,
+                        "current_password": OWNER_PASSWORD,
                     },
                     headers={"x-bookward-session": admin_session},
                 ),
@@ -283,20 +282,22 @@ def test_cancelled_and_disconnected_requests_bound_concurrent_hashes_and_preserv
     active_count = 0
     peak_active = 0
     started_count = 0
-    max_queue_depth = 0
+    max_total_in_flight = 0
+    max_queue_while_saturated = 0
     gate_first_wave = True
 
     class CancellationProbeHasher:
         def _run_gated(self):
-            nonlocal active_count, peak_active, started_count, max_queue_depth
+            nonlocal active_count, peak_active, started_count
+            nonlocal max_total_in_flight, max_queue_while_saturated
             with count_lock:
                 started_count += 1
                 active_count += 1
                 peak_active = max(peak_active, active_count)
-                max_queue_depth = max(
-                    max_queue_depth, password_hasher.queued_password_hashes()
-                )
-                if active_count >= 2:
+                queued_now = password_hasher.queued_password_hashes()
+                max_total_in_flight = max(max_total_in_flight, active_count + queued_now)
+                if active_count >= password_hasher.PASSWORD_HASHER_CONCURRENCY:
+                    max_queue_while_saturated = max(max_queue_while_saturated, queued_now)
                     both_entered.set()
                 should_wait = gate_first_wave
             try:
@@ -318,7 +319,6 @@ def test_cancelled_and_disconnected_requests_bound_concurrent_hashes_and_preserv
             return real_hasher.check_needs_rehash(encoded)
 
     monkeypatch.setattr(profiles, "PASSWORD_HASHER", CancellationProbeHasher())
-    monkeypatch.setattr(profiles, "PASSWORD_HASHER_WAIT_SECONDS", 0.06)
 
     async def exercise_cancellation_and_disconnect():
         nonlocal gate_first_wave
@@ -327,7 +327,7 @@ def test_cancelled_and_disconnected_requests_bound_concurrent_hashes_and_preserv
         with pytest.raises(password_hasher.PasswordRequestAbortedError):
             await profiles.authenticate_local_async(
                 "owner",
-                OWNER_CRED,
+                OWNER_PASSWORD,
                 "203.0.113.1",
                 is_disconnected=lambda: True,
             )
@@ -336,11 +336,12 @@ def test_cancelled_and_disconnected_requests_bound_concurrent_hashes_and_preserv
         # 2) Start 2 concurrent hashes and cancel BOTH tasks mid-execution while worker threads
         # are still running Argon2. Their semaphore slots MUST remain held until the worker
         # threads complete, preventing subsequent requests from piling up in the executor queue.
+        monkeypatch.setattr(profiles, "PASSWORD_HASHER_WAIT_SECONDS", 5.0)
         in_flight_1 = asyncio.create_task(
-            profiles.authenticate_local_async("owner", OWNER_CRED, "203.0.113.2")
+            profiles.authenticate_local_async("owner", OWNER_PASSWORD, "203.0.113.2")
         )
         in_flight_2 = asyncio.create_task(
-            profiles.authenticate_local_async("owner", WRONG_CRED, "203.0.113.3")
+            profiles.authenticate_local_async("owner", WRONG_PASSWORD, "203.0.113.3")
         )
         assert await asyncio.to_thread(both_entered.wait, 5.0)
         assert password_hasher.active_password_hashes() == 2
@@ -352,26 +353,30 @@ def test_cancelled_and_disconnected_requests_bound_concurrent_hashes_and_preserv
         # Worker threads are still executing C-level Argon2 work.
         assert password_hasher.active_password_hashes() == 2
 
-        # 3) Launch 8 follow-up tasks while the 2 cancelled worker threads are still running:
-        # 4 cancelled mid-wait + 4 allowed to hit the 60ms wait budget. None may start a hash
-        # or enter _PASSWORD_HASHER_EXECUTOR._work_queue while both worker threads are busy.
+        # 3a) Launch 4 waiters that enter the semaphore queue and are cancelled mid-wait.
+        entered_waiters = 0
+        all_waiters_queued = asyncio.Event()
+
+        def waiter_probe() -> bool:
+            nonlocal entered_waiters
+            entered_waiters += 1
+            if entered_waiters >= 4:
+                all_waiters_queued.set()
+            return False
+
         cancelled_waiters = [
             asyncio.create_task(
                 profiles.authenticate_local_async(
-                    "owner", OWNER_CRED, f"203.0.113.{20 + idx}"
+                    "owner",
+                    OWNER_PASSWORD,
+                    f"203.0.113.{20 + idx}",
+                    is_disconnected=waiter_probe,
                 )
             )
             for idx in range(4)
         ]
-        saturated_waiters = [
-            asyncio.create_task(
-                profiles.authenticate_local_async(
-                    "owner", OWNER_CRED, f"203.0.113.{40 + idx}"
-                )
-            )
-            for idx in range(4)
-        ]
-        await asyncio.sleep(0.015)
+        await asyncio.wait_for(all_waiters_queued.wait(), timeout=5.0)
+        await asyncio.sleep(0)
         assert started_count == 2
         assert password_hasher.queued_password_hashes() == 0
 
@@ -384,6 +389,16 @@ def test_cancelled_and_disconnected_requests_bound_concurrent_hashes_and_preserv
             isinstance(item, asyncio.CancelledError) for item in cancelled_outcomes
         )
 
+        # 3b) Launch 4 saturated waiters with a short wait budget while both slots remain held.
+        monkeypatch.setattr(profiles, "PASSWORD_HASHER_WAIT_SECONDS", 0.05)
+        saturated_waiters = [
+            asyncio.create_task(
+                profiles.authenticate_local_async(
+                    "owner", OWNER_PASSWORD, f"203.0.113.{40 + idx}"
+                )
+            )
+            for idx in range(4)
+        ]
         saturated_outcomes = await asyncio.gather(
             *saturated_waiters, return_exceptions=True
         )
@@ -393,25 +408,34 @@ def test_cancelled_and_disconnected_requests_bound_concurrent_hashes_and_preserv
         )
         assert started_count == 2
         assert peak_active == 2
-        assert max_queue_depth == 0
+        assert max_total_in_flight <= 2
+        assert max_queue_while_saturated == 0
+        assert password_hasher.queued_password_hashes() == 0
 
         # 4) Queue a client that disconnects while waiting for a busy slot: once the first wave
         # finishes, it must release its permit immediately without starting a 3rd hash.
-        disconnected_flag = False
+        monkeypatch.setattr(profiles, "PASSWORD_HASHER_WAIT_SECONDS", 5.0)
+        probe_calls = 0
+        reached_limiter = asyncio.Event()
 
         async def disconnect_probe() -> bool:
-            return disconnected_flag
+            nonlocal probe_calls
+            probe_calls += 1
+            if probe_calls == 1:
+                reached_limiter.set()
+                return False
+            return True
 
         disconnecting_waiter = asyncio.create_task(
             profiles.authenticate_local_async(
                 "owner",
-                OWNER_CRED,
+                OWNER_PASSWORD,
                 "203.0.113.99",
                 is_disconnected=disconnect_probe,
             )
         )
-        await asyncio.sleep(0.01)
-        disconnected_flag = True
+        await asyncio.wait_for(reached_limiter.wait(), timeout=5.0)
+        await asyncio.sleep(0)
         gate_first_wave = False
         release_first_wave.set()
 
@@ -421,7 +445,7 @@ def test_cancelled_and_disconnected_requests_bound_concurrent_hashes_and_preserv
 
         # Wait briefly for both worker completion callbacks to return permits to the event loop,
         # then verify full concurrency (2 simultaneous HTTP logins) succeeds cleanly.
-        deadline = asyncio.get_running_loop().time() + 2.0
+        deadline = asyncio.get_running_loop().time() + 5.0
         while password_hasher.active_password_hashes() > 0:
             assert asyncio.get_running_loop().time() < deadline
             await asyncio.sleep(0.01)
@@ -436,19 +460,21 @@ def test_cancelled_and_disconnected_requests_bound_concurrent_hashes_and_preserv
             ok_1, ok_2 = await asyncio.gather(
                 ac.post(
                     "/auth/login",
-                    json={"username": "owner", "password": OWNER_CRED},
+                    json={"username": "owner", "password": OWNER_PASSWORD},  # ggignore
                     headers={"x-bookward-client-ip": "203.0.113.101"},
                 ),
                 ac.post(
                     "/auth/login",
-                    json={"username": "owner", "password": WRONG_CRED},
+                    json={"username": "owner", "password": WRONG_PASSWORD},  # ggignore
                     headers={"x-bookward-client-ip": "203.0.113.102"},
                 ),
             )
             assert ok_1.status_code == 200
             assert ok_2.status_code == 401
 
-        assert peak_active <= 2
-        assert max_queue_depth == 0
+        assert peak_active == 2
+        assert max_total_in_flight <= 2
+        assert max_queue_while_saturated == 0
+        assert password_hasher.queued_password_hashes() == 0
 
     asyncio.run(exercise_cancellation_and_disconnect())

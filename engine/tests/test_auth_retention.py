@@ -13,8 +13,8 @@ from afterword_engine import auth_retention, backups, profiles
 from afterword_engine.config import settings
 from afterword_engine.database import initialize
 
-OWNER_CRED = f"owner-fixture-{uuid.uuid4().hex}"  # ggignore
-WRONG_CRED = f"wrong-fixture-{uuid.uuid4().hex}"  # ggignore
+OWNER_PASSWORD = f"owner-fixture-{uuid.uuid4().hex}"  # ggignore
+WRONG_PASSWORD = f"wrong-fixture-{uuid.uuid4().hex}"  # ggignore
 
 
 @pytest.fixture()
@@ -23,7 +23,7 @@ def identity_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "backup_dir", "")
     monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
     profiles.initialize_auth()
-    admin = profiles.create_first_admin("owner", OWNER_CRED)
+    admin = profiles.create_first_admin("owner", OWNER_PASSWORD)
     initialize(seed_demo=False)
     return admin
 
@@ -33,10 +33,10 @@ def test_login_attempts_index_query_plan_and_row_cap_preserves_active_lockouts(
 ):
     now_dt = datetime(2026, 12, 2, 12, 0, 0, tzinfo=UTC)
     monkeypatch.setattr(profiles, "utc_now", lambda: now_dt)
-    reader_cred = f"reader-{uuid.uuid4().hex}"
-    profiles.create_account("retention-reader", reader_cred)
-    locked_cred = f"locked-{uuid.uuid4().hex}"
-    profiles.create_account("locked-victim", locked_cred)
+    reader_password = f"reader-{uuid.uuid4().hex}"  # ggignore
+    profiles.create_account("retention-reader", reader_password)
+    locked_password = f"locked-{uuid.uuid4().hex}"  # ggignore
+    profiles.create_account("locked-victim", locked_password)
 
     # 1) EXPLAIN QUERY PLAN confirms idx_login_attempts_attempted_at is used by age pruning.
     cutoff_dt = now_dt - auth_retention.LOGIN_ATTEMPT_RETENTION
@@ -109,11 +109,11 @@ def test_login_attempts_index_query_plan_and_row_cap_preserves_active_lockouts(
     # Authenticate retention-reader and verify cap <= 10,000, >24h rows pruned,
     # same-day <24h space-delimited row preserved, and locked-victim's active lockout stays enforced!
     assert (
-        profiles.authenticate_local("retention-reader", reader_cred, "203.0.113.60")
+        profiles.authenticate_local("retention-reader", reader_password, "203.0.113.60")
         is not None
     )
     with pytest.raises(profiles.LoginRateLimitError):
-        profiles.authenticate_local("locked-victim", locked_cred, "203.0.113.77")
+        profiles.authenticate_local("locked-victim", locked_password, "203.0.113.77")
 
     with profiles.auth_connect() as con:
         count_after_auth = con.execute("SELECT COUNT(*) FROM login_attempts").fetchone()[0]
@@ -138,8 +138,8 @@ def test_prune_auth_registry_preserves_active_sessions_and_unexpired_auth_state(
     now_dt = datetime(2026, 12, 2, 12, 0, 0, tzinfo=UTC)
     monkeypatch.setattr(profiles, "utc_now", lambda: now_dt)
 
-    reader_cred = f"reader-{uuid.uuid4().hex}"
-    reader = profiles.create_account("active-reader", reader_cred, "Active Reader")
+    reader_password = f"reader-{uuid.uuid4().hex}"  # ggignore
+    reader = profiles.create_account("active-reader", reader_password, "Active Reader")
     sso_reader = profiles.create_oidc_account(
         "https://idp.example.test",
         "sso-subject-keep",
