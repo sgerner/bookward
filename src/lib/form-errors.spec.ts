@@ -199,6 +199,11 @@ describe('form-errors utilities', () => {
 		const handleFailure = capturedSubmit!({ formElement })!;
 		expect(events).toEqual(['start']);
 
+		// While the first submit is in flight, repeated activation on the same form cancels via per-form pending state
+		const cancelInFlight = vi.fn();
+		expect(capturedSubmit!({ formElement, cancel: cancelInFlight })).toBeUndefined();
+		expect(cancelInFlight).toHaveBeenCalledTimes(1);
+
 		await handleFailure({
 			result: { type: 'failure', status: 400, data: { error: true } },
 			update: updateFailure
@@ -208,8 +213,51 @@ describe('form-errors utilities', () => {
 		expect(detailsParent.open).toBe(true);
 		expect(focusSpy).toHaveBeenCalledTimes(1);
 
+		// Hook-level result.type === 'error' coordinates with #382 setFormError without calling update(), and recovers pending state
+		const setFormError = vi.fn();
 		const nextFinish = vi.fn();
-		action.update({ onFinish: nextFinish });
+		action.update({
+			formId: 'resetPassword-1',
+			setFormError,
+			onFinish: nextFinish
+		});
+		const hookErrorUpdate = vi.fn();
+		const handleHookError = capturedSubmit!({
+			formElement,
+			action: new URL('http://bookward.test/admin?/resetPassword')
+		})!;
+		await handleHookError({
+			result: { type: 'error', status: 403, error: { message: 'CSRF origin mismatch.' } },
+			update: hookErrorUpdate
+		});
+		expect(hookErrorUpdate).not.toHaveBeenCalled();
+		expect(setFormError).toHaveBeenCalledWith({
+			formId: 'resetPassword-1',
+			error: true,
+			message: 'CSRF origin mismatch.',
+			fieldErrors: {}
+		});
+		expect(nextFinish).toHaveBeenCalledTimes(1);
+
+		// Thrown update() error reports via setFormError and still resets pending state so retry succeeds
+		const thrownUpdate = vi.fn().mockRejectedValue(new Error('Client navigation failed.'));
+		const handleThrown = capturedSubmit!({
+			formElement,
+			action: new URL('http://bookward.test/admin?/resetPassword')
+		})!;
+		await handleThrown({
+			result: { type: 'success', status: 200 },
+			update: thrownUpdate
+		});
+		expect(setFormError).toHaveBeenLastCalledWith({
+			formId: 'resetPassword-1',
+			error: true,
+			message: 'Client navigation failed.',
+			fieldErrors: {}
+		});
+		expect(nextFinish).toHaveBeenCalledTimes(2);
+
+		// Retry after failure succeeds cleanly
 		const updateSuccess = vi.fn().mockResolvedValue(undefined);
 		const handleSuccess = capturedSubmit!({ formElement })!;
 		await handleSuccess({
@@ -217,7 +265,7 @@ describe('form-errors utilities', () => {
 			update: updateSuccess
 		});
 		expect(updateSuccess).toHaveBeenCalledWith({ reset: true });
-		expect(nextFinish).toHaveBeenCalledTimes(1);
+		expect(nextFinish).toHaveBeenCalledTimes(3);
 
 		action.destroy();
 		expect(destroySpy).toHaveBeenCalledTimes(1);

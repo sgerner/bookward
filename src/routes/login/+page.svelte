@@ -282,19 +282,4 @@
 		cursor: not-allowed;
 		opacity: 0.65;
 	}
-
-	.login-submit:not(:disabled):focus-visible {
-		outline: 2px solid var(--focus-ring-outer);
-		outline-offset: 2px;
-		box-shadow:
-			0 0 0 2px var(--focus-ring-inner),
-			0 0 0 4px var(--focus-ring-outer);
-	}
-
-	@media (forced-colors: active) {
-		.login-submit:not(:disabled):focus-visible {
-			outline: 2px solid Highlight;
-			outline-offset: 2px;
-		}
-	}
 </style>

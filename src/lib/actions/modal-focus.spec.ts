@@ -28,9 +28,12 @@ import {
   resolveChromeBinary,
   spawnIsolatedChrome,
 } from "../test-chrome";
-import { modalFocus, resolveFocusTarget } from "./modal-focus";
+import { isFocusableTarget, modalFocus, resolveFocusTarget } from "./modal-focus";
 
 class FakeElement {
+  tagName = "BUTTON";
+  open?: boolean;
+  parentElement: FakeElement | null = null;
   tabIndex = 0;
   isConnected = true;
   visibility = "visible";
@@ -246,24 +249,39 @@ describe("modalFocus", () => {
     expect(fakeDocument.activeElement).toBe(trigger);
   });
 
-  it("contains focus inside the active modal on focusout when a focused control becomes disabled or disconnected", () => {
-    const { dialog, initial, secondary } = createDialogWithControls();
-    const handle = modalFocus(dialog as unknown as HTMLElement);
+  it("treats non-summary descendants inside closed <details> as unfocusable while allowing direct <summary> and open <details> controls", () => {
+    const details = new FakeElement();
+    details.tagName = "DETAILS";
+    details.open = false;
 
-    secondary.focus();
-    expect(fakeDocument.activeElement).toBe(secondary);
+    const summary = new FakeElement();
+    summary.tagName = "SUMMARY";
+    summary.parentElement = details;
 
-    // Simulate secondary button becoming disabled and blurring focus to null/body
-    secondary.setAttribute("disabled", "");
-    fakeDocument.activeElement = null;
-    for (const listener of dialog.listeners.get("focusout") ?? []) {
-      listener({ target: secondary, relatedTarget: null } as unknown as Event);
-    }
+    const form = new FakeElement();
+    form.tagName = "FORM";
+    form.parentElement = details;
 
-    expect(fakeDocument.activeElement).toBe(initial);
+    const saveBtn = new FakeElement();
+    saveBtn.parentElement = form;
 
-    handle.destroy();
-    expect(dialog.listeners.get("focusout")?.size ?? 0).toBe(0);
+    expect(isFocusableTarget(saveBtn as unknown as Element)).toBe(false);
+    expect(isFocusableTarget(summary as unknown as Element)).toBe(true);
+    expect(
+      resolveFocusTarget([
+        saveBtn as unknown as HTMLElement,
+        summary as unknown as HTMLElement,
+      ]),
+    ).toBe(summary);
+
+    details.open = true;
+    expect(isFocusableTarget(saveBtn as unknown as Element)).toBe(true);
+    expect(
+      resolveFocusTarget([
+        saveBtn as unknown as HTMLElement,
+        summary as unknown as HTMLElement,
+      ]),
+    ).toBe(saveBtn);
   });
 
   it("resolves fallback targets and honors explicit opener and restoreFocus options", () => {
@@ -894,61 +912,40 @@ describe.skipIf(shouldSkipLocalBrowserSuite)(
     expect(afterInertOutro.overflow).toBe("auto");
   });
 
-  it("contains focus inside ModalDialog when a focused descendant becomes disabled, hidden, or removed from DOM", async () => {
+  it("skips controls inside closed <details> when resolving focus targets in real Chromium DOM", async () => {
     await browser.setHtml(
       `<!doctype html>
       <html>
         <body>
-          <button id="opener">Open Librarr</button>
-          <dialog id="librarr-dialog">
-            <button id="dialog-close" data-modal-initial-focus>Close</button>
-            <button id="bulk-add-btn">Add high-confidence matches</button>
-            <button id="single-add-btn">Add Book</button>
-          </dialog>
+          <details id="source-details">
+            <summary id="source-summary">Edit source</summary>
+            <form id="source-form">
+              <button id="save-source-btn" type="submit">Save source</button>
+            </form>
+          </details>
         </body>
       </html>`,
       bundleScript,
     );
 
-    const containment = await browser.evaluate<
-      Promise<{
-        afterDisableActive: string;
-        afterHideActive: string;
-        afterRemoveActive: string;
-      }>
-    >(`(async () => {
-      const opener = document.getElementById("opener");
-      const dialog = document.getElementById("librarr-dialog");
-      opener.focus();
-      dialog.showModal();
-      const handle = window.__modalFocusTest.modalFocus(dialog);
-
-      const singleAdd = document.getElementById("single-add-btn");
-      singleAdd.focus();
-      singleAdd.disabled = true;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      const afterDisableActive = document.activeElement?.id ?? "";
-
-      singleAdd.disabled = false;
-      singleAdd.focus();
-      singleAdd.hidden = true;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      const afterHideActive = document.activeElement?.id ?? "";
-
-      const bulkAdd = document.getElementById("bulk-add-btn");
-      bulkAdd.focus();
-      bulkAdd.remove();
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      const afterRemoveActive = document.activeElement?.id ?? "";
-
-      dialog.close();
-      handle.destroy();
-      return { afterDisableActive, afterHideActive, afterRemoveActive };
+    const detailsFocus = await browser.evaluate<{
+      closedResolvedId: string;
+      openResolvedId: string;
+    }>(`(() => {
+      const details = document.getElementById("source-details");
+      const summary = document.getElementById("source-summary");
+      const saveBtn = document.getElementById("save-source-btn");
+      const closedResolved = window.__modalFocusTest.resolveFocusTarget([saveBtn, summary]);
+      details.open = true;
+      const openResolved = window.__modalFocusTest.resolveFocusTarget([saveBtn, summary]);
+      return {
+        closedResolvedId: closedResolved?.id ?? "",
+        openResolvedId: openResolved?.id ?? "",
+      };
     })()`);
 
-    expect(containment.afterDisableActive).toBe("dialog-close");
-    expect(containment.afterHideActive).toBe("dialog-close");
-    expect(containment.afterRemoveActive).toBe("dialog-close");
+    expect(detailsFocus.closedResolvedId).toBe("source-summary");
+    expect(detailsFocus.openResolvedId).toBe("save-source-btn");
   });
 
   it("restores fallback focus after native <dialog> showModal() and close() when opener is detached or body, and respects restoreFocus: false", async () => {

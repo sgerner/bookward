@@ -261,6 +261,29 @@ describe('ModalDialog', () => {
 
 		expect(headingFallback.focus).toHaveBeenCalledTimes(1);
 		expect(fakeDoc.activeElement).toBe(headingFallback);
+
+		// Explicit pre-captured opener restores focus even when document.activeElement changed before lazy modal mounted
+		const preCapturedOpener = new FakeHTMLElement();
+		const unrelatedActive = new FakeHTMLElement();
+		fakeDoc.activeElement = unrelatedActive;
+		const lazyDialog = createFakeDialog(true);
+		Object.setPrototypeOf(lazyDialog.initialButton, FakeHTMLElement.prototype);
+		Object.setPrototypeOf(lazyDialog.selectControl, FakeHTMLElement.prototype);
+		lazyDialog.dialog.showModal = vi.fn(() => {
+			lazyDialog.dialog.open = true;
+			fakeDoc.activeElement = lazyDialog.initialButton;
+		});
+
+		const lazyAction = attachModalDialog(
+			lazyDialog.dialog as unknown as HTMLDialogElement,
+			{
+				opener: preCapturedOpener as unknown as Element,
+				fallback: headingFallback as unknown as HTMLElement,
+			},
+		);
+		lazyAction.destroy();
+		expect(preCapturedOpener.focus).toHaveBeenCalledTimes(1);
+		expect(fakeDoc.activeElement).toBe(preCapturedOpener);
 	});
 
 	it('activates z-60 fixed modal fallback and bubble Escape/outside-pointerdown when showModal is absent', () => {

@@ -303,5 +303,87 @@ describe('DiscoverLoadMoreFooter real Svelte 5 client DOM interactions', () => {
 			labelAfterRecovery: 'Load more'
 		});
 	});
+
+	it('preserves keyboard focus and :focus-visible across Enter/Space activation, ignores repeated presses while pending, and recovers after failure', async () => {
+		await session.evaluate(`
+			(() => {
+				window.__settleSuccess();
+				window.__flush();
+				document.querySelector('button').focus();
+			})()
+		`);
+
+		// Activate via real CDP Enter key and verify keyboard :focus-visible modality
+		await session.pressKey('Enter');
+		// Repeated Enter and Space while loading must be suppressed without losing focus
+		await session.pressKey('Enter');
+		await session.pressKey(' ');
+
+		const whilePending = await session.evaluate<{
+			focused: boolean;
+			focusVisible: boolean;
+			ariaDisabled: string | null;
+			state: string;
+		}>(`
+			(() => {
+				window.__flush();
+				const btn = document.querySelector('button');
+				return {
+					focused: document.activeElement === btn,
+					focusVisible: btn.matches(':focus-visible'),
+					ariaDisabled: btn.getAttribute('aria-disabled'),
+					state: document.getElementById('footer-state').textContent ?? ''
+				};
+			})()
+		`);
+
+		expect(whilePending).toEqual({
+			focused: true,
+			focusVisible: true,
+			ariaDisabled: 'true',
+			state: '3:true:'
+		});
+
+		// Fail request -> button transitions to Try again and keeps keyboard focus
+		await session.evaluate(`
+			(() => {
+				window.__settleError('Temporary timeout.');
+				window.__flush();
+			})()
+		`);
+
+		// Press Space to retry after failure, then settle success
+		await session.pressKey(' ');
+		const afterRetry = await session.evaluate<{
+			stateDuringRetry: string;
+			focusedAfterSuccess: boolean;
+			focusVisibleAfterSuccess: boolean;
+			ariaDisabledAfterSuccess: string | null;
+			labelAfterSuccess: string;
+		}>(`
+			(() => {
+				window.__flush();
+				const stateDuringRetry = document.getElementById('footer-state').textContent ?? '';
+				window.__settleSuccess();
+				window.__flush();
+				const btn = document.querySelector('button');
+				return {
+					stateDuringRetry,
+					focusedAfterSuccess: document.activeElement === btn,
+					focusVisibleAfterSuccess: btn.matches(':focus-visible'),
+					ariaDisabledAfterSuccess: btn.getAttribute('aria-disabled'),
+					labelAfterSuccess: (btn.textContent ?? '').trim()
+				};
+			})()
+		`);
+
+		expect(afterRetry).toEqual({
+			stateDuringRetry: '4:true:',
+			focusedAfterSuccess: true,
+			focusVisibleAfterSuccess: true,
+			ariaDisabledAfterSuccess: 'false',
+			labelAfterSuccess: 'Load more'
+		});
+	});
 });
 

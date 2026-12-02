@@ -264,8 +264,7 @@ input.input[readonly][aria-busy='true'] {
 :where(input, select, textarea):is(.input, .select, .textarea):not(:disabled):focus-visible,
 .input:has(.input-ghost:focus),
 .checkbox:not(:disabled):focus-visible,
-.focus-ring:not(:disabled):focus-visible,
-:where(.btn, .btn-icon, [data-pending-trigger]):not(:disabled):focus-visible {
+.focus-ring:not(:disabled):focus-visible {
 	outline: 2px solid var(--focus-ring-outer);
 	outline-offset: 2px;
 	box-shadow:
@@ -355,8 +354,7 @@ input.input[readonly][aria-busy='true'] {
 	:where(input, select, textarea):is(.input, .select, .textarea):not(:disabled):focus-visible,
 	.input:has(.input-ghost:focus),
 	.checkbox:not(:disabled):focus-visible,
-	.focus-ring:not(:disabled):focus-visible,
-	:where(.btn, .btn-icon, [data-pending-trigger]):not(:disabled):focus-visible {
+	.focus-ring:not(:disabled):focus-visible {
 		outline: 2px solid Highlight;
 		outline-offset: 2px;
 	}

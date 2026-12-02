@@ -500,6 +500,40 @@ export class CdpBrowserSession {
 		});
 	}
 
+	async pressKey(
+		key: 'Tab' | 'Enter' | ' ' | 'Escape',
+		options: { shiftKey?: boolean } = {},
+	) {
+		const keyMap: Record<
+			'Tab' | 'Enter' | ' ' | 'Escape',
+			{ code: string; vk: number; text?: string }
+		> = {
+			Tab: { code: 'Tab', vk: 9 },
+			Enter: { code: 'Enter', vk: 13, text: '\r' },
+			' ': { code: 'Space', vk: 32, text: ' ' },
+			Escape: { code: 'Escape', vk: 27 },
+		};
+		const spec = keyMap[key];
+		const modifiers = options.shiftKey ? 8 : 0;
+		await this.send('Input.dispatchKeyEvent', {
+			type: 'keyDown',
+			key,
+			code: spec.code,
+			windowsVirtualKeyCode: spec.vk,
+			nativeVirtualKeyCode: spec.vk,
+			modifiers,
+			...(spec.text ? { text: spec.text, unmodifiedText: spec.text } : {}),
+		});
+		await this.send('Input.dispatchKeyEvent', {
+			type: 'keyUp',
+			key,
+			code: spec.code,
+			windowsVirtualKeyCode: spec.vk,
+			nativeVirtualKeyCode: spec.vk,
+			modifiers,
+		});
+	}
+
 	async getAxSummary(selector: string): Promise<AxSummary> {
 		const doc = (await this.send('DOM.getDocument', { depth: 0 })) as {
 			root: { nodeId: number };

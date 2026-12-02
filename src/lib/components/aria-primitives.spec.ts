@@ -280,6 +280,7 @@ describe('SwitchControl real Svelte 5 client DOM interactions', () => {
 							id="busy-submit-form"
 							onsubmit={(event) => {
 								event.preventDefault();
+								if (submitBusy) return;
 								submitCount += 1;
 								submitBusy = true;
 							}}
@@ -294,6 +295,7 @@ describe('SwitchControl real Svelte 5 client DOM interactions', () => {
 							/>
 						</form>
 						<button id="set-busy-btn" type="button" onclick={() => (busyPending = !busyPending)}>Toggle busy</button>
+						<button id="clear-submit-busy-btn" type="button" onclick={() => (submitBusy = false)}>Clear submit busy</button>
 						<output id="busy-state">{String(busyChecked)}:{submitCount}:{String(submitBusy)}</output>
 					</div>
 				`,
@@ -483,6 +485,57 @@ describe('SwitchControl real Svelte 5 client DOM interactions', () => {
 			submitSwitchAriaBusy: 'true',
 			busyStateOutput: 'true:1:true',
 		});
+
+		// Verify real keyboard Space/Enter activation, repeated press suppression while busy, and recovery after busy clears
+		await session.evaluate(`
+			(() => {
+				document.getElementById('clear-submit-busy-btn').click();
+				window.__flush();
+				document.getElementById('busy-submit-switch').focus();
+			})()
+		`);
+		await session.pressKey(' ');
+		// Repeated Space and Enter while submitBusy is true must be suppressed while retaining focus
+		await session.pressKey(' ');
+		await session.pressKey('Enter');
+
+		const keyboardWhileBusy = await session.evaluate<{
+			focused: boolean;
+			focusVisible: boolean;
+			busyStateOutput: string;
+		}>(`
+			(() => {
+				window.__flush();
+				const submitSwitch = document.getElementById('busy-submit-switch');
+				return {
+					focused: document.activeElement === submitSwitch,
+					focusVisible: submitSwitch.matches(':focus-visible'),
+					busyStateOutput: document.getElementById('busy-state').textContent ?? '',
+				};
+			})()
+		`);
+		expect(keyboardWhileBusy).toEqual({
+			focused: true,
+			focusVisible: true,
+			busyStateOutput: 'true:2:true',
+		});
+
+		// Recover from pending failure (submitBusy -> false) while keeping keyboard focus on the switch, then retry via Enter
+		await session.evaluate(`
+			(() => {
+				document.getElementById('clear-submit-busy-btn').click();
+				window.__flush();
+				document.getElementById('busy-submit-switch').focus();
+			})()
+		`);
+		await session.pressKey('Enter');
+		const afterRetry = await session.evaluate<string>(`
+			(() => {
+				window.__flush();
+				return document.getElementById('busy-state').textContent ?? '';
+			})()
+		`);
+		expect(afterRetry).toBe('true:3:true');
 	});
 });
 

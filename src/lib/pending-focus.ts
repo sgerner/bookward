@@ -1,156 +1,87 @@
-export type PendingFocusableElementLike = {
-	focus: (options?: { preventScroll?: boolean }) => void;
-	isConnected?: boolean;
-	disabled?: boolean;
-	tagName?: string;
-	parentElement?: PendingElementAncestorLike | null;
-	hasAttribute?: (name: string) => boolean;
-	getAttribute?: (name: string) => string | null;
-	closest?: (selector: string) => unknown;
-};
-
-export type PendingElementAncestorLike = {
-	tagName?: string;
-	open?: boolean;
-	parentElement?: PendingElementAncestorLike | null;
-	hasAttribute?: (name: string) => boolean;
-	getAttribute?: (name: string) => string | null;
-};
+import {
+	isFocusableTarget,
+	resolveFocusTarget,
+	type FocusTarget
+} from '#lib/actions/modal-focus.js';
 
 export type PendingFocusDocumentLike = {
 	activeElement: unknown;
 	body?: unknown;
 	documentElement?: unknown;
-	querySelector: (selector: string) => PendingFocusableElementLike | null;
+	querySelector: <E extends Element = Element>(selector: string) => E | null;
+	querySelectorAll?: <E extends Element = Element>(selector: string) => NodeListOf<E> | E[];
 };
 
-export type PendingFocusFallback =
-	| string
-	| PendingFocusableElementLike
-	| null
-	| undefined
-	| ReadonlyArray<string | PendingFocusableElementLike | null | undefined>
-	| ((doc: PendingFocusDocumentLike) => PendingFocusableElementLike | string | null | undefined);
-
-function isDisabledControl(element: PendingFocusableElementLike): boolean {
-	if (element.disabled === true) return true;
-	return Boolean(element.hasAttribute?.('disabled'));
-}
-
-function isInsideClosedDetails(element: PendingFocusableElementLike): boolean {
-	let current: PendingElementAncestorLike | null | undefined = element.parentElement;
-	let child: PendingFocusableElementLike | PendingElementAncestorLike = element;
-	while (current) {
-		if (current.tagName?.toUpperCase() === 'DETAILS' && current.open === false) {
-			const isDirectSummary =
-				child === element &&
-				child.tagName?.toUpperCase() === 'SUMMARY' &&
-				element.parentElement === current;
-			if (!isDirectSummary) {
-				return true;
-			}
-		}
-		child = current;
-		current = current.parentElement;
-	}
-	return false;
-}
-
-function isInertOrHidden(element: PendingFocusableElementLike): boolean {
-	if (element.hasAttribute?.('hidden') || element.hasAttribute?.('inert')) return true;
-	if (element.getAttribute?.('aria-hidden') === 'true') return true;
-	if (isInsideClosedDetails(element)) return true;
-	if (typeof element.closest === 'function') {
-		if (element.closest('[inert], [hidden], [aria-hidden="true"]')) return true;
-	}
-	return false;
-}
-
-export function isUsablePendingFocusTarget(
-	element: unknown
-): element is PendingFocusableElementLike {
-	if (!element || typeof element !== 'object') return false;
-	const candidate = element as PendingFocusableElementLike;
-	if (typeof candidate.focus !== 'function') return false;
-	if (candidate.isConnected === false) return false;
-	if (isDisabledControl(candidate)) return false;
-	if (isInertOrHidden(candidate)) return false;
-	return true;
-}
-
 export function isDocumentFocusLost(
-	doc: PendingFocusDocumentLike,
-	active: unknown = doc.activeElement
+	doc: PendingFocusDocumentLike | null | undefined,
+	active: unknown = doc?.activeElement
 ): boolean {
-	if (!active) return true;
+	if (!doc || !active) return true;
 	if (doc.body !== undefined && active === doc.body) return true;
 	if (doc.documentElement !== undefined && active === doc.documentElement) return true;
-	return !isUsablePendingFocusTarget(active);
+	return !isFocusableTarget(active as Element);
 }
 
-function resolveCandidate(
-	doc: PendingFocusDocumentLike,
-	entry: string | PendingFocusableElementLike | null | undefined
-): PendingFocusableElementLike | null {
-	if (!entry) return null;
-	if (typeof entry === 'string') {
-		const found = doc.querySelector(entry);
-		return isUsablePendingFocusTarget(found) ? found : null;
+export function resolvePendingActionFallback(
+	key: string,
+	formElement?: (ParentNode & { closest?: (selector: string) => Element | null }) | null
+): FocusTarget | readonly FocusTarget[] {
+	if (key.startsWith('catalog-audit-')) {
+		return ['#catalog-audit-settings button:not(:disabled)', '#catalog-audit-settings'];
 	}
-	return isUsablePendingFocusTarget(entry) ? entry : null;
-}
-
-export function resolvePendingFocusFallback(
-	doc: PendingFocusDocumentLike,
-	fallback: PendingFocusFallback
-): PendingFocusableElementLike | null {
-	if (!fallback) return null;
-	if (typeof fallback === 'function') {
-		const resolved = fallback(doc);
-		return resolveCandidate(doc, resolved);
+	if (key.startsWith('source-lifecycle-')) {
+		const id = key.slice('source-lifecycle-'.length);
+		return [
+			`[data-source-lifecycle="${id}"]`,
+			'[role="tab"][aria-selected="true"]',
+			'#source-tab-all'
+		];
 	}
-	if (Array.isArray(fallback)) {
-		for (const item of fallback) {
-			const match = resolveCandidate(doc, item);
-			if (match) return match;
-		}
-		return null;
+	if (key.startsWith('source-filters-')) {
+		return [
+			() =>
+				formElement?.querySelector<HTMLElement>(
+					'button[type="submit"][value="save"]:not(:disabled)'
+				) ?? null,
+			() => formElement?.querySelector<HTMLElement>('button[type="submit"]:not(:disabled)') ?? null,
+			() => formElement?.closest?.('details')?.querySelector<HTMLElement>('summary') ?? null
+		];
 	}
-	return resolveCandidate(
-		doc,
-		fallback as string | PendingFocusableElementLike | null | undefined
-	);
+	if (key === 'goodreads-rss' || key === 'librarr' || key === 'source') {
+		return () =>
+			formElement?.querySelector<HTMLElement>('button[type="submit"]:not(:disabled)') ?? null;
+	}
+	return undefined;
 }
 
 export function reconcilePendingFocusAfterUpdate(params: {
 	doc: PendingFocusDocumentLike | null | undefined;
-	submitter: PendingFocusableElementLike | null | undefined;
+	submitter: Element | null | undefined;
 	hadFocus: boolean;
-	fallback?: PendingFocusFallback;
+	fallback?: FocusTarget | readonly FocusTarget[];
 }): void {
 	const { doc, submitter, hadFocus, fallback } = params;
 	if (!hadFocus || !doc) return;
 
 	const active = doc.activeElement;
-	// Do not move focus if the user already focused another usable connected control while the request ran.
 	if (active && active !== submitter && !isDocumentFocusLost(doc, active)) {
 		return;
 	}
-
 	if (!isDocumentFocusLost(doc, active)) {
 		return;
 	}
 
-	if (isUsablePendingFocusTarget(submitter)) {
-		submitter.focus({ preventScroll: true });
-		return;
+	const candidates: FocusTarget[] = [submitter ?? null];
+	if (Array.isArray(fallback)) {
+		candidates.push(...fallback);
+	} else if (fallback !== undefined) {
+		candidates.push(fallback as FocusTarget);
 	}
 
-	const fallbackTarget = resolvePendingFocusFallback(doc, fallback);
-	fallbackTarget?.focus({ preventScroll: true });
+	resolveFocusTarget(candidates, doc as unknown as ParentNode)?.focus({ preventScroll: true });
 }
 
-export type ReadHistoryDateFocusKind = 'input' | 'save';
+export type ReadHistoryDateFocusKind = 'input' | 'save' | 'clear';
 
 export function captureReadHistoryDateFocus(
 	doc: PendingFocusDocumentLike | null | undefined,
@@ -161,6 +92,8 @@ export function captureReadHistoryDateFocus(
 	if (input && doc.activeElement === input) return 'input';
 	const saveButton = doc.querySelector(`[data-save-read-date="${itemId}"]`);
 	if (saveButton && doc.activeElement === saveButton) return 'save';
+	const clearButton = doc.querySelector(`[data-clear-read-date="${itemId}"]`);
+	if (clearButton && doc.activeElement === clearButton) return 'clear';
 	return null;
 }
 
@@ -172,31 +105,40 @@ export function reconcileReadHistoryDateFocus(params: {
 	const { doc, itemId, targetKind } = params;
 	if (!doc || !targetKind) return;
 
-	const primarySelector =
-		targetKind === 'input' ? `#read-date-${itemId}` : `[data-save-read-date="${itemId}"]`;
-	const secondarySelector =
-		targetKind === 'input' ? `[data-save-read-date="${itemId}"]` : `#read-date-${itemId}`;
+	const inputSelector = `#read-date-${itemId}`;
+	const saveSelector = `[data-save-read-date="${itemId}"]`;
+	const clearSelector = `[data-clear-read-date="${itemId}"]`;
 
-	const primary = doc.querySelector(primarySelector);
+	const primarySelector =
+		targetKind === 'input'
+			? inputSelector
+			: targetKind === 'save'
+				? saveSelector
+				: clearSelector;
+	const fallbackSelectors =
+		targetKind === 'input'
+			? [saveSelector]
+			: targetKind === 'save'
+				? [inputSelector]
+				: [inputSelector, saveSelector];
+
+	const primary = doc.querySelector<HTMLElement>(primarySelector);
+	const dateInput = doc.querySelector<HTMLElement>(inputSelector);
 	const active = doc.activeElement;
 
-	// If focus is already on the intended control, nothing to do.
-	if (primary && active === primary && isUsablePendingFocusTarget(primary)) {
+	if (primary && active === primary && isFocusableTarget(primary)) {
 		return;
 	}
 
-	// Do not steal focus if the user deliberately moved focus to another usable control.
-	if (active && !isDocumentFocusLost(doc, active)) {
+	// If Clear date rolled back after a failure while focus stood on the fallback date input, restore Clear date.
+	const stoodOnClearFallback =
+		targetKind === 'clear' && primary && dateInput && active === dateInput;
+
+	if (active && !stoodOnClearFallback && !isDocumentFocusLost(doc, active)) {
 		return;
 	}
 
-	if (isUsablePendingFocusTarget(primary)) {
-		primary.focus({ preventScroll: true });
-		return;
-	}
-
-	const secondary = doc.querySelector(secondarySelector);
-	if (isUsablePendingFocusTarget(secondary)) {
-		secondary.focus({ preventScroll: true });
-	}
+	resolveFocusTarget([primary, ...fallbackSelectors], doc as unknown as ParentNode)?.focus({
+		preventScroll: true
+	});
 }
