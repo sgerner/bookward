@@ -18,11 +18,14 @@ import numpy as np
 
 from .decision_evidence import (
     MAX_STORED_EVIDENCE_BYTES,
+    _batch_payload_shelf_match_rows,
     _canonical_json,
     _identity_hash,
     _json_value,
     _runtime_source_lineage,
     _safe_identifier,
+    _sqlite_table_columns,
+    _sqlite_table_exists,
     rotate_recommendation_evidence_if_needed,
 )
 from .embeddings import content_hash
@@ -448,21 +451,39 @@ def _insert_incomplete(connection, *, batch_id: str, evidence: Mapping[str, Any]
     if used_bytes + marker_bytes > MAX_STORED_EVIDENCE_BYTES:
         LOGGER.warning("Scoring batch evidence marker skipped because the shared evidence budget is full")
         return "unavailable"
-    connection.execute(
-        "INSERT INTO scoring_batches(" 
-        "id,schema_version,capture_status,reason,captured_at,read_count,candidate_count,vector_count) "
-        "VALUES(?,?,?,?,?,?,?,?)",
-        (
-            batch_id,
-            SCORING_BATCH_SCHEMA_VERSION,
-            "incomplete",
-            bounded_reason,
-            captured_at,
-            max(0, int(evidence.get("read_count") or 0)),
-            max(0, int(evidence.get("candidate_count") or 0)),
-            max(0, int(evidence.get("vector_count") or 0)),
-        ),
-    )
+    if "shelf_evidence_indexed" in _sqlite_table_columns(connection, "scoring_batches"):
+        connection.execute(
+            "INSERT INTO scoring_batches("
+            "id,schema_version,capture_status,reason,captured_at,read_count,"
+            "candidate_count,vector_count,shelf_evidence_indexed) "
+            "VALUES(?,?,?,?,?,?,?,?,1)",
+            (
+                batch_id,
+                SCORING_BATCH_SCHEMA_VERSION,
+                "incomplete",
+                bounded_reason,
+                captured_at,
+                max(0, int(evidence.get("read_count") or 0)),
+                max(0, int(evidence.get("candidate_count") or 0)),
+                max(0, int(evidence.get("vector_count") or 0)),
+            ),
+        )
+    else:
+        connection.execute(
+            "INSERT INTO scoring_batches("
+            "id,schema_version,capture_status,reason,captured_at,read_count,candidate_count,vector_count) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                batch_id,
+                SCORING_BATCH_SCHEMA_VERSION,
+                "incomplete",
+                bounded_reason,
+                captured_at,
+                max(0, int(evidence.get("read_count") or 0)),
+                max(0, int(evidence.get("candidate_count") or 0)),
+                max(0, int(evidence.get("vector_count") or 0)),
+            ),
+        )
     return "incomplete"
 
 
@@ -606,6 +627,17 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
             > MAX_STORED_EVIDENCE_BYTES
         ):
             raise _LimitError("storage_quota_exceeded")
+        batch_cols = _sqlite_table_columns(connection, "scoring_batches")
+        has_batch_index_col = "shelf_evidence_indexed" in batch_cols
+        has_batch_match_table = (
+            has_batch_index_col
+            and _sqlite_table_exists(connection, "scoring_batch_shelf_matches")
+        )
+        batch_match_rows = (
+            _batch_payload_shelf_match_rows(batch_id, evidence)
+            if has_batch_match_table
+            else []
+        )
     except _LimitError as exc:
         return _insert_incomplete(connection, batch_id=batch_id, evidence=evidence, reason=exc.reason)
     except Exception:
@@ -613,26 +645,54 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
         return _insert_incomplete(connection, batch_id=batch_id, evidence=evidence, reason="validation_failed")
 
     payload_sha256 = hashlib.sha256(raw_json).hexdigest()
-    connection.execute(
-        "INSERT INTO scoring_batches(" 
-        "id,schema_version,capture_status,reason,captured_at,payload_encoding,payload,payload_sha256," 
-        "payload_bytes,read_count,candidate_count,vector_count) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-        (
-            batch_id,
-            schema_version,
-            "complete",
-            "",
-            str(evidence["captured_at"]),
-            "zlib-json",
-            packed,
-            payload_sha256,
-            len(raw_json),
-            len(evidence["read_history"]),
-            len(evidence["candidate_outputs"]),
-            len(vector_records),
-        ),
-    )
+    if has_batch_index_col:
+        connection.execute(
+            "INSERT INTO scoring_batches("
+            "id,schema_version,capture_status,reason,captured_at,payload_encoding,payload,payload_sha256,"
+            "payload_bytes,read_count,candidate_count,vector_count,shelf_evidence_indexed) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)",
+            (
+                batch_id,
+                schema_version,
+                "complete",
+                "",
+                str(evidence["captured_at"]),
+                "zlib-json",
+                packed,
+                payload_sha256,
+                len(raw_json),
+                len(evidence["read_history"]),
+                len(evidence["candidate_outputs"]),
+                len(vector_records),
+            ),
+        )
+    else:
+        connection.execute(
+            "INSERT INTO scoring_batches("
+            "id,schema_version,capture_status,reason,captured_at,payload_encoding,payload,payload_sha256,"
+            "payload_bytes,read_count,candidate_count,vector_count) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                batch_id,
+                schema_version,
+                "complete",
+                "",
+                str(evidence["captured_at"]),
+                "zlib-json",
+                packed,
+                payload_sha256,
+                len(raw_json),
+                len(evidence["read_history"]),
+                len(evidence["candidate_outputs"]),
+                len(vector_records),
+            ),
+        )
+    if batch_match_rows:
+        connection.executemany(
+            "INSERT OR IGNORE INTO scoring_batch_shelf_matches("
+            "key_kind,match_key,batch_id,candidate_id) VALUES(?,?,?,?)",
+            batch_match_rows,
+        )
     for entity_type, entity_id, backend, model, dimensions, raw, artifact_hash in vector_records:
         connection.execute(
             "INSERT OR IGNORE INTO recommendation_evidence_vectors(" 

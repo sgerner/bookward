@@ -1464,14 +1464,27 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
 
     # 3) Empty RSS shelf sync purges RSS-only shelf evidence (`rss_batch` + `rss_run`),
     #    while preserving CSV shelf rows and CSV shelf evidence (`csv_removed_batch` + `csv_removed_run`).
+    import zlib
+
+    decompress_calls: list[int] = []
+    real_decompress = zlib.decompress
+
+    def _spy_decompress(data: bytes, *args, **kwargs) -> bytes:
+        decompress_calls.append(len(data))
+        return real_decompress(data, *args, **kwargs)
+
+    monkeypatch.setattr(zlib, "decompress", _spy_decompress)
+
     async def rss_empty(url: str, **kwargs):
         return empty_xml, "application/xml"
 
     monkeypatch.setattr("afterword_engine.ingestion.fetch_bytes", rss_empty)
+    decompress_calls.clear()
     assert asyncio.run(import_goodreads_shelves(rss_url)) == {
         "to-read": 0,
         "currently-reading": 0,
     }
+    assert decompress_calls == []
     with connect() as con:
         assert (
             con.execute(
@@ -1515,7 +1528,9 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
     assert rss_batch_2 is not None
     with TestClient(app, headers=authenticated_headers()) as client:
         assert client.put("/api/settings/goodreads-rss", json={"url": rss_url}).status_code == 200
+        decompress_calls.clear()
         assert client.put("/api/settings/goodreads-rss", json={"url": ""}).status_code == 200
+        assert decompress_calls == []
     with connect() as con:
         assert (
             con.execute(
@@ -1551,7 +1566,9 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
         "Anchor Read,Anchor Author,5,2025/05/01,2025/04/01,read,\n"
         "CSV Kept Boosted,Author Kept,0,,2026/01/11,to-read,\n"
     ).encode("utf-8")
+    decompress_calls.clear()
     assert import_goodreads_csv(csv_after_drop) == 1
+    assert decompress_calls == []
     with connect() as con:
         assert (
             con.execute(
@@ -1767,6 +1784,15 @@ def test_purge_deleted_shelf_evidence_does_not_collide_with_remaining_or_read_se
         ).fetchone()[0]
 
     # Re-import CSV dropping Gunslinger from to-read while keeping Waste Lands (read) and Drawing (to-read).
+    import zlib
+
+    monkeypatch.setattr(
+        zlib,
+        "decompress",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("zlib.decompress must not be called during indexed shelf purge")
+        ),
+    )
     csv_after = (
         "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
         "The Dark Tower: The Waste Lands,Stephen King,5,2025/05/01,2025/04/01,read,\n"
