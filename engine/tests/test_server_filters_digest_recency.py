@@ -717,3 +717,71 @@ def test_recommendations_header_pagination_and_offset_impression_ranks_across_pr
         assert v1_saved.headers.get("x-bookward-recommendation-run") is None
         assert v1_saved.json()[0]["recommendation_run_id"] == ""
         assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_before_v1_saved
+
+
+def test_overview_decision_archive_summarizes_visible_rows_beyond_the_page(database):
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM read_metadata")
+        candidate_ids = [
+            _seed_candidate(
+                con,
+                title=f"Archive Entry {idx:02d}",
+                author=f"Archive Author {idx:02d}",
+                score=float(100 - idx),
+                genres=[f"Archive Genre {idx:02d}"],
+            )
+            for idx in range(1, 29)
+        ]
+
+        read_excluded_id = candidate_ids[0]
+        saved_identity_id = candidate_ids[1]
+        saved_duplicate_id = candidate_ids[2]
+        shared_isbn = "9780306406157"
+        con.execute(
+            "INSERT INTO reads(title,author,source) VALUES(?,?,?)",
+            ("Archive Entry 01", "Archive Author 01", "manual"),
+        )
+        con.execute(
+            "UPDATE candidates SET status='saved',isbn13=? WHERE id=?",
+            (shared_isbn, saved_identity_id),
+        )
+        con.execute(
+            "UPDATE candidates SET isbn13=? WHERE id=?",
+            (shared_isbn, saved_duplicate_id),
+        )
+        rejected_ids = [
+            candidate_id
+            for candidate_id in candidate_ids
+            if candidate_id != saved_identity_id
+        ]
+        con.executemany(
+            "UPDATE candidates SET status='rejected' WHERE id=?",
+            [(candidate_id,) for candidate_id in rejected_ids],
+        )
+        con.executemany(
+            "INSERT INTO feedback(candidate_id,action) VALUES(?,'reject')",
+            [(candidate_id,) for candidate_id in rejected_ids],
+        )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        all_visible = client.get(
+            "/api/recommendations", params={"status": "decisions", "limit": 100}
+        )
+        assert all_visible.status_code == 200
+        all_visible = all_visible.json()
+        visible_ids = [item["id"] for item in all_visible]
+        assert len(visible_ids) == 25
+        assert read_excluded_id not in visible_ids
+        assert saved_duplicate_id not in visible_ids
+
+        overview = client.get("/api/overview?decision_limit=2")
+        assert overview.status_code == 200
+        payload = overview.json()
+        assert [item["id"] for item in payload["decisions"]] == visible_ids[:2]
+        assert payload["decisions_has_more"] is True
+        assert payload["decision_genres"] == [
+            f"Archive Genre {idx:02d}" for idx in range(4, 29)
+        ]
