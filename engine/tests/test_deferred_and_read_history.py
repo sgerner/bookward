@@ -479,12 +479,33 @@ def test_put_reading_history_updates_and_clears_fields_reconciles_outcomes_and_v
     assert marked.status_code == 200
     read_id = marked.json()["read_id"]
 
-    # Repeat mark_read updates rating and reconciles without failing immutable event checks.
+    # Repeat mark_read updates rating (including quarter-star steps and explicit null clear)
+    # and rejects blank/unsupported steps consistently with PUT /api/reading-history.
+    assert client.post(f"/api/recommendations/{cid}/read", json={"rating": ""}).status_code == 400
+    for invalid_mark_rating in (True, 3.3, 0.1, 0, 6):
+        assert client.post(f"/api/recommendations/{cid}/read", json={"rating": invalid_mark_rating}).status_code == 422
+
+    quarter_marked = client.post(
+        f"/api/recommendations/{cid}/read",
+        json={"rating": 4.25},
+    )
+    assert quarter_marked.status_code == 200
+    assert quarter_marked.json()["rating"] == 4.25
+    assert quarter_marked.json()["already_present"] is True
+
+    cleared_via_mark = client.post(
+        f"/api/recommendations/{cid}/read",
+        json={"rating": None},
+    )
+    assert cleared_via_mark.status_code == 200
+    assert cleared_via_mark.json()["rating"] is None
+
     remarked = client.post(
         f"/api/recommendations/{cid}/read",
         json={"rating": 4},
     )
     assert remarked.status_code == 200
+    assert remarked.json()["rating"] == 4
     assert remarked.json()["already_present"] is True
 
     # PATCH and DELETE are not exposed on reading-history entries.

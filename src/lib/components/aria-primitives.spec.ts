@@ -454,12 +454,62 @@ describe('StarRating and ThemePicker real Svelte 5 client DOM & AXTree interacti
 				'src/lib/components/__virtual_RadioHost.svelte': `
 					<script lang="ts">
 						import StarRating from './StarRating.svelte';
+						import ModalDialog from './ModalDialog.svelte';
 						import ThemePicker from './ThemePicker.svelte';
+						import {
+							createReadingHistoryRatingController,
+							effectiveBookRating,
+						} from '#lib/reading-history-ratings.js';
+						import { tick } from 'svelte';
 
 						let fractionalRating = $state<number | null>(4.5);
 						let unratedRating = $state<number | null>(null);
 						let ratingBusy = $state(false);
 						let commitLog = $state<Array<number | null>>([]);
+
+						// Existing read with arbitrary lossless imported fractional rating (3.33) + controller rollback
+						let serverImportedRating = $state<number | null>(3.33);
+						let historyOverrides = $state<Record<number, number | null>>({});
+						let shouldFailSave = $state(false);
+						let savedHistoryPayloads = $state<Array<number | null>>([]);
+						const importedItem = $derived({
+							id: 22,
+							title: 'Imported Decimal Book',
+							rating: effectiveBookRating(22, serverImportedRating, historyOverrides),
+						});
+						const historyController = createReadingHistoryRatingController({
+							saveRating: async (_id, nextRating) => {
+								if (shouldFailSave) {
+									throw new Error('Simulated save failure');
+								}
+								savedHistoryPayloads.push(nextRating);
+								serverImportedRating = nextRating;
+								return nextRating;
+							},
+							onStateChange: (state) => {
+								historyOverrides = state.overrides;
+							},
+							afterDomUpdate: () => tick(),
+						});
+
+						// New read (Mark Read modal flow)
+						let markReadOpen = $state(false);
+						let markReadRating = $state<number | null>(0);
+						let submittedNewRatings = $state<string[]>([]);
+						function openMarkRead() {
+							markReadOpen = true;
+							markReadRating = 0;
+						}
+						function closeMarkRead() {
+							markReadOpen = false;
+							markReadRating = 0;
+						}
+						function submitMarkReadForm(event: SubmitEvent & { currentTarget: HTMLFormElement }) {
+							event.preventDefault();
+							const fd = new FormData(event.currentTarget);
+							submittedNewRatings.push(String(fd.get('rating') ?? ''));
+							closeMarkRead();
+						}
 					</script>
 
 					<button id="before-controls" type="button">Before</button>
@@ -487,6 +537,56 @@ describe('StarRating and ThemePicker real Svelte 5 client DOM & AXTree interacti
 							}}
 						/>
 					</div>
+
+					<div id="imported-host">
+						<StarRating
+							value={importedItem.rating}
+							label="Rating for Imported Decimal Book"
+							groupKey="history-22"
+							onchange={(next, trigger, clearedViaButton) => {
+								void historyController.update(importedItem, next, 'history', trigger, clearedViaButton);
+							}}
+						/>
+						<output id="imported-state">
+							{String(importedItem.rating)}|{savedHistoryPayloads.map((v) => String(v)).join(',')}
+						</output>
+					</div>
+					<button id="toggle-fail-save" type="button" onclick={() => (shouldFailSave = !shouldFailSave)}>
+						Toggle fail save
+					</button>
+					<button id="reset-imported-333" type="button" onclick={() => {
+						serverImportedRating = 3.33;
+						historyController.reconcileServerHistory();
+						savedHistoryPayloads = [];
+					}}>
+						Reset imported 3.33
+					</button>
+
+					<button id="open-mark-read" type="button" onclick={openMarkRead}>
+						Mark Read
+					</button>
+					<output id="mark-read-state">
+						{String(markReadOpen)}|{String(markReadRating)}|{submittedNewRatings.join(';')}
+					</output>
+					<ModalDialog
+						open={markReadOpen}
+						ariaLabelledby="mark-read-title"
+						onClose={closeMarkRead}
+					>
+						<h2 id="mark-read-title">Finished reading?</h2>
+						<button id="close-mark-read-x" type="button" data-modal-initial-focus onclick={closeMarkRead}>
+							Close Mark Read dialog
+						</button>
+						<form id="mark-read-form" onsubmit={submitMarkReadForm}>
+							<input id="mark-read-hidden-rating" type="hidden" name="rating" value={markReadRating || ''} />
+							<p id="mark-read-rating-label">How did it stay with you?</p>
+							<div id="mark-read-star-host">
+								<StarRating bind:value={markReadRating} labelledBy="mark-read-rating-label" />
+							</div>
+							<button id="cancel-mark-read-not-yet" type="button" onclick={closeMarkRead}>Not yet</button>
+							<button id="submit-mark-read" type="submit">Submit Mark Read</button>
+						</form>
+					</ModalDialog>
 
 					<button id="toggle-busy" type="button" onclick={() => (ratingBusy = !ratingBusy)}>
 						Toggle busy
@@ -722,6 +822,255 @@ describe('StarRating and ThemePicker real Svelte 5 client DOM & AXTree interacti
 		expect(focusRecovery.modeAfterFocusOut).toBe(focusRecovery.modeCheckedIdx);
 		expect(focusRecovery.themeDuringArrow).not.toBe(focusRecovery.themeAfterFocusOut);
 		expect(focusRecovery.uncheckedZeroTabStops).toBe(0);
+	});
+
+	it('verifies clear, quarter-star select, failed-save rollback, and cancel behavior across existing reads (including lossless 3.33 imports) and new Mark Read flows', async () => {
+		// 1. Existing read with arbitrary imported 3.33 renders losslessly, rolls back to 3.33 on failed clear,
+		//    clears via Clear rating button (moving focus to star 1), sets 3.75 via select, and clears via select Unrated
+		const existingReadFlow = await session.evaluate<{
+			initialState: string;
+			initialSelectValue: string;
+			initialPartialFill: string | null;
+			afterFailedClear: string;
+			afterButtonClear: string;
+			focusedAfterButtonClear: string | null;
+			afterSelectQuarter: string;
+			afterSelectUnrated: string;
+		}>(`
+			(async () => {
+				document.getElementById('reset-imported-333').click();
+				window.__flush();
+
+				const initialState = document.getElementById('imported-state').textContent?.trim() ?? '';
+				const select = document.querySelector('[data-rating-select="history-22"]');
+				const initialSelectValue = select.value;
+				const initialPartialFill = document.querySelector('[data-rating-star="history-22-4"]')?.getAttribute('data-fill') ?? null;
+
+				// Simulate failed save when clearing -> controller rolls back to exact 3.33
+				document.getElementById('toggle-fail-save').click();
+				window.__flush();
+				document.querySelector('[data-rating-clear="history-22"]').click();
+				await new Promise((r) => setTimeout(r, 20));
+				window.__flush();
+				const afterFailedClear = document.getElementById('imported-state').textContent?.trim() ?? '';
+
+				// Re-enable save and clear via Clear rating button -> commits null and focuses star 1
+				document.getElementById('toggle-fail-save').click();
+				window.__flush();
+				const clearBtn = document.querySelector('[data-rating-clear="history-22"]');
+				clearBtn.focus();
+				clearBtn.click();
+				await new Promise((r) => setTimeout(r, 20));
+				window.__flush();
+				const afterButtonClear = document.getElementById('imported-state').textContent?.trim() ?? '';
+				const focusedAfterButtonClear = document.activeElement?.getAttribute('data-rating-star') ?? null;
+
+				// Set 3.75 via quarter-star <select>
+				select.value = '3.75';
+				select.dispatchEvent(new Event('change', { bubbles: true }));
+				await new Promise((r) => setTimeout(r, 20));
+				window.__flush();
+				const afterSelectQuarter = document.getElementById('imported-state').textContent?.trim() ?? '';
+
+				// Clear back to Unrated via <select> ""
+				select.value = '';
+				select.dispatchEvent(new Event('change', { bubbles: true }));
+				await new Promise((r) => setTimeout(r, 20));
+				window.__flush();
+				const afterSelectUnrated = document.getElementById('imported-state').textContent?.trim() ?? '';
+
+				return {
+					initialState,
+					initialSelectValue,
+					initialPartialFill,
+					afterFailedClear,
+					afterButtonClear,
+					focusedAfterButtonClear,
+					afterSelectQuarter,
+					afterSelectUnrated,
+				};
+			})()
+		`);
+
+		expect(existingReadFlow).toEqual({
+			initialState: '3.33|',
+			initialSelectValue: '3.33',
+			initialPartialFill: '33',
+			afterFailedClear: '3.33|',
+			afterButtonClear: 'null|null',
+			focusedAfterButtonClear: 'history-22-1',
+			afterSelectQuarter: '3.75|null,3.75',
+			afterSelectUnrated: 'null|null,3.75,null',
+		});
+
+		// 2. New read (Mark Read modal): select 4.25 -> clear via Clear rating / select Unrated -> submit unrated ("");
+		//    select 3.75 -> cancel via "Not yet", close X, and real CDP Escape without submitting or leaking state on reopen
+		const newReadPreEscape = await session.evaluate<{
+			initialModalRating: string;
+			initialHiddenValue: string;
+			hasInitialClear: boolean;
+			afterSelect425Hidden: string;
+			afterButtonClearHidden: string;
+			afterButtonClearState: string;
+			afterSelect025Hidden: string;
+			afterSelectUnratedHidden: string;
+			afterUnratedSubmitState: string;
+			afterCancelNotYetState: string;
+			reopenedAfterNotYetHidden: string;
+			afterCancelCloseXState: string;
+			beforeEscapeState: string;
+		}>(`
+			(() => {
+				document.getElementById('open-mark-read').click();
+				window.__flush();
+
+				const getHidden = () => document.getElementById('mark-read-hidden-rating')?.value ?? 'MISSING';
+				const getModalSelect = () => document.querySelector('#mark-read-star-host select');
+				const getModalClear = () => document.querySelector('#mark-read-star-host .star-rating-clear');
+
+				const initialModalRating = document.getElementById('mark-read-state').textContent?.trim() ?? '';
+				const initialHiddenValue = getHidden();
+				const hasInitialClear = Boolean(getModalClear());
+
+				// Pick 4.25 via quarter-star select in Mark Read
+				const modalSelect = getModalSelect();
+				modalSelect.value = '4.25';
+				modalSelect.dispatchEvent(new Event('change', { bubbles: true }));
+				window.__flush();
+				const afterSelect425Hidden = getHidden();
+
+				// Clear via Clear rating button -> resets markReadRating to 0 and hidden input to ""
+				getModalClear().click();
+				window.__flush();
+				const afterButtonClearHidden = getHidden();
+				const afterButtonClearState = document.getElementById('mark-read-state').textContent?.trim() ?? '';
+
+				// Pick 0.25 via select, then clear via select Unrated (""), then submit unrated read
+				modalSelect.value = '0.25';
+				modalSelect.dispatchEvent(new Event('change', { bubbles: true }));
+				window.__flush();
+				const afterSelect025Hidden = getHidden();
+
+				modalSelect.value = '';
+				modalSelect.dispatchEvent(new Event('change', { bubbles: true }));
+				window.__flush();
+				const afterSelectUnratedHidden = getHidden();
+
+				document.getElementById('submit-mark-read').click();
+				window.__flush();
+				const afterUnratedSubmitState = document.getElementById('mark-read-state').textContent?.trim() ?? '';
+
+				// Reopen, pick 3.75, cancel via "Not yet" -> no submission, reopening starts clean at ""
+				document.getElementById('open-mark-read').click();
+				window.__flush();
+				getModalSelect().value = '3.75';
+				getModalSelect().dispatchEvent(new Event('change', { bubbles: true }));
+				window.__flush();
+				document.getElementById('cancel-mark-read-not-yet').click();
+				window.__flush();
+				const afterCancelNotYetState = document.getElementById('mark-read-state').textContent?.trim() ?? '';
+
+				// Reopen after cancel -> clean unrated state, pick 2 via star radio, cancel via Close X
+				document.getElementById('open-mark-read').click();
+				window.__flush();
+				const reopenedAfterNotYetHidden = getHidden();
+				document.querySelector('#mark-read-star-host [aria-label="2 stars"]').click();
+				window.__flush();
+				document.getElementById('close-mark-read-x').click();
+				window.__flush();
+				const afterCancelCloseXState = document.getElementById('mark-read-state').textContent?.trim() ?? '';
+
+				// Reopen and pick 4.75 before dispatching real browser Escape key
+				document.getElementById('open-mark-read').click();
+				window.__flush();
+				getModalSelect().value = '4.75';
+				getModalSelect().dispatchEvent(new Event('change', { bubbles: true }));
+				window.__flush();
+				const beforeEscapeState = document.getElementById('mark-read-state').textContent?.trim() ?? '';
+
+				return {
+					initialModalRating,
+					initialHiddenValue,
+					hasInitialClear,
+					afterSelect425Hidden,
+					afterButtonClearHidden,
+					afterButtonClearState,
+					afterSelect025Hidden,
+					afterSelectUnratedHidden,
+					afterUnratedSubmitState,
+					afterCancelNotYetState,
+					reopenedAfterNotYetHidden,
+					afterCancelCloseXState,
+					beforeEscapeState,
+				};
+			})()
+		`);
+
+		expect(newReadPreEscape).toEqual({
+			initialModalRating: 'true|0|',
+			initialHiddenValue: '',
+			hasInitialClear: false,
+			afterSelect425Hidden: '4.25',
+			afterButtonClearHidden: '',
+			afterButtonClearState: 'true|0|',
+			afterSelect025Hidden: '0.25',
+			afterSelectUnratedHidden: '',
+			afterUnratedSubmitState: 'false|0|',
+			afterCancelNotYetState: 'false|0|',
+			reopenedAfterNotYetHidden: '',
+			afterCancelCloseXState: 'false|0|',
+			beforeEscapeState: 'true|4.75|',
+		});
+
+		await session.send('Input.dispatchKeyEvent', {
+			type: 'rawKeyDown',
+			key: 'Escape',
+			code: 'Escape',
+			windowsVirtualKeyCode: 27,
+			nativeVirtualKeyCode: 27,
+		});
+		await session.send('Input.dispatchKeyEvent', {
+			type: 'keyUp',
+			key: 'Escape',
+			code: 'Escape',
+			windowsVirtualKeyCode: 27,
+			nativeVirtualKeyCode: 27,
+		});
+
+		const newReadPostEscape = await session.evaluate<{
+			afterCancelEscapeState: string;
+			reopenedAfterEscapeHidden: string;
+			afterRatedSubmitState: string;
+		}>(`
+			(() => {
+				window.__flush();
+				const afterCancelEscapeState = document.getElementById('mark-read-state').textContent?.trim() ?? '';
+
+				// Reopen one final time -> starts clean at "", pick 4.25, and submit rated Mark Read
+				document.getElementById('open-mark-read').click();
+				window.__flush();
+				const reopenedAfterEscapeHidden = document.getElementById('mark-read-hidden-rating')?.value ?? 'MISSING';
+				const modalSelect = document.querySelector('#mark-read-star-host select');
+				modalSelect.value = '4.25';
+				modalSelect.dispatchEvent(new Event('change', { bubbles: true }));
+				window.__flush();
+				document.getElementById('submit-mark-read').click();
+				window.__flush();
+				const afterRatedSubmitState = document.getElementById('mark-read-state').textContent?.trim() ?? '';
+
+				return {
+					afterCancelEscapeState,
+					reopenedAfterEscapeHidden,
+					afterRatedSubmitState,
+				};
+			})()
+		`);
+
+		expect(newReadPostEscape).toEqual({
+			afterCancelEscapeState: 'false|0|',
+			reopenedAfterEscapeHidden: '',
+			afterRatedSubmitState: 'false|0|;4.25',
+		});
 	});
 });
 

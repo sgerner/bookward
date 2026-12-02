@@ -2537,8 +2537,42 @@ class UndoFeedbackIn(BaseModel):
     decision_id: int = Field(gt=0)
 
 
+QUARTER_STAR_RATING_ERROR = (
+    "Rating must be in 0.25-star increments between 0.25 and 5, or null for unrated"
+)
+
+
+def _validate_quarter_star_rating(
+    value: Any, *, blank_http_400: bool = False
+) -> int | float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(QUARTER_STAR_RATING_ERROR)
+    if isinstance(value, (int, float)):
+        numeric = float(value)
+    elif isinstance(value, str):
+        trimmed = value.strip()
+        if trimmed == "":
+            if blank_http_400:
+                raise HTTPException(400, QUARTER_STAR_RATING_ERROR)
+            raise ValueError(QUARTER_STAR_RATING_ERROR)
+        if not re.fullmatch(r"\d+(?:\.\d+)?", trimmed):
+            raise ValueError(QUARTER_STAR_RATING_ERROR)
+        numeric = float(trimmed)
+    else:
+        raise ValueError(QUARTER_STAR_RATING_ERROR)
+    if not math.isfinite(numeric):
+        raise ValueError(QUARTER_STAR_RATING_ERROR)
+    steps = round(numeric * 4.0)
+    if not (1 <= steps <= 20 and abs(numeric * 4.0 - steps) < 1e-9):
+        raise ValueError(QUARTER_STAR_RATING_ERROR)
+    canonical = steps / 4.0
+    return int(canonical) if canonical.is_integer() else canonical
+
+
 class MarkReadIn(BaseModel):
-    rating: int | None = Field(default=None, ge=1, le=5)
+    rating: int | float | None = None
     historical: bool = False
     read_at: str | None = Field(default=None, max_length=64)
     session_id: str | None = Field(
@@ -2548,6 +2582,11 @@ class MarkReadIn(BaseModel):
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
     )
 
+    @field_validator("rating", mode="before")
+    @classmethod
+    def validate_quarter_star_rating(cls, value: Any) -> int | float | None:
+        return _validate_quarter_star_rating(value, blank_http_400=True)
+
 
 class ReadingHistoryRatingIn(BaseModel):
     rating: int | float | None = None
@@ -2556,30 +2595,7 @@ class ReadingHistoryRatingIn(BaseModel):
     @field_validator("rating", mode="before")
     @classmethod
     def validate_whole_star_rating(cls, value: Any) -> int | float | None:
-        msg = "Rating must be between 0.25 and 5 in 0.25-star increments, or null for unrated"
-        if value is None:
-            return None
-        if isinstance(value, bool):
-            raise ValueError(msg)
-        parsed: float
-        if isinstance(value, (int, float)):
-            parsed = float(value)
-        elif isinstance(value, str):
-            trimmed = value.strip()
-            if trimmed == "":
-                raise HTTPException(400, msg)
-            if not re.fullmatch(r"\d+(?:\.\d+)?", trimmed):
-                raise ValueError(msg)
-            parsed = float(trimmed)
-        else:
-            raise ValueError(msg)
-        if not math.isfinite(parsed):
-            raise ValueError(msg)
-        steps = round(parsed * 4.0)
-        if not (1 <= steps <= 20 and abs(parsed * 4.0 - steps) < 1e-9):
-            raise ValueError(msg)
-        canonical = steps / 4.0
-        return int(canonical) if canonical.is_integer() else canonical
+        return _validate_quarter_star_rating(value, blank_http_400=True)
 
     @field_validator("read_at", mode="before")
     @classmethod
@@ -4958,13 +4974,19 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         enqueue_job("read_metadata", dedupe=True) if read["isbn"] else None
     )
     job_id = enqueue_job("score", dedupe=True)
+    raw_rating = read["rating"]
+    normalized_rating = (
+        int(raw_rating)
+        if raw_rating is not None and float(raw_rating).is_integer()
+        else raw_rating
+    )
     return {
         "id": candidate_id,
         "read_id": int(read["id"]),
         "title": read["title"],
         "author": read["author"],
         "status": "read",
-        "rating": read["rating"],
+        "rating": normalized_rating,
         "read_at": read["read_at"],
         "source": read["source"],
         "created_at": read["created_at"],

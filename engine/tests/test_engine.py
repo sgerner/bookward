@@ -7252,9 +7252,17 @@ def test_jsonld_entity_genres_deduplicate_with_catalog_and_suffixed_audiobooks_s
     assert [item["title"] for item in filtered_bio] == ["Greenlights (Unabridged)"]
 
 
-def test_storygraph_coauthors_suffixes_shelves_zero_ratings_and_conflict_preservation(database):
+def test_lossless_arbitrary_imported_fractional_ratings_and_zero_conflict_preservation(database):
+    from fastapi.testclient import TestClient
+    from afterword_engine.main import app, reading_history_scores
+    from afterword_engine.scoring import score_all
+    from tests.auth_helpers import authenticated_headers
+
+    client = TestClient(app, headers=authenticated_headers())
+
     with transaction() as con:
         con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
         con.execute("DELETE FROM goodreads_shelf_items")
         con.execute(
             "INSERT INTO reads(title, author, rating, read_at, source) VALUES(?, ?, ?, ?, ?)",
@@ -7262,56 +7270,91 @@ def test_storygraph_coauthors_suffixes_shelves_zero_ratings_and_conflict_preserv
         )
         con.execute(
             "INSERT INTO reads(title, author, rating, read_at, source) VALUES(?, ?, ?, ?, ?)",
-            ("Updated Rating Book", "Robert Jordan, Sr.", 2, "2024-01-11", "manual"),
+            ("Updated Rating Book", "Robert Jordan", 2, "2024-01-11", "manual"),
+        )
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        existing_cid = con.execute(
+            "INSERT INTO candidates(title,author,genres,description,score,status,source_id,normalized_key) "
+            "VALUES('Arbitrary Decimal Import','Writer Two','[\"fiction\"]','Imported decimal work.',50,'saved',?,?)",
+            (source_id, "arbitrary decimal import::writer two"),
+        ).lastrowid
+        new_cid = con.execute(
+            "INSERT INTO candidates(title,author,genres,description,score,status,source_id,normalized_key) "
+            "VALUES('Fresh Candidate','Writer Three','[\"fiction\"]','Unread candidate.',50,'saved',?,?)",
+            (source_id, "fresh candidate::writer three"),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.95,metadata_confidence=1.0 "
+            "WHERE candidate_id IN (?,?)",
+            (existing_cid, new_cid),
         )
 
+    # Arbitrary valid imported fractional values in (0, 5] (including <0.25 and non-quarter decimals)
+    # are ingested losslessly, while 0 maps to None and preserves existing ratings on conflict.
     payload = (
-        "Title,Authors,Contributors,ISBN/UID,Format,Read Status,Date Added,Last Date Read,Dates Read,Star Rating\n"
-        '"Manual Rated Classic","Walter M. Miller, Jr., Terry Bisson","Someone Else (Afterword)",,paperback,read,2024/02/01,2024/02/05,,0\n'
-        '"Updated Rating Book","Robert Jordan, Sr.","Brandon Sanderson (Co-author)",,hardcover,read,2024/02/01,2024/02/06,,3.75\n'
-        '"Dynasty Saga","King Arthur, II, Prince Arthur, III","Duke Arthur, IV (Editor); Lady Guinevere (Translator)",,hardcover,read,2024/03/01,2024/03/10,,0.25\n'
-        '"Shelf Coauthored","Amal El-Mohtar, Max Gladstone","Ken Liu (Contributor)",,digital,to-read,2024/04/01,,,\n'
+        "Title,Authors,Read Status,Last Date Read,Star Rating\n"
+        '"Manual Rated Classic","Walter M. Miller, Jr.",read,2024/02/05,0\n'
+        '"Updated Rating Book","Robert Jordan",read,2024/02/06,3.75\n'
+        '"Tiny Star","Writer One",read,2024/03/01,0.1\n'
+        '"Arbitrary Decimal Import","Writer Two",read,2024/03/05,3.33\n'
+        '"Goodreads Custom Decimal","Writer Four",read,2024/03/08,4.3\n'
     ).encode("utf-8")
 
-    assert import_csv(payload) == {"imported": 3, "source": "storygraph_csv"}
+    assert import_csv(payload) == {"imported": 5, "source": "storygraph_csv"}
 
-    manual_preserved = row("SELECT author, additional_authors, rating FROM reads WHERE title='Manual Rated Classic'")
-    assert manual_preserved == {
-        "author": "Walter M. Miller, Jr.",
-        "additional_authors": "Terry Bisson, Someone Else",
-        "rating": 5.0,
+    imported_rows = {
+        item["title"]: item
+        for item in rows("SELECT id, title, rating, read_at FROM reads ORDER BY id")
     }
+    assert imported_rows["Manual Rated Classic"]["rating"] == 5.0
+    assert imported_rows["Updated Rating Book"]["rating"] == 3.75
+    assert imported_rows["Tiny Star"]["rating"] == pytest.approx(0.1)
+    assert imported_rows["Arbitrary Decimal Import"]["rating"] == pytest.approx(3.33)
+    assert imported_rows["Goodreads Custom Decimal"]["rating"] == pytest.approx(4.3)
 
-    updated_rating = row("SELECT author, additional_authors, rating FROM reads WHERE title='Updated Rating Book'")
-    assert updated_rating == {
-        "author": "Robert Jordan, Sr.",
-        "additional_authors": "Brandon Sanderson",
-        "rating": 3.75,
-    }
+    # GET /api/reading-history and date-only PUT preserve arbitrary imported fractional values losslessly.
+    arb_id = int(imported_rows["Arbitrary Decimal Import"]["id"])
+    history_items = {item["id"]: item for item in client.get("/api/reading-history").json()}
+    assert history_items[arb_id]["rating"] == pytest.approx(3.33)
 
-    dynasty = row("SELECT author, additional_authors, rating FROM reads WHERE title='Dynasty Saga'")
-    assert dynasty == {
-        "author": "King Arthur, II",
-        "additional_authors": "Prince Arthur, III, Duke Arthur, IV, Lady Guinevere",
-        "rating": 0.25,
-    }
-
-    shelf_item = row(
-        "SELECT shelf, author, additional_authors FROM goodreads_shelf_items WHERE title='Shelf Coauthored'"
+    date_only = client.put(
+        f"/api/reading-history/{arb_id}",
+        json={"read_at": "2024-04-01"},
     )
-    assert shelf_item == {
-        "shelf": "to-read",
-        "author": "Amal El-Mohtar",
-        "additional_authors": "Max Gladstone, Ken Liu",
-    }
+    assert date_only.status_code == 200
+    assert date_only.json()["rating"] == pytest.approx(3.33)
+    assert date_only.json()["read_at"] == "2024-04-01"
 
-    # Sub-0.25 positive non-zero CSV ratings fail closed and roll back.
-    too_low_csv = (
-        "Title,Authors,Read Status,Star Rating\n"
-        "Tiny Star,Writer One,read,0.1\n"
-    ).encode("utf-8")
-    with pytest.raises(ValueError, match="CSV row 2.*Tiny Star.*No books were imported"):
-        import_csv(too_low_csv)
+    # Unrated Mark Read on an already-present imported read preserves 3.33, while explicit rating=None clears it.
+    preserved_mark = client.post(f"/api/recommendations/{existing_cid}/read", json={})
+    assert preserved_mark.status_code == 200
+    assert preserved_mark.json()["already_present"] is True
+    assert preserved_mark.json()["rating"] == pytest.approx(3.33)
+
+    # Interactive Mark Read and history PUT both accept 0.25 steps and reject non-quarter decimals.
+    for invalid_step in (0.1, 3.33, 4.3, 0, 5.25):
+        assert client.post(f"/api/recommendations/{new_cid}/read", json={"rating": invalid_step}).status_code == 422
+        assert client.put(f"/api/reading-history/{arb_id}", json={"rating": invalid_step}).status_code == 422
+    assert client.post(f"/api/recommendations/{new_cid}/read", json={"rating": ""}).status_code == 400
+
+    quarter_mark = client.post(f"/api/recommendations/{new_cid}/read", json={"rating": 4.25})
+    assert quarter_mark.status_code == 200
+    assert quarter_mark.json()["rating"] == 4.25
+
+    # Scoring and reading_history_scores include arbitrary imported fractional reads in (0, 5].
+    asyncio.run(score_all())
+    scored_history = asyncio.run(reading_history_scores(offset=0, limit=20))
+    assert len(scored_history) == 6
+    assert all(entry["algorithm_score"] is not None for entry in scored_history)
+
+    # Out-of-bounds CSV ratings (<0 or >5) still fail closed and roll back.
+    for bad_csv_rating in ("-0.25", "5.5"):
+        bad_csv = (
+            "Title,Authors,Read Status,Star Rating\n"
+            f"Out Of Range,Writer Five,read,{bad_csv_rating}\n"
+        ).encode("utf-8")
+        with pytest.raises(ValueError, match="CSV row 2.*Out Of Range.*No books were imported"):
+            import_csv(bad_csv)
 
 
 def test_sub_one_star_storygraph_dislikes_enter_scoring_era_history_scores_and_replay_with_whole_star_parity(

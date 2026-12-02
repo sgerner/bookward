@@ -6825,7 +6825,7 @@
                             >{item.author}</small
                           >
                         </div>
-                        {#if item.rating}<StarRatingBadge
+                        {#if item.rating !== null && item.rating > 0}<StarRatingBadge
                             rating={item.rating}
                             class="shrink-0 text-xs font-semibold text-primary-600-400"
                           />{/if}

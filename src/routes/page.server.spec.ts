@@ -377,13 +377,27 @@ describe("page actions", () => {
     expect(warnSpy).not.toHaveBeenCalled();
   });
 
-  it("marks a recommended book as read with an optional rating and no device session", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ status: "read", rating: 5 }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }),
-    );
+  it("marks a recommended book as read with whole, quarter-star, or cleared blank rating and no device session", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ status: "read", rating: 5 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ status: "read", rating: 4.25, read_id: 77, title: "Piranesi", author: "Susanna Clarke" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ status: "read", rating: null, read_id: 78, title: "Station Eleven", author: "Emily St. John Mandel" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
     vi.stubGlobal("fetch", fetchMock);
     const body = new FormData();
     body.set("id", "42");
@@ -398,27 +412,93 @@ describe("page actions", () => {
         books: [{ id: 42, status: "read" }],
       },
     });
-    expect(fetchMock).toHaveBeenCalledWith(
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
       expect.stringContaining("/api/recommendations/42/read"),
       expect.objectContaining({
         method: "POST",
         body: JSON.stringify({ rating: 5 }),
       }),
     );
+
+    const quarterBody = new FormData();
+    quarterBody.set("id", "43");
+    quarterBody.set("rating", "4.25");
+    const quarterResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: quarterBody }),
+    } as never);
+    expect(quarterResult).toMatchObject({
+      message: "Marked Read and added to your history with a 4.25-star rating.",
+      delta: {
+        books: [{ id: 43, status: "read" }],
+        read: expect.objectContaining({ id: 77, rating: 4.25 }),
+      },
+    });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      expect.stringContaining("/api/recommendations/43/read"),
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ rating: 4.25 }),
+      }),
+    );
+
+    // Cleared rating submits rating="" -> omitted rating -> unrated read
+    const clearedBody = new FormData();
+    clearedBody.set("id", "44");
+    clearedBody.set("rating", "");
+    const clearedResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: clearedBody }),
+    } as never);
+    expect(clearedResult).toEqual({
+      message: "Marked Read and added to your history.",
+      delta: {
+        books: [{ id: 44, status: "read" }],
+        read: {
+          id: 78,
+          candidate_id: 44,
+          title: "Station Eleven",
+          author: "Emily St. John Mandel",
+          rating: null,
+          read_at: null,
+          already_present: false,
+        },
+      },
+    });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      expect.stringContaining("/api/recommendations/44/read"),
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({}),
+      }),
+    );
   });
 
-  it("rejects an invalid manual read rating without contacting the engine", async () => {
+  it("rejects out-of-range and unsupported non-quarter manual read ratings without contacting the engine", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
-    const body = new FormData();
-    body.set("id", "42");
-    body.set("rating", "6");
-    const result = await actions.markRead!({
-      request: new Request("http://afterword.test", { method: "POST", body }),
+    for (const invalid of ["6", "0", "-0.25", "5.25", "3.33", "4.3", "0.1", "NaN"]) {
+      const body = new FormData();
+      body.set("id", "42");
+      body.set("rating", invalid);
+      const result = (await actions.markRead!({
+        request: new Request("http://afterword.test", { method: "POST", body }),
+        cookies: { get: vi.fn() },
+      } as never)) as { status: number; data: { message: string } };
+
+      expect(result.status).toBe(400);
+      expect(result.data.message).toContain("0.25-star increments");
+    }
+
+    const fileBody = new FormData();
+    fileBody.set("id", "42");
+    fileBody.set("rating", new File(["4"], "rating.txt", { type: "text/plain" }));
+    const fileResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: fileBody }),
       cookies: { get: vi.fn() },
     } as never);
-
-    expect(result).toMatchObject({ status: 400 });
+    expect(fileResult).toMatchObject({ status: 400 });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
