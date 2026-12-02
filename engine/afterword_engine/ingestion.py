@@ -11,7 +11,7 @@ import re
 import sqlite3
 import unicodedata
 from collections.abc import Iterable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -1732,7 +1732,7 @@ def _storygraph_read_date(last_date_read, dates_read) -> str | None:
     return best_date
 
 
-def import_csv(content: bytes) -> dict[str, int | str]:
+def import_csv(content: bytes, *, connection=None) -> dict[str, int | str]:
     if len(content) > 10_000_000: raise ValueError("CSV is larger than 10 MB")
     try:
         text = content.decode("utf-8-sig", errors="strict")
@@ -1819,15 +1819,17 @@ def import_csv(content: bytes) -> dict[str, int | str]:
     _persist_imported_history(
         [("shelf", shelf_rows)] if shelf_rows else (),
         read_count=count,
-        clear_csv_shelves=has_shelf_rows or (has_shelf_column and count == 0),
+        csv_source=source,
+        replace_shelves=has_shelf_rows or (has_shelf_column and count == 0),
         parsed_reads=parsed_reads,
         raw_read_keys=raw_read_keys,
+        connection=connection,
     )
     return {"imported": count, "source": source}
 
 
-def import_goodreads_csv(content: bytes):
-    return int(import_csv(content)["imported"])
+def import_goodreads_csv(content: bytes, *, connection=None):
+    return int(import_csv(content, connection=connection)["imported"])
 
 SOURCE_SYNC_CONCURRENCY = 8
 
@@ -3291,6 +3293,7 @@ GoodreadsCsvShelfRow = tuple[str, str, str, str, str | None, str | None]
 ImportedReadRow = tuple[str, str, str, float | None, str | None, str | None, str]
 _GOODREADS_SHELF_SNAPSHOT_COLUMNS: tuple[str, ...] = (
     "shelf",
+    "source",
     "title",
     "author",
     "additional_authors",
@@ -3375,7 +3378,7 @@ def _snapshot_goodreads_shelf_items(
     source_marks = ",".join("?" for _ in source_values)
     if shelves is None:
         fetched = con.execute(
-            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
+            "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
             f"FROM goodreads_shelf_items WHERE source IN ({source_marks})",
             source_values,
         ).fetchall()
@@ -3385,7 +3388,7 @@ def _snapshot_goodreads_shelf_items(
             return []
         shelf_marks = ",".join("?" for _ in shelf_values)
         fetched = con.execute(
-            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
+            "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
             f"FROM goodreads_shelf_items WHERE source IN ({source_marks}) "
             f"AND shelf IN ({shelf_marks})",
             (*source_values, *shelf_values),
@@ -3396,6 +3399,34 @@ def _snapshot_goodreads_shelf_items(
         else dict(zip(_GOODREADS_SHELF_SNAPSHOT_COLUMNS, item))
         for item in fetched
     ]
+
+
+def _delete_goodreads_shelf_items(
+    con,
+    *,
+    sources: Iterable[str],
+    shelves: Iterable[str] | None = None,
+) -> None:
+    """Delete shelf rows matching ``sources`` (and optional ``shelves``)."""
+    source_values = tuple(sources)
+    if not source_values:
+        return
+    source_marks = ",".join("?" for _ in source_values)
+    if shelves is None:
+        con.execute(
+            f"DELETE FROM goodreads_shelf_items WHERE source IN ({source_marks})",
+            source_values,
+        )
+        return
+    shelf_values = tuple(shelves)
+    if not shelf_values:
+        return
+    shelf_marks = ",".join("?" for _ in shelf_values)
+    con.execute(
+        f"DELETE FROM goodreads_shelf_items WHERE source IN ({source_marks}) "
+        f"AND shelf IN ({shelf_marks})",
+        (*source_values, *shelf_values),
+    )
 
 
 def clear_goodreads_shelf_items(
@@ -3419,20 +3450,32 @@ def clear_goodreads_shelf_items(
         sources=source_values,
         shelves=shelf_values,
     )
-    source_marks = ",".join("?" for _ in source_values)
-    if shelf_values is None:
-        con.execute(
-            f"DELETE FROM goodreads_shelf_items WHERE source IN ({source_marks})",
-            source_values,
-        )
-    else:
-        shelf_marks = ",".join("?" for _ in shelf_values)
-        con.execute(
-            f"DELETE FROM goodreads_shelf_items WHERE source IN ({source_marks}) "
-            f"AND shelf IN ({shelf_marks})",
-            (*source_values, *shelf_values),
-        )
+    _delete_goodreads_shelf_items(
+        con,
+        sources=source_values,
+        shelves=shelf_values,
+    )
     return previous_rows
+
+
+def _csv_shelf_persistence_scope(
+    con,
+    source: str,
+) -> tuple[str, tuple[str, ...]]:
+    """Resolve ``(shelf_source, replacement_sources)`` for CSV shelf persistence."""
+    if source == "goodreads_csv":
+        return "goodreads_csv", ("goodreads_csv", "legacy")
+    table_row = con.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='goodreads_shelf_items'"
+    ).fetchone()
+    table_sql = str(table_row[0] if table_row else "")
+    lowered = table_sql.casefold()
+    if table_sql and (
+        f"'{source.casefold()}'" in lowered
+        or not re.search(r"\bsource\s+in\s*\(", lowered)
+    ):
+        return source, (source,)
+    return "goodreads_csv", ("goodreads_csv", "legacy")
 
 
 def _upsert_goodreads_shelf_items(
@@ -3453,7 +3496,15 @@ def _upsert_goodreads_shelf_items(
         else:
             raise ValueError(f"Expected 5- or 6-tuple shelf row, got {len(item)} values")
         normalized_rows.append(
-            (shelf, source, title, author, additional_authors, isbn, added_at)
+            (
+                shelf,
+                source,
+                title,
+                author,
+                additional_authors,
+                isbn or None,
+                added_at or None,
+            )
         )
     if not normalized_rows:
         return
@@ -3544,8 +3595,8 @@ def _upsert_imported_reads(
             author,
             additional_authors or "",
             rating,
-            read_at,
-            isbn,
+            read_at or None,
+            isbn or None,
             source,
         )
         for title, author, additional_authors, rating, read_at, isbn, source in read_rows
@@ -3588,15 +3639,21 @@ def _upsert_imported_reads(
 
 
 def _persist_imported_history(
-    batches: Iterable[tuple[str, Iterable[tuple]]] = (),
+    batches: Iterable[tuple] = (),
     *,
     read_count: int,
-    clear_csv_shelves: bool = False,
+    csv_source: str | None = None,
+    shelf_source: str | None = None,
+    replace_shelves: bool = False,
+    clear_shelf_sources: Iterable[str] | None = None,
+    clear_shelves: Iterable[str] | None = None,
     parsed_reads: dict[tuple[str, ...], dict] | None = None,
     raw_read_keys: Iterable[tuple[str, str]] = (),
+    connection=None,
 ) -> None:
     """Persist ordered shelf/read import batches and attribute read outcomes atomically."""
-    with transaction() as con:
+    context = nullcontext(connection) if connection is not None else transaction()
+    with context as con:
         # Importing a history is also the point at which naturally supplied
         # ratings can become outcomes for recommendations shown earlier. Import
         # lazily to keep the ingestion module independent of the telemetry
@@ -3605,20 +3662,51 @@ def _persist_imported_history(
 
         if read_count > 0:
             purge_demo_reads(con)
+        scoped_source: str | None = None
+        scoped_clear_sources: tuple[str, ...] = ()
+        if csv_source is not None and (
+            shelf_source is None or (replace_shelves and clear_shelf_sources is None)
+        ):
+            scoped_source, scoped_clear_sources = _csv_shelf_persistence_scope(
+                con, csv_source
+            )
+        resolved_shelf_source = (
+            shelf_source
+            if shelf_source is not None
+            else (scoped_source if scoped_source is not None else "goodreads_csv")
+        )
+        if clear_shelf_sources is not None:
+            resolved_clear_sources = tuple(clear_shelf_sources)
+        elif replace_shelves:
+            resolved_clear_sources = (
+                scoped_clear_sources
+                if csv_source is not None
+                else (resolved_shelf_source,)
+            )
+        else:
+            resolved_clear_sources = ()
         previous_shelf_rows = (
             clear_goodreads_shelf_items(
                 con,
-                sources=("goodreads_csv", "legacy"),
+                sources=resolved_clear_sources,
+                shelves=clear_shelves,
             )
-            if clear_csv_shelves
+            if resolved_clear_sources
             else []
         )
-        for kind, values in batches:
+        for batch in batches:
+            if len(batch) == 2:
+                kind, values = batch
+                batch_shelf_source = resolved_shelf_source
+            elif len(batch) == 3 and batch[0] == "shelf":
+                kind, batch_shelf_source, values = batch
+            else:
+                raise ValueError(f"Unsupported import batch: {batch!r}")
             if kind == "shelf":
                 _upsert_goodreads_shelf_items(
                     con,
                     values,
-                    source="goodreads_csv",
+                    source=batch_shelf_source,
                 )
             elif kind == "read":
                 _upsert_imported_reads(con, values)
@@ -3690,6 +3778,8 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
 def _apply_goodreads_shelves(
     fetched_shelves: dict[str, GoodreadsShelfFetchResult],
     shelves: tuple[str, ...] = DEFAULT_GOODREADS_SHELVES,
+    *,
+    connection=None,
 ) -> dict[str, int]:
     imported: dict[str, int] = {}
     updated_shelves: list[str] = []
@@ -3701,7 +3791,8 @@ def _apply_goodreads_shelves(
     if not updated_shelves:
         return imported
 
-    with transaction() as con:
+    context = nullcontext(connection) if connection is not None else transaction()
+    with context as con:
         previous_rows = _snapshot_goodreads_shelf_items(
             con,
             sources=("goodreads_rss",),
@@ -3710,7 +3801,7 @@ def _apply_goodreads_shelves(
         for shelf in updated_shelves:
             raw_rows = fetched_shelves.get(shelf)
             shelf_rows = raw_rows if isinstance(raw_rows, list) else []
-            clear_goodreads_shelf_items(
+            _delete_goodreads_shelf_items(
                 con,
                 sources=("goodreads_rss",),
                 shelves=(shelf,),
@@ -3740,9 +3831,7 @@ async def import_goodreads_shelves(
     return _apply_goodreads_shelves(fetched_shelves, shelves=shelves)
 
 
-async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None):
-    url = validate_goodreads_rss_url(url)
-    content, _ = await fetch_bytes(url, allow_goodreads_http=True, client=client)
+def _apply_goodreads_read_rss(content: bytes, *, connection=None) -> int:
     feed = feedparser.parse(content)
     read_rows: list[ImportedReadRow] = []
     for entry in feed.entries[:500]:
@@ -3770,8 +3859,15 @@ async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None
     _persist_imported_history(
         [("read", read_rows)] if read_rows else (),
         read_count=count,
+        connection=connection,
     )
     return count
+
+
+async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None):
+    url = validate_goodreads_rss_url(url)
+    content, _ = await fetch_bytes(url, allow_goodreads_http=True, client=client)
+    return _apply_goodreads_read_rss(content)
 
 
 def _schema_type_matches(value, *wanted):
