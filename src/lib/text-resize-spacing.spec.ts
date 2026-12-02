@@ -9,7 +9,7 @@ import { compile } from "@tailwindcss/node";
 import tailwindcss from "@tailwindcss/vite";
 import { render } from "svelte/server";
 import { build, type Plugin } from "vite";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import ThemePicker from "./components/ThemePicker.svelte";
 import { resolveChromeBinary, spawnIsolatedChrome } from "./test-chrome";
 
@@ -667,6 +667,12 @@ function createHomeFixtureData() {
 }
 
 describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
+  let harnessAssets: HarnessAssets;
+
+  beforeAll(async () => {
+    harnessAssets = await buildRealComponentHarness();
+  }, 60_000);
+
   it("compiles layout.css reflow helpers in CSS cascade layers without global .btn or .badge overrides", async () => {
     const layoutCss = readSource("../routes/layout.css");
     const compiler = await compile(layoutCss, {
@@ -727,7 +733,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
     "mounts the real Svelte route and ModalDialog/PopoverDialog components in Chromium to verify compact ThemePicker anchoring, 320px sticky nav flow, single-scroll ModalDialog trapping, and .btn reflow across routes",
     async () => {
       const chromeBinary = resolveChromeBinary();
-      const assets = await buildRealComponentHarness();
+      const assets = harnessAssets;
       const homeData = createHomeFixtureData();
       const homeForm = {
         zeroMatchConfirm: {
@@ -749,10 +755,10 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
           });
           await cdp.send("Page.navigate", { url: baseUrl });
 
-          // Wait for the real Vite client bundle to register window.__harness
+          // Wait for the real Vite client bundle and extracted stylesheets to finish loading
           for (let attempt = 0; attempt < 80; attempt++) {
             const ready = await cdp.eval<boolean>(
-              "typeof window.__harness?.mountRoute === 'function'",
+              "document.readyState === 'complete' && typeof window.__harness?.mountRoute === 'function' && Array.from(document.querySelectorAll('link[rel=\"stylesheet\"]')).every((link) => Boolean(link.sheet))",
             );
             if (ready) break;
             await new Promise((r) => setTimeout(r, 50));
@@ -1073,6 +1079,9 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             clippedButtonCount: number;
             restoredFocusStartsWithMarkRead: boolean;
           }>(`(async () => {
+            for (let i = 0; i < 30 && !document.querySelector('dialog[open][aria-labelledby="mark-read-title"]'); i++) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
             const dialog = document.querySelector('dialog[open][aria-labelledby="mark-read-title"]');
             const isModalTopLayer = Boolean(dialog && dialog.matches(':modal'));
             const clippedTextCount = Array.from(dialog.querySelectorAll('.text-reflow')).filter(

@@ -246,6 +246,7 @@ def rank_candidates(
     *,
     exclude_candidate_identity: bool = False,
     publication_era: bool = True,
+    read_keys: Sequence[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None = None,
 ) -> list[dict[str, Any]]:
     """Rank candidates using positive/negative neighborhoods and author affinity.
 
@@ -258,28 +259,45 @@ def rank_candidates(
     """
     if len(reads) != len(read_vectors) or len(candidates) != len(candidate_vectors):
         raise ValueError("items and embedding vectors must have equal lengths")
+    if read_keys is not None and len(read_keys) != len(reads):
+        raise ValueError("reads and precomputed read_keys must have equal lengths")
     if not candidates:
         return []
     read_matrix = normalized_vector_matrix(read_vectors)
     dimensions = read_matrix.shape[1]
     candidate_matrix = normalized_vector_matrix(candidate_vectors, dimensions or None)
-    rated_pairs: list[tuple[tuple[int, int, float, int, int], dict[str, Any], np.ndarray]] = []
+    rated_pairs: list[
+        tuple[
+            tuple[int, int, float, int, int],
+            dict[str, Any],
+            np.ndarray,
+            tuple[set[tuple[str, ...]], set[tuple[str, ...]]] | None,
+        ]
+    ] = []
     for position, (read, vector) in enumerate(zip(reads, read_matrix)):
         if not 1 <= float(read.get("rating") or 0) <= 5:
             continue
+        rk = read_keys[position] if read_keys is not None else None
         rated_pairs.append(
-            (_duplicate_read_sort_key(read, position=position), read, vector)
+            (_duplicate_read_sort_key(read, position=position), read, vector, rk)
         )
     rated_pairs.sort(key=lambda entry: entry[0])
     kept_matcher = BookRowIdentityMatcher()
-    kept_pairs: list[tuple[dict[str, Any], np.ndarray]] = []
-    for _sort_key, read, vector in rated_pairs:
-        if kept_matcher.matches(read):
+    kept_entries: list[
+        tuple[
+            dict[str, Any],
+            np.ndarray,
+            tuple[set[tuple[str, ...]], set[tuple[str, ...]]] | None,
+        ]
+    ] = []
+    for _sort_key, read, vector, rk in rated_pairs:
+        if kept_matcher.matches(read, candidate_keys=rk):
             continue
-        kept_matcher.add(read)
-        kept_pairs.append((read, vector))
+        kept_matcher.add(read, candidate_keys=rk)
+        kept_entries.append((read, vector, rk))
     # Ignore unrated/out-of-range values and resolve similarity ties by read id.
-    history = sorted(kept_pairs, key=lambda pair: pair[0].get("id", 0))
+    kept_entries.sort(key=lambda entry: entry[0].get("id", 0))
+    history = [(item, vector) for item, vector, _rk in kept_entries]
     positives = [(item, vector) for item, vector in history if float(item.get("rating") or 0) >= 4]
     negatives = [(item, vector) for item, vector in history if 0 < float(item.get("rating") or 0) <= 2]
     all_ratings = history
@@ -289,11 +307,11 @@ def rank_candidates(
     pos_matrix = np.stack([v for _, v in positives]) if positives else np.empty((0, dimensions), dtype=np.float32)
     neg_matrix = np.stack([v for _, v in negatives]) if negatives else np.empty((0, dimensions), dtype=np.float32)
     all_matrix = np.stack([v for _, v in all_ratings]) if all_ratings else np.empty((0, dimensions), dtype=np.float32)
-    history_matcher = (
-        BookRowIdentityMatcher([item for item, _ in all_ratings])
-        if exclude_candidate_identity
-        else None
-    )
+    history_matcher: BookRowIdentityMatcher | None = None
+    if exclude_candidate_identity:
+        history_matcher = BookRowIdentityMatcher()
+        for item, _vector, rk in kept_entries:
+            history_matcher.add(item, candidate_keys=rk)
     all_history_indices = np.arange(len(all_ratings), dtype=np.int64)
     positive_history_indices = np.asarray([
         index for index, (item, _) in enumerate(all_ratings)

@@ -106,6 +106,7 @@ from .opml import (
     OPMLTooLargeError,
     export_sources_opml,
     import_opml_sources,
+    shutdown_opml_resolver,
 )
 from .jobs import enqueue_job, worker_loop
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, _vector_dimensions
@@ -1501,7 +1502,10 @@ async def lifespan(app):
                 # from serving. Its worker retries initialization with backoff.
                 LOGGER.exception("Could not initialize profile %s during startup", profile_id)
     if not settings.enable_background_loops:
-        yield
+        try:
+            yield
+        finally:
+            shutdown_opml_resolver()
         return
     stop = asyncio.Event()
     worker = asyncio.create_task(worker_loop(handle_job, stop))
@@ -1537,6 +1541,7 @@ async def lifespan(app):
     try:
         yield
     finally:
+        shutdown_opml_resolver()
         stop.set()
         try:
             done, pending = await asyncio.wait(
@@ -3205,6 +3210,7 @@ def _complete_tracked_recommendations(
                             api_url=llm_cfg["api_url"],
                             api_key=llm_cfg["api_key"],
                             model=llm_cfg["model"],
+                            background_on_miss=True,
                         )
                     except Exception as exc:
                         LOGGER.warning(
@@ -4217,6 +4223,14 @@ def _load_recommendation_read_context(connection=None):
     return _cached_recommendation_read_context(read_rows, read_metadata_rows)
 
 
+class _ShortlistMatchKeys(set):
+    __slots__ = ("visible_shortlist_ids",)
+
+    def __init__(self, iterable=(), *, visible_shortlist_ids: frozenset[int] = frozenset()):
+        super().__init__(iterable)
+        self.visible_shortlist_ids = visible_shortlist_ids
+
+
 def _recommendation_identity_context(connection=None, *, read_index=None):
     if read_index is None:
         read_index, _ = _load_recommendation_read_context(connection)
@@ -4226,16 +4240,24 @@ def _recommendation_identity_context(connection=None, *, read_index=None):
         else rows(sql, values)
     )
     projection = _candidate_quality_identity_projection(connection)
-    shortlist_rows = [
-        item
-        for item in fetch(
-            f"SELECT c.*,{projection} "
-            "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-            "WHERE c.status IN ('saved','imported')"
-        )
-        if not read_index.matches(item)
-    ]
-    shortlisted_keys = book_identity_match_index(shortlist_rows)
+    raw_shortlisted_keys: set[tuple[str, ...]] = set()
+    visible_shortlist_ids: set[int] = set()
+    for item in fetch(
+        f"SELECT c.*,{projection} "
+        "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+        "WHERE c.status IN ('saved','imported')"
+    ):
+        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
+        if read_index.matches(item, candidate_keys=(exact_keys, prefix_keys)):
+            continue
+        raw_shortlisted_keys.update(exact_keys)
+        raw_shortlisted_keys.update(prefix_keys)
+        if item.get("id") is not None:
+            visible_shortlist_ids.add(int(item["id"]))
+    shortlisted_keys = _ShortlistMatchKeys(
+        raw_shortlisted_keys,
+        visible_shortlist_ids=frozenset(visible_shortlist_ids),
+    )
     return read_index, shortlisted_keys
 
 
@@ -4319,6 +4341,7 @@ def _recommendation_rows(
     if identity_context is None:
         identity_context = _recommendation_identity_context(connection)
     read_identity_index, shortlisted_keys = identity_context
+    visible_shortlist_ids = getattr(shortlisted_keys, "visible_shortlist_ids", None)
     has_filters = bool((search and search.strip()) or (genre and genre.strip()))
     visible = []
     seen_recommendation_keys = set()
@@ -4326,12 +4349,23 @@ def _recommendation_rows(
         item.pop("active_decision_at", None)
         item.pop("active_decision_id", None)
         if item["status"] == "saved":
-            if not read_identity_index.matches(item):
+            is_visible_shortlist = (
+                int(item["id"]) in visible_shortlist_ids
+                if visible_shortlist_ids is not None and item.get("id") is not None
+                else not read_identity_index.matches(item)
+            )
+            if is_visible_shortlist:
                 visible.append(item)
             continue
         if item["status"] == "imported":
-            if include_imported and not read_identity_index.matches(item):
-                visible.append(item)
+            if include_imported:
+                is_visible_shortlist = (
+                    int(item["id"]) in visible_shortlist_ids
+                    if visible_shortlist_ids is not None and item.get("id") is not None
+                    else not read_identity_index.matches(item)
+                )
+                if is_visible_shortlist:
+                    visible.append(item)
             continue
         if not is_decision_archive:
             eligible_source = eligible_sources.get(int(item["id"]))

@@ -233,6 +233,11 @@ export function spawnIsolatedChrome(options: {
 		throw err;
 	}
 
+	if (proc.stderr) {
+		proc.stderr.on('error', () => {});
+		proc.stderr.resume();
+	}
+
 	let terminated = proc.exitCode !== null || proc.signalCode !== null;
 	proc.once('exit', () => {
 		terminated = true;
