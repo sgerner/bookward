@@ -53,6 +53,11 @@ html:has([data-sticky-shell]) {
 	}
 }
 
+[data-sticky-shell] #main-content {
+	scroll-padding-top: var(--sticky-shell-main-scroll-padding-top, 1rem);
+	scroll-padding-bottom: var(--sticky-shell-main-scroll-padding-bottom, 1rem);
+}
+
 [data-sticky-shell] [data-sticky-toast-stack] {
 	top: var(
 		--sticky-shell-toast-top,
@@ -64,14 +69,28 @@ html:has([data-sticky-shell]) {
 	scroll-margin-block: var(--sticky-shell-switch-scroll-margin, 4rem);
 }
 
+[data-sticky-shell][data-sticky-demoted='true'] {
+	height: auto;
+	max-height: none;
+	overflow-y: visible;
+}
+
 [data-sticky-shell][data-sticky-demoted='true'] > header,
 [data-sticky-shell][data-sticky-demoted='true'] > nav {
 	position: static;
 }
 
+[data-sticky-shell][data-sticky-demoted='true'] #main-content {
+	overflow-y: visible;
+	scroll-padding-top: 0;
+	scroll-padding-bottom: 0;
+}
+
 [data-sticky-shell][data-sticky-demoted='true'] [data-sticky-toast-stack] {
 	position: static;
 	inset: auto;
+	width: 100%;
+	max-width: 100%;
 	margin-bottom: 1rem;
 	margin-left: auto;
 	padding-inline: 0;
@@ -99,6 +118,28 @@ html:has([data-sticky-shell]) {
 	html:has([data-sticky-shell]) {
 		scroll-padding-top: 0;
 		scroll-padding-bottom: 0;
+	}
+
+	[data-sticky-shell] {
+		height: auto;
+		max-height: none;
+		overflow-y: visible;
+	}
+
+	[data-sticky-shell] #main-content {
+		overflow-y: visible;
+		scroll-padding-top: 0;
+		scroll-padding-bottom: 0;
+	}
+
+	[data-sticky-shell] [data-sticky-toast-stack] {
+		position: static;
+		inset: auto;
+		width: 100%;
+		max-width: 100%;
+		margin-bottom: 1rem;
+		margin-left: auto;
+		padding-inline: 0;
 	}
 
 	[data-sticky-shell] [role='switch'] {

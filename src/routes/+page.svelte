@@ -89,6 +89,8 @@
   } from "#lib/notification-channels.js";
   import {
     canDismissNotificationsOnEscape,
+    resetStickyShellScrollTop,
+    scrollIntoStickyShellView,
     stickyShell,
     stickyShellToast,
   } from "#lib/sticky-shell.js";
@@ -328,6 +330,7 @@
   let measuredSynopses = $state(new Set<number>());
   let overflowingSynopses = $state(new Set<number>());
   let openReadMenuId = $state<number | null>(null);
+  let pendingSettingsAnchorId = $state<"librarr-settings" | "csv-import-settings" | null>(null);
   const DISCOVER_PAGE_SIZE = 8;
   const DECISION_PAGE_SIZE = 24;
   const FILTER_DEBOUNCE_MS = 180;
@@ -1460,9 +1463,7 @@
       typeof window !== "undefined" ? new URL(window.location.href) : null,
     pushUrl: (nextUrl) => void goto(nextUrl, { shallow: true }),
     scrollToTop: () => {
-      if (typeof window !== "undefined") {
-        window.scrollTo(0, 0);
-      }
+      resetStickyShellScrollTop();
     },
     onViewEvaluated: (view) => {
       const nextToken = tokenForView(view, untrack(() => revealedApiToken));
@@ -1583,27 +1584,22 @@
     }
     urlNavigation.goHome();
   }
-  async function goToLibrarrSettings() {
+  async function jumpToSettingsSection(
+    sectionId: "librarr-settings" | "csv-import-settings",
+  ) {
     go("settings");
     await tick();
-    const section = document.getElementById("librarr-settings");
-    if (!section) return;
-    section.scrollIntoView({
+    pendingSettingsAnchorId =
+      workspaceBackupStatus === null ? sectionId : null;
+    scrollIntoStickyShellView(document.getElementById(sectionId), {
       behavior: motionScrollBehavior(),
-      block: "start",
     });
-    section.focus({ preventScroll: true });
+  }
+  async function goToLibrarrSettings() {
+    await jumpToSettingsSection("librarr-settings");
   }
   async function goToCsvImportSettings() {
-    go("settings");
-    await tick();
-    const section = document.getElementById("csv-import-settings");
-    if (!section) return;
-    section.scrollIntoView({
-      behavior: motionScrollBehavior(),
-      block: "start",
-    });
-    section.focus({ preventScroll: true });
+    await jumpToSettingsSection("csv-import-settings");
   }
   function announceActionError(message: string) {
     notifications.announceError(message);
@@ -3672,6 +3668,39 @@
   }
 
   $effect(() => {
+    const anchorId = pendingSettingsAnchorId;
+    if (!anchorId || typeof window === "undefined") return;
+    if (activeView !== "settings" || restoreFenced) {
+      pendingSettingsAnchorId = null;
+      return;
+    }
+    if (workspaceBackupStatus !== null) {
+      pendingSettingsAnchorId = null;
+      void tick().then(() => {
+        if (activeView !== "settings" || restoreFenced) return;
+        scrollIntoStickyShellView(document.getElementById(anchorId), {
+          behavior: "auto",
+          focus: false,
+        });
+      });
+      return;
+    }
+    const cancelPendingAnchor = () => {
+      pendingSettingsAnchorId = null;
+    };
+    window.addEventListener("wheel", cancelPendingAnchor, { passive: true });
+    window.addEventListener("touchmove", cancelPendingAnchor, { passive: true });
+    window.addEventListener("pointerdown", cancelPendingAnchor, { passive: true });
+    window.addEventListener("keydown", cancelPendingAnchor);
+    return () => {
+      window.removeEventListener("wheel", cancelPendingAnchor);
+      window.removeEventListener("touchmove", cancelPendingAnchor);
+      window.removeEventListener("pointerdown", cancelPendingAnchor);
+      window.removeEventListener("keydown", cancelPendingAnchor);
+    };
+  });
+
+  $effect(() => {
     if (restoreFenced) {
       if (activeView !== "settings") {
         activeView = "settings";
@@ -3976,7 +4005,7 @@
         >
           {#if undoBanner}
             <div
-              class="pointer-events-auto grid w-full max-w-md"
+              class="pointer-events-auto grid min-w-0 w-full max-w-md"
               role="group"
               aria-label="Decision undo notification"
             >
@@ -4003,7 +4032,7 @@
                       >
                         All set
                       </p>
-                      <p class="leading-relaxed text-surface-900-100">
+                      <p class="text-reflow leading-relaxed text-surface-900-100">
                         {undoBanner.message}
                       </p>
                       <form
@@ -4045,7 +4074,7 @@
           {/if}
           {#if transientNotice}
             <div
-              class="pointer-events-auto grid w-full max-w-md"
+              class="pointer-events-auto grid min-w-0 w-full max-w-md"
               role="group"
               aria-label={formIsError ? "Action error notification" : "Action success notification"}
               onpointerenter={() => notifications.setPointerInside(true)}
@@ -4076,7 +4105,7 @@
                       >
                         {formIsError ? "Action needs attention" : "All set"}
                       </p>
-                      <p class="leading-relaxed text-surface-900-100">
+                      <p class="text-reflow leading-relaxed text-surface-900-100">
                         {transientNotice.message}
                       </p>
                     </div>
