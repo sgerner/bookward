@@ -1421,10 +1421,12 @@ def _session_timestamp_active(raw_expiry: str | None, now: datetime) -> bool:
 
 
 def list_account_sessions(account_id: str, *, current_token_hash: str | None = None) -> list[dict]:
+    from .database import is_profile_tombstoned
+
     now = utc_now()
     with auth_connect() as con:
         rows = con.execute(
-            "SELECT s.token_hash,s.session_id,s.created_at,s.last_seen_at,"
+            "SELECT a.profile_id,s.token_hash,s.session_id,s.created_at,s.last_seen_at,"
             "s.idle_expires_at,s.absolute_expires_at,s.client_label,s.auth_method,s.ip_prefix "
             "FROM auth_sessions s "
             "JOIN accounts a ON a.id=s.account_id "
@@ -1434,6 +1436,8 @@ def list_account_sessions(account_id: str, *, current_token_hash: str | None = N
             "ORDER BY s.last_seen_at DESC,s.created_at DESC",
             (account_id,),
         ).fetchall()
+    if rows and is_profile_tombstoned(str(rows[0]["profile_id"])):
+        return []
     active: list[dict] = []
     for item in rows:
         if not item["session_id"]:
@@ -1847,7 +1851,7 @@ def recover_incomplete_account_erasures() -> int:
         try:
             erase_profile_database(profile_id)
             backups.purge_profile_backups(profile_id)
-            with backups._AUTH_BACKUP_LOCK:
+            with backups._AUTH_BACKUP_LOCK, backups._profile_backup_lock(path):
                 with auth_connect() as con:
                     con.execute("PRAGMA secure_delete=ON")
                     con.execute("BEGIN IMMEDIATE")
@@ -2254,7 +2258,9 @@ def profile_ids(active_only: bool = True) -> list[str]:
 
 
 def profiles_journal_summary() -> list[dict]:
+    from .backups import _profile_id_from_profiles_entry
     from .database import is_profile_tombstoned
+    from .tenancy import profile_database_path
 
     rows: list[dict] = []
     seen_ids: set[str] = set()
@@ -2291,6 +2297,7 @@ def profiles_journal_summary() -> list[dict]:
                 }
             )
     if "legacy" not in seen_ids:
+        seen_ids.add("legacy")
         rows.insert(
             0,
             {
@@ -2304,4 +2311,38 @@ def profiles_journal_summary() -> list[dict]:
                 "has_restore_journal": _safe_has_restore_journal("legacy"),
             },
         )
+    profiles_dir = Path(settings.db).parent / "profiles"
+    if profiles_dir.is_dir() and not profiles_dir.is_symlink():
+        unattached_ids: set[str] = set()
+        try:
+            for entry in profiles_dir.iterdir():
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                pid = _profile_id_from_profiles_entry(entry.name)
+                if pid and pid not in seen_ids:
+                    unattached_ids.add(pid)
+        except OSError:
+            pass
+        for pid in sorted(unattached_ids):
+            try:
+                if is_profile_tombstoned(pid):
+                    continue
+            except ValueError:
+                continue
+            has_journal = _safe_has_restore_journal(pid)
+            if not has_journal and not profile_database_path(pid).is_file():
+                continue
+            seen_ids.add(pid)
+            rows.append(
+                {
+                    "profile_id": pid,
+                    "profile_display_name": "",
+                    "profile_status": "unattached",
+                    "account_id": None,
+                    "username": None,
+                    "account_display_name": None,
+                    "account_status": None,
+                    "has_restore_journal": has_journal,
+                }
+            )
     return rows

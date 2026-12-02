@@ -57,13 +57,13 @@ from .backups import (
     backup_status,
     compact_database,
     create_backup,
-    engine_process_lock,
     has_pending_auth_backup_scrubs,
     has_restore_journal,
     identity_backup_status,
     recover_interrupted_restore,
     restore_backup,
     retry_pending_auth_backup_scrubs,
+    engine_process_lock,
 )
 from .decision_evidence import EVIDENCE_SCHEMA_VERSION, set_evidence_rotation_enabled
 from .maintenance import set_storage_retention_enabled
@@ -1462,111 +1462,117 @@ async def handle_job(kind: str):
 @asynccontextmanager
 async def lifespan(app):
     with engine_process_lock(purpose="service"):
-        _warn_if_shared_rate_limit_bucket()
-        identity_store.initialize_auth()
+        async with _engine_lifespan(app):
+            yield
+
+
+@asynccontextmanager
+async def _engine_lifespan(app):
+    _warn_if_shared_rate_limit_bucket()
+    identity_store.initialize_auth()
+    try:
+        identity_store.recover_incomplete_account_erasures()
+    except Exception:
+        LOGGER.warning("Could not complete interrupted account erasures during startup")
+    if not has_restore_journal("legacy") or installation_key_path().is_file():
+        auth_registry_key()
+    ready_profiles: set[str] = set()
+    legacy_active = "legacy" in identity_store.profile_ids()
+    if has_pending_auth_backup_scrubs():
         try:
-            identity_store.recover_incomplete_account_erasures()
+            retry_pending_auth_backup_scrubs()
         except Exception:
-            LOGGER.warning("Could not complete interrupted account erasures during startup")
-        if not has_restore_journal("legacy") or installation_key_path().is_file():
-            auth_registry_key()
-        ready_profiles: set[str] = set()
-        legacy_active = "legacy" in identity_store.profile_ids()
-        if has_pending_auth_backup_scrubs():
-            try:
-                retry_pending_auth_backup_scrubs()
-            except Exception:
-                LOGGER.warning("Could not complete pending auth-backup scrubs during startup")
-        if legacy_active:
-            try:
-                with profile_scope("legacy"):
-                    recover_interrupted_restore()
-                    initialize(seed_demo=True)
-                    legacy_tokens = rows("SELECT id,name,token_prefix,token_hash,created_at,last_used_at,revoked_at FROM api_tokens")
-                identity_store.migrate_legacy_api_tokens(legacy_tokens)
-                ready_profiles.add("legacy")
-            except Exception:
-                LOGGER.exception("Could not initialize profile legacy during startup")
-        for profile_id in identity_store.profile_ids():
-            if profile_id != "legacy":
-                try:
-                    _ensure_profile_database(profile_id, queue_initial_sync=False)
-                    ready_profiles.add(profile_id)
-                except Exception:
-                    # A broken profile must not prevent the rest of the installation
-                    # from serving. Its worker retries initialization with backoff.
-                    LOGGER.exception("Could not initialize profile %s during startup", profile_id)
-        if not settings.enable_background_loops:
-            yield
-            return
-        stop = asyncio.Event()
-        worker = asyncio.create_task(worker_loop(handle_job, stop))
-        scheduler = asyncio.create_task(source_scheduler_loop(stop))
-        digest_scheduler = asyncio.create_task(digest_scheduler_loop(stop))
-        goodreads_scheduler = asyncio.create_task(goodreads_rss_scheduler_loop(stop))
-        backup_scheduler = asyncio.create_task(backup_scheduler_loop(stop))
-        background_tasks = (
-            scheduler,
-            digest_scheduler,
-            goodreads_scheduler,
-            backup_scheduler,
-            worker,
-        )
-        # Backfill older rows in the worker so catalog lookups never delay API
-        # startup. The dedupe flag keeps restarts from creating duplicate work.
-        for profile_id in identity_store.profile_ids():
-            if profile_id not in ready_profiles:
-                continue
-            try:
-                with profile_scope(profile_id):
-                    enqueue_job("metadata", dedupe=True)
-                    if (
-                        not active_job("candidate_quality")
-                        and not _is_quality_recovery_deferred()
-                        and _has_due_quality_recovery()
-                    ):
-                        enqueue_job("candidate_quality_recovery", dedupe=True)
-                    enqueue_job("read_work_identities", dedupe=True)
-                    enqueue_job("read_metadata", dedupe=True)
-            except Exception:
-                LOGGER.exception("Could not queue startup work for profile %s", profile_id)
+            LOGGER.warning("Could not complete pending auth-backup scrubs during startup")
+    if legacy_active:
         try:
-            yield
-        finally:
-            stop.set()
+            with profile_scope("legacy"):
+                recover_interrupted_restore()
+                initialize(seed_demo=True)
+                legacy_tokens = rows("SELECT id,name,token_prefix,token_hash,created_at,last_used_at,revoked_at FROM api_tokens")
+            identity_store.migrate_legacy_api_tokens(legacy_tokens)
+            ready_profiles.add("legacy")
+        except Exception:
+            LOGGER.exception("Could not initialize profile legacy during startup")
+    for profile_id in identity_store.profile_ids():
+        if profile_id != "legacy":
             try:
-                done, pending = await asyncio.wait(
-                    background_tasks,
-                    timeout=max(0.0, float(LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS)),
-                )
-            except asyncio.CancelledError:
-                for task in background_tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*background_tasks, return_exceptions=True)
-                raise
-            if pending:
-                LOGGER.warning(
-                    "Cancelling %d background loop(s) after %.1fs shutdown drain window",
-                    len(pending),
-                    LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS,
-                )
-                for task in pending:
+                _ensure_profile_database(profile_id, queue_initial_sync=False)
+                ready_profiles.add(profile_id)
+            except Exception:
+                # A broken profile must not prevent the rest of the installation
+                # from serving. Its worker retries initialization with backoff.
+                LOGGER.exception("Could not initialize profile %s during startup", profile_id)
+    if not settings.enable_background_loops:
+        yield
+        return
+    stop = asyncio.Event()
+    worker = asyncio.create_task(worker_loop(handle_job, stop))
+    scheduler = asyncio.create_task(source_scheduler_loop(stop))
+    digest_scheduler = asyncio.create_task(digest_scheduler_loop(stop))
+    goodreads_scheduler = asyncio.create_task(goodreads_rss_scheduler_loop(stop))
+    backup_scheduler = asyncio.create_task(backup_scheduler_loop(stop))
+    background_tasks = (
+        scheduler,
+        digest_scheduler,
+        goodreads_scheduler,
+        backup_scheduler,
+        worker,
+    )
+    # Backfill older rows in the worker so catalog lookups never delay API
+    # startup. The dedupe flag keeps restarts from creating duplicate work.
+    for profile_id in identity_store.profile_ids():
+        if profile_id not in ready_profiles:
+            continue
+        try:
+            with profile_scope(profile_id):
+                enqueue_job("metadata", dedupe=True)
+                if (
+                    not active_job("candidate_quality")
+                    and not _is_quality_recovery_deferred()
+                    and _has_due_quality_recovery()
+                ):
+                    enqueue_job("candidate_quality_recovery", dedupe=True)
+                enqueue_job("read_work_identities", dedupe=True)
+                enqueue_job("read_metadata", dedupe=True)
+        except Exception:
+            LOGGER.exception("Could not queue startup work for profile %s", profile_id)
+    try:
+        yield
+    finally:
+        stop.set()
+        try:
+            done, pending = await asyncio.wait(
+                background_tasks,
+                timeout=max(0.0, float(LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS)),
+            )
+        except asyncio.CancelledError:
+            for task in background_tasks:
+                if not task.done():
                     task.cancel()
-                pending_results = await asyncio.gather(*pending, return_exceptions=True)
-                for result in pending_results:
-                    if isinstance(result, Exception) and not isinstance(
-                        result, asyncio.CancelledError
-                    ):
-                        LOGGER.error(
-                            "Background loop raised during forced shutdown",
-                            exc_info=result,
-                        )
-            for task in done:
-                if not task.cancelled():
-                    exc = task.exception()
-                    if exc is not None:
-                        raise exc
+            await asyncio.gather(*background_tasks, return_exceptions=True)
+            raise
+        if pending:
+            LOGGER.warning(
+                "Cancelling %d background loop(s) after %.1fs shutdown drain window",
+                len(pending),
+                LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS,
+            )
+            for task in pending:
+                task.cancel()
+            pending_results = await asyncio.gather(*pending, return_exceptions=True)
+            for result in pending_results:
+                if isinstance(result, Exception) and not isinstance(
+                    result, asyncio.CancelledError
+                ):
+                    LOGGER.error(
+                        "Background loop raised during forced shutdown",
+                        exc_info=result,
+                    )
+        for task in done:
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    raise exc
 
 app = FastAPI(title="Bookward Engine", version="0.1.0", lifespan=lifespan)
 
