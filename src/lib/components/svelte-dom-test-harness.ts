@@ -24,15 +24,18 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 		};
 	`,
 	'$app/navigation': `
+		import { page } from '$app/state';
 		export async function refreshAll() {}
 		export async function goto(url, opts = {}) {
 			if (typeof window !== 'undefined' && url) {
+				const resolved = new URL(String(url), window.location.href);
 				const state = opts?.state ?? {};
 				if (opts?.replace) {
-					window.history.replaceState(state, '', String(url));
+					window.history.replaceState(state, '', resolved);
 				} else {
-					window.history.pushState(state, '', String(url));
+					window.history.pushState(state, '', resolved);
 				}
+				page.url = resolved;
 			}
 		}
 	`,
@@ -112,6 +115,7 @@ export async function compileSvelteClientBundle(options: {
 	entryFile: string;
 	files: VirtualFiles;
 	includeTailwindAndLayoutCss?: boolean;
+	plugins?: Plugin[];
 }): Promise<{ js: string; css: string }> {
 	resolveChromeBinary();
 	const rootDir = process.cwd();
@@ -190,6 +194,7 @@ export async function compileSvelteClientBundle(options: {
 					filename.split(/[/\\]/).includes('node_modules') ? undefined : true,
 			},
 		}) as Plugin[]),
+		...(options.plugins ?? []),
 	];
 
 	const result = await build({
