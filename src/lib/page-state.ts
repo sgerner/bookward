@@ -1332,6 +1332,7 @@ export function createScoreJobFenceController(
   const sleepFn = options.sleep ?? abortableSleep;
   const nowFn = options.now ?? (() => Date.now());
 
+  let resetEpoch = 0;
   let pollGeneration = 0;
   let activeMutationCount = 0;
   let dirtyRefresh = false;
@@ -1467,18 +1468,19 @@ export function createScoreJobFenceController(
   }
 
   function beginMutation(): ScoreJobMutationHandle {
+    const mutationEpoch = resetEpoch;
     activeMutationCount += 1;
     ensureGate();
     let settled = false;
     return {
       commit(jobId) {
-        if (settled) return;
+        if (settled || mutationEpoch !== resetEpoch) return;
         settled = true;
         activeMutationCount = Math.max(0, activeMutationCount - 1);
         void trackJob(jobId);
       },
       cancel() {
-        if (settled) return;
+        if (settled || mutationEpoch !== resetEpoch) return;
         settled = true;
         activeMutationCount = Math.max(0, activeMutationCount - 1);
         if (activeMutationCount === 0 && activeTask === null && dirtyRefresh) {
@@ -1507,6 +1509,7 @@ export function createScoreJobFenceController(
   }
 
   function reset(): void {
+    resetEpoch += 1;
     pollGeneration += 1;
     activeMutationCount = 0;
     dirtyRefresh = false;

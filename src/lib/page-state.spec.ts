@@ -904,6 +904,52 @@ describe("score-job-fenced Discover synchronization", () => {
     expect(new Set(fullUnfilteredFeed).size).toBe(32);
     expect(fullUnfilteredFeed).toEqual(serverCatalog.map((item) => item.id));
   });
+
+  it("invalidates in-flight beginMutation handles on reset so stale pre-reset commits or cancels are ignored", async () => {
+    const polledJobs: string[] = [];
+    let refreshCount = 0;
+
+    const fence = createScoreJobFenceController({
+      pollIntervalMs: 5,
+      fetchJob: async (jobId) => {
+        polledJobs.push(jobId);
+        return {
+          ok: true,
+          status: 200,
+          job: { id: jobId, kind: "score", status: "complete" },
+        };
+      },
+      refreshDiscover: async () => {
+        refreshCount += 1;
+      },
+    });
+
+    const staleCommitHandle = fence.beginMutation();
+    const staleCancelHandle = fence.beginMutation();
+    expect(fence.needsDiscoverRefresh()).toBe(true);
+
+    // Profile switch, backup restore, or unmount resets the fence while PUTs are still in flight.
+    fence.reset();
+    expect(fence.needsDiscoverRefresh()).toBe(false);
+
+    // Late resolution/rejection from pre-reset PUTs must neither poll stale jobs nor refresh Discover.
+    staleCommitHandle.commit("job-from-previous-profile");
+    staleCancelHandle.cancel();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(polledJobs).toEqual([]);
+    expect(refreshCount).toBe(0);
+    expect(fence.needsDiscoverRefresh()).toBe(false);
+
+    // A fresh mutation started after reset still tracks and refreshes cleanly, unaffected by late stale cancel().
+    const freshHandle = fence.beginMutation();
+    staleCancelHandle.cancel();
+    expect(fence.needsDiscoverRefresh()).toBe(true);
+    freshHandle.commit("job-active-profile");
+    await fence.flushDiscoverRefresh();
+    expect(polledJobs).toEqual(["job-active-profile"]);
+    expect(refreshCount).toBe(1);
+    expect(fence.needsDiscoverRefresh()).toBe(false);
+  });
 });
 
 describe("action state deltas across initial, paginated, and filtered slices", () => {

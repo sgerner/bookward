@@ -1435,7 +1435,7 @@ def test_impression_fatigue_and_llm_reranker_replay_without_network_or_secret_le
         )
 
 
-def test_runtime_source_lineage_covers_all_twenty_modules_and_tracks_stage_edits(
+def test_runtime_source_lineage_covers_all_twenty_one_modules_and_tracks_stage_edits(
     tmp_path: Path, monkeypatch
 ):
     import shutil
@@ -1443,11 +1443,12 @@ def test_runtime_source_lineage_covers_all_twenty_modules_and_tracks_stage_edits
     decision_evidence_module._runtime_source_lineage.cache_clear()
     try:
         lineage = decision_evidence_module._runtime_source_lineage()
-        assert len(lineage["source_hashes"]) == 20
+        assert len(lineage["source_hashes"]) == 21
         assert {
             "impression_fatigue.py",
             "llm_reranker.py",
             "read_dates.py",
+            "evidence_archive.py",
             "decision_evidence.py",
             "scoring_evidence.py",
         }.issubset(lineage["source_hashes"])
@@ -1488,6 +1489,19 @@ def test_runtime_source_lineage_covers_all_twenty_modules_and_tracks_stage_edits
             != after_fatigue["source_hashes"]["llm_reranker.py"]
         )
         assert after_reranker["runtime_code_id"] != after_fatigue["runtime_code_id"]
+
+        (pkg_copy / "evidence_archive.py").write_text(
+            (pkg_copy / "evidence_archive.py").read_text(encoding="utf-8")
+            + "\n# archive version bump\n",
+            encoding="utf-8",
+        )
+        decision_evidence_module._runtime_source_lineage.cache_clear()
+        after_archive = decision_evidence_module._runtime_source_lineage()
+        assert (
+            after_archive["source_hashes"]["evidence_archive.py"]
+            != after_reranker["source_hashes"]["evidence_archive.py"]
+        )
+        assert after_archive["runtime_code_id"] != after_reranker["runtime_code_id"]
     finally:
         decision_evidence_module._runtime_source_lineage.cache_clear()
 
@@ -2205,6 +2219,76 @@ def test_raw_json_reused_once_when_unmodified_and_reencoded_on_mutation(
         int(c1["id"]),
     ]
     assert loaded_copy["decision"]["captured_at"] == "2026-02-02T00:00:00+00:00"
+
+
+def test_base_snapshot_indexing_reuses_pool_pass_and_keeps_duplicate_ids(database, monkeypatch):
+    with connect() as con:
+        candidate = _candidate(con, "Duplicate Snapshot", "Same Writer", score=75.0)
+        candidate_id = int(candidate["id"])
+        first = {
+            **candidate,
+            "id": np.int64(candidate_id),
+            "score_batch_id": "first-batch",
+        }
+        last = {
+            **candidate,
+            "id": str(candidate_id),
+            "score": 74.0,
+            "score_batch_id": "last-batch",
+        }
+        invalid = {
+            **candidate,
+            "id": "invalid-id",
+            "title": "Invalid Snapshot",
+            "score_batch_id": "ignored-invalid-batch",
+        }
+
+        observed = {}
+        original_provenance = decision_evidence_module._base_score_provenance
+
+        def capture_preindexed_base(
+            connection, by_id, batch_ids, actual_document_hashes, **kwargs
+        ):
+            observed["by_id"] = by_id
+            observed["batch_ids"] = batch_ids
+            return original_provenance(
+                connection, by_id, batch_ids, actual_document_hashes, **kwargs
+            )
+
+        monkeypatch.setattr(
+            decision_evidence_module,
+            "_base_score_provenance",
+            capture_preindexed_base,
+        )
+        evidence = _build(con, [first, last, invalid], [], {})
+
+    assert evidence["capture_status"] == "complete"
+    assert observed["by_id"][int(candidate["id"])] is last
+    assert observed["batch_ids"] == {"first-batch", "last-batch"}
+
+    raw = json.loads(evidence["_raw_json"])
+    pools = raw["pools"]
+    assert [item["id"] for item in pools["base"]] == [
+        candidate_id, str(candidate_id), "invalid-id"
+    ]
+    assert pools["personalized"][:2] == [
+        {"id": candidate_id, "score": 75.0},
+        {"id": str(candidate_id)},
+    ]
+    assert pools["personalized"][2]["id"] == "invalid-id"
+
+    provenance = raw["base_score_provenance"]
+    assert provenance["candidate_count"] == 1
+    assert provenance["candidates"] == [
+        {
+            "candidate_id": candidate["id"],
+            "score_batch_id": "last-batch",
+            "status": "batch_missing",
+            "score_matches_batch": False,
+            "identity_matches_batch": False,
+            "input_freshness": "unknown",
+        }
+    ]
 
 
 def test_compact_stage_deltas_and_legacy_v1_v2_replay_parity(database):
