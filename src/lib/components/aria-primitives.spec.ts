@@ -494,6 +494,15 @@ describe('StarRating and ThemePicker real Svelte 5 client DOM & AXTree interacti
 					<button id="reset-45" type="button" onclick={() => (fractionalRating = 4.5)}>
 						Reset 4.5
 					</button>
+					<button id="set-475" type="button" onclick={() => (fractionalRating = 4.75)}>
+						Set 4.75
+					</button>
+					<button id="set-35" type="button" onclick={() => (fractionalRating = 3.5)}>
+						Set 3.5
+					</button>
+					<button id="set-05" type="button" onclick={() => (fractionalRating = 0.5)}>
+						Set 0.5
+					</button>
 
 					<div id="picker-host">
 						<ThemePicker compact={false} />
@@ -611,6 +620,54 @@ describe('StarRating and ThemePicker real Svelte 5 client DOM & AXTree interacti
 			afterClickFour: '4|5,4',
 			afterBackspace: 'null|5,4,null',
 			hasClearAfterBackspace: false,
+		});
+
+		const quarterAndHalfChecks = await session.evaluate<{
+			fills475: Array<string | null>;
+			afterClearButton: string;
+			fills35: Array<string | null>;
+			afterDelete: string;
+			fills05: Array<string | null>;
+		}>(`
+			(() => {
+				const readFills = () =>
+					Array.from(document.querySelectorAll('#fractional-host [role="radio"]')).map((el) =>
+						el.getAttribute('data-partial') === 'true'
+							? el.getAttribute('data-fill')
+							: el.getAttribute('data-active') === 'true'
+								? '100'
+								: '0',
+					);
+
+				document.getElementById('set-475').click();
+				window.__flush();
+				const fills475 = readFills();
+				document.querySelector('[data-rating-clear="history-10"]').click();
+				window.__flush();
+				const afterClearButton = String(document.getElementById('commit-log').textContent ?? '').split('|')[0];
+
+				document.getElementById('set-35').click();
+				window.__flush();
+				const fills35 = readFills();
+				const star4 = document.querySelector('[data-rating-star="history-10-4"]');
+				star4.focus();
+				star4.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true }));
+				window.__flush();
+				const afterDelete = String(document.getElementById('commit-log').textContent ?? '').split('|')[0];
+
+				document.getElementById('set-05').click();
+				window.__flush();
+				const fills05 = readFills();
+
+				return { fills475, afterClearButton, fills35, afterDelete, fills05 };
+			})()
+		`);
+		expect(quarterAndHalfChecks).toEqual({
+			fills475: ['100', '100', '100', '100', '75'],
+			afterClearButton: 'null',
+			fills35: ['100', '100', '100', '50', '0'],
+			afterDelete: 'null',
+			fills05: ['50', '0', '0', '0', '0'],
 		});
 
 		// 4. Arrow movement + focusout restores tabindex="0" across rated StarRating, unrated StarRating, and ThemePicker

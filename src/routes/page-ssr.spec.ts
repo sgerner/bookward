@@ -447,16 +447,24 @@ describe("+page.svelte URL state & Read history initial render", () => {
     });
     expect(discoverRender.body).not.toContain('action="?/importCsv"');
     expect(discoverRender.body).not.toContain('action="?/configureGoodreads"');
+    expect(discoverRender.head).toContain(
+      'content="Personal book recommendations from your Goodreads or The StoryGraph history and trusted upcoming-book lists."',
+    );
 
     mockPage.url = new URL("http://bookward.test/?view=settings");
     mockPage.shallow = null;
     const settingsRender = render(Page, {
       props: {
-        data: createPageData() as never,
+        data: {
+          ...createPageData(),
+          recentReads: [],
+        } as never,
         form: null,
       },
     });
     expect(settingsRender.body).toContain('id="csv-import-settings"');
     expect(settingsRender.body).toContain('action="?/importCsv"');
+    expect(settingsRender.body).toContain("Import a Goodreads or The StoryGraph history in");
+    expect(settingsRender.body).toContain('href="/?view=settings#csv-import-settings"');
   });
 });

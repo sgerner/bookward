@@ -131,7 +131,11 @@
 		onClear={() => clearFromRadio(resolveRadioTrigger())}
 	>
 		{#snippet item(rating, radio)}
-			{@const active = (checkedValue ?? 0) >= rating}
+			{@const numericRating = hasRating && typeof value === 'number' ? value : 0}
+			{@const fill = Math.min(1, Math.max(0, Math.round((numericRating - (rating - 1)) * 1000) / 1000))}
+			{@const fillPercent = Math.round(fill * 10000) / 100}
+			{@const active = fill > 0}
+			{@const partial = fill > 0 && fill < 1}
 			<button
 				type="button"
 				role="radio"
@@ -139,8 +143,11 @@
 				class={`star-rating-btn grid place-items-center disabled:cursor-not-allowed disabled:opacity-60 ${
 					resolvedSize === 'sm' ? 'size-9 rounded-lg text-base' : 'size-11 rounded-xl text-xl'
 				}`}
+				style={partial ? `--star-fill: ${fillPercent}%; --star-fill-ratio: ${fill}` : undefined}
 				data-rating-star={groupKey ? `${groupKey}-${rating}` : undefined}
 				data-active={active ? 'true' : 'false'}
+				data-partial={partial ? 'true' : undefined}
+				data-fill={partial ? String(fillPercent) : undefined}
 				aria-label={starButtonLabel(rating)}
 				aria-checked={radio.checked}
 				tabindex={radio.tabIndex}
@@ -149,7 +156,14 @@
 					radio.select();
 				}}
 			>
-				<span aria-hidden="true">{active ? '★' : '☆'}</span>
+				{#if partial}
+					<span class="star-glyph-stack" aria-hidden="true">
+						<span class="star-glyph-base">☆</span>
+						<span class="star-glyph-fill">★</span>
+					</span>
+				{:else}
+					<span aria-hidden="true">{active ? '★' : '☆'}</span>
+				{/if}
 			</button>
 		{/snippet}
 	</RadioGroup>
@@ -194,6 +208,47 @@
 		color: var(--star-active-fg);
 	}
 
+	.star-rating-btn[data-partial='true'] {
+		--star-split: calc(50% - 0.5em + (var(--star-fill-ratio, 0.5) * 1em));
+		background: linear-gradient(
+			to right,
+			var(--star-active-bg) 0%,
+			var(--star-active-bg) var(--star-split),
+			var(--star-idle-bg) var(--star-split),
+			var(--star-idle-bg) 100%
+		);
+	}
+
+	.star-rating-btn[data-partial='true']:hover:not(:disabled) {
+		background: var(--star-active-bg);
+	}
+
+	.star-glyph-stack {
+		position: relative;
+		display: inline-grid;
+		place-items: center;
+		line-height: 1;
+	}
+
+	.star-glyph-base,
+	.star-glyph-fill {
+		grid-area: 1 / 1;
+	}
+
+	.star-glyph-base {
+		color: var(--star-idle-fg);
+		clip-path: inset(0 0 0 var(--star-fill, 50%));
+	}
+
+	.star-rating-btn[data-partial='true']:hover:not(:disabled) .star-glyph-base {
+		color: var(--star-active-fg);
+	}
+
+	.star-glyph-fill {
+		color: var(--star-active-fg);
+		clip-path: inset(0 calc(100% - var(--star-fill, 50%)) 0 0);
+	}
+
 	.star-rating-btn:focus-visible,
 	.star-rating-clear:focus-visible {
 		outline: 2px solid var(--focus-ring-outer);
@@ -228,6 +283,22 @@
 			border: 2px solid Highlight;
 			background-color: Highlight;
 			color: HighlightText;
+		}
+
+		.star-rating-btn[data-partial='true'],
+		.star-rating-btn[data-partial='true']:hover:not(:disabled) {
+			forced-color-adjust: none;
+			border: 2px solid Highlight;
+			background: Canvas;
+		}
+
+		.star-rating-btn[data-partial='true'] .star-glyph-base,
+		.star-rating-btn[data-partial='true']:hover:not(:disabled) .star-glyph-base {
+			color: ButtonText;
+		}
+
+		.star-rating-btn[data-partial='true'] .star-glyph-fill {
+			color: Highlight;
 		}
 
 		.star-rating-btn:focus-visible,

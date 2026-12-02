@@ -2709,8 +2709,17 @@ def archive_recommendation_outcome(
         return False
 
 
+_TO_READ_SHELF_EXPLANATIONS = frozenset(
+    {
+        "On your Goodreads to-read shelf",
+        "On your StoryGraph to-read shelf",
+        "On your Goodreads and StoryGraph to-read shelves",
+    }
+)
+
+
 def _candidate_has_shelf_evidence(item: Mapping[str, Any]) -> bool:
-    """Return whether a candidate row or snapshot carries Goodreads shelf state."""
+    """Return whether a candidate row or snapshot carries reading shelf state."""
 
     if bool(item.get("on_goodreads_to_read")):
         return True
@@ -2721,7 +2730,7 @@ def _candidate_has_shelf_evidence(item: Mapping[str, Any]) -> bool:
         pass
     explanation = item.get("explanation")
     if isinstance(explanation, str):
-        if "On your Goodreads to-read shelf" not in explanation:
+        if not any(label in explanation for label in _TO_READ_SHELF_EXPLANATIONS):
             return False
         try:
             explanation = json.loads(explanation)
@@ -2730,7 +2739,7 @@ def _candidate_has_shelf_evidence(item: Mapping[str, Any]) -> bool:
     return (
         isinstance(explanation, Sequence)
         and not isinstance(explanation, (str, bytes))
-        and "On your Goodreads to-read shelf" in explanation
+        and any(label in explanation for label in _TO_READ_SHELF_EXPLANATIONS)
     )
 
 
@@ -2950,7 +2959,8 @@ def purge_recommendation_evidence(
             for erow in connection.execute(
                 "SELECT run_id, candidate_id, candidate_snapshot_json "
                 "FROM recommendation_evidence_exposures "
-                "WHERE candidate_snapshot_json LIKE '%Goodreads to-read shelf%' "
+                "WHERE candidate_snapshot_json LIKE '%to-read shelf%' "
+                "OR candidate_snapshot_json LIKE '%to-read shelves%' "
                 "OR candidate_snapshot_json LIKE '%shelf_boost%' "
                 "OR candidate_snapshot_json LIKE '%on_goodreads_to_read%'"
             ).fetchall():

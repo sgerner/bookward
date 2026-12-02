@@ -1571,3 +1571,123 @@ def test_shelf_and_read_evidence_purges_preserve_sequels_and_unboosted_batches_w
             ).fetchone()
             is None
         )
+
+
+def test_storygraph_and_combined_to_read_explanations_replay_and_purge_cleanly(database):
+    from afterword_engine.ingestion import import_csv
+    from afterword_engine.main import tracked_recommendations
+
+    _rated_id, _unrated_id, _excluded_id, gr_only_id = _create_production_shape(database)
+
+    with transaction() as con:
+        sg_only_id = _candidate(con, "StoryGraph Shelf Pick", "S. Author")
+        both_id = _candidate(con, "Shared Shelf Pick", "B. Author")
+        for cid, vec in ((sg_only_id, [0.65, 0.45, 0.2]), (both_id, [0.75, 0.35, 0.15])):
+            cand = dict(
+                con.execute(
+                    "SELECT c.*,s.name source_name,s.weight source_weight,"
+                    "q.work_id quality_work_id,q.provider quality_provider,"
+                    "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
+                    "0.85 AS catalog_confidence "
+                    "FROM candidates c JOIN sources s ON s.id=c.source_id "
+                    "JOIN candidate_quality q ON q.candidate_id=c.id WHERE c.id=?",
+                    (cid,),
+                ).fetchone()
+            )
+            _store_vector(con, "candidate", cid, cand, vec)
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) VALUES(?, ?, ?, ?)",
+            [
+                ("to-read", "goodreads_csv", "A New Book", "N. Writer"),
+                ("to-read", "storygraph_csv", "StoryGraph Shelf Pick", "S. Author"),
+                ("to-read", "goodreads_csv", "Shared Shelf Pick", "B. Author"),
+                ("to-read", "storygraph_csv", "Shared Shelf Pick", "B. Author"),
+                ("to-read", "storygraph_csv", "Private Unmatched StoryGraph Secret", "Hidden Writer"),
+            ],
+        )
+
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 3
+
+    with connect() as con:
+        rows = {
+            int(r["id"]): (json.loads(r["explanation"]), str(r["score_batch_id"]))
+            for r in con.execute(
+                "SELECT id, explanation, score_batch_id FROM candidates WHERE id IN (?, ?, ?)",
+                (gr_only_id, sg_only_id, both_id),
+            ).fetchall()
+        }
+        assert rows[gr_only_id][0][0] == "On your Goodreads to-read shelf"
+        assert rows[sg_only_id][0][0] == "On your StoryGraph to-read shelf"
+        assert rows[both_id][0][0] == "On your Goodreads and StoryGraph to-read shelves"
+
+        batch_id = rows[sg_only_id][1]
+        loaded = load_scoring_batch(con, batch_id)
+        assert verify_scoring_batch_replay(loaded)["matches_archived"] is True
+
+        raw_payload = zlib.decompress(
+            con.execute("SELECT payload FROM scoring_batches WHERE id=?", (batch_id,)).fetchone()[0]
+        ).decode("utf-8")
+        assert "Private Unmatched StoryGraph Secret" not in raw_payload
+        assert loaded["decision"]["input_selection"]["to_read_candidate_sources"] == {
+            str(gr_only_id): ["goodreads"],
+            str(sg_only_id): ["storygraph"],
+            str(both_id): ["goodreads", "storygraph"],
+        }
+
+        # Pre-existing v2 archives without to_read_candidate_sources still replay cleanly as Goodreads.
+        legacy_v2_decision = json.loads(
+            json.dumps(
+                {
+                    **loaded["decision"],
+                    "input_selection": {
+                        k: v
+                        for k, v in loaded["decision"]["input_selection"].items()
+                        if k != "to_read_candidate_sources"
+                    },
+                    "candidate_outputs": [
+                        {
+                            **out,
+                            "explanation": [
+                                (
+                                    "On your Goodreads to-read shelf"
+                                    if item
+                                    in {
+                                        "On your StoryGraph to-read shelf",
+                                        "On your Goodreads and StoryGraph to-read shelves",
+                                    }
+                                    else item
+                                )
+                                for item in out["explanation"]
+                            ],
+                        }
+                        for out in loaded["decision"]["candidate_outputs"]
+                    ],
+                    "vectors": [],
+                }
+            )
+        )
+        legacy_v2_decision["vectors"] = loaded["decision"]["vectors"]
+        assert verify_scoring_batch_replay(legacy_v2_decision)["matches_archived"] is True
+
+        # Serve exposures and verify removing StoryGraph shelf item purges StoryGraph-boosted run/batch.
+        _, served_run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
+
+    revised_sg = (
+        "Title,Authors,Read Status,Star Rating\n"
+        "A Favorite,R. Reader,read,5\n"
+        "Shared Shelf Pick,B. Author,to-read,\n"
+    ).encode("utf-8")
+    import_csv(revised_sg)
+
+    with connect() as con:
+        assert (
+            con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (batch_id,)).fetchone()
+            is None
+        )
+        assert (
+            con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (served_run_id,)).fetchone()
+            is None
+        )
+

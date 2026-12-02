@@ -3,10 +3,14 @@
   import { fly, scale } from 'svelte/transition';
   import { ArrowRight } from '@lucide/svelte';
   import bookwardMark from '#lib/assets/bookward-mark.svg';
+  import { GOODREADS_CSV_LIMIT_MESSAGE } from '#lib/csv-limits.js';
   import { motionDuration } from '#lib/motion.js';
   import { isRestoreFenceMessage } from '#lib/restore-fence.js';
 
   const isRestoreFence = $derived(isRestoreFenceMessage(page.error?.message));
+  const payloadTooLargeMessage = $derived(
+    page.error?.message?.includes('OPML') ? page.error.message : GOODREADS_CSV_LIMIT_MESSAGE
+  );
 </script>
 
 <svelte:head>
@@ -19,7 +23,7 @@
   <div in:scale={{ duration: motionDuration(280) }} class="card preset-tonal-surface space-y-5 p-6 sm:p-10">
     <span in:fly={{ x: -8, duration: motionDuration(180) }} class="badge preset-tonal-warning">{page.status}</span>
     <h1 class="h2">{isRestoreFence ? 'Database recovery needed' : page.status === 503 ? 'A short intermission' : page.status === 404 ? 'Page not found' : page.status === 413 ? 'File too large' : 'Something went wrong'}</h1>
-    <p class="text-surface-700-300 leading-relaxed">{isRestoreFence ? page.error?.message : page.status === 503 ? 'We couldn’t reach your book library. Please try again in a moment.' : page.status === 404 ? 'That page doesn’t exist or may have moved. Return to your Bookward home to continue browsing.' : page.status === 413 ? 'Goodreads CSV exports must be 10 MB or smaller (up to 20,000 books). Choose a smaller CSV file and try again.' : page.error?.message ?? 'We couldn’t load this page.'}</p>
+    <p class="text-surface-700-300 leading-relaxed">{isRestoreFence ? page.error?.message : page.status === 503 ? 'We couldn’t reach your book library. Please try again in a moment.' : page.status === 404 ? 'That page doesn’t exist or may have moved. Return to your Bookward home to continue browsing.' : page.status === 413 ? payloadTooLargeMessage : page.error?.message ?? 'We couldn’t load this page.'}</p>
     <a class="btn btn-reflow preset-filled-primary-500 min-h-11" href={isRestoreFence || page.status === 413 ? '/?view=settings' : '/'}>{isRestoreFence ? 'Open Settings recovery' : page.status === 404 ? 'Go to Bookward' : page.status === 413 ? 'Back to Settings' : 'Try again'}<ArrowRight size={16} /></a>
     {#if page.status === 503 && !isRestoreFence}<details class="text-sm text-surface-700-300"><summary class="cursor-pointer py-2">Server administrator?</summary><p class="pt-2">Check that the recommendation service is running and reachable from the web server.</p></details>{/if}
   </div>

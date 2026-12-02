@@ -12,6 +12,34 @@ from .identity import ReadIdentityIndex
 from .subjects import normalize_subjects
 SCORING_BATCH_SIZE = 256
 LOGGER = logging.getLogger(__name__)
+GOODREADS_TO_READ_EXPLANATION = "On your Goodreads to-read shelf"
+STORYGRAPH_TO_READ_EXPLANATION = "On your StoryGraph to-read shelf"
+COMBINED_TO_READ_EXPLANATION = "On your Goodreads and StoryGraph to-read shelves"
+TO_READ_SHELF_EXPLANATIONS = frozenset(
+    {
+        GOODREADS_TO_READ_EXPLANATION,
+        STORYGRAPH_TO_READ_EXPLANATION,
+        COMBINED_TO_READ_EXPLANATION,
+    }
+)
+VALID_TO_READ_SHELF_PROVIDERS = frozenset({"goodreads", "storygraph"})
+
+
+def to_read_shelf_provider(raw_source: object) -> str:
+    return "storygraph" if str(raw_source or "").strip() == "storygraph_csv" else "goodreads"
+
+
+def format_to_read_shelf_explanation(providers) -> str:
+    provider_set = {
+        str(item)
+        for item in providers
+        if str(item) in VALID_TO_READ_SHELF_PROVIDERS
+    }
+    if "goodreads" in provider_set and "storygraph" in provider_set:
+        return COMBINED_TO_READ_EXPLANATION
+    if "storygraph" in provider_set:
+        return STORYGRAPH_TO_READ_EXPLANATION
+    return GOODREADS_TO_READ_EXPLANATION
 
 def document(item):
     # Read embeddings already exist in production with this exact representation.
@@ -296,7 +324,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     from .identity import AsymmetricIdentityLookup
     with connect() as con:
         shelf_rows = con.execute(
-            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id FROM goodreads_shelf_items"
+            "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id FROM goodreads_shelf_items"
         ).fetchall()
     currently_reading_rows: list[dict] = []
     to_read_rows: list[dict] = []
@@ -313,6 +341,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     with transaction() as con:
         written = []
         to_read_written_ids: list[int] = []
+        to_read_written_sources: dict[int, list[str]] = {}
         for candidate in ranked:
             if currently_reading_lookup.matches(candidate) and candidate.get("status") in {"new", "recommended"}:
                 con.execute(
@@ -322,12 +351,24 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                 )
                 continue
             base_score = float(candidate["score"])
-            on_to_read = to_read_lookup.matches(candidate)
+            matched_to_read_rows = to_read_lookup.matching_rows(candidate)
+            on_to_read = bool(matched_to_read_rows)
+            matched_providers: list[str] = []
             if on_to_read:
+                matched_providers = sorted(
+                    {
+                        to_read_shelf_provider(srow.get("source"))
+                        for srow in matched_to_read_rows
+                    }
+                )
+                shelf_explanation = format_to_read_shelf_explanation(matched_providers)
                 candidate["score"] = round(min(100.0, base_score + 10.0), 1)
-                explanation = list(candidate.get("explanation") or [])
-                if "On your Goodreads to-read shelf" not in explanation:
-                    explanation.insert(0, "On your Goodreads to-read shelf")
+                explanation = [
+                    item
+                    for item in (candidate.get("explanation") or [])
+                    if item not in TO_READ_SHELF_EXPLANATIONS
+                ]
+                explanation.insert(0, shelf_explanation)
                 candidate["explanation"] = explanation
             candidate["base_score"] = base_score
             candidate["shelf_boost"] = round(float(candidate["score"]) - base_score, 1)
@@ -346,7 +387,9 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
             )
             written.append(candidate)
             if on_to_read:
-                to_read_written_ids.append(int(candidate["id"]))
+                cid = int(candidate["id"])
+                to_read_written_ids.append(cid)
+                to_read_written_sources[cid] = matched_providers
         if written:
             written_ids = {int(item["id"]) for item in written}
             written_inputs = [
@@ -378,6 +421,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                     model=embedder.model,
                     scoring_batch_size=SCORING_BATCH_SIZE,
                     to_read_candidate_ids=to_read_written_ids,
+                    to_read_candidate_sources=to_read_written_sources,
                 )
                 capture_status = persist_scoring_batch(
                     con, batch_id=batch_id, evidence=evidence

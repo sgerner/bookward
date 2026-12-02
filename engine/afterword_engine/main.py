@@ -580,22 +580,42 @@ def _bump_source_scan_generation(source_id: int) -> None:
     _SOURCE_SCAN_GENERATIONS[key] = _SOURCE_SCAN_GENERATIONS.get(key, 0) + 1
 
 
+def _enqueue_followup_job_in_connection(con, kind: str) -> str:
+    existing = con.execute(
+        "SELECT id FROM jobs WHERE kind=? AND status='queued' LIMIT 1",
+        (kind,),
+    ).fetchone()
+    if existing:
+        return existing["id"]
+    job_id = str(uuid.uuid4())
+    con.execute(
+        "INSERT INTO jobs(id,kind,status) VALUES(?,?,'queued')",
+        (job_id, kind),
+    )
+    return job_id
+
+
+def _enqueue_job_in_connection(con, kind: str, *, dedupe: bool = False) -> str:
+    if dedupe:
+        existing = con.execute(
+            "SELECT id FROM jobs WHERE kind=? AND status IN ('queued','running') LIMIT 1",
+            (kind,),
+        ).fetchone()
+        if existing:
+            return existing[0]
+    job_id = str(uuid.uuid4())
+    con.execute(
+        "INSERT INTO jobs(id,kind,status) VALUES(?,?,'queued')",
+        (job_id, kind),
+    )
+    return job_id
+
+
 def enqueue_followup_job(kind: str):
     """Keep at most one queued continuation while the current job is running."""
 
     with transaction() as con:
-        existing = con.execute(
-            "SELECT id FROM jobs WHERE kind=? AND status='queued' LIMIT 1",
-            (kind,),
-        ).fetchone()
-        if existing:
-            return existing["id"]
-        job_id = str(uuid.uuid4())
-        con.execute(
-            "INSERT INTO jobs(id,kind,status) VALUES(?,?,'queued')",
-            (job_id, kind),
-        )
-        return job_id
+        return _enqueue_followup_job_in_connection(con, kind)
 
 
 def _get_quality_recovery_setting_float(key: str) -> float | None:
@@ -876,6 +896,7 @@ def _finish_read_work_identities_job(result: dict[str, Any]) -> None:
     if result["remaining"]:
         enqueue_followup_job("read_work_identities")
     if result["matched"]:
+        enqueue_followup_job("score")
         enqueue_job("read_metadata", dedupe=True)
 
 
@@ -5153,20 +5174,46 @@ async def download_librarr(payload: LibrarrDownloadIn):
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc)) from exc
 
+def _commit_csv_upload_import(payload: bytes) -> dict[str, Any]:
+    if (
+        import_csv is ingestion.import_csv
+        and enqueue_followup_job is _DEFAULT_ENQUEUE_FOLLOWUP_JOB
+        and enqueue_job is _DEFAULT_ENQUEUE_JOB
+    ):
+        with transaction() as con:
+            result = import_csv(payload, connection=con)
+            score_job_id = _enqueue_followup_job_in_connection(con, "score")
+            _enqueue_job_in_connection(con, "read_work_identities", dedupe=True)
+        return {
+            "imported": result["imported"],
+            "source": result["source"],
+            "job_id": score_job_id,
+        }
+    result = import_csv(payload)
+    score_job_id = enqueue_followup_job("score")
+    enqueue_job("read_work_identities", dedupe=True)
+    return {
+        "imported": result["imported"],
+        "source": result["source"],
+        "job_id": score_job_id,
+    }
+
+
+_DEFAULT_ENQUEUE_FOLLOWUP_JOB = enqueue_followup_job
+_DEFAULT_ENQUEUE_JOB = enqueue_job
+
+
 @fenced_async
 async def _import_csv_upload(file: UploadFile):
     content = bytearray()
     while chunk := await file.read(1024 * 1024):
         content.extend(chunk)
-        if len(content) > 10_000_000: raise HTTPException(413, "CSV is larger than 10 MB")
-    try: result = import_csv(bytes(content))
-    except ValueError as exc: raise HTTPException(400, safe_error_message(exc))
-    enqueue_job("read_work_identities", dedupe=True)
-    return {
-        "imported": result["imported"],
-        "source": result["source"],
-        "job_id": enqueue_job("score", dedupe=True),
-    }
+        if len(content) > 10_000_000:
+            raise HTTPException(413, "CSV is larger than 10 MB")
+    try:
+        return await asyncio.to_thread(_commit_csv_upload_import, bytes(content))
+    except ValueError as exc:
+        raise HTTPException(400, safe_error_message(exc)) from exc
 
 
 @app.post("/api/import/csv")

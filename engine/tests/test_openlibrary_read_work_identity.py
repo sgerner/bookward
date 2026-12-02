@@ -1,11 +1,13 @@
 import asyncio
 import socket
+import sys
 from pathlib import Path
 
 import httpx
 import pytest
 import respx
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from afterword_engine import covers, ingestion
 from afterword_engine.config import settings
 from afterword_engine.database import initialize, row, transaction
@@ -298,3 +300,171 @@ def test_refresh_read_work_identities_resolves_coauthor_collisions_without_suffi
     assert row("SELECT openlibrary_work_id FROM reads WHERE id=?", (read_suffix,)) == {
         "openlibrary_work_id": ""
     }
+
+
+def test_csv_upload_offloads_to_worker_thread_orders_score_before_identities_and_requeues_score_on_match(
+    tmp_path: Path, monkeypatch
+):
+    from fastapi.testclient import TestClient
+
+    from afterword_engine import backups, main
+    from afterword_engine.database import connect
+    from auth_helpers import authenticated_headers
+
+    db_path = tmp_path / "csv-jobs.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    # Seed an already-running score job to prove CSV import queues a follow-up score job
+    # ahead of read_work_identities instead of deduping onto the stale running score job.
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO jobs(id, kind, status) VALUES('in-flight-score', 'score', 'running')"
+        )
+
+    thread_ids: list[int] = []
+    real_commit = main._commit_csv_upload_import
+
+    def tracked_commit(payload: bytes):
+        import threading
+
+        thread_ids.append(threading.get_ident())
+        return real_commit(payload)
+
+    monkeypatch.setattr(main, "_commit_csv_upload_import", tracked_commit)
+
+    import threading
+
+    caller_tid = threading.get_ident()
+    csv_bytes = (
+        "Title,Authors,Read Status,Star Rating,ISBN/UID\n"
+        "Piranesi,Susanna Clarke,read,4.75,9781635575637\n"
+    ).encode("utf-8")
+
+    with TestClient(main.app, headers=authenticated_headers()) as client:
+        res = client.post(
+            "/api/import/csv",
+            files={"file": ("storygraph.csv", csv_bytes, "text/csv")},
+        )
+        assert res.status_code == 200
+        payload = res.json()
+        assert payload["imported"] == 1
+        assert payload["source"] == "storygraph_csv"
+        assert payload["job_id"] != "in-flight-score"
+
+    assert len(thread_ids) == 1
+    assert thread_ids[0] != caller_tid
+
+    with connect() as con:
+        queued_jobs = con.execute(
+            "SELECT rowid, id, kind, status FROM jobs WHERE status='queued' ORDER BY rowid ASC"
+        ).fetchall()
+    assert [(r["kind"], r["status"]) for r in queued_jobs] == [
+        ("score", "queued"),
+        ("read_work_identities", "queued"),
+    ]
+    assert queued_jobs[0]["id"] == payload["job_id"]
+
+    # When read_work_identities finishes and resolves >= 1 work ID, it queues follow-up score + read_metadata.
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+        con.execute(
+            "INSERT INTO jobs(id, kind, status) VALUES('running-score-2', 'score', 'running')"
+        )
+    main._finish_read_work_identities_job(
+        {"checked": 1, "matched": 1, "lookup_failures": 0, "remaining": 0}
+    )
+    with connect() as con:
+        followup_kinds = [
+            r["kind"]
+            for r in con.execute(
+                "SELECT kind FROM jobs WHERE status='queued' ORDER BY rowid ASC"
+            ).fetchall()
+        ]
+    assert followup_kinds == ["score", "read_metadata"]
+
+    # In-flight CSV upload across a profile restore fails closed with 409 via restore-epoch fencing
+    # and never mutates the restored database.
+    backup_dir = tmp_path / "csv-backups"
+    monkeypatch.setattr(settings, "backup_dir", str(backup_dir))
+    headers = authenticated_headers()
+    snapshot = backups.create_backup()
+
+    async def verify_in_flight_restore_fence():
+        entered_worker = asyncio.Event()
+        release_worker = asyncio.Event()
+
+        def delayed_commit(payload: bytes):
+            loop.call_soon_threadsafe(entered_worker.set)
+            import time
+
+            deadline = time.monotonic() + 2.0
+            while not release_worker.is_set() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return real_commit(payload)
+
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(main, "_commit_csv_upload_import", delayed_commit)
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver", headers=headers
+        ) as async_client:
+            upload_task = asyncio.create_task(
+                async_client.post(
+                    "/api/import/csv",
+                    files={
+                        "file": (
+                            "blocked.csv",
+                            b"Title,Authors,Read Status,Star Rating\nBlocked Book,Author,read,4\n",
+                            "text/csv",
+                        )
+                    },
+                )
+            )
+            await asyncio.wait_for(entered_worker.wait(), timeout=2)
+            restore_res = await async_client.post(
+                f"/api/backups/{snapshot['id']}/restore", json={}
+            )
+            assert restore_res.status_code == 200
+            release_worker.set()
+            fenced = await asyncio.wait_for(upload_task, timeout=2)
+            assert fenced.status_code == 409
+            assert "restored" in fenced.json()["detail"].lower()
+
+    asyncio.run(verify_in_flight_restore_fence())
+    with connect() as con:
+        assert (
+            con.execute("SELECT 1 FROM reads WHERE title='Blocked Book'").fetchone()
+            is None
+        )
+
+    # Atomic BEGIN IMMEDIATE rollback: if job enqueue fails mid-commit, neither reads nor shelves commit.
+    monkeypatch.setattr(main, "_commit_csv_upload_import", real_commit)
+
+    def boom_enqueue(*_args, **_kwargs):
+        raise RuntimeError("simulated job queue failure")
+
+    monkeypatch.setattr(main, "_enqueue_job_in_connection", boom_enqueue)
+    with pytest.raises(RuntimeError, match="simulated job queue failure"):
+        with TestClient(main.app, headers=headers) as client:
+            client.post(
+                "/api/import/csv",
+                files={
+                    "file": (
+                        "atomic.csv",
+                        b"Title,Authors,Read Status,Star Rating\nRollback Read,Author,read,5\nRollback Queue,Author,to-read,\n",
+                        "text/csv",
+                    )
+                },
+            )
+    with connect() as con:
+        assert (
+            con.execute("SELECT 1 FROM reads WHERE title='Rollback Read'").fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM goodreads_shelf_items WHERE title='Rollback Queue'"
+            ).fetchone()
+            is None
+        )

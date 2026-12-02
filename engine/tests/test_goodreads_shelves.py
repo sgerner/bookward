@@ -1799,3 +1799,182 @@ def test_purge_deleted_shelf_evidence_does_not_collide_with_remaining_or_read_se
             ).fetchone()
             is not None
         )
+
+
+def test_migration_37_widens_shelf_sources_preserves_extra_schema_and_keeps_hidden_candidates(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import MIGRATIONS, _execute_migration_script, connect
+    from afterword_engine.ingestion import import_csv, import_goodreads_shelves
+
+    db_path = tmp_path / "v36_storygraph_upgrade.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        for version, script in MIGRATIONS:
+            if version >= 37:
+                continue
+            _execute_migration_script(con, script)
+            con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
+        con.execute(
+            "ALTER TABLE goodreads_shelf_items ADD COLUMN shelf_custom_tag TEXT NOT NULL DEFAULT ''"
+        )
+        con.execute(
+            "CREATE INDEX idx_goodreads_shelf_items_custom_tag "
+            "ON goodreads_shelf_items(shelf_custom_tag)"
+        )
+        source_id = con.execute(
+            "INSERT INTO sources(name, url, kind, weight, enabled) "
+            "VALUES('Test Feed', 'https://example.com/feed.xml', 'rss', 1.0, 1)"
+        ).lastrowid
+        hidden_cid = con.execute(
+            "INSERT INTO candidates(title, author, status, normalized_key, source_id) "
+            "VALUES('Currently Reading Candidate', 'Susanna Clarke', 'hidden', 'currently reading candidate susanna clarke', ?)",
+            (source_id,),
+        ).lastrowid
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items("
+            "shelf, source, title, author, additional_authors, isbn, shelf_custom_tag, updated_at"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "to-read",
+                    "goodreads_csv",
+                    "Goodreads Only Queue",
+                    "Ursula K. Le Guin",
+                    "",
+                    "9780441478125",
+                    "gr-tag",
+                    "2026-03-01 00:00:00",
+                ),
+                (
+                    "currently-reading",
+                    "legacy",
+                    "Legacy Reading Book",
+                    "Octavia E. Butler",
+                    "",
+                    None,
+                    "legacy-tag",
+                    "2026-03-02 00:00:00",
+                ),
+            ],
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    # Repeated initialize() calls apply Migration 37 once and never reset status='hidden'.
+    initialize(seed_demo=False)
+    initialize(seed_demo=False)
+
+    con = sqlite3.connect(db_path)
+    try:
+        cols = {
+            row[1]: (row[2], row[3], row[4])
+            for row in con.execute("PRAGMA table_info(goodreads_shelf_items)").fetchall()
+        }
+        indexes = {
+            row[0]
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='goodreads_shelf_items'"
+            ).fetchall()
+        }
+        hidden_status = con.execute(
+            "SELECT status FROM candidates WHERE id=?", (hidden_cid,)
+        ).fetchone()[0]
+    finally:
+        con.close()
+
+    assert "shelf_custom_tag" in cols
+    assert "idx_goodreads_shelf_items_custom_tag" in indexes
+    assert hidden_status == "hidden"
+
+    # Connect Goodreads RSS shelf alongside Goodreads CSV shelf, then import StoryGraph CSV.
+    to_read_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Goodreads RSS Queue</title>
+        <author_name>Ted Chiang</author_name>
+      </item>
+    </channel></rss>"""
+    reading_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel></channel></rss>"""
+
+    async def fake_rss_fetch(url: str, **kwargs):
+        if "shelf=to-read" in url:
+            return to_read_xml, "application/xml"
+        return reading_xml, "application/xml"
+
+    monkeypatch.setattr("afterword_engine.ingestion.fetch_bytes", fake_rss_fetch)
+    asyncio.run(
+        import_goodreads_shelves(
+            "https://www.goodreads.com/review/list_rss/12345?shelf=read"
+        )
+    )
+
+    storygraph_csv_v1 = (
+        "Title,Authors,Contributors,ISBN/UID,Format,Read Status,Date Added,Last Date Read,Dates Read,Read Count,Moods,Pace,Character- or Plot-Driven?,Strong Character Development?,Loveable Characters?,Diverse Cast of Characters?,Flawed Characters?,Star Rating,Review,Content Warnings,Content Warning Description,Tags,Owned?\n"
+        "Piranesi,Susanna Clarke,,9781635575637,hardcover,read,2026/01/02,2026/01/15,2026/01/05-2026/01/15,1,,,,,,,,,,,4.75,,,\n"
+        "StoryGraph Queue One,N. K. Jemisin,,9780316229296,paperback,to-read,2026/02/01,,,, ,,,,,,,,,, ,,,\n"
+        "StoryGraph Queue Two,Becky Chambers,,9780062936059,paperback,to-read,2026/02/02,,,, ,,,,,,,,,, ,,,\n"
+    ).encode("utf-8")
+    sg_result = import_csv(storygraph_csv_v1)
+    assert sg_result == {"imported": 1, "source": "storygraph_csv"}
+
+    with connect() as con:
+        shelf_rows = con.execute(
+            "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source, title"
+        ).fetchall()
+        saved_candidates = con.execute(
+            "SELECT COUNT(*) FROM candidates WHERE status='saved'"
+        ).fetchone()[0]
+    assert [(r["source"], r["shelf"], r["title"]) for r in shelf_rows] == [
+        ("goodreads_csv", "to-read", "Goodreads Only Queue"),
+        ("goodreads_rss", "to-read", "Goodreads RSS Queue"),
+        ("legacy", "currently-reading", "Legacy Reading Book"),
+        ("storygraph_csv", "to-read", "StoryGraph Queue One"),
+        ("storygraph_csv", "to-read", "StoryGraph Queue Two"),
+    ]
+    assert saved_candidates == 0
+
+    # Re-importing StoryGraph CSV updates StoryGraph shelves only without touching Goodreads CSV/RSS/legacy.
+    storygraph_csv_v2 = (
+        "Title,Authors,Read Status,Star Rating,ISBN/UID,Date Added,Last Date Read\n"
+        "Piranesi,Susanna Clarke,read,4.75,9781635575637,2026/01/02,2026/01/15\n"
+        "StoryGraph Queue One,N. K. Jemisin,to-read,,9780316229296,2026/02/01,\n"
+    ).encode("utf-8")
+    assert import_csv(storygraph_csv_v2) == {"imported": 1, "source": "storygraph_csv"}
+
+    with connect() as con:
+        after_sg_update = con.execute(
+            "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source, title"
+        ).fetchall()
+    assert [(r["source"], r["shelf"], r["title"]) for r in after_sg_update] == [
+        ("goodreads_csv", "to-read", "Goodreads Only Queue"),
+        ("goodreads_rss", "to-read", "Goodreads RSS Queue"),
+        ("legacy", "currently-reading", "Legacy Reading Book"),
+        ("storygraph_csv", "to-read", "StoryGraph Queue One"),
+    ]
+
+    # Re-importing Goodreads CSV replaces Goodreads CSV + legacy shelves without deleting StoryGraph shelves.
+    goodreads_csv_v2 = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "Dune,Frank Herbert,5,2025/10/01,2025/09/20,read,=\"9780441172719\"\n"
+        "Goodreads Updated Queue,Ann Leckie,0,,2026/03/05,to-read,=\"9780316246620\"\n"
+    ).encode("utf-8")
+    assert import_csv(goodreads_csv_v2) == {"imported": 1, "source": "goodreads_csv"}
+
+    with connect() as con:
+        after_gr_update = con.execute(
+            "SELECT source, shelf, title FROM goodreads_shelf_items ORDER BY source, title"
+        ).fetchall()
+    assert [(r["source"], r["shelf"], r["title"]) for r in after_gr_update] == [
+        ("goodreads_csv", "to-read", "Goodreads Updated Queue"),
+        ("goodreads_rss", "to-read", "Goodreads RSS Queue"),
+        ("storygraph_csv", "to-read", "StoryGraph Queue One"),
+    ]
+

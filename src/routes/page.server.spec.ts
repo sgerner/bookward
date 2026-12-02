@@ -3524,99 +3524,209 @@ describe("page actions", () => {
     }
   });
 
-  it("imports a StoryGraph CSV export through the unified CSV action and names The StoryGraph", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(
-        JSON.stringify({ imported: 3, source: "storygraph_csv", job_id: "job-sg" }),
-        {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        },
-      ),
-    );
-    vi.stubGlobal("fetch", fetchMock);
-    const body = new FormData();
-    body.set(
-      "file",
-      new File(
-        ["Title,Authors,Read Status,Star Rating\nPiranesi,Susanna Clarke,read,4.75\n"],
-        "storygraph.csv",
-        { type: "text/csv" },
-      ),
-    );
-    const result = await actions.importCsv!({
-      request: new Request("http://afterword.test", { method: "POST", body }),
-    } as never);
-    expect(result).toEqual({
-      message: "Imported 3 books from The StoryGraph.",
-      reloadWorkspace: true,
-    });
-    expect(fetchMock.mock.calls[0][0]).toBe(
-      "http://127.0.0.1:8000/api/import/csv",
-    );
-  });
+  it("imports a StoryGraph CSV export, awaits initial rescoring, and handles queued or failed jobs", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({ imported: 3, source: "storygraph_csv", job_id: "job-sg-complete" }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          ),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({ status: "queued", error: null, result: null }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          ),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({ status: "complete", error: null, result: '{"scored": 12}' }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          ),
+        );
+      vi.stubGlobal("fetch", fetchMock);
+      const makeStoryGraphForm = () => {
+        const body = new FormData();
+        body.set(
+          "file",
+          new File(
+            ["Title,Authors,Read Status,Star Rating\nPiranesi,Susanna Clarke,read,4.75\n"],
+            "storygraph.csv",
+            { type: "text/csv" },
+          ),
+        );
+        return body;
+      };
+      const completePromise = actions.importCsv!({
+        request: new Request("http://afterword.test", { method: "POST", body: makeStoryGraphForm() }),
+      } as never);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const result = await completePromise;
+      expect(result).toEqual({
+        message: "Imported 3 books from The StoryGraph and refreshed recommendations.",
+        reloadWorkspace: true,
+      });
+      expect(fetchMock.mock.calls[0][0]).toBe(
+        "http://127.0.0.1:8000/api/import/csv",
+      );
+      expect(fetchMock.mock.calls[1][0]).toBe(
+        "http://127.0.0.1:8000/api/jobs/job-sg-complete",
+      );
+      expect(fetchMock.mock.calls[2][0]).toBe(
+        "http://127.0.0.1:8000/api/jobs/job-sg-complete",
+      );
 
-  it("retains importGoodreadsCsv compatibility and surfaces 400 format errors clearly", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({ imported: 1, source: "goodreads_csv", job_id: "job-gr" }),
+      // Bounded 20-attempt timeout returns in-progress copy while still reloading workspace
+      fetchMock.mockReset();
+      fetchMock.mockImplementation(async (url: string) => {
+        if (url.endsWith("/api/import/csv")) {
+          return new Response(
+            JSON.stringify({ imported: 1, source: "storygraph_csv", job_id: "job-sg-running-1234" }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+        return new Response(
+          JSON.stringify({ status: "running", error: null, result: null }),
           {
             status: 200,
             headers: { "content-type": "application/json" },
           },
-        ),
-      )
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            detail: "CSV must match Goodreads or The StoryGraph export format",
-          }),
-          {
-            status: 400,
-            headers: { "content-type": "application/json" },
-          },
-        ),
+        );
+      });
+      const runningPromise = actions.importCsv!({
+        request: new Request("http://afterword.test", { method: "POST", body: makeStoryGraphForm() }),
+      } as never);
+      await vi.advanceTimersByTimeAsync(10_500);
+      await expect(runningPromise).resolves.toEqual({
+        message: "Imported 1 book from The StoryGraph. Recommendation refresh is still running (job-sg-r).",
+        reloadWorkspace: true,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(21);
+
+      // Failed score job surfaces HTTP 502 with engine error message
+      fetchMock.mockReset();
+      fetchMock
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({ imported: 2, source: "storygraph_csv", job_id: "job-sg-failed" }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          ),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({ status: "failed", error: "Embedding backend unreachable.", result: null }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          ),
+        );
+      const failedPromise = actions.importCsv!({
+        request: new Request("http://afterword.test", { method: "POST", body: makeStoryGraphForm() }),
+      } as never);
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(failedPromise).resolves.toMatchObject({
+        status: 502,
+        data: { message: "Embedding backend unreachable.", error: true },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retains importGoodreadsCsv compatibility and surfaces 400 format errors clearly", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({ imported: 1, source: "goodreads_csv", job_id: "job-gr" }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          ),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({ status: "complete", error: null, result: '{"scored": 5}' }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          ),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              detail: "CSV must match Goodreads or The StoryGraph export format",
+            }),
+            {
+              status: 400,
+              headers: { "content-type": "application/json" },
+            },
+          ),
+        );
+      vi.stubGlobal("fetch", fetchMock);
+
+      const validBody = new FormData();
+      validBody.set(
+        "file",
+        new File(["Title,Author,My Rating\nDune,Frank Herbert,5\n"], "goodreads.csv", {
+          type: "text/csv",
+        }),
       );
-    vi.stubGlobal("fetch", fetchMock);
-
-    const validBody = new FormData();
-    validBody.set(
-      "file",
-      new File(["Title,Author,My Rating\nDune,Frank Herbert,5\n"], "goodreads.csv", {
-        type: "text/csv",
-      }),
-    );
-    await expect(
-      actions.importGoodreadsCsv!({
+      const goodreadsPromise = actions.importGoodreadsCsv!({
         request: new Request("http://afterword.test", { method: "POST", body: validBody }),
-      } as never),
-    ).resolves.toEqual({
-      message: "Imported 1 book from Goodreads.",
-      reloadWorkspace: true,
-    });
+      } as never);
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(goodreadsPromise).resolves.toEqual({
+        message: "Imported 1 book from Goodreads and refreshed recommendations.",
+        reloadWorkspace: true,
+      });
 
-    const invalidBody = new FormData();
-    invalidBody.set(
-      "file",
-      new File(["Heading,Amount\nSomething,10\n"], "budget.csv", {
-        type: "text/csv",
-      }),
-    );
-    const failed = (await actions.importCsv!({
-      request: new Request("http://afterword.test", { method: "POST", body: invalidBody }),
-    } as never)) as { status: number; data: { message: string } };
-    expect(failed.status).toBe(400);
-    expect(failed.data.message).toContain("Goodreads or The StoryGraph");
+      const invalidBody = new FormData();
+      invalidBody.set(
+        "file",
+        new File(["Heading,Amount\nSomething,10\n"], "budget.csv", {
+          type: "text/csv",
+        }),
+      );
+      const failed = (await actions.importCsv!({
+        request: new Request("http://afterword.test", { method: "POST", body: invalidBody }),
+      } as never)) as { status: number; data: { message: string } };
+      expect(failed.status).toBe(400);
+      expect(failed.data.message).toContain("Goodreads or The StoryGraph");
 
-    const emptyResult = (await actions.importCsv!({
-      request: new Request("http://afterword.test", { method: "POST", body: new FormData() }),
-    } as never)) as { status: number; data: { message: string } };
-    expect(emptyResult.status).toBe(400);
-    expect(emptyResult.data.message).toBe(
-      "Choose a Goodreads or StoryGraph CSV export.",
-    );
+      const emptyResult = (await actions.importCsv!({
+        request: new Request("http://afterword.test", { method: "POST", body: new FormData() }),
+      } as never)) as { status: number; data: { message: string } };
+      expect(emptyResult.status).toBe(400);
+      expect(emptyResult.data.message).toBe(
+        "Choose a Goodreads or StoryGraph CSV export.",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("validates CSV size, catches 413 body errors, and preserves engine error statuses", async () => {

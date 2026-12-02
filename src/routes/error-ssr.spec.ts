@@ -44,4 +44,16 @@ describe('+error.svelte restore fence vs outage rendering', () => {
 		expect(body).toContain('Server administrator?');
 		expect(body).not.toContain('Database recovery needed');
 	});
+
+	it('displays unified Goodreads and The StoryGraph 10 MB CSV limit copy and links back to Settings on HTTP 413', () => {
+		mockPage.status = 413;
+		mockPage.error = { message: 'Payload Too Large' };
+
+		const { body } = render(ErrorPage);
+
+		expect(body).toContain('File too large');
+		expect(body).toContain('Goodreads or The StoryGraph CSV exports must be 10 MB or smaller (up to 20,000 books).');
+		expect(body).toContain('href="/?view=settings"');
+		expect(body).toContain('Back to Settings');
+	});
 });

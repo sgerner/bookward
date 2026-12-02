@@ -1731,7 +1731,7 @@ def _storygraph_read_date(last_date_read, dates_read) -> str | None:
     return best_date
 
 
-def import_csv(content: bytes) -> dict[str, int | str]:
+def import_csv(content: bytes, *, connection=None) -> dict[str, int | str]:
     if len(content) > 10_000_000: raise ValueError("CSV is larger than 10 MB")
     try:
         text = content.decode("utf-8-sig", errors="strict")
@@ -1813,10 +1813,19 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                 parsed_reads[work_key] = entry
     except csv.Error as exc:
         raise ValueError("CSV is malformed") from exc
+    from contextlib import nullcontext
     from .learning import attribute_read_outcomes
     count = len(parsed_reads)
     has_shelf_rows = bool(shelf_rows)
-    with transaction() as con:
+    shelf_source = "storygraph_csv" if source == "storygraph_csv" else "goodreads_csv"
+    shelf_replace_sources = (
+        ("storygraph_csv",)
+        if source == "storygraph_csv"
+        else ("goodreads_csv", "legacy")
+    )
+    shelf_replace_marks = ",".join("?" for _ in shelf_replace_sources)
+    tx = nullcontext(connection) if connection is not None else transaction()
+    with tx as con:
         if count > 0:
             purge_demo_reads(con)
         previous_shelf_rows: list[dict] = []
@@ -1825,17 +1834,19 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                 dict(row)
                 for row in con.execute(
                     "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
-                    "FROM goodreads_shelf_items WHERE source IN ('goodreads_csv', 'legacy')"
+                    f"FROM goodreads_shelf_items WHERE source IN ({shelf_replace_marks})",
+                    shelf_replace_sources,
                 ).fetchall()
             ]
             con.execute(
-                "DELETE FROM goodreads_shelf_items WHERE source IN ('goodreads_csv', 'legacy')"
+                f"DELETE FROM goodreads_shelf_items WHERE source IN ({shelf_replace_marks})",
+                shelf_replace_sources,
             )
         if shelf_rows:
             con.executemany(
                 "INSERT INTO goodreads_shelf_items("
                 "shelf, source, title, author, additional_authors, isbn, added_at"
-                ") VALUES(?, 'goodreads_csv', ?, ?, ?, ?, ?) "
+                ") VALUES(?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(source, title, author) DO UPDATE SET "
                 "shelf=excluded.shelf, "
                 "additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), "
@@ -1843,7 +1854,18 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                 "isbn=COALESCE(excluded.isbn, goodreads_shelf_items.isbn), "
                 "added_at=COALESCE(excluded.added_at, goodreads_shelf_items.added_at), "
                 "updated_at=CURRENT_TIMESTAMP",
-                shelf_rows,
+                [
+                    (
+                        shelf_row[0],
+                        shelf_source,
+                        shelf_row[1],
+                        shelf_row[2],
+                        shelf_row[3],
+                        shelf_row[4],
+                        shelf_row[5],
+                    )
+                    for shelf_row in shelf_rows
+                ],
             )
         if parsed_reads:
             existing_by_work: dict[tuple[str, ...], dict] = {}

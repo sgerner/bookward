@@ -2150,7 +2150,12 @@
           llmApiUrlOverride = null;
           llmModelOverride = null;
         }
-        if (actionKey === "sync") {
+        if (
+          actionKey === "sync" ||
+          actionKey === "csv-import" ||
+          actionKey === "goodreads-csv" ||
+          (reloadedWorkspace && actionKey === "goodreads-rss")
+        ) {
           resetClientPagination();
         }
         if (
@@ -3827,7 +3832,7 @@
   <title>{activeView === "saved" ? "Shortlist · Bookward" : activeView === "decisions" && decisionFilter === "read" ? "Reading history · Bookward" : activeView === "decisions" ? "History · Bookward" : activeView === "sources" ? "Sources · Bookward" : activeView === "settings" ? "Settings · Bookward" : "Discover · Bookward"}</title>
   <meta
     name="description"
-    content="Personal book recommendations from your Goodreads history and trusted upcoming-book lists."
+    content="Personal book recommendations from your Goodreads or The StoryGraph history and trusted upcoming-book lists."
   />
 </svelte:head>
 
@@ -6844,8 +6849,16 @@
                     in:fade={{ duration: motionDuration(220) }}
                     class="text-sm text-surface-700-300"
                   >
-                    Import a Goodreads history to start tuning your
-                    recommendations.
+                    Import a Goodreads or The StoryGraph history in
+                    <a
+                      class="focus-ring font-medium text-primary-600-400 underline underline-offset-2"
+                      href="/?view=settings#csv-import-settings"
+                      onclick={(event) => {
+                        event.preventDefault();
+                        void goToCsvImportSettings();
+                      }}>Settings</a
+                    >
+                    to start tuning your recommendations.
                   </p>{/if}
               </section>
               </div>

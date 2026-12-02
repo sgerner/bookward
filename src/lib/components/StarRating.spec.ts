@@ -94,6 +94,8 @@ describe('shared StarRating component', () => {
 		expect(body).toContain(`id="${describedById}" class="sr-only"`);
 		expect(body).toContain('4.5 out of 5 stars');
 		expect(body.match(/data-active="true"/g)).toHaveLength(5);
+		expect(body.match(/data-partial="true"/g)).toHaveLength(1);
+		expect(body).toContain('data-rating-star="history-10-5" data-active="true" data-partial="true" data-fill="50"');
 		expect(body.match(/aria-checked="true"/g)).toHaveLength(1);
 		expect(body).toContain('aria-label="5 stars" aria-checked="true" tabindex="0"');
 		expect(body).toContain('data-rating-clear="history-10"');
@@ -107,7 +109,67 @@ describe('shared StarRating component', () => {
 			},
 		}).body;
 		expect(quarterStar).toContain('0.25 out of 5 stars');
+		expect(quarterStar.match(/data-active="true"/g)).toHaveLength(1);
+		expect(quarterStar.match(/data-partial="true"/g)).toHaveLength(1);
+		expect(quarterStar).toContain('data-rating-star="history-12-1" data-active="true" data-partial="true" data-fill="25"');
 		expect(quarterStar).toContain('aria-label="1 star" aria-checked="true" tabindex="0"');
 		expect(quarterStar).toContain('Clear rating');
+
+		const fourSeventyFive = render(StarRating, {
+			props: {
+				value: 4.75,
+				label: 'Rating for Gideon the Ninth',
+				groupKey: 'history-13',
+			},
+		}).body;
+		expect(fourSeventyFive).toContain('4.75 out of 5 stars');
+		expect(fourSeventyFive.match(/data-active="true"/g)).toHaveLength(5);
+		expect(fourSeventyFive.match(/data-partial="true"/g)).toHaveLength(1);
+		expect(fourSeventyFive).toContain('data-rating-star="history-13-5" data-active="true" data-partial="true" data-fill="75"');
+		expect(fourSeventyFive).toContain('aria-label="5 stars" aria-checked="true" tabindex="0"');
+		expect(fourSeventyFive.match(/tabindex="0"/g)).toHaveLength(1);
+		expect(fourSeventyFive).not.toContain('aria-pressed');
+		expect(fourSeventyFive).toContain('Clear rating');
+
+		const fourTwentyFive = render(StarRating, {
+			props: {
+				value: 4.25,
+				label: 'Rating for Harrow the Ninth',
+				groupKey: 'history-14',
+			},
+		}).body;
+		expect(fourTwentyFive.match(/data-active="true"/g)).toHaveLength(5);
+		expect(fourTwentyFive.match(/data-partial="true"/g)).toHaveLength(1);
+		expect(fourTwentyFive).toContain('data-rating-star="history-14-5" data-active="true" data-partial="true" data-fill="25"');
+		expect(fourTwentyFive).toContain('aria-label="4 stars" aria-checked="true" tabindex="0"');
+		expect(fourTwentyFive).toContain('Clear rating');
+
+		const threeHalf = render(StarRating, {
+			props: {
+				value: 3.5,
+				label: 'Rating for Ancillary Justice',
+				groupKey: 'history-15',
+			},
+		}).body;
+		expect(threeHalf.match(/data-active="true"/g)).toHaveLength(4);
+		expect(threeHalf.match(/data-active="false"/g)).toHaveLength(1);
+		expect(threeHalf.match(/data-partial="true"/g)).toHaveLength(1);
+		expect(threeHalf).toContain('data-rating-star="history-15-4" data-active="true" data-partial="true" data-fill="50"');
+		expect(threeHalf).toContain('aria-label="4 stars" aria-checked="true" tabindex="0"');
+		expect(threeHalf).toContain('Clear rating');
+
+		const halfStar = render(StarRating, {
+			props: {
+				value: 0.5,
+				label: 'Rating for Novella',
+				groupKey: 'recent-16',
+			},
+		}).body;
+		expect(halfStar.match(/data-active="true"/g)).toHaveLength(1);
+		expect(halfStar.match(/data-active="false"/g)).toHaveLength(4);
+		expect(halfStar.match(/data-partial="true"/g)).toHaveLength(1);
+		expect(halfStar).toContain('data-rating-star="recent-16-1" data-active="true" data-partial="true" data-fill="50"');
+		expect(halfStar).toContain('aria-label="1 star" aria-checked="true" tabindex="0"');
+		expect(halfStar).toContain('Clear rating');
 	});
 });
