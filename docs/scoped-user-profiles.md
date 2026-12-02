@@ -69,9 +69,9 @@ The engine resolves an immutable request identity from the verified session or p
 
 Browser request path:
 
-1. SvelteKit reads its session cookie and verifies it through the engine for route gating and `event.locals`.
-2. A request-bound engine client forwards the opaque session token plus a server-only service credential over the trusted backend connection. These values are created from server state; never forward client-supplied identity headers.
-3. Engine dependencies validate the service credential and session, derive the principal, and pass it into scoped services. The engine remains the authorization authority.
+1. SvelteKit reads its session cookie (`bookward_session`) without caching sessions in the web tier. SSR page loads (`/`, `/login`, `/account`, `/admin`), `/account` and `/admin` form actions, and `/auth/*` routes resolve `GET /auth/me` synchronously for `event.locals.user`, while stateless private `/api/*` routes and `/` form actions skip the preflight and record downstream verification outcomes per request (running a fallback `/auth/me` check only if a route exits early without calling the engine).
+2. A request-bound engine client forwards the opaque session token (`x-bookward-session`), any expected profile binding (`x-bookward-profile`), and the server-only service credential (`x-bookward-service`) over the trusted backend connection. These values are derived from server state; client-supplied identity headers are stripped.
+3. Engine middleware validates the service credential and session (reusing a bounded 1,024-entry salted `HMAC-SHA256` in-memory session cache within the 60-second renewal interval, immediately evicted on any session, credential, account, restore, or `auth.sqlite3` write), enforces `x-bookward-profile` (`409`) and `must_change_password` (`403` outside `/auth/*`), and binds the resolved profile into request-local scope. The single-process engine remains the sole authorization authority.
 
 Public `/api/v1` continues to accept bearer API tokens or `X-API-Key`, deriving the profile from the token row. Browser sessions cannot authenticate this API implicitly. Supplying conflicting credentials must fail rather than select a surprising profile. Tokens cannot select a profile using headers, query strings, or request bodies; reject reserved identity override fields.
 

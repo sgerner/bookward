@@ -14,6 +14,7 @@ import {
   engine,
   engineStatus,
   isPayloadTooLarge,
+  resolveDeferredSessionUser,
 } from "#lib/server/engine.js";
 import {
   RESTORE_FENCE_DETAIL,
@@ -169,6 +170,9 @@ const distinctGenres = (items: Array<{ genres: string[] }>) => {
 
 export const load: PageServerLoad = async ({ url, locals }) => {
   if (locals?.engineUnavailable) {
+    throw httpError(503, "Bookward's recommendation engine is unavailable.");
+  }
+  if ((await resolveDeferredSessionUser(locals)) === "failed") {
     throw httpError(503, "Bookward's recommendation engine is unavailable.");
   }
   const overviewRequest = engine<Overview>(

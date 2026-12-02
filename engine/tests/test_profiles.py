@@ -85,6 +85,7 @@ def test_recent_session_lookup_does_not_wait_for_auth_writer(identity_store, mon
 
 def test_private_api_selects_data_from_the_authenticated_profile(identity_store):
     alice = profiles.create_account("alice", "alice-password-with-enough-length")
+    profiles.update_password(alice["id"], f"cred-{uuid.uuid4().hex}")
     with profile_scope(alice["profile_id"]):
         initialize(seed_demo=False)
         with transaction() as con:
@@ -247,12 +248,14 @@ def test_admin_provisioned_local_login_opens_a_new_profile(identity_store):
             )
     owner_session, _ = profiles.create_session(identity_store["id"])
 
+    initial_cred = f"temp-{uuid.uuid4().hex}"
+    updated_cred = f"personal-{uuid.uuid4().hex}"
     with TestClient(app, headers={"x-bookward-session": owner_session}) as client:
         created = client.post(
             "/admin/accounts",
             json={
                 "username": "reader",
-                "password": "temporary-password-123",
+                "password": initial_cred,
                 "display_name": "Reader",
                 "role": "user",
             },
@@ -262,14 +265,37 @@ def test_admin_provisioned_local_login_opens_a_new_profile(identity_store):
         assert profile_id != "legacy"
         login = client.post(
             "/auth/login",
-            json={"username": "reader", "password": "temporary-password-123"},
+            json={"username": "reader", "password": initial_cred},
         )
         assert login.status_code == 200
         assert login.json()["account"]["profile_id"] == profile_id
         assert login.json()["account"]["must_change_password"] is True
+        temp_session = login.json()["session_token"]
+        blocked_overview = client.get(
+            "/api/overview",
+            headers={"x-bookward-session": temp_session},
+        )
+        assert blocked_overview.status_code == 403
+        assert blocked_overview.json()["code"] == "must_change_password"
+        changed = client.post(
+            "/auth/password/change",
+            headers={"x-bookward-session": temp_session},
+            json={
+                "current_password": initial_cred,
+                "new_password": updated_cred,
+            },
+        )
+        assert changed.status_code == 200
+        assert changed.json()["session_token"]
+        me_after = client.get(
+            "/auth/me",
+            headers={"x-bookward-session": changed.json()["session_token"]},
+        )
+        assert me_after.status_code == 200
+        assert me_after.json()["must_change_password"] is False
         history = client.get(
             "/api/overview",
-            headers={"x-bookward-session": login.json()["session_token"]},
+            headers={"x-bookward-session": changed.json()["session_token"]},
         ).json()["history"]
 
     assert history == []
@@ -1343,6 +1369,7 @@ def test_lifespan_boots_when_legacy_or_secondary_profile_has_unrecoverable_resto
     profiles.initialize_auth()
     owner = profiles.create_first_admin("owner", OWNER_PASSWORD)
     alice = profiles.create_account("alice", "alice-password-with-enough-length")
+    profiles.update_password(alice["id"], f"cred-{uuid.uuid4().hex}")
 
     with profile_scope("legacy"):
         initialize(seed_demo=False)
@@ -2712,6 +2739,7 @@ def test_lifespan_legacy_recovery_failure_is_guarded_and_old_schema_safety_snaps
     alice = profiles.create_account(
         "startup-alice", "startup-alice-password-with-length"
     )
+    profiles.update_password(alice["id"], f"cred-{uuid.uuid4().hex}")
     alice_session, _ = profiles.create_session(alice["id"])
     admin_session, _ = profiles.create_session(admin["id"])
 
@@ -3127,6 +3155,8 @@ def test_populated_auth_registry_upgrades_transactions_sessions_and_accounts_on_
 def test_profile_api_token_authentication_uses_the_shared_registry_key(identity_store):
     alice = profiles.create_account("alice", "alice-password-with-enough-length")
     bob = profiles.create_account("bob", "bob-password-with-enough-length")
+    profiles.update_password(alice["id"], f"cred-{uuid.uuid4().hex}")
+    profiles.update_password(bob["id"], f"cred-{uuid.uuid4().hex}")
     with profile_scope(alice["profile_id"]):
         initialize(seed_demo=False)
         with transaction() as con:
@@ -3906,6 +3936,7 @@ def test_http_cached_token_revocation_and_active_account_requirement(
     from afterword_engine.api_tokens import hash_api_token
 
     reader = profiles.create_account("revoke-reader", "revoke-reader-password-long")
+    profiles.update_password(reader["id"], f"cred-{uuid.uuid4().hex}")
     with profile_scope(reader["profile_id"]):
         initialize(seed_demo=False)
     reader_session, _ = profiles.create_session(reader["id"])
@@ -6237,6 +6268,17 @@ def test_admin_create_account_and_oidc_callback_queue_deduplicated_sync_for_unsc
         assert created.status_code == 200
         household_account = created.json()
         household_pid = household_account["profile_id"]
+        household_blocked_session, _ = profiles.create_session(household_account["id"])
+        assert (
+            client.get(
+                "/api/overview",
+                headers={"x-bookward-session": household_blocked_session},
+            ).status_code
+            == 403
+        )
+        profiles.update_password(
+            household_account["id"], f"personal-{uuid.uuid4().hex}"
+        )
         household_session, _ = profiles.create_session(household_account["id"])
 
         with profile_scope(household_pid), connect() as con:
@@ -6338,3 +6380,405 @@ def test_admin_create_account_and_oidc_callback_queue_deduplicated_sync_for_unsc
         assert manual_only.status_code == 200
         with profile_scope(manual_only.json()["profile_id"]), connect() as con:
             assert con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+
+
+def test_session_cache_hmac_key_lru_cap_and_concurrent_burst_singleflight(
+    identity_store, monkeypatch
+):
+    from threading import Lock
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.hmac import HMAC
+    from afterword_engine.secrets import auth_registry_key
+
+    assert profiles.SESSION_CACHE_MAX_ENTRIES == 1024
+    raw_session, _ = profiles.create_session(identity_store["id"])
+    profiles.invalidate_auth_caches(clear_sessions=True)
+
+    mac = HMAC(auth_registry_key(), hashes.SHA256())
+    mac.update(b"bookward-session-v1\0")
+    mac.update(raw_session.encode("utf-8"))
+    expected_cache_key = mac.finalize().hex()
+
+    orig_auth_connect = profiles.auth_connect
+    resolve_selects = 0
+    count_lock = Lock()
+
+    class CountingConnection:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, *args, **kwargs):
+            nonlocal resolve_selects
+            if "FROM auth_sessions s JOIN accounts a" in sql:
+                with count_lock:
+                    resolve_selects += 1
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+    monkeypatch.setattr(
+        profiles, "auth_connect", lambda: CountingConnection(orig_auth_connect())
+    )
+
+    # Cold 8-request concurrent burst executes only 1 SQLite resolve_session SELECT.
+    start_barrier = Barrier(8)
+
+    def resolve_concurrent(_idx: int):
+        start_barrier.wait(timeout=5)
+        return profiles.resolve_session(raw_session)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        burst_results = list(pool.map(resolve_concurrent, range(8)))
+
+    assert all(res is not None and res["id"] == identity_store["id"] for res in burst_results)
+    assert resolve_selects == 1
+    assert expected_cache_key in profiles._VERIFIED_SESSIONS
+    assert raw_session not in profiles._VERIFIED_SESSIONS
+    assert burst_results[0]["session_token_hash"] not in profiles._VERIFIED_SESSIONS
+
+    # Returned dicts are isolated copies per lookup.
+    burst_results[0]["role"] = "tampered"
+    fresh = profiles.resolve_session(raw_session)
+    assert fresh is not None and fresh["role"] == "admin"
+    assert resolve_selects == 1
+
+    # Simulated GET /admin and GET /?view=settings waves execute 1 SQLite resolve_session query per cold wave.
+    with TestClient(app) as client:
+        profiles.invalidate_auth_caches(clear_sessions=True)
+        resolve_selects = 0
+        headers = {
+            "x-bookward-session": raw_session,
+            "x-bookward-profile": identity_store["profile_id"],
+        }
+        for route in (
+            "/auth/me",
+            "/admin/accounts",
+            "/admin/auth-backups",
+            "/auth/identities",
+        ):
+            res = client.get(route, headers=headers)
+            assert res.status_code == 200, (route, res.status_code)
+        assert resolve_selects == 1
+
+        profiles.invalidate_auth_caches(clear_sessions=True)
+        resolve_selects = 0
+        for route in (
+            "/auth/me",
+            "/api/overview",
+            "/api/backups",
+            "/api/candidates/quality",
+        ):
+            res = client.get(route, headers=headers)
+            assert res.status_code == 200, (route, res.status_code)
+        assert resolve_selects == 1
+
+    # Cap retention at 1,024 entries with LRU eviction.
+    profiles.invalidate_auth_caches(clear_sessions=True)
+    now_iso = profiles.iso(profiles.utc_now())
+    future_idle = profiles.iso(profiles.utc_now() + timedelta(hours=24))
+    future_abs = profiles.iso(profiles.utc_now() + timedelta(days=30))
+    epoch = profiles._current_session_cache_epoch()
+    for idx in range(profiles.SESSION_CACHE_MAX_ENTRIES + 5):
+        entry = profiles._CachedSession(
+            account_id=identity_store["id"],
+            profile_id=identity_store["profile_id"],
+            username="owner",
+            has_local_username=True,
+            display_name="owner",
+            role="admin",
+            status="active",
+            auth_version=0,
+            must_change_password=False,
+            session_id=f"sid-{idx}",
+            session_created_at=now_iso,
+            session_token_hash=f"hash-{idx}",
+            enrollment_verified_at=None,
+            last_seen_at=now_iso,
+            idle_expires_at=future_idle,
+            absolute_expires_at=future_abs,
+        )
+        if idx == profiles.SESSION_CACHE_MAX_ENTRIES:
+            # Touch key-0 right before overflow so key-1..key-5 are evicted instead of key-0.
+            assert profiles._get_cached_session("key-0", profiles.utc_now()) is not None
+        profiles._store_cached_session(f"key-{idx}", entry, expected_epoch=epoch)
+
+    assert len(profiles._VERIFIED_SESSIONS) == profiles.SESSION_CACHE_MAX_ENTRIES
+    assert "key-0" in profiles._VERIFIED_SESSIONS
+    assert "key-1" not in profiles._VERIFIED_SESSIONS
+    assert "key-5" not in profiles._VERIFIED_SESSIONS
+    assert f"key-{profiles.SESSION_CACHE_MAX_ENTRIES + 4}" in profiles._VERIFIED_SESSIONS
+
+
+def test_session_cache_preserves_60s_idle_renewal_and_10m_enrollment_expiry(
+    identity_store, monkeypatch
+):
+    from datetime import UTC, datetime
+
+    current_time = datetime(2026, 11, 2, 11, 50, 30, tzinfo=UTC)
+    monkeypatch.setattr(profiles, "utc_now", lambda: current_time)
+
+    raw_session, _ = profiles.create_session(identity_store["id"])
+    profiles.mark_session_enrollment_verified(raw_session)
+    current_time = datetime(2026, 11, 2, 12, 0, 0, tzinfo=UTC)
+    profiles.invalidate_auth_caches(clear_sessions=True)
+
+    first = profiles.resolve_session(raw_session)
+    assert first is not None
+    assert first["enrollment_verified"] is True
+
+    # At +29s: still within 60s renewal window and within 10m enrollment window (9m59s).
+    real_auth_connect = profiles.auth_connect
+    current_time = datetime(2026, 11, 2, 12, 0, 29, tzinfo=UTC)
+    monkeypatch.setattr(
+        profiles,
+        "auth_connect",
+        lambda: (_ for _ in ()).throw(AssertionError("unexpected SQLite read within 60s")),
+    )
+    second = profiles.resolve_session(raw_session)
+    assert second is not None
+    assert second["enrollment_verified"] is True
+
+    # At +31s: still within 60s renewal window (no SQLite read), but 10m enrollment window expired (10m01s).
+    current_time = datetime(2026, 11, 2, 12, 0, 31, tzinfo=UTC)
+    third = profiles.resolve_session(raw_session)
+    assert third is not None
+    assert third["enrollment_verified"] is False
+
+    # Restore real auth_connect and advance to +60s: cache entry expires and rolling 24h idle renewal writes SQLite.
+    monkeypatch.setattr(profiles, "auth_connect", real_auth_connect)
+    current_time = datetime(2026, 11, 2, 12, 1, 0, tzinfo=UTC)
+    fourth = profiles.resolve_session(raw_session)
+    assert fourth is not None
+    with profiles.auth_connect() as con:
+        row = con.execute(
+            "SELECT last_seen_at, idle_expires_at FROM auth_sessions WHERE session_id=?",
+            (fourth["session_id"],),
+        ).fetchone()
+    assert row["last_seen_at"] == profiles.iso(current_time)
+    assert row["idle_expires_at"] == profiles.iso(
+        current_time + timedelta(hours=profiles.SESSION_IDLE_HOURS)
+    )
+
+
+def test_authenticate_engine_request_enforces_profile_header_must_change_password_and_async_auth_me(
+    identity_store,
+):
+    import inspect
+    from afterword_engine import main as main_module
+
+    assert inspect.iscoroutinefunction(main_module.auth_me) is True
+
+    admin_session, _ = profiles.create_session(identity_store["id"])
+    temp_cred = f"temp-{uuid.uuid4().hex}"
+    next_cred = f"next-{uuid.uuid4().hex}"
+    temp_reader = profiles.create_account("forced-pw-reader", temp_cred)
+    temp_session, _ = profiles.create_session(temp_reader["id"])
+
+    with TestClient(app) as client:
+        # Matching x-bookward-profile succeeds; mismatched or blank header fails with 409 profile_mismatch.
+        ok_me = client.get(
+            "/auth/me",
+            headers={
+                "x-bookward-session": admin_session,
+                "x-bookward-profile": identity_store["profile_id"],
+            },
+        )
+        assert ok_me.status_code == 200
+        assert ok_me.json()["profile_id"] == identity_store["profile_id"]
+
+        for bad_profile in ("wrong-profile", ""):
+            mismatch = client.get(
+                "/api/candidates/quality",
+                headers={
+                    "x-bookward-session": admin_session,
+                    "x-bookward-profile": bad_profile,
+                },
+            )
+            assert mismatch.status_code == 409
+            assert mismatch.json() == {
+                "detail": main_module.STALE_PROFILE_DETAIL,
+                "code": "profile_mismatch",
+            }
+            assert mismatch.headers.get("cache-control") == "private, no-store"
+
+        # Session remains valid after 409 profile mismatch.
+        assert (
+            client.get(
+                "/auth/me",
+                headers={"x-bookward-session": admin_session},
+            ).status_code
+            == 200
+        )
+
+        # must_change_password blocks non-/auth/* routes with 403 while permitting /auth/*.
+        blocked = client.get(
+            "/api/reading-history/scores",
+            headers={
+                "x-bookward-session": temp_session,
+                "x-bookward-profile": temp_reader["profile_id"],
+            },
+        )
+        assert blocked.status_code == 403
+        assert blocked.json()["code"] == "must_change_password"
+        assert blocked.headers.get("cache-control") == "private, no-store"
+
+        allowed_me = client.get(
+            "/auth/me",
+            headers={
+                "x-bookward-session": temp_session,
+                "x-bookward-profile": temp_reader["profile_id"],
+            },
+        )
+        assert allowed_me.status_code == 200
+        assert allowed_me.json()["must_change_password"] is True
+
+        changed = client.post(
+            "/auth/password/change",
+            headers={
+                "x-bookward-session": temp_session,
+                "x-bookward-profile": temp_reader["profile_id"],
+            },
+            json={"current_password": temp_cred, "new_password": next_cred},
+        )
+        assert changed.status_code == 200
+        # Old temp_session was evicted and revoked immediately.
+        assert (
+            client.get(
+                "/api/reading-history/scores",
+                headers={"x-bookward-session": temp_session},
+            ).status_code
+            == 401
+        )
+
+
+def test_every_auth_mutation_and_committed_auth_connect_write_evicts_cached_sessions_immediately(
+    identity_store,
+):
+    reader_cred = f"cred-{uuid.uuid4().hex}"
+    reader = profiles.create_account("cache-evict-reader", reader_cred)
+    profiles.update_password(reader["id"], reader_cred)
+    with profile_scope(reader["profile_id"]):
+        initialize(seed_demo=False)
+
+    def warm_session(account_id: str) -> tuple[str, str, dict]:
+        raw, _ = profiles.create_session(account_id)
+        resolved = profiles.resolve_session(raw)
+        assert resolved is not None
+        key = profiles._session_cache_key(raw)
+        assert key in profiles._VERIFIED_SESSIONS
+        return raw, key, resolved
+
+    # 1. Direct auth_connect() context-manager commit evicts cached sessions immediately.
+    s1, k1, _ = warm_session(reader["id"])
+    with profiles.auth_connect() as con:
+        con.execute(
+            "UPDATE accounts SET display_name='Direct Updated' WHERE id=?",
+            (reader["id"],),
+        )
+    assert k1 not in profiles._VERIFIED_SESSIONS
+    reloaded = profiles.resolve_session(s1)
+    assert reloaded is not None and reloaded["display_name"] == "Direct Updated"
+
+    # 2. Direct auth_connect() explicit .commit() and autocommit .close() also evict cached sessions immediately.
+    k1_re = profiles._session_cache_key(s1)
+    assert k1_re in profiles._VERIFIED_SESSIONS
+    autocommit_con = profiles.auth_connect()
+    autocommit_con.isolation_level = None
+    autocommit_con.execute(
+        "UPDATE accounts SET display_name='Autocommit Updated' WHERE id=?",
+        (reader["id"],),
+    )
+    autocommit_con.close()
+    assert k1_re not in profiles._VERIFIED_SESSIONS
+    assert profiles.resolve_session(s1)["display_name"] == "Autocommit Updated"
+    assert k1_re in profiles._VERIFIED_SESSIONS
+
+    raw_con = profiles.auth_connect()
+    try:
+        raw_con.execute(
+            "UPDATE auth_sessions SET revoked_at=CURRENT_TIMESTAMP WHERE account_id=?",
+            (reader["id"],),
+        )
+        raw_con.commit()
+        assert k1_re not in profiles._VERIFIED_SESSIONS
+        assert profiles.resolve_session(s1) is None
+    finally:
+        raw_con.close()
+
+    # 3. revoke_session evicts only the revoked session before next lookup.
+    s2, k2, _ = warm_session(reader["id"])
+    s_keep, k_keep, _ = warm_session(reader["id"])
+    profiles.revoke_session(s2)
+    assert k2 not in profiles._VERIFIED_SESSIONS
+    assert k_keep in profiles._VERIFIED_SESSIONS
+    assert profiles.resolve_session(s2) is None
+    assert profiles.resolve_session(s_keep) is not None
+
+    # 4. revoke_account_session evicts by session_id.
+    s3, k3, r3 = warm_session(reader["id"])
+    profiles.revoke_account_session(
+        reader["id"], r3["session_id"], current_token_hash="other-session-hash"
+    )
+    assert k3 not in profiles._VERIFIED_SESSIONS
+    assert profiles.resolve_session(s3) is None
+
+    # 5. revoke_other_sessions evicts sibling sessions while keeping current session valid.
+    s_cur, k_cur, r_cur = warm_session(reader["id"])
+    s_other, k_other, _ = warm_session(reader["id"])
+    assert (
+        profiles.revoke_other_sessions(
+            reader["id"], current_token_hash=r_cur["session_token_hash"]
+        )
+        >= 1
+    )
+    assert k_other not in profiles._VERIFIED_SESSIONS
+    assert profiles.resolve_session(s_other) is None
+    assert profiles.resolve_session(s_cur) is not None
+
+    # 6. mark_session_enrollment_verified evicts stale unverified cache entry immediately.
+    assert profiles.resolve_session(s_cur)["enrollment_verified"] is False
+    profiles.mark_session_enrollment_verified(s_cur)
+    assert k_cur not in profiles._VERIFIED_SESSIONS
+    assert profiles.resolve_session(s_cur)["enrollment_verified"] is True
+
+    # 7. set_account_status('disabled') evicts and blocks immediately.
+    s4, k4, _ = warm_session(reader["id"])
+    profiles.set_account_status(reader["id"], "disabled")
+    assert k4 not in profiles._VERIFIED_SESSIONS
+    assert profiles.resolve_session(s4) is None
+    profiles.set_account_status(reader["id"], "active")
+
+    # 8. reset_password and update_password evict immediately.
+    s5, k5, _ = warm_session(reader["id"])
+    reset_cred = f"reset-{uuid.uuid4().hex}"
+    profiles.reset_password(reader["id"], reset_cred)
+    assert k5 not in profiles._VERIFIED_SESSIONS
+    assert profiles.resolve_session(s5) is None
+
+    s6, k6, _ = warm_session(reader["id"])
+    updated_cred = f"updated-{uuid.uuid4().hex}"
+    profiles.update_password(reader["id"], updated_cred)
+    assert k6 not in profiles._VERIFIED_SESSIONS
+    assert profiles.resolve_session(s6) is None
+
+    # 9. restore_auth_backup evicts sessions created after the snapshot.
+    snap = backups.create_auth_backup(prune=False)
+    s_post_snap, k_post_snap, _ = warm_session(reader["id"])
+    backups.restore_auth_backup(snap["id"])
+    assert k_post_snap not in profiles._VERIFIED_SESSIONS
+    assert profiles.resolve_session(s_post_snap) is None
+
+    # 10. delete_account evicts cached sessions immediately.
+    s7, k7, _ = warm_session(reader["id"])
+    profiles.delete_account(reader["id"], actor_account_id=identity_store["id"])
+    assert k7 not in profiles._VERIFIED_SESSIONS
+    assert profiles.resolve_session(s7) is None
+

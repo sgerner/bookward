@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import sys
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from afterword_engine.llm_reranker import (
@@ -632,6 +633,7 @@ def test_serving_releases_db_lock_before_network_io_and_caches_per_profile(
     profiles.initialize_auth()
     admin = profiles.create_first_admin("owner", "owner-password-with-enough-length")
     alice = profiles.create_account("alice", "alice-password-with-enough-length")
+    profiles.update_password(alice["id"], f"cred-{uuid.uuid4().hex}")
     owner_session, _ = profiles.create_session(admin["id"])
     alice_session, _ = profiles.create_session(alice["id"])
 
@@ -841,6 +843,7 @@ def test_ssrf_validation_redirect_rejection_and_host_credential_isolation(
     profiles.initialize_auth()
     admin = profiles.create_first_admin("owner", "owner-password-with-enough-length")
     tenant = profiles.create_account("tenant", "tenant-password-with-enough-length")
+    profiles.update_password(tenant["id"], f"cred-{uuid.uuid4().hex}")
     with profile_scope("legacy"):
         initialize(seed_demo=False)
     with profile_scope(tenant["profile_id"]):

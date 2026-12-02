@@ -12,6 +12,7 @@ import {
 	resetClientAddressFallbackWarning
 } from '#lib/server/request-context.js';
 import { actions as loginActions } from './routes/login/+page.server';
+import { engine, engineFetch } from './lib/server/engine';
 import { attachOriginGuard, prepareRuntimeEnv } from '../server.js';
 
 type AdapterResponder = (request: Request) => Promise<Response>;
@@ -533,7 +534,30 @@ describe('authentication boundary', () => {
 
 	it('fails closed with HTTP 503 on mutations during engine outages without clearing the session cookie', async () => {
 		vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('fetch failed')));
-		const event = eventFor(
+
+		const preflightMutationEvent = eventFor(
+			new Request('http://afterword.test/account?/changePassword', {
+				method: 'POST',
+				headers: {
+					origin: 'http://afterword.test',
+					accept: 'application/json',
+					'x-sveltekit-action': 'true',
+					'content-type': 'application/x-www-form-urlencoded'
+				},
+				body: new URLSearchParams({ __profile_id: 'alice-profile' })
+			}),
+			'valid-session'
+		) as { cookies: { delete: ReturnType<typeof vi.fn> } };
+		const preflightResolve = vi.fn();
+		const preflightResponse = await handle({
+			event: preflightMutationEvent as never,
+			resolve: preflightResolve
+		} as never);
+		expect(preflightResponse.status).toBe(503);
+		expect(preflightResolve).not.toHaveBeenCalled();
+		expect(preflightMutationEvent.cookies.delete).not.toHaveBeenCalled();
+
+		const bypassedMutationEvent = eventFor(
 			new Request('http://afterword.test/?/decide', {
 				method: 'POST',
 				headers: {
@@ -546,12 +570,15 @@ describe('authentication boundary', () => {
 			}),
 			'valid-session'
 		) as { cookies: { delete: ReturnType<typeof vi.fn> } };
-		const resolve = vi.fn();
+		const bypassedResolve = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }));
 
-		const response = await handle({ event: event as never, resolve } as never);
+		const response = await handle({
+			event: bypassedMutationEvent as never,
+			resolve: bypassedResolve
+		} as never);
 		expect(response.status).toBe(503);
-		expect(resolve).not.toHaveBeenCalled();
-		expect(event.cookies.delete).not.toHaveBeenCalled();
+		expect(bypassedResolve).toHaveBeenCalledTimes(1);
+		expect(bypassedMutationEvent.cookies.delete).not.toHaveBeenCalled();
 	});
 
 	it('renders HTML with <main> on unhydrated 409 form posts while keeping the session active', async () => {
@@ -1081,5 +1108,448 @@ describe('authentication boundary', () => {
 			status: 303,
 			location: '/login?manual=1'
 		});
+	});
+
+	it('skips GET /auth/me preflight on /api/* and / form actions so single-endpoint routes execute 1 engine HTTP call', async () => {
+		const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith('/api/sources/opml')) {
+				return new Response('<opml version="2.0"></opml>', {
+					status: 200,
+					headers: { 'content-type': 'application/xml' }
+				});
+			}
+			return new Response(JSON.stringify({ ok: true, init_method: init?.method ?? 'GET' }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		// 1. POST /?/decide -> 1 engine HTTP call with x-bookward-session and x-bookward-profile
+		const decideEvent = eventFor(
+			new Request('http://afterword.test/?/decide', {
+				method: 'POST',
+				headers: {
+					origin: 'http://afterword.test',
+					accept: 'application/json',
+					'x-sveltekit-action': 'true',
+					'content-type': 'application/x-www-form-urlencoded'
+				},
+				body: new URLSearchParams({ __profile_id: 'alice-profile', id: '7', status: 'saved' })
+			}),
+			'valid-session'
+		) as { cookies: { set: ReturnType<typeof vi.fn>; delete: ReturnType<typeof vi.fn> } };
+		const decideRes = await handle({
+			event: decideEvent as never,
+			resolve: async () => {
+				await engine('/api/candidates/7/decision', { method: 'POST', body: '{"status":"saved"}' });
+				return new Response(JSON.stringify({ type: 'success' }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+		} as never);
+		expect(decideRes.status).toBe(200);
+		expect(decideRes.headers.get('cache-control')).toBe('private, no-store');
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(String(fetchMock.mock.calls[0][0])).toContain('/api/candidates/7/decision');
+		const decideHeaders = new Headers(fetchMock.mock.calls[0][1]?.headers);
+		expect(decideHeaders.get('x-bookward-session')).toBe('valid-session');
+		expect(decideHeaders.get('x-bookward-profile')).toBe('alice-profile');
+		expect(decideEvent.cookies.set).toHaveBeenCalledTimes(1);
+
+		// 2. GET /api/candidates/quality -> 1 engine HTTP call
+		fetchMock.mockClear();
+		const qualityRes = await handle({
+			event: eventFor(
+				new Request('http://afterword.test/api/candidates/quality', {
+					headers: { 'x-bookward-profile': 'alice-profile' }
+				}),
+				'valid-session'
+			),
+			resolve: async () => {
+				await engine('/api/candidates/quality');
+				return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+			}
+		} as never);
+		expect(qualityRes.status).toBe(200);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(String(fetchMock.mock.calls[0][0])).toContain('/api/candidates/quality');
+		expect(new Headers(fetchMock.mock.calls[0][1]?.headers).get('x-bookward-profile')).toBe(
+			'alice-profile'
+		);
+
+		// 3. GET /api/reading-history/scores -> 1 engine HTTP call
+		fetchMock.mockClear();
+		const scoresRes = await handle({
+			event: eventFor(new Request('http://afterword.test/api/reading-history/scores'), 'valid-session'),
+			resolve: async () => {
+				await engine('/api/reading-history/scores?offset=0&limit=50');
+				return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+			}
+		} as never);
+		expect(scoresRes.status).toBe(200);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(String(fetchMock.mock.calls[0][0])).toContain('/api/reading-history/scores');
+		expect(new Headers(fetchMock.mock.calls[0][1]?.headers).get('x-bookward-profile')).toBeNull();
+
+		// 4. POST /api/telemetry -> 1 engine HTTP call with expected_profile_id propagated as x-bookward-profile
+		fetchMock.mockClear();
+		const telemetryRes = await handle({
+			event: eventFor(
+				new Request('http://afterword.test/api/telemetry', {
+					method: 'POST',
+					headers: { origin: 'http://afterword.test', 'content-type': 'application/json' },
+					body: JSON.stringify({
+						expected_profile_id: 'alice-profile',
+						events: [{ name: 'view', candidate_id: 1 }]
+					})
+				}),
+				'valid-session'
+			),
+			resolve: async () => {
+				await engine('/api/telemetry', { method: 'POST', body: '{"events":[{"name":"view"}]}' });
+				return new Response(null, { status: 204 });
+			}
+		} as never);
+		expect(telemetryRes.status).toBe(204);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(String(fetchMock.mock.calls[0][0])).toContain('/api/telemetry');
+		expect(new Headers(fetchMock.mock.calls[0][1]?.headers).get('x-bookward-profile')).toBe(
+			'alice-profile'
+		);
+
+		// 5. GET /api/sources/opml via engineFetch -> 1 engine HTTP call
+		fetchMock.mockClear();
+		const opmlRes = await handle({
+			event: eventFor(
+				new Request('http://afterword.test/api/sources/opml', {
+					headers: { 'x-bookward-profile': 'alice-profile' }
+				}),
+				'valid-session'
+			),
+			resolve: async () => {
+				const upstream = await engineFetch('/api/sources/opml', undefined, 'application/xml');
+				return new Response(await upstream.text(), { status: 200 });
+			}
+		} as never);
+		expect(opmlRes.status).toBe(200);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(String(fetchMock.mock.calls[0][0])).toContain('/api/sources/opml');
+		expect(new Headers(fetchMock.mock.calls[0][1]?.headers).get('x-bookward-profile')).toBe(
+			'alice-profile'
+		);
+	});
+
+	it('preserves downstream 401, 409 profile_mismatch, route-level 409, and 403 must_change_password outcomes on preflight-skipped routes', async () => {
+		// 1. Downstream 401 on POST /api/telemetry (even when route catches EngineError) deletes cookie & returns 401 JSON.
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response(JSON.stringify({ detail: 'Authentication required' }), {
+					status: 401,
+					headers: { 'content-type': 'application/json' }
+				})
+			)
+		);
+		const revokedTelemetryEvent = eventFor(
+			new Request('http://afterword.test/api/telemetry', {
+				method: 'POST',
+				headers: { origin: 'http://afterword.test', 'content-type': 'application/json' },
+				body: JSON.stringify({ expected_profile_id: 'alice-profile', events: [{ name: 'x' }] })
+			}),
+			'revoked-session'
+		) as { cookies: { delete: ReturnType<typeof vi.fn>; set: ReturnType<typeof vi.fn> } };
+		const revokedTelemetryRes = await handle({
+			event: revokedTelemetryEvent as never,
+			resolve: async () => {
+				await engine('/api/telemetry', { method: 'POST', body: '{}' }).catch(() => null);
+				return new Response(null, { status: 204 });
+			}
+		} as never);
+		expect(revokedTelemetryRes.status).toBe(401);
+		expect(revokedTelemetryEvent.cookies.delete).toHaveBeenCalledTimes(1);
+		expect(revokedTelemetryEvent.cookies.set).not.toHaveBeenCalled();
+
+		// 2. Downstream 409 profile_mismatch on native HTML / form POST returns unhydrated <main> without deleting cookie.
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response(
+					JSON.stringify({
+						detail: 'This page belongs to a different profile. Reload before continuing.',
+						code: 'profile_mismatch'
+					}),
+					{ status: 409, headers: { 'content-type': 'application/json' } }
+				)
+			)
+		);
+		const mismatchHtmlEvent = eventFor(
+			new Request('http://afterword.test/?/decide', {
+				method: 'POST',
+				headers: {
+					origin: 'http://afterword.test',
+					accept: 'text/html,application/xhtml+xml',
+					'content-type': 'application/x-www-form-urlencoded'
+				},
+				body: new URLSearchParams({ __profile_id: 'stale-profile', id: '7', status: 'saved' })
+			}),
+			'valid-session'
+		) as { cookies: { delete: ReturnType<typeof vi.fn>; set: ReturnType<typeof vi.fn> } };
+		const mismatchHtmlRes = await handle({
+			event: mismatchHtmlEvent as never,
+			resolve: async () => {
+				await engine('/api/candidates/7/decision', { method: 'POST', body: '{}' }).catch(() => null);
+				return new Response('ignored', { status: 200 });
+			}
+		} as never);
+		expect(mismatchHtmlRes.status).toBe(409);
+		expect(mismatchHtmlRes.headers.get('content-type')).toContain('text/html');
+		await expect(mismatchHtmlRes.text()).resolves.toContain('<main id="main-content"');
+		expect(mismatchHtmlEvent.cookies.delete).not.toHaveBeenCalled();
+		expect(mismatchHtmlEvent.cookies.set).not.toHaveBeenCalled();
+
+		// 3. Route-level 409 without code='profile_mismatch' passes through and refreshes cookie.
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response(
+					JSON.stringify({ detail: 'Profile database was restored during this request; retry the action.' }),
+					{ status: 409, headers: { 'content-type': 'application/json' } }
+				)
+			)
+		);
+		const restoreConflictEvent = eventFor(
+			new Request('http://afterword.test/api/sync', {
+				method: 'POST',
+				headers: { origin: 'http://afterword.test', 'content-type': 'application/json' },
+				body: JSON.stringify({ expected_profile_id: 'alice-profile' })
+			}),
+			'valid-session'
+		) as { cookies: { delete: ReturnType<typeof vi.fn>; set: ReturnType<typeof vi.fn> } };
+		const restoreConflictRes = await handle({
+			event: restoreConflictEvent as never,
+			resolve: async () => {
+				try {
+					await engine('/api/sync', { method: 'POST', body: '{}' });
+					return new Response('{}', { status: 200 });
+				} catch (error) {
+					return new Response(
+						JSON.stringify({ detail: (error as Error).message, message: (error as Error).message }),
+						{ status: 409, headers: { 'content-type': 'application/json' } }
+					);
+				}
+			}
+		} as never);
+		expect(restoreConflictRes.status).toBe(409);
+		await expect(restoreConflictRes.json()).resolves.toMatchObject({
+			detail: expect.stringContaining('restored during this request')
+		});
+		expect(restoreConflictEvent.cookies.delete).not.toHaveBeenCalled();
+		expect(restoreConflictEvent.cookies.set).toHaveBeenCalledTimes(1);
+
+		// 4. Downstream 403 must_change_password redirects 303 to /account?force_password_change=1.
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response(
+					JSON.stringify({
+						detail: 'Choose a new password before continuing.',
+						code: 'must_change_password'
+					}),
+					{ status: 403, headers: { 'content-type': 'application/json' } }
+				)
+			)
+		);
+		const forcedPwEvent = eventFor(
+			new Request('http://afterword.test/api/candidates/quality'),
+			'temp-pw-session'
+		) as { cookies: { delete: ReturnType<typeof vi.fn> } };
+		await expect(
+			handle({
+				event: forcedPwEvent as never,
+				resolve: async () => {
+					await engine('/api/candidates/quality').catch(() => null);
+					return new Response('{}', { status: 200 });
+				}
+			} as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?force_password_change=1'
+		});
+		expect(forcedPwEvent.cookies.delete).not.toHaveBeenCalled();
+	});
+
+	it('preserves 401 > 503 > 413 > 409 precedence when preflight-skipped routes exit before calling the engine', async () => {
+		// Oversized upload (> 10 MB) with expired session returns 401 instead of 413.
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response(JSON.stringify({ detail: 'Authentication required' }), {
+					status: 401,
+					headers: { 'content-type': 'application/json' }
+				})
+			)
+		);
+		const oversizedExpiredEvent = eventFor(
+			new Request('http://afterword.test/?/importGoodreadsCsv', {
+				method: 'POST',
+				headers: {
+					origin: 'http://afterword.test',
+					accept: 'application/json',
+					'x-sveltekit-action': 'true',
+					'content-length': String(11 * 1024 * 1024),
+					'content-type': 'multipart/form-data; boundary=x'
+				},
+				body: 'x'
+			}),
+			'expired-session'
+		) as { cookies: { delete: ReturnType<typeof vi.fn> } };
+		const oversizedExpiredRes = await handle({
+			event: oversizedExpiredEvent as never,
+			resolve: vi.fn()
+		} as never);
+		expect(oversizedExpiredRes.status).toBe(401);
+		expect(oversizedExpiredEvent.cookies.delete).toHaveBeenCalledTimes(1);
+
+		// Missing __profile_id on POST /?/decide with expired session returns 401 instead of 409.
+		const missingProfileExpiredEvent = eventFor(
+			new Request('http://afterword.test/?/decide', {
+				method: 'POST',
+				headers: {
+					origin: 'http://afterword.test',
+					accept: 'application/json',
+					'x-sveltekit-action': 'true',
+					'content-type': 'application/x-www-form-urlencoded'
+				},
+				body: new URLSearchParams({ id: '7', status: 'saved' })
+			}),
+			'expired-session'
+		) as { cookies: { delete: ReturnType<typeof vi.fn> } };
+		const missingProfileExpiredRes = await handle({
+			event: missingProfileExpiredEvent as never,
+			resolve: vi.fn()
+		} as never);
+		expect(missingProfileExpiredRes.status).toBe(401);
+		expect(missingProfileExpiredEvent.cookies.delete).toHaveBeenCalledTimes(1);
+	});
+
+	it('refreshes and clears bookward_session cleanly when SvelteKit seals event.cookies.set after resolve(event)', async () => {
+		function createSealedCookiesEvent(request: Request, session: string) {
+			const recorded: Array<{ name: string; value: string; opts: Record<string, unknown> }> = [];
+			const cookies = {
+				get: (name: string) => (name === 'bookward_session' ? session : undefined),
+				set(name: string, value: string, opts: Record<string, unknown>) {
+					recorded.push({ name, value, opts });
+				},
+				delete(name: string, opts: Record<string, unknown>) {
+					cookies.set(name, '', { ...opts, maxAge: 0 });
+				},
+				serialize(name: string, value: string, opts: Record<string, unknown>) {
+					return serializeCookie(name, value, opts as never);
+				}
+			};
+			const seal = () => {
+				cookies.set = () => {
+					throw new Error('Cannot use `cookies.set(...)` after the response has been generated');
+				};
+			};
+			return {
+				event: { url: new URL(request.url), request, locals: {}, cookies },
+				recorded,
+				seal
+			};
+		}
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response(JSON.stringify({ items: [] }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				})
+			)
+		);
+		const okRun = createSealedCookiesEvent(
+			new Request('http://afterword.test/api/recommendations?status=recommended'),
+			'live-session'
+		);
+		const okRes = await handle({
+			event: okRun.event as never,
+			resolve: async () => {
+				try {
+					await engine('/api/recommendations?status=recommended');
+					return new Response(JSON.stringify({ items: [] }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				} finally {
+					okRun.seal();
+				}
+			}
+		} as never);
+		expect(okRes.status).toBe(200);
+		expect(okRes.headers.get('set-cookie')).toContain('bookward_session=live-session');
+		expect(okRun.recorded).toHaveLength(1);
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response(JSON.stringify({ detail: 'Authentication required' }), {
+					status: 401,
+					headers: { 'content-type': 'application/json' }
+				})
+			)
+		);
+		const unauthJsonRun = createSealedCookiesEvent(
+			new Request('http://afterword.test/api/recommendations?status=recommended'),
+			'revoked-session'
+		);
+		const unauthJsonRes = await handle({
+			event: unauthJsonRun.event as never,
+			resolve: async () => {
+				try {
+					await engine('/api/recommendations?status=recommended').catch(() => null);
+					return new Response('{}', { status: 401 });
+				} finally {
+					unauthJsonRun.seal();
+				}
+			}
+		} as never);
+		expect(unauthJsonRes.status).toBe(401);
+		expect(unauthJsonRes.headers.get('set-cookie')).toContain('Max-Age=0');
+		expect(unauthJsonRun.recorded).toEqual([
+			expect.objectContaining({ name: 'bookward_session', value: '', opts: expect.objectContaining({ maxAge: 0 }) })
+		]);
+
+		const unauthRedirectRun = createSealedCookiesEvent(
+			new Request('http://afterword.test/?/decide', {
+				method: 'POST',
+				headers: {
+					origin: 'http://afterword.test',
+					accept: 'text/html',
+					'content-type': 'application/x-www-form-urlencoded'
+				},
+				body: new URLSearchParams({ __profile_id: 'alice-profile', id: '7', status: 'saved' })
+			}),
+			'revoked-session'
+		);
+		await expect(
+			handle({
+				event: unauthRedirectRun.event as never,
+				resolve: async () => {
+					try {
+						await engine('/api/candidates/7/decision', { method: 'POST', body: '{}' }).catch(() => null);
+						return new Response('ignored', { status: 200 });
+					} finally {
+						unauthRedirectRun.seal();
+					}
+				}
+			} as never)
+		).rejects.toMatchObject({ status: 303, location: '/login?next=%2F%3F%2Fdecide' });
+		expect(unauthRedirectRun.recorded).toEqual([
+			expect.objectContaining({ name: 'bookward_session', value: '', opts: expect.objectContaining({ maxAge: 0 }) })
+		]);
 	});
 });

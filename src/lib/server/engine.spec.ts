@@ -5,9 +5,11 @@ import {
 	EngineError,
 	SELF_DELETE_DEFERRED_MESSAGE,
 	engine,
+	engineFetch,
 	engineStatus,
 	engineStream,
 	isEngineUnavailable,
+	resolveDeferredSessionUser,
 	sanitizeEngineCode,
 	sanitizeEngineMessage,
 	validateClientIpConfig
@@ -15,6 +17,7 @@ import {
 import {
 	ALLOWED_CLIENT_LABELS,
 	DEFAULT_CLIENT_LABEL,
+	type EngineVerificationTracker,
 	parseClientLabel,
 	resolveClientLabel,
 	withRequestContext,
@@ -419,5 +422,111 @@ describe('private engine client', () => {
 		expect(timeoutSpy).toHaveBeenNthCalledWith(1, 30_000);
 		expect(timeoutSpy).toHaveBeenNthCalledWith(2, 120_000);
 		timeoutSpy.mockRestore();
+	});
+
+	it('propagates x-bookward-profile from request context and records verification outcomes across engine, engineStream, and engineFetch', async () => {
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ ok: true }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				})
+			)
+			.mockResolvedValueOnce(
+				new Response('<opml></opml>', {
+					status: 200,
+					headers: { 'content-type': 'application/xml' }
+				})
+			)
+			.mockResolvedValueOnce(
+				new Response(
+					JSON.stringify({
+						detail: 'This page belongs to a different profile. Reload before continuing.',
+						code: 'profile_mismatch'
+					}),
+					{ status: 409, headers: { 'content-type': 'application/json' } }
+				)
+			)
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ ok: true }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				})
+			);
+		vi.stubGlobal('fetch', fetchMock);
+
+		const tracker: EngineVerificationTracker = { outcome: 'not_called' };
+		await withRequestContext(
+			{
+				sessionToken: 'session-1',
+				expectedProfileId: 'alice-profile',
+				verification: tracker
+			},
+			async () => {
+				await engine('/api/candidates/quality', {
+					headers: { 'x-bookward-profile': 'caller-spoofed' }
+				});
+				expect(tracker.outcome).toBe('authenticated');
+
+				const xmlRes = await engineFetch('/api/sources/opml', undefined, 'application/xml');
+				expect(await xmlRes.text()).toBe('<opml></opml>');
+
+				await expect(engineStream('/api/librarr/search/stream')).rejects.toMatchObject({
+					status: 409,
+					code: 'profile_mismatch'
+				});
+				expect(tracker.outcome).toBe('profile_mismatch');
+
+				// Subsequent 200 cannot overwrite a recorded auth failure outcome.
+				await engine('/api/overview');
+				expect(tracker.outcome).toBe('profile_mismatch');
+
+				// Deferred load helper short-circuits without an extra /auth/me fetch when auth failed.
+				const deferred = await resolveDeferredSessionUser({});
+				expect(deferred).toBe('failed');
+			}
+		);
+
+		expect(fetchMock).toHaveBeenCalledTimes(4);
+		for (const [, init] of fetchMock.mock.calls as Array<[string, RequestInit]>) {
+			const headers = new Headers(init.headers);
+			expect(headers.get('x-bookward-session')).toBe('session-1');
+			expect(headers.get('x-bookward-profile')).toBe('alice-profile');
+		}
+
+		// Concurrent resolveDeferredSessionUser calls (e.g. +layout.server.ts + +page.server.ts) share one /auth/me fetch.
+		fetchMock.mockReset();
+		fetchMock.mockResolvedValue(
+			new Response(
+				JSON.stringify({
+					id: 'u1',
+					profile_id: 'alice-profile',
+					username: 'alice',
+					display_name: 'Alice',
+					role: 'user',
+					must_change_password: false
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			)
+		);
+		const sharedLocals: App.Locals = {};
+		await withRequestContext(
+			{
+				sessionToken: 'session-1',
+				expectedProfileId: 'alice-profile',
+				verification: { outcome: 'authenticated' }
+			},
+			async () => {
+				const [layoutStatus, pageStatus] = await Promise.all([
+					resolveDeferredSessionUser(sharedLocals),
+					resolveDeferredSessionUser(sharedLocals)
+				]);
+				expect(layoutStatus).toBe('ready');
+				expect(pageStatus).toBe('ready');
+				expect(sharedLocals.user?.profile_id).toBe('alice-profile');
+			}
+		);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
 	});
 });
