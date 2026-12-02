@@ -519,4 +519,3 @@ def test_archive_verification_collision_and_replay_error_parity(
     )
     assert set(keyed_by_id) == {1, 2}
     assert set(keyed_by_pair) == {("read", 1), ("candidate", 2)}
-
