@@ -47,6 +47,7 @@ type Overview = {
   recommendations_has_more?: boolean;
   recommendations: Array<{
     id: number;
+    recommendation_run_id?: string;
     title: string;
     author: string;
     description: string;
@@ -339,13 +340,23 @@ export const load: PageServerLoad = async ({ url, request, locals }) => {
   ]);
   const catalogQuality = isSettings ? normalizeCatalogQuality(rawCatalogQuality) : null;
   const builtIn = overview.sources.find((source) => source.is_default);
-  const runId = overview.recommendation_run_id ?? "";
-  const books = overview.recommendations.map((book) =>
-    toPageBook({
-      ...book,
-      recommendation_run_id: book.status === "recommended" ? runId : "",
-    }),
-  );
+  const rawRunId = overview.recommendation_run_id?.trim() ?? "";
+  const books = overview.recommendations.map((book) => {
+    const pageBook = toPageBook(book);
+    return {
+      ...pageBook,
+      recommendation_run_id:
+        pageBook.status === "recommended"
+          ? pageBook.recommendation_run_id.trim() || rawRunId
+          : "",
+    };
+  });
+  const hasEligibleExposure = books.some((book) => book.status === "recommended");
+  const runId = hasEligibleExposure
+    ? books.find(
+        (book) => book.status === "recommended" && book.recommendation_run_id,
+      )?.recommendation_run_id || rawRunId
+    : "";
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));
   const decisions = (overview.decisions ?? []).map((book) =>
     toPageBook({ ...book, recommendation_run_id: "" }),

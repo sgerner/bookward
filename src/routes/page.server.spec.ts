@@ -4361,7 +4361,7 @@ describe("page actions", () => {
 
     activeOverview = {
       ...baseOverview,
-      recommendation_run_id: "",
+      recommendation_run_id: "run-stale-bogus",
       recommendations_has_more: false,
       recommendations: [
         {
@@ -4377,6 +4377,7 @@ describe("page actions", () => {
           score: 88,
           explanation: [],
           status: "saved",
+          recommendation_run_id: "run-stale-bogus",
           source_name: "Feed",
         },
       ],
@@ -4393,6 +4394,45 @@ describe("page actions", () => {
     expect(savedOnlyLoad.recommendation_run_id).toBe("");
     expect(savedOnlyLoad.recommendations_has_more).toBe(false);
     expect(savedOnlyLoad.books[0]?.recommendation_run_id).toBe("");
+
+    activeOverview = {
+      ...baseOverview,
+      recommendation_run_id: "run-ssr-exact-24",
+      recommendations_has_more: false,
+      recommendations: Array.from({ length: 24 }, (_, index) => ({
+        id: 100 + index,
+        title: `Exact Final ${index + 1}`,
+        author: `Author ${index + 1}`,
+        description: "",
+        cover_url: "",
+        source_url: "",
+        release_date: null,
+        date_kind: "unknown",
+        genres: ["Science Fiction"],
+        score: 95 - index * 0.2,
+        explanation: [],
+        status: "recommended",
+        recommendation_run_id: "run-ssr-exact-24",
+        source_name: "Feed",
+      })),
+      decisions: [],
+    };
+    const exactFullSsrLoad = (await load({
+      url: new URL("http://afterword.test/"),
+      locals: { user: null },
+    } as never)) as {
+      recommendation_run_id: string;
+      recommendations_has_more: boolean;
+      books: Array<{ id: number; status: string; recommendation_run_id: string }>;
+    };
+    expect(exactFullSsrLoad.recommendation_run_id).toBe("run-ssr-exact-24");
+    expect(exactFullSsrLoad.recommendations_has_more).toBe(false);
+    expect(exactFullSsrLoad.books).toHaveLength(24);
+    expect(
+      exactFullSsrLoad.books.every(
+        (book) => book.recommendation_run_id === "run-ssr-exact-24",
+      ),
+    ).toBe(true);
   });
 
   it("disconnects Librarr by clearing URL and setting clear_librarr_api_key", async () => {

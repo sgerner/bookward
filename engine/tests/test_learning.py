@@ -4091,6 +4091,20 @@ def test_reconciled_ssr_continuation_mixed_empty_and_exact_limit_terminal_pages(
     assert ssr_meta["exploration_seed"] == ssr_run_id
     assert cont_meta["exploration_seed"] == ssr_run_id
     assert ssr_meta["profile_id"] == cont_meta["profile_id"] == "legacy"
+    ssr_imp_ranks = [
+        r["rank"]
+        for r in rows(
+            "SELECT rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
+            (ssr_run_id,),
+        )
+    ]
+    ssr_exp_ranks = [
+        r["rank"]
+        for r in rows(
+            "SELECT rank FROM recommendation_evidence_exposures WHERE run_id=? ORDER BY rank",
+            (ssr_run_id,),
+        )
+    ]
     cont_ranks = [
         r["rank"]
         for r in rows(
@@ -4098,7 +4112,17 @@ def test_reconciled_ssr_continuation_mixed_empty_and_exact_limit_terminal_pages(
             (cont_run_id,),
         )
     ]
+    cont_exp_ranks = [
+        r["rank"]
+        for r in rows(
+            "SELECT rank FROM recommendation_evidence_exposures WHERE run_id=? ORDER BY rank",
+            (cont_run_id,),
+        )
+    ]
+    assert ssr_imp_ranks == list(range(1, 25))
+    assert ssr_exp_ranks == list(range(1, 25))
     assert cont_ranks == list(range(25, 33))
+    assert cont_exp_ranks == list(range(25, 33))
 
 
 def test_unrated_rss_and_csv_syncs_preserve_attributed_rating_outcomes(database, monkeypatch):

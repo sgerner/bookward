@@ -2,6 +2,15 @@ from afterword_engine.scoring import document
 from afterword_engine.subjects import normalize_subjects, resolve_subject_label
 
 
+def test_repeated_normalization_returns_an_independent_list():
+    subjects = ["Science fiction", "Fantasy"]
+    normalized = normalize_subjects(subjects)
+    normalized.clear()
+    assert normalize_subjects(subjects) == ["Science fiction", "Fantasy"]
+    subjects[0] = "Mystery"
+    assert normalize_subjects(subjects) == ["Mystery", "Fantasy"]
+
+
 def test_subjects_drop_catalog_artifacts_and_deduplicate_normalized_labels():
     assert normalize_subjects(
         [
