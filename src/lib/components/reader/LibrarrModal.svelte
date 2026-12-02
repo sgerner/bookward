@@ -12,6 +12,7 @@
   } from "@lucide/svelte";
   import ModalDialog from "#lib/components/ModalDialog.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
+  import type { FocusTarget } from "#lib/actions/modal-focus.js";
   import { payloadErrorMessage } from "#lib/client-errors.js";
   import {
     buildLibrarrDownloadPayload,
@@ -32,6 +33,7 @@
     searchTrigger,
     configuredMediaType,
     opener = undefined,
+    resolveLibrarrFallback = undefined,
     profileHeaders,
     getRunId,
     recordBookEvent,
@@ -46,6 +48,7 @@
     searchTrigger: number;
     configuredMediaType: MediaType;
     opener?: Element | null;
+    resolveLibrarrFallback?: () => FocusTarget[];
     profileHeaders: Record<string, string>;
     getRunId: (bookId: number) => string;
     recordBookEvent: (
@@ -416,6 +419,7 @@
   <ModalDialog
     {open}
     {opener}
+    fallback={resolveLibrarrFallback}
     ariaLabelledby="librarr-search-title"
     onClose={closeModal}
     class="card max-h-[min(44rem,calc(100dvh-2rem))] w-[min(42rem,calc(100vw-2rem))] preset-filled-surface-50-950 shadow-2xl shadow-surface-950/30 [@media(min-height:28rem)]:flex [@media(min-height:28rem)]:flex-col [@media(min-height:28rem)]:overflow-y-hidden"

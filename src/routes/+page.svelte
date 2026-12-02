@@ -260,6 +260,31 @@
     SettingsViewComponent ?? data.initialSettingsView ?? null,
   );
 
+  let sourcesChunkLoading = $state(false);
+  let sourcesChunkError = $state("");
+  let settingsChunkLoading = $state(false);
+  let settingsChunkError = $state("");
+  let pendingSettingsSectionId = $state<string | null>(null);
+  let readingHistoryChunkLoading = $state(false);
+  let readingHistoryChunkError = $state("");
+
+  let librarrChunkLoadingBookId = $state<number | null>(null);
+  let librarrChunkError = $state("");
+  let librarrChunkErrorBook = $state<{
+    id: number;
+    title: string;
+    author: string;
+  } | null>(null);
+  let librarrOpenRequestId = 0;
+
+  let markReadChunkLoadingBookId = $state<number | null>(null);
+  let markReadChunkError = $state("");
+  let markReadChunkErrorRequest = $state<{
+    book: PageBook;
+    historical: boolean;
+  } | null>(null);
+  let markReadOpenRequestId = 0;
+
   let markReadBook = $state<PageBook | null>(null);
   let markReadInitialHistorical = $state(false);
   let markReadError = $state("");
@@ -812,15 +837,140 @@
   function resetReadingHistory() {
     readingHistoryCacheKey = {};
     readingHistoryStatusMessage = "";
+    readingHistoryChunkError = "";
   }
 
-  function requestReadingHistoryPanel() {
-    if (typeof window === "undefined") return;
-    if (!ReadingHistoryPanelComponent) {
-      readingHistoryStatusMessage = "Loading your read books…";
-      readingHistoryImmediate = true;
+  function requestSourcesView(options: { clearError?: boolean } = {}) {
+    if (typeof window === "undefined") return Promise.resolve(null);
+    if (options.clearError) {
+      sourcesChunkError = "";
     }
-    void loadReadingHistoryPanel();
+    if (ResolvedSourcesView) {
+      sourcesChunkError = "";
+      return Promise.resolve(ResolvedSourcesView);
+    }
+    if (sourcesChunkError && !options.clearError) {
+      return Promise.resolve(null);
+    }
+    sourcesChunkLoading = true;
+    return loadSourcesView()
+      .then((component) => {
+        sourcesChunkError = "";
+        return component;
+      })
+      .catch(async () => {
+        sourcesChunkError = "Sources could not be loaded.";
+        await tick();
+        if (activeView === "sources" && isFocusLost()) {
+          resolveFocusTarget(["[data-view-heading]"])?.focus({
+            preventScroll: true,
+          });
+        }
+        return null;
+      })
+      .finally(() => {
+        sourcesChunkLoading = false;
+      });
+  }
+
+  function retrySourcesView() {
+    void requestSourcesView({ clearError: true });
+  }
+
+  async function completePendingSettingsFocus() {
+    await tick();
+    if (typeof document === "undefined" || activeView !== "settings") return;
+    const sectionId = pendingSettingsSectionId;
+    if (sectionId) {
+      const section = document.getElementById(sectionId);
+      if (section) {
+        pendingSettingsSectionId = null;
+        section.scrollIntoView({
+          behavior: motionScrollBehavior(),
+          block: "start",
+        });
+        section.focus({ preventScroll: true });
+        return;
+      }
+    }
+    if (restoreFenced) {
+      backupRecoverySection?.focus();
+    }
+  }
+
+  function requestSettingsView(
+    options: { clearError?: boolean; focusSectionId?: string } = {},
+  ) {
+    if (options.focusSectionId) {
+      pendingSettingsSectionId = options.focusSectionId;
+    }
+    if (typeof window === "undefined") return Promise.resolve(null);
+    if (options.clearError) {
+      settingsChunkError = "";
+    }
+    if (ResolvedSettingsView) {
+      settingsChunkError = "";
+      return completePendingSettingsFocus().then(() => ResolvedSettingsView);
+    }
+    if (settingsChunkError && !options.clearError) {
+      return Promise.resolve(null);
+    }
+    settingsChunkLoading = true;
+    return loadSettingsView()
+      .then(async (component) => {
+        settingsChunkError = "";
+        await completePendingSettingsFocus();
+        return component;
+      })
+      .catch(async () => {
+        settingsChunkError = "Settings could not be loaded.";
+        await tick();
+        if (activeView === "settings" && isFocusLost()) {
+          resolveFocusTarget(["[data-view-heading]"])?.focus({
+            preventScroll: true,
+          });
+        }
+        return null;
+      })
+      .finally(() => {
+        settingsChunkLoading = false;
+      });
+  }
+
+  function retrySettingsView() {
+    void requestSettingsView({ clearError: true });
+  }
+
+  function requestReadingHistoryPanel(options: { clearError?: boolean } = {}) {
+    if (typeof window === "undefined") return;
+    if (options.clearError) {
+      readingHistoryChunkError = "";
+    }
+    if (ReadingHistoryPanelComponent) {
+      readingHistoryChunkError = "";
+      return;
+    }
+    if (readingHistoryChunkError && !options.clearError) {
+      return;
+    }
+    readingHistoryChunkLoading = true;
+    readingHistoryStatusMessage = "Loading your read books…";
+    readingHistoryImmediate = true;
+    void loadReadingHistoryPanel()
+      .then(() => {
+        readingHistoryChunkError = "";
+      })
+      .catch(() => {
+        readingHistoryStatusMessage = "";
+        readingHistoryChunkError = "Reading history could not be loaded.";
+      })
+      .finally(() => {
+        readingHistoryChunkLoading = false;
+      });
+  }
+
+  function retryReadingHistoryPanel() {
+    requestReadingHistoryPanel({ clearError: true });
   }
 
   const urlNavigation = createUrlNavigationController({
@@ -848,14 +998,21 @@
       const nextToken = tokenForView(view, untrack(() => revealedApiToken));
       if (!nextToken) apiTokenCopyStatus = null;
       revealedApiToken = nextToken;
+      if (view !== "settings") {
+        pendingSettingsSectionId = null;
+      }
+      librarrChunkError = "";
+      librarrChunkErrorBook = null;
+      markReadChunkError = "";
+      markReadChunkErrorRequest = null;
       if (typeof window !== "undefined") {
         if (view === "sources" && !untrack(() => ResolvedSourcesView)) {
-          void loadSourcesView();
+          void requestSourcesView({ clearError: true });
         } else if (
           view === "settings" &&
           !untrack(() => ResolvedSettingsView)
         ) {
-          void loadSettingsView();
+          void requestSettingsView({ clearError: true });
         }
       }
     },
@@ -869,14 +1026,14 @@
       clearDigestSelection();
     },
     onRequestReadingHistoryLoad: () => {
-      requestReadingHistoryPanel();
+      requestReadingHistoryPanel({ clearError: true });
     },
   });
   function syncFromUrl(url: Parameters<typeof readUrlViewState>[0]) {
     if (restoreFenced) {
       activeView = "settings";
       if (typeof window !== "undefined" && !ResolvedSettingsView) {
-        void loadSettingsView();
+        void requestSettingsView();
       }
       return;
     }
@@ -936,7 +1093,7 @@
     if (restoreFenced && view !== "settings") {
       activeView = "settings";
       if (typeof window !== "undefined" && !ResolvedSettingsView) {
-        void loadSettingsView();
+        void requestSettingsView({ clearError: true });
       }
       return;
     }
@@ -957,9 +1114,7 @@
     if (restoreFenced) {
       activeView = "settings";
       if (!ResolvedSettingsView) {
-        void loadSettingsView()
-          .then(() => tick())
-          .then(() => backupRecoverySection?.focus());
+        void requestSettingsView({ clearError: true });
       } else {
         backupRecoverySection?.focus();
       }
@@ -969,31 +1124,17 @@
   }
   async function goToLibrarrSettings() {
     go("settings");
-    if (!ResolvedSettingsView) {
-      await loadSettingsView();
-    }
-    await tick();
-    const section = document.getElementById("librarr-settings");
-    if (!section) return;
-    section.scrollIntoView({
-      behavior: motionScrollBehavior(),
-      block: "start",
+    await requestSettingsView({
+      clearError: true,
+      focusSectionId: "librarr-settings",
     });
-    section.focus({ preventScroll: true });
   }
   async function goToCsvImportSettings() {
     go("settings");
-    if (!ResolvedSettingsView) {
-      await loadSettingsView();
-    }
-    await tick();
-    const section = document.getElementById("csv-import-settings");
-    if (!section) return;
-    section.scrollIntoView({
-      behavior: motionScrollBehavior(),
-      block: "start",
+    await requestSettingsView({
+      clearError: true,
+      focusSectionId: "csv-import-settings",
     });
-    section.focus({ preventScroll: true });
   }
   function announceActionError(message: string) {
     notifications.announceError(message);
@@ -1017,6 +1158,7 @@
     action: string | null;
   };
   let markReadFocusSnapshot: CardFocusSnapshot | null = null;
+  let librarrFocusSnapshot: CardFocusSnapshot | null = null;
 
   function isFocusLost(): boolean {
     if (typeof document === "undefined") return false;
@@ -1135,6 +1277,33 @@
     return resolveCardHandoffTargets(markReadFocusSnapshot, {
       includeReadMenuTrigger: true,
       preferPrimaryAction: markReadFocusSnapshot?.action === "read-menu",
+    });
+  }
+
+  function resolveLibrarrFallback(): FocusTarget[] {
+    const targets: FocusTarget[] = [];
+    if (typeof document !== "undefined" && librarrFocusSnapshot?.bookId != null) {
+      targets.push(
+        `[data-book-card="${librarrFocusSnapshot.bookId}"] [data-card-action="librarr"]`,
+      );
+    }
+    targets.push(...resolveCardHandoffTargets(librarrFocusSnapshot));
+    return targets;
+  }
+
+  function restoreLibrarrTriggerFocus(bookId: number) {
+    if (typeof document === "undefined") return;
+    resolveFocusTarget([
+      librarrOpener,
+      `[data-book-card="${bookId}"] [data-card-action="librarr"]`,
+      ...resolveLibrarrFallback(),
+    ])?.focus({ preventScroll: true });
+  }
+
+  function restoreMarkReadTriggerFocus() {
+    if (typeof document === "undefined") return;
+    resolveFocusTarget([markReadOpener, ...resolveMarkReadFallback()])?.focus({
+      preventScroll: true,
     });
   }
 
@@ -2137,41 +2306,134 @@
     ).trim();
   }
 
-  function openLibrarrSearch(book: {
-    id: number;
-    title: string;
-    author: string;
-  }) {
+  function openLibrarrSearch(
+    book: {
+      id: number;
+      title: string;
+      author: string;
+    },
+    options: { preserveOpener?: boolean } = {},
+  ) {
     if (!librarrConnected) return;
-    librarrOpener =
-      typeof document !== "undefined" ? document.activeElement : null;
+    if (!options.preserveOpener) {
+      const activeBeforeOpen =
+        typeof document !== "undefined" ? document.activeElement : null;
+      librarrOpener = activeBeforeOpen;
+      const snapshot = captureCardFocusSnapshot(activeBeforeOpen, book.id);
+      librarrFocusSnapshot = {
+        bookId: book.id,
+        cardIndex: snapshot?.cardIndex ?? 0,
+        action: snapshot?.action ?? "librarr",
+      };
+    } else if (!isFocusableTarget(librarrOpener)) {
+      librarrOpener =
+        typeof document !== "undefined"
+          ? document.querySelector<HTMLElement>(
+              `[data-book-card="${book.id}"] [data-card-action="librarr"]`,
+            )
+          : null;
+    }
+    librarrChunkError = "";
+    librarrChunkErrorBook = null;
     librarrSearchBook = book;
     librarrSearchTrigger += 1;
-    librarrSearchOpen = true;
-    void loadLibrarrModal();
+    const requestId = ++librarrOpenRequestId;
+    if (LibrarrModalComponent) {
+      librarrChunkLoadingBookId = null;
+      librarrSearchOpen = true;
+      return;
+    }
+    librarrSearchOpen = false;
+    librarrChunkLoadingBookId = book.id;
+    void loadLibrarrModal()
+      .then(() => {
+        if (requestId !== librarrOpenRequestId) return;
+        librarrChunkLoadingBookId = null;
+        librarrChunkError = "";
+        librarrChunkErrorBook = null;
+        if (!librarrConnected) return;
+        librarrSearchOpen = true;
+      })
+      .catch(async () => {
+        if (requestId !== librarrOpenRequestId) return;
+        librarrChunkLoadingBookId = null;
+        librarrSearchOpen = false;
+        librarrChunkErrorBook = book;
+        librarrChunkError = "Librarr search could not be loaded.";
+        await tick();
+        restoreLibrarrTriggerFocus(book.id);
+      });
   }
-  function openMarkRead(book: PageBook, options: { historical?: boolean } = {}) {
-    const activeBeforeOpen =
-      typeof document !== "undefined" ? document.activeElement : null;
-    markReadOpener = activeBeforeOpen;
-    const snapshot = captureCardFocusSnapshot(activeBeforeOpen, book.id);
-    markReadFocusSnapshot = {
-      bookId: book.id,
-      cardIndex: snapshot?.cardIndex ?? 0,
-      action: options.historical ? "read-menu" : (snapshot?.action ?? "mark-read"),
-    };
+  function retryLibrarrSearch() {
+    if (!librarrChunkErrorBook) return;
+    openLibrarrSearch(librarrChunkErrorBook, { preserveOpener: true });
+  }
+  function openMarkRead(
+    book: PageBook,
+    options: { historical?: boolean; preserveOpener?: boolean } = {},
+  ) {
+    if (!options.preserveOpener) {
+      const activeBeforeOpen =
+        typeof document !== "undefined" ? document.activeElement : null;
+      markReadOpener = activeBeforeOpen;
+      const snapshot = captureCardFocusSnapshot(activeBeforeOpen, book.id);
+      markReadFocusSnapshot = {
+        bookId: book.id,
+        cardIndex: snapshot?.cardIndex ?? 0,
+        action: options.historical ? "read-menu" : (snapshot?.action ?? "mark-read"),
+      };
+    }
     openReadMenuId = null;
-    markReadBook = book;
+    markReadChunkError = "";
+    markReadChunkErrorRequest = null;
     markReadInitialHistorical = Boolean(options.historical);
     markReadError = "";
-    void loadMarkReadModal();
+    const requestId = ++markReadOpenRequestId;
+    if (MarkReadModalComponent) {
+      markReadChunkLoadingBookId = null;
+      markReadBook = book;
+      return;
+    }
+    markReadBook = null;
+    markReadChunkLoadingBookId = book.id;
+    void loadMarkReadModal()
+      .then(() => {
+        if (requestId !== markReadOpenRequestId) return;
+        markReadChunkLoadingBookId = null;
+        markReadChunkError = "";
+        markReadChunkErrorRequest = null;
+        markReadBook = book;
+      })
+      .catch(async () => {
+        if (requestId !== markReadOpenRequestId) return;
+        markReadChunkLoadingBookId = null;
+        markReadBook = null;
+        markReadChunkErrorRequest = {
+          book,
+          historical: Boolean(options.historical),
+        };
+        markReadChunkError = "Mark Read dialog could not be loaded.";
+        await tick();
+        restoreMarkReadTriggerFocus();
+      });
+  }
+  function retryMarkRead() {
+    if (!markReadChunkErrorRequest) return;
+    openMarkRead(markReadChunkErrorRequest.book, {
+      historical: markReadChunkErrorRequest.historical,
+      preserveOpener: true,
+    });
   }
   function closeMarkRead() {
+    markReadOpenRequestId += 1;
+    markReadChunkLoadingBookId = null;
     markReadBook = null;
     markReadInitialHistorical = false;
     markReadError = "";
   }
   function closeLibrarrSearch() {
+    librarrOpenRequestId += 1;
+    librarrChunkLoadingBookId = null;
     librarrSearchOpen = false;
   }
 
@@ -2246,16 +2508,35 @@
 
   $effect(() => {
     if (typeof window === "undefined") return;
-    if (activeView === "sources" && !ResolvedSourcesView) {
-      void loadSourcesView();
-    } else if (activeView === "settings" && !ResolvedSettingsView) {
-      void loadSettingsView();
+    if (
+      activeView === "sources" &&
+      !ResolvedSourcesView &&
+      !sourcesChunkError &&
+      !sourcesChunkLoading
+    ) {
+      void requestSourcesView();
+    } else if (
+      activeView === "settings" &&
+      !ResolvedSettingsView &&
+      !settingsChunkError &&
+      !settingsChunkLoading
+    ) {
+      void requestSettingsView();
     } else if (
       activeView === "decisions" &&
       decisionFilter === "read" &&
-      !ReadingHistoryPanelComponent
+      !ReadingHistoryPanelComponent &&
+      !readingHistoryChunkError &&
+      !readingHistoryChunkLoading
     ) {
       requestReadingHistoryPanel();
+    }
+  });
+
+  $effect(() => {
+    if (!librarrConnected && (librarrChunkError || librarrChunkErrorBook)) {
+      librarrChunkError = "";
+      librarrChunkErrorBook = null;
     }
   });
 
@@ -2494,19 +2775,21 @@
       }
       const entering = !wasRestoreFenced;
       wasRestoreFenced = true;
-      const ensureLoaded =
-        typeof window !== "undefined" && !ResolvedSettingsView
-          ? loadSettingsView()
-          : Promise.resolve();
-      void ensureLoaded.then(() => tick()).then(() => {
-        if (
-          entering ||
-          (typeof document !== "undefined" &&
-            document.activeElement === document.body)
-        ) {
-          backupRecoverySection?.focus();
+      if (typeof window !== "undefined" && !ResolvedSettingsView) {
+        if (!settingsChunkError && !settingsChunkLoading) {
+          void requestSettingsView();
         }
-      });
+      } else {
+        void tick().then(() => {
+          if (
+            entering ||
+            (typeof document !== "undefined" &&
+              document.activeElement === document.body)
+          ) {
+            backupRecoverySection?.focus();
+          }
+        });
+      }
     } else if (wasRestoreFenced) {
       wasRestoreFenced = false;
       urlNavigation.syncFromUrl(page.shallow?.url ?? page.url);
@@ -2516,9 +2799,7 @@
   onMount(() => {
     if (restoreFenced) {
       if (!ResolvedSettingsView) {
-        void loadSettingsView()
-          .then(() => tick())
-          .then(() => backupRecoverySection?.focus());
+        void requestSettingsView();
       } else {
         backupRecoverySection?.focus();
       }
@@ -2775,7 +3056,10 @@
       />
       {#if undoBanner || transientNotice}
         <div
-          inert={Boolean(markReadBook || librarrSearchOpen)}
+          inert={Boolean(
+            (markReadBook && MarkReadModalComponent) ||
+              (librarrSearchOpen && LibrarrModalComponent),
+          )}
           class="pointer-events-none fixed inset-x-0 top-[calc(env(safe-area-inset-top)+4.75rem)] z-50 flex flex-col items-end gap-3 px-4 sm:inset-x-auto sm:right-5 sm:w-[min(26rem,calc(100vw-2.5rem))] sm:px-0"
         >
           {#if undoBanner}
@@ -3027,6 +3311,30 @@
             </div>
           </section>
         {/if}
+        {#if librarrChunkError && librarrChunkErrorBook && librarrConnected && !viewVisibleBooks.some((candidate) => candidate.id === librarrChunkErrorBook?.id)}
+          <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <InlineAlert message={librarrChunkError} />
+            <button
+              type="button"
+              class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+              onclick={retryLibrarrSearch}
+            >
+              <RefreshCw size={14} /> Try again
+            </button>
+          </div>
+        {/if}
+        {#if markReadChunkError && markReadChunkErrorRequest && !viewVisibleBooks.some((candidate) => candidate.id === markReadChunkErrorRequest?.book.id)}
+          <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <InlineAlert message={markReadChunkError} />
+            <button
+              type="button"
+              class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+              onclick={retryMarkRead}
+            >
+              <RefreshCw size={14} /> Try again
+            </button>
+          </div>
+        {/if}
         <section
           class="grid min-w-0 gap-3 sm:gap-4 lg:grid-cols-2 lg:items-start"
         >
@@ -3147,7 +3455,7 @@
                 </details>
                 <div class="mt-auto flex flex-wrap items-center gap-2 pt-0.5">
                   {#if book.status === "recommended"}
-                    {#if librarrConnected}<button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} onclick={() => openLibrarrSearch(book)}><Search size={15} /> Find in Librarr</button>{/if}
+                    {#if librarrConnected}<button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find in Librarr</button>{/if}
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
@@ -3187,7 +3495,7 @@
                     </div>
                   {:else if book.status === "saved" || book.status === "imported"}
                     {#if librarrConnected}
-                      <button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} onclick={() => openLibrarrSearch(book)}><Search size={15} /> Find in Librarr</button>
+                      <button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find in Librarr</button>
                       {#if book.status === "saved"}
                         <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/importLibrar" use:enhance={setPending(`import-${book.id}`, optimisticImport)}>
                           <ProfileField profileId={data.user?.profile_id} />
@@ -3203,8 +3511,9 @@
                       data-card-action="mark-read"
                       class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
                       aria-label={`Mark Read: ${book.title} by ${book.author}`}
+                      aria-busy={markReadChunkLoadingBookId === book.id || undefined}
                       onclick={() => openMarkRead(book)}
-                    ><Check size={15} /> Mark Read</button>
+                    >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="restore" class="btn btn-sm min-h-10 preset-tonal-surface" aria-label={`Remove ${book.title} from your shortlist`} aria-busy={isPending(`restore-${book.id}`)}>Remove</button>
@@ -3220,8 +3529,9 @@
                       data-card-action="mark-read"
                       class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
                       aria-label={`Mark Read: ${book.title} by ${book.author}`}
+                      aria-busy={markReadChunkLoadingBookId === book.id || undefined}
                       onclick={() => openMarkRead(book)}
-                    ><Check size={15} /> Mark Read</button>
+                    >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`pass-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="pass" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} disabled={isPending(`pass-${book.id}`)} aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={15} />{/if} Pass</button>
@@ -3249,8 +3559,9 @@
                         data-card-action="mark-read"
                         class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
                         aria-label={`Mark Read: ${book.title} by ${book.author}`}
+                        aria-busy={markReadChunkLoadingBookId === book.id || undefined}
                         onclick={() => openMarkRead(book)}
-                      ><Check size={15} /> Mark Read</button>
+                      >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
                     {/if}
                     <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} />
@@ -3265,6 +3576,30 @@
                     {/if}
                   {/if}
                 </div>
+                {#if librarrChunkError && librarrChunkErrorBook?.id === book.id && librarrConnected}
+                  <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <InlineAlert size="sm" message={librarrChunkError} />
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
+                      onclick={retryLibrarrSearch}
+                    >
+                      <RefreshCw size={14} /> Try again
+                    </button>
+                  </div>
+                {/if}
+                {#if markReadChunkError && markReadChunkErrorRequest?.book.id === book.id}
+                  <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <InlineAlert size="sm" message={markReadChunkError} />
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
+                      onclick={retryMarkRead}
+                    >
+                      <RefreshCw size={14} /> Try again
+                    </button>
+                  </div>
+                {/if}
               </div>
             </article>
           {:else}
@@ -3356,15 +3691,30 @@
         {:else}
           <section
             aria-label="Read books"
-            aria-busy="true"
+            aria-busy={readingHistoryChunkError ? undefined : "true"}
             class="min-w-0"
           >
-            <div
-              class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300"
-              aria-busy="true"
-            >
-              <RefreshCw size={17} class="animate-spin" />Loading your read books…
-            </div>
+            {#if readingHistoryChunkError}
+              <div
+                class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center"
+              >
+                <InlineAlert message={readingHistoryChunkError} />
+                <button
+                  type="button"
+                  class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+                  onclick={retryReadingHistoryPanel}
+                >
+                  <RefreshCw size={14} /> Try again
+                </button>
+              </div>
+            {:else}
+              <div
+                class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300"
+                aria-busy="true"
+              >
+                <RefreshCw size={17} class="animate-spin" />Loading your read books…
+              </div>
+            {/if}
           </section>
         {/if}
       {/snippet}
@@ -3400,14 +3750,14 @@
             {@render recommendationView("decisions")}
           </div>
         {:else if activeView === "sources"}
-          {#if ResolvedSourcesView}
-            {@const SourcesView = ResolvedSourcesView}
-            <div
-              data-view="sources"
-              class="col-start-1 row-start-1 min-w-0 w-full"
-              in:fade={{ duration: motionDuration(420) }}
-              out:fade={{ duration: motionDuration(420) }}
-            >
+          <div
+            data-view="sources"
+            class="col-start-1 row-start-1 min-w-0 w-full"
+            in:fade={{ duration: motionDuration(420) }}
+            out:fade={{ duration: motionDuration(420) }}
+          >
+            {#if ResolvedSourcesView}
+              {@const SourcesView = ResolvedSourcesView}
               <SourcesView
                 {data}
                 sources={workspaceSources}
@@ -3427,17 +3777,48 @@
                 {motionDuration}
                 {motionDelay}
               />
-            </div>
-          {/if}
+            {:else}
+              <section class="mb-6 min-w-0 max-w-2xl">
+                <h1
+                  tabindex="-1"
+                  data-view-heading
+                  class="text-reflow text-4xl font-semibold tracking-tight text-surface-950-50 sm:text-5xl"
+                >
+                  Sources.
+                </h1>
+              </section>
+              {#if sourcesChunkError}
+                <div
+                  class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center"
+                >
+                  <InlineAlert message={sourcesChunkError} />
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+                    onclick={retrySourcesView}
+                  >
+                    <RefreshCw size={14} /> Try again
+                  </button>
+                </div>
+              {:else}
+                <div
+                  class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300"
+                  aria-busy="true"
+                >
+                  <RefreshCw size={17} class="animate-spin" />Loading sources…
+                </div>
+              {/if}
+            {/if}
+          </div>
         {:else}
-          {#if ResolvedSettingsView}
-            {@const SettingsView = ResolvedSettingsView}
-            <div
-              data-view="settings"
-              class="col-start-1 row-start-1 min-w-0 w-full"
-              in:fade={{ duration: motionDuration(420) }}
-              out:fade={{ duration: motionDuration(420) }}
-            >
+          <div
+            data-view="settings"
+            class="col-start-1 row-start-1 min-w-0 w-full"
+            in:fade={{ duration: motionDuration(420) }}
+            out:fade={{ duration: motionDuration(420) }}
+          >
+            {#if ResolvedSettingsView}
+              {@const SettingsView = ResolvedSettingsView}
               <SettingsView
                 {data}
                 profile={workspaceProfile}
@@ -3470,8 +3851,39 @@
                 {motionDuration}
                 {motionDelay}
               />
-            </div>
-          {/if}
+            {:else}
+              <section class="mb-6 min-w-0 max-w-2xl">
+                <h1
+                  tabindex="-1"
+                  data-view-heading
+                  class="text-reflow text-4xl font-semibold tracking-tight text-surface-950-50 sm:text-5xl"
+                >
+                  Settings.
+                </h1>
+              </section>
+              {#if settingsChunkError}
+                <div
+                  class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center"
+                >
+                  <InlineAlert message={settingsChunkError} />
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+                    onclick={retrySettingsView}
+                  >
+                    <RefreshCw size={14} /> Try again
+                  </button>
+                </div>
+              {:else}
+                <div
+                  class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300"
+                  aria-busy="true"
+                >
+                  <RefreshCw size={17} class="animate-spin" />Loading settings…
+                </div>
+              {/if}
+            {/if}
+          </div>
         {/if}
       </div>
     </main>
@@ -3522,6 +3934,7 @@
       searchTrigger={librarrSearchTrigger}
       configuredMediaType={configuredLibrarrMediaType}
       opener={librarrOpener}
+      {resolveLibrarrFallback}
       {profileHeaders}
       getRunId={getBookRunId}
       {recordBookEvent}
