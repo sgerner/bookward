@@ -1,5 +1,8 @@
 import asyncio
+import collections
+import contextvars
 import csv
+import functools
 import gc
 import hashlib
 import html
@@ -10,11 +13,13 @@ import json
 import math
 import re
 import sqlite3
+import ssl
 import sys
 import threading
 import time
 import unicodedata
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
@@ -23,6 +28,7 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 import xml.etree.ElementTree as ET
+from xml.sax import SAXException
 import feedparser
 import httpx
 from bs4 import BeautifulSoup
@@ -39,12 +45,18 @@ from .covers import (
     wait_for_openlibrary_request_slot,
 )
 from .database import (
+    _RESTORE_GENERATIONS,
+    RestoreEpochError,
+    active_restore_epoch_binding,
+    database_lock,
     demote_orphaned_recommended_candidates,
     normalize_key,
     persist_metadata_field_provenance,
     private_setting,
+    profile_restore_generation,
     purge_demo_reads,
     recompute_candidate_sources,
+    restore_fence_bypassed,
     row,
     rows,
     transaction,
@@ -59,6 +71,7 @@ from .identity import (
     book_openlibrary_work_id,
     book_row_author_identity_keys,
     book_row_identity_match_keys,
+    canonical_part,
     read_metadata_identity_hash,
     set_import_worker_yield_hook,
 )
@@ -80,67 +93,55 @@ from .security import (
     validate_public_url,
 )
 from .subjects import extract_series_subjects, normalize_subjects
-from .tenancy import profile_database_path
+from .tenancy import ProfileDeletedError, profile_database_path
 
 IMPORT_WORKER_CONCURRENCY = 1
-_IMPORT_WORKER_SWITCH_INTERVAL = 0.0005
-_CSV_SQLITE_BATCH_SIZE = 100
-_IMPORT_YIELD_INTERVAL = 150
-_IMPORT_YIELD_SECONDS = 0.0002
-_IMPORT_WORKER_LIMITERS: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, asyncio.Semaphore
+IMPORT_WORKER_MAX_QUEUE = 64
+_IMPORT_WORKER_SWITCH_INTERVAL = 0.0002
+_CSV_SQLITE_BATCH_SIZE = 50
+_IMPORT_YIELD_INTERVAL = 25
+
+
+class ImportQueueFullError(RuntimeError):
+    """Raised when the bounded import worker queue is full."""
+
+
+class _ImportWorkerCancelledError(RuntimeError):
+    """Internal signal used to abort and roll back a cancelled import worker."""
+
+
+class _ImportWorkerQueueState:
+    def __init__(self) -> None:
+        self.active = 0
+        self.active_ops: collections.Counter[object] = collections.Counter()
+        self.waiters: collections.deque[tuple[asyncio.Future[None], object]] = (
+            collections.deque()
+        )
+
+
+_IMPORT_WORKER_QUEUES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, _ImportWorkerQueueState
 ] = weakref.WeakKeyDictionary()
 _PROFILE_IMPORT_LOCKS: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, weakref.WeakValueDictionary[str, asyncio.Lock]
 ] = weakref.WeakKeyDictionary()
+_HELD_PROFILE_IMPORT_OPS: ContextVar[tuple[tuple[str, object], ...]] = ContextVar(
+    "bookward_held_profile_import_ops", default=()
+)
 _IMPORT_RUNTIME_GUARD = threading.Lock()
 _IMPORT_THREAD_STATE = threading.local()
-_ACTIVE_IMPORT_WORKERS = 0
+_IMPORT_EXECUTOR = ThreadPoolExecutor(
+    max_workers=4, thread_name_prefix="bookward-import"
+)
+_IMPORT_RUNTIME_REFS = 0
 _SAVED_SWITCH_INTERVAL: float | None = None
 _SAVED_GC_THRESHOLD: tuple[int, int, int] | None = None
 
 
-def _import_worker_step_yield() -> None:
-    if not getattr(_IMPORT_THREAD_STATE, "active", False):
-        return
-    steps = getattr(_IMPORT_THREAD_STATE, "steps", 0) + 1
-    if steps >= _IMPORT_YIELD_INTERVAL:
-        _IMPORT_THREAD_STATE.steps = 0
-        time.sleep(_IMPORT_YIELD_SECONDS)
-    else:
-        _IMPORT_THREAD_STATE.steps = steps
-
-
-def _import_worker_batch_yield() -> None:
-    if getattr(_IMPORT_THREAD_STATE, "active", False):
-        _IMPORT_THREAD_STATE.steps = 0
-        time.sleep(_IMPORT_YIELD_SECONDS)
-    else:
-        time.sleep(0)
-
-
-def _sqlite_import_progress_yield() -> int:
-    time.sleep(0.0001)
-    return 0
-
-
-@contextmanager
-def _cooperative_import_connection(con):
-    if not getattr(_IMPORT_THREAD_STATE, "active", False):
-        yield con
-        return
-    con.set_progress_handler(_sqlite_import_progress_yield, 5000)
-    try:
-        yield con
-    finally:
-        con.set_progress_handler(None, 0)
-
-
-def _run_with_import_runtime_guard(func, args, kwargs):
-    """Tighten GIL timeslicing and defer full cyclic GC scans inside worker threads."""
-    global _ACTIVE_IMPORT_WORKERS, _SAVED_SWITCH_INTERVAL, _SAVED_GC_THRESHOLD
+def _acquire_import_runtime_tuning() -> None:
+    global _IMPORT_RUNTIME_REFS, _SAVED_SWITCH_INTERVAL, _SAVED_GC_THRESHOLD
     with _IMPORT_RUNTIME_GUARD:
-        if _ACTIVE_IMPORT_WORKERS == 0:
+        if _IMPORT_RUNTIME_REFS == 0:
             _SAVED_SWITCH_INTERVAL = sys.getswitchinterval()
             if _SAVED_SWITCH_INTERVAL > _IMPORT_WORKER_SWITCH_INTERVAL:
                 sys.setswitchinterval(_IMPORT_WORKER_SWITCH_INTERVAL)
@@ -149,41 +150,316 @@ def _run_with_import_runtime_guard(func, args, kwargs):
                 _SAVED_GC_THRESHOLD = (g0, g1, g2)
                 gc.set_threshold(max(g0, 2000), max(g1, 1000), max(g2, 1000))
             set_import_worker_yield_hook(_import_worker_step_yield)
-        _ACTIVE_IMPORT_WORKERS += 1
+        _IMPORT_RUNTIME_REFS += 1
+
+
+def _release_import_runtime_tuning() -> None:
+    global _IMPORT_RUNTIME_REFS, _SAVED_SWITCH_INTERVAL, _SAVED_GC_THRESHOLD
+    with _IMPORT_RUNTIME_GUARD:
+        _IMPORT_RUNTIME_REFS = max(0, _IMPORT_RUNTIME_REFS - 1)
+        if _IMPORT_RUNTIME_REFS == 0:
+            set_import_worker_yield_hook(None)
+            if _SAVED_SWITCH_INTERVAL is not None:
+                sys.setswitchinterval(_SAVED_SWITCH_INTERVAL)
+                _SAVED_SWITCH_INTERVAL = None
+            if _SAVED_GC_THRESHOLD is not None:
+                gc.set_threshold(*_SAVED_GC_THRESHOLD)
+                _SAVED_GC_THRESHOLD = None
+
+
+def _check_fenced_restore_state(db_path: Path) -> None:
+    lock = database_lock(db_path)
+    if lock.is_deleted:
+        raise ProfileDeletedError("Profile has been deleted")
+    if restore_fence_bypassed():
+        return
+    binding = active_restore_epoch_binding(db_path)
+    if (
+        binding is not None
+        and binding.generation is not None
+        and profile_restore_generation(db_path) != binding.generation
+    ):
+        raise RestoreEpochError(
+            "Profile restore generation changed during import"
+        )
+    if lock.is_restoring():
+        raise RestoreEpochError(
+            "Profile database is restoring during import"
+        )
+
+
+def _check_import_worker_abort() -> None:
+    if not getattr(_IMPORT_THREAD_STATE, "active", False):
+        return
+    lock = getattr(_IMPORT_THREAD_STATE, "db_lock", None)
+    if lock is not None:
+        if lock._deleted:
+            raise ProfileDeletedError("Profile has been deleted")
+        if not getattr(_IMPORT_THREAD_STATE, "fence_bypassed", False):
+            expected_gen = getattr(_IMPORT_THREAD_STATE, "expected_generation", None)
+            db_key = getattr(_IMPORT_THREAD_STATE, "db_key", None)
+            if (
+                expected_gen is not None
+                and db_key is not None
+                and _RESTORE_GENERATIONS.get(db_key, 0) != expected_gen
+            ):
+                raise RestoreEpochError(
+                    "Profile restore generation changed during import"
+                )
+            if lock._restoring_count > 0:
+                raise RestoreEpochError(
+                    "Profile database is restoring during import"
+                )
+    cancel_event = getattr(_IMPORT_THREAD_STATE, "cancel_event", None)
+    if cancel_event is not None and cancel_event.is_set():
+        raise _ImportWorkerCancelledError("Import worker cancelled")
+
+
+def _import_worker_step_yield() -> None:
+    if not getattr(_IMPORT_THREAD_STATE, "active", False):
+        return
+    steps = getattr(_IMPORT_THREAD_STATE, "steps", 0) + 1
+    if steps >= _IMPORT_YIELD_INTERVAL:
+        _IMPORT_THREAD_STATE.steps = 0
+        _check_import_worker_abort()
+        time.sleep(0)
+    else:
+        _IMPORT_THREAD_STATE.steps = steps
+
+
+def _import_worker_batch_yield() -> None:
+    if getattr(_IMPORT_THREAD_STATE, "active", False):
+        _IMPORT_THREAD_STATE.steps = 0
+        _check_import_worker_abort()
+    time.sleep(0)
+
+
+def _sqlite_import_progress_yield() -> int:
+    try:
+        _check_import_worker_abort()
+    except BaseException as exc:
+        _IMPORT_THREAD_STATE.abort_error = exc
+        return 1
+    time.sleep(0)
+    return 0
+
+
+@contextmanager
+def _cooperative_import_connection(con):
+    if not getattr(_IMPORT_THREAD_STATE, "active", False):
+        yield con
+        return
+    _IMPORT_THREAD_STATE.abort_error = None
+    con.set_progress_handler(_sqlite_import_progress_yield, 800)
+    try:
+        yield con
+    except sqlite3.OperationalError as exc:
+        abort_error = getattr(_IMPORT_THREAD_STATE, "abort_error", None)
+        if abort_error is not None:
+            _IMPORT_THREAD_STATE.abort_error = None
+            raise abort_error from exc
+        raise
+    finally:
+        con.set_progress_handler(None, 0)
+
+
+def _run_with_import_runtime_guard(
+    func,
+    args,
+    kwargs,
+    cancel_event: threading.Event | None = None,
+    target_db_path: Path | None = None,
+):
+    """Tighten GIL timeslicing and defer full cyclic GC scans inside worker threads."""
+    _acquire_import_runtime_tuning()
     _IMPORT_THREAD_STATE.active = True
     _IMPORT_THREAD_STATE.steps = 0
+    _IMPORT_THREAD_STATE.cancel_event = cancel_event
+    _IMPORT_THREAD_STATE.db_path = target_db_path
+    if target_db_path is not None:
+        db_key = str(target_db_path)
+        binding = active_restore_epoch_binding(target_db_path)
+        _IMPORT_THREAD_STATE.db_key = db_key
+        _IMPORT_THREAD_STATE.db_lock = database_lock(target_db_path)
+        _IMPORT_THREAD_STATE.fence_bypassed = restore_fence_bypassed()
+        _IMPORT_THREAD_STATE.expected_generation = (
+            binding.generation if binding is not None else None
+        )
+    else:
+        _IMPORT_THREAD_STATE.db_key = None
+        _IMPORT_THREAD_STATE.db_lock = None
+        _IMPORT_THREAD_STATE.fence_bypassed = False
+        _IMPORT_THREAD_STATE.expected_generation = None
+    _IMPORT_THREAD_STATE.abort_error = None
     try:
+        _check_import_worker_abort()
         return func(*args, **kwargs)
     finally:
         _IMPORT_THREAD_STATE.active = False
         _IMPORT_THREAD_STATE.steps = 0
-        with _IMPORT_RUNTIME_GUARD:
-            _ACTIVE_IMPORT_WORKERS = max(0, _ACTIVE_IMPORT_WORKERS - 1)
-            if _ACTIVE_IMPORT_WORKERS == 0:
-                set_import_worker_yield_hook(None)
-                if _SAVED_SWITCH_INTERVAL is not None:
-                    sys.setswitchinterval(_SAVED_SWITCH_INTERVAL)
-                    _SAVED_SWITCH_INTERVAL = None
-                if _SAVED_GC_THRESHOLD is not None:
-                    gc.set_threshold(*_SAVED_GC_THRESHOLD)
-                    _SAVED_GC_THRESHOLD = None
+        _IMPORT_THREAD_STATE.cancel_event = None
+        _IMPORT_THREAD_STATE.db_path = None
+        _IMPORT_THREAD_STATE.db_key = None
+        _IMPORT_THREAD_STATE.db_lock = None
+        _IMPORT_THREAD_STATE.fence_bypassed = False
+        _IMPORT_THREAD_STATE.expected_generation = None
+        _IMPORT_THREAD_STATE.abort_error = None
+        if gc.isenabled():
+            gc.collect(0)
+        _release_import_runtime_tuning()
 
 
-def _import_worker_limiter() -> asyncio.Semaphore:
+def _current_import_op_id(db_key: str) -> object:
+    for held_key, op_id in _HELD_PROFILE_IMPORT_OPS.get():
+        if held_key == db_key:
+            return op_id
+    return object()
+
+
+def _release_import_worker_slot(state: _ImportWorkerQueueState, op_id: object) -> None:
+    remaining = state.active_ops.get(op_id, 0) - 1
+    if remaining > 0:
+        state.active_ops[op_id] = remaining
+    else:
+        state.active_ops.pop(op_id, None)
+    concurrency = max(1, int(IMPORT_WORKER_CONCURRENCY))
+    while state.waiters and state.active <= concurrency:
+        next_waiter, next_op_id = state.waiters.popleft()
+        if not next_waiter.done():
+            state.active_ops[next_op_id] += 1
+            next_waiter.set_result(None)
+            return
+    state.active = max(0, state.active - 1)
+    _release_import_runtime_tuning()
+
+
+@asynccontextmanager
+async def _import_worker_slot(op_id: object):
     loop = asyncio.get_running_loop()
-    limiter = _IMPORT_WORKER_LIMITERS.get(loop)
-    if limiter is None:
-        limiter = asyncio.Semaphore(IMPORT_WORKER_CONCURRENCY)
-        _IMPORT_WORKER_LIMITERS[loop] = limiter
-    return limiter
+    state = _IMPORT_WORKER_QUEUES.get(loop)
+    if state is None:
+        state = _ImportWorkerQueueState()
+        _IMPORT_WORKER_QUEUES[loop] = state
+    while state.waiters and state.waiters[0][0].done():
+        state.waiters.popleft()
+    concurrency = max(1, int(IMPORT_WORKER_CONCURRENCY))
+    max_queue = max(0, int(IMPORT_WORKER_MAX_QUEUE))
+    if state.active < concurrency and not state.waiters:
+        state.active += 1
+        state.active_ops[op_id] += 1
+        _acquire_import_runtime_tuning()
+    else:
+        already_admitted = state.active_ops.get(op_id, 0) > 0 or any(
+            not w.done() and w_op is op_id for w, w_op in state.waiters
+        )
+        if not already_admitted:
+            queued_ops = len(
+                {
+                    w_op
+                    for w, w_op in state.waiters
+                    if not w.done() and state.active_ops.get(w_op, 0) == 0
+                }
+            )
+            if queued_ops >= max_queue:
+                raise ImportQueueFullError(
+                    "Import worker queue is full; try again shortly."
+                )
+        waiter: asyncio.Future[None] = loop.create_future()
+        entry = (waiter, op_id)
+        state.waiters.append(entry)
+        try:
+            await waiter
+        except BaseException:
+            if waiter.done() and not waiter.cancelled():
+                _release_import_worker_slot(state, op_id)
+            else:
+                try:
+                    state.waiters.remove(entry)
+                except ValueError:
+                    pass
+            raise
+    try:
+        yield
+    finally:
+        _release_import_worker_slot(state, op_id)
 
 
 async def run_in_import_worker(func, /, *args, **kwargs):
-    limiter = _import_worker_limiter()
-    async with limiter:
-        return await asyncio.to_thread(
-            _run_with_import_runtime_guard, func, args, kwargs
+    target_db_path = Path(profile_database_path())
+    _check_fenced_restore_state(target_db_path)
+    op_id = _current_import_op_id(str(target_db_path))
+    async with _import_worker_slot(op_id):
+        _check_fenced_restore_state(target_db_path)
+        cancel_event = threading.Event()
+        ctx = contextvars.copy_context()
+        loop = asyncio.get_running_loop()
+        worker_future = loop.run_in_executor(
+            _IMPORT_EXECUTOR,
+            ctx.run,
+            _run_with_import_runtime_guard,
+            func,
+            args,
+            kwargs,
+            cancel_event,
+            target_db_path,
         )
+        try:
+            return await asyncio.shield(worker_future)
+        except asyncio.CancelledError:
+            cancel_event.set()
+            while not worker_future.done():
+                try:
+                    await asyncio.shield(worker_future)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if worker_future.done() and not worker_future.cancelled():
+                worker_future.exception()
+            raise
+
+
+async def gather_draining_on_cancel(*coros, return_exceptions: bool = False):
+    if not coros:
+        return []
+    tasks = [asyncio.ensure_future(coro) for coro in coros]
+    try:
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    except asyncio.CancelledError:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        while any(not task.done() for task in tasks):
+            try:
+                await asyncio.shield(
+                    asyncio.gather(*tasks, return_exceptions=True)
+                )
+            except asyncio.CancelledError:
+                continue
+        for task in tasks:
+            if task.done() and not task.cancelled():
+                task.exception()
+        raise
+    if return_exceptions:
+        return results
+    first_exc: BaseException | None = None
+    for res in results:
+        if isinstance(res, BaseException):
+            if isinstance(
+                res,
+                (
+                    RestoreEpochError,
+                    ProfileDeletedError,
+                    ImportQueueFullError,
+                    asyncio.CancelledError,
+                ),
+            ):
+                raise res
+            if first_exc is None:
+                first_exc = res
+    if first_exc is not None:
+        raise first_exc
+    return results
 
 
 @asynccontextmanager
@@ -194,12 +470,20 @@ async def serialize_profile_import(path: str | Path | None = None):
         locks = weakref.WeakValueDictionary()
         _PROFILE_IMPORT_LOCKS[loop] = locks
     key = str(Path(path) if path is not None else profile_database_path())
+    held = _HELD_PROFILE_IMPORT_OPS.get()
+    if any(held_key == key for held_key, _ in held):
+        yield
+        return
     lock = locks.get(key)
     if lock is None:
         lock = asyncio.Lock()
         locks[key] = lock
     async with lock:
-        yield
+        token = _HELD_PROFILE_IMPORT_OPS.set((*held, (key, object())))
+        try:
+            yield
+        finally:
+            _HELD_PROFILE_IMPORT_OPS.reset(token)
 
 GOODREADS_TIP_RE = re.compile(
     r'''new\s+Tip\(\$\('(?P<id>bookCover[^']+)'\),\s*"(?P<body>(?:\\.|[^"\\])*)"\s*,''',
@@ -1889,49 +2173,219 @@ def _storygraph_read_date(last_date_read, dates_read) -> str | None:
     return best_date
 
 
+CsvReadTuple = tuple[str, str, str, float | None, str | None, str | None, str]
+ExistingReadTuple = tuple[int, str, str, str | None, str | None]
+
+
+def _existing_read_tuple_sort_key(item: ExistingReadTuple) -> tuple[int, int, int]:
+    day = read_day(item[4])
+    return (
+        0 if day is not None else 1,
+        -day.toordinal() if day is not None else 0,
+        int(item[0] or 0),
+    )
+
+
+def _merge_csv_read_tuple(
+    existing: CsvReadTuple, incoming: CsvReadTuple
+) -> CsvReadTuple:
+    existing_day = read_day(existing[4])
+    incoming_day = read_day(incoming[4])
+
+    existing_rating = existing[3]
+    incoming_rating = incoming[3]
+    if existing_rating is None:
+        merged_rating = incoming_rating
+    elif incoming_rating is None:
+        merged_rating = existing_rating
+    elif existing_day is not None and incoming_day is not None and existing_day != incoming_day:
+        merged_rating = incoming_rating if incoming_day > existing_day else existing_rating
+    elif incoming_day is not None and existing_day is None:
+        merged_rating = incoming_rating
+    elif existing_day is not None and incoming_day is None:
+        merged_rating = existing_rating
+    else:
+        merged_rating = incoming_rating
+
+    if existing_day is not None and incoming_day is not None:
+        merged_read_at = (
+            incoming[4]
+            if incoming_day >= existing_day
+            else existing[4]
+        )
+    elif incoming_day is not None:
+        merged_read_at = incoming[4]
+    elif existing_day is not None:
+        merged_read_at = existing[4]
+    else:
+        merged_read_at = incoming[4] or existing[4]
+
+    return (
+        existing[0],
+        existing[1],
+        incoming[2] if incoming[2] else existing[2],
+        merged_rating,
+        merged_read_at,
+        existing[5] if existing[5] else incoming[5],
+        existing[6],
+    )
+
+
 def import_csv(content: bytes) -> dict[str, int | str]:
-    if len(content) > 10_000_000: raise ValueError("CSV is larger than 10 MB")
+    if len(content) > 10_000_000:
+        raise ValueError("CSV is larger than 10 MB")
     try:
         text = content.decode("utf-8-sig", errors="strict")
     except UnicodeDecodeError as exc:
         raise ValueError("CSV must be UTF-8 encoded") from exc
-    reader = csv.DictReader(io.StringIO(text))
-    if reader.fieldnames:
-        reader.fieldnames = [
-            name.strip() if isinstance(name, str) else name
-            for name in reader.fieldnames
-        ]
-    source = _detect_csv_source(reader.fieldnames)
-    shelf_header = "Read Status" if source == "storygraph_csv" else "Exclusive Shelf"
-    has_shelf_column = shelf_header in (reader.fieldnames or [])
-    shelf_rows: list[tuple] = []
-    parsed_reads: dict[tuple[str, ...], dict] = {}
-    raw_read_keys: list[tuple[str, str]] = []
+    _import_worker_batch_yield()
+    raw_reader = csv.reader(io.StringIO(text))
+    _import_worker_batch_yield()
     try:
-        for row_number, source_row in enumerate(reader, start=2):
-            if row_number > 20_001: raise ValueError("CSV exceeds the 20,000-book limit")
+        raw_headers = next(raw_reader, None)
+    except csv.Error as exc:
+        raise ValueError("CSV is malformed") from exc
+    fieldnames = (
+        [name.strip() if isinstance(name, str) else name for name in raw_headers]
+        if raw_headers is not None
+        else None
+    )
+    source = _detect_csv_source(fieldnames)
+    header_index = {
+        name: idx
+        for idx, name in enumerate(fieldnames or ())
+        if isinstance(name, str) and name
+    }
+    is_storygraph = source == "storygraph_csv"
+    shelf_header = "Read Status" if is_storygraph else "Exclusive Shelf"
+    has_shelf_column = shelf_header in header_index
+
+    idx_title = header_index.get("Title")
+    idx_date_added = header_index.get("Date Added")
+    idx_authors = header_index.get("Authors")
+    idx_read_status = header_index.get("Read Status")
+    idx_isbn_uid = header_index.get("ISBN/UID")
+    idx_star_rating = header_index.get("Star Rating")
+    idx_last_date_read = header_index.get("Last Date Read")
+    idx_dates_read = header_index.get("Dates Read")
+    idx_author = header_index.get("Author")
+    idx_additional_authors = header_index.get("Additional Authors")
+    idx_exclusive_shelf = header_index.get("Exclusive Shelf")
+    idx_isbn13 = header_index.get("ISBN13")
+    idx_isbn = header_index.get("ISBN")
+    idx_my_rating = header_index.get("My Rating")
+    idx_date_read = header_index.get("Date Read")
+
+    date_cache: dict[str, str | None] = {}
+
+    def _cached_read_date(raw_val: str) -> str | None:
+        if not raw_val:
+            return None
+        cached = date_cache.get(raw_val, ...)
+        if cached is not ...:
+            return cached  # type: ignore[return-value]
+        parsed = _read_date_value(raw_val)
+        if len(date_cache) <= 4096:
+            date_cache[raw_val] = parsed
+        return parsed
+
+    shelf_rows: list[tuple] = []
+    parsed_reads: dict[tuple[str, ...], CsvReadTuple] = {}
+    shelf_delete_keys: list[tuple[str, str]] = []
+    seen_delete_keys: set[tuple[str, str]] = set()
+    try:
+        for row_number, cells in enumerate(
+            (row_cells for row_cells in raw_reader if row_cells),
+            start=2,
+        ):
+            if row_number > 20_001:
+                raise ValueError("CSV exceeds the 20,000-book limit")
             if row_number % _IMPORT_YIELD_INTERVAL == 0:
                 _import_worker_batch_yield()
-            # DictReader uses None for fields omitted from a truncated row.
-            title = str(source_row.get("Title") or "").strip()[:500]
-            if source == "storygraph_csv":
-                author, additional_authors = _storygraph_authors(source_row.get("Authors"))
-                shelf = str(source_row.get("Read Status") or "").strip().lower()
-                isbn = _storygraph_isbn(source_row.get("ISBN/UID"))
-                rating_raw = str(source_row.get("Star Rating") or "").strip()
-                read_at = _storygraph_read_date(
-                    source_row.get("Last Date Read"),
-                    source_row.get("Dates Read"),
+            row_len = len(cells)
+            title = (
+                cells[idx_title].strip()[:500]
+                if idx_title is not None and idx_title < row_len
+                else ""
+            )
+            if is_storygraph:
+                author, additional_authors = _storygraph_authors(
+                    cells[idx_authors]
+                    if idx_authors is not None and idx_authors < row_len
+                    else ""
                 )
+                shelf = (
+                    cells[idx_read_status].strip().lower()
+                    if idx_read_status is not None and idx_read_status < row_len
+                    else ""
+                )
+                isbn = _storygraph_isbn(
+                    cells[idx_isbn_uid]
+                    if idx_isbn_uid is not None and idx_isbn_uid < row_len
+                    else ""
+                )
+                rating_raw = (
+                    cells[idx_star_rating].strip()
+                    if idx_star_rating is not None and idx_star_rating < row_len
+                    else ""
+                )
+                last_date_raw = (
+                    cells[idx_last_date_read]
+                    if idx_last_date_read is not None and idx_last_date_read < row_len
+                    else ""
+                )
+                dates_read_raw = (
+                    cells[idx_dates_read]
+                    if idx_dates_read is not None and idx_dates_read < row_len
+                    else ""
+                )
+                read_at = _cached_read_date(last_date_raw)
+                if read_at is None and dates_read_raw:
+                    read_at = _storygraph_read_date("", dates_read_raw)
             else:
-                author = str(source_row.get("Author") or "").strip()[:300]
-                additional_authors = str(source_row.get("Additional Authors") or "").strip()[:500]
-                shelf = str(source_row.get("Exclusive Shelf") or "").strip().lower()
-                isbn = _goodreads_isbn(source_row.get("ISBN13"), source_row.get("ISBN"))
-                rating_raw = str(source_row.get("My Rating") or "").strip()
-                read_at = _read_date_value(source_row.get("Date Read"))
-            if not title or not author: continue
+                author = (
+                    cells[idx_author].strip()[:300]
+                    if idx_author is not None and idx_author < row_len
+                    else ""
+                )
+                additional_authors = (
+                    cells[idx_additional_authors].strip()[:500]
+                    if idx_additional_authors is not None
+                    and idx_additional_authors < row_len
+                    else ""
+                )
+                shelf = (
+                    cells[idx_exclusive_shelf].strip().lower()
+                    if idx_exclusive_shelf is not None
+                    and idx_exclusive_shelf < row_len
+                    else ""
+                )
+                isbn = _goodreads_isbn(
+                    cells[idx_isbn13]
+                    if idx_isbn13 is not None and idx_isbn13 < row_len
+                    else "",
+                    cells[idx_isbn]
+                    if idx_isbn is not None and idx_isbn < row_len
+                    else "",
+                )
+                rating_raw = (
+                    cells[idx_my_rating].strip()
+                    if idx_my_rating is not None and idx_my_rating < row_len
+                    else ""
+                )
+                read_at = _cached_read_date(
+                    cells[idx_date_read]
+                    if idx_date_read is not None and idx_date_read < row_len
+                    else ""
+                )
+            if not title or not author:
+                continue
             if shelf in {"to-read", "currently-reading"}:
+                added_raw = (
+                    cells[idx_date_added]
+                    if idx_date_added is not None and idx_date_added < row_len
+                    else ""
+                )
                 shelf_rows.append(
                     (
                         shelf,
@@ -1939,7 +2393,7 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                         author,
                         additional_authors,
                         isbn,
-                        _read_date_value(source_row.get("Date Added")),
+                        _cached_read_date(added_raw),
                     )
                 )
                 continue
@@ -1951,29 +2405,40 @@ def import_csv(content: bytes) -> dict[str, int | str]:
             try:
                 rating = float(rating_raw or 0) or None
             except (TypeError, ValueError) as exc:
-                raise ValueError(f"CSV row {row_number} ({title!r}): rating must be numeric and between 0 and 5. No books were imported.") from exc
+                raise ValueError(
+                    f"CSV row {row_number} ({title!r}): rating must be numeric and between 0 and 5. No books were imported."
+                ) from exc
             if rating is not None and (not math.isfinite(rating) or not 0 <= rating <= 5):
-                raise ValueError(f"CSV row {row_number} ({title!r}): rating must be between 0 and 5. No books were imported.")
+                raise ValueError(
+                    f"CSV row {row_number} ({title!r}): rating must be between 0 and 5. No books were imported."
+                )
             if is_custom_goodreads_shelf and read_at is None and (rating is None or rating <= 0):
                 continue
-            raw_read_keys.append((title, author))
+            raw_pair = (title, author)
+            if raw_pair not in seen_delete_keys:
+                seen_delete_keys.add(raw_pair)
+                shelf_delete_keys.append(raw_pair)
             work_key = _csv_read_work_key(title, author)
-            entry = {
-                "title": title,
-                "author": author,
-                "additional_authors": additional_authors,
-                "rating": rating,
-                "read_at": read_at,
-                "isbn": isbn,
-                "source": source,
-            }
-            if work_key in parsed_reads:
-                _merge_csv_read_entry(parsed_reads[work_key], entry)
+            entry: CsvReadTuple = (
+                title,
+                author,
+                additional_authors,
+                rating,
+                read_at,
+                isbn,
+                source,
+            )
+            existing_entry = parsed_reads.get(work_key)
+            if existing_entry is not None:
+                parsed_reads[work_key] = _merge_csv_read_tuple(existing_entry, entry)
             else:
                 parsed_reads[work_key] = entry
     except csv.Error as exc:
         raise ValueError("CSV is malformed") from exc
+    text = ""
+    date_cache.clear()
     from .learning import attribute_read_outcomes
+
     count = len(parsed_reads)
     has_shelf_rows = bool(shelf_rows)
     with transaction() as con, _cooperative_import_connection(con):
@@ -2009,8 +2474,8 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                 )
                 _import_worker_batch_yield()
         if parsed_reads:
-            existing_by_work: dict[tuple[str, ...], dict] = {}
-            existing_by_exact: dict[tuple[str, str], dict] = {}
+            existing_by_work: dict[tuple[str, ...], ExistingReadTuple] = {}
+            existing_by_exact: dict[tuple[str, str], ExistingReadTuple] = {}
             for existing_idx, existing_row in enumerate(
                 con.execute(
                     "SELECT id, title, author, isbn, read_at FROM reads ORDER BY id"
@@ -2019,49 +2484,56 @@ def import_csv(content: bytes) -> dict[str, int | str]:
             ):
                 if existing_idx % _IMPORT_YIELD_INTERVAL == 0:
                     _import_worker_batch_yield()
-                existing_dict = dict(existing_row)
-                existing_by_exact[(existing_dict["title"], existing_dict["author"])] = existing_dict
+                existing_item: ExistingReadTuple = (
+                    int(existing_row["id"]),
+                    existing_row["title"],
+                    existing_row["author"],
+                    existing_row["isbn"],
+                    existing_row["read_at"],
+                )
+                existing_by_exact[(existing_item[1], existing_item[2])] = existing_item
                 existing_key = _csv_read_work_key(
-                    existing_dict["title"], existing_dict["author"]
+                    existing_item[1], existing_item[2]
                 )
                 previous = existing_by_work.get(existing_key)
-                if previous is None or _existing_read_sort_key(existing_dict) < _existing_read_sort_key(previous):
-                    existing_by_work[existing_key] = existing_dict
+                if previous is None or (
+                    _existing_read_tuple_sort_key(existing_item)
+                    < _existing_read_tuple_sort_key(previous)
+                ):
+                    existing_by_work[existing_key] = existing_item
 
             read_values: list[tuple] = []
-            shelf_delete_keys: list[tuple[str, str]] = list(dict.fromkeys(raw_read_keys))
-            seen_delete_keys = set(shelf_delete_keys)
             for parsed_idx, (work_key, entry) in enumerate(parsed_reads.items(), start=1):
                 if parsed_idx % _IMPORT_YIELD_INTERVAL == 0:
                     _import_worker_batch_yield()
                 matched = existing_by_work.get(work_key) or existing_by_exact.get(
-                    (entry["title"], entry["author"])
+                    (entry[0], entry[1])
                 )
                 if matched is not None:
-                    target_title = matched["title"]
-                    target_author = matched["author"]
-                    existing_isbn = matched.get("isbn")
+                    target_title = matched[1]
+                    target_author = matched[2]
+                    existing_isbn = matched[3]
                     target_isbn = (
                         existing_isbn
                         if any(isbn_parts(existing_isbn))
-                        else entry["isbn"]
+                        else entry[5]
                     )
                     if (target_title, target_author) not in seen_delete_keys:
                         seen_delete_keys.add((target_title, target_author))
                         shelf_delete_keys.append((target_title, target_author))
                 else:
-                    target_title = entry["title"]
-                    target_author = entry["author"]
-                    target_isbn = entry["isbn"]
+                    target_title = entry[0]
+                    target_author = entry[1]
+                    target_isbn = entry[5]
                 read_values.append(
                     (
                         target_title,
                         target_author,
-                        entry["additional_authors"],
-                        entry["rating"],
-                        entry["read_at"],
+                        entry[2],
+                        entry[3],
+                        entry[4],
                         target_isbn,
-                        entry["source"],
+                        entry[6],
                     )
                 )
 
@@ -2125,11 +2597,17 @@ _ACTIVE_SOURCE_SYNC_SLOT: ContextVar[_SourceSyncSlot | None] = ContextVar(
 )
 
 
+@functools.lru_cache(maxsize=1)
+def _default_ssl_context() -> ssl.SSLContext:
+    return ssl.create_default_context()
+
+
 def _source_client():
     return httpx.AsyncClient(
         timeout=settings.source_timeout_seconds,
         follow_redirects=False,
         trust_env=False,
+        verify=_default_ssl_context(),
         headers={
             "User-Agent": "Bookward/0.1 (+self-hosted book recommender)",
             "Accept-Encoding": "identity",
@@ -2475,15 +2953,8 @@ async def refresh_read_work_identities(
     }
 
 
-def read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
-    """Project fresh, provider-consistent verified work IDs onto read rows.
-
-    Read metadata is a cache, not an authority over the live read row. Its
-    identity hash must still match the current read, and the persisted Open
-    Library work ID must agree with the provider identity that was verified.
-    If the read already carries a different Open Library work ID, its metadata
-    row is ignored so the projection cannot replace a raw identity key.
-    """
+def iter_read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
+    """Stream projected verified work IDs onto read rows without materializing a list."""
 
     metadata_by_read_id = {}
     for metadata in metadata_rows:
@@ -2492,22 +2963,24 @@ def read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
 
-    projected = []
     for read in reads:
+        if not metadata_by_read_id:
+            yield read if isinstance(read, dict) else dict(read)
+            continue
         item = dict(read)
         try:
             metadata = metadata_by_read_id.get(int(item["id"]))
         except (KeyError, TypeError, ValueError, OverflowError):
             metadata = None
         if metadata is None:
-            projected.append(item)
+            yield item
             continue
 
         if str(metadata.get("identity_hash") or "") != read_metadata_identity_hash(item):
-            projected.append(item)
+            yield item
             continue
         if str(metadata.get("identity_provider") or "").strip().casefold() != "openlibrary":
-            projected.append(item)
+            yield item
             continue
 
         work_id = book_openlibrary_work_id(
@@ -2517,12 +2990,12 @@ def read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
             {"openlibrary_work_id": metadata.get("identity_provider_id") or ""}
         )
         if not work_id or work_id != provider_work_id:
-            projected.append(item)
+            yield item
             continue
 
         current_work_id = book_openlibrary_work_id(item)
         if current_work_id and current_work_id != work_id:
-            projected.append(item)
+            yield item
             continue
 
         item.update(
@@ -2533,8 +3006,25 @@ def read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
             read_metadata_identity_provider_id=provider_work_id,
             read_metadata_identity_hash=str(metadata["identity_hash"]),
         )
-        projected.append(item)
-    return projected
+        yield item
+
+
+def read_identity_rows_with_current_verified_work_ids(reads, metadata_rows):
+    """Project fresh, provider-consistent verified work IDs onto read rows.
+
+    Read metadata is a cache, not an authority over the live read row. Its
+    identity hash must still match the current read, and the persisted Open
+    Library work ID must agree with the provider identity that was verified.
+    If the read already carries a different Open Library work ID, its metadata
+    row is ignored so the projection cannot replace a raw identity key.
+    """
+
+    return [
+        dict(item)
+        for item in iter_read_identity_rows_with_current_verified_work_ids(
+            reads, metadata_rows
+        )
+    ]
 
 
 def _returned_identifiers_match_read(returned, wanted13, wanted10):
@@ -3568,13 +4058,85 @@ DEFAULT_GOODREADS_SHELVES: tuple[str, ...] = ("to-read", "currently-reading")
 GoodreadsShelfRow = tuple[str, str, str, str | None, str | None]
 _PRIVATE_GOODREADS_SHELF = "private_shelf"
 GoodreadsShelfFetchResult = list[GoodreadsShelfRow] | str | None
+_DEFAULT_FEEDPARSER_PARSE = feedparser.parse
+
+
+def _parse_goodreads_feed_yielding(content: bytes):
+    if feedparser.parse is not _DEFAULT_FEEDPARSER_PARSE or not isinstance(
+        content, (bytes, bytearray, memoryview)
+    ):
+        return feedparser.parse(content)
+    raw_bytes = content if isinstance(content, bytes) else bytes(content)
+    if not getattr(_IMPORT_THREAD_STATE, "active", False):
+        return _DEFAULT_FEEDPARSER_PARSE(
+            io.BytesIO(raw_bytes),
+            resolve_relative_uris=False,
+            sanitize_html=False,
+        )
+    try:
+        import xml.sax
+        from feedparser import api as fp_api
+
+        result = fp_api.FeedParserDict(
+            bozo=False,
+            entries=[],
+            feed=fp_api.FeedParserDict(),
+            headers={},
+        )
+        data = fp_api.convert_to_utf8(result["headers"], raw_bytes, result)
+        if not data or not result.get("encoding") or not fp_api._XML_AVAILABLE:
+            return _DEFAULT_FEEDPARSER_PARSE(
+                io.BytesIO(raw_bytes),
+                resolve_relative_uris=False,
+                sanitize_html=False,
+            )
+        result["version"], data, _entities = fp_api.replace_doctype(data)
+        strict_parser = fp_api.StrictFeedParser("", None, "utf-8")
+        strict_parser.resolve_relative_uris = False
+        strict_parser.sanitize_html = False
+        saxparser = xml.sax.make_parser(fp_api.PREFERRED_XML_PARSERS)
+        saxparser.setFeature(xml.sax.handler.feature_namespaces, 1)
+        try:
+            saxparser.setFeature(xml.sax.handler.feature_external_ges, 0)
+        except xml.sax.SAXNotSupportedException:
+            pass
+        saxparser.setContentHandler(strict_parser)
+        saxparser.setErrorHandler(strict_parser)
+        if not hasattr(saxparser, "feed"):
+            return _DEFAULT_FEEDPARSER_PARSE(
+                io.BytesIO(raw_bytes),
+                resolve_relative_uris=False,
+                sanitize_html=False,
+            )
+        view = memoryview(data)
+        chunk_size = 16384
+        for offset in range(0, len(data), chunk_size):
+            saxparser.feed(bytes(view[offset : offset + chunk_size]))
+            _import_worker_batch_yield()
+        saxparser.close()
+        result["feed"] = strict_parser.feeddata
+        result["entries"] = strict_parser.entries
+        result["version"] = result["version"] or strict_parser.version
+        result["namespaces"] = strict_parser.namespaces_in_use
+        return result
+    except (SAXException, LookupError, TypeError, ValueError, AttributeError):
+        _check_import_worker_abort()
+        return _DEFAULT_FEEDPARSER_PARSE(
+            io.BytesIO(raw_bytes),
+            resolve_relative_uris=False,
+            sanitize_html=False,
+        )
 
 
 def _parse_goodreads_shelf_rows(shelf: str, content: bytes) -> list[GoodreadsShelfRow]:
-    feed = feedparser.parse(content)
+    feed = _parse_goodreads_feed_yielding(content)
     entries = list(feed.entries[:500])
+    del feed
+    date_cache: dict[str, str | None] = {"": None}
     shelf_rows: list[GoodreadsShelfRow] = []
-    for entry in entries:
+    for idx, entry in enumerate(entries, start=1):
+        if idx % _IMPORT_YIELD_INTERVAL == 0:
+            _import_worker_batch_yield()
         title = str(entry.get("title", "")).strip()[:500]
         author = str(
             entry.get("author_name") or entry.get("book_author_name") or "Unknown author"
@@ -3582,15 +4144,23 @@ def _parse_goodreads_shelf_rows(shelf: str, content: bytes) -> list[GoodreadsShe
         if not title:
             continue
         isbn = str(entry.get("isbn13") or entry.get("isbn") or "").strip('="')[:32] or None
+        raw_added = str(entry.get("user_date_added") or "").strip()
+        if raw_added in date_cache:
+            added_at = date_cache[raw_added]
+        else:
+            added_at = _read_date_value(raw_added)
+            if len(date_cache) < 512:
+                date_cache[raw_added] = added_at
         shelf_rows.append(
             (
                 shelf,
                 title,
                 author,
                 isbn,
-                _read_date_value(entry.get("user_date_added")),
+                added_at,
             )
         )
+    entries.clear()
     return shelf_rows
 
 
@@ -3602,6 +4172,8 @@ async def _fetch_goodreads_shelf(
     try:
         shelf_url = goodreads_shelf_rss_url(read_rss_url, shelf)
         content, _ = await fetch_bytes(shelf_url, allow_goodreads_http=True, client=client)
+    except (RestoreEpochError, ProfileDeletedError, ImportQueueFullError):
+        raise
     except httpx.HTTPStatusError as exc:
         status_code = exc.response.status_code if exc.response is not None else 0
         if status_code in {401, 403, 404, 410}:
@@ -3621,14 +4193,31 @@ async def _fetch_goodreads_shelves(
         return {}
     if client is None:
         async with _source_client() as owned_client:
-            fetched = await asyncio.gather(
+            fetched = await gather_draining_on_cancel(
                 *(_fetch_goodreads_shelf(read_rss_url, shelf, owned_client) for shelf in shelves)
             )
     else:
-        fetched = await asyncio.gather(
+        fetched = await gather_draining_on_cancel(
             *(_fetch_goodreads_shelf(read_rss_url, shelf, client) for shelf in shelves)
         )
     return dict(zip(shelves, fetched))
+
+
+def _shelf_row_identity_signature(item: dict) -> tuple[str, str, str, str, str]:
+    return (
+        str(item.get("title") or ""),
+        str(item.get("author") or ""),
+        str(item.get("additional_authors") or ""),
+        str(item.get("isbn") or ""),
+        str(item.get("openlibrary_work_id") or ""),
+    )
+
+
+def _shelf_row_has_self_match(item: dict) -> bool:
+    return bool(
+        canonical_part(item.get("title"))
+        and book_author_identity_keys(item.get("author"), item.get("additional_authors"))
+    )
 
 
 def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
@@ -3637,34 +4226,45 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
         return
     from .identity import AsymmetricIdentityLookup
 
-    remaining_lookup = AsymmetricIdentityLookup.from_rows(
+    current_shelf_rows = [
         dict(row)
         for row in con.execute(
             "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
             "FROM goodreads_shelf_items"
         ).fetchall()
-    )
+    ]
+    current_signatures = {
+        _shelf_row_identity_signature(row) for row in current_shelf_rows
+    }
+    candidate_previous = [
+        row
+        for row in previous_rows
+        if not (
+            _shelf_row_has_self_match(row)
+            and _shelf_row_identity_signature(row) in current_signatures
+        )
+    ]
+    if not candidate_previous:
+        return
+
+    remaining_lookup = AsymmetricIdentityLookup.from_rows(current_shelf_rows)
     removed_rows = [
-        row for row in previous_rows if not remaining_lookup.matches(row)
+        row for row in candidate_previous if not remaining_lookup.matches(row)
     ]
     if not removed_rows:
         return
-    raw_reads = [
-        dict(row)
-        for row in con.execute(
-            "SELECT id, title, author, additional_authors, isbn, openlibrary_work_id FROM reads"
-        ).fetchall()
-    ]
-    read_metadata_rows = [
-        dict(row)
-        for row in con.execute(
-            "SELECT read_id, verified_work_id, identity_provider, "
-            "identity_provider_id, identity_hash "
-            "FROM read_metadata WHERE verified_work_id != ''"
-        ).fetchall()
-    ]
+    raw_reads = con.execute(
+        "SELECT id, title, author, additional_authors, isbn, openlibrary_work_id FROM reads"
+    ).fetchall()
+    read_metadata_rows = con.execute(
+        "SELECT read_id, verified_work_id, identity_provider, "
+        "identity_provider_id, identity_hash "
+        "FROM read_metadata WHERE verified_work_id != ''"
+    ).fetchall()
     read_lookup = AsymmetricIdentityLookup.from_rows(
-        read_identity_rows_with_current_verified_work_ids(raw_reads, read_metadata_rows)
+        iter_read_identity_rows_with_current_verified_work_ids(
+            raw_reads, read_metadata_rows
+        )
     )
     # Intentional: books promoted from shelves into `reads` remain part
     # of the user's library and retain prior batches/runs so read-outcome
@@ -3736,21 +4336,28 @@ async def import_goodreads_shelves(
     client: httpx.AsyncClient | None = None,
 ) -> dict[str, int]:
     """Import Goodreads non-read shelves separately from completed ``reads``."""
-    fetched_shelves = await _fetch_goodreads_shelves(
-        read_rss_url,
-        shelves=shelves,
-        client=client,
-    )
-    return await run_in_import_worker(
-        _apply_goodreads_shelves, fetched_shelves, shelves=shelves
-    )
+    _check_fenced_restore_state(Path(profile_database_path()))
+    async with serialize_profile_import():
+        fetched_shelves = await _fetch_goodreads_shelves(
+            read_rss_url,
+            shelves=shelves,
+            client=client,
+        )
+        return await run_in_import_worker(
+            _apply_goodreads_shelves, fetched_shelves, shelves=shelves
+        )
 
 
 def _apply_goodreads_read_rss(content: bytes) -> int:
-    feed = feedparser.parse(content)
+    feed = _parse_goodreads_feed_yielding(content)
+    entries = list(feed.entries[:500])
+    del feed
     count = 0
     read_rows = []
-    for entry in feed.entries[:500]:
+    date_cache: dict[str, str | None] = {"": None}
+    for idx, entry in enumerate(entries, start=1):
+        if idx % _IMPORT_YIELD_INTERVAL == 0:
+            _import_worker_batch_yield()
         title = str(entry.get("title", "")).strip()[:500]
         author = str(
             entry.get("author_name") or entry.get("book_author_name") or "Unknown author"
@@ -3768,10 +4375,17 @@ def _apply_goodreads_read_rss(content: bytes) -> int:
             rating = None
         if rating is not None and (not math.isfinite(rating) or not 0 < rating <= 5):
             rating = None
-        read_at = _read_date_value(entry.get("user_read_at"))
+        raw_read_at = str(entry.get("user_read_at") or "").strip()
+        if raw_read_at in date_cache:
+            read_at = date_cache[raw_read_at]
+        else:
+            read_at = _read_date_value(raw_read_at)
+            if len(date_cache) < 512:
+                date_cache[raw_read_at] = read_at
         isbn = str(entry.get("isbn13") or entry.get("isbn") or "").strip('="')[:32] or None
         read_rows.append((title, author, rating, read_at, isbn))
         count += 1
+    entries.clear()
     from .learning import attribute_read_outcomes
 
     with transaction() as con, _cooperative_import_connection(con):
@@ -3802,14 +4416,17 @@ def _apply_goodreads_read_rss(content: bytes) -> int:
                     chunk,
                 )
                 _import_worker_batch_yield()
+            read_rows.clear()
         attribute_read_outcomes(con)
     return count
 
 
 async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None):
+    _check_fenced_restore_state(Path(profile_database_path()))
     url = validate_goodreads_rss_url(url)
-    content, _ = await fetch_bytes(url, allow_goodreads_http=True, client=client)
-    return await run_in_import_worker(_apply_goodreads_read_rss, content)
+    async with serialize_profile_import():
+        content, _ = await fetch_bytes(url, allow_goodreads_http=True, client=client)
+        return await run_in_import_worker(_apply_goodreads_read_rss, content)
 
 
 def _schema_type_matches(value, *wanted):

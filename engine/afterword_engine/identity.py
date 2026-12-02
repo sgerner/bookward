@@ -395,8 +395,10 @@ def _strip_colon_book_of_series(value: str) -> str:
     return base_raw
 
 
-@lru_cache(maxsize=32768)
-def _title_without_format_suffix_str(raw: str) -> str:
+_MAX_IDENTITY_CACHE_CHARS = 512
+
+
+def _title_without_format_suffix_uncached(raw: str) -> str:
     value = raw.strip() if raw.isascii() else unicodedata.normalize("NFKC", raw).strip()
     while value:
         updated = value
@@ -413,12 +415,18 @@ def _title_without_format_suffix_str(raw: str) -> str:
     return value
 
 
+@lru_cache(maxsize=32768)
+def _title_without_format_suffix_str(raw: str) -> str:
+    return _title_without_format_suffix_uncached(raw)
+
+
 def _title_without_format_suffix(title: object) -> str:
     if not title:
         return ""
-    return _title_without_format_suffix_str(
-        title if isinstance(title, str) else str(title)
-    )
+    raw = title if isinstance(title, str) else str(title)
+    if len(raw) <= _MAX_IDENTITY_CACHE_CHARS:
+        return _title_without_format_suffix_str(raw)
+    return _title_without_format_suffix_uncached(raw)
 
 
 def _title_for_catalog_query(title: object) -> str:
@@ -444,10 +452,16 @@ class SeriesTitleInfo:
 
 
 _EMPTY_SERIES_INFO = SeriesTitleInfo("", "", None, "", False)
+_EMPTY_SERIES_INFO_TUPLE: tuple[str, str, str | None, str, bool] = (
+    "",
+    "",
+    None,
+    "",
+    False,
+)
 
 
-@lru_cache(maxsize=32768)
-def _extract_series_info_str(raw: str) -> SeriesTitleInfo:
+def _extract_series_info_uncached(raw: str) -> SeriesTitleInfo:
     cleaned = raw.strip() if raw.isascii() else unicodedata.normalize("NFKC", raw).strip()
     while cleaned and cleaned.endswith(")"):
         next_cleaned = _UNABRIDGED.sub("", cleaned).strip()
@@ -521,12 +535,32 @@ def _extract_series_info_str(raw: str) -> SeriesTitleInfo:
     return SeriesTitleInfo(cleaned, "", None, "", False)
 
 
+@lru_cache(maxsize=32768)
+def _extract_series_info_str(raw: str) -> tuple[str, str, str | None, str, bool]:
+    info = _extract_series_info_uncached(raw)
+    if info is _EMPTY_SERIES_INFO:
+        return _EMPTY_SERIES_INFO_TUPLE
+    return (
+        info.base_title,
+        info.series_name,
+        info.volume,
+        info.volume_unit,
+        info.base_matches_series,
+    )
+
+
 def extract_series_info(title: object) -> SeriesTitleInfo:
     """Parse explicit series name and volume markers without guessing unnumbered order."""
 
     if not title:
         return _EMPTY_SERIES_INFO
-    return _extract_series_info_str(title if isinstance(title, str) else str(title))
+    raw = title if isinstance(title, str) else str(title)
+    if len(raw) <= _MAX_IDENTITY_CACHE_CHARS:
+        tup = _extract_series_info_str(raw)
+        if tup is _EMPTY_SERIES_INFO_TUPLE:
+            return _EMPTY_SERIES_INFO
+        return SeriesTitleInfo(*tup)
+    return _extract_series_info_uncached(raw)
 
 
 def format_series_name(raw_name: object) -> str:
@@ -592,8 +626,7 @@ def derive_series_label(title: object, raw_subjects: object = None) -> str | Non
     return None
 
 
-@lru_cache(maxsize=32768)
-def _canonical_part_str(raw: str) -> str:
+def _canonical_part_uncached(raw: str) -> str:
     if not raw:
         return ""
     if raw.isascii():
@@ -605,17 +638,24 @@ def _canonical_part_str(raw: str) -> str:
     return " ".join("".join(chars).split())
 
 
+@lru_cache(maxsize=32768)
+def _canonical_part_str(raw: str) -> str:
+    return _canonical_part_uncached(raw)
+
+
 def canonical_part(value: object) -> str:
     """Canonicalize text into stable lowercase alphanumeric word tokens."""
 
     if not value:
         return ""
-    return _canonical_part_str(value if isinstance(value, str) else str(value))
+    raw = value if isinstance(value, str) else str(value)
+    if len(raw) <= _MAX_IDENTITY_CACHE_CHARS:
+        return _canonical_part_str(raw)
+    return _canonical_part_uncached(raw)
 
 
-@lru_cache(maxsize=32768)
-def _book_catalog_title_identity_key_str(raw: str) -> str:
-    series_info = _extract_series_info_str(raw)
+def _book_catalog_title_identity_key_uncached(raw: str) -> str:
+    series_info = extract_series_info(raw)
     if (
         series_info.volume
         and series_info.volume != "1"
@@ -624,7 +664,12 @@ def _book_catalog_title_identity_key_str(raw: str) -> str:
         base_canon = canonical_part(_title_without_format_suffix(series_info.base_title))
         if base_canon:
             return canonical_part(f"{base_canon} volume {series_info.volume}")
-    return canonical_part(_title_without_format_suffix_str(raw))
+    return canonical_part(_title_without_format_suffix(raw))
+
+
+@lru_cache(maxsize=32768)
+def _book_catalog_title_identity_key_str(raw: str) -> str:
+    return _book_catalog_title_identity_key_uncached(raw)
 
 
 def book_catalog_title_identity_key(value: object) -> str:
@@ -639,14 +684,14 @@ def book_catalog_title_identity_key(value: object) -> str:
 
     if not value:
         return ""
-    return _book_catalog_title_identity_key_str(
-        value if isinstance(value, str) else str(value)
-    )
+    raw = value if isinstance(value, str) else str(value)
+    if len(raw) <= _MAX_IDENTITY_CACHE_CHARS:
+        return _book_catalog_title_identity_key_str(raw)
+    return _book_catalog_title_identity_key_uncached(raw)
 
 
-@lru_cache(maxsize=32768)
-def _canonical_author_str(raw: str) -> str:
-    tokens = _canonical_part_str(raw).split()
+def _canonical_author_uncached(raw: str) -> str:
+    tokens = canonical_part(raw).split()
     # Initials are equivalent with or without separators: R.F. Kuang and
     # R. F. Kuang both become "rf kuang".
     initials = []
@@ -657,15 +702,22 @@ def _canonical_author_str(raw: str) -> str:
     return " ".join(tokens)
 
 
+@lru_cache(maxsize=32768)
+def _canonical_author_str(raw: str) -> str:
+    return _canonical_author_uncached(raw)
+
+
 def _canonical_author(value: object) -> str:
     if not value:
         return ""
-    return _canonical_author_str(value if isinstance(value, str) else str(value))
+    raw = value if isinstance(value, str) else str(value)
+    if len(raw) <= _MAX_IDENTITY_CACHE_CHARS:
+        return _canonical_author_str(raw)
+    return _canonical_author_uncached(raw)
 
 
-@lru_cache(maxsize=32768)
-def _author_match_key_str(raw: str) -> str:
-    tokens = _canonical_author_str(raw).split()
+def _author_match_key_uncached(raw: str) -> str:
+    tokens = _canonical_author(raw).split()
     while len(tokens) >= 2 and tokens[-2:] == ["et", "al"]:
         tokens = tokens[:-2]
     while tokens and tokens[-1] in _AUTHOR_SUFFIXES:
@@ -673,12 +725,20 @@ def _author_match_key_str(raw: str) -> str:
     return " ".join(tokens)
 
 
+@lru_cache(maxsize=32768)
+def _author_match_key_str(raw: str) -> str:
+    return _author_match_key_uncached(raw)
+
+
 def _author_match_key(value: object) -> str:
     """Normalize harmless generational suffix differences in author names."""
 
     if not value:
         return ""
-    return _author_match_key_str(value if isinstance(value, str) else str(value))
+    raw = value if isinstance(value, str) else str(value)
+    if len(raw) <= _MAX_IDENTITY_CACHE_CHARS:
+        return _author_match_key_str(raw)
+    return _author_match_key_uncached(raw)
 
 
 def book_author_identity_key(value: object) -> str:
@@ -687,34 +747,38 @@ def book_author_identity_key(value: object) -> str:
     return _author_match_key(value)
 
 
-@lru_cache(maxsize=32768)
-def _author_identity_keys_single(raw: str) -> frozenset[str]:
+def _author_identity_keys_single_uncached(raw: str) -> tuple[str, ...]:
     text = raw.strip() if raw.isascii() else unicodedata.normalize("NFKC", raw).strip()
     if not text:
-        return frozenset()
+        return ()
     if "(" in text:
         text = _AUTHOR_ROLE_NOTE.sub("", text).strip()
         if not text:
-            return frozenset()
+            return ()
     segments = [part.strip() for part in _AUTHOR_SEPARATOR.split(text) if part.strip()]
     normalized_segments = [
         key
         for segment in segments
-        if (key := _author_match_key_str(segment)) and key not in _NON_AUTHOR_KEYS
+        if (key := _author_match_key(segment)) and key not in _NON_AUTHOR_KEYS
     ]
     if not normalized_segments:
-        return frozenset()
+        return ()
     if len(normalized_segments) == 1:
-        return frozenset((normalized_segments[0],))
+        return (normalized_segments[0],)
     full_contributors = [
         key for key in normalized_segments if len(key.split()) >= 2
     ]
     if full_contributors:
-        return frozenset(full_contributors)
-    fallback = _author_match_key_str(text)
+        return tuple(dict.fromkeys(full_contributors))
+    fallback = _author_match_key(text)
     if fallback and fallback not in _NON_AUTHOR_KEYS:
-        return frozenset((fallback,))
-    return frozenset()
+        return (fallback,)
+    return ()
+
+
+@lru_cache(maxsize=32768)
+def _author_identity_keys_single(raw: str) -> tuple[str, ...]:
+    return _author_identity_keys_single_uncached(raw)
 
 
 def book_author_identity_keys(*values: object) -> set[str]:
@@ -724,10 +788,11 @@ def book_author_identity_keys(*values: object) -> set[str]:
     for raw_value in values:
         if not raw_value:
             continue
+        raw = raw_value if isinstance(raw_value, str) else str(raw_value)
         keys.update(
-            _author_identity_keys_single(
-                raw_value if isinstance(raw_value, str) else str(raw_value)
-            )
+            _author_identity_keys_single(raw)
+            if len(raw) <= _MAX_IDENTITY_CACHE_CHARS
+            else _author_identity_keys_single_uncached(raw)
         )
     return keys
 
@@ -775,15 +840,11 @@ def _expand_title_aliases(keys: set[str]) -> set[str]:
     return expanded
 
 
-_EMPTY_SPLIT_TITLE_KEYS: tuple[frozenset[str], frozenset[str]] = (
-    frozenset(),
-    frozenset(),
-)
+_EMPTY_SPLIT_TITLE_KEYS: tuple[tuple[str, ...], tuple[str, ...]] = ((), ())
 
 
-@lru_cache(maxsize=32768)
-def _split_title_match_keys_cached(raw: str) -> tuple[frozenset[str], frozenset[str]]:
-    title = _title_without_format_suffix_str(raw)
+def _split_title_match_keys_str(raw: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    title = _title_without_format_suffix(raw)
     if not title:
         return _EMPTY_SPLIT_TITLE_KEYS
     exact_raw: set[str] = set()
@@ -795,7 +856,7 @@ def _split_title_match_keys_cached(raw: str) -> tuple[frozenset[str], frozenset[
         if current.endswith(")") and "(" in current:
             paren_match = _TRAILING_PAREN.match(current)
             if paren_match and _is_explicit_genre_or_edition_subtitle(paren_match.group(2)):
-                stripped = _title_without_format_suffix_str(paren_match.group(1))
+                stripped = _title_without_format_suffix(paren_match.group(1))
                 if stripped and stripped != current:
                     variants.append(stripped)
                     current = stripped
@@ -803,14 +864,14 @@ def _split_title_match_keys_cached(raw: str) -> tuple[frozenset[str], frozenset[
         if _has_title_separator_char(current):
             right_match = _RIGHT_TITLE_SEPARATOR.match(current)
             if right_match and _is_explicit_genre_or_edition_subtitle(right_match.group(2)):
-                stripped = _title_without_format_suffix_str(right_match.group(1))
+                stripped = _title_without_format_suffix(right_match.group(1))
                 if stripped and stripped != current:
                     variants.append(stripped)
                     current = stripped
                     continue
         break
 
-    series_info = _extract_series_info_str(raw)
+    series_info = extract_series_info(raw)
     if series_info.volume and series_info.base_matches_series:
         base_canon = canonical_part(_title_without_format_suffix(series_info.base_title))
         if base_canon:
@@ -819,19 +880,19 @@ def _split_title_match_keys_cached(raw: str) -> tuple[frozenset[str], frozenset[
                 exact_raw.add(base_canon)
 
     for variant in variants:
-        normalized = _canonical_part_str(variant)
+        normalized = canonical_part(variant)
         if normalized:
             exact_raw.add(normalized)
         if not _has_title_separator_char(variant):
             continue
-        variant_series = _extract_series_info_str(variant)
+        variant_series = extract_series_info(variant)
         parts = _TITLE_SEPARATOR.split(variant, maxsplit=1)
         if len(parts) == 2:
-            prefix = _canonical_part_str(_title_without_format_suffix_str(parts[0]))
+            prefix = canonical_part(_title_without_format_suffix(parts[0]))
             subtitle = parts[1].strip()
             if not prefix:
                 continue
-            prefix_series = _extract_series_info_str(parts[0])
+            prefix_series = extract_series_info(parts[0])
             has_unstripped_sequel_marker = bool(
                 variant_series.volume
                 and variant_series.volume != "1"
@@ -855,15 +916,25 @@ def _split_title_match_keys_cached(raw: str) -> tuple[frozenset[str], frozenset[
 
     exact_keys = _expand_title_aliases(exact_raw)
     prefix_keys = _expand_title_aliases(prefix_raw) - exact_keys
-    return frozenset(exact_keys), frozenset(prefix_keys)
+    return tuple(exact_keys), tuple(prefix_keys)
 
 
-def _split_title_match_fields(value: object) -> tuple[frozenset[str], frozenset[str]]:
+@lru_cache(maxsize=32768)
+def _split_title_match_keys_cached(
+    raw: str,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    return _split_title_match_keys_str(raw)
+
+
+def _split_title_match_fields(
+    value: object,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
     if not value:
         return _EMPTY_SPLIT_TITLE_KEYS
-    return _split_title_match_keys_cached(
-        value if isinstance(value, str) else str(value)
-    )
+    raw = value if isinstance(value, str) else str(value)
+    if len(raw) <= _MAX_IDENTITY_CACHE_CHARS:
+        return _split_title_match_keys_cached(raw)
+    return _split_title_match_keys_str(raw)
 
 
 def _split_title_match_keys(value: object) -> tuple[set[str], set[str]]:
@@ -1432,10 +1503,19 @@ class ReadIdentityIndex:
             unknown_author_exact_title_keys=frozenset(unknown_exact_titles),
         )
 
-    def matches(self, candidate) -> bool:
+    def matches(
+        self,
+        candidate,
+        *,
+        candidate_keys: tuple[set[tuple[str, ...]], set[tuple[str, ...]]] | None = None,
+    ) -> bool:
         """Return whether a provider result identifies a known read."""
 
-        cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(candidate)
+        cand_exact, cand_prefix = (
+            book_row_exact_and_prefix_match_keys(candidate)
+            if candidate_keys is None
+            else candidate_keys
+        )
         if (cand_exact & self.match_keys) or (cand_prefix & self.exact_match_keys):
             return True
         cand_exact_titles, cand_prefix_titles = _split_title_match_fields(
@@ -1443,13 +1523,15 @@ class ReadIdentityIndex:
         )
         if _is_unknown_author_row(candidate):
             return bool(
-                (cand_exact_titles & self.title_keys)
-                or (cand_prefix_titles & self.exact_title_keys)
+                not self.title_keys.isdisjoint(cand_exact_titles)
+                or not self.exact_title_keys.isdisjoint(cand_prefix_titles)
             )
         if book_row_author_identity_keys(candidate):
             return bool(
-                (cand_exact_titles & self.unknown_author_title_keys)
-                or (cand_prefix_titles & self.unknown_author_exact_title_keys)
+                not self.unknown_author_title_keys.isdisjoint(cand_exact_titles)
+                or not self.unknown_author_exact_title_keys.isdisjoint(
+                    cand_prefix_titles
+                )
             )
         return False
 
@@ -1484,8 +1566,12 @@ def book_identity_matches(
         return False
     left_exact, left_prefix = _split_title_match_fields(left_title)
     right_exact, right_prefix = _split_title_match_fields(right_title)
-    if left_exact & right_exact:
+    right_exact_set = set(right_exact)
+    if not right_exact_set.isdisjoint(left_exact):
         return True
     if left_authors == right_authors:
-        return bool((left_exact & right_prefix) or (left_prefix & right_exact))
+        return bool(
+            not set(right_prefix).isdisjoint(left_exact)
+            or not right_exact_set.isdisjoint(left_prefix)
+        )
     return False

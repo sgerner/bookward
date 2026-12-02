@@ -698,3 +698,514 @@ def test_resolve_session_coalesces_sliding_touches_and_preserves_immediate_revoc
         writer.execute("BEGIN IMMEDIATE")
         assert profiles.resolve_session(expiring_token) is None
 
+
+def test_csv_multipart_validation_openapi_and_blank_rows_parity(database):
+    csv_with_blank_rows = (
+        b"Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        b"\n"
+        b'"First Book","Author A",4,2025/05/01,read\n'
+        b"\n"
+        b'"Broken Book","Author B",9,2025/05/02,read\n'
+    )
+    with TestClient(app, headers=authenticated_headers()) as client:
+        schema = client.get("/openapi.json").json()
+        for route in ("/api/import/csv", "/api/import/goodreads/csv"):
+            req_body = schema["paths"][route]["post"]["requestBody"]
+            assert req_body["required"] is True
+            props = req_body["content"]["multipart/form-data"]["schema"]["properties"]
+            assert props["file"] == {"type": "string", "format": "binary"}
+
+        missing_json = client.post("/api/import/csv", json={"not": "multipart"})
+        assert missing_json.status_code == 422
+
+        missing_field = client.post(
+            "/api/import/goodreads/csv",
+            files={"other": ("wrong.csv", b"Title,Author\nA,B\n", "text/csv")},
+        )
+        assert missing_field.status_code == 422
+
+        bad_len = client.post(
+            "/api/import/csv",
+            content=b"--b\r\n\r\n",
+            headers={"content-type": "multipart/form-data; boundary=b", "content-length": "not-an-int"},
+        )
+        assert bad_len.status_code == 400
+
+        bad_row = client.post(
+            "/api/import/csv",
+            files={"file": ("blanks.csv", csv_with_blank_rows, "text/csv")},
+        )
+        assert bad_row.status_code == 400
+        assert "row 3" in bad_row.json()["detail"].lower()
+        assert "Broken Book" in bad_row.json()["detail"]
+        assert row("SELECT 1 FROM reads WHERE title='First Book'") is None
+
+
+def test_bounded_import_queue_rejects_excess_waiters_with_503_and_recovers(
+    identity_store, monkeypatch
+):
+    monkeypatch.setattr(ingestion, "IMPORT_WORKER_CONCURRENCY", 1)
+    monkeypatch.setattr(ingestion, "IMPORT_WORKER_MAX_QUEUE", 1)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+
+    accounts = [
+        profiles.create_account(f"queue-user-{idx}", f"queue-user-{idx}-password-long")
+        for idx in range(4)
+    ]
+    sessions = []
+    for acct in accounts:
+        with profile_scope(acct["profile_id"]):
+            initialize(seed_demo=False)
+        tok, _ = profiles.create_session(acct["id"])
+        sessions.append(tok)
+
+    rss_xml = _build_rss_feed("QueuedRSS", 5)
+    rss_url = "https://www.goodreads.com/review/list_rss/55555?shelf=read"
+    monkeypatch.setattr(
+        ingestion,
+        "_source_client",
+        lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200, content=rss_xml, headers={"content-type": "application/rss+xml"}
+                )
+            ),
+            timeout=settings.source_timeout_seconds,
+            follow_redirects=False,
+            trust_env=False,
+        ),
+    )
+
+    csv_payload = (
+        b"Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        b"Queue Book,Queue Author,5,2025/05/01,read\n"
+    )
+    orig_import_csv = main.import_csv
+    first_entered = Event()
+    release_first = Event()
+
+    def blocking_first_csv(payload: bytes):
+        if not first_entered.is_set():
+            first_entered.set()
+            assert release_first.wait(timeout=5)
+        return orig_import_csv(payload)
+
+    monkeypatch.setattr(main, "import_csv", blocking_first_csv)
+
+    async def exercise_queue_bounds():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # Slot 0: active worker on profile 0
+            active_task = asyncio.create_task(
+                client.post(
+                    "/api/import/csv",
+                    files={"file": ("p0.csv", csv_payload, "text/csv")},
+                    headers={"x-bookward-session": sessions[0]},
+                )
+            )
+            assert await asyncio.to_thread(first_entered.wait, 5)
+
+            # Queue slot 1 (capacity=1): profile 1 enters bounded waiter queue
+            queued_task = asyncio.create_task(
+                client.post(
+                    "/api/import/csv",
+                    files={"file": ("p1.csv", csv_payload, "text/csv")},
+                    headers={"x-bookward-session": sessions[1]},
+                )
+            )
+            await asyncio.sleep(0.05)
+
+            # Excess cross-profile CSV and RSS imports fail fast with HTTP 503
+            overflow_csv = await client.post(
+                "/api/import/goodreads/csv",
+                files={"file": ("p2.csv", csv_payload, "text/csv")},
+                headers={"x-bookward-session": sessions[2]},
+            )
+            assert overflow_csv.status_code == 503
+            assert overflow_csv.headers.get("retry-after") == "1"
+
+            overflow_rss = await client.post(
+                "/api/import/goodreads/rss",
+                json={"url": rss_url},
+                headers={"x-bookward-session": sessions[3]},
+            )
+            assert overflow_rss.status_code == 503
+            assert overflow_rss.headers.get("retry-after") == "1"
+
+            release_first.set()
+            res_active, res_queued = await asyncio.gather(active_task, queued_task)
+            assert res_active.status_code == 200
+            assert res_queued.status_code == 200
+
+            # Subsequent CSV and RSS imports succeed once queue drains
+            retry_csv = await client.post(
+                "/api/import/csv",
+                files={"file": ("p2_ok.csv", csv_payload, "text/csv")},
+                headers={"x-bookward-session": sessions[2]},
+            )
+            assert retry_csv.status_code == 200
+
+            retry_rss = await client.post(
+                "/api/import/goodreads/rss",
+                json={"url": rss_url},
+                headers={"x-bookward-session": sessions[3]},
+            )
+            assert retry_rss.status_code == 200
+
+    asyncio.run(exercise_queue_bounds())
+
+    # Verify HTTP 503 queue rejection never left a stale failed status before recovery
+    with profile_scope(accounts[3]["profile_id"]):
+        assert private_setting("goodreads_rss_last_status", "") == "succeeded"
+
+
+def test_cancelling_inflight_and_queued_csv_and_rss_imports_rolls_back_and_releases_locks(
+    identity_store, monkeypatch
+):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+
+    alice = profiles.create_account("cancel-alice", "cancel-alice-password-12345")
+    bob = profiles.create_account("cancel-bob", "cancel-bob-password-12345")
+    session_alice, _ = profiles.create_session(alice["id"])
+    session_bob, _ = profiles.create_session(bob["id"])
+    for acct in (alice, bob):
+        with profile_scope(acct["profile_id"]):
+            initialize(seed_demo=False)
+
+    orig_attr = learning.attribute_read_outcomes
+    tx_entered = Event()
+
+    def pause_inside_csv_tx(con):
+        if con.execute(
+            "SELECT COUNT(*) FROM reads WHERE title LIKE 'Cancelled CSV %'"
+        ).fetchone()[0] > 0:
+            tx_entered.set()
+            # Yield cooperatively until task cancellation aborts the worker
+            for _ in range(500):
+                ingestion._import_worker_batch_yield()
+                time.sleep(0.005)
+        return orig_attr(con)
+
+    monkeypatch.setattr(learning, "attribute_read_outcomes", pause_inside_csv_tx)
+
+    cancelled_csv = _build_goodreads_csv(50, "Cancelled CSV")
+    follow_csv = (
+        b"Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        b"Clean Followup Book,Followup Author,5,2025/08/01,read\n"
+    )
+    rss_entered = asyncio.Event()
+    rss_xml = _build_rss_feed("CancelRSS", 25)
+    rss_url = "https://www.goodreads.com/review/list_rss/88888?shelf=read"
+
+    async def slow_rss_handler(request: httpx.Request) -> httpx.Response:
+        if not rss_entered.is_set():
+            rss_entered.set()
+            await asyncio.sleep(5.0)
+        return httpx.Response(200, content=rss_xml, headers={"content-type": "application/rss+xml"})
+
+    monkeypatch.setattr(
+        ingestion,
+        "_source_client",
+        lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(slow_rss_handler),
+            timeout=settings.source_timeout_seconds,
+            follow_redirects=False,
+            trust_env=False,
+        ),
+    )
+
+    async def exercise_cancellation():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # 1. Start in-flight CSV import on Alice + same-profile waiter + cross-profile waiter on Bob
+            inflight_csv = asyncio.create_task(
+                client.post(
+                    "/api/import/csv",
+                    files={"file": ("cancel.csv", cancelled_csv, "text/csv")},
+                    headers={"x-bookward-session": session_alice},
+                )
+            )
+            assert await asyncio.to_thread(tx_entered.wait, 5)
+
+            same_profile_waiter = asyncio.create_task(
+                client.post(
+                    "/api/import/goodreads/csv",
+                    files={"file": ("same_waiter.csv", follow_csv, "text/csv")},
+                    headers={"x-bookward-session": session_alice},
+                )
+            )
+            bob_waiter = asyncio.create_task(
+                client.post(
+                    "/api/import/csv",
+                    files={"file": ("bob_waiter.csv", follow_csv, "text/csv")},
+                    headers={"x-bookward-session": session_bob},
+                )
+            )
+            await asyncio.sleep(0.03)
+
+            # Cancel same-profile waiter and in-flight worker; Bob's queued import must still complete!
+            same_profile_waiter.cancel()
+            inflight_csv.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await same_profile_waiter
+            with pytest.raises(asyncio.CancelledError):
+                await inflight_csv
+
+            bob_res = await asyncio.wait_for(bob_waiter, timeout=5)
+            assert bob_res.status_code == 200
+            assert bob_res.json()["imported"] == 1
+
+            # 2. Cancel an in-flight Goodreads RSS sync and verify clean drain & zero failed-status pollution
+            rss_task = asyncio.create_task(
+                client.post(
+                    "/api/import/goodreads/rss",
+                    json={"url": rss_url},
+                    headers={"x-bookward-session": session_alice},
+                )
+            )
+            await asyncio.wait_for(rss_entered.wait(), timeout=2)
+            rss_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await rss_task
+
+            # 3. Verify Alice's per-profile lock and worker slot are completely clean afterwards
+            alice_follow = await client.post(
+                "/api/import/csv",
+                files={"file": ("alice_ok.csv", follow_csv, "text/csv")},
+                headers={"x-bookward-session": session_alice},
+            )
+            assert alice_follow.status_code == 200
+            assert alice_follow.json()["imported"] == 1
+
+    asyncio.run(exercise_cancellation())
+
+    with profile_scope(alice["profile_id"]):
+        assert row("SELECT COUNT(*) AS c FROM reads WHERE title LIKE 'Cancelled CSV %'")["c"] == 0
+        assert row("SELECT COUNT(*) AS c FROM goodreads_shelf_items WHERE title LIKE 'Cancelled CSV %'")["c"] == 0
+        assert [r["title"] for r in rows("SELECT title FROM reads")] == ["Clean Followup Book"]
+        assert private_setting("goodreads_rss_last_status", "") == ""
+        assert database_lock()._connections == 0
+    with profile_scope(bob["profile_id"]):
+        assert [r["title"] for r in rows("SELECT title FROM reads")] == ["Clean Followup Book"]
+        assert database_lock()._connections == 0
+
+
+def test_csv_and_rss_imports_during_active_profile_restore_and_worker_loop_quiescence(
+    identity_store, monkeypatch
+):
+    from afterword_engine.jobs import enqueue_job, worker_loop
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+
+    alice = profiles.create_account("restore-alice", "restore-alice-password-12345")
+    bob = profiles.create_account("restore-bob", "restore-bob-password-12345")
+    session_alice, _ = profiles.create_session(alice["id"])
+    session_bob, _ = profiles.create_session(bob["id"])
+    token_alice = profiles.create_profile_api_token(alice["profile_id"], "Alice CLI")["token"]
+    assert profiles.authenticate_api_token(token_alice) is not None
+
+    rss_url = "https://www.goodreads.com/review/list_rss/66666?key=secret&shelf=read"
+    rss_xml = _build_rss_feed("RestoreRSS", 40)
+
+    for acct in (alice, bob):
+        with profile_scope(acct["profile_id"]):
+            initialize(seed_demo=False)
+
+    with profile_scope(alice["profile_id"]):
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) "
+                "VALUES('Alice Snapshot Book', 'Snapshot Author', 5, 'manual')"
+            )
+            main.upsert_setting("goodreads_rss_url", rss_url, connection=con)
+        alice_snapshot = backups.create_backup()
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) "
+                "VALUES('Post-Snapshot Transient Book', 'Transient Author', 3, 'manual')"
+            )
+
+    monkeypatch.setattr(
+        ingestion,
+        "_source_client",
+        lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200, content=rss_xml, headers={"content-type": "application/rss+xml"}
+                )
+            ),
+            timeout=settings.source_timeout_seconds,
+            follow_redirects=False,
+            trust_env=False,
+        ),
+    )
+
+    # Part 1: CSV and RSS imports arriving DURING an active restore on Alice fail fast with 409
+    # without blocking concurrent CSV and RSS imports on Bob, then succeed cleanly after restore.
+    orig_replace = backups._replace_live_database
+    restore_mid_swap = Event()
+    release_swap = Event()
+
+    def pausing_replace(*args, **kwargs):
+        restore_mid_swap.set()
+        assert release_swap.wait(timeout=5)
+        return orig_replace(*args, **kwargs)
+
+    monkeypatch.setattr(backups, "_replace_live_database", pausing_replace)
+
+    csv_payload = (
+        b"Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        b"Fresh Import Book,Fresh Author,5,2025/09/01,read\n"
+    )
+
+    async def exercise_during_active_restore():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            restore_task = asyncio.create_task(
+                client.post(
+                    f"/api/backups/{alice_snapshot['id']}/restore",
+                    json={},
+                    headers={"x-bookward-session": session_alice},
+                )
+            )
+            assert await asyncio.to_thread(restore_mid_swap.wait, 5)
+
+            # While Alice is mid-restore: Alice's CSV & RSS imports get HTTP 409,
+            # while Bob's CSV & RSS imports proceed concurrently with HTTP 200!
+            (
+                alice_csv_409,
+                alice_gr_csv_409,
+                alice_rss_409,
+                alice_v1_rss_409,
+                bob_csv_200,
+                bob_rss_200,
+            ) = await asyncio.gather(
+                client.post(
+                    "/api/import/csv",
+                    files={"file": ("a.csv", csv_payload, "text/csv")},
+                    headers={"x-bookward-session": session_alice},
+                ),
+                client.post(
+                    "/api/import/goodreads/csv",
+                    files={"file": ("a2.csv", csv_payload, "text/csv")},
+                    headers={"x-bookward-session": session_alice},
+                ),
+                client.post(
+                    "/api/import/goodreads/rss",
+                    json={"url": rss_url},
+                    headers={"x-bookward-session": session_alice},
+                ),
+                client.post(
+                    "/api/v1/import/goodreads/rss",
+                    json={"url": rss_url},
+                    headers={"Authorization": f"Bearer {token_alice}"},
+                ),
+                client.post(
+                    "/api/import/csv",
+                    files={"file": ("b.csv", csv_payload, "text/csv")},
+                    headers={"x-bookward-session": session_bob},
+                ),
+                client.post(
+                    "/api/import/goodreads/rss",
+                    json={"url": rss_url},
+                    headers={"x-bookward-session": session_bob},
+                ),
+            )
+            assert alice_csv_409.status_code == 409
+            assert alice_gr_csv_409.status_code == 409
+            assert alice_rss_409.status_code == 409
+            assert alice_v1_rss_409.status_code == 409
+            assert bob_csv_200.status_code == 200
+            assert bob_rss_200.status_code == 200
+
+            release_swap.set()
+            restore_res = await asyncio.wait_for(restore_task, timeout=5)
+            assert restore_res.status_code == 200
+
+            # Verify Alice's restored DB was untouched by all rejected imports
+            with profile_scope(alice["profile_id"]):
+                assert [r["title"] for r in rows("SELECT title FROM reads")] == [
+                    "Alice Snapshot Book"
+                ]
+                assert private_setting("goodreads_rss_last_status", "") == ""
+
+            # Post-restore CSV and RSS imports on Alice succeed cleanly
+            post_csv = await client.post(
+                "/api/import/csv",
+                files={"file": ("after.csv", csv_payload, "text/csv")},
+                headers={"x-bookward-session": session_alice},
+            )
+            assert post_csv.status_code == 200
+            assert post_csv.json()["imported"] == 1
+
+            post_rss = await client.post(
+                "/api/import/goodreads/rss",
+                json={"url": rss_url},
+                headers={"x-bookward-session": session_alice},
+            )
+            assert post_rss.status_code == 200
+            assert post_rss.json()["imported"] == 40
+
+    asyncio.run(exercise_during_active_restore())
+    monkeypatch.setattr(backups, "_replace_live_database", orig_replace)
+
+    # Part 2: Scheduled worker_loop handle_job("goodreads_rss") cancelled mid-transaction by restore_backup
+    orig_apply_read_rss = ingestion._apply_goodreads_read_rss
+    worker_in_rss_tx = Event()
+
+    def pause_in_scheduled_rss(content: bytes) -> int:
+        with transaction() as con, ingestion._cooperative_import_connection(con):
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) "
+                "VALUES('Inflight Scheduled RSS Book', 'RSS Author', 4, 'goodreads_rss')"
+            )
+            worker_in_rss_tx.set()
+            for _ in range(500):
+                ingestion._import_worker_batch_yield()
+                time.sleep(0.005)
+        return orig_apply_read_rss(content)
+
+    monkeypatch.setattr(ingestion, "_apply_goodreads_read_rss", pause_in_scheduled_rss)
+
+    with profile_scope(alice["profile_id"]):
+        queued_job_id = enqueue_job("goodreads_rss", dedupe=True)
+
+    async def exercise_worker_quiesce_restore():
+        stop = asyncio.Event()
+        worker_task = asyncio.create_task(worker_loop(handle_job, stop))
+        try:
+            assert await asyncio.to_thread(worker_in_rss_tx.wait, 5)
+            # Trigger restore while worker_loop is inside scheduled goodreads_rss SQLite write
+            with profile_scope(alice["profile_id"]):
+                restored = await asyncio.to_thread(
+                    backups.restore_backup, alice_snapshot["id"]
+                )
+            assert restored["restored_backup"] == alice_snapshot["id"]
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker_task, timeout=5)
+
+    asyncio.run(exercise_worker_quiesce_restore())
+
+    with profile_scope(alice["profile_id"]):
+        assert [r["title"] for r in rows("SELECT title FROM reads")] == ["Alice Snapshot Book"]
+        assert row("SELECT 1 FROM reads WHERE title='Inflight Scheduled RSS Book'") is None
+        assert private_setting("goodreads_rss_last_status", "") == ""
+        assert database_lock()._connections == 0
+        # Ensure restore did not mark any job failed
+        assert rows("SELECT id FROM jobs WHERE status='failed'") == []
+        _ = queued_job_id
+
+
