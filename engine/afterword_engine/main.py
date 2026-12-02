@@ -105,6 +105,7 @@ from .opml import (
     OPMLTooLargeError,
     export_sources_opml,
     import_opml_sources,
+    shutdown_opml_resolver,
 )
 from .jobs import enqueue_job, worker_loop
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, _vector_dimensions
@@ -1527,7 +1528,10 @@ async def lifespan(app):
                 # from serving. Its worker retries initialization with backoff.
                 LOGGER.exception("Could not initialize profile %s during startup", profile_id)
     if not settings.enable_background_loops:
-        yield
+        try:
+            yield
+        finally:
+            shutdown_opml_resolver()
         return
     stop = asyncio.Event()
     worker = asyncio.create_task(worker_loop(handle_job, stop))
@@ -1563,6 +1567,7 @@ async def lifespan(app):
     try:
         yield
     finally:
+        shutdown_opml_resolver()
         stop.set()
         try:
             done, pending = await asyncio.wait(

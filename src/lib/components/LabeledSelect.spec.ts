@@ -62,6 +62,18 @@ function collectLabeledSelects(node: unknown): SelectComponentNode[] {
 	return found;
 }
 
+function extractTemplateMarkup(svelteSource: string): string {
+	const ast = parse(svelteSource, { modern: true });
+	const blocks = [ast.module, ast.instance, ast.css]
+		.filter((block): block is NonNullable<typeof block> => Boolean(block))
+		.sort((a, b) => b.start - a.start);
+	let markup = svelteSource;
+	for (const block of blocks) {
+		markup = `${markup.slice(0, block.start)}${markup.slice(block.end)}`;
+	}
+	return markup.trim();
+}
+
 describe('LabeledSelect component and +page.svelte AST contract', () => {
 	it('pairs a native <label for> containing the visible label and optional sr-only suffix without aria-label overrides', () => {
 		const { body } = render(LabeledSelect, {
@@ -101,10 +113,17 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 	});
 
 	it('wires all five filter and sort selects in +page.svelte via srLabel and bind:value without aria-label overrides', () => {
-		const pageSource = readFileSync(
+		const pageOnlySource = readFileSync(
 			fileURLToPath(new URL('../../routes/+page.svelte', import.meta.url)),
 			'utf8',
 		);
+		const historyPanelMarkup = extractTemplateMarkup(
+			readFileSync(
+				fileURLToPath(new URL('./reader/ReadingHistoryPanel.svelte', import.meta.url)),
+				'utf8',
+			),
+		);
+		const pageSource = `${pageOnlySource}\n${historyPanelMarkup}`;
 		const selects = collectLabeledSelects(parse(pageSource, { modern: true }).fragment);
 		expect(selects).toHaveLength(5);
 
@@ -670,10 +689,14 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 
 		// 4. Settings -> Weekly Digest: SwitchControl label/description AXTree & live click toggle
 		await session.evaluate(`
-			(() => {
+			(async () => {
 				const navButtons = Array.from(document.querySelectorAll('header nav button'));
 				const settingsBtn = navButtons.find((b) => b.textContent?.includes('Settings'));
 				settingsBtn.click();
+				window.__flush();
+				for (let i = 0; i < 20 && !document.getElementById('digest-enabled'); i++) {
+					await new Promise((r) => setTimeout(r, 15));
+				}
 				window.__flush();
 			})()
 		`);
