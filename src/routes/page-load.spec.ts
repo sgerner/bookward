@@ -182,6 +182,40 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
     expect(body).toContain('action="?/source"');
     expect(body).toContain('action="?/configureSourceSchedule"');
     expect(body).toContain('name="__profile_id" value="profile-ssr-42"');
+
+    const { body: zeroMatchBody } = render(Page, {
+      props: {
+        data: resolved as never,
+        form: {
+          error: true,
+          message: "0 of 6 books in this feed matched these filters.",
+          editSource: {
+            id: 7,
+            label: "Speculative Review Edited",
+            url: "https://example.org/new-feed.xml",
+          },
+          editZeroMatchConfirm: {
+            id: 7,
+            rawCount: 6,
+          },
+          sourceZeroMatchConfirm: {
+            label: "Cyberpunk Feed",
+            url: "https://cyberpunk.example/rss.xml",
+            lifecycle: "one_time",
+            includeGenres: "cyberpunk",
+            excludeGenres: "romance",
+            rawCount: 8,
+          },
+        } as never,
+      },
+    });
+    expect(zeroMatchBody).toContain("Confirm &amp; save zero-match source");
+    expect(zeroMatchBody).toContain("0 of 6 books in this feed matched the active genre filters.");
+    expect(zeroMatchBody).toContain("Confirm &amp; add zero-match source");
+    expect(zeroMatchBody).toContain('value="Cyberpunk Feed"');
+    expect(zeroMatchBody).toContain('value="https://cyberpunk.example/rss.xml"');
+    expect(zeroMatchBody).toContain('value="cyberpunk"');
+    expect(zeroMatchBody).toContain('value="romance"');
   });
 
   it("preloads SettingsView on ?view=settings and SSR-renders full Settings cards with __profile_id", async () => {

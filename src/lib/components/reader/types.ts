@@ -76,6 +76,18 @@ export type FormState =
         includeGenres: string;
         excludeGenres: string;
       };
+      sourceZeroMatchConfirm?: {
+        label: string;
+        url: string;
+        lifecycle: "permanent" | "one_time";
+        includeGenres: string;
+        excludeGenres: string;
+        rawCount: number;
+      };
+      editZeroMatchConfirm?: {
+        id: number;
+        rawCount: number;
+      };
       opmlImport?: {
         imported: number;
         duplicates: number;
