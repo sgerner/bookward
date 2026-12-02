@@ -1977,6 +1977,13 @@ MIGRATIONS = [
         END;
         """,
     ),
+    (
+        37,
+        """
+        -- DYNAMIC_MIGRATE_LLM_RERANK_SETTINGS
+        SELECT 1;
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -3332,6 +3339,28 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
     return deleted or len(orphan_demo_events)
 
 
+def _migrate_llm_rerank_settings_migration(con: sqlite3.Connection) -> None:
+    """Backfill and normalize legacy LLM reranker settings without rebinding secret keys."""
+
+    from .llm_reranker import migrate_llm_rerank_settings_rows
+
+    raw_rows = {
+        str(item[0]): str(item[1] or "")
+        for item in con.execute(
+            "SELECT key, value FROM settings WHERE key LIKE 'llm_rerank_%'"
+        ).fetchall()
+    }
+    updates = migrate_llm_rerank_settings_rows(raw_rows)
+    for key, value in updates.items():
+        con.execute(
+            "INSERT INTO settings(key, value, secret, updated_at) "
+            "VALUES(?, ?, 0, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(key) DO UPDATE SET "
+            "value=excluded.value, secret=0, updated_at=CURRENT_TIMESTAMP",
+            (key, value),
+        )
+
+
 def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
     """Execute complete SQL statements on the caller's active transaction."""
 
@@ -3340,6 +3369,9 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
         return
     if "-- DYNAMIC_REPAIR_ZERO_READ_RATINGS" in script:
         _repair_zero_read_ratings_migration(con)
+        return
+    if "-- DYNAMIC_MIGRATE_LLM_RERANK_SETTINGS" in script:
+        _migrate_llm_rerank_settings_migration(con)
         return
     start = 0
     for index, character in enumerate(script):

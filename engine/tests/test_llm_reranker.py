@@ -26,6 +26,34 @@ def test_build_rerank_prompt_grounds_only_input_candidates() -> None:
     assert "Dune" in messages[1]["content"]
 
 
+def test_prompt_stops_matching_history_after_both_rating_buckets_fill(monkeypatch):
+    from afterword_engine import llm_reranker
+
+    original = llm_reranker._work_match_keys
+
+    def match_keys(item, **kwargs):
+        assert item.get("id") != 3
+        return original(item, **kwargs)
+
+    monkeypatch.setattr(llm_reranker, "_work_match_keys", match_keys)
+    messages = build_rerank_prompt(
+        [
+            {"id": 1, "title": "Liked", "author": "Author", "rating": 5, "read_at": "2024-03-01"},
+            {"id": 2, "title": "Disliked", "author": "Author", "rating": 1, "read_at": "2024-02-01"},
+            {"id": 3, "title": "Older", "author": "Author", "rating": 4, "read_at": "2024-01-01"},
+        ],
+        [],
+        interaction_events=[
+            {"candidate_id": 10, "title": "Saved", "author": "Another", "event_type": "save"}
+        ],
+        max_history_items=1,
+    )
+    payload = json.loads(messages[1]["content"])
+    assert [item["title"] for item in payload["rated_reads_liked"]] == ["Liked"]
+    assert [item["title"] for item in payload["rated_reads_disliked"]] == ["Disliked"]
+    assert [item["title"] for item in payload["recent_discovery_saved_books"]] == ["Saved"]
+
+
 def test_build_rerank_prompt_zero_data_leakage() -> None:
     reads = [{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}]
     candidates = [
@@ -3444,3 +3472,684 @@ def test_canonical_custom_endpoint_and_hmac_key_fingerprint_invalidates_cache_an
         assert d_keyless["cached"] is False
         assert len(vllm_route.calls) == 3
 
+
+def test_provider_adapters_encapsulate_endpoints_payloads_and_models_parsing() -> None:
+    import pytest
+    from afterword_engine.llm_reranker import (
+        CloudRerankerAdapter,
+        LLM_RERANK_ADAPTERS,
+        LLMRerankerProviderAdapter,
+        OllamaRerankerAdapter,
+        OpenAICompatibleRerankerAdapter,
+        get_llm_reranker_adapter,
+    )
+
+    assert set(LLM_RERANK_ADAPTERS) == {"cloud", "ollama", "openai-compatible"}
+    cloud = get_llm_reranker_adapter("cloud")
+    ollama = get_llm_reranker_adapter("ollama")
+    openai_compat = get_llm_reranker_adapter("openai-compatible")
+
+    assert isinstance(cloud, CloudRerankerAdapter)
+    assert isinstance(ollama, OllamaRerankerAdapter)
+    assert isinstance(openai_compat, OpenAICompatibleRerankerAdapter)
+    assert all(
+        isinstance(adapter, LLMRerankerProviderAdapter)
+        for adapter in (cloud, ollama, openai_compat)
+    )
+
+    # Policy trait separation across modes
+    assert cloud.requires_api_key is True
+    assert cloud.allows_allowlisted_hosts is False
+    assert cloud.uses_models_dev_catalog is True
+    assert cloud.supports_local_model_discovery is False
+
+    assert ollama.requires_api_key is False
+    assert ollama.allows_allowlisted_hosts is True
+    assert ollama.allows_query_and_fragment is False
+    assert ollama.uses_models_dev_catalog is False
+    assert ollama.supports_local_model_discovery is True
+    assert ollama.canonical_endpoint == "base"
+
+    assert openai_compat.requires_api_key is False
+    assert openai_compat.allows_allowlisted_hosts is True
+    assert openai_compat.allows_query_and_fragment is True
+    assert openai_compat.uses_models_dev_catalog is False
+    assert openai_compat.supports_local_model_discovery is True
+    assert openai_compat.canonical_endpoint == "chat"
+
+    # Default URL & provider resolution
+    assert ollama.resolve_default_url("") == "http://ollama:11434"
+    assert (
+        ollama.resolve_default_url(
+            "https://api.openai.com/v1/chat/completions",
+            allow_cloud_default_replacement=True,
+        )
+        == "http://ollama:11434"
+    )
+    assert cloud.resolve_provider_id("ollama") == ""
+    assert cloud.resolve_provider_id("openai") == "openai"
+    assert ollama.resolve_provider_id("") == "ollama"
+    assert openai_compat.resolve_provider_id("") == "openai-compatible"
+    assert openai_compat.resolve_provider_id("vllm") == "vllm"
+
+    # Endpoint path resolution
+    assert ollama.resolve_endpoint_path(
+        scheme="http",
+        authority="ollama:11434",
+        raw_path="/proxy/v1",
+        raw_query="",
+        endpoint="chat",
+    ) == ("/proxy/api/chat", "")
+    assert ollama.resolve_endpoint_path(
+        scheme="http",
+        authority="ollama:11434",
+        raw_path="/proxy/api/chat",
+        raw_query="",
+        endpoint="models",
+    ) == ("/proxy/api/tags", "")
+    assert openai_compat.resolve_endpoint_path(
+        scheme="https",
+        authority="my.openai.azure.com",
+        raw_path="/openai/deployments/gpt4/chat/completions",
+        raw_query="api-version=2024-10-21",
+        endpoint="chat",
+    ) == ("/openai/deployments/gpt4/chat/completions", "?api-version=2024-10-21")
+    assert openai_compat.resolve_endpoint_path(
+        scheme="http",
+        authority="vllm:8000",
+        raw_path="/v1/chat/completions",
+        raw_query="api-version=2024-10-21",
+        endpoint="models",
+    ) == ("/v1/models", "")
+
+    # Chat request payloads & completion extraction
+    msgs = [{"role": "user", "content": "hi"}]
+    oa_strict, oa_plain = openai_compat.build_chat_request_bodies(
+        model="m1", messages=msgs
+    )
+    assert oa_strict["response_format"] == {"type": "json_object"}
+    assert "response_format" not in oa_plain
+    assert (
+        openai_compat.extract_completion_text(
+            {"choices": [{"message": {"content": [{"text": '{"adjustments":'} , {"text": " []}"}]}}]}
+        )
+        == '{"adjustments": []}'
+    )
+
+    ol_strict, ol_plain = ollama.build_chat_request_bodies(
+        model="qwen2.5:7b", messages=msgs
+    )
+    assert ol_strict["format"] == "json"
+    assert ol_strict["stream"] is False
+    assert "format" not in ol_plain
+    assert (
+        ollama.extract_completion_text({"message": {"content": '{"adjustments": []}'}})
+        == '{"adjustments": []}'
+    )
+    assert (
+        ollama.extract_completion_text({"response": '{"adjustments": []}'})
+        == '{"adjustments": []}'
+    )
+
+    # Model list parsing
+    assert ollama.parse_models_payload(
+        {"models": [{"name": "qwen2.5:7b"}, {"model": "llama3.2:3b"}]}
+    ) == [
+        {"id": "llama3.2:3b", "name": "llama3.2:3b"},
+        {"id": "qwen2.5:7b", "name": "qwen2.5:7b"},
+    ]
+    assert openai_compat.parse_models_payload(
+        {"data": [{"id": "b-model"}, {"id": "a-model", "name": "Alpha"}]}
+    ) == [
+        {"id": "a-model", "name": "Alpha"},
+        {"id": "b-model", "name": "b-model"},
+    ]
+    with pytest.raises(ValueError, match="Local model discovery"):
+        cloud.parse_models_payload({"data": [{"id": "gpt-4o-mini"}]})
+
+
+def test_single_credential_and_outbound_target_policy_blank_url_and_relative_redirects(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import socket
+    import httpx
+    import respx
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize, transaction
+    from afterword_engine.secrets import seal
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "single_policy.db"))
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "ollama,vllm")
+    monkeypatch.setattr(
+        settings, "llm_rerank_api_url", "https://api.openai.com/v1/chat/completions"
+    )
+    monkeypatch.setattr(settings, "llm_rerank_api_key", "")
+    initialize()
+    profiles.initialize_auth()
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))
+        ],
+    )
+
+    with TestClient(main_module.app, headers=authenticated_headers()) as client:
+        # Seed a legacy unbound profile key with a blank stored URL
+        with transaction() as con:
+            for key, value, secret in (
+                ("llm_rerank_enabled", "0", 0),
+                ("llm_rerank_mode", "cloud", 0),
+                ("llm_rerank_api_url", "", 0),
+                ("llm_rerank_api_key", seal("sk-unbound-legacy-key"), 1),
+            ):
+                con.execute(
+                    "INSERT INTO settings(key,value,secret) VALUES(?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret",
+                    (key, value, secret),
+                )
+
+        # Neither /api/llm/test nor /api/settings/llm-rerank/test allows reusing an unbound key
+        for test_route in ("/api/llm/test", "/api/settings/llm-rerank/test"):
+            unbound_test = client.post(
+                test_route,
+                json={
+                    "mode": "cloud",
+                    "api_url": "https://api.openai.com/v1/chat/completions",
+                    "model": "gpt-4o-mini",
+                    "use_saved_key": True,
+                },
+            )
+            assert unbound_test.status_code == 400
+
+        # Enabling or binding a URL without supplying a fresh key rejects rebinding the unbound key
+        unbound_enable = client.put(
+            "/api/settings/llm-rerank",
+            json={
+                "enabled": True,
+                "mode": "cloud",
+                "api_url": "https://api.openai.com/v1/chat/completions",
+                "model": "gpt-4o-mini",
+                "api_key": "",
+            },
+        )
+        assert unbound_enable.status_code == 400
+
+        # Saving disabled with a blank URL drops the unbound stored key cleanly
+        cleaned_save = client.put(
+            "/api/settings/llm-rerank",
+            json={
+                "enabled": False,
+                "mode": "cloud",
+                "api_url": "",
+                "model": "gpt-4o-mini",
+                "api_key": "",
+            },
+        )
+        assert cleaned_save.status_code == 200
+        assert cleaned_save.json()["llm_rerank"]["api_key_set"] is False
+
+        # Azure-style query parameter binding: saved key reuses on exact query, rejects on altered query
+        with respx.mock(assert_all_called=False) as mock_http:
+            azure_route = mock_http.post(
+                "https://93.184.216.34/openai/deployments/gpt4/chat/completions?api-version=2024-10-21"
+            ).mock(
+                return_value=httpx.Response(
+                    200,
+                    json={"choices": [{"message": {"content": '{"adjustments": []}'}}]},
+                )
+            )
+            azure_url = (
+                "https://my.openai.azure.com/openai/deployments/gpt4/chat/completions"
+                "?api-version=2024-10-21"
+            )
+            saved_azure = client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "mode": "openai-compatible",
+                    "api_url": azure_url,
+                    "model": "gpt-4o",
+                    "api_key": "sk-azure-secret",
+                },
+            )
+            assert saved_azure.status_code == 200
+            assert azure_route.called
+
+            # Alias /api/settings/llm-rerank/test reuses saved key when canonical query matches
+            alias_ok = client.post(
+                "/api/settings/llm-rerank/test",
+                json={
+                    "mode": "openai-compatible",
+                    "api_url": azure_url,
+                    "model": "gpt-4o",
+                    "use_saved_key": True,
+                },
+            )
+            assert alias_ok.status_code == 200
+            assert alias_ok.json()["ok"] is True
+
+            # Changing the query string rejects saved-key reuse
+            altered_query = client.post(
+                "/api/settings/llm-rerank/test",
+                json={
+                    "mode": "openai-compatible",
+                    "api_url": (
+                        "https://my.openai.azure.com/openai/deployments/gpt4/chat/completions"
+                        "?api-version=2023-05-15"
+                    ),
+                    "model": "gpt-4o",
+                    "use_saved_key": True,
+                },
+            )
+            assert altered_query.status_code == 400
+
+    # Multi-hop relative Location redirects resolve against each hop's logical URL while pinning IPs
+    hop_ips = ["93.184.216.34", "93.184.216.35", "93.184.216.36"]
+    seen_pinned_urls: list[str] = []
+    hop_responses = [
+        (307, {"location": "/gateway/v1/step"}, b""),
+        (307, {"location": "final/chat/completions"}, b""),
+        (
+            200,
+            {"content-type": "application/json"},
+            b'{"choices": [{"message": {"content": "{\\"adjustments\\": []}"}}]}',
+        ),
+    ]
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                (hop_ips.pop(0), port or 443),
+            )
+        ],
+    )
+
+    class RelativeHopClient:
+        def __init__(self, *args, **kwargs):
+            assert kwargs.get("follow_redirects") is False
+            assert kwargs.get("trust_env") is False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            seen_pinned_urls.append(request["url"])
+            status_code, headers_map, payload = hop_responses.pop(0)
+
+            class HopResp:
+                def __init__(self):
+                    self.status_code = status_code
+                    self.headers = httpx.Headers(headers_map)
+
+                def iter_bytes(self):
+                    if payload:
+                        yield payload
+
+                def raise_for_status(self):
+                    return None
+
+                def close(self):
+                    return None
+
+            return HopResp()
+
+    data = reranker_module._send_pinned_llm_request(
+        RelativeHopClient(follow_redirects=False, trust_env=False),
+        "POST",
+        "https://llm.example/v1/chat/completions",
+        mode="openai-compatible",
+        endpoint="chat",
+        headers={"Authorization": "Bearer sk-hop"},
+        json_body={"model": "m1", "messages": []},
+        size_error="too large",
+    )
+    assert data == {"choices": [{"message": {"content": '{"adjustments": []}'}}]}
+    assert seen_pinned_urls == [
+        "https://93.184.216.34/v1/chat/completions",
+        "https://93.184.216.35/gateway/v1/step",
+        "https://93.184.216.36/gateway/v1/final/chat/completions",
+    ]
+
+
+def test_migration_37_upgrades_legacy_llm_rerank_profiles_idempotently(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sqlite3
+    from afterword_engine.config import settings
+    from afterword_engine.database import MIGRATIONS, initialize
+    from afterword_engine.secrets import seal, unseal
+
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    def _seed_pre37_db(db_path: Path, rows_to_insert: list[tuple[str, str, int]]) -> None:
+        monkeypatch.setattr(settings, "db", str(db_path))
+        initialize(seed_demo=False)
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute("DELETE FROM schema_migrations WHERE version >= 37")
+            con.execute("DELETE FROM settings WHERE key LIKE 'llm_rerank_%'")
+            for key, value, secret in rows_to_insert:
+                con.execute(
+                    "INSERT INTO settings(key, value, secret) VALUES(?, ?, ?)",
+                    (key, value, secret),
+                )
+            con.commit()
+        finally:
+            con.close()
+
+    def _read_db_settings(db_path: Path) -> tuple[dict[str, tuple[str, int]], list[int]]:
+        con = sqlite3.connect(db_path)
+        try:
+            rows_map = {
+                str(k): (str(v), int(s))
+                for k, v, s in con.execute(
+                    "SELECT key, value, secret FROM settings WHERE key LIKE 'llm_rerank_%'"
+                ).fetchall()
+            }
+            versions = [
+                int(r[0])
+                for r in con.execute(
+                    "SELECT version FROM schema_migrations ORDER BY version"
+                ).fetchall()
+            ]
+            return rows_map, versions
+        finally:
+            con.close()
+
+    assert any(v == 37 for v, _ in MIGRATIONS)
+
+    # Case A: Legacy cloud profile with sealed key -> mode='cloud', ciphertext untouched
+    db_a = tmp_path / "mig_cloud.db"
+    monkeypatch.setattr(settings, "db", str(db_a))
+    initialize(seed_demo=False)
+    sealed_cloud = seal("sk-legacy-cloud")
+    _seed_pre37_db(
+        db_a,
+        [
+            ("llm_rerank_enabled", "1", 0),
+            ("llm_rerank_provider", "openai", 0),
+            ("llm_rerank_api_url", "https://api.openai.com/v1/chat/completions", 0),
+            ("llm_rerank_model", "gpt-4o-mini", 0),
+            ("llm_rerank_api_key", sealed_cloud, 1),
+        ],
+    )
+    initialize(seed_demo=False)
+    rows_a1, versions_a = _read_db_settings(db_a)
+    initialize(seed_demo=False)
+    rows_a2, _ = _read_db_settings(db_a)
+    assert 37 in versions_a
+    assert rows_a1 == rows_a2
+    assert rows_a1["llm_rerank_mode"] == ("cloud", 0)
+    assert rows_a1["llm_rerank_api_key"] == (sealed_cloud, 1)
+    assert unseal(rows_a1["llm_rerank_api_key"][0]) == "sk-legacy-cloud"
+
+    # Case B: Legacy native Ollama profile with blank URL and no key -> mode='ollama', default URL populated
+    db_b = tmp_path / "mig_ollama.db"
+    _seed_pre37_db(
+        db_b,
+        [
+            ("llm_rerank_enabled", "1", 0),
+            ("llm_rerank_provider", "ollama", 0),
+            ("llm_rerank_api_url", "", 0),
+            ("llm_rerank_model", "qwen2.5:7b", 0),
+        ],
+    )
+    initialize(seed_demo=False)
+    rows_b, _ = _read_db_settings(db_b)
+    assert rows_b["llm_rerank_mode"] == ("ollama", 0)
+    assert rows_b["llm_rerank_api_url"] == ("http://ollama:11434", 0)
+
+    # Case C: Legacy cleartext HTTP local OpenAI-compatible server -> mode='openai-compatible'
+    db_c = tmp_path / "mig_vllm.db"
+    _seed_pre37_db(
+        db_c,
+        [
+            ("llm_rerank_enabled", "1", 0),
+            ("llm_rerank_provider", "vllm", 0),
+            ("llm_rerank_api_url", "http://vllm:8000/v1", 0),
+            ("llm_rerank_model", "Qwen/Qwen2.5-7B-Instruct", 0),
+        ],
+    )
+    initialize(seed_demo=False)
+    rows_c, _ = _read_db_settings(db_c)
+    assert rows_c["llm_rerank_mode"] == ("openai-compatible", 0)
+    assert rows_c["llm_rerank_provider"] == ("vllm", 0)
+
+    # Case D: Case/whitespace mode normalization
+    db_d = tmp_path / "mig_case.db"
+    _seed_pre37_db(
+        db_d,
+        [
+            ("llm_rerank_mode", "  OLLAMA  ", 0),
+            ("llm_rerank_provider", "", 0),
+            ("llm_rerank_api_url", "http://ollama:11434", 0),
+        ],
+    )
+    initialize(seed_demo=False)
+    rows_d, _ = _read_db_settings(db_d)
+    assert rows_d["llm_rerank_mode"] == ("ollama", 0)
+    assert rows_d["llm_rerank_provider"] == ("ollama", 0)
+
+    # Case E: Blank URL + sealed key -> never binds stored key to a newly populated default URL
+    db_e = tmp_path / "mig_blank_url_key.db"
+    monkeypatch.setattr(settings, "db", str(db_e))
+    initialize(seed_demo=False)
+    sealed_local = seal("sk-local-unbound")
+    _seed_pre37_db(
+        db_e,
+        [
+            ("llm_rerank_provider", "ollama", 0),
+            ("llm_rerank_api_url", "", 0),
+            ("llm_rerank_api_key", sealed_local, 1),
+        ],
+    )
+    initialize(seed_demo=False)
+    rows_e, _ = _read_db_settings(db_e)
+    assert rows_e["llm_rerank_mode"] == ("ollama", 0)
+    assert rows_e["llm_rerank_api_url"] == ("", 0)
+    assert rows_e["llm_rerank_api_key"] == (sealed_local, 1)
+
+    # Case F: Corrupted mode + sealed key -> remains quarantined so runtime fails closed
+    db_f = tmp_path / "mig_corrupted_key.db"
+    monkeypatch.setattr(settings, "db", str(db_f))
+    initialize(seed_demo=False)
+    sealed_quarantine = seal("sk-quarantined")
+    _seed_pre37_db(
+        db_f,
+        [
+            ("llm_rerank_mode", "corrupted-mode", 0),
+            ("llm_rerank_api_url", "https://api.openai.com/v1/chat/completions", 0),
+            ("llm_rerank_api_key", sealed_quarantine, 1),
+        ],
+    )
+    initialize(seed_demo=False)
+    rows_f, _ = _read_db_settings(db_f)
+    assert rows_f["llm_rerank_mode"] == ("corrupted-mode", 0)
+    assert rows_f["llm_rerank_api_key"] == (sealed_quarantine, 1)
+
+
+def test_offline_mode_compatibility_checks_and_airgapped_execution(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import socket
+    import httpx
+    import respx
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize, transaction
+    from afterword_engine.llm_reranker import (
+        check_llm_rerank_offline_compatibility,
+        clear_llm_rerank_cache,
+    )
+    import afterword_engine.main as main_module
+
+    clear_llm_rerank_cache()
+    monkeypatch.setattr(settings, "db", str(tmp_path / "offline_compat.db"))
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "ollama,vllm")
+    initialize()
+    profiles.initialize_auth()
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='recommended', score=82.0 WHERE id=1")
+        con.execute("UPDATE candidates SET status='recommended', score=81.5 WHERE id=2")
+
+    # Direct unit checks across modes and host classes
+    cloud_pub = check_llm_rerank_offline_compatibility(
+        mode="cloud",
+        api_url="https://api.openai.com/v1/chat/completions",
+        allowed_hosts={"ollama", "vllm"},
+    )
+    assert cloud_pub["offline_compatible"] is False
+    assert cloud_pub["compatible"] is True
+    assert cloud_pub["reason"] == "cloud_mode_requires_internet"
+
+    cloud_local = check_llm_rerank_offline_compatibility(
+        mode="cloud",
+        api_url="http://ollama:11434",
+        allowed_hosts={"ollama", "vllm"},
+    )
+    assert cloud_local["offline_compatible"] is False
+    assert cloud_local["compatible"] is False
+    assert cloud_local["reason"] == "cloud_mode_local_target"
+
+    ollama_ok = check_llm_rerank_offline_compatibility(
+        mode="ollama",
+        api_url="",
+        allowed_hosts={"ollama", "vllm"},
+    )
+    assert ollama_ok["offline_compatible"] is True
+    assert ollama_ok["compatible"] is True
+    assert ollama_ok["host_allowlisted"] is True
+    assert ollama_ok["reason"] == "allowlisted_local_host"
+
+    vllm_ok = check_llm_rerank_offline_compatibility(
+        mode="openai-compatible",
+        api_url="http://vllm:8000/v1",
+        allowed_hosts={"ollama", "vllm"},
+    )
+    assert vllm_ok["offline_compatible"] is True
+    assert vllm_ok["compatible"] is True
+    assert vllm_ok["reason"] == "allowlisted_local_host"
+
+    unallowlisted_local = check_llm_rerank_offline_compatibility(
+        mode="openai-compatible",
+        api_url="http://192.168.1.50:8000/v1",
+        allowed_hosts={"ollama", "vllm"},
+    )
+    assert unallowlisted_local["offline_compatible"] is False
+    assert unallowlisted_local["compatible"] is False
+    assert unallowlisted_local["reason"] == "host_not_allowlisted"
+    assert "LLM_RERANK_ALLOWED_HOSTS" in unallowlisted_local["message"]
+
+    public_oa = check_llm_rerank_offline_compatibility(
+        mode="openai-compatible",
+        api_url="https://api.openai.com/v1",
+        allowed_hosts={"ollama", "vllm"},
+    )
+    assert public_oa["offline_compatible"] is False
+    assert public_oa["compatible"] is True
+    assert public_oa["reason"] == "public_endpoint_requires_network"
+
+    # Simulate an air-gapped environment: external DNS fails and models.dev is unreachable
+    def airgapped_dns(host, port, *args, **kwargs):
+        raise socket.gaierror(socket.EAI_AGAIN, f"Offline: cannot resolve {host}")
+
+    monkeypatch.setattr(socket, "getaddrinfo", airgapped_dns)
+    main_module._MODELS_DEV_CACHE["providers"] = []
+    main_module._MODELS_DEV_CACHE["expires_at"] = 0.0
+
+    with respx.mock(assert_all_called=False) as mock_http:
+        mock_http.get("https://models.dev/api.json").mock(
+            side_effect=httpx.ConnectError("Network is unreachable")
+        )
+        mock_http.get("http://ollama:11434/api/tags").mock(
+            return_value=httpx.Response(
+                200,
+                json={"models": [{"name": "qwen2.5:7b"}]},
+            )
+        )
+        mock_http.post("http://ollama:11434/api/chat").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": '{"adjustments": [{"id": 2, "delta": 1.0, "reason": "Offline local boost"}]}'
+                    }
+                },
+            )
+        )
+
+        with TestClient(main_module.app, headers=authenticated_headers()) as client:
+            # Cloud catalog fails offline with 502 while local Ollama discovery succeeds 100% offline
+            cloud_models = client.get("/api/llm/models", params={"mode": "cloud"})
+            assert cloud_models.status_code == 502
+
+            compat_res = client.get(
+                "/api/settings/llm-rerank/compatibility",
+                params={"mode": "ollama", "api_url": "http://ollama:11434"},
+            )
+            assert compat_res.status_code == 200
+            assert compat_res.json()["offline_compatible"] is True
+
+            local_models = client.get("/api/llm/models", params={"mode": "ollama"})
+            assert local_models.status_code == 200
+            assert local_models.json()["offline_compatible"] is True
+            assert local_models.json()["models"] == [
+                {"id": "qwen2.5:7b", "name": "qwen2.5:7b"}
+            ]
+
+            test_res = client.post(
+                "/api/llm/test",
+                json={
+                    "mode": "ollama",
+                    "api_url": "http://ollama:11434",
+                    "model": "qwen2.5:7b",
+                },
+            )
+            assert test_res.status_code == 200
+            assert test_res.json()["offline_compatible"] is True
+
+            save_res = client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "mode": "ollama",
+                    "api_url": "http://ollama:11434",
+                    "model": "qwen2.5:7b",
+                },
+            )
+            assert save_res.status_code == 200
+            assert save_res.json()["health"]["offline_compatible"] is True
+
+            # Saved compatibility endpoint reflects active offline-ready profile
+            saved_compat = client.get("/api/settings/llm-rerank/compatibility")
+            assert saved_compat.status_code == 200
+            assert saved_compat.json()["offline_compatible"] is True
+
+            overview = client.get("/api/overview")
+            assert overview.status_code == 200
+            recs = [
+                r for r in overview.json()["recommendations"] if r["id"] in {1, 2}
+            ]
+            assert [r["id"] for r in recs] == [2, 1]

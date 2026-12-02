@@ -106,12 +106,16 @@ from .llm_reranker import (
     _normalize_chat_url,
     can_reuse_saved_llm_key,
     canonical_llm_endpoint_key,
+    check_llm_rerank_offline_compatibility,
     clear_llm_rerank_cache,
     discover_local_llm_models,
+    get_llm_reranker_adapter,
+    infer_legacy_llm_rerank_mode,
     is_custom_llm_endpoint,
     normalize_llm_rerank_mode,
     read_stored_llm_rerank_mode,
     rerank_with_llm_sync as _default_rerank_with_llm_sync,
+    resolve_llm_request_api_key,
     resolve_llm_rerank_credentials,
     sanitize_llm_error,
     validate_llm_api_url,
@@ -2733,10 +2737,8 @@ class LLMRerankSettingsIn(BaseModel):
         return normalize_llm_rerank_mode(raw)
 
     def resolved_api_url(self, mode: str) -> str:
-        url = self.api_url.strip()
-        if not url and mode == "ollama":
-            return DEFAULT_OLLAMA_URL
-        return url
+        adapter = get_llm_reranker_adapter(mode)
+        return adapter.resolve_default_url(self.api_url)
 
     def validate_values(
         self,
@@ -2745,13 +2747,13 @@ class LLMRerankSettingsIn(BaseModel):
         has_api_key: bool = False,
     ) -> tuple[str, str]:
         mode = self.resolved_mode(fallback_mode)
+        adapter = get_llm_reranker_adapter(mode)
         url = self.resolved_api_url(mode)
         if url:
             validate_llm_api_url(
                 url,
-                allowed_hosts=set() if mode == "cloud" else None,
                 mode=mode,
-                has_api_key=(mode == "cloud" or has_api_key),
+                has_api_key=(adapter.requires_api_key or has_api_key),
             )
         if self.enabled and (not url or not self.model.strip()):
             raise ValueError("LLM reranking requires both an API URL and a model")
@@ -2902,27 +2904,17 @@ def _format_recommendation_item(
     return formatted
 
 
-def _load_llm_rerank_inputs(connection, interaction_events: list[dict[str, Any]]):
+def _load_llm_rerank_inputs(
+    connection, interaction_events: list[dict[str, Any]], *, projected_reads=None
+):
     fetch = (
         (lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()])
         if connection is not None
         else rows
     )
-    raw_reads = fetch(
-        "SELECT * FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC"
-    )
-    try:
-        read_metadata_rows = fetch(
-            "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
-            "FROM read_metadata WHERE verified_work_id!=''"
-        )
-    except sqlite3.OperationalError as exc:
-        if "no such table: read_metadata" not in str(exc).casefold():
-            raise
-        read_metadata_rows = []
-    read_rows = read_identity_rows_with_current_verified_work_ids(
-        raw_reads, read_metadata_rows
-    )
+    if projected_reads is None:
+        _, projected_reads = _load_recommendation_read_context(connection)
+    read_rows = [dict(item) for item in projected_reads]
 
     event_cids = sorted(
         {
@@ -3009,6 +3001,7 @@ def _prepare_tracked_recommendations(
     identity_context=None,
     include_imported: bool = False,
     private: dict | None = None,
+    projected_reads=None,
     pool_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     ranking_at = datetime.now(UTC)
@@ -3123,7 +3116,7 @@ def _prepare_tracked_recommendations(
                     }
                     if llm_active:
                         read_rows, llm_events = _load_llm_rerank_inputs(
-                            connection, interaction_events
+                            connection, interaction_events, projected_reads=projected_reads
                         )
                 except Exception as exc:
                     LOGGER.warning(
@@ -3257,6 +3250,7 @@ def _complete_tracked_recommendations(
     discovery_metadata = prepared["discovery_metadata"]
     llm_cfg = prepared["llm_cfg"]
     llm_rerank_output: dict[str, Any] | None = None
+    performance_logger = logging.getLogger("uvicorn.error.bookward.performance")
     final_pool = None
 
     if can_personalize and not prepared["fallback_triggered"] and ranked is not None:
@@ -3273,6 +3267,7 @@ def _complete_tracked_recommendations(
                         if rerank_with_llm_sync is not _default_rerank_with_llm_sync
                         else llm_reranker.rerank_with_llm_sync
                     )
+                    rerank_started = time.perf_counter()
                     try:
                         recommended, llm_diag = rerank_fn(
                             prepared["read_rows"],
@@ -3292,6 +3287,12 @@ def _complete_tracked_recommendations(
                         recommended = unreranked_recommended
                         llm_diag = {"applied": False, "reason": "fallback"}
                     llm_rerank_output = llm_diag
+                    cached = llm_diag.get("cached")
+                    performance_logger.info(
+                        "bookward_llm_rerank elapsed_ms=%.1f cache=%s",
+                        (time.perf_counter() - rerank_started) * 1000,
+                        "hit" if cached is True else "miss" if cached is False else "unavailable",
+                    )
                     learning_metadata["llm_rerank"] = {
                         key: value
                         for key, value in llm_diag.items()
@@ -3437,6 +3438,7 @@ def _complete_tracked_recommendations(
             "reason": "base_ranker_fallback" if can_personalize else "non_ranking_request",
             "captured_at": ranking_at.isoformat(),
         }
+    persist_started = time.perf_counter()
     run_id = create_recommendation_run(
         recommendations,
         decision_evidence=decision_evidence,
@@ -3444,6 +3446,10 @@ def _complete_tracked_recommendations(
         limit=limit,
         ranking_metadata=learning_metadata,
         discovery_slate_metadata=discovery_metadata,
+    )
+    performance_logger.info(
+        "bookward_recommendation_persist elapsed_ms=%.1f",
+        (time.perf_counter() - persist_started) * 1000,
     )
     return recommendations, run_id
 
@@ -3528,6 +3534,134 @@ def tracked_recommendations(
     return _complete_tracked_recommendations(prepared, connection=None)
 
 
+def _decision_archive_query(
+    connection,
+    *,
+    statuses: tuple[str, ...],
+    select_fields: str,
+    candidate_ids: Sequence[int] | None = None,
+):
+    """Build the ordered active-decision query shared by the archive readers."""
+    archive_terms = []
+    if "rejected" in statuses:
+        archive_terms.append(
+            "(c.status='rejected' AND EXISTS(SELECT 1 FROM feedback f "
+            "WHERE f.candidate_id=c.id AND f.action='reject' AND f.undone_at IS NULL))"
+        )
+    if "maybe_later" in statuses:
+        archive_terms.append("c.status='maybe_later'")
+    clauses = ["(" + " OR ".join(archive_terms) + ")"]
+    params: list[object] = []
+    if candidate_ids is not None:
+        if not candidate_ids:
+            return "", []
+        placeholders = ",".join("?" for _ in candidate_ids)
+        clauses.append(f"c.id IN ({placeholders})")
+        params.extend(candidate_ids)
+
+    decision_select = (
+        ",COALESCE((SELECT f.created_at FROM feedback f "
+        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
+        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
+        "ORDER BY f.id DESC LIMIT 1),c.updated_at,c.created_at) active_decision_at"
+        ",COALESCE((SELECT f.id FROM feedback f "
+        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
+        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
+        "ORDER BY f.id DESC LIMIT 1),0) active_decision_id"
+    )
+    query = (
+        f"SELECT {select_fields}{decision_select} "
+        "FROM candidates c "
+        "LEFT JOIN sources s ON s.id=c.source_id "
+        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+        "WHERE "
+        + " AND ".join(clauses)
+        + " ORDER BY COALESCE(unixepoch(active_decision_at,'subsec'),0) DESC,"
+        "active_decision_at DESC,active_decision_id DESC,c.score DESC,c.id DESC"
+    )
+    return query, params
+
+
+def _overview_decision_archive(connection, *, limit: int, identity_context):
+    """Read the archive summary and page from one SQLite snapshot."""
+    connection.execute("SAVEPOINT overview_decision_archive")
+    try:
+        return _overview_decision_archive_in_snapshot(
+            connection, limit=limit, identity_context=identity_context
+        )
+    except Exception:
+        connection.execute("ROLLBACK TO overview_decision_archive")
+        raise
+    finally:
+        connection.execute("RELEASE overview_decision_archive")
+
+
+def _overview_decision_archive_in_snapshot(
+    connection, *, limit: int, identity_context
+):
+    """Summarize the full archive while materializing full rows only for its page."""
+    read_identity_index, shortlisted_keys = identity_context
+    quality_identity = _candidate_quality_identity_projection(connection)
+    scan_fields = (
+        "c.id,c.title,c.author,c.source_url,c.isbn10,c.isbn13,c.genres,"
+        f"{quality_identity}"
+    )
+    query, params = _decision_archive_query(
+        connection,
+        statuses=("rejected", "maybe_later"),
+        select_fields=scan_fields,
+    )
+
+    page_ids: list[int] = []
+    visible_count = 0
+    genre_names: dict[str, str] = {}
+    cursor = connection.execute(query, params)
+    while batch := cursor.fetchmany(256):
+        for item in batch:
+            exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
+            if read_identity_index.matches(
+                item, candidate_keys=(exact_keys, prefix_keys)
+            ) or (exact_keys | prefix_keys) & shortlisted_keys:
+                continue
+
+            visible_count += 1
+            if visible_count <= limit:
+                page_ids.append(int(item["id"]))
+            for genre in normalize_subjects(_parse_json_list(item["genres"]), limit=8):
+                cleaned = str(genre).strip()
+                if cleaned:
+                    genre_names.setdefault(cleaned.casefold(), cleaned)
+
+    decisions: list[dict[str, Any]] = []
+    if page_ids:
+        full_fields = (
+            "c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
+            f"q.metadata_confidence,{quality_identity}"
+        )
+        query, params = _decision_archive_query(
+            connection,
+            statuses=("rejected", "maybe_later"),
+            select_fields=full_fields,
+            candidate_ids=page_ids,
+        )
+        full_rows = {
+            int(item["id"]): dict(item)
+            for item in connection.execute(query, params).fetchall()
+        }
+        for candidate_id in page_ids:
+            item = full_rows.get(candidate_id)
+            if item is None:
+                continue
+            item.pop("active_decision_at", None)
+            item.pop("active_decision_id", None)
+            decisions.append(_format_recommendation_item(item))
+
+    decision_genres = sorted(
+        genre_names.values(), key=lambda value: (value.casefold(), value)
+    )
+    return decisions, visible_count > limit, decision_genres
+
+
 def overview_payload(
     *,
     include_api_tokens: bool = True,
@@ -3605,7 +3739,8 @@ def overview_payload(
             "scanning": scanning_active,
             "scoring": scoring_active,
         }
-        identity_context = _recommendation_identity_context(connection)
+        read_index, projected_reads = _load_recommendation_read_context(connection)
+        identity_context = _recommendation_identity_context(connection, read_index=read_index)
         private = private_settings(connection)
         prepared = _prepare_tracked_recommendations(
             connection=connection,
@@ -3614,6 +3749,7 @@ def overview_payload(
             identity_context=identity_context,
             include_imported=True,
             private=private,
+            projected_reads=projected_reads,
             pool_summary=pool_summary,
         )
         if prepared["llm_active"]:
@@ -3622,18 +3758,9 @@ def overview_payload(
             recommendations, run_id = _complete_tracked_recommendations(
                 prepared, connection=connection
             )
-        all_decision_rows = _recommendation_rows(
-            connection,
-            statuses=("rejected", "maybe_later"),
-            limit=None,
-            identity_context=identity_context,
+        decisions, decisions_has_more, decision_genres = _overview_decision_archive(
+            connection, limit=decision_limit, identity_context=identity_context
         )
-        decision_genres = _distinct_genres(all_decision_rows)
-        decisions_has_more = len(all_decision_rows) > decision_limit
-        decisions = [
-            _format_recommendation_item(item)
-            for item in all_decision_rows[:decision_limit]
-        ]
         sources_list = [
             _serialize_source(item)
             for item in connection.execute(
@@ -4145,11 +4272,13 @@ def _candidate_quality_identity_projection(connection=None) -> str:
 
 
 _READ_IDENTITY_CACHE_MAX_ENTRIES = 8
-_READ_IDENTITY_CACHE: OrderedDict[str, tuple[bytes, ReadIdentityIndex]] = OrderedDict()
+_READ_IDENTITY_CACHE: OrderedDict[
+    str, tuple[bytes, ReadIdentityIndex, list[dict[str, Any]]]
+] = OrderedDict()
 _READ_IDENTITY_CACHE_LOCK = threading.Lock()
 
 
-def _cached_read_identity_index(read_rows, read_metadata_rows):
+def _cached_recommendation_read_context(read_rows, read_metadata_rows):
     # Fingerprint the actual inputs so external edits, restores, and uncommitted
     # changes on the caller's connection all produce the correct index.
     fingerprint = hashlib.sha256(
@@ -4160,26 +4289,25 @@ def _cached_read_identity_index(read_rows, read_metadata_rows):
         cached = _READ_IDENTITY_CACHE.get(database_path)
         if cached is not None and cached[0] == fingerprint:
             _READ_IDENTITY_CACHE.move_to_end(database_path)
-            return cached[1]
+            return cached[1], cached[2]
 
-    index = ReadIdentityIndex.from_reads(
-        read_identity_rows_with_current_verified_work_ids(read_rows, read_metadata_rows)
-    )
+    projected = read_identity_rows_with_current_verified_work_ids(read_rows, read_metadata_rows)
+    index = ReadIdentityIndex.from_reads(projected)
     with _READ_IDENTITY_CACHE_LOCK:
-        _READ_IDENTITY_CACHE[database_path] = (fingerprint, index)
+        _READ_IDENTITY_CACHE[database_path] = (fingerprint, index, projected)
         _READ_IDENTITY_CACHE.move_to_end(database_path)
         if len(_READ_IDENTITY_CACHE) > _READ_IDENTITY_CACHE_MAX_ENTRIES:
             _READ_IDENTITY_CACHE.popitem(last=False)
-    return index
+    return index, projected
 
 
-def _recommendation_identity_context(connection=None):
+def _load_recommendation_read_context(connection=None):
     fetch = (
         lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()]
         if connection is not None
         else rows(sql, values)
     )
-    read_rows = fetch("SELECT * FROM reads ORDER BY id")
+    read_rows = fetch("SELECT * FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC")
     try:
         read_metadata_rows = fetch(
             "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
@@ -4189,7 +4317,17 @@ def _recommendation_identity_context(connection=None):
         if "no such table: read_metadata" not in str(exc).casefold():
             raise
         read_metadata_rows = []
-    read_identity_index = _cached_read_identity_index(read_rows, read_metadata_rows)
+    return _cached_recommendation_read_context(read_rows, read_metadata_rows)
+
+
+def _recommendation_identity_context(connection=None, *, read_index=None):
+    if read_index is None:
+        read_index, _ = _load_recommendation_read_context(connection)
+    fetch = (
+        lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()]
+        if connection is not None
+        else rows(sql, values)
+    )
     projection = _candidate_quality_identity_projection(connection)
     shortlist_rows = fetch(
         f"SELECT c.*,{projection} "
@@ -4197,7 +4335,7 @@ def _recommendation_identity_context(connection=None):
         "WHERE c.status IN ('saved','imported')"
     )
     shortlisted_keys = book_identity_match_index(shortlist_rows)
-    return read_identity_index, shortlisted_keys
+    return read_index, shortlisted_keys
 
 
 def _recommendation_rows(
@@ -4235,49 +4373,31 @@ def _recommendation_rows(
         ]
     params: list[object] = []
     if statuses:
-        if is_decision_archive:
-            archive_terms = []
-            if "rejected" in statuses:
-                archive_terms.append(
-                    "(c.status='rejected' AND EXISTS(SELECT 1 FROM feedback f "
-                    "WHERE f.candidate_id=c.id AND f.action='reject' AND f.undone_at IS NULL))"
-                )
-            if "maybe_later" in statuses:
-                archive_terms.append("c.status='maybe_later'")
-            clauses.append("(" + " OR ".join(archive_terms) + ")")
-        else:
+        if not is_decision_archive:
             placeholders = ",".join("?" for _ in statuses)
             clauses.append(f"c.status IN ({placeholders})")
             params.extend(statuses)
-    decision_select = (
-        ",COALESCE((SELECT f.created_at FROM feedback f "
-        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
-        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
-        "ORDER BY f.id DESC LIMIT 1),c.updated_at,c.created_at) active_decision_at"
-        ",COALESCE((SELECT f.id FROM feedback f "
-        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
-        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
-        "ORDER BY f.id DESC LIMIT 1),0) active_decision_id"
-        if is_decision_archive
-        else ""
-    )
-    order_clause = (
-        " ORDER BY COALESCE(unixepoch(active_decision_at,'subsec'),0) DESC,"
-        "active_decision_at DESC,active_decision_id DESC,c.score DESC,c.id DESC"
-        if is_decision_archive
-        else " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, c.score DESC, c.id DESC"
-    )
     projection = _candidate_quality_identity_projection(connection)
-    query = (
-        f"SELECT c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
-        f"q.metadata_confidence,{projection}{decision_select} "
-        "FROM candidates c "
-        "LEFT JOIN sources s ON s.id=c.source_id "
-        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE "
-        + " AND ".join(clauses)
-        + order_clause
+    select_fields = (
+        f"c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
+        f"q.metadata_confidence,{projection}"
     )
+    if is_decision_archive:
+        query, params = _decision_archive_query(
+            connection,
+            statuses=statuses,
+            select_fields=select_fields,
+        )
+    else:
+        query = (
+            f"SELECT {select_fields} "
+            "FROM candidates c "
+            "LEFT JOIN sources s ON s.id=c.source_id "
+            "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+            "WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, c.score DESC, c.id DESC"
+        )
     result = (
         [dict(item) for item in connection.execute(query, params).fetchall()]
         if connection is not None
@@ -5909,6 +6029,35 @@ def get_llm_rerank_settings():
     return safe_llm_rerank_settings()
 
 
+@app.get("/api/settings/llm-rerank/compatibility")
+def get_llm_rerank_compatibility(
+    mode: str | None = None,
+    api_url: str | None = None,
+):
+    effective = effective_llm_rerank_settings()
+    target_mode_raw = effective["mode"] if mode is None else (mode.strip() or effective["mode"])
+    try:
+        resolved_mode = normalize_llm_rerank_mode(target_mode_raw)
+    except ValueError as exc:
+        raise HTTPException(400, safe_error_message(exc)) from exc
+    target_url = (
+        effective["api_url"]
+        if api_url is None
+        else api_url.strip()
+    )
+    target_key = (
+        effective["api_key"]
+        if (mode is None and api_url is None)
+        or can_reuse_saved_llm_key(effective, mode=resolved_mode, api_url=target_url)
+        else ""
+    )
+    return check_llm_rerank_offline_compatibility(
+        mode=resolved_mode,
+        api_url=target_url,
+        api_key=target_key,
+    )
+
+
 @app.put("/api/settings/llm-rerank")
 def update_llm_rerank_settings(payload: LLMRerankSettingsIn):
     with bind_request_restore_epoch():
@@ -5924,62 +6073,33 @@ def update_llm_rerank_settings(payload: LLMRerankSettingsIn):
             raise HTTPException(
                 400, sanitize_llm_error(exc, api_key=supplied_key)
             ) from exc
-        saved_profile_key = (current.get("llm_rerank_api_key") or "").strip()
-        if payload.clear_api_key:
-            api_key = ""
-            persist_api_key = True
-        elif supplied_key:
-            api_key = supplied_key
-            persist_api_key = True
-        elif saved_profile_key:
-            if not can_reuse_saved_llm_key(
-                existing_effective, mode=mode, api_url=resolved_url
-            ):
-                raise HTTPException(
-                    400,
-                    "Saved profile API key can only be reused when the mode and endpoint origin match the saved settings; provide a new profile API key or clear the saved key",
-                )
-            api_key = saved_profile_key
-            persist_api_key = True
-        elif "llm_rerank_api_key" in current:
-            api_key = ""
-            persist_api_key = True
-        else:
-            env_mode, env_mode_valid = read_stored_llm_rerank_mode(
-                settings.llm_rerank_mode, fallback="cloud"
+        adapter = get_llm_reranker_adapter(mode)
+        try:
+            api_key, persist_api_key = resolve_llm_request_api_key(
+                mode=mode,
+                api_url=resolved_url,
+                supplied_api_key=supplied_key,
+                existing=existing_effective,
+                stored_settings=current,
+                clear_api_key=payload.clear_api_key,
+                persist_update=True,
+                enabled=payload.enabled,
             )
-            env_url = (
-                DEFAULT_OLLAMA_URL
-                if env_mode == "ollama"
-                and settings.llm_rerank_api_url == DEFAULT_CLOUD_LLM_URL
-                else settings.llm_rerank_api_url
-            )
-            if (
-                env_mode_valid
-                and (settings.llm_rerank_api_key or "").strip()
-                and mode == env_mode
-                and canonical_llm_endpoint_key(resolved_url, mode) is not None
-                and canonical_llm_endpoint_key(resolved_url, mode)
-                == canonical_llm_endpoint_key(env_url, env_mode)
-            ):
-                api_key = (settings.llm_rerank_api_key or "").strip()
-            else:
-                api_key = ""
-            persist_api_key = False
+        except ValueError as exc:
+            raise HTTPException(400, safe_error_message(exc)) from exc
         if resolved_url:
             try:
                 validate_llm_api_url(
                     resolved_url,
-                    allowed_hosts=set() if mode == "cloud" else None,
                     mode=mode,
-                    has_api_key=(mode == "cloud" or bool(api_key.strip())),
+                    has_api_key=(adapter.requires_api_key or bool(api_key.strip())),
                     resolve_dns=False,
                 )
             except ValueError as exc:
                 raise HTTPException(
                     400, sanitize_llm_error(exc, api_key=api_key)
                 ) from exc
-        if payload.enabled and mode == "cloud" and not api_key.strip():
+        if payload.enabled and adapter.requires_api_key and not api_key.strip():
             if is_custom_llm_endpoint(resolved_url, mode=mode):
                 raise HTTPException(
                     400, "A profile API key is required for custom LLM endpoint URLs"
@@ -5987,13 +6107,19 @@ def update_llm_rerank_settings(payload: LLMRerankSettingsIn):
             raise HTTPException(
                 400, "An API key is required when cloud LLM reranking is enabled"
             )
+        compat = check_llm_rerank_offline_compatibility(
+            mode=mode,
+            api_url=resolved_url,
+            api_key=api_key,
+        )
         health: dict[str, Any] = {
             "ok": True,
             "checked": False,
             "mode": mode,
             "model": payload.model.strip(),
+            "offline_compatible": compat["offline_compatible"],
         }
-        if payload.enabled and mode in LLM_RERANK_MODES and mode != "cloud":
+        if payload.enabled and not adapter.uses_models_dev_catalog:
             try:
                 health = verify_llm_reranker(
                     mode=mode,
@@ -6009,11 +6135,7 @@ def update_llm_rerank_settings(payload: LLMRerankSettingsIn):
                     400,
                     f"LLM reranker check failed: {sanitize_llm_error(exc, api_key=api_key)}",
                 ) from exc
-        provider_value = payload.provider.strip()
-        if mode == "ollama" and not provider_value:
-            provider_value = "ollama"
-        elif mode == "openai-compatible" and not provider_value:
-            provider_value = "openai-compatible"
+        provider_value = adapter.resolve_provider_id(payload.provider)
         values = {
             "llm_rerank_enabled": "1" if payload.enabled else "0",
             "llm_rerank_mode": mode,
@@ -6033,30 +6155,32 @@ def update_llm_rerank_settings(payload: LLMRerankSettingsIn):
 
 
 @app.post("/api/llm/test")
+@app.post("/api/settings/llm-rerank/test")
 def test_llm_rerank_settings(payload: LLMRerankTestIn):
-    existing = effective_llm_rerank_settings()
+    current = private_settings()
+    existing = effective_llm_rerank_settings(private=current)
     try:
         mode = payload.validate_values(existing["mode"])
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc)) from exc
+    adapter = get_llm_reranker_adapter(mode)
     api_url = payload.api_url.strip()
     if not api_url:
         if mode == existing["mode"] and existing["api_url"].strip():
             api_url = existing["api_url"].strip()
-        elif mode == "ollama":
-            api_url = DEFAULT_OLLAMA_URL
-    supplied_key = (payload.api_key or "").strip()
-    if supplied_key:
-        api_key = supplied_key
-    elif payload.use_saved_key:
-        if not can_reuse_saved_llm_key(existing, mode=mode, api_url=api_url):
-            raise HTTPException(
-                400,
-                "Saved LLM API key can only be reused when the mode and endpoint origin match the saved settings; provide a new API key",
-            )
-        api_key = existing["api_key"]
-    else:
-        api_key = ""
+        else:
+            api_url = adapter.resolve_default_url("")
+    try:
+        api_key, _ = resolve_llm_request_api_key(
+            mode=mode,
+            api_url=api_url,
+            supplied_api_key=payload.api_key,
+            existing=existing,
+            stored_settings=current,
+            allow_saved_key=payload.use_saved_key,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, safe_error_message(exc)) from exc
     try:
         health = verify_llm_reranker(
             mode=mode,
@@ -6141,32 +6265,36 @@ async def _resolve_llm_models_response(
     use_saved_key: bool = False,
 ) -> dict[str, Any]:
     try:
-        resolved_mode = normalize_llm_rerank_mode(mode or "cloud")
+        adapter = get_llm_reranker_adapter(mode or "cloud")
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc)) from exc
+    resolved_mode = adapter.mode
 
-    if resolved_mode in LLM_RERANK_MODES and resolved_mode != "cloud":
-        existing = effective_llm_rerank_settings()
+    if adapter.supports_local_model_discovery:
+        current = private_settings()
+        existing = effective_llm_rerank_settings(private=current)
         target_url = api_url.strip()
         if not target_url:
             if existing["mode"] == resolved_mode and existing["api_url"].strip():
                 target_url = existing["api_url"].strip()
-            elif resolved_mode == "ollama":
-                target_url = DEFAULT_OLLAMA_URL
-        supplied_key = api_key.strip()
-        if supplied_key:
-            resolved_key = supplied_key
-        elif use_saved_key:
-            if not can_reuse_saved_llm_key(
-                existing, mode=resolved_mode, api_url=target_url
-            ):
-                raise HTTPException(
-                    400,
-                    "Saved LLM API key can only be reused when the mode and endpoint origin match the saved settings; provide a new API key",
-                )
-            resolved_key = existing["api_key"]
-        else:
-            resolved_key = ""
+            else:
+                target_url = adapter.resolve_default_url("")
+        try:
+            resolved_key, _ = resolve_llm_request_api_key(
+                mode=resolved_mode,
+                api_url=target_url,
+                supplied_api_key=api_key,
+                existing=existing,
+                stored_settings=current,
+                allow_saved_key=use_saved_key,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, safe_error_message(exc)) from exc
+        compat = check_llm_rerank_offline_compatibility(
+            mode=resolved_mode,
+            api_url=target_url,
+            api_key=resolved_key,
+        )
         try:
             models = await run_in_threadpool(
                 discover_local_llm_models,
@@ -6193,6 +6321,7 @@ async def _resolve_llm_models_response(
         return {
             "mode": resolved_mode,
             "api_url": target_url,
+            "offline_compatible": compat["offline_compatible"],
             "models": models,
         }
 
@@ -6893,44 +7022,29 @@ def effective_llm_rerank_settings(connection=None, private=None) -> dict:
     env_mode, env_mode_valid = read_stored_llm_rerank_mode(
         settings.llm_rerank_mode, fallback="cloud"
     )
-    raw_saved_mode = str(private.get("llm_rerank_mode") or "").strip()
-    if raw_saved_mode:
-        mode, stored_mode_valid = read_stored_llm_rerank_mode(
-            raw_saved_mode, fallback=env_mode
-        )
-    else:
-        mode = env_mode
-        stored_mode_valid = True
-    saved_url = private.get("llm_rerank_api_url", "").strip()
-    if saved_url:
-        api_url = saved_url
-    elif mode == "ollama" and settings.llm_rerank_api_url == DEFAULT_CLOUD_LLM_URL:
-        api_url = DEFAULT_OLLAMA_URL
-    else:
-        api_url = settings.llm_rerank_api_url
-    env_url = (
-        DEFAULT_OLLAMA_URL
-        if env_mode == "ollama" and settings.llm_rerank_api_url == DEFAULT_CLOUD_LLM_URL
-        else settings.llm_rerank_api_url
+    mode, stored_mode_valid = infer_legacy_llm_rerank_mode(
+        private, fallback=env_mode
     )
-    if "llm_rerank_api_key" in private:
-        api_key = private["llm_rerank_api_key"] if stored_mode_valid else ""
-    elif (
-        stored_mode_valid
-        and env_mode_valid
-        and (settings.llm_rerank_api_key or "").strip()
-        and mode == env_mode
-        and canonical_llm_endpoint_key(api_url, mode) is not None
-        and canonical_llm_endpoint_key(api_url, mode)
-        == canonical_llm_endpoint_key(env_url, env_mode)
-    ):
-        api_key = (settings.llm_rerank_api_key or "").strip()
-    else:
-        api_key = ""
+    has_saved_mode = bool(str(private.get("llm_rerank_mode") or "").strip())
+    mode_valid = stored_mode_valid and (has_saved_mode or env_mode_valid)
+    api_url, api_key = resolve_llm_rerank_credentials(
+        private.get("llm_rerank_api_url", ""),
+        private.get("llm_rerank_api_key"),
+        mode=mode,
+        has_profile_key_row=("llm_rerank_api_key" in private),
+        mode_valid=mode_valid,
+    )
+    adapter = get_llm_reranker_adapter(mode)
+    raw_provider = private.get("llm_rerank_provider", "")
+    provider = (
+        adapter.resolve_provider_id(raw_provider)
+        if not raw_provider and mode != "cloud"
+        else raw_provider
+    )
     return {
         "enabled": enabled,
         "mode": mode,
-        "provider": private.get("llm_rerank_provider", ""),
+        "provider": provider,
         "api_url": api_url,
         "api_key": api_key,
         "model": private.get("llm_rerank_model") or settings.llm_rerank_model,

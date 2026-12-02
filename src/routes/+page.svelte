@@ -77,6 +77,8 @@
   import { tokenForView } from "#lib/api-token-ui.js";
   import { payloadErrorMessage } from "#lib/client-errors.js";
   import {
+    checkLlmRerankOfflineCompatibility,
+    normalizedLlmEndpointKey,
     parseLlmRerankMode,
     type LlmRerankMode,
   } from "#lib/llm-rerank.js";
@@ -967,54 +969,14 @@
         ? "OpenAI-compatible"
         : "Cloud",
   );
-  function normalizedLlmEndpointKey(raw: string, mode: LlmRerankMode): string | null {
-    const trimmed = raw.trim();
-    if (!trimmed || trimmed.includes("\\")) return null;
-    try {
-      const parsed = new URL(trimmed);
-      const scheme = parsed.protocol.toLowerCase();
-      if (scheme !== "http:" && scheme !== "https:") return null;
-      if (
-        !parsed.hostname ||
-        parsed.username ||
-        parsed.password ||
-        parsed.search ||
-        parsed.hash
-      ) {
-        return null;
-      }
-      const rawPath = parsed.pathname || "";
-      if (rawPath.includes("%") || rawPath.split("/").includes("..")) return null;
-      const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
-      const port = parsed.port || (scheme === "https:" ? "443" : "80");
-      let path = rawPath.replace(/\/+$/, "");
-      if (mode === "ollama") {
-        for (const suffix of [
-          "/api/chat",
-          "/api/tags",
-          "/api/generate",
-          "/v1/chat/completions",
-          "/v1/models",
-          "/api",
-          "/v1",
-        ]) {
-          if (path.endsWith(suffix)) {
-            path = path.slice(0, -suffix.length).replace(/\/+$/, "");
-            break;
-          }
-        }
-      } else if (!path) {
-        path = "/v1/chat/completions";
-      } else if (path.endsWith("/v1") || path.endsWith("/openai")) {
-        path = `${path}/chat/completions`;
-      }
-      return `${scheme}//${host}:${port}${path}`;
-    } catch {
-      return null;
-    }
-  }
   const effectiveLlmApiUrl = $derived(
     llmApiUrl.trim() || (llmMode === "ollama" ? "http://ollama:11434" : ""),
+  );
+  const llmOfflineCompatibility = $derived(
+    checkLlmRerankOfflineCompatibility({
+      mode: llmMode,
+      apiUrl: llmApiUrl,
+    }),
   );
   const canReuseSavedLlmKey = $derived.by(() => {
     if (!llmRerank.api_key_set || llmClearApiKey) return false;
@@ -6721,6 +6683,11 @@
                           : "https://api.openai.com/v1/chat/completions"}
                     /></label
                   >
+                  <InlineAlert
+                    message={llmOfflineCompatibility.warningMessage}
+                    tone="warning"
+                    size="sm"
+                  />
                   {#if llmMode === "ollama" || llmMode === "openai-compatible"}
                     <div class="min-w-0 space-y-3 border border-surface-300-700/50 p-3">
                       <div class="flex flex-wrap items-center justify-between gap-2">
