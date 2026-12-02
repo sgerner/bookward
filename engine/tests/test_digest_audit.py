@@ -643,7 +643,27 @@ def test_stateless_channel_test_writes_zero_delivery_rows_and_preserves_failed_w
         count_after = len(rows("SELECT id FROM notification_deliveries"))
         assert count_after == count_before
 
-    # Failed weekly row remains visible and unmasked after a successful stateless channel test.
+    # Failed stateless channel tests also write zero rows and preserve armed schedule state.
+    now_due = datetime.now(UTC)
+    with transaction() as con:
+        con.execute("UPDATE settings SET value='UTC' WHERE key='digest_timezone'")
+        con.execute(
+            "UPDATE settings SET value=? WHERE key='digest_day'",
+            (str(now_due.isoweekday()),),
+        )
+        con.execute("UPDATE settings SET value='00:00' WHERE key='digest_time'")
+    with respx.mock(assert_all_called=False) as router:
+        router.post(webhook_url).mock(return_value=httpx.Response(502))
+        failed_test = asyncio.run(handle_job("digest:test:discord"))
+        assert failed_test["status"] == "failed"
+        assert failed_test["deliveries"][0]["channel"] == "discord"
+        assert failed_test["deliveries"][0]["status"] == "failed"
+        assert len(rows("SELECT id FROM notification_deliveries")) == count_before
+    assert row("SELECT value FROM settings WHERE key='digest_last_period'")["value"] == ""
+    from afterword_engine.database import private_settings
+    assert digest.digest_is_due(private_settings(), at=now_due) is True
+
+    # Failed weekly row remains visible and unmasked after stateless channel tests.
     after_settings = client.get("/api/digest/settings", headers=headers).json()
     assert after_settings["last_delivery"]["id"] == "weekly-fail-1"
     assert after_settings["channel_deliveries"]["discord"]["id"] == "weekly-fail-1"
@@ -881,4 +901,5 @@ def test_digest_preview_v1_and_internal_endpoints_are_non_mutating_and_safe(
     assert row("SELECT value FROM settings WHERE key='digest_last_period'")["value"] == ""
     assert rows("SELECT * FROM digest_items") == []
     assert rows("SELECT * FROM notification_deliveries") == []
+    assert rows("SELECT * FROM recommendation_runs") == []
 
