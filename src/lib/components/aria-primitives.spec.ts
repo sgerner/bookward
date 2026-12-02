@@ -1,13 +1,18 @@
 import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { compile } from '@tailwindcss/node';
 import { createRawSnippet } from 'svelte';
-import { parse } from 'svelte/compiler';
+import { parse, type AST } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { THEMES } from '#lib/theme.js';
 import ChipToggle, { nextChipPressed } from './ChipToggle.svelte';
 import RadioGroup, { type RadioItemState } from './RadioGroup.svelte';
+import SegmentedTabs from './SegmentedTabs.svelte';
 import SwitchControl, { nextSwitchChecked } from './SwitchControl.svelte';
+import ThemePicker from './ThemePicker.svelte';
+import ToggleButtonGroup from './ToggleButtonGroup.svelte';
 import { CdpBrowserSession, compileSvelteClientBundle } from './svelte-dom-test-harness';
 
 type AstElement = {
@@ -56,8 +61,92 @@ function getStaticAttr(el: AstElement, name: string): string | undefined {
 	return attr.value.map((part) => part.data ?? '').join('');
 }
 
+function collectText(nodes: AST.TemplateNode[]): string {
+	let out = '';
+	for (const node of nodes) {
+		if (node.type === 'Text') out += node.data;
+		else if ('fragment' in node && node.fragment?.nodes) {
+			out += collectText(node.fragment.nodes);
+		}
+	}
+	return out;
+}
+
+function findElements(nodes: AST.TemplateNode[], tagName: string): AST.RegularElement[] {
+	const found: AST.RegularElement[] = [];
+	for (const node of nodes) {
+		if (node.type === 'RegularElement' && node.name === tagName) found.push(node);
+		if ('fragment' in node && node.fragment?.nodes) {
+			found.push(...findElements(node.fragment.nodes, tagName));
+		}
+	}
+	return found;
+}
+
+async function compileSharedSelectorLayoutCss(): Promise<string> {
+	const stylesheetPath = join(process.cwd(), 'src/routes/layout.css');
+	const stylesheet = readFileSync(stylesheetPath, 'utf8');
+	const compiler = await compile(stylesheet, {
+		base: dirname(stylesheetPath),
+		from: stylesheetPath,
+		onDependency: () => undefined,
+	});
+	return compiler.build([
+		'focus-ring',
+		'focus-ring-inset',
+		'btn',
+		'btn-sm',
+		'btn-reflow',
+		'badge',
+		'badge-sm',
+		'preset-filled-primary-500',
+		'preset-filled-secondary-500',
+		'preset-tonal-secondary',
+		'preset-tonal-surface',
+		'text-surface-700-300',
+		'font-semibold',
+		'font-normal',
+		'inline-flex',
+		'items-center',
+		'gap-1',
+		'gap-1.5',
+		'gap-2',
+		'flex',
+		'flex-wrap',
+		'min-h-8',
+		'min-w-8',
+		'min-h-9',
+		'min-h-10',
+		'min-h-11',
+		'px-2',
+		'px-2.5',
+		'px-3',
+		'py-1.5',
+		'pb-2',
+		'p-1',
+		'p-1.5',
+		'p-2',
+		'sr-only',
+		'relative',
+	]);
+}
+
 describe('ChipToggle primitive', () => {
-	it('renders inactive and active aria-pressed states with matching Skeleton fill classes and shared two-color focus ring', () => {
+	it('renders inactive and active aria-pressed states with matching Skeleton fill classes, shared .focus-ring, labelledBy support, and forced-colors rules', () => {
+		const chipSource = readFileSync(
+			fileURLToPath(new URL('./ChipToggle.svelte', import.meta.url)),
+			'utf8',
+		);
+		expect(chipSource).toContain("focusClass = 'focus-ring'");
+		expect(chipSource).not.toContain(':focus-visible');
+		expect(chipSource).toContain('border: 2px solid var(--control-border-strong, currentColor)');
+		expect(chipSource).toContain('border: 2px solid Highlight');
+		expect(chipSource).toContain('background-color: Highlight');
+		expect(chipSource).toContain('color: HighlightText');
+		expect(chipSource).toContain('#lib/motion.js');
+		expect(chipSource).not.toMatch(/function\s+motionDuration\b/);
+		expect(chipSource).not.toContain('prefers-reduced-motion');
+
 		const inactive = render(ChipToggle, {
 			props: {
 				pressed: false,
@@ -68,8 +157,13 @@ describe('ChipToggle primitive', () => {
 		expect(inactive.body).toContain('type="button"');
 		expect(inactive.body).toContain('aria-label="Science Fiction filter"');
 		expect(inactive.body).toContain('aria-pressed="false"');
+		expect(inactive.body).toContain('data-pressed="false"');
 		expect(inactive.body).toContain('preset-tonal-secondary');
+		expect(inactive.body).toContain('font-normal');
 		expect(inactive.body).toContain('focus-ring');
+		expect(inactive.body).not.toContain('tabindex=');
+		expect(inactive.body).not.toContain('font-semibold');
+		expect(inactive.body).not.toContain('<svg');
 		expect(inactive.body).not.toContain('preset-filled-secondary-500');
 		expect(inactive.body).not.toContain('focus-visible:outline-secondary-500');
 
@@ -77,12 +171,21 @@ describe('ChipToggle primitive', () => {
 			props: {
 				pressed: true,
 				label: 'Science Fiction',
-				ariaLabel: 'Science Fiction filter',
+				ariaLabelledBy: 'genre-chip-label',
+				ariaDescribedBy: 'genre-chip-desc',
+				tabIndex: 0,
 			},
 		});
 		expect(active.body).toContain('aria-pressed="true"');
+		expect(active.body).toContain('data-pressed="true"');
+		expect(active.body).toContain('aria-labelledby="genre-chip-label"');
+		expect(active.body).toContain('aria-describedby="genre-chip-desc"');
+		expect(active.body).toContain('tabindex="0"');
 		expect(active.body).toContain('preset-filled-secondary-500');
+		expect(active.body).toContain('font-semibold');
 		expect(active.body).toContain('focus-ring');
+		expect(active.body).toContain('<svg');
+		expect(active.body).toContain('aria-hidden="true"');
 		expect(active.body).not.toContain('preset-tonal-secondary');
 		expect(active.body).not.toContain('focus-visible:outline-secondary-500');
 
@@ -129,6 +232,766 @@ describe('ChipToggle primitive', () => {
 		);
 		expect(synopsisButtons).toHaveLength(1);
 		expect(getStaticAttr(synopsisButtons[0], 'class')).toContain('focus-ring');
+	});
+});
+
+describe('ToggleButtonGroup, RadioGroup, and SegmentedTabs shared component reuse', () => {
+	it('composes ToggleButtonGroup out of ChipToggle, rovingFocus, and shared .focus-ring without raw <button> or duplicate <style> blocks', () => {
+		const groupSource = readFileSync(
+			fileURLToPath(new URL('./ToggleButtonGroup.svelte', import.meta.url)),
+			'utf8',
+		);
+		const groupElements = collectAstElements(parse(groupSource, { modern: true }).fragment);
+		expect(
+			groupElements.filter((el) => el.type === 'Component' && el.name === 'ChipToggle'),
+		).toHaveLength(1);
+		expect(
+			groupElements.filter((el) => el.type === 'RegularElement' && el.name === 'button'),
+		).toEqual([]);
+		expect(groupSource).toContain('#lib/actions/roving-focus.js');
+		expect(groupSource).toContain("focusClass = 'focus-ring'");
+		expect(groupSource).not.toContain('<style');
+		expect(groupSource).not.toContain('prefers-reduced-motion');
+
+		const rendered = render(ToggleButtonGroup, {
+			props: {
+				labelledBy: 'history-filter-heading',
+				describedBy: 'history-filter-hint',
+				value: 'read',
+				options: [
+					{ value: 'all', label: 'All' },
+					{ value: 'maybe_later', label: 'Maybe later' },
+					{ value: 'rejected', label: 'Passed', disabled: true },
+					{ value: 'read', label: 'Read (35)' },
+				],
+			},
+		});
+		expect(rendered.body).toContain('role="group"');
+		expect(rendered.body).toContain('aria-labelledby="history-filter-heading"');
+		expect(rendered.body).toContain('aria-describedby="history-filter-hint"');
+		expect(rendered.body).not.toContain('aria-label=');
+		expect(rendered.body.match(/aria-pressed="true"/g)).toHaveLength(1);
+		expect(rendered.body.match(/aria-pressed="false"/g)).toHaveLength(3);
+		expect(rendered.body.match(/tabindex="0"/g)).toHaveLength(1);
+		expect(rendered.body.match(/tabindex="-1"/g)).toHaveLength(3);
+		expect(rendered.body.match(/<svg\b/g)).toHaveLength(1);
+		expect(rendered.body).toContain('chip-toggle');
+		expect(rendered.body).toContain('btn-reflow');
+		expect(rendered.body).toContain('focus-ring');
+		expect(rendered.body).toContain('font-semibold preset-filled-primary-500');
+
+		// Ensure the Read button's textContent (parsed via Svelte AST) starts with "Read (" without duplicate text cues
+		const buttons = findElements(parse(rendered.body, { modern: true }).fragment.nodes, 'button');
+		expect(buttons).toHaveLength(4);
+		const readButtonText = collectText(buttons[3]!.fragment.nodes).trim();
+		expect(readButtonText).toBe('Read (35)');
+		expect(readButtonText.startsWith('Read (')).toBe(true);
+	});
+
+	it('renders default labeled button radios in RadioGroup with shared .focus-ring and forced-colors rules when custom snippet is omitted', () => {
+		const radioSource = readFileSync(
+			fileURLToPath(new URL('./RadioGroup.svelte', import.meta.url)),
+			'utf8',
+		);
+		expect(radioSource).toContain("focusClass = 'focus-ring'");
+		expect(radioSource).not.toContain(':focus-visible');
+		expect(radioSource).toContain('border: 2px solid Highlight');
+		expect(radioSource).toContain('background-color: Highlight');
+		expect(radioSource).toContain('color: HighlightText');
+
+		const rendered = render(RadioGroup, {
+			props: {
+				label: 'When did you read this book?',
+				value: true,
+				items: [
+					{ value: false, label: 'Finished recently' },
+					{ value: true, label: 'Read in the past' },
+				],
+			},
+		});
+		expect(rendered.body).toContain('When did you read this book?');
+		expect(rendered.body).toContain('role="radiogroup"');
+		expect(rendered.body).toMatch(/aria-labelledby="[^"]+"/);
+		expect(rendered.body.match(/role="radio"/g)).toHaveLength(2);
+		expect(rendered.body.match(/aria-checked="true"/g)).toHaveLength(1);
+		expect(rendered.body.match(/aria-checked="false"/g)).toHaveLength(1);
+		expect(rendered.body.match(/tabindex="0"/g)).toHaveLength(1);
+		expect(rendered.body.match(/tabindex="-1"/g)).toHaveLength(1);
+		expect(rendered.body).toContain('focus-ring');
+		expect(rendered.body).toContain('font-semibold preset-filled-primary-500');
+	});
+
+	it('renders SegmentedTabs with single roving tabindex="0", shared .focus-ring, space-separated counts, and forced-colors bar preservation', () => {
+		const tabsSource = readFileSync(
+			fileURLToPath(new URL('./SegmentedTabs.svelte', import.meta.url)),
+			'utf8',
+		);
+		expect(tabsSource).not.toContain('opacity-');
+		expect(tabsSource).toContain("focusClass = 'focus-ring'");
+		expect(tabsSource).not.toContain(':focus-visible');
+		expect(tabsSource).toContain('height: 2px');
+		expect(tabsSource).toContain('border: 2px solid var(--control-border-strong, currentColor)');
+		expect(tabsSource).toContain('border: 2px solid Highlight');
+		expect(tabsSource).toContain('forced-color-adjust: none');
+		expect(tabsSource).toContain('background-color: HighlightText');
+		expect(tabsSource).toContain('#lib/motion.js');
+		expect(tabsSource).not.toMatch(/function\s+motionDuration\b/);
+		expect(tabsSource).not.toContain('prefers-reduced-motion');
+
+		const rendered = render(SegmentedTabs, {
+			props: {
+				labelledBy: 'source-lifecycle-heading',
+				idPrefix: 'source-tab',
+				panelId: 'source-filter-panel',
+				value: 'permanent',
+				tabs: [
+					{ value: 'all', label: 'All', count: 5 },
+					{ value: 'permanent', label: 'Permanent', count: 3 },
+					{ value: 'one_time', label: 'One-time', count: 2 },
+				],
+			},
+		});
+		expect(rendered.body).toContain('role="tablist"');
+		expect(rendered.body).toContain('aria-labelledby="source-lifecycle-heading"');
+		expect(rendered.body).not.toContain('aria-label=');
+		expect(rendered.body.match(/role="tab"/g)).toHaveLength(3);
+		expect(rendered.body.match(/aria-selected="true"/g)).toHaveLength(1);
+		expect(rendered.body.match(/aria-selected="false"/g)).toHaveLength(2);
+		expect(rendered.body.match(/tabindex="0"/g)).toHaveLength(1);
+		expect(rendered.body.match(/tabindex="-1"/g)).toHaveLength(2);
+		expect(rendered.body).toContain('id="source-tab-permanent"');
+		expect(rendered.body).toContain('aria-controls="source-filter-panel"');
+		expect(rendered.body).toContain('focus-ring');
+		expect(rendered.body.match(/\bsegmented-tab-bar\b/g)).toHaveLength(1);
+		expect(rendered.body).not.toContain('opacity-70');
+
+		const tabButtons = findElements(parse(rendered.body, { modern: true }).fragment.nodes, 'button');
+		expect(tabButtons.map((btn) => collectText(btn.fragment.nodes).trim())).toEqual([
+			'All 5',
+			'Permanent 3',
+			'One-time 2',
+		]);
+	});
+});
+
+describe('Selector primitives accessible names, forced colors, and keyboard navigation in Chromium', () => {
+	let selectorSession: CdpBrowserSession;
+
+	beforeAll(async () => {
+		const [bundle, layoutCss] = await Promise.all([
+			compileSvelteClientBundle({
+				entryFile: 'src/lib/components/__virtual_selectors_entry.ts',
+				files: {
+					'src/lib/components/__virtual_SelectorHost.svelte': `
+						<script lang="ts">
+							import ChipToggle from './ChipToggle.svelte';
+							import RadioGroup from './RadioGroup.svelte';
+							import SegmentedTabs from './SegmentedTabs.svelte';
+							import ThemePicker from './ThemePicker.svelte';
+							import ToggleButtonGroup from './ToggleButtonGroup.svelte';
+
+							let genrePressed = $state(false);
+							let labelledChipPressed = $state(true);
+							let historical = $state<boolean | null>(false);
+							let filterValue = $state<string>('all');
+							let sourceTab = $state<'all' | 'permanent' | 'archived' | 'one_time'>('all');
+							let manualTab = $state<'recent' | 'top'>('recent');
+						</script>
+
+						<button id="before-selectors" type="button">Before</button>
+
+						<div id="chip-wrap">
+							<ChipToggle
+								bind:pressed={genrePressed}
+								label="Science Fiction"
+								ariaLabel="Science Fiction filter"
+							/>
+						</div>
+
+						<div id="labelled-chip-wrap">
+							<span id="shelf-chip-label">Fantasy</span>
+							<span id="shelf-chip-desc">Include shelf</span>
+							<ChipToggle
+								bind:pressed={labelledChipPressed}
+								label="Fantasy"
+								ariaLabelledBy="shelf-chip-label"
+								ariaDescribedBy="shelf-chip-desc"
+							/>
+							<ChipToggle
+								pressed={false}
+								disabled={true}
+								label="Disabled chip"
+							/>
+						</div>
+
+						<div id="radio-timing-wrap">
+							<p id="timing-heading">When did you read this book?</p>
+							<p id="timing-desc">Choose completion timing</p>
+							<RadioGroup
+								labelledBy="timing-heading"
+								describedBy="timing-desc"
+								clearable={true}
+								bind:value={historical}
+								items={[
+									{ value: false, label: 'Finished recently', description: 'Just finished' },
+									{ value: 'locked', label: 'Unavailable option', disabled: true },
+									{ value: true, label: 'Read in the past', description: 'Backlog read' },
+								]}
+							/>
+						</div>
+
+						<div id="toggle-group-wrap">
+							<h3 id="history-filter-heading">Filter history</h3>
+							<ToggleButtonGroup
+								labelledBy="history-filter-heading"
+								bind:value={filterValue}
+								options={[
+									{ value: 'all', label: 'All' },
+									{ value: 'maybe_later', label: 'Maybe later' },
+									{ value: 'disabled_opt', label: 'Locked filter', disabled: true },
+									{ value: 'read', label: 'Read (35)' },
+								]}
+							/>
+						</div>
+
+						<div id="tabs-wrap">
+							<h3 id="sources-lifecycle-heading">Filter sources by lifecycle</h3>
+							<SegmentedTabs
+								labelledBy="sources-lifecycle-heading"
+								idPrefix="source-tab"
+								panelId="source-filter-panel"
+								bind:value={sourceTab}
+								tabs={[
+									{ value: 'all', label: 'All', count: 5 },
+									{ value: 'permanent', label: 'Permanent', count: 3 },
+									{ value: 'archived', label: 'Archived', count: 0, disabled: true },
+									{ value: 'one_time', label: 'One-time', count: 2 },
+								]}
+							/>
+						</div>
+
+						<div id="manual-tabs-wrap">
+							<SegmentedTabs
+								label="Sort feed items"
+								idPrefix="manual-tab"
+								selectOnMove={false}
+								bind:value={manualTab}
+								tabs={[
+									{ value: 'recent', label: 'Recent', count: 4 },
+									{ value: 'top', label: 'Top matched', count: 9 },
+								]}
+							/>
+						</div>
+
+						<div id="appearance-wrap">
+							<ThemePicker compact={false} />
+						</div>
+
+						<button id="after-selectors" type="button">After</button>
+					`,
+					'src/lib/components/__virtual_selectors_entry.ts': `
+						import { flushSync, mount } from 'svelte';
+						import SelectorHost from './__virtual_SelectorHost.svelte';
+
+						mount(SelectorHost, { target: document.getElementById('app')! });
+						(window as unknown as { __flush: typeof flushSync }).__flush = flushSync;
+					`,
+				},
+			}),
+			compileSharedSelectorLayoutCss(),
+		]);
+		selectorSession = await CdpBrowserSession.launch();
+		await selectorSession.loadBundle({
+			js: bundle.js,
+			css: `${layoutCss}\n${bundle.css}`,
+		});
+	}, 45_000);
+
+	afterAll(async () => {
+		await selectorSession?.close();
+	});
+
+	it('exposes clean accessible names and descriptions without duplicate checkmark announcements or concatenated tab counts', async () => {
+		const chipAx = await selectorSession.getAxSummary('#chip-wrap button');
+		expect(chipAx).toMatchObject({
+			role: 'button',
+			name: 'Science Fiction filter',
+		});
+
+		const labelledChipAx = await selectorSession.getAxSummary(
+			'#labelled-chip-wrap button:not(:disabled)',
+		);
+		expect(labelledChipAx).toMatchObject({
+			role: 'button',
+			name: 'Fantasy',
+			description: 'Include shelf',
+		});
+
+		const timingGroupAx = await selectorSession.getAxSummary(
+			'#radio-timing-wrap [role="radiogroup"]',
+		);
+		expect(timingGroupAx).toMatchObject({
+			role: 'radiogroup',
+			name: 'When did you read this book?',
+			description: 'Choose completion timing',
+		});
+		const recentRadioAx = await selectorSession.getAxSummary(
+			'#radio-timing-wrap [role="radio"][aria-checked="true"]',
+		);
+		expect(recentRadioAx).toMatchObject({
+			role: 'radio',
+			name: 'Finished recently',
+			description: 'Just finished',
+			checked: 'true',
+		});
+
+		const toggleGroupAx = await selectorSession.getAxSummary('#toggle-group-wrap [role="group"]');
+		expect(toggleGroupAx).toMatchObject({
+			role: 'group',
+			name: 'Filter history',
+		});
+		const readFilterAx = await selectorSession.getAxSummary(
+			'#toggle-group-wrap button:nth-of-type(4)',
+		);
+		expect(readFilterAx.name).toBe('Read (35)');
+
+		const tablistAx = await selectorSession.getAxSummary('#tabs-wrap [role="tablist"]');
+		expect(tablistAx).toMatchObject({
+			role: 'tablist',
+			name: 'Filter sources by lifecycle',
+		});
+		const allTabAx = await selectorSession.getAxSummary('#source-tab-all');
+		const permanentTabAx = await selectorSession.getAxSummary('#source-tab-permanent');
+		const oneTimeTabAx = await selectorSession.getAxSummary('#source-tab-one_time');
+		expect(allTabAx.name).toBe('All 5');
+		expect(permanentTabAx.name).toBe('Permanent 3');
+		expect(oneTimeTabAx.name).toBe('One-time 2');
+
+		const manualTablistAx = await selectorSession.getAxSummary(
+			'#manual-tabs-wrap [role="tablist"]',
+		);
+		expect(manualTablistAx).toMatchObject({
+			role: 'tablist',
+			name: 'Sort feed items',
+		});
+
+		// Open ThemePicker and verify Color mode and Theme palette radiogroup/radio accessible names
+		await selectorSession.evaluate(`
+			(() => {
+				document.querySelector('#appearance-wrap button[aria-label="Choose appearance"]').click();
+				window.__flush();
+			})()
+		`);
+		const modeGroupAx = await selectorSession.getAxSummary(
+			'#appearance-wrap [role="radiogroup"][aria-labelledby="appearance-color-mode-legend"]',
+		);
+		const themeGroupAx = await selectorSession.getAxSummary(
+			'#appearance-wrap [role="radiogroup"][aria-labelledby="appearance-theme-legend"]',
+		);
+		const systemRadioAx = await selectorSession.getAxSummary(
+			'#appearance-wrap [aria-labelledby="appearance-color-mode-legend"] [role="radio"]:nth-of-type(1)',
+		);
+		const darkRadioAx = await selectorSession.getAxSummary(
+			'#appearance-wrap [aria-labelledby="appearance-color-mode-legend"] [role="radio"][aria-checked="true"]',
+		);
+		const cerberusRadioAx = await selectorSession.getAxSummary(
+			'#appearance-wrap [aria-labelledby="appearance-theme-legend"] [role="radio"][aria-checked="true"]',
+		);
+		expect(modeGroupAx).toMatchObject({ role: 'radiogroup', name: 'Color mode' });
+		expect(themeGroupAx).toMatchObject({ role: 'radiogroup', name: 'Theme' });
+		expect(systemRadioAx).toMatchObject({
+			role: 'radio',
+			name: 'System',
+			description: 'Follow your device',
+			checked: 'false',
+		});
+		expect(darkRadioAx).toMatchObject({
+			role: 'radio',
+			name: 'Dark',
+			description: 'Low light',
+			checked: 'true',
+		});
+		expect(cerberusRadioAx).toMatchObject({
+			role: 'radio',
+			name: 'Use Cerberus theme',
+			checked: 'true',
+		});
+	});
+
+	it('handles keyboard navigation, disabled item skipping, manual vs automatic activation, and focusout tab-stop recovery', async () => {
+		const pressKey = async (key: string, code = key, windowsVirtualKeyCode = 0) => {
+			await selectorSession.send('Input.dispatchKeyEvent', {
+				type: 'keyDown',
+				key,
+				code,
+				windowsVirtualKeyCode,
+				...(key === 'Enter' ? { text: '\r', unmodifiedText: '\r' } : {}),
+			});
+			await selectorSession.send('Input.dispatchKeyEvent', {
+				type: 'keyUp',
+				key,
+				code,
+				windowsVirtualKeyCode,
+			});
+			await selectorSession.evaluate('window.__flush()');
+		};
+
+		// 1. ChipToggle Space activation via real keyboard input
+		await selectorSession.evaluate(`document.querySelector('#chip-wrap button').focus()`);
+		await pressKey(' ', 'Space', 32);
+		const chipPressedAfterSpace = await selectorSession.evaluate<{
+			pressed: string | null;
+			borderWidth: string;
+			hasCheckSvg: boolean;
+		}>(`
+			(() => {
+				const btn = document.querySelector('#chip-wrap button');
+				return {
+					pressed: btn.getAttribute('aria-pressed'),
+					borderWidth: getComputedStyle(btn).borderTopWidth,
+					hasCheckSvg: Boolean(btn.querySelector('svg')),
+				};
+			})()
+		`);
+		expect(chipPressedAfterSpace).toEqual({
+			pressed: 'true',
+			borderWidth: '2px',
+			hasCheckSvg: true,
+		});
+		expect((await selectorSession.getAxSummary('#chip-wrap button')).name).toBe(
+			'Science Fiction filter',
+		);
+
+		// 2. RadioGroup default button radios: ArrowRight skips disabled middle option, Space selects, focusout restores checked tab-stop
+		await selectorSession.evaluate(
+			`document.querySelector('#radio-timing-wrap [role="radio"][tabindex="0"]').focus()`,
+		);
+		await pressKey('ArrowRight', 'ArrowRight', 39);
+		const radioAfterArrow = await selectorSession.evaluate<{
+			focusedText: string;
+			checkedIndex: number;
+			tabIndices: string[];
+		}>(`
+			(() => {
+				const radios = Array.from(document.querySelectorAll('#radio-timing-wrap [role="radio"]'));
+				return {
+					focusedText: document.activeElement?.textContent?.trim() ?? '',
+					checkedIndex: radios.findIndex((r) => r.getAttribute('aria-checked') === 'true'),
+					tabIndices: radios.map((r) => r.getAttribute('tabindex') ?? ''),
+				};
+			})()
+		`);
+		// selectOnMove=false: focus skipped disabled index 1 -> index 2 ("Read in the past"), selection still index 0 until Space
+		expect(radioAfterArrow).toEqual({
+			focusedText: 'Read in the past',
+			checkedIndex: 0,
+			tabIndices: ['-1', '-1', '0'],
+		});
+
+		// Focusout without pressing Space restores tabindex="0" to checked index 0
+		await selectorSession.evaluate(`document.getElementById('before-selectors').focus()`);
+		const radioTabIndicesAfterFocusOut = await selectorSession.evaluate<string[]>(`
+			Array.from(document.querySelectorAll('#radio-timing-wrap [role="radio"]')).map((r) => r.getAttribute('tabindex') ?? '')
+		`);
+		expect(radioTabIndicesAfterFocusOut).toEqual(['0', '-1', '-1']);
+
+		// Re-focus, ArrowRight -> Space selects index 2 ("Read in the past")
+		await selectorSession.evaluate(
+			`document.querySelector('#radio-timing-wrap [role="radio"][tabindex="0"]').focus()`,
+		);
+		await pressKey('ArrowRight', 'ArrowRight', 39);
+		await pressKey(' ', 'Space', 32);
+		const radioAfterSpace = await selectorSession.evaluate<{
+			checkedIndex: number;
+			tabIndices: string[];
+		}>(`
+			(() => {
+				const radios = Array.from(document.querySelectorAll('#radio-timing-wrap [role="radio"]'));
+				return {
+					checkedIndex: radios.findIndex((r) => r.getAttribute('aria-checked') === 'true'),
+					tabIndices: radios.map((r) => r.getAttribute('tabindex') ?? ''),
+				};
+			})()
+		`);
+		expect(radioAfterSpace).toEqual({
+			checkedIndex: 2,
+			tabIndices: ['-1', '-1', '0'],
+		});
+
+		// 3. ToggleButtonGroup (ChipToggle + rovingFocus): End skips disabled option to 'Read (35)', Enter activates, ArrowLeft skips disabled option back to 'Maybe later', focusout restores 'Read (35)'
+		await selectorSession.evaluate(
+			`document.querySelector('#toggle-group-wrap button[tabindex="0"]').focus()`,
+		);
+		await pressKey('End', 'End', 35);
+		await pressKey('Enter', 'Enter', 13);
+		await pressKey('ArrowLeft', 'ArrowLeft', 37);
+		const toggleDuringArrow = await selectorSession.evaluate<{
+			focusedText: string;
+			pressedStates: Array<string | null>;
+			tabIndices: string[];
+		}>(`
+			(() => {
+				const buttons = Array.from(document.querySelectorAll('#toggle-group-wrap button'));
+				return {
+					focusedText: document.activeElement?.textContent?.trim() ?? '',
+					pressedStates: buttons.map((b) => b.getAttribute('aria-pressed')),
+					tabIndices: buttons.map((b) => b.getAttribute('tabindex') ?? ''),
+				};
+			})()
+		`);
+		expect(toggleDuringArrow).toEqual({
+			focusedText: 'Maybe later',
+			pressedStates: ['false', 'false', 'false', 'true'],
+			tabIndices: ['-1', '0', '-1', '-1'],
+		});
+
+		await selectorSession.evaluate(`document.getElementById('after-selectors').focus()`);
+		const toggleAfterFocusOut = await selectorSession.evaluate<string[]>(`
+			Array.from(document.querySelectorAll('#toggle-group-wrap button')).map((b) => b.getAttribute('tabindex') ?? '')
+		`);
+		expect(toggleAfterFocusOut).toEqual(['-1', '-1', '-1', '0']);
+
+		// 4. SegmentedTabs: automatic activation skips disabled 'archived' tab on ArrowRight, End, Home
+		await selectorSession.evaluate(`document.getElementById('source-tab-all').focus()`);
+		await pressKey('ArrowRight', 'ArrowRight', 39);
+		await pressKey('ArrowRight', 'ArrowRight', 39);
+		const tabsAfterSkipDisabled = await selectorSession.evaluate<{
+			activeId: string;
+			selectedIds: string[];
+			tabStops: string[];
+			barCount: number;
+		}>(`
+			(() => {
+				const tabs = Array.from(document.querySelectorAll('#tabs-wrap [role="tab"]'));
+				return {
+					activeId: document.activeElement?.id ?? '',
+					selectedIds: tabs.filter((t) => t.getAttribute('aria-selected') === 'true').map((t) => t.id),
+					tabStops: tabs.map((t) => t.getAttribute('tabindex') ?? ''),
+					barCount: document.querySelectorAll('#tabs-wrap .segmented-tab-bar').length,
+				};
+			})()
+		`);
+		expect(tabsAfterSkipDisabled).toEqual({
+			activeId: 'source-tab-one_time',
+			selectedIds: ['source-tab-one_time'],
+			tabStops: ['-1', '-1', '-1', '0'],
+			barCount: 1,
+		});
+
+		await pressKey('Home', 'Home', 36);
+		const tabsAfterHome = await selectorSession.evaluate<{
+			activeId: string;
+			selectedIds: string[];
+		}>(`
+			(() => {
+				const tabs = Array.from(document.querySelectorAll('#tabs-wrap [role="tab"]'));
+				return {
+					activeId: document.activeElement?.id ?? '',
+					selectedIds: tabs.filter((t) => t.getAttribute('aria-selected') === 'true').map((t) => t.id),
+				};
+			})()
+		`);
+		expect(tabsAfterHome).toEqual({
+			activeId: 'source-tab-all',
+			selectedIds: ['source-tab-all'],
+		});
+
+		// 5. SegmentedTabs manual mode (selectOnMove=false): ArrowRight moves focus without changing aria-selected, focusout restores tabindex="0" to selected tab
+		await selectorSession.evaluate(`document.getElementById('manual-tab-recent').focus()`);
+		await pressKey('ArrowRight', 'ArrowRight', 39);
+		const manualDuringArrow = await selectorSession.evaluate<{
+			activeId: string;
+			selectedId: string;
+			tabStops: string[];
+		}>(`
+			(() => {
+				const tabs = Array.from(document.querySelectorAll('#manual-tabs-wrap [role="tab"]'));
+				return {
+					activeId: document.activeElement?.id ?? '',
+					selectedId: tabs.find((t) => t.getAttribute('aria-selected') === 'true')?.id ?? '',
+					tabStops: tabs.map((t) => t.getAttribute('tabindex') ?? ''),
+				};
+			})()
+		`);
+		expect(manualDuringArrow).toEqual({
+			activeId: 'manual-tab-top',
+			selectedId: 'manual-tab-recent',
+			tabStops: ['-1', '0'],
+		});
+
+		await selectorSession.evaluate(`document.getElementById('after-selectors').focus()`);
+		const manualAfterFocusOut = await selectorSession.evaluate<string[]>(`
+			Array.from(document.querySelectorAll('#manual-tabs-wrap [role="tab"]')).map((t) => t.getAttribute('tabindex') ?? '')
+		`);
+		expect(manualAfterFocusOut).toEqual(['0', '-1']);
+	});
+
+	it('applies distinct Highlight, ButtonText, GrayText, swatch preservation, and focus-visible outlines under emulated forced-colors: active', async () => {
+		await selectorSession.send('Emulation.setEmulatedMedia', {
+			features: [{ name: 'forced-colors', value: 'active' }],
+		});
+		try {
+			// Activate keyboard focus modality on active ChipToggle so :focus-visible matches
+			await selectorSession.evaluate(`document.getElementById('before-selectors').focus()`);
+			await selectorSession.send('Input.dispatchKeyEvent', {
+				type: 'keyDown',
+				key: 'Tab',
+				code: 'Tab',
+				windowsVirtualKeyCode: 9,
+			});
+			await selectorSession.send('Input.dispatchKeyEvent', {
+				type: 'keyUp',
+				key: 'Tab',
+				code: 'Tab',
+				windowsVirtualKeyCode: 9,
+			});
+
+			const forcedStyles = await selectorSession.evaluate<{
+				mediaMatches: boolean;
+				chipFocused: {
+					forcedColorAdjust: string;
+					borderWidth: string;
+					bg: string;
+					fg: string;
+					outlineStyle: string;
+					outlineWidth: string;
+					outlineColor: string;
+					boxShadow: string;
+				};
+				chipDisabled: {
+					borderColor: string;
+					fg: string;
+				};
+				radioIdle: { borderWidth: string; bg: string; fg: string; borderColor: string };
+				radioActive: { forcedColorAdjust: string; borderWidth: string; bg: string; fg: string; borderColor: string };
+				tabIdle: { borderWidth: string; bg: string; fg: string };
+				tabActive: { forcedColorAdjust: string; borderWidth: string; bg: string; fg: string; barBg: string };
+				pickerIdle: { borderWidth: string; bg: string; fg: string };
+				pickerActive: { forcedColorAdjust: string; borderWidth: string; bg: string; fg: string };
+				swatchBg: string;
+			}>(`
+				(() => {
+					const chipFocusedEl = document.querySelector('#chip-wrap button');
+					const chipFocusedCs = getComputedStyle(chipFocusedEl);
+					const chipDisabledCs = getComputedStyle(document.querySelector('#labelled-chip-wrap button:disabled'));
+
+					const radios = document.querySelectorAll('#radio-timing-wrap [role="radio"]');
+					const radioIdleCs = getComputedStyle(radios[0]);
+					const radioActiveCs = getComputedStyle(radios[2]);
+
+					const tabActiveEl = document.querySelector('#tabs-wrap [role="tab"][aria-selected="true"]');
+					const tabIdleEl = document.querySelector('#tabs-wrap [role="tab"][aria-selected="false"]:not(:disabled)');
+					const tabActiveCs = getComputedStyle(tabActiveEl);
+					const tabIdleCs = getComputedStyle(tabIdleEl);
+					const barCs = getComputedStyle(tabActiveEl.querySelector('.segmented-tab-bar'));
+
+					const pickerActiveCs = getComputedStyle(
+						document.querySelector('#appearance-wrap [aria-labelledby="appearance-color-mode-legend"] [role="radio"][aria-checked="true"]'),
+					);
+					const pickerIdleCs = getComputedStyle(
+						document.querySelector('#appearance-wrap [aria-labelledby="appearance-color-mode-legend"] [role="radio"][aria-checked="false"]'),
+					);
+					const swatchCellCs = getComputedStyle(document.querySelector('#appearance-wrap .theme-picker-swatch > span'));
+
+					return {
+						mediaMatches: window.matchMedia('(forced-colors: active)').matches,
+						chipFocused: {
+							forcedColorAdjust: chipFocusedCs.forcedColorAdjust,
+							borderWidth: chipFocusedCs.borderTopWidth,
+							bg: chipFocusedCs.backgroundColor,
+							fg: chipFocusedCs.color,
+							outlineStyle: chipFocusedCs.outlineStyle,
+							outlineWidth: chipFocusedCs.outlineWidth,
+							outlineColor: chipFocusedCs.outlineColor,
+							boxShadow: chipFocusedCs.boxShadow,
+						},
+						chipDisabled: {
+							borderColor: chipDisabledCs.borderTopColor,
+							fg: chipDisabledCs.color,
+						},
+						radioIdle: {
+							borderWidth: radioIdleCs.borderTopWidth,
+							bg: radioIdleCs.backgroundColor,
+							fg: radioIdleCs.color,
+							borderColor: radioIdleCs.borderTopColor,
+						},
+						radioActive: {
+							forcedColorAdjust: radioActiveCs.forcedColorAdjust,
+							borderWidth: radioActiveCs.borderTopWidth,
+							bg: radioActiveCs.backgroundColor,
+							fg: radioActiveCs.color,
+							borderColor: radioActiveCs.borderTopColor,
+						},
+						tabIdle: {
+							borderWidth: tabIdleCs.borderTopWidth,
+							bg: tabIdleCs.backgroundColor,
+							fg: tabIdleCs.color,
+						},
+						tabActive: {
+							forcedColorAdjust: tabActiveCs.forcedColorAdjust,
+							borderWidth: tabActiveCs.borderTopWidth,
+							bg: tabActiveCs.backgroundColor,
+							fg: tabActiveCs.color,
+							barBg: barCs.backgroundColor,
+						},
+						pickerIdle: {
+							borderWidth: pickerIdleCs.borderTopWidth,
+							bg: pickerIdleCs.backgroundColor,
+							fg: pickerIdleCs.color,
+						},
+						pickerActive: {
+							forcedColorAdjust: pickerActiveCs.forcedColorAdjust,
+							borderWidth: pickerActiveCs.borderTopWidth,
+							bg: pickerActiveCs.backgroundColor,
+							fg: pickerActiveCs.color,
+						},
+						swatchBg: swatchCellCs.backgroundColor,
+					};
+				})()
+			`);
+
+			expect(forcedStyles.mediaMatches).toBe(true);
+			// Active focused ChipToggle uses forced-color-adjust: none (preventing Canvas text backplates over Highlight), 2px Highlight border + Highlight fill + HighlightText fg + 2px solid Highlight focus outline
+			expect(forcedStyles.chipFocused.forcedColorAdjust).toBe('none');
+			expect(forcedStyles.chipFocused.borderWidth).toBe('2px');
+			expect(forcedStyles.chipFocused.outlineStyle).toBe('solid');
+			expect(forcedStyles.chipFocused.outlineWidth).toBe('2px');
+			expect(forcedStyles.chipFocused.outlineColor).toBe(forcedStyles.chipFocused.bg);
+			expect(forcedStyles.chipFocused.boxShadow).toBe('none');
+			expect(forcedStyles.chipFocused.fg).not.toBe(forcedStyles.chipFocused.bg);
+
+			// Disabled ChipToggle uses GrayText distinct from ButtonText
+			expect(forcedStyles.chipDisabled.fg).not.toBe(forcedStyles.radioIdle.fg);
+			expect(forcedStyles.chipDisabled.borderColor).toBe(forcedStyles.chipDisabled.fg);
+
+			// RadioGroup idle (1px ButtonText/ButtonFace) vs active (2px Highlight/HighlightText, forced-color-adjust: none)
+			expect(forcedStyles.radioIdle.borderWidth).toBe('1px');
+			expect(forcedStyles.radioActive.forcedColorAdjust).toBe('none');
+			expect(forcedStyles.radioActive.borderWidth).toBe('2px');
+			expect(forcedStyles.radioActive.bg).not.toBe(forcedStyles.radioIdle.bg);
+			expect(forcedStyles.radioActive.fg).not.toBe(forcedStyles.radioActive.bg);
+			expect(forcedStyles.radioActive.borderColor).toBe(forcedStyles.radioActive.bg);
+
+			// SegmentedTabs idle vs active + non-transparent HighlightText indicator bar
+			expect(forcedStyles.tabIdle.borderWidth).toBe('1px');
+			expect(forcedStyles.tabActive.forcedColorAdjust).toBe('none');
+			expect(forcedStyles.tabActive.borderWidth).toBe('2px');
+			expect(forcedStyles.tabActive.bg).toBe(forcedStyles.radioActive.bg);
+			expect(forcedStyles.tabActive.barBg).toBe(forcedStyles.tabActive.fg);
+			expect(forcedStyles.tabActive.barBg).not.toBe('rgba(0, 0, 0, 0)');
+
+			// ThemePicker options + preserved palette swatches
+			expect(forcedStyles.pickerIdle.borderWidth).toBe('1px');
+			expect(forcedStyles.pickerActive.forcedColorAdjust).toBe('none');
+			expect(forcedStyles.pickerActive.borderWidth).toBe('2px');
+			expect(forcedStyles.pickerActive.bg).toBe(forcedStyles.radioActive.bg);
+			expect(forcedStyles.pickerActive.fg).toBe(forcedStyles.radioActive.fg);
+			expect(forcedStyles.swatchBg).not.toBe('rgba(0, 0, 0, 0)');
+		} finally {
+			await selectorSession.send('Emulation.setEmulatedMedia', {
+				features: [{ name: 'forced-colors', value: 'none' }],
+			});
+		}
 	});
 });
 
@@ -1086,6 +1949,23 @@ describe('ThemePicker and +page.svelte ARIA wiring', () => {
 		expect(themePickerSource).toContain('id="appearance-theme-legend"');
 		expect(themePickerSource).toContain('labelledBy="appearance-theme-legend"');
 		expect(themePickerSource.match(/<RadioGroup/g)).toHaveLength(2);
+		expect(themePickerSource).toContain('border: 2px solid var(--control-border-strong, currentColor)');
+		expect(themePickerSource).toContain('strokeWidth={radio.checked ? 2.2 : 1.8}');
+		expect(themePickerSource).toContain('forced-color-adjust: none');
+
+		const pickerHtml = render(ThemePicker, { props: { compact: false } }).body;
+		const modeSectionMatch = pickerHtml.match(
+			/aria-labelledby="appearance-color-mode-legend"[\s\S]*?<\/fieldset>/,
+		);
+		expect(modeSectionMatch).not.toBeNull();
+		const modeHtml = modeSectionMatch![0];
+		expect(modeHtml.match(/data-active="true"/g)).toHaveLength(1);
+		expect(modeHtml.match(/data-active="false"/g)).toHaveLength(2);
+		// Active mode radio renders both mode icon and Check SVG (4 total SVGs across 3 mode buttons: 2 on active + 1 each on 2 inactive)
+		expect(modeHtml.match(/<svg\b/g)).toHaveLength(4);
+		expect(modeHtml).toContain('stroke-width="2.2"');
+		expect(modeHtml).toContain('font-semibold');
+		expect(modeHtml).toContain('focus-ring');
 
 		const switchControlAst = collectAstElements(
 			parse(
