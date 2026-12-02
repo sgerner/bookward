@@ -474,6 +474,11 @@ def _read_date_value(value):
         return raw
     except ValueError:
         pass
+    for fmt in ("%B %d, %Y", "%b %d, %Y", "%d %B %Y", "%d %b %Y"):
+        try:
+            return datetime.strptime(raw, fmt).date().isoformat()
+        except ValueError:
+            continue
     try:
         parsedate_to_datetime(raw)
     except (TypeError, ValueError, IndexError, OverflowError):
@@ -1561,13 +1566,219 @@ def metadata_url(value, fallback=""):
             return str(parsed)
     return ""
 
-STORYGRAPH_IDENTIFYING_HEADERS = frozenset(
-    {"Read Status", "ISBN/UID", "Star Rating", "Last Date Read", "Dates Read"}
+SUPPORTED_IMPORT_FORMATS_ERROR = (
+    "CSV or TSV must match Goodreads, The StoryGraph, BookWyrm, Calibre, "
+    "Open Library, OpenReads, or LibraryThing export format"
 )
+STORYGRAPH_IDENTIFYING_HEADERS = frozenset(
+    {"read status", "isbn/uid", "star rating", "last date read", "dates read"}
+)
+BOOKWYRM_IDENTIFYING_HEADERS = frozenset(
+    {
+        "author_text",
+        "author text",
+        "inventaire_id",
+        "review_cw",
+        "openlibrary_key",
+        "goodreads_key",
+        "librarything_key",
+        "shelf_name",
+    }
+)
+LIBRARYTHING_AUTHOR_HEADERS = frozenset(
+    {
+        "primary author",
+        "primary_author",
+        "author (first, last)",
+        "author (last, first)",
+        "other authors",
+        "secondary author",
+    }
+)
+LIBRARYTHING_IDENTIFYING_HEADERS = frozenset(
+    {
+        "collections",
+        "collection",
+        "bcid",
+        "ddc",
+        "lcc",
+        "dewey decimal",
+        "isbns",
+        "date entered",
+        "entry date",
+        "date acquired",
+        "date ended",
+        "sort character",
+    }
+)
+OPENLIBRARY_IDENTIFYING_HEADERS = frozenset(
+    {
+        "work id",
+        "work_id",
+        "edition id",
+        "edition_id",
+        "edition count",
+        "edition_count",
+        "bookshelf",
+        "my ratings",
+        "my_ratings",
+        "ratingsdate",
+        "ratings date",
+        "ratings_date",
+        "rating date",
+        "first publish year",
+        "first_publish_year",
+    }
+)
+OPENREADS_IDENTIFYING_HEADERS = frozenset(
+    {
+        "olid",
+        "my_review",
+        "book_format",
+        "book format",
+        "book_type",
+        "book type",
+        "finish_date",
+        "finish date",
+        "start_date",
+        "start date",
+        "readings",
+        "finish_date_0",
+        "start_date_0",
+    }
+)
+GOODREADS_IDENTIFYING_HEADERS = frozenset(
+    {
+        "exclusive shelf",
+        "my rating",
+        "author l-f",
+        "bookshelves",
+        "bookshelves with positions",
+        "additional authors",
+    }
+)
+CALIBRE_EXCLUSIVE_HEADERS = frozenset(
+    {
+        "author_sort",
+        "author sort",
+        "title_sort",
+        "title sort",
+        "series_index",
+        "series index",
+        "library_name",
+        "library name",
+        "ondevice",
+        "on device",
+        "uuid",
+    }
+)
+CALIBRE_IDENTIFYING_HEADERS = CALIBRE_EXCLUSIVE_HEADERS | frozenset(
+    {
+        "pubdate",
+        "timestamp",
+        "identifiers",
+        "formats",
+        "isbn",
+        "rating",
+        "tags",
+        "comments",
+        "size",
+    }
+)
+SHELF_CAPABLE_HEADERS_BY_SOURCE: dict[str, frozenset[str]] = {
+    "goodreads_csv": frozenset({"exclusive shelf", "shelf"}),
+    "storygraph_csv": frozenset({"read status"}),
+    "bookwyrm_csv": frozenset({"shelf_name", "shelf", "shelves", "read_status", "status"}),
+    "openlibrary_csv": frozenset({"bookshelf", "shelf", "reading log", "reading_log", "status"}),
+    "openreads_csv": frozenset({"status", "tags"}),
+    "calibre_csv": frozenset(
+        {
+            "tags",
+            "#status",
+            "#read_status",
+            "read_status",
+            "read status",
+            "status",
+            "#shelf",
+            "shelf",
+            "#read",
+            "read",
+        }
+    ),
+    "librarything_tsv": frozenset(
+        {"collections", "collection", "tags", "to read", "currently reading", "wishlist"}
+    ),
+}
+_COMPLETED_STATUS_VALUES = frozenset(
+    {
+        "read",
+        "already read",
+        "already-read",
+        "already_read",
+        "finished",
+        "completed",
+        "read but unowned",
+    }
+)
+_TO_READ_STATUS_VALUES = frozenset(
+    {
+        "to-read",
+        "to read",
+        "to_read",
+        "want to read",
+        "want-to-read",
+        "want_to_read",
+        "for later",
+        "for-later",
+        "for_later",
+        "wishlist",
+        "tbr",
+        "plan to read",
+        "plan-to-read",
+        "plan_to_read",
+        "planned",
+    }
+)
+_CURRENTLY_READING_STATUS_VALUES = frozenset(
+    {
+        "currently-reading",
+        "currently reading",
+        "currently_reading",
+        "reading",
+        "in progress",
+        "in-progress",
+        "in_progress",
+    }
+)
+_ABANDONED_OR_UNREAD_STATUS_VALUES = frozenset(
+    {
+        "abandoned",
+        "did-not-finish",
+        "did not finish",
+        "did_not_finish",
+        "dnf",
+        "stopped-reading",
+        "stopped reading",
+        "stopped_reading",
+        "unfinished",
+        "dropped",
+        "unread",
+        "not read",
+        "not-read",
+        "not_read",
+        "paused",
+    }
+)
+_TRUTHY_BOOL_VALUES = frozenset({"true", "yes", "1", "y"})
+_FALSY_BOOL_VALUES = frozenset({"false", "no", "0", "n"})
 _STORYGRAPH_AUTHOR_SUFFIXES = frozenset(
     {"jr", "sr", "ii", "iii", "iv", "v", "vi", "vii", "viii"}
 )
+_SURNAME_PARTICLES = frozenset(
+    {"da", "de", "del", "della", "di", "du", "la", "le", "st", "st.", "van", "von"}
+)
 _STORYGRAPH_ISBN_CANDIDATE_RE = re.compile(r"^[0-9\s-]+[0-9Xx]?$")
+_CALIBRE_STAR_GLYPH_RE = re.compile(r"^[★☆½\s]+$")
 _GOODREADS_ABANDONED_SHELF_TOKENS = frozenset(
     {"dnf", "dnfed", "abandon", "abandoned", "unfinished"}
 )
@@ -1578,13 +1789,175 @@ _GOODREADS_ABANDONED_SHELF_PHRASES = (
 )
 
 
+def _normalize_header_name(name: object) -> str:
+    if name is None:
+        return ""
+    cleaned = str(name).strip()
+    if len(cleaned) >= 2 and cleaned[0] == "'" and cleaned[-1] == "'":
+        cleaned = cleaned[1:-1].strip()
+    return re.sub(r"\s+", " ", cleaned).casefold()
+
+
 def _detect_csv_source(fieldnames) -> str:
-    headers = {str(name).strip() for name in (fieldnames or ()) if name is not None}
-    if {"Title", "Author"}.issubset(headers):
-        return "goodreads_csv"
-    if {"Title", "Authors"}.issubset(headers) and (headers & STORYGRAPH_IDENTIFYING_HEADERS):
+    headers = {_normalize_header_name(name) for name in (fieldnames or ()) if name is not None}
+    headers.discard("")
+    if "title" not in headers:
+        raise ValueError(SUPPORTED_IMPORT_FORMATS_ERROR)
+    has_author_col = bool(headers & {"author", "authors"})
+    if "author_text" in headers or "author text" in headers or (
+        has_author_col and (headers & BOOKWYRM_IDENTIFYING_HEADERS)
+    ):
+        return "bookwyrm_csv"
+    if (headers & LIBRARYTHING_AUTHOR_HEADERS) or (
+        has_author_col and (headers & LIBRARYTHING_IDENTIFYING_HEADERS)
+    ):
+        return "librarything_tsv"
+    if (
+        "authors" in headers
+        and (headers & STORYGRAPH_IDENTIFYING_HEADERS)
+        and not (headers & CALIBRE_EXCLUSIVE_HEADERS)
+    ):
         return "storygraph_csv"
-    raise ValueError("CSV must match Goodreads or The StoryGraph export format")
+    if has_author_col and (headers & OPENLIBRARY_IDENTIFYING_HEADERS):
+        return "openlibrary_csv"
+    if has_author_col and (
+        (headers & OPENREADS_IDENTIFYING_HEADERS)
+        or ("status" in headers and "author" in headers and not (headers & GOODREADS_IDENTIFYING_HEADERS))
+    ):
+        return "openreads_csv"
+    if "authors" in headers and (
+        (headers & CALIBRE_IDENTIFYING_HEADERS)
+        or any(header.startswith("#") for header in headers)
+    ):
+        return "calibre_csv"
+    if "author" in headers:
+        return "goodreads_csv"
+    raise ValueError(SUPPORTED_IMPORT_FORMATS_ERROR)
+
+
+def _open_tabular_rows(text: str) -> tuple[list[str], str, object]:
+    first_line = next((line for line in text.splitlines() if line.strip()), "")
+    delimiters = ("\t", ",") if first_line.count("\t") > first_line.count(",") else (",", "\t")
+    for delimiter in delimiters:
+        row_iter = csv.reader(io.StringIO(text), delimiter=delimiter)
+        raw_headers = next(row_iter, None)
+        if not raw_headers:
+            continue
+        try:
+            source = _detect_csv_source(raw_headers)
+        except ValueError:
+            continue
+        normalized_headers = [_normalize_header_name(name) for name in raw_headers]
+        return normalized_headers, source, row_iter
+    row_iter = csv.reader(io.StringIO(text), delimiter=delimiters[0])
+    raw_headers = next(row_iter, None)
+    _detect_csv_source(raw_headers)
+    raise ValueError(SUPPORTED_IMPORT_FORMATS_ERROR)
+
+
+def _split_author_contributors(value: object) -> tuple[str, str]:
+    raw = str(value or "").strip()
+    if not raw:
+        return "", ""
+    if "&" in raw or ";" in raw or "|" in raw:
+        contributors = [part.strip() for part in re.split(r"\s*[&;|]\s*", raw) if part.strip()]
+    else:
+        comma_parts = [part.strip() for part in raw.split(",") if part.strip()]
+        contributors = []
+        index = 0
+        while index < len(comma_parts):
+            current = comma_parts[index]
+            if (
+                index + 1 < len(comma_parts)
+                and comma_parts[index + 1].rstrip(".").casefold() in _STORYGRAPH_AUTHOR_SUFFIXES
+            ):
+                current = f"{current}, {comma_parts[index + 1]}"
+                index += 2
+            else:
+                index += 1
+            contributors.append(current)
+    if not contributors:
+        return "", ""
+    primary = contributors[0][:300]
+    additional = ", ".join(contributors[1:])[:500]
+    return primary, additional
+
+
+def _flip_last_first_author(value: object) -> str:
+    raw = str(value or "").strip()
+    if not raw or "," not in raw:
+        return raw[:300]
+    parts = [part.strip() for part in raw.split(",") if part.strip()]
+    if len(parts) == 2:
+        if parts[1].rstrip(".").casefold() in _STORYGRAPH_AUTHOR_SUFFIXES:
+            return f"{parts[0]}, {parts[1]}"[:300]
+        return f"{parts[1]} {parts[0]}"[:300]
+    if len(parts) == 3 and parts[2].rstrip(".").casefold() in _STORYGRAPH_AUTHOR_SUFFIXES:
+        return f"{parts[1]} {parts[0]}, {parts[2]}"[:300]
+    if len(parts) == 3 and parts[1].rstrip(".").casefold() in _STORYGRAPH_AUTHOR_SUFFIXES:
+        return f"{parts[2]} {parts[0]}, {parts[1]}"[:300]
+    return raw[:300]
+
+
+def _calibre_authors(authors_raw: str, author_sort_raw: str) -> tuple[str, str]:
+    raw = authors_raw.strip()
+    if not raw and author_sort_raw.strip():
+        parts = [
+            _flip_last_first_author(part)
+            for part in re.split(r"\s*[&;]\s*", author_sort_raw)
+            if part.strip()
+        ]
+        if not parts:
+            return "", ""
+        return parts[0][:300], ", ".join(parts[1:])[:500]
+    if "&" in raw or ";" in raw:
+        return _split_author_contributors(raw)
+    if "," in raw:
+        if author_sort_raw.strip() and raw.casefold() == author_sort_raw.strip().casefold():
+            return _flip_last_first_author(raw), ""
+        parts = [part.strip() for part in raw.split(",") if part.strip()]
+        if len(parts) == 2 and parts[1].rstrip(".").casefold() not in _STORYGRAPH_AUTHOR_SUFFIXES:
+            left_words = parts[0].split()
+            right_words = parts[1].split()
+            looks_like_last_first = (
+                len(left_words) == 1
+                or (len(left_words) == 2 and left_words[0].casefold() in _SURNAME_PARTICLES)
+            ) and (
+                len(right_words) == 1
+                or any(len(word.rstrip(".")) == 1 and word.endswith(".") for word in right_words)
+            )
+            if looks_like_last_first:
+                return f"{parts[1]} {parts[0]}"[:300], ""
+    return _split_author_contributors(raw)
+
+
+def _librarything_authors(row_map: dict[str, str]) -> tuple[str, str]:
+    first_last = row_map.get("author (first, last)", "")
+    if first_last:
+        primary = first_last[:300]
+    else:
+        raw_primary = (
+            row_map.get("primary author")
+            or row_map.get("primary_author")
+            or row_map.get("author (last, first)")
+            or row_map.get("author")
+            or row_map.get("authors")
+            or ""
+        )
+        primary = _flip_last_first_author(raw_primary)
+    secondary_raw = row_map.get("other authors") or row_map.get("secondary author") or ""
+    if not secondary_raw:
+        return primary, ""
+    if ";" in secondary_raw or "|" in secondary_raw:
+        secondary_parts = [
+            _flip_last_first_author(part)
+            for part in re.split(r"\s*[;|]\s*", secondary_raw)
+            if part.strip()
+        ]
+    else:
+        sec_primary, sec_rest = _split_author_contributors(secondary_raw)
+        secondary_parts = [p for p in (sec_primary, sec_rest) if p]
+    return primary, ", ".join(secondary_parts)[:500]
 
 
 def _storygraph_authors(value) -> tuple[str, str]:
@@ -1609,6 +1982,40 @@ def _storygraph_isbn(value) -> str | None:
     if not cleaned or not _STORYGRAPH_ISBN_CANDIDATE_RE.fullmatch(cleaned):
         return None
     return canonical_isbn(cleaned) or None
+
+
+def _extract_canonical_isbn(*values: object, identifiers: object = "") -> str | None:
+    candidates: list[str] = []
+    for raw_value in values:
+        text = str(raw_value or "").strip()
+        if not text:
+            continue
+        for token in re.split(r"[,;|/]+", text):
+            cleaned = token.strip().strip("=\"[]'").strip()
+            if cleaned.casefold().startswith("isbn:"):
+                cleaned = cleaned[5:].strip()
+            if cleaned and _STORYGRAPH_ISBN_CANDIDATE_RE.fullmatch(cleaned):
+                candidates.append(cleaned)
+    id_text = str(identifiers or "").strip()
+    if id_text:
+        for token in re.split(r"[,;|]+", id_text):
+            cleaned = token.strip().strip("=\"[]'").strip()
+            if not cleaned.casefold().startswith("isbn:"):
+                continue
+            cleaned = cleaned[5:].strip()
+            if cleaned and _STORYGRAPH_ISBN_CANDIDATE_RE.fullmatch(cleaned):
+                candidates.append(cleaned)
+    fallback_isbn13 = ""
+    for candidate in candidates:
+        valid = canonical_isbn(candidate)
+        if not valid:
+            continue
+        digits = re.sub(r"[^0-9Xx]", "", candidate)
+        if len(digits) == 13:
+            return valid
+        if not fallback_isbn13:
+            fallback_isbn13 = valid
+    return fallback_isbn13 or None
 
 
 def _goodreads_isbn(isbn13_value, isbn_value) -> str | None:
@@ -1731,45 +2138,421 @@ def _storygraph_read_date(last_date_read, dates_read) -> str | None:
     return best_date
 
 
-def import_csv(content: bytes) -> dict[str, int | str]:
+def _latest_read_date(*values: object) -> str | None:
+    best_date: str | None = None
+    best_day = None
+    for raw in values:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        direct = _read_date_value(text)
+        if direct is not None:
+            day = read_day(direct)
+            if best_date is None or (day is not None and (best_day is None or day >= best_day)):
+                best_date = direct
+                best_day = day
+            continue
+        for chunk in re.split(r"[;,]", text):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            if "|" in chunk:
+                pipe_parts = [part.strip() for part in chunk.split("|")]
+                candidate = (
+                    _read_date_value(pipe_parts[1])
+                    if len(pipe_parts) >= 2 and pipe_parts[1]
+                    else None
+                )
+                if candidate is None:
+                    for part in reversed(pipe_parts):
+                        candidate = _read_date_value(part)
+                        if candidate is not None:
+                            break
+            else:
+                candidate = _storygraph_completion_date_from_entry(chunk)
+            if candidate is None:
+                continue
+            day = read_day(candidate)
+            if best_date is None or (day is not None and (best_day is None or day >= best_day)):
+                best_date = candidate
+                best_day = day
+    return best_date
+
+
+def _first_present(row_map: dict[str, str], *keys: str) -> str:
+    for key in keys:
+        value = row_map.get(key, "")
+        if value:
+            return value
+    return ""
+
+
+def _split_tokens(raw: str) -> list[str]:
+    if not raw:
+        return []
+    tokens = (
+        raw.split("|||||")
+        if "|||||" in raw
+        else re.split(r"[,;|]", raw)
+    )
+    return [re.sub(r"\s+", " ", token).strip().casefold() for token in tokens if token.strip()]
+
+
+def _classify_exclusive_shelf(raw: str) -> str:
+    if not raw:
+        return "read"
+    tokens = _split_tokens(raw)
+    if not tokens:
+        return "read"
+    if any(token in _ABANDONED_OR_UNREAD_STATUS_VALUES for token in tokens):
+        return "skip"
+    if any(token in _COMPLETED_STATUS_VALUES for token in tokens):
+        return "read"
+    if any(token in _CURRENTLY_READING_STATUS_VALUES for token in tokens):
+        return "currently-reading"
+    if any(token in _TO_READ_STATUS_VALUES for token in tokens):
+        return "to-read"
+    return "skip"
+
+
+def _classify_tags_only(raw: str) -> str:
+    tokens = _split_tokens(raw)
+    if any(token in _ABANDONED_OR_UNREAD_STATUS_VALUES for token in tokens):
+        return "skip"
+    if any(token in _COMPLETED_STATUS_VALUES for token in tokens):
+        return "read"
+    if any(token in _CURRENTLY_READING_STATUS_VALUES for token in tokens):
+        return "currently-reading"
+    if any(token in _TO_READ_STATUS_VALUES for token in tokens):
+        return "to-read"
+    return "read"
+
+
+def _parse_row_rating(rating_raw: str, *, source: str, row_number: int, title: str) -> float | None:
+    if not rating_raw:
+        return None
+    if source == "calibre_csv":
+        if _CALIBRE_STAR_GLYPH_RE.fullmatch(rating_raw):
+            stars = rating_raw.count("★") + (0.5 if "½" in rating_raw else 0.0)
+            if not 0 <= stars <= 5:
+                raise ValueError(
+                    f"CSV row {row_number} ({title!r}): rating must be between 0 and 5. No books were imported."
+                )
+            return stars or None
+        try:
+            raw_calibre = float(rating_raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"CSV row {row_number} ({title!r}): rating must be numeric and between 0 and 10 (0 to 5 stars). No books were imported."
+            ) from exc
+        if not math.isfinite(raw_calibre) or not 0 <= raw_calibre <= 10:
+            raise ValueError(
+                f"CSV row {row_number} ({title!r}): rating must be between 0 and 10 (0 to 5 stars). No books were imported."
+            )
+        return (raw_calibre / 2.0) or None
+    try:
+        rating = float(rating_raw or 0) or None
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"CSV row {row_number} ({title!r}): rating must be numeric and between 0 and 5. No books were imported."
+        ) from exc
+    if rating is not None and (not math.isfinite(rating) or not 0 <= rating <= 5):
+        raise ValueError(
+            f"CSV row {row_number} ({title!r}): rating must be between 0 and 5. No books were imported."
+        )
+    return rating
+
+
+def import_csv(content: bytes, *, connection=None) -> dict[str, int | str]:
     if len(content) > 10_000_000: raise ValueError("CSV is larger than 10 MB")
     try:
         text = content.decode("utf-8-sig", errors="strict")
     except UnicodeDecodeError as exc:
         raise ValueError("CSV must be UTF-8 encoded") from exc
-    reader = csv.DictReader(io.StringIO(text))
-    if reader.fieldnames:
-        reader.fieldnames = [
-            name.strip() if isinstance(name, str) else name
-            for name in reader.fieldnames
-        ]
-    source = _detect_csv_source(reader.fieldnames)
-    shelf_header = "Read Status" if source == "storygraph_csv" else "Exclusive Shelf"
-    has_shelf_column = shelf_header in (reader.fieldnames or [])
+    try:
+        normalized_headers, source, row_iter = _open_tabular_rows(text)
+    except csv.Error as exc:
+        raise ValueError("CSV is malformed") from exc
+    header_set = {header for header in normalized_headers if header}
+    has_shelf_column = bool(header_set & SHELF_CAPABLE_HEADERS_BY_SOURCE[source]) or (
+        source == "calibre_csv" and any(header.startswith("#") for header in header_set)
+    )
     shelf_rows: list[tuple] = []
     parsed_reads: dict[tuple[str, ...], dict] = {}
     raw_read_keys: list[tuple[str, str]] = []
     try:
-        for row_number, source_row in enumerate(reader, start=2):
+        for row_number, raw_cells in enumerate(row_iter, start=2):
             if row_number > 20_001: raise ValueError("CSV exceeds the 20,000-book limit")
-            # DictReader uses None for fields omitted from a truncated row.
-            title = str(source_row.get("Title") or "").strip()[:500]
+            if not any(str(cell or "").strip() for cell in raw_cells):
+                continue
+            row_map: dict[str, str] = {}
+            for header, cell in zip(normalized_headers, raw_cells):
+                if not header:
+                    continue
+                val = str(cell or "").strip()
+                if header not in row_map or (val and not row_map[header]):
+                    row_map[header] = val
+            title = row_map.get("title", "")[:500]
+            added_at: str | None = None
             if source == "storygraph_csv":
-                author, additional_authors = _storygraph_authors(source_row.get("Authors"))
-                shelf = str(source_row.get("Read Status") or "").strip().lower()
-                isbn = _storygraph_isbn(source_row.get("ISBN/UID"))
-                rating_raw = str(source_row.get("Star Rating") or "").strip()
+                author, additional_authors = _storygraph_authors(row_map.get("authors"))
+                shelf = row_map.get("read status", "").lower()
+                isbn = _storygraph_isbn(row_map.get("isbn/uid"))
+                rating_raw = row_map.get("star rating", "")
                 read_at = _storygraph_read_date(
-                    source_row.get("Last Date Read"),
-                    source_row.get("Dates Read"),
+                    row_map.get("last date read"),
+                    row_map.get("dates read"),
                 )
+                added_at = _read_date_value(row_map.get("date added"))
+            elif source == "bookwyrm_csv":
+                author, additional_authors = _split_author_contributors(
+                    _first_present(row_map, "author_text", "author text", "authors", "author")
+                )
+                isbn = _extract_canonical_isbn(
+                    row_map.get("isbn_13"),
+                    row_map.get("isbn 13"),
+                    row_map.get("isbn13"),
+                    row_map.get("isbn_10"),
+                    row_map.get("isbn 10"),
+                    row_map.get("isbn10"),
+                    row_map.get("isbn"),
+                )
+                rating_raw = row_map.get("rating", "")
+                read_at = _latest_read_date(
+                    row_map.get("finish_dates"),
+                    row_map.get("finished_reading"),
+                    row_map.get("finish_date"),
+                    row_map.get("finish date"),
+                    row_map.get("dates_read"),
+                    row_map.get("date_read"),
+                    row_map.get("date read"),
+                )
+                added_at = _latest_read_date(
+                    row_map.get("shelved_date"),
+                    row_map.get("date_added"),
+                    row_map.get("date added"),
+                    row_map.get("added_date"),
+                    row_map.get("start_dates"),
+                    row_map.get("started_reading"),
+                )
+                shelf_raw = _first_present(
+                    row_map, "shelf_name", "shelf", "shelves", "read_status", "status"
+                )
+                stopped_raw = _first_present(row_map, "stopped_dates", "stopped_reading")
+                if not shelf_raw and stopped_raw and read_at is None:
+                    shelf = "skip"
+                else:
+                    shelf = _classify_exclusive_shelf(shelf_raw)
+            elif source == "calibre_csv":
+                author, additional_authors = _calibre_authors(
+                    row_map.get("authors", ""),
+                    _first_present(row_map, "author_sort", "author sort"),
+                )
+                isbn = _extract_canonical_isbn(
+                    row_map.get("isbn"),
+                    row_map.get("isbn13"),
+                    row_map.get("isbn10"),
+                    identifiers=row_map.get("identifiers", ""),
+                )
+                rating_raw = _first_present(row_map, "rating", "#rating")
+                read_at = _latest_read_date(
+                    row_map.get("#date_read"),
+                    row_map.get("#read_date"),
+                    row_map.get("#last_read"),
+                    row_map.get("#finished"),
+                    row_map.get("date_read"),
+                    row_map.get("date read"),
+                    row_map.get("read_date"),
+                    row_map.get("read date"),
+                    row_map.get("last_date_read"),
+                    row_map.get("finish_date"),
+                )
+                added_at = _read_date_value(
+                    _first_present(row_map, "date added", "date_added", "timestamp")
+                )
+                explicit_status = _first_present(
+                    row_map,
+                    "#status",
+                    "#read_status",
+                    "read_status",
+                    "read status",
+                    "status",
+                    "#shelf",
+                    "shelf",
+                    "exclusive shelf",
+                )
+                bool_read = _first_present(row_map, "#read", "read").casefold()
+                tags_raw = row_map.get("tags", "")
+                if explicit_status:
+                    shelf = _classify_exclusive_shelf(explicit_status)
+                elif bool_read in _TRUTHY_BOOL_VALUES:
+                    shelf = "read"
+                elif bool_read in _FALSY_BOOL_VALUES:
+                    tag_shelf = _classify_tags_only(tags_raw)
+                    shelf = tag_shelf if tag_shelf in {"to-read", "currently-reading"} else "skip"
+                elif bool_read:
+                    shelf = _classify_exclusive_shelf(bool_read)
+                else:
+                    shelf = _classify_tags_only(tags_raw)
+            elif source == "openlibrary_csv":
+                author, additional_authors = _split_author_contributors(
+                    _first_present(row_map, "authors", "author")
+                )
+                isbn = _extract_canonical_isbn(
+                    row_map.get("isbn_13"),
+                    row_map.get("isbn 13"),
+                    row_map.get("isbn13"),
+                    row_map.get("isbn_10"),
+                    row_map.get("isbn 10"),
+                    row_map.get("isbn10"),
+                    row_map.get("isbn"),
+                    row_map.get("isbns"),
+                )
+                rating_raw = _first_present(
+                    row_map, "my ratings", "my_ratings", "my rating", "rating"
+                )
+                read_at = _latest_read_date(
+                    row_map.get("date read"),
+                    row_map.get("date_read"),
+                    row_map.get("ratingsdate"),
+                    row_map.get("ratings date"),
+                    row_map.get("ratings_date"),
+                    row_map.get("rating date"),
+                )
+                added_at = _read_date_value(
+                    _first_present(
+                        row_map,
+                        "date added",
+                        "date_added",
+                        "shelf date",
+                        "shelf_date",
+                        "ratingsdate",
+                        "ratings date",
+                        "ratings_date",
+                    )
+                )
+                shelf = _classify_exclusive_shelf(
+                    _first_present(
+                        row_map, "bookshelf", "shelf", "reading log", "reading_log", "status"
+                    )
+                )
+            elif source == "openreads_csv":
+                author, additional_authors = _split_author_contributors(
+                    _first_present(row_map, "author", "authors")
+                )
+                isbn = _extract_canonical_isbn(
+                    row_map.get("isbn_13"),
+                    row_map.get("isbn13"),
+                    row_map.get("isbn_10"),
+                    row_map.get("isbn10"),
+                    row_map.get("isbn"),
+                )
+                rating_raw = row_map.get("rating", "")
+                numbered_finish_dates = [
+                    val
+                    for key, val in row_map.items()
+                    if key.startswith("finish_date_") and val
+                ]
+                read_at = _latest_read_date(
+                    row_map.get("finish_date"),
+                    row_map.get("finish date"),
+                    row_map.get("date_read"),
+                    row_map.get("date read"),
+                    *numbered_finish_dates,
+                    row_map.get("readings"),
+                )
+                added_at = _latest_read_date(
+                    row_map.get("date_added"),
+                    row_map.get("date added"),
+                    row_map.get("start_date"),
+                    row_map.get("start date"),
+                )
+                status_raw = row_map.get("status", "").strip().casefold()
+                if status_raw == "0":
+                    shelf = "read"
+                elif status_raw == "1":
+                    shelf = "currently-reading"
+                elif status_raw == "2":
+                    shelf = "to-read"
+                elif status_raw == "3":
+                    shelf = "skip"
+                elif status_raw:
+                    shelf = _classify_exclusive_shelf(status_raw)
+                else:
+                    shelf = _classify_tags_only(row_map.get("tags", ""))
+            elif source == "librarything_tsv":
+                author, additional_authors = _librarything_authors(row_map)
+                isbn = _extract_canonical_isbn(
+                    row_map.get("isbn13"),
+                    row_map.get("isbn_13"),
+                    row_map.get("isbn"),
+                    row_map.get("isbns"),
+                    row_map.get("isbn10"),
+                    row_map.get("isbn_10"),
+                )
+                rating_raw = _first_present(row_map, "rating", "stars", "my rating")
+                read_at = _latest_read_date(
+                    row_map.get("date read"),
+                    row_map.get("date_read"),
+                    row_map.get("date ended"),
+                    row_map.get("date_ended"),
+                    row_map.get("reading dates"),
+                    row_map.get("finish date"),
+                )
+                added_at = _read_date_value(
+                    _first_present(
+                        row_map,
+                        "date entered",
+                        "date_entered",
+                        "entry date",
+                        "entry_date",
+                        "date acquired",
+                        "date added",
+                    )
+                )
+                collections_tokens = _split_tokens(
+                    _first_present(row_map, "collections", "collection")
+                )
+                tags_tokens = _split_tokens(row_map.get("tags", ""))
+                combined_tokens = collections_tokens + tags_tokens
+                currently_reading_flag = (
+                    row_map.get("currently reading", "").casefold() in _TRUTHY_BOOL_VALUES
+                )
+                to_read_flag = (
+                    row_map.get("to read", "").casefold() in _TRUTHY_BOOL_VALUES
+                    or row_map.get("wishlist", "").casefold() in _TRUTHY_BOOL_VALUES
+                )
+                if any(token in _ABANDONED_OR_UNREAD_STATUS_VALUES for token in combined_tokens):
+                    shelf = "skip"
+                elif any(token in _COMPLETED_STATUS_VALUES for token in collections_tokens):
+                    shelf = "read"
+                elif currently_reading_flag or any(
+                    token in _CURRENTLY_READING_STATUS_VALUES for token in combined_tokens
+                ):
+                    shelf = "currently-reading"
+                elif to_read_flag or any(
+                    token in _TO_READ_STATUS_VALUES for token in combined_tokens
+                ):
+                    shelf = "to-read"
+                elif (
+                    not collections_tokens
+                    or "your library" in collections_tokens
+                    or read_at is not None
+                    or any(token in _COMPLETED_STATUS_VALUES for token in tags_tokens)
+                ):
+                    shelf = "read"
+                else:
+                    shelf = "skip"
             else:
-                author = str(source_row.get("Author") or "").strip()[:300]
-                additional_authors = str(source_row.get("Additional Authors") or "").strip()[:500]
-                shelf = str(source_row.get("Exclusive Shelf") or "").strip().lower()
-                isbn = _goodreads_isbn(source_row.get("ISBN13"), source_row.get("ISBN"))
-                rating_raw = str(source_row.get("My Rating") or "").strip()
-                read_at = _read_date_value(source_row.get("Date Read"))
+                author = row_map.get("author", "")[:300]
+                additional_authors = _first_present(
+                    row_map, "additional authors", "additional_authors"
+                )[:500]
+                shelf = _first_present(row_map, "exclusive shelf", "shelf").lower()
+                isbn = _goodreads_isbn(row_map.get("isbn13"), row_map.get("isbn"))
+                rating_raw = _first_present(row_map, "my rating", "rating")
+                read_at = _read_date_value(_first_present(row_map, "date read", "date_read"))
+                added_at = _read_date_value(_first_present(row_map, "date added", "date_added"))
             if not title or not author: continue
             if shelf in {"to-read", "currently-reading"}:
                 shelf_rows.append(
@@ -1779,7 +2562,7 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                         author,
                         additional_authors,
                         isbn,
-                        _read_date_value(source_row.get("Date Added")),
+                        added_at,
                     )
                 )
                 continue
@@ -1788,12 +2571,9 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                 if source != "goodreads_csv" or _is_abandoned_goodreads_shelf(shelf):
                     continue
                 is_custom_goodreads_shelf = True
-            try:
-                rating = float(rating_raw or 0) or None
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"CSV row {row_number} ({title!r}): rating must be numeric and between 0 and 5. No books were imported.") from exc
-            if rating is not None and (not math.isfinite(rating) or not 0 <= rating <= 5):
-                raise ValueError(f"CSV row {row_number} ({title!r}): rating must be between 0 and 5. No books were imported.")
+            rating = _parse_row_rating(
+                rating_raw, source=source, row_number=row_number, title=title
+            )
             if is_custom_goodreads_shelf and read_at is None and (rating is None or rating <= 0):
                 continue
             raw_read_keys.append((title, author))
@@ -1813,29 +2593,50 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                 parsed_reads[work_key] = entry
     except csv.Error as exc:
         raise ValueError("CSV is malformed") from exc
+    from contextlib import nullcontext
     from .learning import attribute_read_outcomes
     count = len(parsed_reads)
     has_shelf_rows = bool(shelf_rows)
-    with transaction() as con:
+    shelf_source = source
+    shelf_replace_sources = (
+        ("goodreads_csv", "legacy") if source == "goodreads_csv" else (source,)
+    )
+    shelf_replace_marks = ",".join("?" for _ in shelf_replace_sources)
+    shelf_read_delete_sources = (
+        ("goodreads_csv", "goodreads_rss", "legacy")
+        if source == "goodreads_csv"
+        else (source,)
+    )
+    shelf_read_delete_marks = ",".join("?" for _ in shelf_read_delete_sources)
+    tx = nullcontext(connection) if connection is not None else transaction()
+    with tx as con:
         if count > 0:
             purge_demo_reads(con)
         previous_shelf_rows: list[dict] = []
-        if has_shelf_rows or (has_shelf_column and count == 0):
+        replace_shelf_rows = has_shelf_rows or (has_shelf_column and count == 0)
+        if replace_shelf_rows or raw_read_keys:
+            snapshot_sources = (
+                shelf_read_delete_sources if raw_read_keys else shelf_replace_sources
+            )
+            snapshot_marks = ",".join("?" for _ in snapshot_sources)
             previous_shelf_rows = [
                 dict(row)
                 for row in con.execute(
-                    "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
-                    "FROM goodreads_shelf_items WHERE source IN ('goodreads_csv', 'legacy')"
+                    "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
+                    f"FROM goodreads_shelf_items WHERE source IN ({snapshot_marks})",
+                    snapshot_sources,
                 ).fetchall()
             ]
+        if replace_shelf_rows:
             con.execute(
-                "DELETE FROM goodreads_shelf_items WHERE source IN ('goodreads_csv', 'legacy')"
+                f"DELETE FROM goodreads_shelf_items WHERE source IN ({shelf_replace_marks})",
+                shelf_replace_sources,
             )
         if shelf_rows:
             con.executemany(
                 "INSERT INTO goodreads_shelf_items("
                 "shelf, source, title, author, additional_authors, isbn, added_at"
-                ") VALUES(?, 'goodreads_csv', ?, ?, ?, ?, ?) "
+                ") VALUES(?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(source, title, author) DO UPDATE SET "
                 "shelf=excluded.shelf, "
                 "additional_authors=COALESCE(NULLIF(excluded.additional_authors, ''), "
@@ -1843,7 +2644,18 @@ def import_csv(content: bytes) -> dict[str, int | str]:
                 "isbn=COALESCE(excluded.isbn, goodreads_shelf_items.isbn), "
                 "added_at=COALESCE(excluded.added_at, goodreads_shelf_items.added_at), "
                 "updated_at=CURRENT_TIMESTAMP",
-                shelf_rows,
+                [
+                    (
+                        shelf_row[0],
+                        shelf_source,
+                        shelf_row[1],
+                        shelf_row[2],
+                        shelf_row[3],
+                        shelf_row[4],
+                        shelf_row[5],
+                    )
+                    for shelf_row in shelf_rows
+                ],
             )
         if parsed_reads:
             existing_by_work: dict[tuple[str, ...], dict] = {}
@@ -1898,9 +2710,16 @@ def import_csv(content: bytes) -> dict[str, int | str]:
             # Shelf-to-read promotion intentionally preserves prior scoring batches
             # and serving runs so `attribute_read_outcomes()` can link this completed
             # read to preceding impressions while the book remains in `reads`.
+            shelf_delete_query = (
+                "DELETE FROM goodreads_shelf_items "
+                f"WHERE source IN ({shelf_read_delete_marks}) AND title=? AND author=?"
+            )
             con.executemany(
-                "DELETE FROM goodreads_shelf_items WHERE title=? AND author=?",
-                shelf_delete_keys,
+                shelf_delete_query,
+                [
+                    (*shelf_read_delete_sources, title, author)
+                    for title, author in shelf_delete_keys
+                ],
             )
             con.executemany(
                 "INSERT INTO reads("
@@ -3461,17 +4280,29 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
         return
     from .identity import AsymmetricIdentityLookup
 
-    remaining_lookup = AsymmetricIdentityLookup.from_rows(
+    remaining_rows = [
         dict(row)
         for row in con.execute(
-            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
+            "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
             "FROM goodreads_shelf_items"
         ).fetchall()
+    ]
+    remaining_lookup = AsymmetricIdentityLookup.from_rows(remaining_rows)
+    remaining_suppressed_lookup = AsymmetricIdentityLookup.from_rows(
+        row
+        for row in remaining_rows
+        if row.get("shelf") in {"currently-reading", "did-not-finish"}
     )
+    previous_suppressed_candidates = [
+        row
+        for row in previous_rows
+        if row.get("shelf") in {"currently-reading", "did-not-finish"}
+        and not remaining_suppressed_lookup.matches(row)
+    ]
     removed_rows = [
         row for row in previous_rows if not remaining_lookup.matches(row)
     ]
-    if not removed_rows:
+    if not previous_suppressed_candidates and not removed_rows:
         return
     raw_reads = [
         dict(row)
@@ -3490,6 +4321,86 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
     read_lookup = AsymmetricIdentityLookup.from_rows(
         read_identity_rows_with_current_verified_work_ids(raw_reads, read_metadata_rows)
     )
+    cleared_suppressed_rows = [
+        row for row in previous_suppressed_candidates if not read_lookup.matches(row)
+    ]
+    if cleared_suppressed_rows:
+        cleared_suppressed_lookup = AsymmetricIdentityLookup.from_rows(
+            cleared_suppressed_rows
+        )
+        available_quality_cols = {
+            str(col[1])
+            for col in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
+        }
+        ol_expr = (
+            "q.openlibrary_work_id"
+            if "openlibrary_work_id" in available_quality_cols
+            else "''"
+        )
+        provider_id_expr = (
+            "q.provider_id" if "provider_id" in available_quality_cols else "''"
+        )
+        verified_expr = (
+            "COALESCE(q.isbn_verified, 0)"
+            if "isbn_verified" in available_quality_cols
+            else "0"
+        )
+        version_expr = (
+            "q.audit_version" if "audit_version" in available_quality_cols else "''"
+        )
+        hidden_candidates = [
+            dict(crow)
+            for crow in con.execute(
+                f"SELECT c.id, c.title, c.author, c.source_url, c.isbn13, c.isbn10, "
+                f"{ol_expr} AS quality_openlibrary_work_id, "
+                "q.work_id AS quality_work_id, q.provider AS quality_provider, "
+                f"{provider_id_expr} AS quality_provider_id, "
+                "q.isbn13 AS quality_isbn13, q.isbn10 AS quality_isbn10, "
+                f"{verified_expr} AS quality_isbn_verified, "
+                "q.quality_status AS quality_status, "
+                f"{version_expr} AS quality_audit_version "
+                "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+                "WHERE c.status='hidden'"
+            ).fetchall()
+        ]
+        unhide_ids = [
+            int(cdict["id"])
+            for cdict in hidden_candidates
+            if cleared_suppressed_lookup.matches(cdict)
+        ]
+        if unhide_ids:
+            marks = ",".join("?" for _ in unhide_ids)
+            con.execute(
+                f"""
+                UPDATE candidates
+                SET status='new', score=0, explanation='[]', score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
+                WHERE id IN ({marks})
+                  AND status='hidden'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM feedback f
+                      WHERE f.candidate_id = candidates.id
+                        AND f.undone_at IS NULL
+                        AND f.action IN ('reject', 'maybe_later')
+                        AND f.id = (
+                            SELECT MAX(f2.id) FROM feedback f2
+                            WHERE f2.candidate_id = candidates.id
+                              AND f2.undone_at IS NULL
+                        )
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM recommendation_events e
+                      WHERE e.candidate_id = candidates.id
+                        AND e.event_type IN ('reject', 'maybe_later')
+                        AND e.id = (
+                            SELECT MAX(e2.id) FROM recommendation_events e2
+                            WHERE e2.candidate_id = candidates.id
+                        )
+                  )
+                """,
+                unhide_ids,
+            )
+    if not removed_rows:
+        return
     # Intentional: books promoted from shelves into `reads` remain part
     # of the user's library and retain prior batches/runs so read-outcome
     # attribution and score provenance stay intact (erased via `read_ids`
@@ -3522,7 +4433,7 @@ def _apply_goodreads_shelves(
         previous_rows = [
             dict(row)
             for row in con.execute(
-                "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
+                "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
                 f"FROM goodreads_shelf_items WHERE source='goodreads_rss' AND shelf IN ({shelf_marks})",
                 updated_shelves,
             ).fetchall()
