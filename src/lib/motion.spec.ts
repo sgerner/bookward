@@ -36,6 +36,7 @@ vi.mock('$app/forms', () => ({
 }));
 
 import Page from '../routes/+page.svelte';
+import { load } from '../routes/+page.js';
 import LoginPage from '../routes/login/+page.svelte';
 
 function createSettingsPageData(deliveryStatus: 'pending' | 'sent' | 'failed') {
@@ -228,13 +229,17 @@ describe('shared reduced-motion module (src/lib/motion.ts)', () => {
 });
 
 describe('Settings Weekly Digest delivery status icon', () => {
-	it('renders a static Clock icon without animate-spin when last_delivery.status is pending', () => {
+	it('renders a static Clock icon without animate-spin when last_delivery.status is pending', async () => {
 		mockPage.url = new URL('http://bookward.test/?view=settings');
 		mockPage.shallow = null;
 
+		const pendingData = await load({
+			url: mockPage.url,
+			data: createSettingsPageData('pending') as never,
+		} as never);
 		const pendingRender = render(Page, {
 			props: {
-				data: createSettingsPageData('pending') as never,
+				data: pendingData as never,
 				form: null,
 			},
 		});
@@ -249,9 +254,13 @@ describe('Settings Weekly Digest delivery status icon', () => {
 		expect(bannerSnippet).toContain('lucide-clock');
 		expect(bannerSnippet).not.toContain('animate-spin');
 
+		const failedData = await load({
+			url: mockPage.url,
+			data: createSettingsPageData('failed') as never,
+		} as never);
 		const failedRender = render(Page, {
 			props: {
-				data: createSettingsPageData('failed') as never,
+				data: failedData as never,
 				form: null,
 			},
 		});
