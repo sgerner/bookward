@@ -6,6 +6,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { flip } from "svelte/animate";
   import { fade, fly, scale } from "svelte/transition";
+  import { onceVisible } from "#lib/actions/once-visible.js";
   import {
     ArrowRight,
     Bell,
@@ -1072,6 +1073,9 @@
     else next.add(id);
     expandedSynopses = next;
   }
+  const synopsisChecks = new Map<Element, () => void>();
+  let synopsisObserver: ResizeObserver | null = null;
+
   function measureSynopsisOverflow(node: HTMLElement, id: number) {
     let currentId = id;
     const check = () => {
@@ -1091,16 +1095,29 @@
         }
       });
     };
-    check();
-    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(check) : null;
-    observer?.observe(node);
+    if (typeof ResizeObserver === "undefined") {
+      check();
+    } else {
+      synopsisObserver ??= new ResizeObserver((entries) => {
+        for (const entry of entries) synopsisChecks.get(entry.target)?.();
+      });
+      synopsisChecks.set(node, check);
+      // The observer's initial notification measures after layout.
+      synopsisObserver.observe(node);
+    }
     return {
       update(nextId: number) {
+        if (currentId === nextId) return;
         currentId = nextId;
         check();
       },
       destroy() {
-        observer?.disconnect();
+        if (!synopsisChecks.delete(node)) return;
+        synopsisObserver?.unobserve(node);
+        if (synopsisChecks.size === 0) {
+          synopsisObserver?.disconnect();
+          synopsisObserver = null;
+        }
       },
     };
   }
@@ -2471,29 +2488,9 @@
     node: HTMLElement,
     detail: { candidateId: number },
   ) {
-    let sent = false;
-    const markVisible = () => {
-      if (sent) return;
-      sent = true;
+    return onceVisible(node, () => {
       recordBookEvent(detail.candidateId, "visible");
-      observer?.disconnect();
-    };
-    const observer =
-      typeof IntersectionObserver === "undefined"
-        ? undefined
-        : new IntersectionObserver(
-            (entries) => {
-              if (entries.some((entry) => entry.isIntersecting)) markVisible();
-            },
-            { threshold: 0.25 },
-          );
-    if (observer) observer.observe(node);
-    else markVisible();
-    return {
-      destroy() {
-        observer?.disconnect();
-      },
-    };
+    });
   }
 
   $effect(() => {
@@ -3424,7 +3421,6 @@
             <article
               data-book-card={book.id}
               use:trackRecommendation={{ candidateId: book.id }}
-              in:fly={{ y: 18, duration: motionDuration(380), delay: motionDelay(index) }}
               out:fade={{ duration: motionDuration(160) }}
               animate:flip={{ duration: motionDuration(360) }}
               class={`relative isolate card group grid min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 ${openReadMenuId === book.id ? "z-30 overflow-visible" : "overflow-hidden"} sm:grid-cols-[10rem_minmax(0,1fr)] ${index === 0 && view === "discover" ? "lg:col-span-2 lg:grid-cols-[12rem_minmax(0,1fr)]" : ""}`}
@@ -3438,13 +3434,14 @@
                 onclick={() => toggleRecommendationDetails(book.id)}
               >
                 {#if book.cover_url}<img
-                    in:fade={{ duration: motionDuration(340) }}
                     class="absolute inset-0 h-full w-full scale-105 object-cover opacity-75 blur-[2px] sm:scale-100 sm:opacity-100 sm:blur-none sm:transition sm:duration-500 sm:group-hover:scale-[1.05]"
                     src={book.cover_url}
                     alt=""
                     width="160"
                     height="240"
-                    loading={index > 2 ? "lazy" : "eager"}
+                    loading={index === 0 ? "eager" : "lazy"}
+                    fetchpriority={index === 0 && view === "discover" ? "high" : "auto"}
+                    decoding={index === 0 ? "auto" : "async"}
                     onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)}
                   />{/if}
               </BookCoverTrigger>
