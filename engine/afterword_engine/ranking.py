@@ -1,16 +1,38 @@
-"""Pure, bounded recommendation ranking from read and candidate embeddings."""
+"""Pure, bounded vectorized recommendation ranking over precomputed read profiles."""
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from types import MappingProxyType
 from typing import Any
 
 import numpy as np
 
-from .identity import book_author_identity_key, book_identity
-from .read_dates import read_day as _read_day
+from .identity import (
+    book_author_identity_key,
+    book_canonical_author_key,
+    book_identity_and_author_key,
+)
+from .read_dates import read_day as _read_day  # noqa: F401 - re-exported for callers/tests
+from .read_profile import (
+    ReadProfile,
+    empty_read_profile,
+    normalized_vector_matrix,
+    prepare_read_profile,
+    rehydrate_read_profile_rows,
+)
 from .subjects import normalize_subjects, resolve_subject_label, subject_display_map
+
+
+__all__ = [
+    "ReadProfile",
+    "empty_read_profile",
+    "format_era_explanation",
+    "is_caveat_explanation",
+    "normalize_explanation_items",
+    "normalized_vector_matrix",
+    "prepare_read_profile",
+    "rank_candidates",
+    "rank_candidates_with_profile",
+]
 
 
 _BATCH_SIZE = 64
@@ -161,205 +183,6 @@ def normalize_explanation_items(
     return [*positives, *sources, *serving_notes, *caveats]
 
 
-def normalized_vector_matrix(vectors: Sequence[Sequence[float]], dimensions: int | None = None) -> np.ndarray:
-    """Validate vectors and return row-normalized float32 vectors."""
-    if len(vectors) == 0:
-        return np.empty((0, dimensions or 0), dtype=np.float32)
-    try:
-        with np.errstate(over="ignore", invalid="ignore"):
-            matrix = np.asarray(vectors, dtype=np.float64)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError("embedding vectors must contain numeric rows") from exc
-    if matrix.ndim != 2 or not matrix.shape[1]:
-        raise ValueError("embedding vectors must be non-empty, equally sized rows")
-    if dimensions is not None and matrix.shape[1] != dimensions:
-        raise ValueError("embedding dimensions do not match")
-    if not np.isfinite(matrix).all():
-        raise ValueError("embedding vectors must contain only finite values")
-    # Scale before taking the norm: direct float32 or float64 squaring can
-    # overflow for large but finite provider vectors and silently turn them
-    # into zero vectors.
-    scales = np.max(np.abs(matrix), axis=1, keepdims=True)
-    scaled = np.divide(matrix, scales, out=np.zeros_like(matrix), where=scales != 0)
-    norms = np.linalg.norm(scaled, axis=1, keepdims=True)
-    np.divide(scaled, norms, out=scaled, where=norms != 0)
-    return scaled.astype(np.float32)
-
-
-def _freeze_array(array: np.ndarray) -> np.ndarray:
-    array.setflags(write=False)
-    return array
-
-
-@dataclass(frozen=True, slots=True)
-class ReadProfile:
-    """Immutable precomputed read history matrices, indices, dates, and identities."""
-
-    dimensions: int
-    size: int
-    rating_sum: float
-    all_matrix: np.ndarray
-    pos_matrix: np.ndarray
-    neg_matrix: np.ndarray
-    rating_values: np.ndarray
-    read_ordinals: np.ndarray
-    positive_history_indices: np.ndarray
-    negative_history_indices: np.ndarray
-    non_negative_history_indices: np.ndarray
-    positive_column_by_history_index: np.ndarray
-    negative_column_by_history_index: np.ndarray
-    history_identities: tuple[str, ...]
-    author_keys: tuple[str, ...]
-    history_index_by_identity: Mapping[str, int]
-    author_history_indices: Mapping[str, tuple[int, ...]]
-    positive_titles: tuple[Any, ...]
-    negative_titles: tuple[Any, ...]
-    history_rows: tuple[Mapping[str, Any], ...] | None = None
-
-    def __len__(self) -> int:
-        return self.size
-
-    def subset(
-        self,
-        indices: Sequence[int] | np.ndarray,
-        *,
-        retain_full_rows: bool = False,
-    ) -> "ReadProfile":
-        """Slice precomputed history state by profile indices without re-normalizing or re-parsing."""
-        idx = np.asarray(indices, dtype=np.int64)
-        if idx.ndim != 1:
-            raise ValueError("subset indices must be one-dimensional")
-        if len(idx) == 0:
-            return _empty_read_profile(self.dimensions, retain_full_rows=retain_full_rows)
-        if int(idx.min()) < 0 or int(idx.max()) >= self.size:
-            raise IndexError("subset index out of range")
-        if len(idx) > 1 and not bool(np.all(idx[:-1] < idx[1:])):
-            idx = np.unique(idx)
-        if (
-            len(idx) == self.size
-            and int(idx[0]) == 0
-            and int(idx[-1]) == self.size - 1
-            and (not retain_full_rows or self.history_rows is not None)
-        ):
-            return self
-
-        idx_list = idx.tolist()
-        size = len(idx_list)
-        all_matrix = _freeze_array(self.all_matrix[idx])
-        rating_values = _freeze_array(self.rating_values[idx])
-        rating_sum = float(rating_values.sum())
-        read_ordinals = _freeze_array(self.read_ordinals[idx])
-        positive_history_indices = _freeze_array(
-            np.flatnonzero(rating_values >= 4).astype(np.int64, copy=False)
-        )
-        negative_history_indices = _freeze_array(
-            np.flatnonzero((rating_values > 0) & (rating_values <= 2)).astype(np.int64, copy=False)
-        )
-        non_negative_history_indices = _freeze_array(
-            np.flatnonzero(rating_values > 2).astype(np.int64, copy=False)
-        )
-        pos_matrix = (
-            _freeze_array(all_matrix[positive_history_indices])
-            if len(positive_history_indices)
-            else _freeze_array(np.empty((0, self.dimensions), dtype=np.float32))
-        )
-        neg_matrix = (
-            _freeze_array(all_matrix[negative_history_indices])
-            if len(negative_history_indices)
-            else _freeze_array(np.empty((0, self.dimensions), dtype=np.float32))
-        )
-        pos_col_by_idx = np.full(size, -1, dtype=np.int64)
-        if len(positive_history_indices):
-            pos_col_by_idx[positive_history_indices] = np.arange(
-                len(positive_history_indices), dtype=np.int64
-            )
-        _freeze_array(pos_col_by_idx)
-        neg_col_by_idx = np.full(size, -1, dtype=np.int64)
-        if len(negative_history_indices):
-            neg_col_by_idx[negative_history_indices] = np.arange(
-                len(negative_history_indices), dtype=np.int64
-            )
-        _freeze_array(neg_col_by_idx)
-
-        identities = tuple(self.history_identities[i] for i in idx_list)
-        author_keys = tuple(self.author_keys[i] for i in idx_list)
-        history_index_by_identity = MappingProxyType(
-            {ident: pos for pos, ident in enumerate(identities)}
-        )
-        author_buckets: dict[str, list[int]] = {}
-        for pos, akey in enumerate(author_keys):
-            author_buckets.setdefault(akey, []).append(pos)
-        author_history_indices = MappingProxyType(
-            {akey: tuple(positions) for akey, positions in author_buckets.items()}
-        )
-        old_pos_col = self.positive_column_by_history_index
-        old_neg_col = self.negative_column_by_history_index
-        positive_titles = tuple(
-            self.positive_titles[int(old_pos_col[idx_list[int(p)]])]
-            for p in positive_history_indices.tolist()
-        )
-        negative_titles = tuple(
-            self.negative_titles[int(old_neg_col[idx_list[int(n)]])]
-            for n in negative_history_indices.tolist()
-        )
-        history_rows = (
-            tuple(self.history_rows[i] for i in idx_list)
-            if retain_full_rows and self.history_rows is not None
-            else None
-        )
-        return ReadProfile(
-            dimensions=self.dimensions,
-            size=size,
-            rating_sum=rating_sum,
-            all_matrix=all_matrix,
-            pos_matrix=pos_matrix,
-            neg_matrix=neg_matrix,
-            rating_values=rating_values,
-            read_ordinals=read_ordinals,
-            positive_history_indices=positive_history_indices,
-            negative_history_indices=negative_history_indices,
-            non_negative_history_indices=non_negative_history_indices,
-            positive_column_by_history_index=pos_col_by_idx,
-            negative_column_by_history_index=neg_col_by_idx,
-            history_identities=identities,
-            author_keys=author_keys,
-            history_index_by_identity=history_index_by_identity,
-            author_history_indices=author_history_indices,
-            positive_titles=positive_titles,
-            negative_titles=negative_titles,
-            history_rows=history_rows,
-        )
-
-
-def _empty_read_profile(dimensions: int, *, retain_full_rows: bool = True) -> ReadProfile:
-    empty_matrix = _freeze_array(np.empty((0, dimensions), dtype=np.float32))
-    empty_floats = _freeze_array(np.empty(0, dtype=np.float64))
-    empty_ints = _freeze_array(np.empty(0, dtype=np.int64))
-    empty_map: Mapping[Any, Any] = MappingProxyType({})
-    return ReadProfile(
-        dimensions=dimensions,
-        size=0,
-        rating_sum=0.0,
-        all_matrix=empty_matrix,
-        pos_matrix=empty_matrix,
-        neg_matrix=empty_matrix,
-        rating_values=empty_floats,
-        read_ordinals=empty_floats,
-        positive_history_indices=empty_ints,
-        negative_history_indices=empty_ints,
-        non_negative_history_indices=empty_ints,
-        positive_column_by_history_index=empty_ints,
-        negative_column_by_history_index=empty_ints,
-        history_identities=(),
-        author_keys=(),
-        history_index_by_identity=empty_map,
-        author_history_indices=empty_map,
-        positive_titles=(),
-        negative_titles=(),
-        history_rows=() if retain_full_rows else None,
-    )
-
-
 def _top_weighted(values: np.ndarray, default: float = 0.0) -> np.ndarray:
     if values.shape[1] == 0:
         return np.full(values.shape[0], default, dtype=np.float32)
@@ -387,7 +210,7 @@ def _select_top_neighbors(row_all: np.ndarray, k: int, *, unmasked: bool) -> np.
     return selected[order]
 
 
-def _metadata_confidence(candidate: dict[str, Any]) -> float:
+def _metadata_confidence(candidate: Mapping[str, Any]) -> float:
     """Estimate how much catalog evidence supports the candidate text."""
 
     identity = candidate.get("catalog_confidence", candidate.get("quality_score"))
@@ -411,255 +234,103 @@ def _metadata_confidence(candidate: dict[str, Any]) -> float:
     )
 
 
-def _duplicate_read_sort_key(read: Mapping[str, Any]) -> tuple[int, int, Any]:
-    day = _read_day(read.get("read_at"))
-    read_id = read.get("id", 0)
-    return (
-        0 if day is not None else 1,
-        -day.toordinal() if day is not None else 0,
-        0 if read_id is None else read_id,
-    )
-
-
-def prepare_read_profile(
-    reads: Sequence[Mapping[str, Any]],
-    read_vectors: Sequence[Sequence[float]],
-    *,
-    retain_full_rows: bool = True,
-) -> ReadProfile:
-    """Normalize read vectors, deduplicate identities, and parse read dates once."""
-    if len(reads) != len(read_vectors):
-        raise ValueError("items and embedding vectors must have equal lengths")
-    read_matrix = normalized_vector_matrix(read_vectors)
-    dimensions = int(read_matrix.shape[1])
-    if not reads:
-        return _empty_read_profile(dimensions, retain_full_rows=retain_full_rows)
-
-    unique: dict[
-        str, tuple[tuple[int, int, Any], Any, float, float, str, Mapping[str, Any], int]
-    ] = {}
-    for row_index, read in enumerate(reads):
-        rating = float(read.get("rating") or 0)
-        if not 1 <= rating <= 5:
-            continue
-        identity = book_identity(read.get("title", ""), read.get("author", ""))
-        day = _read_day(read.get("read_at"))
-        read_id = read.get("id", 0)
-        id_key = 0 if read_id is None else read_id
-        if day is not None:
-            ordinal_int = day.toordinal()
-            dedup_key = (0, -ordinal_int, id_key)
-            ordinal_float = float(ordinal_int)
-        else:
-            dedup_key = (1, 0, id_key)
-            ordinal_float = np.nan
-        previous = unique.get(identity)
-        if previous is None or dedup_key < previous[0]:
-            unique[identity] = (
-                dedup_key,
-                id_key,
-                rating,
-                ordinal_float,
-                identity,
-                read,
-                row_index,
-            )
-
-    if not unique:
-        return _empty_read_profile(dimensions, retain_full_rows=retain_full_rows)
-
-    # Ignore unrated/out-of-range values and resolve similarity ties by read id.
-    history = sorted(unique.values(), key=lambda entry: entry[1])
-    size = len(history)
-    matrix_rows = np.fromiter((entry[6] for entry in history), dtype=np.int64, count=size)
-    all_matrix = _freeze_array(read_matrix[matrix_rows])
-    rating_values = _freeze_array(
-        np.fromiter((entry[2] for entry in history), dtype=np.float64, count=size)
-    )
-    rating_sum = float(rating_values.sum())
-    read_ordinals = _freeze_array(
-        np.fromiter((entry[3] for entry in history), dtype=np.float64, count=size)
-    )
-    positive_history_indices = _freeze_array(
-        np.flatnonzero(rating_values >= 4).astype(np.int64, copy=False)
-    )
-    negative_history_indices = _freeze_array(
-        np.flatnonzero((rating_values > 0) & (rating_values <= 2)).astype(np.int64, copy=False)
-    )
-    non_negative_history_indices = _freeze_array(
-        np.flatnonzero(rating_values > 2).astype(np.int64, copy=False)
-    )
-    pos_matrix = (
-        _freeze_array(all_matrix[positive_history_indices])
-        if len(positive_history_indices)
-        else _freeze_array(np.empty((0, dimensions), dtype=np.float32))
-    )
-    neg_matrix = (
-        _freeze_array(all_matrix[negative_history_indices])
-        if len(negative_history_indices)
-        else _freeze_array(np.empty((0, dimensions), dtype=np.float32))
-    )
-    pos_col_by_idx = np.full(size, -1, dtype=np.int64)
-    if len(positive_history_indices):
-        pos_col_by_idx[positive_history_indices] = np.arange(
-            len(positive_history_indices), dtype=np.int64
-        )
-    _freeze_array(pos_col_by_idx)
-    neg_col_by_idx = np.full(size, -1, dtype=np.int64)
-    if len(negative_history_indices):
-        neg_col_by_idx[negative_history_indices] = np.arange(
-            len(negative_history_indices), dtype=np.int64
-        )
-    _freeze_array(neg_col_by_idx)
-
-    identities = tuple(entry[4] for entry in history)
-    history_index_by_identity = MappingProxyType(
-        {ident: index for index, ident in enumerate(identities)}
-    )
-    author_buckets: dict[str, list[int]] = {}
-    author_keys_list: list[str] = []
-    canonical_author_intern: dict[str, str] = {}
-    for index, ident in enumerate(identities):
-        _, _, raw_akey = ident.partition("\x1f")
-        akey = canonical_author_intern.setdefault(raw_akey, raw_akey)
-        author_keys_list.append(akey)
-        author_buckets.setdefault(akey, []).append(index)
-    author_keys = tuple(author_keys_list)
-    author_history_indices = MappingProxyType(
-        {akey: tuple(indices) for akey, indices in author_buckets.items()}
-    )
-    positive_titles = tuple(
-        history[int(p)][5].get("title", "a highly rated book")
-        for p in positive_history_indices.tolist()
-    )
-    negative_titles = tuple(
-        history[int(n)][5].get("title", "a low-rated book")
-        for n in negative_history_indices.tolist()
-    )
-    history_rows = tuple(entry[5] for entry in history) if retain_full_rows else None
-    return ReadProfile(
-        dimensions=dimensions,
-        size=size,
-        rating_sum=rating_sum,
-        all_matrix=all_matrix,
-        pos_matrix=pos_matrix,
-        neg_matrix=neg_matrix,
-        rating_values=rating_values,
-        read_ordinals=read_ordinals,
-        positive_history_indices=positive_history_indices,
-        negative_history_indices=negative_history_indices,
-        non_negative_history_indices=non_negative_history_indices,
-        positive_column_by_history_index=pos_col_by_idx,
-        negative_column_by_history_index=neg_col_by_idx,
-        history_identities=identities,
-        author_keys=author_keys,
-        history_index_by_identity=history_index_by_identity,
-        author_history_indices=author_history_indices,
-        positive_titles=positive_titles,
-        negative_titles=negative_titles,
-        history_rows=history_rows,
-    )
-
-
-def _rehydrate_profile_rows(
-    profile: ReadProfile, reads: Sequence[Mapping[str, Any]]
-) -> ReadProfile:
-    unique: dict[str, tuple[tuple[int, int, Any], Mapping[str, Any]]] = {}
-    for read in reads:
-        if not 1 <= float(read.get("rating") or 0) <= 5:
-            continue
-        identity = book_identity(read.get("title", ""), read.get("author", ""))
-        if identity not in profile.history_index_by_identity:
-            continue
-        dedup_key = _duplicate_read_sort_key(read)
-        previous = unique.get(identity)
-        if previous is None or dedup_key < previous[0]:
-            unique[identity] = (dedup_key, read)
-    if len(unique) != profile.size:
-        raise ValueError("reads do not match read_profile identities")
-    rows = tuple(unique[ident][1] for ident in profile.history_identities)
-    return ReadProfile(
-        dimensions=profile.dimensions,
-        size=profile.size,
-        rating_sum=profile.rating_sum,
-        all_matrix=profile.all_matrix,
-        pos_matrix=profile.pos_matrix,
-        neg_matrix=profile.neg_matrix,
-        rating_values=profile.rating_values,
-        read_ordinals=profile.read_ordinals,
-        positive_history_indices=profile.positive_history_indices,
-        negative_history_indices=profile.negative_history_indices,
-        non_negative_history_indices=profile.non_negative_history_indices,
-        positive_column_by_history_index=profile.positive_column_by_history_index,
-        negative_column_by_history_index=profile.negative_column_by_history_index,
-        history_identities=profile.history_identities,
-        author_keys=profile.author_keys,
-        history_index_by_identity=profile.history_index_by_identity,
-        author_history_indices=profile.author_history_indices,
-        positive_titles=profile.positive_titles,
-        negative_titles=profile.negative_titles,
-        history_rows=rows,
-    )
-
-
-def rank_candidates(
-    reads: Sequence[dict[str, Any]],
-    read_vectors: Sequence[Sequence[float]],
+def _resolve_candidate_inputs(
     candidates: Sequence[dict[str, Any]],
-    candidate_vectors: Sequence[Sequence[float]],
+    candidate_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
+    *,
+    skip_missing_vectors: bool,
+) -> tuple[Sequence[dict[str, Any]], Sequence[Sequence[float]]]:
+    if isinstance(candidate_vectors, Mapping):
+        filtered_candidates: list[dict[str, Any]] = []
+        filtered_vectors: list[Sequence[float]] = []
+        for candidate in candidates:
+            raw_id = candidate.get("id")
+            if raw_id is None or isinstance(raw_id, bool):
+                if skip_missing_vectors:
+                    continue
+                raise ValueError("missing candidate embedding vector")
+            vec = candidate_vectors.get(int(raw_id))
+            if vec is None or len(vec) == 0:
+                if skip_missing_vectors:
+                    continue
+                raise ValueError(f"missing candidate embedding vector for id={int(raw_id)}")
+            filtered_candidates.append(candidate)
+            filtered_vectors.append(vec)
+        return filtered_candidates, filtered_vectors
+
+    if len(candidates) != len(candidate_vectors):
+        raise ValueError("items and embedding vectors must have equal lengths")
+    if not skip_missing_vectors:
+        return candidates, candidate_vectors  # type: ignore[return-value]
+
+    filtered_candidates = []
+    filtered_vectors = []
+    for candidate, vec in zip(candidates, candidate_vectors):
+        if vec is None or len(vec) == 0:
+            continue
+        filtered_candidates.append(candidate)
+        filtered_vectors.append(vec)
+    return filtered_candidates, filtered_vectors
+
+
+def rank_candidates_with_profile(
+    read_profile: ReadProfile,
+    candidates: Sequence[dict[str, Any]],
+    candidate_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
     *,
     exclude_candidate_identity: bool = False,
     publication_era: bool = True,
-    read_profile: ReadProfile | None = None,
+    skip_missing_vectors: bool = False,
+    reads: Sequence[Mapping[str, Any]] = (),
+    read_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None] = (),
 ) -> list[dict[str, Any]]:
-    """Rank candidates using positive/negative neighborhoods and author affinity.
+    """Vectorized candidate ranker operating on a precomputed ``ReadProfile``."""
+    if not isinstance(read_profile, ReadProfile):
+        raise TypeError("read_profile must be a ReadProfile instance")
+    if (
+        len(read_vectors) > 0
+        and not isinstance(read_vectors, Mapping)
+        and len(reads) != len(read_vectors)
+    ):
+        raise ValueError("items and embedding vectors must have equal lengths")
 
-    The returned rows contain the original candidate fields plus ``score`` and
-    ``explanation``. Duplicate read identities are deterministically reduced to
-    the newest valid completion day (falling back to the lowest read id), which
-    keeps repeated imports from overweighting history.
-    ``exclude_candidate_identity`` supports leave-one-out scoring for books that
-    are already in the read history.
-    """
-    if read_profile is None:
-        if len(reads) != len(read_vectors) or len(candidates) != len(candidate_vectors):
-            raise ValueError("items and embedding vectors must have equal lengths")
-        if not candidates:
-            return []
-        profile = prepare_read_profile(reads, read_vectors)
-    else:
-        if not isinstance(read_profile, ReadProfile):
-            raise TypeError("read_profile must be a ReadProfile instance")
-        if (read_vectors and len(reads) != len(read_vectors)) or len(
-            candidates
-        ) != len(candidate_vectors):
-            raise ValueError("items and embedding vectors must have equal lengths")
-        if not candidates:
-            return []
-        profile = read_profile
+    resolved_candidates, resolved_vectors = _resolve_candidate_inputs(
+        candidates,
+        candidate_vectors,
+        skip_missing_vectors=skip_missing_vectors,
+    )
+    if len(resolved_candidates) == 0:
+        return []
 
-    dimensions = profile.dimensions
-    candidate_matrix = normalized_vector_matrix(candidate_vectors, dimensions or None)
+    dimensions = read_profile.dimensions
+    candidate_matrix = normalized_vector_matrix(resolved_vectors, dimensions or None)
 
     era_fit = None
     # History diagnostics deliberately omit this fitted feature: fitting its
     # gates with the target's own rating would leak the leave-one-out label.
     # Prediction validation inside the era model also uses the baseline only.
     if publication_era and not exclude_candidate_identity and any(
-        item.get("first_publication_year") is not None for item in candidates
+        item.get("first_publication_year") is not None for item in resolved_candidates
     ):
         from .publication_era_signal import fit_publication_era_signal
 
-        era_profile = profile
+        era_profile = read_profile
         if era_profile.history_rows is None and era_profile.size > 0:
-            if not reads:
+            if len(reads) == 0:
                 raise ValueError(
                     "read_profile must retain full rows when publication_era is enabled"
                 )
-            if len(reads) == len(read_vectors):
-                era_profile = prepare_read_profile(reads, read_vectors, retain_full_rows=True)
+            if isinstance(read_vectors, Mapping) or (
+                len(read_vectors) > 0 and len(reads) == len(read_vectors)
+            ):
+                era_profile = prepare_read_profile(
+                    reads,
+                    read_vectors,
+                    retain_full_rows=True,
+                    skip_missing_vectors=skip_missing_vectors,
+                )
             else:
-                era_profile = _rehydrate_profile_rows(era_profile, reads)
+                era_profile = rehydrate_read_profile_rows(era_profile, reads)
 
         era_rows = list(era_profile.history_rows or ())
         era_vector_rows = [era_profile.all_matrix[idx] for idx in range(era_profile.size)]
@@ -671,39 +342,40 @@ def rank_candidates(
 
         def baseline_score(history_rows, history_vectors, query_rows, query_vectors):
             subset_indices: list[int] | None = None
-            if len(history_rows) > 0 and len(history_rows) == len(history_vectors):
-                matched: list[int] = []
-                prev_idx = -1
-                for h_row, h_vec in zip(history_rows, history_vectors):
-                    idx = row_index_by_obj_id.get(id(h_row))
-                    if (
-                        idx is None
-                        or idx <= prev_idx
-                        or h_vec is not era_vector_rows[idx]
-                        or h_row.get("title", "") != era_titles[idx]
-                        or h_row.get("author", "") != era_authors[idx]
-                        or h_row.get("read_at") != era_read_ats[idx]
-                        or float(h_row.get("rating") or 0) != float(era_ratings[idx])
-                    ):
-                        matched = []
-                        break
-                    prev_idx = idx
-                    matched.append(idx)
-                if matched:
-                    subset_indices = matched
+            if len(history_rows) == len(history_vectors):
+                if len(history_rows) == 0:
+                    subset_indices = []
+                else:
+                    matched: list[int] = []
+                    prev_idx = -1
+                    for h_row, h_vec in zip(history_rows, history_vectors):
+                        idx = row_index_by_obj_id.get(id(h_row))
+                        if (
+                            idx is None
+                            or idx <= prev_idx
+                            or h_vec is not era_vector_rows[idx]
+                            or h_row.get("title", "") != era_titles[idx]
+                            or h_row.get("author", "") != era_authors[idx]
+                            or h_row.get("read_at") != era_read_ats[idx]
+                            or float(h_row.get("rating") or 0) != float(era_ratings[idx])
+                        ):
+                            matched = []
+                            break
+                        prev_idx = idx
+                        matched.append(idx)
+                    if matched:
+                        subset_indices = matched
 
             if subset_indices is not None:
                 fold_profile = era_profile.subset(subset_indices, retain_full_rows=False)
                 return [
                     item["score"]
-                    for item in rank_candidates(
-                        (),
-                        (),
+                    for item in rank_candidates_with_profile(
+                        fold_profile,
                         query_rows,
                         query_vectors,
                         exclude_candidate_identity=True,
                         publication_era=False,
-                        read_profile=fold_profile,
                     )
                 ]
             return [
@@ -724,27 +396,27 @@ def rank_candidates(
             baseline_score,
         )
 
-    n_total = profile.size
-    rating_values = profile.rating_values
-    rating_sum = profile.rating_sum
+    n_total = read_profile.size
+    rating_values = read_profile.rating_values
+    rating_sum = read_profile.rating_sum
     profile_global_mean = (rating_sum / n_total) if n_total else 3.0
-    read_ordinals = profile.read_ordinals
-    all_matrix = profile.all_matrix
-    pos_matrix = profile.pos_matrix
-    neg_matrix = profile.neg_matrix
+    read_ordinals = read_profile.read_ordinals
+    all_matrix = read_profile.all_matrix
+    pos_matrix = read_profile.pos_matrix
+    neg_matrix = read_profile.neg_matrix
     pos_count = int(pos_matrix.shape[0])
     neg_count = int(neg_matrix.shape[0])
-    non_negative_history_indices = profile.non_negative_history_indices
-    pos_col_by_idx = profile.positive_column_by_history_index
-    neg_col_by_idx = profile.negative_column_by_history_index
-    history_index_by_identity = profile.history_index_by_identity
-    author_history_indices = profile.author_history_indices
-    positive_titles = profile.positive_titles
-    negative_titles = profile.negative_titles
+    non_negative_history_indices = read_profile.non_negative_history_indices
+    pos_col_by_idx = read_profile.positive_column_by_history_index
+    neg_col_by_idx = read_profile.negative_column_by_history_index
+    history_index_by_identity = read_profile.history_index_by_identity
+    author_history_indices = read_profile.author_history_indices
+    positive_titles = read_profile.positive_titles
+    negative_titles = read_profile.negative_titles
 
     results: list[dict[str, Any]] = []
-    for start in range(0, len(candidates), _BATCH_SIZE):
-        batch = candidates[start : start + _BATCH_SIZE]
+    for start in range(0, len(resolved_candidates), _BATCH_SIZE):
+        batch = resolved_candidates[start : start + _BATCH_SIZE]
         batch_len = len(batch)
         vectors = candidate_matrix[start : start + batch_len]
         positive_sim = (
@@ -771,16 +443,14 @@ def rank_candidates(
             batch_neg_max = negative_sim[np.arange(batch_len), batch_neg_argmax]
 
         for offset, candidate in enumerate(batch):
+            raw_author = candidate.get("author", "")
             if exclude_candidate_identity:
-                candidate_identity = book_identity(
-                    candidate.get("title", ""), candidate.get("author", "")
+                candidate_identity, author_key = book_identity_and_author_key(
+                    candidate.get("title", ""), raw_author
                 )
-                _, _, author_key = candidate_identity.partition("\x1f")
                 excluded_index = history_index_by_identity.get(candidate_identity)
             else:
-                _, _, author_key = book_identity(
-                    "", candidate.get("author", "")
-                ).partition("\x1f")
+                author_key = book_canonical_author_key(raw_author)
                 excluded_index = None
 
             excluded_pos_col = (
@@ -1086,3 +756,52 @@ def rank_candidates(
                 }
             )
     return results
+
+
+def rank_candidates(
+    reads: Sequence[dict[str, Any]],
+    read_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
+    candidates: Sequence[dict[str, Any]],
+    candidate_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
+    *,
+    exclude_candidate_identity: bool = False,
+    publication_era: bool = True,
+    read_profile: ReadProfile | None = None,
+    skip_missing_vectors: bool = False,
+) -> list[dict[str, Any]]:
+    """Rank candidates using positive/negative neighborhoods and author affinity.
+
+    The returned rows contain the original candidate fields plus ``score`` and
+    ``explanation``. Duplicate read identities are deterministically reduced to
+    the newest valid completion day (falling back to the lowest read id), which
+    keeps repeated imports from overweighting history.
+    ``exclude_candidate_identity`` supports leave-one-out scoring for books that
+    are already in the read history.
+    """
+    if read_profile is None:
+        if not isinstance(read_vectors, Mapping) and len(reads) != len(read_vectors):
+            raise ValueError("items and embedding vectors must have equal lengths")
+        if not isinstance(candidate_vectors, Mapping) and len(candidates) != len(
+            candidate_vectors
+        ):
+            raise ValueError("items and embedding vectors must have equal lengths")
+        if len(candidates) == 0:
+            return []
+        profile = prepare_read_profile(
+            reads,
+            read_vectors,
+            skip_missing_vectors=skip_missing_vectors,
+        )
+    else:
+        profile = read_profile
+
+    return rank_candidates_with_profile(
+        profile,
+        candidates,
+        candidate_vectors,
+        exclude_candidate_identity=exclude_candidate_identity,
+        publication_era=publication_era,
+        skip_missing_vectors=skip_missing_vectors,
+        reads=reads,
+        read_vectors=read_vectors,
+    )

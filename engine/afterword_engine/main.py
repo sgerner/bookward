@@ -106,11 +106,11 @@ from .opml import (
 )
 from .jobs import enqueue_job, worker_loop
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, _vector_dimensions
+from .read_profile import ReadProfile, prepare_read_profile
 from .ranking import (
-    ReadProfile,
     normalize_explanation_items,
-    prepare_read_profile,
     rank_candidates,
+    rank_candidates_with_profile,
 )
 from .secrets import auth_registry_key, installation_key_path
 from .librarr import (
@@ -4129,13 +4129,12 @@ async def reading_history_scores(
             expected_dimensions=read_profile.dimensions or None,
         )
         ranked = await asyncio.to_thread(
-            rank_candidates,
-            rated_reads,
-            (),
+            rank_candidates_with_profile,
+            read_profile,
             virtual_candidates,
             candidate_vectors,
             exclude_candidate_identity=True,
-            read_profile=read_profile,
+            reads=rated_reads,
         )
         ranked_by_id = {int(item["id"]): item for item in ranked}
         return [
