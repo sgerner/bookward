@@ -2640,7 +2640,7 @@ def test_overview_payload_reuses_one_database_connection(database, monkeypatch):
     assert len(overview["recommendations"]) == 4
     assert "api_tokens" in overview["settings"]
     assert len(connections) == 1
-    assert sum(query.strip() == "SELECT * FROM reads" for query in statements) == 1
+    assert sum(query.strip() == "SELECT * FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC" for query in statements) == 1
     assert sum("WHERE c.status IN ('saved','imported')" in query for query in statements) == 1
     assert len(unsealed_values) == row(
         "SELECT COUNT(*) count FROM settings WHERE secret=1"
@@ -6838,6 +6838,282 @@ def test_csv_upload_routes_handle_storygraph_and_goodreads(database):
         )
         assert bad_res.status_code == 400
         assert "StoryGraph" in bad_res.json()["detail"]
+
+
+@respx.mock
+def test_single_heading_html_parses_across_arbitrary_hosts_without_feed_hijack(
+    database, monkeypatch
+):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    listicle_html = b"""<!doctype html>
+    <html>
+      <head>
+        <link rel="alternate" type="application/rss+xml" title="Site Feed" href="/feed/" />
+      </head>
+      <body>
+        <main>
+          <h2><a href="https://bookshop.org/p/books/orbital">Orbital</a> by Samantha Harvey</h2>
+          <p>Six astronauts orbit Earth over twenty-four hours.</p>
+          <h3><a href="/books/dark-star">Dark Star Anthology</a>, edited by Ellen Datlow</h3>
+          <p>Stories from deep space.</p>
+          <h3><a href="/books/rings">The Rings of Saturn</a> by W. G. Sebald, translated by Michael Hulse (March 14th)</h3>
+          <p>A walking tour through Suffolk.</p>
+          <h2>Recent Posts</h2>
+          <h2>Sort by Price</h2>
+        </main>
+      </body>
+    </html>"""
+
+    unallowlisted_url = "https://magazine.example.test/2026-best-books"
+    allowlisted_url = "https://lithub.com/2026-best-books"
+
+    unallowlisted_items = parse_book_items(listicle_html, "text/html", unallowlisted_url)
+    allowlisted_items = parse_book_items(listicle_html, "text/html", allowlisted_url)
+
+    assert [
+        (item["title"], item["author"], item["description"], item["release_date"])
+        for item in unallowlisted_items
+    ] == [
+        (
+            "Orbital",
+            "Samantha Harvey",
+            "Six astronauts orbit Earth over twenty-four hours.",
+            None,
+        ),
+        (
+            "Dark Star Anthology",
+            "Ellen Datlow",
+            "Stories from deep space.",
+            None,
+        ),
+        (
+            "The Rings of Saturn",
+            "W. G. Sebald",
+            "A walking tour through Suffolk.",
+            "2026-03-14",
+        ),
+    ]
+    assert [
+        (item["title"], item["author"], item["description"])
+        for item in unallowlisted_items
+    ] == [
+        (item["title"], item["author"], item["description"])
+        for item in allowlisted_items
+    ]
+
+    def pinned_router(request: httpx.Request) -> httpx.Response:
+        host = request.headers.get("host", "")
+        path = request.url.path
+        if host == "magazine.example.test" and path == "/2026-best-books":
+            return httpx.Response(
+                200, headers={"content-type": "text/html; charset=utf-8"}, content=listicle_html
+            )
+        if host == "magazine.example.test" and path == "/feed/":
+            raise AssertionError("Feed autodiscovery should not run when HTML already yielded books")
+        if host == "landing.example.test" and path == "/":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html; charset=utf-8"},
+                text=(
+                    "<html><head>"
+                    "<link rel='alternate' type='application/rss+xml' href='/feed/general.xml'/>"
+                    "<link rel='alternate' type='application/atom+xml' href='/feed/books.xml'/>"
+                    "</head><body><h1>Welcome to Our Newsletter</h1></body></html>"
+                ),
+            )
+        if host == "landing.example.test" and path == "/feed/general.xml":
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/rss+xml"},
+                text=(
+                    "<?xml version='1.0'?><rss version='2.0'><channel><title>General</title>"
+                    "<item><title>Summer Store Hours Update</title>"
+                    "<link>https://landing.example.test/hours</link></item>"
+                    "</channel></rss>"
+                ),
+            )
+        if host == "landing.example.test" and path == "/feed/books.xml":
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/rss+xml"},
+                text=(
+                    "<?xml version='1.0'?><rss version='2.0'><channel><title>Books</title>"
+                    "<item><title>Piranesi by Susanna Clarke</title>"
+                    "<link>https://landing.example.test/books/piranesi</link></item>"
+                    "</channel></rss>"
+                ),
+            )
+        return httpx.Response(404)
+
+    respx.get(url__regex=r"^https://93\.184\.216\.34/.*").mock(side_effect=pinned_router)
+
+    preview_listicle = asyncio.run(preview_source(unallowlisted_url))
+    assert preview_listicle["url"] == unallowlisted_url
+    assert preview_listicle["count"] == 3
+
+    preview_landing = asyncio.run(preview_source("https://landing.example.test/"))
+    assert preview_landing["url"] == "https://landing.example.test/feed/books.xml"
+    assert preview_landing["count"] == 1
+    assert preview_landing["sample"][0]["title"] == "Piranesi"
+    assert preview_landing["sample"][0]["author"] == "Susanna Clarke"
+
+
+def test_xml_feed_parser_unescapes_double_encoded_entities_and_extracts_authors_tags_and_covers():
+    rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"
+         xmlns:dc="http://purl.org/dc/elements/1.1/"
+         xmlns:content="http://purl.org/rss/1.0/modules/content/"
+         xmlns:media="http://search.yahoo.com/mrss/">
+      <channel>
+        <title>Indie Shelf &amp; Reviews</title>
+        <item>
+          <title>The Left Hand of Darkness</title>
+          <author_name>Ursula K. Le Guin</author_name>
+          <book_description>&amp;lt;p&amp;gt;An envoy visits the winter planet Gethen.&amp;lt;/p&amp;gt;</book_description>
+          <description>Rated it 5 stars</description>
+          <book_large_image_url>https://feeds.bookseller.example/covers/gethen.jpg</book_large_image_url>
+          <category>Science Fiction</category>
+          <category>Uncategorized</category>
+          <isbn>9780441478125</isbn>
+          <link>https://feeds.bookseller.example/books/gethen</link>
+        </item>
+        <item>
+          <title>Book Review: Piranesi by Susanna Clarke</title>
+          <dc:creator>Staff Reviewer</dc:creator>
+          <description>Book Review: Read the full review...</description>
+          <content:encoded><![CDATA[<p>Piranesi lives in a boundless House of statues and tides.</p><img src="https://tracker.adnetwork.example/pixel.jpg" /><img src="https://feeds.bookseller.example/covers/piranesi.jpg" />]]></content:encoded>
+          <category>Fantasy</category>
+          <category>Book Reviews</category>
+          <link>https://feeds.bookseller.example/reviews/piranesi</link>
+        </item>
+        <item>
+          <title>Ancillary Justice by Ann Leckie</title>
+          <enclosure url="https://covers.openlibrary.org/b/id/8231990-L.jpg" type="image/jpeg" length="24000" />
+          <description>&lt;p&gt;A starship AI inhabits a single human body.&lt;/p&gt;</description>
+          <category>Space Opera</category>
+          <link>https://feeds.bookseller.example/books/ancillary-justice</link>
+        </item>
+        <item>
+          <title>New Suns, edited by Nisi Shawl</title>
+          <media:thumbnail url="https://feeds.bookseller.example/covers/new-suns.png" />
+          <description>&amp;lt;p&amp;gt;Original speculative fiction by writers of color.&amp;lt;/p&amp;gt;</description>
+          <link>https://feeds.bookseller.example/books/new-suns</link>
+        </item>
+      </channel>
+    </rss>"""
+
+    items = parse_book_items(
+        rss_xml,
+        "application/rss+xml",
+        "https://feeds.bookseller.example/rss.xml",
+    )
+    assert len(items) == 4
+
+    by_title = {item["title"]: item for item in items}
+    gethen = by_title["The Left Hand of Darkness"]
+    assert gethen["author"] == "Ursula K. Le Guin"
+    assert gethen["description"] == "An envoy visits the winter planet Gethen."
+    assert "<p>" not in gethen["description"]
+    assert gethen["cover_url"] == "https://feeds.bookseller.example/covers/gethen.jpg"
+    assert gethen["isbn13"] == "9780441478125"
+    assert gethen["genres"] == ["Science Fiction"]
+
+    piranesi = by_title["Piranesi"]
+    assert piranesi["author"] == "Susanna Clarke"
+    assert piranesi["description"] == "Piranesi lives in a boundless House of statues and tides."
+    assert piranesi["cover_url"] == "https://feeds.bookseller.example/covers/piranesi.jpg"
+    assert piranesi["genres"] == ["Fantasy"]
+
+    ancillary = by_title["Ancillary Justice"]
+    assert ancillary["author"] == "Ann Leckie"
+    assert ancillary["description"] == "A starship AI inhabits a single human body."
+    assert ancillary["cover_url"] == "https://covers.openlibrary.org/b/id/8231990-L.jpg"
+
+    new_suns = by_title["New Suns"]
+    assert new_suns["author"] == "Nisi Shawl"
+    assert new_suns["description"] == "Original speculative fiction by writers of color."
+    assert new_suns["cover_url"] == "https://feeds.bookseller.example/covers/new-suns.png"
+
+
+@respx.mock
+def test_preview_source_excludes_unresolvable_unknown_authors_and_defers_resolvable_untagged_items(
+    database, monkeypatch
+):
+    sampled_titles = []
+
+    async def unresolved_sample(items):
+        sampled_titles.extend(item["title"] for item in items)
+        return items
+
+    monkeypatch.setattr(ingestion, "enrich_book_metadata", unresolved_sample)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+
+    untagged_jsonld = b"""<!doctype html><html><head>
+      <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {"@type": "Book", "name": "Untagged Orbit", "author": "Clara Vance"},
+          {"@type": "Book", "name": "ISBN Only Mystery", "isbn": "9780441172719"},
+          {"@type": "Book", "name": "Unresolvable Blog Announcement"}
+        ]
+      }
+      </script>
+    </head><body></body></html>"""
+
+    tagged_rss = b"""<?xml version="1.0"?>
+    <rss version="2.0"><channel><title>Tagged</title>
+      <item>
+        <title>Harbor Hearts by Nora Bell</title>
+        <category>Romance</category>
+        <link>https://publisher.example.test/books/harbor-hearts</link>
+      </item>
+    </channel></rss>"""
+
+    def pinned_router(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/untagged":
+            return httpx.Response(200, headers={"content-type": "text/html"}, content=untagged_jsonld)
+        return httpx.Response(200, headers={"content-type": "application/rss+xml"}, content=tagged_rss)
+
+    respx.get(url__regex=r"^https://93\.184\.216\.34/.*").mock(side_effect=pinned_router)
+
+    untagged_preview = asyncio.run(
+        preview_source(
+            "https://publisher.example.test/untagged",
+            {"include_genres": ["Science Fiction"], "exclude_genres": []},
+        )
+    )
+    assert untagged_preview["raw_count"] == 2
+    assert untagged_preview["count"] == 0
+    assert untagged_preview["untagged_count"] == 2
+    assert [item["title"] for item in untagged_preview["sample"]] == [
+        "Untagged Orbit",
+        "ISBN Only Mystery",
+    ]
+
+    tagged_zero_preview = asyncio.run(
+        preview_source(
+            "https://publisher.example.test/tagged.xml",
+            {"include_genres": ["Science Fiction"], "exclude_genres": []},
+        )
+    )
+    assert tagged_zero_preview["raw_count"] == 1
+    assert tagged_zero_preview["count"] == 0
+    assert tagged_zero_preview["untagged_count"] == 0
+
+    assert sampled_titles == ["Untagged Orbit", "ISBN Only Mystery"]
 
 
 def test_open_library_and_nytimes_parsers_keep_clean_topical_subjects():
