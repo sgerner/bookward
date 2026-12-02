@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 import hashlib
@@ -52,6 +53,7 @@ MAX_SAME_ORIGIN_REDIRECTS = 2
 CACHE_TTL_SECONDS = 900.0
 MAX_CACHE_ENTRIES_PER_PROFILE = 32
 MAX_CACHED_PROFILES = 128
+MAX_BACKGROUND_RERANK_JOBS = 4
 MAX_DISLIKED_READS = 8
 LLM_CIRCUIT_COOLDOWN_SECONDS = 300.0
 
@@ -73,6 +75,10 @@ _RERANK_CACHE_LOCK = threading.Lock()
 _RERANK_CACHE_BY_PROFILE: OrderedDict[
     str, OrderedDict[str, tuple[float, str, list[dict[str, Any]]]]
 ] = OrderedDict()
+_BACKGROUND_RERANK_EXECUTOR = ThreadPoolExecutor(
+    max_workers=MAX_BACKGROUND_RERANK_JOBS, thread_name_prefix="bookward-llm-rerank"
+)
+_PENDING_RERANKS: dict[str, threading.Event] = {}
 
 _STATE_LOCK = threading.Lock()
 _CIRCUIT_BREAKER: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -2142,12 +2148,16 @@ def _cache_put(
     items: Sequence[Mapping[str, Any]],
     *,
     ttl_seconds: float = CACHE_TTL_SECONDS,
+    cancelled: threading.Event | None = None,
 ) -> None:
     if ttl_seconds <= 0:
         return
     now = time.monotonic()
     stored_items = [dict(item) for item in items if isinstance(item, Mapping)]
     with _RERANK_CACHE_LOCK:
+        if cancelled is not None and cancelled.is_set():
+            return
+        # Prune empty/expired buckets before enforcing profile cap.
         for scope in list(_RERANK_CACHE_BY_PROFILE.keys()):
             b = _RERANK_CACHE_BY_PROFILE[scope]
             for k in [key for key, (exp, _kd, _it) in b.items() if exp <= now]:
@@ -2175,8 +2185,14 @@ def clear_llm_rerank_cache(profile_id: str | None = None) -> None:
     with _RERANK_CACHE_LOCK:
         if profile_id is None:
             _RERANK_CACHE_BY_PROFILE.clear()
+            for cancelled in _PENDING_RERANKS.values():
+                cancelled.set()
         else:
-            _RERANK_CACHE_BY_PROFILE.pop(_profile_cache_scope(profile_id), None)
+            scope = _profile_cache_scope(profile_id)
+            _RERANK_CACHE_BY_PROFILE.pop(scope, None)
+            cancelled = _PENDING_RERANKS.get(scope)
+            if cancelled is not None:
+                cancelled.set()
     with _STATE_LOCK:
         if profile_id is None:
             _CIRCUIT_BREAKER.clear()
@@ -2202,6 +2218,39 @@ def clear_llm_rerank_state(
         clear_llm_rerank_cache(current_profile_id() or "legacy")
     else:
         clear_llm_rerank_cache(profile_key.split("::", 1)[0])
+
+
+def _submit_rerank_refresh(
+    scope: str, cache_key: str, refresh: Callable[[threading.Event], None]
+) -> bool:
+    cancelled = threading.Event()
+    with _RERANK_CACHE_LOCK:
+        cached = _RERANK_CACHE_BY_PROFILE.get(scope, {}).get(cache_key)
+        if (
+            scope in _PENDING_RERANKS
+            or len(_PENDING_RERANKS) >= MAX_BACKGROUND_RERANK_JOBS
+            or (cached is not None and cached[0] > time.monotonic())
+        ):
+            return False
+        _PENDING_RERANKS[scope] = cancelled
+
+    def run() -> None:
+        try:
+            if not cancelled.is_set():
+                refresh(cancelled)
+        except Exception as exc:
+            LOGGER.warning("Background LLM reranking failed: %s", safe_error_message(exc))
+        finally:
+            with _RERANK_CACHE_LOCK:
+                _PENDING_RERANKS.pop(scope, None)
+
+    try:
+        _BACKGROUND_RERANK_EXECUTOR.submit(run)
+    except RuntimeError:
+        with _RERANK_CACHE_LOCK:
+            _PENDING_RERANKS.pop(scope, None)
+        return False
+    return True
 
 
 def extract_llm_json(content: str) -> dict[str, Any]:
@@ -2840,6 +2889,45 @@ def try_cached_rerank(
     )
 
 
+def _request_rerank_payload(
+    url: str,
+    key: str,
+    chosen_model: str,
+    timeout: float,
+    messages: list[dict[str, str]],
+    mode: str = "cloud",
+    allowed_hosts: set[str] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    provider_started = time.perf_counter()
+    try:
+        adapter = get_llm_reranker_adapter(mode)
+        resolved_mode = adapter.mode
+        validate_llm_api_url(
+            url,
+            allowed_hosts=allowed_hosts,
+            mode=resolved_mode,
+            endpoint="chat",
+            has_api_key=(adapter.requires_api_key or bool(key)),
+            resolve_dns=True,
+        )
+        content = _request_llm_completion_sync(
+            mode=resolved_mode,
+            api_url=url,
+            api_key=key,
+            model=chosen_model,
+            messages=messages,
+            timeout=timeout,
+            allowed_hosts=allowed_hosts,
+        )
+        parsed = extract_llm_json(content)
+        return _extract_response_payload(parsed)
+    finally:
+        PERFORMANCE_LOGGER.info(
+            "bookward_llm_provider elapsed_ms=%.1f",
+            (time.perf_counter() - provider_started) * 1000,
+        )
+
+
 def rerank_with_llm_sync(
     reads: Sequence[dict[str, Any]],
     candidates: Sequence[dict[str, Any]],
@@ -2854,11 +2942,11 @@ def rerank_with_llm_sync(
     max_delta: float | None = None,
     timeout_seconds: float | None = None,
     allowed_hosts: set[str] | None = None,
+    background_on_miss: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Call the configured Ollama, OpenAI-compatible, or cloud LLM endpoint synchronously and rerank top-K candidates."""
+    """Apply cached reranking, queue a singleflight background refresh, or rerank synchronously."""
     _set_last_rerank_error("")
     safe_candidates = [dict(c) for c in candidates]
-    provider_started: float | None = None
     try:
         resolved_mode, raw_url, key, chosen_model = _resolve_rerank_runtime(
             mode=mode, api_url=api_url, api_key=api_key, model=model
@@ -2930,26 +3018,56 @@ def rerank_with_llm_sync(
                 cached=True,
             )
 
-        validate_llm_api_url(
+        if background_on_miss:
+            # Keep only the prepared prompt and slate fields needed to validate the result.
+            head = [
+                {"id": item.get("id"), "score": item.get("score")}
+                for item in safe_candidates[: max(0, int(k))]
+            ]
+
+            def refresh(cancelled: threading.Event) -> None:
+                try:
+                    kind, payload_items = _request_rerank_payload(
+                        raw_url,
+                        key,
+                        chosen_model,
+                        timeout,
+                        messages,
+                        resolved_mode,
+                        allowed_hosts,
+                    )
+                except Exception as exc:
+                    raise RuntimeError(sanitize_llm_error(exc, api_key=key)) from exc
+                _, diag = _apply_parsed_payload(
+                    head,
+                    kind,
+                    payload_items,
+                    top_k=k,
+                    max_delta=delta,
+                    cached=False,
+                )
+                if diag.get("applied"):
+                    _cache_put(
+                        scope, cache_key, kind, payload_items, cancelled=cancelled
+                    )
+
+            queued = _submit_rerank_refresh(scope, cache_key, refresh)
+            return safe_candidates, {
+                "applied": False,
+                "reason": "cache_miss",
+                "cached": False,
+                "queued": queued,
+            }
+
+        kind, payload_items = _request_rerank_payload(
             raw_url,
-            allowed_hosts=allowed_hosts,
-            mode=resolved_mode,
-            endpoint="chat",
-            has_api_key=(adapter.requires_api_key or bool(key)),
-            resolve_dns=True,
+            key,
+            chosen_model,
+            timeout,
+            messages,
+            resolved_mode,
+            allowed_hosts,
         )
-        provider_started = time.perf_counter()
-        content = _request_llm_completion_sync(
-            mode=resolved_mode,
-            api_url=raw_url,
-            api_key=key,
-            model=chosen_model,
-            messages=messages,
-            timeout=timeout,
-            allowed_hosts=allowed_hosts,
-        )
-        parsed = extract_llm_json(content)
-        kind, payload_items = _extract_response_payload(parsed)
         reranked, diag = _apply_parsed_payload(
             safe_candidates,
             kind,
@@ -2972,12 +3090,6 @@ def rerank_with_llm_sync(
             "applied": False,
             "reason": "fallback",
         }
-    finally:
-        if provider_started is not None:
-            PERFORMANCE_LOGGER.info(
-                "bookward_llm_provider elapsed_ms=%.1f",
-                (time.perf_counter() - provider_started) * 1000,
-            )
 
 
 _DEFAULT_RERANK_SYNC_FN = rerank_with_llm_sync
