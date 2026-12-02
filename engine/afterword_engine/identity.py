@@ -5,6 +5,7 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 from urllib.parse import urlparse
 
 from .isbn import isbn_parts
@@ -407,7 +408,19 @@ class SeriesTitleInfo:
 def extract_series_info(title: object) -> SeriesTitleInfo:
     """Parse explicit series name and volume markers without guessing unnumbered order."""
 
-    cleaned = unicodedata.normalize("NFKC", str(title or "")).strip()
+    text = str(title or "")
+    if len(text) <= 512:
+        return _cached_series_info(text)
+    return _extract_series_info(text)
+
+
+@lru_cache(maxsize=4096)
+def _cached_series_info(title: str) -> SeriesTitleInfo:
+    return _extract_series_info(title)
+
+
+def _extract_series_info(title: str) -> SeriesTitleInfo:
+    cleaned = unicodedata.normalize("NFKC", title).strip()
     while cleaned:
         next_cleaned = _UNABRIDGED.sub("", cleaned).strip()
         if next_cleaned == cleaned:
@@ -534,7 +547,19 @@ def derive_series_label(title: object, raw_subjects: object = None) -> str | Non
 def canonical_part(value: object) -> str:
     """Canonicalize text into stable lowercase alphanumeric word tokens."""
 
-    value = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    text = str(value or "")
+    if len(text) <= 512:
+        return _cached_canonical_part(text)
+    return _canonical_part(text)
+
+
+@lru_cache(maxsize=8192)
+def _cached_canonical_part(value: str) -> str:
+    return _canonical_part(value)
+
+
+def _canonical_part(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value).casefold()
     # Treat punctuation as spacing. This makes initials such as "N. K." and
     # "N K" equivalent without merging adjacent substantive words.
     chars = [char if (char.isalnum() or char.isspace()) else " " for char in value]
@@ -592,37 +617,50 @@ def book_author_identity_key(value: object) -> str:
     return _author_match_key(value)
 
 
+def _single_author_identity_keys_uncached(raw_value: object) -> frozenset[str]:
+    text = unicodedata.normalize("NFKC", str(raw_value or "")).strip()
+    if not text:
+        return frozenset()
+    text = _AUTHOR_ROLE_NOTE.sub("", text).strip()
+    if not text:
+        return frozenset()
+    segments = [part.strip() for part in _AUTHOR_SEPARATOR.split(text) if part.strip()]
+    normalized_segments = [
+        key
+        for segment in segments
+        if (key := _author_match_key(segment)) and key not in _NON_AUTHOR_KEYS
+    ]
+    if not normalized_segments:
+        return frozenset()
+    if len(normalized_segments) == 1:
+        return frozenset((normalized_segments[0],))
+    full_contributors = [
+        key for key in normalized_segments if len(key.split()) >= 2
+    ]
+    if full_contributors:
+        return frozenset(full_contributors)
+    fallback = _author_match_key(text)
+    if fallback and fallback not in _NON_AUTHOR_KEYS:
+        return frozenset((fallback,))
+    return frozenset()
+
+
+@lru_cache(maxsize=4096)
+def _cached_single_author_identity_keys(value: str) -> frozenset[str]:
+    return _single_author_identity_keys_uncached(value)
+
+
 def book_author_identity_keys(*values: object) -> set[str]:
     """Return normalized contributor keys for primary and secondary author fields."""
 
     keys: set[str] = set()
     for raw_value in values:
-        text = unicodedata.normalize("NFKC", str(raw_value or "")).strip()
-        if not text:
+        if raw_value is None or raw_value == "":
             continue
-        text = _AUTHOR_ROLE_NOTE.sub("", text).strip()
-        if not text:
-            continue
-        segments = [part.strip() for part in _AUTHOR_SEPARATOR.split(text) if part.strip()]
-        normalized_segments = [
-            key
-            for segment in segments
-            if (key := _author_match_key(segment)) and key not in _NON_AUTHOR_KEYS
-        ]
-        if not normalized_segments:
-            continue
-        if len(normalized_segments) == 1:
-            keys.add(normalized_segments[0])
-            continue
-        full_contributors = [
-            key for key in normalized_segments if len(key.split()) >= 2
-        ]
-        if full_contributors:
-            keys.update(full_contributors)
+        if type(raw_value) is str and len(raw_value) <= 512:
+            keys.update(_cached_single_author_identity_keys(raw_value))
         else:
-            fallback = _author_match_key(text)
-            if fallback and fallback not in _NON_AUTHOR_KEYS:
-                keys.add(fallback)
+            keys.update(_single_author_identity_keys_uncached(raw_value))
     return keys
 
 
@@ -637,40 +675,56 @@ def _clean_author_display(value: object) -> str:
     return " ".join(text.split())
 
 
+def _single_author_display_pairs_uncached(
+    raw_value: object,
+) -> tuple[tuple[str, str], ...]:
+    text = _clean_author_display(raw_value)
+    if not text:
+        return ()
+    segments = [
+        cleaned
+        for part in _AUTHOR_SEPARATOR.split(text)
+        if (cleaned := _clean_author_display(part))
+    ]
+    segment_pairs = [
+        (key, segment)
+        for segment in segments
+        if (key := _author_match_key(segment)) and key not in _NON_AUTHOR_KEYS
+    ]
+    if not segment_pairs:
+        return ()
+    if len(segment_pairs) == 1:
+        return (segment_pairs[0],)
+    full_pairs = [
+        (key, label) for key, label in segment_pairs if len(key.split()) >= 2
+    ]
+    if full_pairs:
+        return tuple(full_pairs)
+    fallback = _author_match_key(text)
+    if fallback and fallback not in _NON_AUTHOR_KEYS:
+        return ((fallback, text),)
+    return ()
+
+
+@lru_cache(maxsize=4096)
+def _cached_single_author_display_pairs(value: str) -> tuple[tuple[str, str], ...]:
+    return _single_author_display_pairs_uncached(value)
+
+
 def book_author_display_map(*values: object) -> dict[str, str]:
     """Map normalized contributor keys to clean human-readable contributor names."""
 
     labels: dict[str, str] = {}
     for raw_value in values:
-        text = _clean_author_display(raw_value)
-        if not text:
+        if raw_value is None or raw_value == "":
             continue
-        segments = [
-            cleaned
-            for part in _AUTHOR_SEPARATOR.split(text)
-            if (cleaned := _clean_author_display(part))
-        ]
-        segment_pairs = [
-            (key, segment)
-            for segment in segments
-            if (key := _author_match_key(segment)) and key not in _NON_AUTHOR_KEYS
-        ]
-        if not segment_pairs:
-            continue
-        if len(segment_pairs) == 1:
-            key, label = segment_pairs[0]
+        pairs = (
+            _cached_single_author_display_pairs(raw_value)
+            if type(raw_value) is str and len(raw_value) <= 512
+            else _single_author_display_pairs_uncached(raw_value)
+        )
+        for key, label in pairs:
             labels.setdefault(key, label)
-            continue
-        full_pairs = [
-            (key, label) for key, label in segment_pairs if len(key.split()) >= 2
-        ]
-        if full_pairs:
-            for key, label in full_pairs:
-                labels.setdefault(key, label)
-        else:
-            fallback = _author_match_key(text)
-            if fallback and fallback not in _NON_AUTHOR_KEYS:
-                labels.setdefault(fallback, text)
     return labels
 
 
@@ -726,7 +780,7 @@ def _expand_title_aliases(keys: set[str]) -> set[str]:
     return expanded
 
 
-def _split_title_match_keys(value: object) -> tuple[set[str], set[str]]:
+def _split_title_match_keys_uncached(value: object) -> tuple[set[str], set[str]]:
     """Return ``(exact_keys, prefix_keys)`` for a book title.
 
     ``exact_keys`` cover the full title after format/series normalization plus
@@ -807,6 +861,21 @@ def _split_title_match_keys(value: object) -> tuple[set[str], set[str]]:
     exact_keys = _expand_title_aliases(exact_raw)
     prefix_keys = _expand_title_aliases(prefix_raw) - exact_keys
     return exact_keys, prefix_keys
+
+
+@lru_cache(maxsize=2048)
+def _cached_split_title_match_keys(value: str) -> tuple[frozenset[str], frozenset[str]]:
+    exact_keys, prefix_keys = _split_title_match_keys_uncached(value)
+    return frozenset(exact_keys), frozenset(prefix_keys)
+
+
+def _split_title_match_keys(value: object) -> tuple[set[str], set[str]]:
+    """Return fresh exact/prefix sets, reusing work for common short strings."""
+
+    if type(value) is str and len(value) <= 512:
+        exact_keys, prefix_keys = _cached_split_title_match_keys(value)
+        return set(exact_keys), set(prefix_keys)
+    return _split_title_match_keys_uncached(value)
 
 
 def _title_match_keys(value: object) -> set[str]:
@@ -1279,10 +1348,19 @@ class ReadIdentityIndex:
             unknown_author_exact_title_keys=frozenset(unknown_exact_titles),
         )
 
-    def matches(self, candidate) -> bool:
+    def matches(
+        self,
+        candidate,
+        *,
+        candidate_keys: tuple[set[tuple[str, ...]], set[tuple[str, ...]]] | None = None,
+    ) -> bool:
         """Return whether a provider result identifies a known read."""
 
-        cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(candidate)
+        cand_exact, cand_prefix = (
+            book_row_exact_and_prefix_match_keys(candidate)
+            if candidate_keys is None
+            else candidate_keys
+        )
         if (cand_exact & self.match_keys) or (cand_prefix & self.exact_match_keys):
             return True
         cand_exact_titles, cand_prefix_titles = _split_title_match_keys(

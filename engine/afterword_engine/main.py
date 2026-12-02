@@ -8,6 +8,7 @@ import hmac
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
 import weakref
@@ -68,6 +69,8 @@ from .embeddings import embedding_allowed_hosts, get_embedder
 from .covers import canonical_book_source_url, fallback_cover_url, validate_google_books_api_key
 from . import ingestion
 from .ingestion import (
+    apply_eligible_source_attribution,
+    has_candidate_sources_table,
     import_csv,
     import_goodreads_csv,
     import_goodreads_rss,
@@ -81,6 +84,7 @@ from .ingestion import (
     refresh_read_metadata,
     refresh_read_work_identities,
     refresh_missing_candidate_metadata,
+    resolve_eligible_candidate_sources,
     scan_source,
     source_sync_context,
 )
@@ -183,7 +187,7 @@ from .identity import (
     book_identity,
     book_identity_match_index,
     book_openlibrary_work_id,
-    book_row_identity_match_keys,
+    book_row_exact_and_prefix_match_keys,
     derive_series_label,
 )
 from .isbn import isbn_parts
@@ -906,9 +910,56 @@ def _load_association_job_inputs() -> tuple[dict[str, Any], list[dict[str, Any]]
     return safe_association_settings(), rows("SELECT * FROM reads ORDER BY id")
 
 
+def sync_post_audit_source_health() -> int:
+    """Reconcile web source health after candidate quality audits complete."""
+
+    updated = 0
+    with transaction() as con:
+        candidates_by_source = con.execute(
+            """SELECT
+                s.id AS source_id,
+                s.last_status AS last_status,
+                COALESCE(SUM(CASE WHEN COALESCE(q.quality_status, 'pending') = 'accepted' THEN 1 ELSE 0 END), 0) AS accepted_count,
+                COALESCE(SUM(CASE WHEN COALESCE(q.quality_status, 'pending') = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count,
+                COUNT(c.id) AS total_count
+            FROM sources s
+            LEFT JOIN candidates c ON (
+                EXISTS (
+                    SELECT 1 FROM candidate_sources cs
+                    WHERE cs.candidate_id = c.id AND cs.source_id = s.id
+                )
+                OR c.source_id = s.id
+            )
+            LEFT JOIN candidate_quality q ON q.candidate_id = c.id
+            WHERE s.kind = 'web'
+              AND (s.last_status LIKE 'ok:%' OR s.last_status = 'unverified:0')
+            GROUP BY s.id, s.last_status"""
+        ).fetchall()
+        for entry in candidates_by_source:
+            current_status = str(entry["last_status"] or "")
+            accepted_count = int(entry["accepted_count"] or 0)
+            pending_count = int(entry["pending_count"] or 0)
+            total_count = int(entry["total_count"] or 0)
+            next_status = current_status
+            if current_status.startswith("ok:"):
+                if total_count > 0 and accepted_count == 0 and pending_count == 0:
+                    next_status = "unverified:0"
+            elif current_status == "unverified:0" and accepted_count > 0:
+                next_status = f"ok:{accepted_count}"
+            if next_status != current_status:
+                con.execute(
+                    "UPDATE sources SET last_status=? WHERE id=?",
+                    (next_status, entry["source_id"]),
+                )
+                updated += 1
+    return updated
+
+
 def _enqueue_post_audit_jobs(*, check_followup: bool = True) -> None:
+    sync_post_audit_source_health()
     if check_followup:
         _enqueue_candidate_quality_followup()
+    _enqueue_metadata_if_remaining()
     enqueue_job("read_work_identities", dedupe=True)
 
 
@@ -940,6 +991,7 @@ def _finish_candidate_quality_batch_job(
     started_at: str,
 ) -> dict[str, Any]:
     stopped = bool(quality.get("stopped"))
+    sync_post_audit_source_health()
     remaining = finish_candidate_quality_batch(
         mode=mode,
         started_at=started_at,
@@ -962,6 +1014,7 @@ def _finish_candidate_quality_batch_job(
         else None
     )
     if quality.get("audited") or is_final_batch:
+        _enqueue_metadata_if_remaining()
         enqueue_job("read_work_identities", dedupe=True)
     return {
         **quality,
@@ -999,6 +1052,7 @@ def _finish_candidate_quality_recovery_job(
     started: float,
     quality: dict[str, Any],
 ) -> tuple[bool, str | None]:
+    sync_post_audit_source_health()
     after_ts = _recovery_clock()
     followup_deferred = False
     followup_job_id = None
@@ -1027,6 +1081,7 @@ def _finish_candidate_quality_recovery_job(
             }
         )
     if quality.get("audited", 0) > 0:
+        _enqueue_metadata_if_remaining()
         enqueue_job("read_work_identities", dedupe=True)
     pool_changed = bool(
         quality.get("status_changed", 0) > 0
@@ -1351,7 +1406,7 @@ async def handle_job(kind: str):
                 "AND kind NOT IN ('builtin','association') "
                 "AND (lifecycle='permanent' OR ("
                 "lifecycle='one_time' AND last_scanned_at IS NULL "
-                "AND NOT (last_attempted_at IS NOT NULL AND COALESCE(last_status,'') IN ('empty:0','filtered:0'))"
+                "AND NOT (last_attempted_at IS NOT NULL AND COALESCE(last_status,'') IN ('empty:0','filtered:0','unverified:0'))"
                 ")) "
                 "ORDER BY id ASC",
             )
@@ -2785,27 +2840,17 @@ def _format_recommendation_item(
     return formatted
 
 
-def _load_llm_rerank_inputs(connection, interaction_events: list[dict[str, Any]]):
+def _load_llm_rerank_inputs(
+    connection, interaction_events: list[dict[str, Any]], *, projected_reads=None
+):
     fetch = (
         (lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()])
         if connection is not None
         else rows
     )
-    raw_reads = fetch(
-        "SELECT * FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC"
-    )
-    try:
-        read_metadata_rows = fetch(
-            "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
-            "FROM read_metadata WHERE verified_work_id!=''"
-        )
-    except sqlite3.OperationalError as exc:
-        if "no such table: read_metadata" not in str(exc).casefold():
-            raise
-        read_metadata_rows = []
-    read_rows = read_identity_rows_with_current_verified_work_ids(
-        raw_reads, read_metadata_rows
-    )
+    if projected_reads is None:
+        _, projected_reads = _load_recommendation_read_context(connection)
+    read_rows = [dict(item) for item in projected_reads]
 
     event_cids = sorted(
         {
@@ -2879,6 +2924,7 @@ def _prepare_tracked_recommendations(
     identity_context=None,
     include_imported: bool = False,
     private: dict | None = None,
+    projected_reads=None,
     pool_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     ranking_at = datetime.now(UTC)
@@ -2991,7 +3037,7 @@ def _prepare_tracked_recommendations(
                     llm_active = bool(llm_cfg["enabled"] and str(llm_cfg["api_key"]).strip())
                     if llm_active:
                         read_rows, llm_events = _load_llm_rerank_inputs(
-                            connection, interaction_events
+                            connection, interaction_events, projected_reads=projected_reads
                         )
                 except Exception as exc:
                     LOGGER.warning(
@@ -3125,6 +3171,7 @@ def _complete_tracked_recommendations(
     discovery_metadata = prepared["discovery_metadata"]
     llm_cfg = prepared["llm_cfg"]
     llm_rerank_output: dict[str, Any] | None = None
+    performance_logger = logging.getLogger("uvicorn.error.bookward.performance")
     final_pool = None
 
     if can_personalize and not prepared["fallback_triggered"] and ranked is not None:
@@ -3153,6 +3200,7 @@ def _complete_tracked_recommendations(
                         if rerank_with_llm_sync is not _default_rerank_with_llm_sync
                         else llm_reranker.rerank_with_llm_sync
                     )
+                    rerank_started = time.perf_counter()
                     try:
                         recommended, llm_diag = rerank_fn(
                             prepared["read_rows"],
@@ -3171,6 +3219,12 @@ def _complete_tracked_recommendations(
                         recommended = unreranked_recommended
                         llm_diag = {"applied": False, "reason": "fallback"}
                     llm_rerank_output = llm_diag
+                    cached = llm_diag.get("cached")
+                    performance_logger.info(
+                        "bookward_llm_rerank elapsed_ms=%.1f cache=%s",
+                        (time.perf_counter() - rerank_started) * 1000,
+                        "hit" if cached is True else "miss" if cached is False else "unavailable",
+                    )
                     learning_metadata["llm_rerank"] = {
                         key: value
                         for key, value in llm_diag.items()
@@ -3304,6 +3358,7 @@ def _complete_tracked_recommendations(
             "reason": "base_ranker_fallback" if can_personalize else "non_ranking_request",
             "captured_at": ranking_at.isoformat(),
         }
+    persist_started = time.perf_counter()
     run_id = create_recommendation_run(
         recommendations,
         decision_evidence=decision_evidence,
@@ -3311,6 +3366,10 @@ def _complete_tracked_recommendations(
         limit=limit,
         ranking_metadata=learning_metadata,
         discovery_slate_metadata=discovery_metadata,
+    )
+    performance_logger.info(
+        "bookward_recommendation_persist elapsed_ms=%.1f",
+        (time.perf_counter() - persist_started) * 1000,
     )
     return recommendations, run_id
 
@@ -3395,6 +3454,134 @@ def tracked_recommendations(
     return _complete_tracked_recommendations(prepared, connection=None)
 
 
+def _decision_archive_query(
+    connection,
+    *,
+    statuses: tuple[str, ...],
+    select_fields: str,
+    candidate_ids: Sequence[int] | None = None,
+):
+    """Build the ordered active-decision query shared by the archive readers."""
+    archive_terms = []
+    if "rejected" in statuses:
+        archive_terms.append(
+            "(c.status='rejected' AND EXISTS(SELECT 1 FROM feedback f "
+            "WHERE f.candidate_id=c.id AND f.action='reject' AND f.undone_at IS NULL))"
+        )
+    if "maybe_later" in statuses:
+        archive_terms.append("c.status='maybe_later'")
+    clauses = ["(" + " OR ".join(archive_terms) + ")"]
+    params: list[object] = []
+    if candidate_ids is not None:
+        if not candidate_ids:
+            return "", []
+        placeholders = ",".join("?" for _ in candidate_ids)
+        clauses.append(f"c.id IN ({placeholders})")
+        params.extend(candidate_ids)
+
+    decision_select = (
+        ",COALESCE((SELECT f.created_at FROM feedback f "
+        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
+        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
+        "ORDER BY f.id DESC LIMIT 1),c.updated_at,c.created_at) active_decision_at"
+        ",COALESCE((SELECT f.id FROM feedback f "
+        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
+        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
+        "ORDER BY f.id DESC LIMIT 1),0) active_decision_id"
+    )
+    query = (
+        f"SELECT {select_fields}{decision_select} "
+        "FROM candidates c "
+        "LEFT JOIN sources s ON s.id=c.source_id "
+        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+        "WHERE "
+        + " AND ".join(clauses)
+        + " ORDER BY COALESCE(unixepoch(active_decision_at,'subsec'),0) DESC,"
+        "active_decision_at DESC,active_decision_id DESC,c.score DESC,c.id DESC"
+    )
+    return query, params
+
+
+def _overview_decision_archive(connection, *, limit: int, identity_context):
+    """Read the archive summary and page from one SQLite snapshot."""
+    connection.execute("SAVEPOINT overview_decision_archive")
+    try:
+        return _overview_decision_archive_in_snapshot(
+            connection, limit=limit, identity_context=identity_context
+        )
+    except Exception:
+        connection.execute("ROLLBACK TO overview_decision_archive")
+        raise
+    finally:
+        connection.execute("RELEASE overview_decision_archive")
+
+
+def _overview_decision_archive_in_snapshot(
+    connection, *, limit: int, identity_context
+):
+    """Summarize the full archive while materializing full rows only for its page."""
+    read_identity_index, shortlisted_keys = identity_context
+    quality_identity = _candidate_quality_identity_projection(connection)
+    scan_fields = (
+        "c.id,c.title,c.author,c.source_url,c.isbn10,c.isbn13,c.genres,"
+        f"{quality_identity}"
+    )
+    query, params = _decision_archive_query(
+        connection,
+        statuses=("rejected", "maybe_later"),
+        select_fields=scan_fields,
+    )
+
+    page_ids: list[int] = []
+    visible_count = 0
+    genre_names: dict[str, str] = {}
+    cursor = connection.execute(query, params)
+    while batch := cursor.fetchmany(256):
+        for item in batch:
+            exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
+            if read_identity_index.matches(
+                item, candidate_keys=(exact_keys, prefix_keys)
+            ) or (exact_keys | prefix_keys) & shortlisted_keys:
+                continue
+
+            visible_count += 1
+            if visible_count <= limit:
+                page_ids.append(int(item["id"]))
+            for genre in normalize_subjects(_parse_json_list(item["genres"]), limit=8):
+                cleaned = str(genre).strip()
+                if cleaned:
+                    genre_names.setdefault(cleaned.casefold(), cleaned)
+
+    decisions: list[dict[str, Any]] = []
+    if page_ids:
+        full_fields = (
+            "c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
+            f"q.metadata_confidence,{quality_identity}"
+        )
+        query, params = _decision_archive_query(
+            connection,
+            statuses=("rejected", "maybe_later"),
+            select_fields=full_fields,
+            candidate_ids=page_ids,
+        )
+        full_rows = {
+            int(item["id"]): dict(item)
+            for item in connection.execute(query, params).fetchall()
+        }
+        for candidate_id in page_ids:
+            item = full_rows.get(candidate_id)
+            if item is None:
+                continue
+            item.pop("active_decision_at", None)
+            item.pop("active_decision_id", None)
+            decisions.append(_format_recommendation_item(item))
+
+    decision_genres = sorted(
+        genre_names.values(), key=lambda value: (value.casefold(), value)
+    )
+    return decisions, visible_count > limit, decision_genres
+
+
 def overview_payload(
     *,
     include_api_tokens: bool = True,
@@ -3472,7 +3659,8 @@ def overview_payload(
             "scanning": scanning_active,
             "scoring": scoring_active,
         }
-        identity_context = _recommendation_identity_context(connection)
+        read_index, projected_reads = _load_recommendation_read_context(connection)
+        identity_context = _recommendation_identity_context(connection, read_index=read_index)
         private = private_settings(connection)
         prepared = _prepare_tracked_recommendations(
             connection=connection,
@@ -3481,6 +3669,7 @@ def overview_payload(
             identity_context=identity_context,
             include_imported=True,
             private=private,
+            projected_reads=projected_reads,
             pool_summary=pool_summary,
         )
         if prepared["llm_active"]:
@@ -3489,18 +3678,9 @@ def overview_payload(
             recommendations, run_id = _complete_tracked_recommendations(
                 prepared, connection=connection
             )
-        all_decision_rows = _recommendation_rows(
-            connection,
-            statuses=("rejected", "maybe_later"),
-            limit=None,
-            identity_context=identity_context,
+        decisions, decisions_has_more, decision_genres = _overview_decision_archive(
+            connection, limit=decision_limit, identity_context=identity_context
         )
-        decision_genres = _distinct_genres(all_decision_rows)
-        decisions_has_more = len(all_decision_rows) > decision_limit
-        decisions = [
-            _format_recommendation_item(item)
-            for item in all_decision_rows[:decision_limit]
-        ]
         sources_list = [
             _serialize_source(item)
             for item in connection.execute(
@@ -4011,26 +4191,63 @@ def _candidate_quality_identity_projection(connection=None) -> str:
     )
 
 
-def _recommendation_identity_context(connection=None):
+_READ_IDENTITY_CACHE_MAX_ENTRIES = 8
+_READ_IDENTITY_CACHE: OrderedDict[
+    str, tuple[bytes, ReadIdentityIndex, list[dict[str, Any]]]
+] = OrderedDict()
+_READ_IDENTITY_CACHE_LOCK = threading.Lock()
+
+
+def _cached_recommendation_read_context(read_rows, read_metadata_rows):
+    # Fingerprint the actual inputs so external edits, restores, and uncommitted
+    # changes on the caller's connection all produce the correct index.
+    fingerprint = hashlib.sha256(
+        json.dumps((read_rows, read_metadata_rows), separators=(",", ":"), sort_keys=True).encode()
+    ).digest()
+    database_path = str(profile_database_path().resolve())
+    with _READ_IDENTITY_CACHE_LOCK:
+        cached = _READ_IDENTITY_CACHE.get(database_path)
+        if cached is not None and cached[0] == fingerprint:
+            _READ_IDENTITY_CACHE.move_to_end(database_path)
+            return cached[1], cached[2]
+
+    projected = read_identity_rows_with_current_verified_work_ids(read_rows, read_metadata_rows)
+    index = ReadIdentityIndex.from_reads(projected)
+    with _READ_IDENTITY_CACHE_LOCK:
+        _READ_IDENTITY_CACHE[database_path] = (fingerprint, index, projected)
+        _READ_IDENTITY_CACHE.move_to_end(database_path)
+        if len(_READ_IDENTITY_CACHE) > _READ_IDENTITY_CACHE_MAX_ENTRIES:
+            _READ_IDENTITY_CACHE.popitem(last=False)
+    return index, projected
+
+
+def _load_recommendation_read_context(connection=None):
     fetch = (
         lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()]
         if connection is not None
         else rows(sql, values)
     )
-    read_rows = fetch("SELECT * FROM reads")
+    read_rows = fetch("SELECT * FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC")
     try:
         read_metadata_rows = fetch(
             "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
-            "FROM read_metadata WHERE verified_work_id!=''"
+            "FROM read_metadata WHERE verified_work_id!='' ORDER BY read_id"
         )
     except sqlite3.OperationalError as exc:
         if "no such table: read_metadata" not in str(exc).casefold():
             raise
         read_metadata_rows = []
-    read_identity_rows = read_identity_rows_with_current_verified_work_ids(
-        read_rows, read_metadata_rows
+    return _cached_recommendation_read_context(read_rows, read_metadata_rows)
+
+
+def _recommendation_identity_context(connection=None, *, read_index=None):
+    if read_index is None:
+        read_index, _ = _load_recommendation_read_context(connection)
+    fetch = (
+        lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()]
+        if connection is not None
+        else rows(sql, values)
     )
-    read_identity_index = ReadIdentityIndex.from_reads(read_identity_rows)
     projection = _candidate_quality_identity_projection(connection)
     shortlist_rows = fetch(
         f"SELECT c.*,{projection} "
@@ -4038,7 +4255,7 @@ def _recommendation_identity_context(connection=None):
         "WHERE c.status IN ('saved','imported')"
     )
     shortlisted_keys = book_identity_match_index(shortlist_rows)
-    return read_identity_index, shortlisted_keys
+    return read_index, shortlisted_keys
 
 
 def _recommendation_rows(
@@ -4057,60 +4274,66 @@ def _recommendation_rows(
     if is_decision_archive:
         clauses = []
     else:
+        cs_enabled_clause = (
+            "OR EXISTS ("
+            "    SELECT 1 FROM candidate_sources cs "
+            "    JOIN sources s2 ON s2.id=cs.source_id "
+            "    WHERE cs.candidate_id=c.id AND s2.enabled=1"
+            ")"
+            if has_candidate_sources_table(connection)
+            else ""
+        )
         clauses = [
             "c.status NOT IN ('rejected','maybe_later')",
             "(c.status IN ('saved','imported') OR q.quality_status='accepted')",
-            "(c.status IN ('saved','imported') OR s.enabled=1)",
+            "("
+            "c.status IN ('saved','imported') "
+            f"OR COALESCE(s.enabled, 0)=1 {cs_enabled_clause}"
+            ")",
         ]
     params: list[object] = []
     if statuses:
-        if is_decision_archive:
-            archive_terms = []
-            if "rejected" in statuses:
-                archive_terms.append(
-                    "(c.status='rejected' AND EXISTS(SELECT 1 FROM feedback f "
-                    "WHERE f.candidate_id=c.id AND f.action='reject' AND f.undone_at IS NULL))"
-                )
-            if "maybe_later" in statuses:
-                archive_terms.append("c.status='maybe_later'")
-            clauses.append("(" + " OR ".join(archive_terms) + ")")
-        else:
+        if not is_decision_archive:
             placeholders = ",".join("?" for _ in statuses)
             clauses.append(f"c.status IN ({placeholders})")
             params.extend(statuses)
-    decision_select = (
-        ",COALESCE((SELECT f.created_at FROM feedback f "
-        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
-        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
-        "ORDER BY f.id DESC LIMIT 1),c.updated_at,c.created_at) active_decision_at"
-        ",COALESCE((SELECT f.id FROM feedback f "
-        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
-        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
-        "ORDER BY f.id DESC LIMIT 1),0) active_decision_id"
-        if is_decision_archive
-        else ""
-    )
-    order_clause = (
-        " ORDER BY COALESCE(unixepoch(active_decision_at,'subsec'),0) DESC,"
-        "active_decision_at DESC,active_decision_id DESC,c.score DESC,c.id DESC"
-        if is_decision_archive
-        else " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, c.score DESC, c.id DESC"
-    )
     projection = _candidate_quality_identity_projection(connection)
-    query = (
-        f"SELECT c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
-        f"q.metadata_confidence,{projection}{decision_select} "
-        "FROM candidates c "
-        "LEFT JOIN sources s ON s.id=c.source_id "
-        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE "
-        + " AND ".join(clauses)
-        + order_clause
+    select_fields = (
+        f"c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
+        f"q.metadata_confidence,{projection}"
     )
+    if is_decision_archive:
+        query, params = _decision_archive_query(
+            connection,
+            statuses=statuses,
+            select_fields=select_fields,
+        )
+    else:
+        query = (
+            f"SELECT {select_fields} "
+            "FROM candidates c "
+            "LEFT JOIN sources s ON s.id=c.source_id "
+            "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+            "WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, c.score DESC, c.id DESC"
+        )
     result = (
         [dict(item) for item in connection.execute(query, params).fetchall()]
         if connection is not None
         else rows(query, params)
+    )
+    eligible_sources = (
+        {}
+        if is_decision_archive
+        else resolve_eligible_candidate_sources(
+            [
+                item
+                for item in result
+                if item["status"] not in {"saved", "imported"}
+            ],
+            con=connection,
+        )
     )
     if identity_context is None:
         identity_context = _recommendation_identity_context(connection)
@@ -4124,13 +4347,21 @@ def _recommendation_rows(
         if item["status"] == "saved":
             visible.append(item)
             continue
-        keys = book_row_identity_match_keys(item)
         if item["status"] == "imported":
             if not include_imported:
                 continue
             visible.append(item)
             continue
-        if read_identity_index.matches(item) or keys & shortlisted_keys:
+        if not is_decision_archive:
+            eligible_source = eligible_sources.get(int(item["id"]))
+            if eligible_source is None:
+                continue
+            item = apply_eligible_source_attribution(item, eligible_source)
+        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
+        if read_identity_index.matches(item, candidate_keys=(exact_keys, prefix_keys)):
+            continue
+        keys = exact_keys | prefix_keys
+        if keys & shortlisted_keys:
             continue
         if item["status"] == "recommended" and keys & seen_recommendation_keys:
             continue
@@ -4446,20 +4677,47 @@ def _mark_candidate_read_in_connection(
     return read, already_present
 
 
-def _ensure_candidate_restorable(candidate) -> None:
-    if not int(candidate["source_enabled"]):
-        source_label = str(candidate["source_name"] or "its source").strip()
+def _ensure_candidate_restorable(candidate, *, con=None) -> None:
+    candidate_dict = dict(candidate)
+    has_enabled_source = bool(int(candidate_dict.get("source_enabled") or 0))
+    if (
+        not has_enabled_source
+        and candidate_dict.get("id") is not None
+        and has_candidate_sources_table(con)
+    ):
+        query_sql = (
+            "SELECT 1 FROM candidate_sources cs "
+            "JOIN sources s ON s.id=cs.source_id "
+            "WHERE cs.candidate_id=? AND s.enabled=1 LIMIT 1"
+        )
+        enabled_row = (
+            con.execute(query_sql, (int(candidate_dict["id"]),)).fetchone()
+            if con is not None
+            else row(query_sql, (int(candidate_dict["id"]),))
+        )
+        has_enabled_source = bool(enabled_row)
+    if not has_enabled_source:
+        source_label = str(candidate_dict.get("source_name") or "its source").strip()
         raise HTTPException(
             409,
             f"Cannot return this book to Discover while {source_label} is disabled. "
             "Re-enable the source in Sources, or Shortlist or Mark Read from History.",
         )
-    if str(candidate["quality_status"]) != "accepted":
+    if str(candidate_dict.get("quality_status")) != "accepted":
         raise HTTPException(
             409,
             "Cannot return this book to Discover because it has not passed catalog quality checks. "
             "You can still Shortlist or Mark Read from History.",
         )
+    if candidate_dict.get("id") is not None:
+        eligible = resolve_eligible_candidate_sources([candidate_dict], con=con)
+        if int(candidate_dict["id"]) not in eligible:
+            source_label = str(candidate_dict.get("source_name") or "its source").strip()
+            raise HTTPException(
+                409,
+                f"Cannot return this book to Discover while {source_label} filters exclude its genres. "
+                "Update the source filters in Sources, or Shortlist or Mark Read from History.",
+            )
 
 
 def _clear_explicit_feedback_outcomes(
@@ -4513,7 +4771,7 @@ def feedback(candidate_id: int, payload: FeedbackIn):
     }[payload.action]
     with transaction() as con:
         candidate = con.execute(
-            "SELECT c.status, COALESCE(s.enabled, 0) AS source_enabled, "
+            "SELECT c.id, c.genres, c.source_id, c.status, COALESCE(s.enabled, 0) AS source_enabled, "
             "s.name AS source_name, COALESCE(q.quality_status, 'pending') AS quality_status "
             "FROM candidates c "
             "LEFT JOIN sources s ON s.id=c.source_id "
@@ -4524,7 +4782,7 @@ def feedback(candidate_id: int, payload: FeedbackIn):
         if not candidate:
             raise HTTPException(404, "Recommendation not found")
         if payload.action == "restore":
-            _ensure_candidate_restorable(candidate)
+            _ensure_candidate_restorable(candidate, con=con)
         previous_status = str(candidate["status"])
         con.execute("UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (status,candidate_id))
         feedback_id = con.execute(
@@ -5416,6 +5674,10 @@ def _is_builtin_demo_source(source) -> bool:
     return source["url"] == "builtin://upcoming" or source["kind"] == "builtin"
 
 
+def _completed_one_time_snapshot(source) -> bool:
+    return source["lifecycle"] == "one_time" and bool(source["last_scanned_at"])
+
+
 def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int, int, int]:
     became_enabled = not source["enabled"]
     purged_demo = 0
@@ -5430,8 +5692,8 @@ def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int, int, int
         )
     con.execute(
         "UPDATE sources SET enabled=1-enabled, "
-        "last_scanned_at=CASE WHEN enabled=0 AND lifecycle='one_time' THEN NULL ELSE last_scanned_at END, "
-        "last_attempted_at=CASE WHEN enabled=0 AND lifecycle='one_time' THEN NULL ELSE last_attempted_at END "
+        "last_attempted_at=CASE WHEN enabled=0 AND lifecycle='one_time' "
+        "AND last_scanned_at IS NULL THEN NULL ELSE last_attempted_at END "
         "WHERE id=?",
         (source_id,),
     )
@@ -5452,6 +5714,8 @@ def _source_toggle_job_id(
     source_id: int, source, became_enabled: bool, purged_demo: int
 ) -> int | None:
     if became_enabled and source["kind"] not in {"builtin", "association"}:
+        if _completed_one_time_snapshot(source):
+            return enqueue_job("score", dedupe=True)
         return enqueue_job(f"source:{source_id}", dedupe=True)
     if _is_builtin_demo_source(source) and (purged_demo > 0 or became_enabled):
         return enqueue_job("score", dedupe=True)
@@ -5462,7 +5726,7 @@ def _source_toggle_job_id(
 def toggle_default_source():
     with transaction() as con:
         source = con.execute(
-            "SELECT id,url,enabled,kind,lifecycle FROM sources WHERE is_default=1 ORDER BY name,id LIMIT 1"
+            "SELECT id,url,enabled,kind,lifecycle,last_scanned_at FROM sources WHERE is_default=1 ORDER BY name,id LIMIT 1"
         ).fetchone()
         if not source:
             raise HTTPException(404, "Default source not found.")
@@ -5491,7 +5755,7 @@ def toggle_default_source():
 @app.put("/api/sources/{source_id}/toggle")
 def toggle_source(source_id:int):
     with transaction() as con:
-        source = con.execute("SELECT url,enabled,kind,lifecycle FROM sources WHERE id=?", (source_id,)).fetchone()
+        source = con.execute("SELECT url,enabled,kind,lifecycle,last_scanned_at FROM sources WHERE id=?", (source_id,)).fetchone()
         if not source: raise HTTPException(404,"Source not found")
         (
             became_enabled,
@@ -5503,8 +5767,11 @@ def toggle_source(source_id:int):
             "SELECT * FROM sources WHERE id=?", (source_id,)
         ).fetchone()
     if became_enabled and source["kind"] not in {"builtin", "association"}:
-        _bump_source_scan_generation(source_id)
-        job_id = enqueue_followup_job(f"source:{source_id}")
+        if _completed_one_time_snapshot(source):
+            job_id = enqueue_job("score", dedupe=True)
+        else:
+            _bump_source_scan_generation(source_id)
+            job_id = enqueue_followup_job(f"source:{source_id}")
     elif _is_builtin_demo_source(source) and (purged_demo > 0 or became_enabled):
         job_id = enqueue_job("score", dedupe=True)
     else:
@@ -5544,7 +5811,8 @@ def _one_time_source_completed(source) -> bool:
         source["last_scanned_at"]
         or (
             source["last_attempted_at"]
-            and str(source["last_status"] or "") in {"empty:0", "filtered:0"}
+            and str(source["last_status"] or "")
+            in {"empty:0", "filtered:0", "unverified:0"}
         )
     )
 
@@ -5950,6 +6218,10 @@ def update_source(source_id: int, payload: SourceUpdateIn):
     ):
         _bump_source_scan_generation(source_id)
         job_id = enqueue_followup_job(f"source:{source_id}")
+        if payload.filters is not None:
+            enqueue_job("score", dedupe=True)
+    elif payload.filters is not None:
+        job_id = enqueue_job("score", dedupe=True)
     updated_source = row("SELECT * FROM sources WHERE id=?", (source_id,))
     return {
         "id": source_id,
@@ -6091,21 +6363,42 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
         items: list[dict[str, Any]] = []
         if ids:
             placeholders = ",".join("?" for _ in ids)
+            cs_delivery_clause = (
+                "    OR EXISTS ("
+                "        SELECT 1 FROM candidate_sources cs "
+                "        JOIN sources s2 ON s2.id=cs.source_id "
+                "        WHERE cs.candidate_id=c.id AND s2.enabled=1"
+                "    )"
+                if has_candidate_sources_table(connection)
+                else ""
+            )
             projection = _candidate_quality_identity_projection(connection)
-            candidate_rows = {
-                int(item["id"]): dict(item)
+            raw_delivery_rows = [
+                dict(item)
                 for item in connection.execute(
-                    f"SELECT c.*,s.name source_name,COALESCE(s.enabled,1) source_enabled,"
+                    f"SELECT c.*,s.name source_name,COALESCE(s.enabled,0) source_enabled,"
                     f"q.metadata_confidence,{projection} "
                     "FROM candidates c "
-                    "JOIN sources s ON s.id=c.source_id "
+                    "LEFT JOIN sources s ON s.id=c.source_id "
                     "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                     f"WHERE c.id IN ({placeholders}) "
                     "AND c.status='recommended' "
                     "AND q.quality_status='accepted' "
-                    "AND s.enabled=1",
+                    "AND ("
+                    f"    COALESCE(s.enabled, 0)=1 {cs_delivery_clause}"
+                    ")",
                     ids,
                 ).fetchall()
+            ]
+            eligible_delivery_sources = resolve_eligible_candidate_sources(
+                raw_delivery_rows, con=connection
+            )
+            candidate_rows = {
+                int(item["id"]): apply_eligible_source_attribution(
+                    item, eligible_delivery_sources[int(item["id"])]
+                )
+                for item in raw_delivery_rows
+                if int(item["id"]) in eligible_delivery_sources
             }
             read_identity_index, shortlisted_keys = _recommendation_identity_context(
                 connection
@@ -6115,8 +6408,11 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
                 candidate = candidate_rows.get(candidate_id)
                 if not candidate:
                     continue
-                keys = book_row_identity_match_keys(candidate)
-                if read_identity_index.matches(candidate) or keys & shortlisted_keys or keys & seen_keys:
+                exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(candidate)
+                if read_identity_index.matches(candidate, candidate_keys=(exact_keys, prefix_keys)):
+                    continue
+                keys = exact_keys | prefix_keys
+                if keys & shortlisted_keys or keys & seen_keys:
                     continue
                 seen_keys.update(keys)
                 items.append(_format_recommendation_item(candidate))

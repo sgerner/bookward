@@ -12,6 +12,7 @@ from afterword_engine.config import settings
 from afterword_engine.database import connect, initialize, transaction
 from afterword_engine.decision_evidence import (
     EVIDENCE_SCHEMA_VERSION,
+    archive_served_exposures,
     build_decision_evidence,
     load_decision_evidence,
     persist_run_evidence,
@@ -2062,6 +2063,111 @@ def test_identity_hash_computed_once_per_candidate_across_provenance_manifest_an
         assert exposure["identity_hash"] == manifest_by_id[int(exposure["candidate_id"])]
 
 
+def test_archived_exposures_skip_noop_rotation_setting_lookup_and_reuse_budget_result(
+    database, monkeypatch
+):
+    with transaction() as con:
+        candidates = [
+            _candidate(con, f"Quota Fast Path {index}", f"Author {index}")
+            for index in range(3)
+        ]
+    run_id = create_recommendation_run([], status="recommended")
+
+    budget_reads = 0
+    setting_reads = 0
+    real_used_bytes = decision_evidence_module._evidence_used_bytes
+    real_rotation_setting = decision_evidence_module.is_evidence_rotation_enabled
+
+    def _count_rotation_setting(connection=None):
+        nonlocal setting_reads
+        setting_reads += 1
+        return real_rotation_setting(connection)
+
+    def _count_budget_reads(connection):
+        nonlocal budget_reads
+        budget_reads += 1
+        return real_used_bytes(connection)
+
+    monkeypatch.setattr(
+        decision_evidence_module, "_evidence_used_bytes", _count_budget_reads
+    )
+    monkeypatch.setattr(
+        decision_evidence_module,
+        "is_evidence_rotation_enabled",
+        _count_rotation_setting,
+    )
+
+    with connect() as con:
+        archived = archive_served_exposures(
+            con,
+            run_id=run_id,
+            recommendations=candidates,
+            presented_at="2026-12-02T12:00:00+00:00",
+        )
+
+    assert archived == len(candidates)
+    # Each check reads the trigger-maintained counter once. Under the high
+    # watermark, rotation returns before checking the setting, and the caller
+    # uses that returned counter without a second read.
+    assert setting_reads == 0
+    assert budget_reads == len(candidates)
+    with connect() as con:
+        rows = con.execute(
+            "SELECT candidate_id FROM recommendation_evidence_exposures "
+            "WHERE run_id=? ORDER BY rank",
+            (run_id,),
+        ).fetchall()
+        assert [int(row["candidate_id"]) for row in rows] == [
+            int(item["id"]) for item in candidates
+        ]
+
+
+def test_archived_exposures_still_rotate_at_high_watermark(database, monkeypatch):
+    monkeypatch.setattr(
+        decision_evidence_module, "MAX_STORED_EVIDENCE_BYTES", 10_000
+    )
+    monkeypatch.setattr(
+        decision_evidence_module, "is_evidence_rotation_enabled", lambda _con=None: False
+    )
+    with transaction() as con:
+        candidates = [
+            _candidate(con, f"Quota Threshold {index}", f"Author {index}")
+            for index in range(2)
+        ]
+        con.execute(
+            "UPDATE recommendation_evidence_budget SET used_bytes=? WHERE id=1",
+            (decision_evidence_module.evidence_high_watermark_bytes(),),
+        )
+    run_id = create_recommendation_run([], status="recommended")
+
+    rotation_calls = 0
+    real_rotate = decision_evidence_module.rotate_recommendation_evidence_if_needed
+
+    def _count_rotation(*args, **kwargs):
+        nonlocal rotation_calls
+        rotation_calls += 1
+        return real_rotate(*args, **kwargs)
+
+    monkeypatch.setattr(
+        decision_evidence_module,
+        "rotate_recommendation_evidence_if_needed",
+        _count_rotation,
+    )
+
+    with connect() as con:
+        archived = archive_served_exposures(
+            con,
+            run_id=run_id,
+            recommendations=candidates,
+            presented_at="2026-12-02T12:00:00+00:00",
+        )
+
+    assert archived == len(candidates)
+    # With rotation disabled and usage at the high watermark, every exposure
+    # still receives the same per-row rotation/quota decision as before.
+    assert rotation_calls == len(candidates)
+
+
 def test_raw_json_reused_once_when_unmodified_and_reencoded_on_mutation(
     database, monkeypatch
 ):
@@ -2164,6 +2270,76 @@ def test_raw_json_reused_once_when_unmodified_and_reencoded_on_mutation(
         int(c1["id"]),
     ]
     assert loaded_copy["decision"]["captured_at"] == "2026-02-02T00:00:00+00:00"
+
+
+def test_base_snapshot_indexing_reuses_pool_pass_and_keeps_duplicate_ids(database, monkeypatch):
+    with connect() as con:
+        candidate = _candidate(con, "Duplicate Snapshot", "Same Writer", score=75.0)
+        candidate_id = int(candidate["id"])
+        first = {
+            **candidate,
+            "id": np.int64(candidate_id),
+            "score_batch_id": "first-batch",
+        }
+        last = {
+            **candidate,
+            "id": str(candidate_id),
+            "score": 74.0,
+            "score_batch_id": "last-batch",
+        }
+        invalid = {
+            **candidate,
+            "id": "invalid-id",
+            "title": "Invalid Snapshot",
+            "score_batch_id": "ignored-invalid-batch",
+        }
+
+        observed = {}
+        original_provenance = decision_evidence_module._base_score_provenance
+
+        def capture_preindexed_base(
+            connection, by_id, batch_ids, actual_document_hashes, **kwargs
+        ):
+            observed["by_id"] = by_id
+            observed["batch_ids"] = batch_ids
+            return original_provenance(
+                connection, by_id, batch_ids, actual_document_hashes, **kwargs
+            )
+
+        monkeypatch.setattr(
+            decision_evidence_module,
+            "_base_score_provenance",
+            capture_preindexed_base,
+        )
+        evidence = _build(con, [first, last, invalid], [], {})
+
+    assert evidence["capture_status"] == "complete"
+    assert observed["by_id"][int(candidate["id"])] is last
+    assert observed["batch_ids"] == {"first-batch", "last-batch"}
+
+    raw = json.loads(evidence["_raw_json"])
+    pools = raw["pools"]
+    assert [item["id"] for item in pools["base"]] == [
+        candidate_id, str(candidate_id), "invalid-id"
+    ]
+    assert pools["personalized"][:2] == [
+        {"id": candidate_id, "score": 75.0},
+        {"id": str(candidate_id)},
+    ]
+    assert pools["personalized"][2]["id"] == "invalid-id"
+
+    provenance = raw["base_score_provenance"]
+    assert provenance["candidate_count"] == 1
+    assert provenance["candidates"] == [
+        {
+            "candidate_id": candidate["id"],
+            "score_batch_id": "last-batch",
+            "status": "batch_missing",
+            "score_matches_batch": False,
+            "identity_matches_batch": False,
+            "input_freshness": "unknown",
+        }
+    ]
 
 
 def test_compact_stage_deltas_and_legacy_v1_v2_replay_parity(database):

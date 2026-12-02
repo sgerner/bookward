@@ -16,12 +16,28 @@ from afterword_engine.identity import (
     book_identity_match_index,
     book_identity_matches,
     book_openlibrary_work_id,
+    book_row_exact_and_prefix_match_keys,
     book_row_identity_match_keys,
     normalize_key,
     read_metadata_identity_hash,
 )
 from afterword_engine.main import recommendation_list
 from afterword_engine.scoring import score_all
+
+
+def test_read_identity_matches_precomputed_keys_with_unknown_author_fallback():
+    index = ReadIdentityIndex.from_reads([
+        {"title": "Dune", "author": "Frank Herbert"},
+        {"title": "A Book Without Attribution", "author": "Unknown author"},
+    ])
+    for candidate, expected in [
+        ({"title": "Dune: A Novel", "author": "Frank Herbert"}, True),
+        ({"title": "Dune: Messiah", "author": "Frank Herbert"}, False),
+        ({"title": "A Book Without Attribution", "author": "Example Author"}, True),
+    ]:
+        keys = book_row_exact_and_prefix_match_keys(candidate)
+        assert index.matches(candidate) is expected
+        assert index.matches(candidate, candidate_keys=keys) is expected
 
 
 @pytest.fixture()
@@ -1292,6 +1308,7 @@ def test_article_led_subtitle_sequels_do_not_match_each_other(database):
 def test_book_author_display_map_strips_role_notes_splits_coauthors_and_skips_placeholders():
     from afterword_engine.identity import (
         book_author_display_map,
+        book_author_identity_keys,
         book_row_author_display_map,
     )
 
@@ -1319,6 +1336,20 @@ def test_book_author_display_map_strips_role_notes_splits_coauthors_and_skips_pl
     ) == {
         "amal el mohtar": "Amal El-Mohtar",
         "max gladstone": "Max Gladstone",
+    }
+
+    # Cached contributor helpers still return independent mutable collections.
+    mutated_keys = book_author_identity_keys("Neil Gaiman & Terry Pratchett")
+    mutated_keys.add("injected")
+    assert book_author_identity_keys("Neil Gaiman & Terry Pratchett") == {
+        "neil gaiman",
+        "terry pratchett",
+    }
+    mutated_map = book_author_display_map("Neil Gaiman & Terry Pratchett")
+    mutated_map["injected"] = "Injected"
+    assert book_author_display_map("Neil Gaiman & Terry Pratchett") == {
+        "neil gaiman": "Neil Gaiman",
+        "terry pratchett": "Terry Pratchett",
     }
 
 
