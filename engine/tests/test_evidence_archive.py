@@ -1320,4 +1320,3 @@ def test_vector_checksums_and_exact_quota_accounting_after_watermark_rotation(
     finally:
         raw_con.close()
 
-
