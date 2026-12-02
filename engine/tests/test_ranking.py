@@ -490,3 +490,381 @@ def test_format_recommendation_item_emits_series_label_and_strips_raw_series_tag
     assert formatted["genres"] == ["Fantasy", "Dark Academia"]
     assert formatted["series_label"] == "Alex Stern"
 
+
+def test_read_profile_immutability_and_normalized_vector_matrix_preserves_inputs():
+    from afterword_engine.ranking import ReadProfile, prepare_read_profile
+
+    raw_input = np.array([[3.0, 4.0], [-5.0, 12.0]], dtype=np.float64)
+    snapshot = raw_input.copy()
+    normed = normalized_vector_matrix(raw_input)
+    np.testing.assert_array_equal(raw_input, snapshot)
+    assert normed.dtype == np.float32
+
+    reads = [
+        {**book(2, "Loved Book", "Author A", 5), "read_at": "2025-03-10"},
+        {**book(1, "Disliked Book", "Author B", 1), "read_at": "2024-01-05"},
+        {**book(3, "Neutral Book", "Author A", 3), "read_at": None},
+    ]
+    read_vectors = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    profile = prepare_read_profile(reads, read_vectors, retain_full_rows=False)
+    assert isinstance(profile, ReadProfile)
+    assert len(profile) == 3
+    assert profile.history_rows is None
+    assert list(profile.non_negative_history_indices) == [1, 2]
+
+    for field_name in (
+        "all_matrix",
+        "pos_matrix",
+        "neg_matrix",
+        "rating_values",
+        "read_ordinals",
+        "positive_history_indices",
+        "negative_history_indices",
+        "non_negative_history_indices",
+        "positive_column_by_history_index",
+        "negative_column_by_history_index",
+    ):
+        arr = getattr(profile, field_name)
+        assert arr.flags.writeable is False, field_name
+        if len(arr):
+            with pytest.raises(ValueError):
+                arr[0] = 0
+
+    with pytest.raises(TypeError):
+        profile.history_index_by_identity["extra"] = 99  # type: ignore[index]
+    with pytest.raises(TypeError):
+        profile.author_history_indices["extra"] = (99,)  # type: ignore[index]
+
+
+def test_forty_neighbor_cutoff_ties_and_signed_zeros_preserve_read_id_order():
+    from afterword_engine.ranking import prepare_read_profile
+
+    # 35 strict top neighbors (similarity ~0.6) + 20 tied neighbors at the 40-neighbor
+    # cutoff (similarity ~0.55): keep pos_matrix, neg_matrix, and global_mean identical
+    # while swapping which tied books have the lowest read IDs (100..104 vs 115..119).
+    base_reads = [
+        {**book(idx, f"Strong {idx}", f"Author {idx}", 4), "read_at": f"2024-01-{(idx % 28) + 1:02d}"}
+        for idx in range(1, 36)
+    ]
+    base_vecs = [[0.6, 0.8, 0.0] for _ in range(35)]
+    tied_vec = [0.55, float(np.sqrt(1.0 - 0.55**2)), 0.0]
+
+    high_early_reads = list(base_reads)
+    low_early_reads = list(base_reads)
+    all_vecs = list(base_vecs) + [tied_vec for _ in range(20)]
+    for offset in range(20):
+        read_id = 100 + offset
+        high_early_reads.append(
+            {
+                **book(read_id, f"Tied {offset}", f"Tied Author {offset}", 5 if offset < 10 else 1),
+                "read_at": "2025-06-01" if offset < 10 else "2018-01-01",
+            }
+        )
+        low_early_reads.append(
+            {
+                **book(read_id, f"Tied {offset}", f"Tied Author {offset}", 1 if offset < 10 else 5),
+                "read_at": "2018-01-01" if offset < 10 else "2025-06-01",
+            }
+        )
+
+    rng = np.random.default_rng(77)
+    perm = rng.permutation(len(all_vecs))
+    shuffled_high = [high_early_reads[int(i)] for i in perm]
+    shuffled_low = [low_early_reads[int(i)] for i in perm]
+    shuffled_vecs = [all_vecs[int(i)] for i in perm]
+
+    candidate = [book(999, "Query", "Unseen Author")]
+    query_vec = [[1.0, 0.0, 0.0]]
+
+    ranked_high = rank_candidates(
+        shuffled_high, shuffled_vecs, candidate, query_vec, publication_era=False
+    )[0]
+    ranked_low = rank_candidates(
+        shuffled_low, shuffled_vecs, candidate, query_vec, publication_era=False
+    )[0]
+    assert ranked_high["score"] > ranked_low["score"]
+
+    profile_high = prepare_read_profile(shuffled_high, shuffled_vecs)
+    cand_norm = normalized_vector_matrix(query_vec, profile_high.dimensions)
+    sims = (cand_norm @ profile_high.all_matrix.T)[0]
+    ref_neighbors = np.argsort(-sims, kind="stable")[:40]
+    assert list(ref_neighbors) == list(range(40))
+    ranked_with_profile = rank_candidates(
+        (), (), candidate, query_vec, publication_era=False, read_profile=profile_high
+    )[0]
+    assert ranked_high == ranked_with_profile
+
+    # Verify -0.0 and +0.0 similarities at the 40-neighbor cutoff preserve read-ID order.
+    from afterword_engine.ranking import _select_top_neighbors
+
+    signed_zero_row = np.array(
+        [1.0] + [-0.0 if idx % 2 == 0 else 0.0 for idx in range(1, 55)],
+        dtype=np.float32,
+    )
+    assert any(np.signbit(val) and val == 0.0 for val in signed_zero_row[1:])
+    assert any((not np.signbit(val)) and val == 0.0 for val in signed_zero_row[1:])
+    expected_ref_order = np.argsort(-signed_zero_row, kind="stable")[:40]
+    got_neighbors = _select_top_neighbors(signed_zero_row, 40, unmasked=True)
+    np.testing.assert_array_equal(got_neighbors, expected_ref_order)
+    assert list(got_neighbors) == list(range(40))
+
+    # Also check masked (-np.inf) leave-one-out with -0.0 and +0.0 cutoff ties.
+    masked_zero_row = signed_zero_row.copy()
+    masked_zero_row[5] = -np.inf
+    got_masked_neighbors = _select_top_neighbors(masked_zero_row, 40, unmasked=False)
+    expected_masked = [i for i in range(41) if i != 5]
+    assert list(got_masked_neighbors) == expected_masked
+
+    zero_tie_reads = [{**book(1, "Anchor", "Anchor Author", 4), "read_at": "2025-01-01"}]
+    zero_tie_vecs = [[1.0, 0.0, 0.0]]
+    for idx in range(2, 52):
+        rating = 5 if idx <= 40 else 1
+        zero_tie_reads.append(
+            {
+                **book(idx, f"Orthogonal {idx}", f"Ortho Author {idx}", rating),
+                "read_at": "2020-01-01" if idx <= 40 else "2025-06-01",
+            }
+        )
+        zero_tie_vecs.append([-0.0 if idx % 2 == 0 else 0.0, 1.0, 0.0])
+
+    zero_profile = prepare_read_profile(zero_tie_reads, zero_tie_vecs)
+    got_zero = rank_candidates(
+        zero_tie_reads, zero_tie_vecs, candidate, [[1.0, 0.0, 0.0]], publication_era=False
+    )[0]
+    got_zero_profile = rank_candidates(
+        (), (), candidate, [[1.0, 0.0, 0.0]], publication_era=False, read_profile=zero_profile
+    )[0]
+    assert got_zero == got_zero_profile
+
+
+def test_read_profile_edge_cases_and_leave_one_out_parity():
+    from afterword_engine.ranking import prepare_read_profile
+
+    # 1. Empty history with ReadProfile
+    empty_profile = prepare_read_profile([], np.empty((0, 3)))
+    cand = [book(10, "Solo Candidate", "New Author")]
+    assert (
+        rank_candidates([], [], cand, [[1.0, 0.0, 0.0]])
+        == rank_candidates((), (), cand, [[1.0, 0.0, 0.0]], read_profile=empty_profile)
+    )
+
+    # 2. Single-read leave-one-out exclusion (n_eff == 0 -> neutral 54.0 fallback)
+    single_read = [book(1, "Only Read", "Solo Writer", 5)]
+    single_vec = [[1.0, 0.0, 0.0]]
+    single_profile = prepare_read_profile(single_read, single_vec, retain_full_rows=False)
+    loo_single = rank_candidates(
+        single_read,
+        (),
+        [book(99, "Only Read", "Solo Writer")],
+        [[1.0, 0.0, 0.0]],
+        exclude_candidate_identity=True,
+        read_profile=single_profile,
+    )[0]
+    assert loo_single["score"] == 54.0
+    assert loo_single["explanation"] == []
+
+    # 3. All-neutral 3-star profile and all-negative 1-2 star profile (with leave-one-out)
+    neutral_reads = [book(i, f"Neutral {i}", f"Writer {i}", 3) for i in range(1, 5)]
+    neutral_vecs = [[1.0, float(i), 0.5] for i in range(1, 5)]
+    neutral_profile = prepare_read_profile(neutral_reads, neutral_vecs, retain_full_rows=False)
+    neutral_cands = [book(10 + i, f"Neutral {i}", f"Writer {i}") for i in range(1, 5)]
+    for i, item in enumerate(
+        rank_candidates(
+            neutral_reads,
+            (),
+            neutral_cands,
+            neutral_vecs,
+            exclude_candidate_identity=True,
+            read_profile=neutral_profile,
+        )
+    ):
+        rem_reads = neutral_reads[:i] + neutral_reads[i + 1 :]
+        rem_vecs = neutral_vecs[:i] + neutral_vecs[i + 1 :]
+        expected = rank_candidates(rem_reads, rem_vecs, [neutral_cands[i]], [neutral_vecs[i]])[0]
+        assert item == expected
+
+    negative_reads = [book(i, f"Bad {i}", f"Writer {i % 2}", 1 if i % 2 else 2) for i in range(1, 5)]
+    negative_vecs = [[1.0, 0.2 * i, 0.1] for i in range(1, 5)]
+    negative_profile = prepare_read_profile(negative_reads, negative_vecs, retain_full_rows=False)
+    negative_cands = [book(20 + i, f"Bad {i}", f"Writer {i % 2}") for i in range(1, 5)]
+    for i, item in enumerate(
+        rank_candidates(
+            negative_reads,
+            (),
+            negative_cands,
+            negative_vecs,
+            exclude_candidate_identity=True,
+            read_profile=negative_profile,
+        )
+    ):
+        rem_reads = negative_reads[:i] + negative_reads[i + 1 :]
+        rem_vecs = negative_vecs[:i] + negative_vecs[i + 1 :]
+        expected = rank_candidates(rem_reads, rem_vecs, [negative_cands[i]], [negative_vecs[i]])[0]
+        assert item == expected
+
+    # 4. 1-to-6 positive counts under leave-one-out exclusion (exercising pos_eff 0..5)
+    for pos_count in range(1, 7):
+        pos_reads = [
+            book(i, f"Liked {i}", f"Author {i}", 5 if i % 2 else 4)
+            for i in range(1, pos_count + 1)
+        ] + [book(100, "Disliked", "Other Author", 1)]
+        pos_vecs = [
+            [1.0, 0.15 * i, -0.1 * (i % 3)] for i in range(1, pos_count + 1)
+        ] + [[-0.5, 0.8, 0.2]]
+        pos_profile = prepare_read_profile(pos_reads, pos_vecs, retain_full_rows=False)
+        query_cands = [book(200 + i, r["title"], r["author"]) for i, r in enumerate(pos_reads)]
+        got_all = rank_candidates(
+            pos_reads,
+            (),
+            query_cands,
+            pos_vecs,
+            exclude_candidate_identity=True,
+            read_profile=pos_profile,
+        )
+        for i, got in enumerate(got_all):
+            rem_reads = pos_reads[:i] + pos_reads[i + 1 :]
+            rem_vecs = pos_vecs[:i] + pos_vecs[i + 1 :]
+            expected = rank_candidates(
+                rem_reads, rem_vecs, [query_cands[i]], [pos_vecs[i]], publication_era=False
+            )[0]
+            assert got == expected
+
+
+def test_shared_read_profile_is_thread_safe_across_concurrent_leave_one_out_calls():
+    from concurrent.futures import ThreadPoolExecutor
+    from afterword_engine.ranking import prepare_read_profile
+
+    rng = np.random.default_rng(2026)
+    reads = [
+        {
+            "id": idx + 1,
+            "title": f"Concurrent Read {idx + 1}",
+            "author": f"Author {(idx % 12) + 1}",
+            "rating": float((idx % 5) + 1),
+            "read_at": f"2024-{(idx % 12) + 1:02d}-{(idx % 28) + 1:02d}",
+        }
+        for idx in range(90)
+    ]
+    read_vecs = rng.normal(size=(90, 16)).astype(np.float32)
+    shared_profile = prepare_read_profile(reads, read_vecs, retain_full_rows=False)
+    candidates = [
+        {"id": 500 + idx, "title": r["title"], "author": r["author"], "source_name": "Shelf"}
+        for idx, r in enumerate(reads)
+    ]
+
+    expected = rank_candidates(
+        reads, read_vecs, candidates, read_vecs, exclude_candidate_identity=True
+    )
+
+    def worker(slice_idx: int):
+        sub_cands = candidates[slice_idx::3]
+        sub_vecs = read_vecs[slice_idx::3]
+        return slice_idx, rank_candidates(
+            reads,
+            (),
+            sub_cands,
+            sub_vecs,
+            exclude_candidate_identity=True,
+            read_profile=shared_profile,
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(worker, idx % 3) for idx in range(24)]
+        for fut in futures:
+            slice_idx, batch_out = fut.result()
+            assert batch_out == expected[slice_idx::3]
+
+
+def test_publication_era_reuses_read_profile_subsets_and_falls_back_for_external_callback_rows(
+    monkeypatch,
+):
+    from datetime import date, timedelta
+    import afterword_engine.publication_era_signal as era_mod
+    from afterword_engine.ranking import ReadProfile, prepare_read_profile
+
+    rng = np.random.default_rng(4021)
+    years = list(range(1920, 2021, 5))
+    reads = []
+    vectors = []
+    for index in range(128):
+        category = (index * 7) % 10
+        year = years[(index * 13) % len(years)]
+        quality = 2.2 + 0.2 * category
+        era_residual = 0.8 if year <= 1950 or year >= 1990 else -0.8
+        reads.append(
+            {
+                "id": index + 1,
+                "title": f"Era Read {index}",
+                "author": f"Era Author {index % 32}",
+                "rating": min(5.0, max(1.0, quality + era_residual)),
+                "read_at": (date(2022, 1, 1) + timedelta(days=index)).isoformat(),
+                "first_publication_year": year,
+            }
+        )
+        vec = np.zeros(10, dtype=np.float64)
+        vec[category] = 1.0
+        vec += rng.normal(0.0, 0.07, size=10)
+        vec /= np.linalg.norm(vec)
+        vectors.append(vec.tolist())
+
+    candidates = [
+        {"id": 901, "title": "Early Era Candidate", "author": "New A", "first_publication_year": 1935},
+        {"id": 902, "title": "Mid Era Candidate", "author": "New B", "first_publication_year": 1975},
+    ]
+    cand_vecs = [vectors[0], vectors[1]]
+
+    subset_calls = 0
+    real_subset = ReadProfile.subset
+
+    def counting_subset(self, indices, *, retain_full_rows=False):
+        nonlocal subset_calls
+        subset_calls += 1
+        return real_subset(self, indices, retain_full_rows=retain_full_rows)
+
+    monkeypatch.setattr(ReadProfile, "subset", counting_subset)
+
+    direct = rank_candidates(reads, vectors, candidates, cand_vecs)
+    assert subset_calls == 4  # 1 seed snapshot + 3 expanding chronological folds
+    assert direct[0]["publication_era"]["status"] == "activated"
+
+    # Rehydrating from a cached retain_full_rows=False profile produces identical results.
+    slim_profile = prepare_read_profile(reads, vectors, retain_full_rows=False)
+    from_slim = rank_candidates(reads, (), candidates, cand_vecs, read_profile=slim_profile)
+    assert from_slim == direct
+
+    # If a custom fit_publication_era_signal test callback passes external rows/vectors to
+    # baseline_score, baseline_score falls back cleanly to full rank_candidates.
+    real_fit = era_mod.fit_publication_era_signal
+    fallback_scores = []
+
+    def custom_fit(rated_rows, row_vectors, baseline_score, *, max_rows=era_mod.MAX_CALIBRATION_ROWS):
+        ext_rows = [
+            {"id": 1, "title": "External A", "author": "Ext 1", "rating": 5, "read_at": "2020-01-01"},
+            {"id": 2, "title": "External B", "author": "Ext 2", "rating": 1, "read_at": "2020-01-02"},
+        ]
+        ext_vecs = [np.ones(10, dtype=np.float32), -np.ones(10, dtype=np.float32)]
+        query_rows = [{"id": 99, "title": "External Query", "author": "Ext 3"}]
+        query_vecs = [np.ones(10, dtype=np.float32)]
+        fallback_scores.extend(baseline_score(ext_rows, ext_vecs, query_rows, query_vecs))
+        return real_fit(rated_rows, row_vectors, baseline_score, max_rows=max_rows)
+
+    monkeypatch.setattr(era_mod, "fit_publication_era_signal", custom_fit)
+    subset_calls = 0
+    with_fallback = rank_candidates(reads, vectors, candidates, cand_vecs)
+    assert len(fallback_scores) == 1
+    expected_ext = rank_candidates(
+        [
+            {"id": 1, "title": "External A", "author": "Ext 1", "rating": 5, "read_at": "2020-01-01"},
+            {"id": 2, "title": "External B", "author": "Ext 2", "rating": 1, "read_at": "2020-01-02"},
+        ],
+        [np.ones(10, dtype=np.float32), -np.ones(10, dtype=np.float32)],
+        [{"id": 99, "title": "External Query", "author": "Ext 3"}],
+        [np.ones(10, dtype=np.float32)],
+        exclude_candidate_identity=True,
+        publication_era=False,
+    )[0]["score"]
+    assert fallback_scores == [expected_ext]
+    assert subset_calls == 4
+    assert with_fallback == direct
+
+

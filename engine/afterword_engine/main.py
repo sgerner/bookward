@@ -105,7 +105,12 @@ from .opml import (
 )
 from .jobs import enqueue_job, worker_loop
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, _vector_dimensions
-from .ranking import normalize_explanation_items, rank_candidates
+from .ranking import (
+    ReadProfile,
+    normalize_explanation_items,
+    prepare_read_profile,
+    rank_candidates,
+)
 from .secrets import auth_registry_key, installation_key_path
 from .librarr import (
     StreamingUnsupportedError,
@@ -3712,9 +3717,9 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
 
 READING_HISTORY_SCORE_MAX_LIMIT = 200
 _RATED_READ_VECTOR_CACHE_MAX_ENTRIES = 8
-# Bounded by entry count (8 LRU profiles/states); individual entries are not
-# size-capped and hold one frozen float64 vector per rated read in that profile.
-_RATED_READ_VECTOR_CACHE: OrderedDict[tuple[object, ...], tuple[np.ndarray, ...]] = OrderedDict()
+# Bounded by entry count (8 LRU profiles/states); individual entries hold one
+# immutable ReadProfile (retain_full_rows=False) per cached profile state.
+_RATED_READ_VECTOR_CACHE: OrderedDict[tuple[object, ...], ReadProfile] = OrderedDict()
 
 
 def _rated_read_state_digest(rated_reads: Sequence[dict[str, Any]]) -> str:
@@ -3763,12 +3768,12 @@ def _read_embedding_cache_digest(connection, backend: str, model: str) -> str:
     return _format_read_embedding_digest(entries)
 
 
-async def _cached_rated_read_vectors(
+async def _cached_rated_read_profile(
     embedder,
     config: dict[str, Any],
     rated_reads: list[dict[str, Any]],
     embedding_cache_digest: str,
-) -> Sequence[Sequence[float]]:
+) -> ReadProfile:
     tenant_key = (
         current_profile_id() or "legacy",
         str(profile_database_path().resolve()),
@@ -3789,12 +3794,12 @@ async def _cached_rated_read_vectors(
         return cached
 
     computed = await cached_vectors(embedder, "read", rated_reads)
-    frozen: list[np.ndarray] = []
-    for vector in computed:
-        arr = np.asarray(vector, dtype=np.float64).copy()
-        arr.setflags(write=False)
-        frozen.append(arr)
-    stored = tuple(frozen)
+    stored = await asyncio.to_thread(
+        prepare_read_profile,
+        rated_reads,
+        computed,
+        retain_full_rows=False,
+    )
     post_digest = await asyncio.to_thread(
         _read_embedding_cache_digest, None, embedder.name, embedder.model
     )
@@ -3987,7 +3992,7 @@ async def reading_history_scores(
                 if entry["backend"] == embedder.name and entry["model"] == embedder.model
             ]
         )
-        read_vectors = await _cached_rated_read_vectors(
+        read_profile = await _cached_rated_read_profile(
             embedder, config, rated_reads, embedding_cache_digest
         )
         candidate_vectors = await cached_vectors(
@@ -3995,15 +4000,16 @@ async def reading_history_scores(
             "read_candidate",
             virtual_candidates,
             persist=False,
-            expected_dimensions=_vector_dimensions(read_vectors),
+            expected_dimensions=read_profile.dimensions or None,
         )
         ranked = await asyncio.to_thread(
             rank_candidates,
             rated_reads,
-            read_vectors,
+            (),
             virtual_candidates,
             candidate_vectors,
             exclude_candidate_identity=True,
+            read_profile=read_profile,
         )
         ranked_by_id = {int(item["id"]): item for item in ranked}
         return [
