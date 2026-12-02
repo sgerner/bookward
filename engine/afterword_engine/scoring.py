@@ -8,7 +8,11 @@ import numpy as np
 from .database import fenced_async, rows, transaction, connect
 from .embeddings import get_embedder, content_hash, vector_blob
 from .ranking import rank_candidates
-from .identity import AsymmetricIdentityLookup, BookIdentityProfile, ReadIdentityIndex
+from .identity import (
+    AsymmetricIdentityLookup,
+    ReadIdentityIndex,
+    book_row_exact_and_prefix_match_keys,
+)
 from .subjects import normalize_subjects
 SCORING_BATCH_SIZE = 256
 LOGGER = logging.getLogger(__name__)
@@ -247,16 +251,18 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                     WHERE status='recommended' AND id IN ({placeholders})""",
                     batch,
                 )
-    candidate_profiles_by_id: dict[int, BookIdentityProfile] = {}
+    candidate_keys_by_id: dict[
+        int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+    ] = {}
     eligible_candidates = []
     for item in candidates:
         eligible_source = eligible_sources.get(int(item["id"]))
         if eligible_source is None:
             continue
-        profile = BookIdentityProfile.from_row(item)
-        if read_identity_index.matches_profile(profile):
+        candidate_keys = book_row_exact_and_prefix_match_keys(item)
+        if read_identity_index.matches(item, candidate_keys=candidate_keys):
             continue
-        candidate_profiles_by_id[int(item["id"])] = profile
+        candidate_keys_by_id[int(item["id"])] = candidate_keys
         eligible_candidates.append(
             apply_eligible_source_attribution(dict(item), eligible_source)
         )
@@ -318,10 +324,13 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         written = []
         to_read_written_ids: list[int] = []
         for candidate in ranked:
-            profile = candidate_profiles_by_id.get(int(candidate["id"]))
-            if profile is None:
-                profile = BookIdentityProfile.from_row(candidate)
-            if currently_reading_lookup.matches_profile(profile) and candidate.get("status") in {"new", "recommended"}:
+            candidate_keys = candidate_keys_by_id.get(int(candidate["id"]))
+            if candidate_keys is None:
+                candidate_keys = book_row_exact_and_prefix_match_keys(candidate)
+            if (
+                currently_reading_lookup.matches(candidate, candidate_keys=candidate_keys)
+                and candidate.get("status") in {"new", "recommended"}
+            ):
                 con.execute(
                     "UPDATE candidates SET status='hidden', score=0, explanation='[]', score_batch_id=NULL, "
                     "updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('new', 'recommended')",
@@ -329,7 +338,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                 )
                 continue
             base_score = float(candidate["score"])
-            on_to_read = to_read_lookup.matches_profile(profile)
+            on_to_read = to_read_lookup.matches(candidate, candidate_keys=candidate_keys)
             if on_to_read:
                 candidate["score"] = round(min(100.0, base_score + 10.0), 1)
                 explanation = list(candidate.get("explanation") or [])

@@ -16,12 +16,28 @@ from afterword_engine.identity import (
     book_identity_match_index,
     book_identity_matches,
     book_openlibrary_work_id,
+    book_row_exact_and_prefix_match_keys,
     book_row_identity_match_keys,
     normalize_key,
     read_metadata_identity_hash,
 )
 from afterword_engine.main import recommendation_list
 from afterword_engine.scoring import score_all
+
+
+def test_read_identity_matches_precomputed_keys_with_unknown_author_fallback():
+    index = ReadIdentityIndex.from_reads([
+        {"title": "Dune", "author": "Frank Herbert"},
+        {"title": "A Book Without Attribution", "author": "Unknown author"},
+    ])
+    for candidate, expected in [
+        ({"title": "Dune: A Novel", "author": "Frank Herbert"}, True),
+        ({"title": "Dune: Messiah", "author": "Frank Herbert"}, False),
+        ({"title": "A Book Without Attribution", "author": "Example Author"}, True),
+    ]:
+        keys = book_row_exact_and_prefix_match_keys(candidate)
+        assert index.matches(candidate) is expected
+        assert index.matches(candidate, candidate_keys=keys) is expected
 
 
 @pytest.fixture()
@@ -1372,7 +1388,6 @@ def test_series_volume_two_plus_guards_preserve_sequels_across_identity_and_serv
 def test_asymmetric_identity_lookup_rejects_sequel_prefix_collisions_and_keeps_bare_matches():
     from afterword_engine.identity import (
         AsymmetricIdentityLookup,
-        BookIdentityProfile,
         book_rows_match_asymmetrically,
     )
 
@@ -1413,9 +1428,7 @@ def test_asymmetric_identity_lookup_rejects_sequel_prefix_collisions_and_keeps_b
 
     lookup = AsymmetricIdentityLookup.from_rows([gunslinger, coauthored, apple_cand])
     assert lookup.matches(bare)
-    assert lookup.matches_profile(BookIdentityProfile.from_row(bare))
     assert not lookup.matches(drawing)
-    assert not lookup.matches_profile(BookIdentityProfile.from_row(drawing))
     assert [row["id"] for row in lookup.matching_rows(bare)] == [1]
     assert lookup.matching_rows(drawing) == []
     assert [
@@ -1498,410 +1511,309 @@ def test_score_all_shelf_boost_and_currently_reading_do_not_collide_across_serie
     assert rows_by_id[obelisk_cid]["status"] == "recommended"
 
 
-def test_book_identity_profile_parses_once_and_matches_legacy_helpers(monkeypatch):
-    from afterword_engine import identity as identity_module
+def test_author_and_row_key_helpers_return_independent_mutable_sets():
+    from afterword_engine.identity import book_author_identity_keys
+
+    authors = book_author_identity_keys("Neil Gaiman", "Terry Pratchett")
+    authors.clear()
+    assert book_author_identity_keys("Neil Gaiman", "Terry Pratchett") == {
+        "neil gaiman",
+        "terry pratchett",
+    }
+
+    row = {
+        "title": "The Left Hand of Darkness: An Anniversary Tale",
+        "author": "Ursula K. Le Guin",
+        "isbn13": "9780441478125",
+    }
+    exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(row)
+    expected_exact = set(exact_keys)
+    expected_prefix = set(prefix_keys)
+    exact_keys.clear()
+    prefix_keys.clear()
+    assert book_row_exact_and_prefix_match_keys(row) == (expected_exact, expected_prefix)
+
+
+def test_single_pass_matching_parity_across_exact_prefix_unknown_and_coauthor_cases():
     from afterword_engine.identity import (
-        BookIdentityProfile,
-        _is_unknown_author_row,
-        _split_title_match_keys,
-        book_row_author_identity_keys,
-        book_row_exact_and_prefix_match_keys,
+        AsymmetricIdentityLookup,
+        book_rows_match_asymmetrically,
     )
 
-    sample_rows = [
+    reads = [
+        {"title": "Piranesi", "author": "Susanna Clarke", "isbn": "9781635575637"},
         {
-            "title": "Good Omens: A Novel (Unabridged)",
-            "author": "Neil Gaiman",
-            "additional_authors": "Terry Pratchett",
-            "isbn": "0060853980",
-            "openlibrary_work_id": "/works/OL45804W",
+            "title": "The Left Hand of Darkness: The Winter Planet",
+            "author": "Ursula K. Le Guin",
         },
+        {"title": "The Dark Tower: The Gunslinger", "author": "Stephen King"},
+        {"title": "Heartstopper (Heartstopper, #2)", "author": "Alice Oseman"},
         {
-            "title": "The Dark Tower: The Gunslinger",
-            "author": "Stephen King, Jr.",
-            "quality_work_id": "1729854123",
-            "quality_provider": "apple_books",
+            "title": "This Is How You Lose the Time War: The Letters",
+            "author": "Amal El-Mohtar",
+            "additional_authors": "Max Gladstone",
         },
+        {"title": "Mystery Without Attribution", "author": "Unknown author"},
+        {"title": "Blank Attribution Chronicle", "author": ""},
+        {"title": "Anthology Collection", "author": "Various"},
         {
-            "title": "Unreasonable Hospitality: The Remarkable Power of Giving",
-            "author": "Unknown author",
-            "isbn13": "9780593418574",
-        },
-        {
-            "title": "Mystery Anthology",
-            "author": "Various",
-        },
-        {
-            "title": "Suffix Only",
-            "author": "III",
+            "title": "Catalog Verified Work",
+            "author": "Catalog Writer",
+            "openlibrary_work_id": "/works/OL424242W",
         },
     ]
+    read_index = ReadIdentityIndex.from_reads(reads)
+    shelf_lookup = AsymmetricIdentityLookup.from_rows(reads)
 
-    for row in sample_rows:
-        expected_exact, expected_prefix = book_row_exact_and_prefix_match_keys(row)
-        expected_all = book_row_identity_match_keys(row)
-        expected_exact_titles, expected_prefix_titles = _split_title_match_keys(
-            row.get("title")
-        )
-        expected_authors = book_row_author_identity_keys(row)
-        expected_unknown = _is_unknown_author_row(row)
-
-        counts = {"title": 0, "author": 0, "isbn": 0, "work": 0}
-        orig_split = identity_module._split_title_match_keys
-        orig_author = identity_module.book_author_identity_keys
-        orig_isbn = identity_module._isbn_match_keys
-        orig_work = identity_module._work_match_keys
-
-        def count_split(value):
-            counts["title"] += 1
-            return orig_split(value)
-
-        def count_author(*values):
-            counts["author"] += 1
-            return orig_author(*values)
-
-        def count_isbn(item):
-            counts["isbn"] += 1
-            return orig_isbn(item)
-
-        def count_work(item):
-            counts["work"] += 1
-            return orig_work(item)
-
-        monkeypatch.setattr(identity_module, "_split_title_match_keys", count_split)
-        monkeypatch.setattr(identity_module, "book_author_identity_keys", count_author)
-        monkeypatch.setattr(identity_module, "_isbn_match_keys", count_isbn)
-        monkeypatch.setattr(identity_module, "_work_match_keys", count_work)
-
-        profile = BookIdentityProfile.from_row(row)
-        assert counts == {"title": 1, "author": 1, "isbn": 1, "work": 1}
-        assert BookIdentityProfile.from_row(profile) is profile
-        assert counts == {"title": 1, "author": 1, "isbn": 1, "work": 1}
-
-        monkeypatch.setattr(identity_module, "_split_title_match_keys", orig_split)
-        monkeypatch.setattr(identity_module, "book_author_identity_keys", orig_author)
-        monkeypatch.setattr(identity_module, "_isbn_match_keys", orig_isbn)
-        monkeypatch.setattr(identity_module, "_work_match_keys", orig_work)
-
-        assert profile.exact_keys == expected_exact
-        assert profile.prefix_keys == expected_prefix
-        assert profile.match_keys == expected_all
-        assert profile.exact_title_keys == expected_exact_titles
-        assert profile.prefix_title_keys == expected_prefix_titles
-        assert profile.title_keys == (expected_exact_titles | expected_prefix_titles)
-        assert profile.author_keys == expected_authors
-        assert profile.is_unknown_author is expected_unknown
-
-
-def test_matches_profile_runs_zero_fallback_checks_when_unknown_author_titles_empty():
-    from afterword_engine.identity import BookIdentityProfile
-
-    fallback_checks = 0
-
-    class CountingFrozenset(frozenset):
-        def __and__(self, other):
-            nonlocal fallback_checks
-            fallback_checks += 1
-            return super().__and__(other)
-
-        def __rand__(self, other):
-            nonlocal fallback_checks
-            fallback_checks += 1
-            return super().__rand__(other)
-
-        def __iter__(self):
-            nonlocal fallback_checks
-            fallback_checks += 1
-            return super().__iter__()
-
-        def __contains__(self, item):
-            nonlocal fallback_checks
-            fallback_checks += 1
-            return super().__contains__(item)
-
-    base_index = ReadIdentityIndex.from_reads(
-        [
-            {"title": "Title Collision", "author": "Known Read Author"},
+    cases = [
+        # Exact, suffix, genre/edition subtitle, ISBN-10/13, and work-ID parity
+        ({"title": "Piranesi: A Novel (Unabridged)", "author": "Susanna Clarke"}, True, True),
+        ({"title": "Completely Different", "author": "Someone Else", "isbn10": "163557563X"}, True, True),
+        (
             {
-                "title": "The Long Saga: The First Volume",
-                "author": "Known Read Author",
+                "title": "Unverified Bag Collision",
+                "author": "Someone Else",
+                "quality_isbn13": "9781635575637",
+                "quality_isbn_verified": 0,
+                "quality_status": "accepted",
+                "quality_audit_version": "candidate-quality-v6",
             },
-        ]
-    )
-    assert not base_index.unknown_author_title_keys
-    assert not base_index.unknown_author_exact_title_keys
+            False,
+            False,
+        ),
+        (
+            {
+                "title": "Translated Title",
+                "author": "Catalog Writer",
+                "source_url": "https://openlibrary.org/works/OL424242W",
+            },
+            True,
+            True,
+        ),
+        (
+            {
+                "title": "Edition Only URL",
+                "author": "Other Writer",
+                "source_url": "https://openlibrary.org/books/OL424242M",
+            },
+            False,
+            False,
+        ),
+        # Prefix vs sequel/volume separation
+        ({"title": "The Left Hand of Darkness", "author": "Ursula K Le Guin"}, True, True),
+        (
+            {"title": "The Dark Tower: The Drawing of the Three", "author": "Stephen King"},
+            False,
+            False,
+        ),
+        ({"title": "Heartstopper", "author": "Alice Oseman"}, False, False),
+        ({"title": "Heartstopper (Vol. 2)", "author": "Alice Oseman"}, True, True),
+        # Co-author asymmetry and full-contributor prefix guardrails
+        (
+            {
+                "title": "This Is How You Lose the Time War: The Letters",
+                "author": "Max Gladstone",
+            },
+            True,
+            True,
+        ),
+        (
+            {
+                "title": "This Is How You Lose the Time War",
+                "author": "Max Gladstone & Amal El-Mohtar",
+            },
+            True,
+            True,
+        ),
+        (
+            {
+                "title": "This Is How You Lose the Time War: A Companion Guide",
+                "author": "Max Gladstone",
+            },
+            False,
+            False,
+        ),
+        # Unknown-author fallback vs non-author placeholders
+        ({"title": "Mystery Without Attribution", "author": "Discovered Author"}, True, False),
+        ({"title": "Blank Attribution Chronicle: A Novel", "author": "Discovered Author"}, True, False),
+        ({"title": "Piranesi", "author": "Unknown author"}, True, False),
+        ({"title": "Piranesi", "author": ""}, True, False),
+        ({"title": "Piranesi", "author": "Various"}, False, False),
+        ({"title": "Anthology Collection", "author": "Discovered Author"}, False, False),
+        ({"title": "Mystery Without Attribution", "author": "III"}, False, False),
+    ]
 
-    instrumented_index = ReadIdentityIndex(
-        match_keys=base_index.match_keys,
-        title_keys=CountingFrozenset(base_index.title_keys),
-        unknown_author_title_keys=base_index.unknown_author_title_keys,
-        exact_match_keys=base_index.exact_match_keys,
-        exact_title_keys=CountingFrozenset(base_index.exact_title_keys),
-        unknown_author_exact_title_keys=base_index.unknown_author_exact_title_keys,
-    )
-
-    known_candidate_raw = BookIdentityProfile.from_row(
-        {
-            "title": "The Long Saga: The Second Volume",
-            "author": "Different Known Author",
-        }
-    )
-    known_candidate = BookIdentityProfile(
-        exact_keys=known_candidate_raw.exact_keys,
-        prefix_keys=known_candidate_raw.prefix_keys,
-        match_keys=known_candidate_raw.match_keys,
-        exact_title_keys=CountingFrozenset(known_candidate_raw.exact_title_keys),
-        prefix_title_keys=CountingFrozenset(known_candidate_raw.prefix_title_keys),
-        title_keys=CountingFrozenset(known_candidate_raw.title_keys),
-        author_keys=known_candidate_raw.author_keys,
-        is_unknown_author=known_candidate_raw.is_unknown_author,
-    )
-    fallback_checks = 0
-    assert not instrumented_index.matches_profile(known_candidate)
-    assert fallback_checks == 0
-
-    # Unknown-author candidate still uses the title fallback against known reads.
-    unknown_candidate = BookIdentityProfile.from_row(
-        {"title": "Title Collision", "author": "Unknown author"}
-    )
-    assert instrumented_index.matches_profile(unknown_candidate)
-    assert fallback_checks > 0
-
-    # Known-author candidate uses fallback when unknown_author_title_keys is populated,
-    # while non-author placeholders ("Various", "III") still return False.
-    unknown_read_index = ReadIdentityIndex.from_reads(
-        [{"title": "Title Collision", "author": "Unknown author"}]
-    )
-    assert unknown_read_index.matches_profile(
-        BookIdentityProfile.from_row(
-            {"title": "Title Collision", "author": "Catalog Writer"}
-        )
-    )
-    assert not unknown_read_index.matches_profile(
-        BookIdentityProfile.from_row(
-            {"title": "Title Collision", "author": "Various"}
-        )
-    )
-    assert not unknown_read_index.matches_profile(
-        BookIdentityProfile.from_row({"title": "Title Collision", "author": "III"})
-    )
+    for candidate, expected_read_match, expected_asymmetric_match in cases:
+        candidate_keys = book_row_exact_and_prefix_match_keys(candidate)
+        assert read_index.matches(candidate) is expected_read_match, candidate
+        assert (
+            read_index.matches(candidate, candidate_keys=candidate_keys)
+            is expected_read_match
+        ), candidate
+        assert shelf_lookup.matches(candidate) is expected_asymmetric_match, candidate
+        assert (
+            shelf_lookup.matches(candidate, candidate_keys=candidate_keys)
+            is expected_asymmetric_match
+        ), candidate
+        assert (
+            any(book_rows_match_asymmetrically(read, candidate) for read in reads)
+            is expected_asymmetric_match
+        ), candidate
 
 
-def test_overview_recommendations_digest_scoring_and_dedupe_parse_each_row_once(
-    tmp_path, monkeypatch
+def test_read_identity_matches_skips_title_fallback_when_no_unknown_author_reads(
+    monkeypatch,
 ):
-    from fastapi.testclient import TestClient
+    from afterword_engine import identity as identity_mod
 
-    from afterword_engine import identity as identity_module
-    from afterword_engine.identity import BookIdentityProfile
-    from afterword_engine.main import app
+    index = ReadIdentityIndex.from_reads(
+        [{"title": "Dune", "author": "Frank Herbert"}]
+    )
+    assert not index.unknown_author_title_keys
+
+    candidate = {
+        "title": "The Left Hand of Darkness: An Unread Edition",
+        "author": "Ursula K. Le Guin",
+    }
+    candidate_keys = book_row_exact_and_prefix_match_keys(candidate)
+
+    title_split_calls = 0
+    orig_readonly = identity_mod._split_title_keys_readonly
+
+    def counting_readonly(value):
+        nonlocal title_split_calls
+        title_split_calls += 1
+        return orig_readonly(value)
+
+    monkeypatch.setattr(identity_mod, "_split_title_keys_readonly", counting_readonly)
+    assert index.matches(candidate, candidate_keys=candidate_keys) is False
+    assert title_split_calls == 0
+
+
+def test_single_pass_per_row_parsing_across_serving_digest_scoring_and_quality(
+    database, tmp_path, monkeypatch
+):
+    from afterword_engine import identity as identity_mod
+    from afterword_engine import main as main_mod
+    from afterword_engine import profiles
     from afterword_engine.quality import _dedupe_and_hide
-    from auth_helpers import authenticated_headers
 
-    monkeypatch.setattr(settings, "db", str(tmp_path / "single_pass.db"))
     monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
-    initialize(seed_demo=False)
-    headers = authenticated_headers()
+    profiles.initialize_auth()
 
     with transaction() as con:
         con.execute("DELETE FROM candidates")
         con.execute("DELETE FROM reads")
-        source_id = con.execute(
-            "INSERT INTO sources(name,url,kind,enabled,is_default,weight) "
-            "VALUES('Test Feed','https://example.com/feed','rss',1,0,1.0)"
-        ).lastrowid
-
-        # 3 read rows (including co-author and subtitle cases)
+        con.execute("DELETE FROM goodreads_shelf_items")
         con.executemany(
-            "INSERT INTO reads(title,author,additional_authors,rating,isbn,source) "
-            "VALUES(?,?,?,?,?,?)",
+            "INSERT INTO reads(title, author, additional_authors, rating, isbn, source) "
+            "VALUES(?, ?, ?, 5, ?, 'goodreads_csv')",
             [
-                ("Good Omens", "Neil Gaiman", "Terry Pratchett", 5, "", "goodreads_csv"),
-                ("The Dark Tower: The Gunslinger", "Stephen King", "", 4, "", "goodreads_csv"),
-                ("Unrated Read", "Solo Author", "", None, "9780140328721", "goodreads_csv"),
+                ("Read Alpha: A Novel", "Author One", "Coauthor Two", "9780306406157"),
+                ("Read Beta", "Author Three", "", ""),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) VALUES(?, 'goodreads_rss', ?, ?)",
+            [
+                ("currently-reading", "Shelf Reading Book", "Shelf Author One"),
+                ("to-read", "Shelf Wanted Book", "Shelf Author Two"),
             ],
         )
 
-        # 2 shelf rows (1 to-read, 1 currently-reading)
-        con.executemany(
-            "INSERT INTO goodreads_shelf_items(shelf,title,author,additional_authors,isbn,openlibrary_work_id) "
-            "VALUES(?,?,?,?,?,?)",
-            [
-                ("to-read", "Shelf Boost Book", "Boost Author", "", "", ""),
-                ("currently-reading", "Currently Reading Book", "Active Reader", "", "", ""),
-            ],
-        )
-
-        # Candidates across statuses:
-        # 2 shortlist (saved, imported), 5 recommended (1 read overlap, 1 shortlist overlap,
-        # 2 duplicate editions, 1 unique), 1 new, 2 decisions (rejected, maybe_later)
-        def insert_candidate(title, author, status, score):
-            cid = con.execute(
-                "INSERT INTO candidates(title,author,score,status,normalized_key,source_id) "
-                "VALUES(?,?,?,?,?,?)",
-                (title, author, score, status, f"{title}|{author}|{status}|{score}", source_id),
-            ).lastrowid
+    saved_id = add_candidate("Saved Book", "Saved Author", status="saved")
+    imported_id = add_candidate("Imported Book", "Imported Author", status="imported")
+    rec_one = add_candidate(
+        "Candidate One: The First Horizon",
+        "Writer One",
+        status="recommended",
+        score=91.0,
+    )
+    rec_two = add_candidate(
+        "Shelf Wanted Book: An Expanded Tale",
+        "Shelf Author Two",
+        status="recommended",
+        score=88.0,
+    )
+    rejected_id = add_candidate(
+        "Rejected Candidate",
+        "Writer Rejected",
+        status="rejected",
+        score=70.0,
+    )
+    with transaction() as con:
+        for cid in (saved_id, imported_id, rec_one, rec_two, rejected_id):
             con.execute(
-                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9 "
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.9 "
                 "WHERE candidate_id=?",
                 (cid,),
             )
-            return cid
-
-        saved_id = insert_candidate("Shortlisted Work", "Saved Writer", "saved", 85)
-        imported_id = insert_candidate("Imported Work", "Librarr Writer", "imported", 82)
-        read_dup_id = insert_candidate(
-            "Good Omens", "Terry Pratchett & Neil Gaiman", "recommended", 99
-        )
-        shortlist_dup_id = insert_candidate(
-            "Shortlisted Work: A Novel", "Saved Writer", "recommended", 97
-        )
-        dup_high_id = insert_candidate("Fresh Discovery", "Boost Author", "recommended", 95)
-        dup_low_id = insert_candidate(
-            "Fresh Discovery (Unabridged)", "Boost Author", "recommended", 91
-        )
-        unique_rec_id = insert_candidate(
-            "Shelf Boost Book", "Boost Author", "recommended", 89
-        )
-        currently_reading_cid = insert_candidate(
-            "Currently Reading Book", "Active Reader", "new", 50
-        )
-        rejected_id = insert_candidate("Passed Book", "Other Writer", "rejected", 60)
-        maybe_id = insert_candidate("Deferred Book", "Later Writer", "maybe_later", 75)
         con.execute(
-            "INSERT INTO feedback(candidate_id,action) VALUES(?,?)",
-            (rejected_id, "reject"),
+            "INSERT INTO feedback(candidate_id, action) VALUES(?, 'reject')",
+            (rejected_id,),
         )
         con.execute(
-            "INSERT INTO feedback(candidate_id,action) VALUES(?,?)",
-            (maybe_id, "maybe_later"),
-        )
-        con.execute(
-            "INSERT INTO notification_deliveries(id,period_key,channel,status,recipient,candidate_ids) "
-            "VALUES('deliv-1','2026-W48','discord','sent','webhook',?)",
-            (json.dumps([read_dup_id, shortlist_dup_id, dup_high_id, dup_low_id, unique_rec_id]),),
+            "INSERT INTO notification_deliveries(period_key, channel, status, recipient, candidate_ids) "
+            "VALUES('2026-W48', 'discord', 'sent', 'https://discord.com/api/webhooks/1/2', ?)",
+            (json.dumps([rec_one]),),
         )
 
-    orig_from_row = BookIdentityProfile.from_row
-    orig_split = identity_module._split_title_match_keys
-    orig_author = identity_module.book_author_identity_keys
+    row_parse_calls = 0
+    orig_isbn_keys = identity_mod._isbn_match_keys
 
-    def measure_parses(fn):
-        counts = {"from_row": 0, "split_title": 0, "author_keys": 0}
-        per_title_author: dict[tuple[str, str, str], int] = {}
+    def counting_isbn_keys(item):
+        nonlocal row_parse_calls
+        row_parse_calls += 1
+        return orig_isbn_keys(item)
 
-        def wrapped_from_row(item):
-            counts["from_row"] += 1
-            if not isinstance(item, BookIdentityProfile):
-                sig = (
-                    str(identity_module._row_value(item, "id") or ""),
-                    str(identity_module._row_value(item, "title") or ""),
-                    str(identity_module._row_value(item, "author") or ""),
-                )
-                per_title_author[sig] = per_title_author.get(sig, 0) + 1
-            return orig_from_row(item)
+    monkeypatch.setattr(identity_mod, "_isbn_match_keys", counting_isbn_keys)
 
-        def wrapped_split(value):
-            counts["split_title"] += 1
-            return orig_split(value)
+    # Cold overview: 2 reads + 2 shortlist (saved/imported) + 3 non-shortlist candidates (rec_one, rec_two, rejected_id) = 7 row parses
+    main_mod._READ_IDENTITY_CACHE.clear()
+    row_parse_calls = 0
+    payload = main_mod.overview_payload(recommendation_limit=24, decision_limit=24)
+    assert len(payload["recommendations"]) == 4
+    assert row_parse_calls == 7
 
-        def wrapped_author(*values):
-            counts["author_keys"] += 1
-            return orig_author(*values)
+    # Warm overview: read index cached (0 reads) + 2 shortlist + 3 non-shortlist candidates = 5 row parses (1x per candidate)
+    row_parse_calls = 0
+    main_mod.overview_payload(recommendation_limit=24, decision_limit=24)
+    assert row_parse_calls == 5
 
-        monkeypatch.setattr(BookIdentityProfile, "from_row", wrapped_from_row)
-        monkeypatch.setattr(identity_module, "_split_title_match_keys", wrapped_split)
-        monkeypatch.setattr(identity_module, "book_author_identity_keys", wrapped_author)
-        try:
-            result = fn()
-        finally:
-            monkeypatch.setattr(BookIdentityProfile, "from_row", orig_from_row)
-            monkeypatch.setattr(identity_module, "_split_title_match_keys", orig_split)
-            monkeypatch.setattr(identity_module, "book_author_identity_keys", orig_author)
-        return result, counts, per_title_author
+    # Warm recommendation_list: 2 shortlist + 2 active non-shortlist candidates = 4 row parses
+    row_parse_calls = 0
+    recs = recommendation_list(limit=24, include_imported=True)
+    assert len(recs) == 4
+    assert row_parse_calls == 4
 
-    client = TestClient(app, headers=headers)
+    # Warm digest_review: 2 shortlist + 1 digest candidate = 3 row parses
+    row_parse_calls = 0
+    review = main_mod.digest_review(period="2026-W48")
+    assert len(review["items"]) == 1
+    assert row_parse_calls == 3
 
-    # 1. GET /api/overview: 3 reads + 2 shortlist + 6 active non-shortlist + 2 decisions = 13 rows
-    overview_resp, overview_counts, overview_rows = measure_parses(
-        lambda: client.get("/api/overview?recommendation_limit=24&decision_limit=24")
+    # digest._candidate_rows: 2 reads + 2 shortlist + 2 recommended = 6 row parses (1x per row)
+    row_parse_calls = 0
+    digest_selected = _candidate_rows(
+        {"minimum_score": 80.0, "only_new": False, "maximum_books": 5},
+        include_seen=True,
     )
-    assert overview_resp.status_code == 200
-    overview_json = overview_resp.json()
-    served_rec_ids = [
-        item["id"]
-        for item in overview_json["recommendations"]
-        if item["status"] == "recommended"
-    ]
-    assert served_rec_ids == [dup_high_id, unique_rec_id]
-    assert overview_counts == {"from_row": 13, "split_title": 13, "author_keys": 13}
-    assert max(overview_rows.values()) == 1
+    assert len(digest_selected) == 2
+    assert row_parse_calls == 6
 
-    # 2. GET /api/recommendations (Discover scroll page):
-    # 3 reads + 2 shortlist + 5 recommended = 10 rows
-    rec_resp, rec_counts, rec_rows = measure_parses(
-        lambda: client.get("/api/recommendations?status=recommended&limit=8&offset=0")
-    )
-    assert rec_resp.status_code == 200
-    assert [item["id"] for item in rec_resp.json()] == [dup_high_id, unique_rec_id]
-    assert rec_counts == {"from_row": 10, "split_title": 10, "author_keys": 10}
-    assert max(rec_rows.values()) == 1
+    # quality._dedupe_and_hide: 2 active + 2 reads + 2 shortlist = 6 row parses (active reused across 3 passes)
+    row_parse_calls = 0
+    with transaction() as con:
+        _dedupe_and_hide(con)
+    assert row_parse_calls == 6
 
-    # 3. GET /api/digest/review:
-    # 3 reads + 2 shortlist + 5 digest candidates = 10 rows
-    review_resp, review_counts, review_rows = measure_parses(
-        lambda: client.get("/api/digest/review?period=2026-W48")
-    )
-    assert review_resp.status_code == 200
-    assert [item["id"] for item in review_resp.json()["items"]] == [
-        dup_high_id,
-        unique_rec_id,
-    ]
-    assert review_counts == {"from_row": 10, "split_title": 10, "author_keys": 10}
-    assert max(review_rows.values()) == 1
-
-    # 4. digest._candidate_rows:
-    # 3 reads + 2 shortlist + 5 recommended candidates = 10 rows
-    digest_items, digest_counts, digest_rows = measure_parses(
-        lambda: _candidate_rows(
-            {"minimum_score": 0, "maximum_books": 20, "only_new": False}
-        )
-    )
-    assert [item["id"] for item in digest_items] == [dup_high_id, unique_rec_id]
-    assert digest_counts == {"from_row": 10, "split_title": 10, "author_keys": 10}
-    assert max(digest_rows.values()) == 1
-
-    # 5. score_all:
-    # 3 reads + 7 active ('new','recommended','maybe_later') + 2 shelf rows = 12 rows
+    # score_all: 2 reads + 2 eligible candidates + 2 shelf items = 6 row parses (candidates reused across read + 2 shelf checks)
     class FakeEmbedder:
         name, model = "test", "single-pass-score"
 
         async def embed(self, texts):
             return [[1.0, 0.0] for _ in texts]
 
-    scored_count, score_counts, score_rows = measure_parses(
-        lambda: asyncio.run(score_all(embedder=FakeEmbedder()))
-    )
-    assert scored_count == 6
-    assert score_counts == {"from_row": 12, "split_title": 12, "author_keys": 12}
-    assert max(score_rows.values()) == 1
-
-    # Restore currently_reading_cid to 'new' so _dedupe_and_hide exercises all active rows.
-    with transaction() as con:
-        con.execute(
-            "UPDATE candidates SET status='new' WHERE id=?",
-            (currently_reading_cid,),
-        )
-
-    # 6. _dedupe_and_hide:
-    # 6 active ('new','recommended') + 3 reads + 2 shortlist = 11 rows (accepted reuses active_profiles)
-    def run_dedupe():
-        with transaction() as con:
-            return _dedupe_and_hide(con)
-
-    deduped_count, dedupe_counts, dedupe_rows = measure_parses(run_dedupe)
-    assert deduped_count == 3  # read_dup_id, shortlist_dup_id, dup_low_id
-    assert deduped_count > 0
-    assert dedupe_counts == {"from_row": 11, "split_title": 11, "author_keys": 11}
-    assert max(dedupe_rows.values()) == 1
-    assert saved_id != imported_id
+    row_parse_calls = 0
+    assert asyncio.run(score_all(embedder=FakeEmbedder())) == 2
+    assert row_parse_calls == 6
