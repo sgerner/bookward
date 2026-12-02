@@ -2,29 +2,33 @@ import logging
 import os
 import re
 import tempfile
-import threading
 from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
 from .config import settings
+from .registry_keys import (
+    AUTH_REGISTRY_KEY_FILENAME,
+    auth_registry_key_path,
+    clear_auth_registry_key_cache,
+    ensure_auth_registry_key_file,
+    fallback_auth_registry_keys,
+    get_auth_registry_key,
+    migrate_auth_registry_key as _migrate_auth_registry_key,
+    register_cache_mirror,
+)
 from .tenancy import ProfileDeletedError, current_profile_id, profile_database_path
 
 LOGGER = logging.getLogger(__name__)
-AUTH_REGISTRY_KEY_FILENAME = "auth_registry.secret.key"
-
-_AUTH_REGISTRY_KEY_LOCK = threading.Lock()
 _AUTH_REGISTRY_KEY_CACHE: tuple[tuple[str, int, int, int, int, int], bytes] | None = None
 
 
-def clear_auth_registry_key_cache() -> None:
-    """Drop the cached local registry signing secret."""
+def _sync_registry_cache_mirror(
+    entry: tuple[tuple[str, int, int, int, int, int], bytes] | None,
+) -> None:
     global _AUTH_REGISTRY_KEY_CACHE
-    with _AUTH_REGISTRY_KEY_LOCK:
-        _AUTH_REGISTRY_KEY_CACHE = None
+    _AUTH_REGISTRY_KEY_CACHE = entry
 
 
-def auth_registry_key_path() -> Path:
-    """Return the dedicated signing-key file for the shared account registry."""
-    return Path(settings.db).with_name(AUTH_REGISTRY_KEY_FILENAME)
+register_cache_mirror(_sync_registry_cache_mirror)
 
 
 def installation_key_path() -> Path:
@@ -56,38 +60,8 @@ def _profile_database_for_key(path: Path) -> Path | None:
     return None
 
 
-def _read_valid_fernet_key(path: Path) -> bytes | None:
-    try:
-        if path.is_symlink() or not path.is_file():
-            return None
-        candidate = path.read_bytes().strip()
-        if not candidate:
-            return None
-        Fernet(candidate)
-        return candidate
-    except (OSError, ValueError):
-        return None
-
-
-def _seed_bytes_for_auth_registry_key(database: Path) -> bytes:
-    journal_key = database.parent / f".{database.stem}.restore-journal.key"
-    journal = database.parent / f".{database.stem}.restore-journal"
-    try:
-        has_journal = os.lstat(journal) is not None
-    except OSError:
-        has_journal = False
-    if has_journal:
-        preserved = _read_valid_fernet_key(journal_key)
-        if preserved is not None:
-            return preserved
-    existing_root = _read_valid_fernet_key(database.with_name("secret.key"))
-    if existing_root is not None:
-        return existing_root
-    return Fernet.generate_key()
-
-
 def _create_private_key_file(path: Path, key_bytes: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     descriptor, tmp_name = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
     )
@@ -103,7 +77,6 @@ def _create_private_key_file(path: Path, key_bytes: bytes) -> None:
         except FileExistsError:
             pass
         except OSError:
-            # Filesystems without hard-link support fall back to O_EXCL create.
             try:
                 excl_fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 os.fchmod(excl_fd, 0o600)
@@ -121,12 +94,7 @@ def _read_or_create_key_file(path: Path) -> bytes:
     if path.is_symlink():
         raise RuntimeError("Secret key file cannot be a symlink")
     if not path.exists():
-        initial_bytes = (
-            _seed_bytes_for_auth_registry_key(Path(settings.db))
-            if path == auth_registry_key_path()
-            else Fernet.generate_key()
-        )
-        _create_private_key_file(path, initial_bytes)
+        _create_private_key_file(path, Fernet.generate_key())
     else:
         try:
             path.chmod(0o600)
@@ -138,6 +106,8 @@ def _read_or_create_key_file(path: Path) -> bytes:
 
 
 def _generated_key(path: Path) -> bytes:
+    if path == auth_registry_key_path():
+        return ensure_auth_registry_key_file(path)
     db_path = _profile_database_for_key(path)
     if db_path is None:
         return _read_or_create_key_file(path)
@@ -154,58 +124,33 @@ def _generated_key(path: Path) -> bytes:
 
 
 def installation_key():
-    configured = os.getenv("AFTERWORD_SECRET_KEY", "").encode()
+    configured = os.getenv("AFTERWORD_SECRET_KEY", "").strip().encode()
     if configured: return configured
     return _generated_key(installation_key_path())
 
 
-def _key_signature(path: Path) -> tuple[str, int, int, int, int, int] | None:
-    try:
-        st = path.stat(follow_symlinks=False)
-    except OSError:
-        return None
-    if os.path.islink(path):
-        return None
-    return (
-        os.path.abspath(path),
-        st.st_dev,
-        st.st_ino,
-        st.st_mtime_ns,
-        st.st_ctime_ns,
-        st.st_size,
-    )
-
-
 def auth_registry_key():
     """Use a dedicated installation key for digests stored in the shared registry."""
-    global _AUTH_REGISTRY_KEY_CACHE
-    configured = os.getenv("AFTERWORD_SECRET_KEY", "").encode()
-    if configured:
-        return configured
-    path = auth_registry_key_path()
-    with _AUTH_REGISTRY_KEY_LOCK:
-        signature = _key_signature(path)
-        if (
-            signature is not None
-            and _AUTH_REGISTRY_KEY_CACHE is not None
-            and _AUTH_REGISTRY_KEY_CACHE[0] == signature
-        ):
-            return _AUTH_REGISTRY_KEY_CACHE[1]
-        key = _generated_key(path)
-        signature = _key_signature(path)
-        _AUTH_REGISTRY_KEY_CACHE = (signature, key) if signature is not None else None
-        return key
+    return get_auth_registry_key(load_key=_generated_key)
 
 
-def fallback_auth_registry_keys() -> tuple[bytes, ...]:
-    """Return distinct legacy root keys for upgrade/fallback token verification."""
-    if os.getenv("AFTERWORD_SECRET_KEY", ""):
-        return ()
-    primary = auth_registry_key()
-    legacy_root = _read_valid_fernet_key(Path(settings.db).with_name("secret.key"))
-    if legacy_root is not None and legacy_root != primary:
-        return (legacy_root,)
-    return ()
+def migrate_auth_registry_key() -> bytes:
+    """Ensure the dedicated account-registry key is migrated and cached."""
+    return _migrate_auth_registry_key(load_key=_generated_key)
+
+
+__all__ = [
+    "AUTH_REGISTRY_KEY_FILENAME",
+    "auth_registry_key",
+    "auth_registry_key_path",
+    "clear_auth_registry_key_cache",
+    "fallback_auth_registry_keys",
+    "installation_key",
+    "installation_key_path",
+    "migrate_auth_registry_key",
+    "seal",
+    "unseal",
+]
 
 def _fernet(): return Fernet(installation_key())
 

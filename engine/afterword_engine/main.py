@@ -108,7 +108,7 @@ from .opml import (
 from .jobs import enqueue_job, worker_loop
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, _vector_dimensions
 from .ranking import normalize_explanation_items, rank_candidates
-from .secrets import auth_registry_key, auth_registry_key_path, installation_key_path
+from .secrets import migrate_auth_registry_key
 from .librarr import (
     StreamingUnsupportedError,
     download as librarr_download,
@@ -1479,17 +1479,15 @@ async def lifespan(app):
                 recover_interrupted_restore()
                 initialize(seed_demo=True)
                 legacy_tokens = rows("SELECT id,name,token_prefix,token_hash,created_at,last_used_at,revoked_at FROM api_tokens")
-            auth_registry_key()
+            migrate_auth_registry_key()
             identity_store.migrate_legacy_api_tokens(legacy_tokens)
             ready_profiles.add("legacy")
         except Exception:
             LOGGER.exception("Could not initialize profile legacy during startup")
-    if (
-        not has_restore_journal("legacy")
-        or auth_registry_key_path().is_file()
-        or installation_key_path().is_file()
-    ):
-        auth_registry_key()
+    try:
+        migrate_auth_registry_key()
+    except Exception:
+        LOGGER.exception("Could not initialize auth registry key during startup")
     for profile_id in identity_store.profile_ids():
         if profile_id != "legacy":
             try:

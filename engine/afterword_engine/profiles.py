@@ -37,7 +37,7 @@ from .api_tokens import (
     token_prefix,
 )
 from .config import settings
-from .secrets import auth_registry_key, fallback_auth_registry_keys
+from .secrets import auth_registry_key
 
 LOGGER = logging.getLogger(__name__)
 SESSION_IDLE_HOURS = 24
@@ -2063,14 +2063,14 @@ def authenticate_api_token(token: str):
                 con.execute(_ACTIVE_TOKEN_QUERY, (legacy_candidate,)).fetchone()
                 is not None
             )
-            has_prefix_for_fallback = bool(fallback_auth_registry_keys()) and (
+            has_active_prefix = (
                 con.execute(
                     "SELECT 1 FROM api_tokens WHERE token_prefix=? AND revoked_at IS NULL LIMIT 1",
                     (token_prefix(token),),
                 ).fetchone()
                 is not None
             )
-            if not has_legacy and not has_prefix_for_fallback:
+            if not has_legacy and not has_active_prefix:
                 return None
             current_hash = None
 
@@ -2092,7 +2092,7 @@ def authenticate_api_token(token: str):
                 # lookups, so look for the upgraded hash once more before failing.
                 found = con.execute(_ACTIVE_TOKEN_QUERY, (current_hash,)).fetchone()
                 if found is None:
-                    should_check_fallback = bool(fallback_auth_registry_keys()) and (
+                    should_check_fallback = (
                         con.execute(
                             "SELECT 1 FROM api_tokens WHERE token_prefix=? AND revoked_at IS NULL LIMIT 1",
                             (token_prefix(token),),
@@ -2215,7 +2215,9 @@ def _complete_api_token_auth(
 
 def migrate_legacy_api_tokens(legacy_rows: list[dict]):
     with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
         if con.execute("SELECT 1 FROM auth_meta WHERE key='legacy_api_tokens_migrated'").fetchone():
+            con.rollback()
             return
         for token in legacy_rows:
             con.execute(
@@ -2226,7 +2228,11 @@ def migrate_legacy_api_tokens(legacy_rows: list[dict]):
                     token["token_hash"], token["created_at"], token["last_used_at"], token["revoked_at"],
                 ),
             )
-        con.execute("INSERT INTO auth_meta(key,value) VALUES('legacy_api_tokens_migrated','1')")
+        con.execute(
+            "INSERT INTO auth_meta(key,value) VALUES('legacy_api_tokens_migrated','1') "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+        con.commit()
 
 
 def account_count() -> int:

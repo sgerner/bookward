@@ -7,7 +7,8 @@ the Settings screen when a user needs to identify a token later.
 
 import hashlib
 import secrets
-from .secrets import auth_registry_key, fallback_auth_registry_keys
+from .registry_keys import fallback_auth_registry_keys
+from .secrets import auth_registry_key
 
 
 TOKEN_PREFIX = "bkw_"
