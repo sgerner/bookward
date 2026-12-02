@@ -30,15 +30,21 @@ from .embeddings import content_hash
 from .identity import book_identity
 from .scoring import document
 from .shelf_evidence_index import (
+    ANY_SHELF_PROVIDER,
     batch_payload_shelf_candidate_ids,
+    batch_shelf_providers_by_candidate,
     candidate_has_shelf_evidence,
     encode_shelf_candidate_key,
     encode_shelf_match_key,
     exposure_shelf_match_rows_with_status,
     iter_run_shelf_evidenced_snapshots,
+    providers_match_filter,
     query_run_shelf_matches_table,
     query_scoring_batch_shelf_matches,
     run_pools_shelf_match_rows_with_status,
+    shelf_provider_for_source,
+    snapshot_candidate_id,
+    snapshot_shelf_providers,
 )
 
 
@@ -2855,6 +2861,74 @@ _query_scoring_batch_shelf_matches = query_scoring_batch_shelf_matches
 _query_run_shelf_matches_table = query_run_shelf_matches_table
 
 
+def _iter_live_candidate_identities(connection, existing_tables: set[str], cols_fn):
+    """Stream live candidate identity projections without `.fetchall()`."""
+
+    if "candidates" not in existing_tables:
+        return
+    cand_cols = cols_fn("candidates")
+    has_quality = "candidate_quality" in existing_tables
+    quality_cols = cols_fn("candidate_quality") if has_quality else set()
+    source_url_expr = "c.source_url" if "source_url" in cand_cols else "''"
+    score_batch_expr = "c.score_batch_id" if "score_batch_id" in cand_cols else "NULL"
+    c_isbn13_expr = "c.isbn13" if "isbn13" in cand_cols else "''"
+    c_isbn10_expr = "c.isbn10" if "isbn10" in cand_cols else "''"
+    explanation_expr = "c.explanation" if "explanation" in cand_cols else "'[]'"
+    if has_quality:
+        ol_expr = (
+            "q.openlibrary_work_id"
+            if "openlibrary_work_id" in quality_cols
+            else "''"
+        )
+        work_id_expr = "q.work_id" if "work_id" in quality_cols else "''"
+        provider_expr = "q.provider" if "provider" in quality_cols else "''"
+        provider_id_expr = "q.provider_id" if "provider_id" in quality_cols else "''"
+        q_isbn13_expr = "q.isbn13" if "isbn13" in quality_cols else "''"
+        q_isbn10_expr = "q.isbn10" if "isbn10" in quality_cols else "''"
+        verified_expr = (
+            "COALESCE(q.isbn_verified, 0)"
+            if "isbn_verified" in quality_cols
+            else "NULL"
+        )
+        status_expr = "q.quality_status" if "quality_status" in quality_cols else "NULL"
+        version_expr = "q.audit_version" if "audit_version" in quality_cols else "''"
+        join_clause = "LEFT JOIN candidate_quality q ON q.candidate_id=c.id"
+    else:
+        ol_expr = "''"
+        work_id_expr = "''"
+        provider_expr = "''"
+        provider_id_expr = "''"
+        q_isbn13_expr = "''"
+        q_isbn10_expr = "''"
+        verified_expr = "NULL"
+        status_expr = "NULL"
+        version_expr = "''"
+        join_clause = ""
+    cand_cursor = connection.execute(
+        f"SELECT c.id, c.title, c.author, {source_url_expr} AS source_url, "
+        f"{score_batch_expr} AS score_batch_id, "
+        f"{c_isbn13_expr} AS isbn13, {c_isbn10_expr} AS isbn10, "
+        f"{explanation_expr} AS explanation, "
+        f"{ol_expr} AS quality_openlibrary_work_id, "
+        f"{work_id_expr} AS quality_work_id, "
+        f"{provider_expr} AS quality_provider, "
+        f"{provider_id_expr} AS quality_provider_id, "
+        f"{q_isbn13_expr} AS quality_isbn13, "
+        f"{q_isbn10_expr} AS quality_isbn10, "
+        f"{verified_expr} AS quality_isbn_verified, "
+        f"{status_expr} AS quality_status, "
+        f"{version_expr} AS quality_audit_version "
+        f"FROM candidates c {join_clause}"
+    )
+    col_names = [desc[0] for desc in cand_cursor.description]
+    for crow in cand_cursor:
+        yield (
+            dict(crow)
+            if isinstance(crow, Mapping)
+            else dict(zip(col_names, crow))
+        )
+
+
 def purge_recommendation_evidence(
     connection,
     *,
@@ -3022,124 +3096,83 @@ def purge_recommendation_evidence(
     if shelf_rows and not clear_all_evidence:
         from .identity import AsymmetricIdentityLookup
 
-        shelf_lookup = AsymmetricIdentityLookup.from_rows(shelf_rows)
-        if shelf_lookup:
-            live_matched_shelf_cids: set[int] = set()
-            if "candidates" in existing_tables:
-                cand_cols = _cols("candidates")
-                has_quality = "candidate_quality" in existing_tables
-                quality_cols = _cols("candidate_quality") if has_quality else set()
-                source_url_expr = (
-                    "c.source_url" if "source_url" in cand_cols else "''"
-                )
-                score_batch_expr = (
-                    "c.score_batch_id" if "score_batch_id" in cand_cols else "NULL"
-                )
-                c_isbn13_expr = "c.isbn13" if "isbn13" in cand_cols else "''"
-                c_isbn10_expr = "c.isbn10" if "isbn10" in cand_cols else "''"
-                explanation_expr = (
-                    "c.explanation" if "explanation" in cand_cols else "'[]'"
-                )
-                if has_quality:
-                    ol_expr = (
-                        "q.openlibrary_work_id"
-                        if "openlibrary_work_id" in quality_cols
-                        else "''"
-                    )
-                    work_id_expr = (
-                        "q.work_id" if "work_id" in quality_cols else "''"
-                    )
-                    provider_expr = (
-                        "q.provider" if "provider" in quality_cols else "''"
-                    )
-                    provider_id_expr = (
-                        "q.provider_id" if "provider_id" in quality_cols else "''"
-                    )
-                    q_isbn13_expr = (
-                        "q.isbn13" if "isbn13" in quality_cols else "''"
-                    )
-                    q_isbn10_expr = (
-                        "q.isbn10" if "isbn10" in quality_cols else "''"
-                    )
-                    verified_expr = (
-                        "COALESCE(q.isbn_verified, 0)"
-                        if "isbn_verified" in quality_cols
-                        else "NULL"
-                    )
-                    status_expr = (
-                        "q.quality_status"
-                        if "quality_status" in quality_cols
-                        else "NULL"
-                    )
-                    version_expr = (
-                        "q.audit_version"
-                        if "audit_version" in quality_cols
-                        else "''"
-                    )
-                    join_clause = "LEFT JOIN candidate_quality q ON q.candidate_id=c.id"
-                else:
-                    ol_expr = "''"
-                    work_id_expr = "''"
-                    provider_expr = "''"
-                    provider_id_expr = "''"
-                    q_isbn13_expr = "''"
-                    q_isbn10_expr = "''"
-                    verified_expr = "NULL"
-                    status_expr = "NULL"
-                    version_expr = "''"
-                    join_clause = ""
-                cand_cursor = connection.execute(
-                    f"SELECT c.id, c.title, c.author, {source_url_expr} AS source_url, "
-                    f"{score_batch_expr} AS score_batch_id, "
-                    f"{c_isbn13_expr} AS isbn13, {c_isbn10_expr} AS isbn10, "
-                    f"{explanation_expr} AS explanation, "
-                    f"{ol_expr} AS quality_openlibrary_work_id, "
-                    f"{work_id_expr} AS quality_work_id, "
-                    f"{provider_expr} AS quality_provider, "
-                    f"{provider_id_expr} AS quality_provider_id, "
-                    f"{q_isbn13_expr} AS quality_isbn13, "
-                    f"{q_isbn10_expr} AS quality_isbn10, "
-                    f"{verified_expr} AS quality_isbn_verified, "
-                    f"{status_expr} AS quality_status, "
-                    f"{version_expr} AS quality_audit_version "
-                    f"FROM candidates c {join_clause}"
-                )
-                col_names = [desc[0] for desc in cand_cursor.description]
-                for crow in cand_cursor:
-                    cdict = (
-                        dict(crow)
-                        if isinstance(crow, Mapping)
-                        else dict(zip(col_names, crow))
-                    )
-                    if shelf_lookup.matches(cdict):
-                        live_matched_shelf_cids.add(int(cdict["id"]))
-                        if cdict.get("score_batch_id") and _candidate_has_shelf_evidence(cdict):
-                            scoring_batch_ids.add(str(cdict["score_batch_id"]))
+        rows_by_scope: dict[str | None, list[dict[str, Any]]] = {}
+        for srow in shelf_rows:
+            raw_scope = (
+                srow.get("shelf_provider")
+                if "shelf_provider" in srow
+                else srow.get("source")
+            )
+            scope = shelf_provider_for_source(raw_scope)
+            rows_by_scope.setdefault(scope, []).append(srow)
 
-            any_encoded = sorted(
-                _encode_shelf_match_key(key) for key in shelf_lookup.any_match_keys
-            )
-            exact_encoded = sorted(
-                _encode_shelf_match_key(key) for key in shelf_lookup.exact_match_keys
-            )
-            newly_matched_cids: set[int] = set()
-            has_batch_match_table = "scoring_batch_shelf_matches" in existing_tables
-            if has_batch_match_table:
-                initial_cand_encoded = sorted(
-                    _encode_shelf_candidate_key(cid) for cid in live_matched_shelf_cids
+        lookup_scopes: list[tuple[str | None, AsymmetricIdentityLookup]] = []
+        for scope, sgroup in rows_by_scope.items():
+            lookup = AsymmetricIdentityLookup.from_rows(sgroup)
+            if lookup:
+                lookup_scopes.append((scope, lookup))
+
+        if lookup_scopes:
+            matched_cids_by_scope: dict[str | None, set[int]] = {
+                scope: set() for scope, _ in lookup_scopes
+            }
+            newly_matched_cids_by_scope: dict[str | None, set[int]] = {
+                scope: set() for scope, _ in lookup_scopes
+            }
+
+            for cdict in _iter_live_candidate_identities(
+                connection, existing_tables, _cols
+            ):
+                cid = int(cdict["id"])
+                cand_provs: frozenset[str] | None = None
+                for scope, shelf_lookup in lookup_scopes:
+                    if shelf_lookup.matches(cdict):
+                        matched_cids_by_scope[scope].add(cid)
+                        if cdict.get("score_batch_id"):
+                            if cand_provs is None:
+                                cand_provs = snapshot_shelf_providers(cdict)
+                            if providers_match_filter(cand_provs, scope):
+                                scoring_batch_ids.add(str(cdict["score_batch_id"]))
+
+            encoded_by_scope: dict[str | None, tuple[list[str], list[str], tuple[str, ...] | None]] = {}
+            for scope, shelf_lookup in lookup_scopes:
+                any_enc = sorted(
+                    encode_shelf_match_key(key) for key in shelf_lookup.any_match_keys
                 )
-                for kind, keys in (
-                    ("exact", any_encoded),
-                    ("prefix", exact_encoded),
-                    ("candidate", initial_cand_encoded),
-                ):
-                    if not keys:
-                        continue
-                    found_batches, found_cids = _query_scoring_batch_shelf_matches(
-                        connection, key_kind=kind, encoded_keys=keys
+                exact_enc = sorted(
+                    encode_shelf_match_key(key) for key in shelf_lookup.exact_match_keys
+                )
+                prov_filter = None if scope is None else (scope, ANY_SHELF_PROVIDER)
+                encoded_by_scope[scope] = (any_enc, exact_enc, prov_filter)
+
+            has_batch_match_table = (
+                "scoring_batch_shelf_matches" in existing_tables
+                and "shelf_provider" in _cols("scoring_batch_shelf_matches")
+            )
+            if has_batch_match_table:
+                for scope, _shelf_lookup in lookup_scopes:
+                    any_enc, exact_enc, prov_filter = encoded_by_scope[scope]
+                    initial_cand_encoded = sorted(
+                        encode_shelf_candidate_key(cid)
+                        for cid in matched_cids_by_scope[scope]
                     )
-                    scoring_batch_ids.update(found_batches)
-                    newly_matched_cids.update(found_cids - live_matched_shelf_cids)
+                    for kind, keys in (
+                        ("exact", any_enc),
+                        ("prefix", exact_enc),
+                        ("candidate", initial_cand_encoded),
+                    ):
+                        if not keys:
+                            continue
+                        found_batches, found_cids = query_scoring_batch_shelf_matches(
+                            connection,
+                            key_kind=kind,
+                            encoded_keys=keys,
+                            providers=prov_filter,
+                        )
+                        scoring_batch_ids.update(found_batches)
+                        newly_matched_cids_by_scope[scope].update(
+                            found_cids - matched_cids_by_scope[scope]
+                        )
 
             if "scoring_batches" in existing_tables:
                 batch_cols = _cols("scoring_batches")
@@ -3153,7 +3186,10 @@ def purge_recommendation_evidence(
                         "SELECT id, payload_encoding, payload FROM scoring_batches "
                         "WHERE shelf_evidence_indexed=0 AND capture_status='complete'"
                     )
-                known_cids = live_matched_shelf_cids | newly_matched_cids
+                known_cids_by_scope = {
+                    scope: matched_cids_by_scope[scope] | newly_matched_cids_by_scope[scope]
+                    for scope, _ in lookup_scopes
+                }
                 for brow in connection.execute(batch_fallback_sql):
                     bid = str(brow[0])
                     payload_encoding = brow[1]
@@ -3166,63 +3202,94 @@ def purge_recommendation_evidence(
                         continue
                     if not isinstance(bpayload, Mapping):
                         continue
-                    boosted_ids = _batch_payload_has_any_shelf_evidence(bpayload)
-                    if not boosted_ids:
-                        continue
-                    for cinput in bpayload.get("candidate_inputs") or ():
+                    providers_by_cid = batch_shelf_providers_by_candidate(bpayload)
+                    inputs_by_cid: dict[int, Mapping[str, Any]] = {}
+                    if providers_by_cid:
+                        for cinput in bpayload.get("candidate_inputs") or ():
+                            if isinstance(cinput, Mapping):
+                                cid = snapshot_candidate_id(cinput)
+                                if cid is not None and cid in providers_by_cid:
+                                    inputs_by_cid[cid] = cinput
+                        for cout in bpayload.get("candidate_outputs") or ():
+                            if isinstance(cout, Mapping):
+                                cid = snapshot_candidate_id(cout)
+                                if (
+                                    cid is not None
+                                    and cid in providers_by_cid
+                                    and cid not in inputs_by_cid
+                                ):
+                                    inputs_by_cid[cid] = cout
+                        for cid, item_provs in providers_by_cid.items():
+                            csnap = inputs_by_cid.get(cid)
+                            for scope, shelf_lookup in lookup_scopes:
+                                if not providers_match_filter(item_provs, scope):
+                                    continue
+                                if cid in known_cids_by_scope[scope] or (
+                                    csnap is not None and shelf_lookup.matches(csnap)
+                                ):
+                                    scoring_batch_ids.add(bid)
+                                    if cid > 0 and cid not in matched_cids_by_scope[scope]:
+                                        newly_matched_cids_by_scope[scope].add(cid)
+                                        known_cids_by_scope[scope].add(cid)
+                    for cout in bpayload.get("candidate_outputs") or ():
                         if (
-                            not isinstance(cinput, Mapping)
-                            or cinput.get("id") is None
-                            or isinstance(cinput.get("id"), bool)
+                            isinstance(cout, Mapping)
+                            and snapshot_candidate_id(cout) is None
                         ):
-                            continue
-                        try:
-                            cid = int(cinput["id"])
-                        except (TypeError, ValueError, OverflowError):
-                            continue
-                        if cid in boosted_ids and (
-                            cid in known_cids or shelf_lookup.matches(cinput)
-                        ):
-                            scoring_batch_ids.add(bid)
-                            if cid > 0 and cid not in live_matched_shelf_cids:
-                                newly_matched_cids.add(cid)
-                                known_cids.add(cid)
+                            out_provs = snapshot_shelf_providers(cout)
+                            if not out_provs:
+                                continue
+                            for scope, shelf_lookup in lookup_scopes:
+                                if providers_match_filter(
+                                    out_provs, scope
+                                ) and shelf_lookup.matches(cout):
+                                    scoring_batch_ids.add(bid)
 
-            if newly_matched_cids:
-                live_matched_shelf_cids.update(newly_matched_cids)
+            for scope, _shelf_lookup in lookup_scopes:
+                newly_cids = newly_matched_cids_by_scope[scope]
+                if not newly_cids:
+                    continue
+                matched_cids_by_scope[scope].update(newly_cids)
                 if has_batch_match_table:
+                    _, _, prov_filter = encoded_by_scope[scope]
                     followup_cand_encoded = sorted(
-                        _encode_shelf_candidate_key(cid) for cid in newly_matched_cids
+                        encode_shelf_candidate_key(cid) for cid in newly_cids
                     )
-                    followup_batches, _ = _query_scoring_batch_shelf_matches(
+                    followup_batches, _ = query_scoring_batch_shelf_matches(
                         connection,
                         key_kind="candidate",
                         encoded_keys=followup_cand_encoded,
+                        providers=prov_filter,
                     )
                     scoring_batch_ids.update(followup_batches)
 
-            all_cand_encoded = sorted(
-                _encode_shelf_candidate_key(cid) for cid in live_matched_shelf_cids
-            )
             has_exposure_match_table = (
                 "recommendation_exposure_shelf_matches" in existing_tables
+                and "shelf_provider" in _cols("recommendation_exposure_shelf_matches")
             )
             if has_exposure_match_table:
-                for kind, keys in (
-                    ("exact", any_encoded),
-                    ("prefix", exact_encoded),
-                    ("candidate", all_cand_encoded),
-                ):
-                    if not keys:
-                        continue
-                    selected_runs.update(
-                        _query_run_shelf_matches_table(
-                            connection,
-                            "recommendation_exposure_shelf_matches",
-                            key_kind=kind,
-                            encoded_keys=keys,
-                        )
+                for scope, _shelf_lookup in lookup_scopes:
+                    any_enc, exact_enc, prov_filter = encoded_by_scope[scope]
+                    cand_enc = sorted(
+                        encode_shelf_candidate_key(cid)
+                        for cid in matched_cids_by_scope[scope]
                     )
+                    for kind, keys in (
+                        ("exact", any_enc),
+                        ("prefix", exact_enc),
+                        ("candidate", cand_enc),
+                    ):
+                        if not keys:
+                            continue
+                        selected_runs.update(
+                            query_run_shelf_matches_table(
+                                connection,
+                                "recommendation_exposure_shelf_matches",
+                                key_kind=kind,
+                                encoded_keys=keys,
+                                providers=prov_filter,
+                            )
+                        )
 
             if "recommendation_evidence_exposures" in existing_tables:
                 exposure_cols = _cols("recommendation_evidence_exposures")
@@ -3233,9 +3300,11 @@ def purge_recommendation_evidence(
                     exposure_fallback_sql = (
                         "SELECT run_id, candidate_id, candidate_snapshot_json "
                         "FROM recommendation_evidence_exposures "
-                        "WHERE candidate_snapshot_json LIKE '%Goodreads to-read shelf%' "
+                        "WHERE candidate_snapshot_json LIKE '%to-read shelf%' "
+                        "OR candidate_snapshot_json LIKE '%to-read shelves%' "
                         "OR candidate_snapshot_json LIKE '%shelf_boost%' "
-                        "OR candidate_snapshot_json LIKE '%on_goodreads_to_read%'"
+                        "OR candidate_snapshot_json LIKE '%on_goodreads_to_read%' "
+                        "OR candidate_snapshot_json LIKE '%on_storygraph_to_read%'"
                     )
                 else:
                     exposure_fallback_sql = (
@@ -3245,42 +3314,60 @@ def purge_recommendation_evidence(
                     )
                 for erow in connection.execute(exposure_fallback_sql):
                     rid = str(erow[0] or "")
-                    if not rid or rid in selected_runs:
+                    if not rid:
                         continue
                     try:
                         esnap = json.loads(erow[2] or "{}")
                     except Exception:
                         continue
-                    if not isinstance(esnap, Mapping) or not _candidate_has_shelf_evidence(esnap):
+                    if not isinstance(esnap, Mapping):
+                        continue
+                    exp_provs = snapshot_shelf_providers(esnap)
+                    if not exp_provs:
                         continue
                     raw_cid = erow[1]
                     cid = (
                         int(raw_cid)
-                        if raw_cid is not None and not isinstance(raw_cid, bool)
+                        if raw_cid is not None and not isinstance(raw_cid, bool) and int(raw_cid) > 0
                         else None
                     )
-                    if (
-                        cid is not None and cid in live_matched_shelf_cids
-                    ) or shelf_lookup.matches(esnap):
-                        selected_runs.add(rid)
+                    for scope, shelf_lookup in lookup_scopes:
+                        if not providers_match_filter(exp_provs, scope):
+                            continue
+                        if (
+                            cid is not None and cid in matched_cids_by_scope[scope]
+                        ) or shelf_lookup.matches(esnap):
+                            selected_runs.add(rid)
+                            if cid is not None:
+                                matched_cids_by_scope[scope].add(cid)
 
-            has_run_match_table = "recommendation_run_shelf_matches" in existing_tables
+            has_run_match_table = (
+                "recommendation_run_shelf_matches" in existing_tables
+                and "shelf_provider" in _cols("recommendation_run_shelf_matches")
+            )
             if has_run_match_table:
-                for kind, keys in (
-                    ("exact", any_encoded),
-                    ("prefix", exact_encoded),
-                    ("candidate", all_cand_encoded),
-                ):
-                    if not keys:
-                        continue
-                    selected_runs.update(
-                        _query_run_shelf_matches_table(
-                            connection,
-                            "recommendation_run_shelf_matches",
-                            key_kind=kind,
-                            encoded_keys=keys,
-                        )
+                for scope, _shelf_lookup in lookup_scopes:
+                    any_enc, exact_enc, prov_filter = encoded_by_scope[scope]
+                    cand_enc = sorted(
+                        encode_shelf_candidate_key(cid)
+                        for cid in matched_cids_by_scope[scope]
                     )
+                    for kind, keys in (
+                        ("exact", any_enc),
+                        ("prefix", exact_enc),
+                        ("candidate", cand_enc),
+                    ):
+                        if not keys:
+                            continue
+                        selected_runs.update(
+                            query_run_shelf_matches_table(
+                                connection,
+                                "recommendation_run_shelf_matches",
+                                key_kind=kind,
+                                encoded_keys=keys,
+                                providers=prov_filter,
+                            )
+                        )
 
             if "recommendation_run_evidence" in existing_tables:
                 run_cols = _cols("recommendation_run_evidence")
@@ -3312,13 +3399,20 @@ def purge_recommendation_evidence(
                     pools = rpayload.get("pools") if isinstance(rpayload, Mapping) else None
                     if not isinstance(pools, Mapping):
                         continue
-                    for cid, pitem, _pprovs in iter_run_shelf_evidenced_snapshots(
+                    matched_this_run = False
+                    for cid, pitem, pprovs in iter_run_shelf_evidenced_snapshots(
                         pools, stage_delta_keys=_STAGE_DELTA_KEY_SET
                     ):
-                        if (
-                            cid is not None and cid in live_matched_shelf_cids
-                        ) or shelf_lookup.matches(pitem):
-                            selected_runs.add(rid)
+                        for scope, shelf_lookup in lookup_scopes:
+                            if not providers_match_filter(pprovs, scope):
+                                continue
+                            if (
+                                cid is not None and cid in matched_cids_by_scope[scope]
+                            ) or shelf_lookup.matches(pitem):
+                                selected_runs.add(rid)
+                                matched_this_run = True
+                                break
+                        if matched_this_run:
                             break
 
     if candidates:
@@ -3413,26 +3507,47 @@ def purge_recommendation_evidence(
                     )
             purged_read_lookup = AsymmetricIdentityLookup.from_rows(purged_read_rows)
             if purged_read_lookup:
-                has_batch_match_table = "scoring_batch_shelf_matches" in existing_tables
+                live_matched_read_cids: set[int] = set()
+                for cdict in _iter_live_candidate_identities(
+                    connection, existing_tables, _cols
+                ):
+                    if purged_read_lookup.matches(cdict):
+                        live_matched_read_cids.add(int(cdict["id"]))
+                        if cdict.get("score_batch_id") and candidate_has_shelf_evidence(cdict):
+                            scoring_batch_ids.add(str(cdict["score_batch_id"]))
+
+                newly_matched_read_cids: set[int] = set()
+                has_batch_match_table = (
+                    "scoring_batch_shelf_matches" in existing_tables
+                    and "shelf_provider" in _cols("scoring_batch_shelf_matches")
+                )
                 if has_batch_match_table:
                     read_any_encoded = sorted(
-                        _encode_shelf_match_key(key)
+                        encode_shelf_match_key(key)
                         for key in purged_read_lookup.any_match_keys
                     )
                     read_exact_encoded = sorted(
-                        _encode_shelf_match_key(key)
+                        encode_shelf_match_key(key)
                         for key in purged_read_lookup.exact_match_keys
+                    )
+                    read_cand_encoded = sorted(
+                        encode_shelf_candidate_key(cid)
+                        for cid in live_matched_read_cids
                     )
                     for kind, keys in (
                         ("exact", read_any_encoded),
                         ("prefix", read_exact_encoded),
+                        ("candidate", read_cand_encoded),
                     ):
                         if not keys:
                             continue
-                        found_batches, _ = _query_scoring_batch_shelf_matches(
+                        found_batches, found_cids = query_scoring_batch_shelf_matches(
                             connection, key_kind=kind, encoded_keys=keys
                         )
                         scoring_batch_ids.update(found_batches)
+                        newly_matched_read_cids.update(
+                            found_cids - live_matched_read_cids
+                        )
 
                 if "scoring_batches" in existing_tables:
                     batch_cols = _cols("scoring_batches")
@@ -3449,6 +3564,7 @@ def purge_recommendation_evidence(
                             "SELECT id, payload_encoding, payload FROM scoring_batches "
                             "WHERE shelf_evidence_indexed=0 AND capture_status='complete'"
                         )
+                    known_read_cids = live_matched_read_cids | newly_matched_read_cids
                     for brow in connection.execute(read_batch_fallback_sql):
                         bid = str(brow[0])
                         if (
@@ -3463,22 +3579,54 @@ def purge_recommendation_evidence(
                             continue
                         if not isinstance(bpayload, Mapping):
                             continue
-                        boosted_ids = _batch_payload_has_any_shelf_evidence(bpayload)
-                        if not boosted_ids:
-                            continue
-                        for cinput in bpayload.get("candidate_inputs") or ():
-                            if (
-                                isinstance(cinput, Mapping)
-                                and cinput.get("id") is not None
-                                and not isinstance(cinput.get("id"), bool)
-                            ):
-                                try:
-                                    cid = int(cinput["id"])
-                                except (TypeError, ValueError, OverflowError):
-                                    continue
-                                if cid in boosted_ids and purged_read_lookup.matches(cinput):
+                        boosted_ids = batch_payload_shelf_candidate_ids(bpayload)
+                        if boosted_ids:
+                            inputs_by_cid: dict[int, Mapping[str, Any]] = {}
+                            for cinput in bpayload.get("candidate_inputs") or ():
+                                if isinstance(cinput, Mapping):
+                                    cid = snapshot_candidate_id(cinput)
+                                    if cid is not None and cid in boosted_ids:
+                                        inputs_by_cid[cid] = cinput
+                            for cout in bpayload.get("candidate_outputs") or ():
+                                if isinstance(cout, Mapping):
+                                    cid = snapshot_candidate_id(cout)
+                                    if (
+                                        cid is not None
+                                        and cid in boosted_ids
+                                        and cid not in inputs_by_cid
+                                    ):
+                                        inputs_by_cid[cid] = cout
+                            for cid in boosted_ids:
+                                csnap = inputs_by_cid.get(cid)
+                                if cid in known_read_cids or (
+                                    csnap is not None
+                                    and purged_read_lookup.matches(csnap)
+                                ):
                                     scoring_batch_ids.add(bid)
-                                    break
+                                    if cid > 0 and cid not in live_matched_read_cids:
+                                        newly_matched_read_cids.add(cid)
+                                        known_read_cids.add(cid)
+                        for cout in bpayload.get("candidate_outputs") or ():
+                            if (
+                                isinstance(cout, Mapping)
+                                and snapshot_candidate_id(cout) is None
+                                and candidate_has_shelf_evidence(cout)
+                                and purged_read_lookup.matches(cout)
+                            ):
+                                scoring_batch_ids.add(bid)
+                                break
+
+                if newly_matched_read_cids and has_batch_match_table:
+                    followup_read_cand_encoded = sorted(
+                        encode_shelf_candidate_key(cid)
+                        for cid in newly_matched_read_cids
+                    )
+                    followup_batches, _ = query_scoring_batch_shelf_matches(
+                        connection,
+                        key_kind="candidate",
+                        encoded_keys=followup_read_cand_encoded,
+                    )
+                    scoring_batch_ids.update(followup_batches)
     if clear_scoring_batches and "scoring_batches" in existing_tables:
         scoring_batch_ids.update(
             str(row[0])

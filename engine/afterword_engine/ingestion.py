@@ -1824,7 +1824,7 @@ def import_csv(content: bytes) -> dict[str, int | str]:
             previous_shelf_rows = [
                 dict(row)
                 for row in con.execute(
-                    "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
+                    "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
                     "FROM goodreads_shelf_items WHERE source IN ('goodreads_csv', 'legacy')"
                 ).fetchall()
             ]
@@ -3455,38 +3455,139 @@ async def _fetch_goodreads_shelves(
     return dict(zip(shelves, fetched))
 
 
-def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
-    """Purge recommendation evidence for removed shelf rows not remaining on any shelf or in reads."""
-    if not previous_rows:
-        return
-    from .identity import AsymmetricIdentityLookup
+def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> dict[str, int] | None:
+    """Purge stale `to-read` recommendation evidence for removed or transitioned shelf rows.
 
-    remaining_lookup = AsymmetricIdentityLookup.from_rows(
+    Handles:
+    - Full shelf removal when an item is not promoted into `reads`.
+    - `to-read` -> `currently-reading` / `did-not-finish` transitions (where `to-read`
+      boosts and explanations become stale immediately even though the item remains
+      on a non-`to-read` shelf).
+    - Source/provider-scoped shelf overlaps (e.g. removing an item from StoryGraph
+      `to-read` while it remains on Goodreads `to-read` purges StoryGraph and combined
+      Goodreads+StoryGraph evidence while preserving Goodreads-only evidence; removing
+      from `goodreads_rss` while `goodreads_csv` `to-read` retains it preserves
+      Goodreads evidence).
+    """
+    if not previous_rows:
+        return None
+    from .identity import AsymmetricIdentityLookup
+    from .shelf_evidence_index import shelf_provider_for_source
+
+    shelf_cols = {
+        str(col[1])
+        for col in con.execute("PRAGMA table_info(goodreads_shelf_items)").fetchall()
+    }
+    source_expr = "source" if "source" in shelf_cols else "'' AS source"
+    add_authors_expr = (
+        "additional_authors"
+        if "additional_authors" in shelf_cols
+        else "'' AS additional_authors"
+    )
+    ol_expr = (
+        "openlibrary_work_id"
+        if "openlibrary_work_id" in shelf_cols
+        else "'' AS openlibrary_work_id"
+    )
+    remaining_rows = [
         dict(row)
         for row in con.execute(
-            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
+            f"SELECT shelf, {source_expr}, title, author, "
+            f"{add_authors_expr}, isbn, {ol_expr} "
             "FROM goodreads_shelf_items"
         ).fetchall()
-    )
-    removed_rows = [
-        row for row in previous_rows if not remaining_lookup.matches(row)
     ]
-    if not removed_rows:
-        return
+    remaining_all_lookup = AsymmetricIdentityLookup.from_rows(remaining_rows)
+    remaining_to_read_rows = [
+        row for row in remaining_rows if row.get("shelf") == "to-read"
+    ]
+    remaining_any_to_read_lookup = AsymmetricIdentityLookup.from_rows(
+        remaining_to_read_rows
+    )
+    all_rows_by_provider: dict[str, list[dict]] = {}
+    for rrow in remaining_rows:
+        rprov = shelf_provider_for_source(
+            rrow.get("shelf_provider") or rrow.get("source")
+        )
+        if rprov is not None:
+            all_rows_by_provider.setdefault(rprov, []).append(rrow)
+    remaining_provider_all_lookups = {
+        rprov: AsymmetricIdentityLookup.from_rows(prows)
+        for rprov, prows in all_rows_by_provider.items()
+    }
+    to_read_rows_by_provider: dict[str, list[dict]] = {}
+    for rrow in remaining_to_read_rows:
+        rprov = shelf_provider_for_source(
+            rrow.get("shelf_provider") or rrow.get("source")
+        )
+        if rprov is not None:
+            to_read_rows_by_provider.setdefault(rprov, []).append(rrow)
+    remaining_provider_to_read_lookups = {
+        rprov: AsymmetricIdentityLookup.from_rows(prows)
+        for rprov, prows in to_read_rows_by_provider.items()
+    }
+
+    stale_rows: list[dict] = []
+    for row in previous_rows:
+        if not isinstance(row, dict):
+            row = dict(row)
+        prev_shelf = str(row.get("shelf") or "").strip().lower()
+        prov = shelf_provider_for_source(
+            row.get("shelf_provider") or row.get("source")
+        )
+        if prov is not None:
+            prov_to_read_lookup = remaining_provider_to_read_lookups.get(prov)
+            if prov_to_read_lookup and prov_to_read_lookup.matches(row):
+                continue
+            if prev_shelf and prev_shelf != "to-read":
+                prov_all_lookup = remaining_provider_all_lookups.get(prov)
+                if prov_all_lookup and prov_all_lookup.matches(row):
+                    continue
+            candidate_row = dict(row)
+            if remaining_any_to_read_lookup and remaining_any_to_read_lookup.matches(row):
+                candidate_row["shelf_provider"] = prov
+            else:
+                candidate_row.pop("source", None)
+                candidate_row.pop("shelf_provider", None)
+            stale_rows.append(candidate_row)
+        else:
+            if remaining_any_to_read_lookup and remaining_any_to_read_lookup.matches(row):
+                continue
+            if (
+                prev_shelf
+                and prev_shelf != "to-read"
+                and remaining_all_lookup
+                and remaining_all_lookup.matches(row)
+            ):
+                continue
+            stale_rows.append(dict(row))
+
+    if not stale_rows:
+        return None
     raw_reads = [
         dict(row)
         for row in con.execute(
             "SELECT id, title, author, additional_authors, isbn, openlibrary_work_id FROM reads"
         ).fetchall()
     ]
-    read_metadata_rows = [
-        dict(row)
-        for row in con.execute(
-            "SELECT read_id, verified_work_id, identity_provider, "
-            "identity_provider_id, identity_hash "
-            "FROM read_metadata WHERE verified_work_id != ''"
-        ).fetchall()
-    ]
+    has_read_meta = (
+        con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='read_metadata'"
+        ).fetchone()
+        is not None
+    )
+    read_metadata_rows = (
+        [
+            dict(row)
+            for row in con.execute(
+                "SELECT read_id, verified_work_id, identity_provider, "
+                "identity_provider_id, identity_hash "
+                "FROM read_metadata WHERE verified_work_id != ''"
+            ).fetchall()
+        ]
+        if has_read_meta
+        else []
+    )
     read_lookup = AsymmetricIdentityLookup.from_rows(
         read_identity_rows_with_current_verified_work_ids(raw_reads, read_metadata_rows)
     )
@@ -3495,12 +3596,13 @@ def purge_deleted_shelf_evidence(con, previous_rows: list[dict]) -> None:
     # attribution and score provenance stay intact (erased via `read_ids`
     # if the read row itself is later purged).
     deleted_shelf_rows = [
-        row for row in removed_rows if not read_lookup.matches(row)
+        row for row in stale_rows if not read_lookup.matches(row)
     ]
     if deleted_shelf_rows:
         from .decision_evidence import purge_recommendation_evidence
 
-        purge_recommendation_evidence(con, shelf_items=deleted_shelf_rows)
+        return purge_recommendation_evidence(con, shelf_items=deleted_shelf_rows)
+    return None
 
 
 def _apply_goodreads_shelves(
@@ -3522,7 +3624,7 @@ def _apply_goodreads_shelves(
         previous_rows = [
             dict(row)
             for row in con.execute(
-                "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
+                "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
                 f"FROM goodreads_shelf_items WHERE source='goodreads_rss' AND shelf IN ({shelf_marks})",
                 updated_shelves,
             ).fetchall()
