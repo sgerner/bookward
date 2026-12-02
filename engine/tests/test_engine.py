@@ -2640,7 +2640,7 @@ def test_overview_payload_reuses_one_database_connection(database, monkeypatch):
     assert len(overview["recommendations"]) == 4
     assert "api_tokens" in overview["settings"]
     assert len(connections) == 1
-    assert sum(query.strip() == "SELECT * FROM reads" for query in statements) == 1
+    assert sum(query.strip() == "SELECT * FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC" for query in statements) == 1
     assert sum("WHERE c.status IN ('saved','imported')" in query for query in statements) == 1
     assert len(unsealed_values) == row(
         "SELECT COUNT(*) count FROM settings WHERE secret=1"
