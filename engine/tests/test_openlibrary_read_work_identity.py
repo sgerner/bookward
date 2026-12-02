@@ -49,6 +49,23 @@ def test_recommendation_read_index_tracks_live_identity_inputs(database):
         assert not changed.matches({"openlibrary_work_id": "/works/OL123W"})
 
 
+def test_rerank_uses_projected_history_in_legacy_prompt_order(database):
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.executemany(
+            "INSERT INTO reads(title, author, source, read_at) VALUES (?, 'Author', 'test', ?)",
+            [("Older", "2020-01-02"), ("Newest", "2022-01-02")],
+        )
+        _, projected = main_module._load_recommendation_read_context(con)
+        queries = []
+        con.set_trace_callback(queries.append)
+        prompt_reads, _ = main_module._load_llm_rerank_inputs(con, [], projected_reads=projected)
+        assert queries == []
+        assert [item["title"] for item in prompt_reads] == ["Newest", "Older"]
+        prompt_reads[0]["title"] = "Modified"
+        assert projected[0]["title"] == "Newest"
+
+
 def pin_openlibrary_dns(monkeypatch):
     monkeypatch.setattr(
         socket,
