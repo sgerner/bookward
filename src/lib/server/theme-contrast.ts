@@ -390,7 +390,6 @@ export type CalibratedThemeResult = {
 const CORE_TEXT_TARGET_RATIO = 4.9;
 const EXTENDED_MIX_TEXT_TARGET_RATIO = 4.65;
 const FILLED_TARGET_RATIO = 4.7;
-const LOGIN_SUBMIT_TARGET_RATIO = 4.8;
 const TONAL_TARGET_RATIO = 5.0;
 const TONAL_MIX_TARGET_RATIO = 4.65;
 const SWITCH_TARGET_RATIO = 3.1;
@@ -508,146 +507,6 @@ function calibrateFilledPairForMode(
 	return { c500: adjusted500, contrast500: darkEndpoint };
 }
 
-type LoginSubmitTokens = {
-	fg: OklchColor;
-	stops: [OklchColor, OklchColor, OklchColor];
-	hoverStops: [OklchColor, OklchColor, OklchColor];
-};
-
-function minGradientStopAndMidpointContrast(
-	fg: OklchColor,
-	stops: readonly [OklchColor, OklchColor, OklchColor],
-): number {
-	let min = Number.POSITIVE_INFINITY;
-	const segments: Array<[OklchColor, OklchColor]> = [
-		[stops[0], stops[1]],
-		[stops[1], stops[2]],
-	];
-	for (const [a, b] of segments) {
-		for (let step = 0; step <= 10; step += 1) {
-			const t = step / 10;
-			const srgbSample = parseCssColor(formatOklch(mixSrgbAlpha(a, b, t)));
-			const oklabSample = parseCssColor(formatOklch(mixOklab(a, b, t)));
-			min = Math.min(min, contrastRatio(fg, srgbSample), contrastRatio(fg, oklabSample));
-		}
-	}
-	return min;
-}
-
-function enforceGradientMidpointContrast(
-	fg: OklchColor,
-	initialStops: [OklchColor, OklchColor, OklchColor],
-	minRatio: number,
-	direction: 'darker' | 'lighter',
-): [OklchColor, OklchColor, OklchColor] {
-	let stops: [OklchColor, OklchColor, OklchColor] = [
-		calibrateLightnessForContrast(initialStops[0], [fg], minRatio, direction),
-		calibrateLightnessForContrast(initialStops[1], [fg], minRatio, direction),
-		calibrateLightnessForContrast(initialStops[2], [fg], minRatio, direction),
-	];
-	for (let iter = 0; iter < 28; iter += 1) {
-		if (minGradientStopAndMidpointContrast(fg, stops) >= minRatio) break;
-		const delta = direction === 'darker' ? -0.01 : 0.01;
-		stops = [
-			parseCssColor(formatOklch({ ...stops[0], L: Math.min(0.995, Math.max(0.02, stops[0].L + delta)) })),
-			parseCssColor(formatOklch({ ...stops[1], L: Math.min(0.995, Math.max(0.02, stops[1].L + delta)) })),
-			parseCssColor(formatOklch({ ...stops[2], L: Math.min(0.995, Math.max(0.02, stops[2].L + delta)) })),
-		];
-	}
-	return stops;
-}
-
-function calibrateLoginSubmitForMode(
-	origStops: readonly [OklchColor, OklchColor, OklchColor],
-	primary50: OklchColor,
-	primary950: OklchColor,
-	preferDarkFg: boolean,
-): LoginSubmitTokens {
-	const baseStops: [OklchColor, OklchColor, OklchColor] = [
-		parseCssColor(formatOklch(origStops[0])),
-		parseCssColor(formatOklch(origStops[1])),
-		parseCssColor(formatOklch(origStops[2])),
-	];
-
-	const lightFg = parseCssColor(
-		formatOklch({
-			L: Math.max(0.985, primary50.L),
-			C: Math.min(baseStops[0].C, 0.012),
-			H: baseStops[0].H,
-			hueNone: baseStops[0].hueNone,
-		}),
-	);
-	const darkFg = parseCssColor(
-		formatOklch({
-			L: Math.min(0.115, primary950.L),
-			C: Math.min(baseStops[0].C, 0.025),
-			H: baseStops[0].H,
-			hueNone: baseStops[0].hueNone,
-		}),
-	);
-
-	const lightFgRest = enforceGradientMidpointContrast(
-		lightFg,
-		baseStops,
-		LOGIN_SUBMIT_TARGET_RATIO,
-		'darker',
-	);
-	const lightFgHoverSeed: [OklchColor, OklchColor, OklchColor] = [
-		{ ...lightFgRest[0], L: Math.max(0.06, lightFgRest[0].L - 0.04) },
-		{ ...lightFgRest[1], L: Math.max(0.06, lightFgRest[1].L - 0.04) },
-		{ ...lightFgRest[2], L: Math.max(0.06, lightFgRest[2].L - 0.04) },
-	];
-	const lightFgHover = enforceGradientMidpointContrast(
-		lightFg,
-		lightFgHoverSeed,
-		LOGIN_SUBMIT_TARGET_RATIO,
-		'darker',
-	);
-
-	const darkFgRest = enforceGradientMidpointContrast(
-		darkFg,
-		baseStops,
-		LOGIN_SUBMIT_TARGET_RATIO,
-		'lighter',
-	);
-	const darkFgHoverSeed: [OklchColor, OklchColor, OklchColor] = [
-		{
-			...darkFgRest[0],
-			L: darkFgRest[0].L > 0.92 ? darkFgRest[0].L - 0.045 : Math.min(0.985, darkFgRest[0].L + 0.04),
-		},
-		{
-			...darkFgRest[1],
-			L: darkFgRest[1].L > 0.92 ? darkFgRest[1].L - 0.045 : Math.min(0.985, darkFgRest[1].L + 0.04),
-		},
-		{
-			...darkFgRest[2],
-			L: darkFgRest[2].L > 0.92 ? darkFgRest[2].L - 0.045 : Math.min(0.985, darkFgRest[2].L + 0.04),
-		},
-	];
-	const darkFgHover = enforceGradientMidpointContrast(
-		darkFg,
-		darkFgHoverSeed,
-		LOGIN_SUBMIT_TARGET_RATIO,
-		'lighter',
-	);
-
-	const lightShift =
-		Math.abs(lightFgRest[0].L - baseStops[0].L) +
-		Math.abs(lightFgRest[1].L - baseStops[1].L) +
-		Math.abs(lightFgRest[2].L - baseStops[2].L) -
-		(preferDarkFg ? 0 : 0.02);
-	const darkShift =
-		Math.abs(darkFgRest[0].L - baseStops[0].L) +
-		Math.abs(darkFgRest[1].L - baseStops[1].L) +
-		Math.abs(darkFgRest[2].L - baseStops[2].L) -
-		(preferDarkFg ? 0.02 : 0);
-
-	if (darkShift <= lightShift) {
-		return { fg: darkFg, stops: darkFgRest, hoverStops: darkFgHover };
-	}
-	return { fg: lightFg, stops: lightFgRest, hoverStops: lightFgHover };
-}
-
 function buildTranslucentBackgroundEnvelope(
 	surfaceBase: OklchColor,
 	rootBase: OklchColor,
@@ -682,24 +541,13 @@ function buildTranslucentBackgroundEnvelope(
 		// Stacked book card + mobile cover overlay (`from-primary-500/8` + `to-secondary-500/15`, etc.)
 		mixSrgbAlpha(mixSrgbAlpha(surfaceBase, primary500, 0.08), secondary500, 0.15),
 		mixSrgbAlpha(mixSrgbAlpha(surfaceBase, secondary500, 0.08), primary500, 0.15),
-		// Login and SPA shell ambient glows (`<= 30%` primary-500, `<= 26%` secondary-500, `<= 23%` tertiary-500)
+		// Login page ambient radial glows (`30%` primary-500, `26%` secondary-500, `23%` tertiary-500)
 		mixOklab(surfaceBase, primary500, 0.3),
 		mixSrgbAlpha(surfaceBase, primary500, 0.3),
-		mixOklab(rootBase, primary500, 0.3),
-		mixSrgbAlpha(rootBase, primary500, 0.3),
 		mixOklab(surfaceBase, secondary500, 0.26),
 		mixSrgbAlpha(surfaceBase, secondary500, 0.26),
-		mixOklab(rootBase, secondary500, 0.26),
-		mixSrgbAlpha(rootBase, secondary500, 0.26),
 		mixOklab(surfaceBase, tertiary500, 0.23),
 		mixSrgbAlpha(surfaceBase, tertiary500, 0.23),
-		mixOklab(rootBase, tertiary500, 0.23),
-		mixSrgbAlpha(rootBase, tertiary500, 0.23),
-		// Stacked SPA shell `before:` radial + `after:` linear ambient glow overlap (`<= 28%` combined)
-		mixSrgbAlpha(mixSrgbAlpha(rootBase, tertiary500, 0.19), secondary500, 0.08),
-		mixSrgbAlpha(mixSrgbAlpha(surfaceBase, tertiary500, 0.19), secondary500, 0.08),
-		mixSrgbAlpha(mixSrgbAlpha(rootBase, primary500, 0.22), primary500, 0.09),
-		mixSrgbAlpha(mixSrgbAlpha(surfaceBase, primary500, 0.22), primary500, 0.09),
 	];
 
 	return { core, extended };
@@ -1091,10 +939,53 @@ export function calibrateThemeTokens(
 	light['--color-surface-900-100'] = formatOklch(calibratedSurface['900']);
 	dark['--color-surface-900-100'] = formatOklch(calibratedSurface['100']);
 
-	// 5. Finalize all 7 roles: full monotonic scales (50..400, 600..950), tonal (50/950 + card/code overlays),
-	// paired text utilities (600-400, 700-300, 800-200, 900-100), and filled (500/contrast-500).
+	// 5. Finalize all 7 roles: tonal (50/950 + card/code overlays), full monotonic role scales
+	// (100..400, 600..900), paired text utilities (600-400, 700-300, 800-200, 900-100), and filled (500/contrast-500).
 	for (const role of THEME_COLOR_ROLES) {
 		let { c50, c950 } = roleTonalEndpoints[role];
+
+		const buildLightTonalMixes = (bg50: OklchColor) => [
+			bg50,
+			mixSrgbAlpha(bg50, roleFilled.primary.light.c500, 0.15),
+			mixSrgbAlpha(bg50, roleFilled.secondary.light.c500, 0.15),
+			mixSrgbAlpha(bg50, surface950, 0.1),
+		];
+		const buildDarkTonalMixes = (bg950: OklchColor) => [
+			bg950,
+			mixSrgbAlpha(bg950, roleFilled.primary.dark.c500, 0.15),
+			mixSrgbAlpha(bg950, roleFilled.secondary.dark.c500, 0.15),
+			mixSrgbAlpha(bg950, surface50, 0.1),
+		];
+
+		if (role !== 'surface') {
+			c950 = calibrateAgainstCoreAndExtended(
+				c950,
+				[c50],
+				buildLightTonalMixes(c50),
+				TONAL_TARGET_RATIO,
+				TONAL_MIX_TARGET_RATIO,
+				'darker',
+			);
+
+			c50 = calibrateAgainstCoreAndExtended(
+				c50,
+				[c950],
+				buildDarkTonalMixes(c950),
+				TONAL_TARGET_RATIO,
+				TONAL_MIX_TARGET_RATIO,
+				'lighter',
+			);
+
+			// Re-verify light tonal fg if c50 shifted slightly lighter.
+			c950 = calibrateAgainstCoreAndExtended(
+				c950,
+				[c50],
+				buildLightTonalMixes(c50),
+				TONAL_TARGET_RATIO,
+				TONAL_MIX_TARGET_RATIO,
+				'darker',
+			);
+		}
 
 		const c600 =
 			role === 'surface'
@@ -1107,7 +998,7 @@ export function calibrateThemeTokens(
 						EXTENDED_MIX_TEXT_TARGET_RATIO,
 						'darker',
 					);
-		const step700 = Math.min(0.025, Math.max(0.004, (c600.L - 0.04) / 4));
+		const step700 = Math.min(0.025, Math.max(0.004, (c600.L - c950.L) / 4));
 		const raw700 = colorOf(`--color-${role}-700`);
 		const c700 =
 			role === 'surface'
@@ -1123,7 +1014,10 @@ export function calibrateThemeTokens(
 						EXTENDED_MIX_TEXT_TARGET_RATIO,
 						'darker',
 					);
-		const step800 = Math.min(0.03, Math.max(0.004, (c700.L - 0.03) / 3));
+		const step800 = Math.min(
+			0.03,
+			Math.max(0.004, (c700.L - Math.min(c950.L, c700.L - 0.012)) / 3),
+		);
 		const raw800 = colorOf(`--color-${role}-800`);
 		const c800 =
 			role === 'surface'
@@ -1139,7 +1033,10 @@ export function calibrateThemeTokens(
 						EXTENDED_MIX_TEXT_TARGET_RATIO,
 						'darker',
 					);
-		const step900 = Math.min(0.03, Math.max(0.004, (c800.L - 0.02) / 2));
+		const step900 = Math.min(
+			0.03,
+			Math.max(0.004, (c800.L - Math.min(c950.L, c800.L - 0.008)) / 2),
+		);
 		const raw900 = colorOf(`--color-${role}-900`);
 		const c900 =
 			role === 'surface'
@@ -1167,7 +1064,7 @@ export function calibrateThemeTokens(
 						EXTENDED_MIX_TEXT_TARGET_RATIO,
 						'lighter',
 					);
-		const step300 = Math.min(0.03, Math.max(0.002, (0.996 - c400.L) / 4));
+		const step300 = Math.min(0.03, Math.max(0.002, (c50.L - c400.L) / 4));
 		const raw300 = colorOf(`--color-${role}-300`);
 		const c300 =
 			role === 'surface'
@@ -1183,7 +1080,10 @@ export function calibrateThemeTokens(
 						EXTENDED_MIX_TEXT_TARGET_RATIO,
 						'lighter',
 					);
-		const step200 = Math.min(0.04, Math.max(0.002, (0.996 - c300.L) / 3));
+		const step200 = Math.min(
+			0.04,
+			Math.max(0.002, (Math.max(c50.L, c300.L + 0.009) - c300.L) / 3),
+		);
 		const raw200 = colorOf(`--color-${role}-200`);
 		const c200 =
 			role === 'surface'
@@ -1199,7 +1099,10 @@ export function calibrateThemeTokens(
 						EXTENDED_MIX_TEXT_TARGET_RATIO,
 						'lighter',
 					);
-		const step100 = Math.min(0.04, Math.max(0.002, (0.997 - c200.L) / 2));
+		const step100 = Math.min(
+			0.04,
+			Math.max(0.002, (Math.max(c50.L, c200.L + 0.006) - c200.L) / 2),
+		);
 		const raw100 = colorOf(`--color-${role}-100`);
 		const c100 =
 			role === 'surface'
@@ -1217,66 +1120,34 @@ export function calibrateThemeTokens(
 					);
 
 		if (role !== 'surface') {
-			const step950 = Math.min(0.02, Math.max(0.004, (c900.L - 0.01) * 0.5));
-			c950 = parseCssColor(
-				formatOklch({
-					...c950,
-					L: Math.min(c950.L, c900.L - step950),
-				}),
-			);
-			const step50 = Math.min(0.02, Math.max(0.001, (0.999 - c100.L) * 0.6));
-			c50 = parseCssColor(
-				formatOklch({
-					...c50,
-					L: Math.min(0.999, Math.max(c50.L, c100.L + step50)),
-				}),
-			);
-
-			const buildLightTonalMixes = (bg50: OklchColor) => [
-				bg50,
-				mixSrgbAlpha(bg50, roleFilled.primary.light.c500, 0.08),
-				mixSrgbAlpha(bg50, roleFilled.secondary.light.c500, 0.08),
-				mixSrgbAlpha(bg50, roleFilled.primary.light.c500, 0.15),
-				mixSrgbAlpha(bg50, roleFilled.secondary.light.c500, 0.15),
-				mixSrgbAlpha(bg50, surface950, 0.1),
-				...finalLightEnvelope.extended,
-			];
-			c950 = calibrateAgainstCoreAndExtended(
-				c950,
-				[c50],
-				buildLightTonalMixes(c50),
-				TONAL_TARGET_RATIO,
-				TONAL_MIX_TARGET_RATIO,
-				'darker',
-			);
-
-			const darkTonalMixes = [
-				c950,
-				mixSrgbAlpha(c950, roleFilled.primary.dark.c500, 0.08),
-				mixSrgbAlpha(c950, roleFilled.secondary.dark.c500, 0.08),
-				mixSrgbAlpha(c950, roleFilled.primary.dark.c500, 0.15),
-				mixSrgbAlpha(c950, roleFilled.secondary.dark.c500, 0.15),
-				mixSrgbAlpha(c950, surface50, 0.1),
-				...finalDarkEnvelope.extended,
-			];
-			c50 = calibrateAgainstCoreAndExtended(
-				c50,
-				[c950],
-				darkTonalMixes,
-				TONAL_TARGET_RATIO,
-				TONAL_MIX_TARGET_RATIO,
-				'lighter',
-			);
-
-			// Re-verify light tonal fg if c50 shifted slightly lighter.
-			c950 = calibrateAgainstCoreAndExtended(
-				c950,
-				[c50],
-				buildLightTonalMixes(c50),
-				TONAL_TARGET_RATIO,
-				TONAL_MIX_TARGET_RATIO,
-				'darker',
-			);
+			if (c950.L >= c900.L - 0.002) {
+				c950 = calibrateAgainstCoreAndExtended(
+					{ ...c950, L: Math.max(0.02, c900.L - 0.01) },
+					[c50],
+					buildLightTonalMixes(c50),
+					TONAL_TARGET_RATIO,
+					TONAL_MIX_TARGET_RATIO,
+					'darker',
+				);
+			}
+			if (c50.L <= c100.L + 0.001) {
+				c50 = calibrateAgainstCoreAndExtended(
+					{ ...c50, L: Math.min(0.999, c100.L + 0.004) },
+					[c950],
+					buildDarkTonalMixes(c950),
+					TONAL_TARGET_RATIO,
+					TONAL_MIX_TARGET_RATIO,
+					'lighter',
+				);
+				c950 = calibrateAgainstCoreAndExtended(
+					c950,
+					[c50],
+					buildLightTonalMixes(c50),
+					TONAL_TARGET_RATIO,
+					TONAL_MIX_TARGET_RATIO,
+					'darker',
+				);
+			}
 
 			light[`--color-${role}-50`] = formatOklch(c50);
 			light[`--color-${role}-100`] = formatOklch(c100);
@@ -1319,53 +1190,6 @@ export function calibrateThemeTokens(
 		}
 		if (darkContrastStr !== light[`--color-${role}-contrast-500`]) {
 			dark[`--color-${role}-contrast-500`] = darkContrastStr;
-		}
-	}
-
-	// 5b. Calibrate same-polarity three-stop `.login-submit` rest and hover gradients per mode.
-	const lightPreferDarkLoginFg =
-		relativeLuminanceContinuous(roleFilled.primary.light.contrast500) <
-		relativeLuminanceContinuous(roleFilled.primary.light.c500);
-	const darkPreferDarkLoginFg =
-		relativeLuminanceContinuous(roleFilled.primary.dark.contrast500) <
-		relativeLuminanceContinuous(roleFilled.primary.dark.c500);
-
-	const loginLight = calibrateLoginSubmitForMode(
-		[
-			roleFilled.primary.light.c500,
-			roleFilled.secondary.light.c500,
-			roleFilled.tertiary.light.c500,
-		],
-		roleTonalEndpoints.primary.c50,
-		roleTonalEndpoints.primary.c950,
-		lightPreferDarkLoginFg,
-	);
-	const loginDark = calibrateLoginSubmitForMode(
-		[
-			roleFilled.primary.dark.c500,
-			roleFilled.secondary.dark.c500,
-			roleFilled.tertiary.dark.c500,
-		],
-		roleTonalEndpoints.primary.c50,
-		roleTonalEndpoints.primary.c950,
-		darkPreferDarkLoginFg,
-	);
-
-	const loginTokenPairs: Array<[string, OklchColor, OklchColor]> = [
-		['--login-submit-fg', loginLight.fg, loginDark.fg],
-		['--login-submit-stop-1', loginLight.stops[0], loginDark.stops[0]],
-		['--login-submit-stop-2', loginLight.stops[1], loginDark.stops[1]],
-		['--login-submit-stop-3', loginLight.stops[2], loginDark.stops[2]],
-		['--login-submit-hover-stop-1', loginLight.hoverStops[0], loginDark.hoverStops[0]],
-		['--login-submit-hover-stop-2', loginLight.hoverStops[1], loginDark.hoverStops[1]],
-		['--login-submit-hover-stop-3', loginLight.hoverStops[2], loginDark.hoverStops[2]],
-	];
-	for (const [tokenName, lightVal, darkVal] of loginTokenPairs) {
-		const lightStr = formatOklch(lightVal);
-		const darkStr = formatOklch(darkVal);
-		light[tokenName] = lightStr;
-		if (darkStr !== lightStr) {
-			dark[tokenName] = darkStr;
 		}
 	}
 
@@ -1525,39 +1349,7 @@ export function calibrateThemeStylesheet(theme: string, stylesheet: string): str
 	return `${elevated}\n\n${overrides}\n`;
 }
 
-const TONAL_CONTAINERS_SELECTOR = `:is(
-	.preset-tonal-primary,
-	.preset-tonal-secondary,
-	.preset-tonal-tertiary,
-	.preset-tonal-success,
-	.preset-tonal-warning,
-	.preset-tonal-error
-)`;
-const TONAL_RESET_NOT_SELECTOR =
-	':not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea)';
-const TONAL_MAPPED_SHADES = [
-	'950-50',
-	'900-100',
-	'800-200',
-	'700-300',
-	'600-400',
-	'700',
-	'600',
-	'500',
-	'400',
-	'300',
-] as const;
-const TONAL_MAPPED_HOVER_SHADES = [
-	'950-50',
-	'900-100',
-	'800-200',
-	'700-300',
-	'600-400',
-] as const;
-
-function buildSharedTonalDescendantCss(): string {
-	const blocks: string[] = [
-		`/* Shared tonal foreground inheritance to prevent WCAG 2.2 Failure F24. */
+export const SHARED_TONAL_DESCENDANT_CSS = `/* Shared tonal foreground inheritance to prevent WCAG 2.2 Failure F24. */
 .preset-tonal-primary {
 	--bookward-tonal-fg: var(--color-primary-950-50);
 }
@@ -1589,36 +1381,123 @@ function buildSharedTonalDescendantCss(): string {
 	--bookward-tonal-fg: initial;
 }
 
-${TONAL_CONTAINERS_SELECTOR} :where(code) {
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) :where(code) {
 	color: var(--bookward-tonal-fg, var(--color-surface-950-50));
 	background-color: transparent;
 }
 
-${TONAL_CONTAINERS_SELECTOR} :is(.h1, .h2, .h3, .h4, .h5, .h6) {
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) :is(.h1, .h2, .h3, .h4, .h5, .h6) {
 	color: var(--bookward-tonal-fg, inherit);
-}`,
-	];
-
-	for (const role of THEME_COLOR_ROLES) {
-		for (const shade of TONAL_MAPPED_SHADES) {
-			blocks.push(
-				`${TONAL_CONTAINERS_SELECTOR}:is(.text-${role}-${shade}),\n${TONAL_CONTAINERS_SELECTOR} .text-${role}-${shade}${TONAL_RESET_NOT_SELECTOR} {\n\tcolor: var(--bookward-tonal-fg, var(--color-${role}-${shade}));\n}`,
-			);
-		}
-	}
-
-	for (const role of THEME_COLOR_ROLES) {
-		for (const shade of TONAL_MAPPED_HOVER_SHADES) {
-			blocks.push(
-				`${TONAL_CONTAINERS_SELECTOR}:is(.hover\\:text-${role}-${shade}:hover),\n${TONAL_CONTAINERS_SELECTOR} .hover\\:text-${role}-${shade}:hover${TONAL_RESET_NOT_SELECTOR} {\n\tcolor: var(--bookward-tonal-fg, var(--color-${role}-${shade}));\n}`,
-			);
-		}
-	}
-
-	return blocks.join('\n\n');
 }
 
-export const SHARED_TONAL_DESCENDANT_CSS = buildSharedTonalDescendantCss();
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-surface-950-50),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-surface-950-50:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-surface-950-50));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-surface-900-100),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-surface-900-100:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-surface-900-100));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-surface-800-200),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-surface-800-200:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-surface-800-200));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-surface-700-300),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-surface-700-300:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-surface-700-300));
+}
+
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+):is(.text-surface-600-400),
+:is(
+	.preset-tonal-primary,
+	.preset-tonal-secondary,
+	.preset-tonal-tertiary,
+	.preset-tonal-success,
+	.preset-tonal-warning,
+	.preset-tonal-error
+) .text-surface-600-400:not(.preset-tonal-surface, .preset-tonal, .preset-filled, [class*="preset-filled-"], .input, .select, .textarea) {
+	color: var(--bookward-tonal-fg, var(--color-surface-600-400));
+}`;
 
 /**
  * Build the critical `theme-calibration.css` stylesheet containing calibrated `:root`

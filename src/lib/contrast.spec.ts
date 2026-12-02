@@ -152,47 +152,6 @@ function contrastRatio(c1: Oklab, c2: Oklab): number {
 	return (Math.max(lum1, lum2) + 0.05) / (Math.min(lum1, lum2) + 0.05);
 }
 
-function oklabToClampedSrgb({ L, a, b }: Oklab): [number, number, number] {
-	const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
-	const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
-	const s_ = L - 0.0894841775 * a - 1.291485548 * b;
-	const l = l_ * l_ * l_;
-	const m = m_ * m_ * m_;
-	const s = s_ * s_ * s_;
-	const r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
-	const g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
-	const bl = -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s;
-	const toSrgb = (c: number) => {
-		const clamped = Math.max(0, Math.min(1, c));
-		return clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * Math.pow(clamped, 1 / 2.4) - 0.055;
-	};
-	return [toSrgb(r), toSrgb(g), toSrgb(bl)];
-}
-
-function mixSrgbAlphaOklab(base: Oklab, overlay: Oklab, alpha: number): Oklab {
-	const [br, bg, bb] = oklabToClampedSrgb(base);
-	const [or, og, ob] = oklabToClampedSrgb(overlay);
-	const w = Math.max(0, Math.min(1, alpha));
-	const toHex = (c: number) =>
-		Math.round(Math.max(0, Math.min(1, c)) * 255)
-			.toString(16)
-			.padStart(2, '0');
-	const r = br * (1 - w) + or * w;
-	const g = bg * (1 - w) + og * w;
-	const b = bb * (1 - w) + ob * w;
-	return parseHexToOklab(`#${toHex(r)}${toHex(g)}${toHex(b)}`);
-}
-
-function mixOklabWeight(first: Oklab, second: Oklab, secondWeight: number): Oklab {
-	const w2 = Math.max(0, Math.min(1, secondWeight));
-	const w1 = 1 - w2;
-	return {
-		L: first.L * w1 + second.L * w2,
-		a: first.a * w1 + second.a * w2,
-		b: first.b * w1 + second.b * w2,
-	};
-}
-
 function parseCssVars(css: string): Record<string, string> {
 	const vars: Record<string, string> = {};
 	for (const match of css.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
@@ -318,6 +277,7 @@ describe('WCAG 2.2 non-text and focus contrast across all 48 theme-mode pairs', 
 		expect(layoutCss).toContain('.input-ghost');
 		expect(layoutCss).toContain('.input:has(.input-ghost:focus)');
 		expect(layoutCss).toContain('.focus-ring:not(:disabled):focus-visible');
+		expect(layoutCss).toContain('.focus-ring.preset-filled-primary-500:not(:disabled):focus-visible');
 		expect(layoutCss).toContain('.focus-ring-inset:not(:disabled):focus-visible');
 		expect(layoutCss).toContain('forced-color-adjust: none');
 		expect(layoutCss).toContain('inset 0 0 0 2px Highlight');
@@ -445,104 +405,115 @@ describe('WCAG 2.2 non-text and focus contrast across all 48 theme-mode pairs', 
 		},
 	);
 
-	it('enforces calibrated paired role utilities, capped shell glow weights, underlined tonal toggles, and calibrated login-submit stops in templates', () => {
-		const mainPage = readFileSync(join(process.cwd(), 'src/routes/+page.svelte'), 'utf8');
-		const loginPage = readFileSync(join(process.cwd(), 'src/routes/login/+page.svelte'), 'utf8');
-
-		// No uncalibrated -500-300 text or hover utilities remain in +page.svelte:
-		expect(mainPage).not.toMatch(/text-(?:primary|secondary|tertiary|success|warning|error|surface)-500-300/);
-		expect(mainPage).toContain('hover:text-secondary-800-200');
-		expect(mainPage).toContain('hover:text-tertiary-800-200');
-
-		// Sticky shell `before:` and `after:` ambient glows stay within <= 30% calibrated envelope:
-		const stickyShellMatch = mainPage.match(/data-sticky-shell[\s\S]{0,1400}?<header/);
-		expect(stickyShellMatch?.[0]).toBeTruthy();
-		const shellChunk = stickyShellMatch![0];
-		const shellWeights = [
-			...shellChunk.matchAll(/--color-(?:primary|secondary|tertiary)-500\)[_\s]+([0-9.]+)%/g),
-		].map((m) => Number.parseFloat(m[1]));
-		expect(shellWeights.length).toBeGreaterThanOrEqual(5);
-		for (const weight of shellWeights) {
-			expect(weight).toBeLessThanOrEqual(30);
-		}
-
-		// Interactive toggles inside tonal cards preserve visible underlines without sole reliance on color:
-		expect(mainPage).toContain('decoration-current/60');
-		expect(mainPage).toMatch(/underline decoration-current\/60 underline-offset-4[\s\S]{0,500}?Read full summary/);
-		expect(mainPage).toMatch(/underline decoration-current\/60 underline-offset-4[^>]*>\s*Reading details/);
-		expect(mainPage).toMatch(/underline decoration-current\/60 underline-offset-4[^>]*>\{rationaleLabel\}/);
-
-		// `.login-submit` uses calibrated rest/hover tokens instead of uncalibrated `brightness(...)` filter:
-		expect(loginPage).toContain('--login-submit-fg');
-		expect(loginPage).toContain('--login-submit-stop-1');
-		expect(loginPage).toContain('--login-submit-hover-stop-1');
-		expect(loginPage).toContain('filter: none');
-		expect(loginPage).not.toContain('brightness(');
-		expect(layoutCss).toContain('prefers-reduced-motion: reduce');
-		expect(loginPage).toContain('forced-colors: active');
-	});
-
 	it.each(themeModePairs)(
-		'achieves >= 4.5:1 normal-text contrast for warning/hover paired tokens, tonal 8% card overlays, shell glows, and .login-submit midpoints in $theme ($mode)',
+		'achieves >= 3:1 shared selector borders and active indicators plus >= 4.5:1 active and inactive selector labels across surfaces and tonal cards in $theme ($mode)',
 		async ({ theme, mode }) => {
 			const vars = await loadThemeVars(theme, mode);
 			const surfaceBg = resolveColorExpr('var(--color-surface-50-950)', vars, mode);
+			const oppositeSurfaceBg = resolveColorExpr('var(--color-surface-950-50)', vars, mode);
 			const rootBg = resolveColorExpr(
 				mode === 'light' ? 'var(--color-root-bg-light)' : 'var(--color-root-bg-dark)',
 				vars,
 				mode,
 			);
 			const primary500 = resolveColorExpr('var(--color-primary-500)', vars, mode);
+			const primaryContrast500 = resolveColorExpr('var(--color-primary-contrast-500)', vars, mode);
 			const secondary500 = resolveColorExpr('var(--color-secondary-500)', vars, mode);
-			const tertiary500 = resolveColorExpr('var(--color-tertiary-500)', vars, mode);
+			const secondaryContrast500 = resolveColorExpr(
+				'var(--color-secondary-contrast-500)',
+				vars,
+				mode,
+			);
+			const primaryTonalBg = resolveColorExpr('var(--color-primary-50-950)', vars, mode);
+			const primaryTonalFg = resolveColorExpr('var(--color-primary-950-50)', vars, mode);
+			const secondaryTonalBg = resolveColorExpr('var(--color-secondary-50-950)', vars, mode);
+			const secondaryTonalFg = resolveColorExpr('var(--color-secondary-950-50)', vars, mode);
+			const surfaceTonalFg = resolveColorExpr('var(--color-surface-950-50)', vars, mode);
+			const surfaceMutedFg = resolveColorExpr('var(--color-surface-700-300)', vars, mode);
+			const focusOuter = resolveColorExpr('var(--focus-ring-outer)', vars, mode);
+			const restingBorder = resolveColorExpr('var(--control-border)', vars, mode);
+			const activeBorder = resolveColorExpr('var(--control-border-strong)', vars, mode);
 
-			const glowBackgrounds = [
+			// WCAG 2.2 SC 1.4.11 / G209: resting 1px (`--control-border`) and active 2px
+			// (`--control-border-strong`) selector perimeters achieve >= 3:1 against surfaces,
+			// inactive/hovered tonal chips (`primary-50-950`, `secondary-50-950`), 8%-10% card tints,
+			// and Past Decisions tonal cards.
+			const tonalSurfaceMix = {
+				L: surfaceBg.L * 0.9 + oppositeSurfaceBg.L * 0.1,
+				a: surfaceBg.a * 0.9 + oppositeSurfaceBg.a * 0.1,
+				b: surfaceBg.b * 0.9 + oppositeSurfaceBg.b * 0.1,
+			};
+			const selectorBackgrounds = [
 				surfaceBg,
 				rootBg,
-				mixOklabWeight(rootBg, primary500, 0.3),
-				mixOklabWeight(rootBg, secondary500, 0.26),
-				mixOklabWeight(rootBg, tertiary500, 0.23),
-				mixSrgbAlphaOklab(mixSrgbAlphaOklab(rootBg, primary500, 0.22), primary500, 0.09),
-				mixSrgbAlphaOklab(mixSrgbAlphaOklab(rootBg, tertiary500, 0.19), secondary500, 0.08),
+				primaryTonalBg,
+				secondaryTonalBg,
+				resolveColorExpr(
+					'color-mix(in oklab, var(--color-primary-500) 8%, var(--color-surface-50-950))',
+					vars,
+					mode,
+				),
+				resolveColorExpr(
+					'color-mix(in oklab, var(--color-secondary-500) 8%, var(--color-surface-50-950))',
+					vars,
+					mode,
+				),
+				tonalSurfaceMix,
+				resolveColorExpr('var(--color-warning-50-950)', vars, mode),
+				resolveColorExpr('var(--color-error-50-950)', vars, mode),
+				resolveColorExpr('var(--color-success-50-950)', vars, mode),
 			];
-
-			for (const token of [
-				'var(--color-surface-700-300)',
-				'var(--color-warning-700-300)',
-				'var(--color-secondary-800-200)',
-				'var(--color-tertiary-800-200)',
-				'var(--color-error-700-300)',
-				'var(--color-success-700-300)',
-			]) {
-				const fg = resolveColorExpr(token, vars, mode);
-				for (const bg of glowBackgrounds) {
-					expect(contrastRatio(fg, bg)).toBeGreaterThanOrEqual(4.5);
-				}
+			for (const bg of selectorBackgrounds) {
+				expect(contrastRatio(restingBorder, bg)).toBeGreaterThanOrEqual(3);
+				expect(contrastRatio(activeBorder, bg)).toBeGreaterThanOrEqual(3);
 			}
+			expect(contrastRatio(focusOuter, primaryTonalBg)).toBeGreaterThanOrEqual(3);
 
-			for (const tonalRole of ['warning', 'error', 'success', 'primary', 'secondary', 'tertiary'] as const) {
-				const tonalBg = resolveColorExpr(`var(--color-${tonalRole}-50-950)`, vars, mode);
-				const tonalFg = resolveColorExpr(`var(--color-${tonalRole}-950-50)`, vars, mode);
-				for (const accent of [primary500, secondary500, tertiary500]) {
-					expect(contrastRatio(tonalFg, mixSrgbAlphaOklab(tonalBg, accent, 0.08))).toBeGreaterThanOrEqual(
-						4.5,
-					);
-				}
-			}
+			// Active primary/secondary fills achieve >= 3:1 against solid surfaceBg, and
+			// foreground labels/checkmarks/counts/2px indicator bars achieve >= 4.5:1 (SC 1.4.3 & G207),
+			// including inactive (`preset-tonal-surface`) and hovered (`hover:preset-tonal-primary`,
+			// `hover:preset-tonal-secondary`) selector states from #360.
+			expect(contrastRatio(primary500, surfaceBg)).toBeGreaterThanOrEqual(3);
+			expect(contrastRatio(secondary500, surfaceBg)).toBeGreaterThanOrEqual(3);
+			expect(contrastRatio(secondaryContrast500, secondary500)).toBeGreaterThanOrEqual(4.5);
+			expect(contrastRatio(primaryContrast500, primary500)).toBeGreaterThanOrEqual(4.5);
+			expect(contrastRatio(primaryTonalFg, primaryTonalBg)).toBeGreaterThanOrEqual(4.5);
+			expect(contrastRatio(secondaryTonalFg, secondaryTonalBg)).toBeGreaterThanOrEqual(4.5);
+			expect(contrastRatio(surfaceTonalFg, surfaceBg)).toBeGreaterThanOrEqual(4.5);
+			expect(contrastRatio(surfaceMutedFg, surfaceBg)).toBeGreaterThanOrEqual(4.5);
 
-			const loginFg = resolveColorExpr('var(--login-submit-fg)', vars, mode);
-			for (const prefix of ['--login-submit-stop', '--login-submit-hover-stop'] as const) {
-				const s1 = resolveColorExpr(`var(${prefix}-1)`, vars, mode);
-				const s2 = resolveColorExpr(`var(${prefix}-2)`, vars, mode);
-				const s3 = resolveColorExpr(`var(${prefix}-3)`, vars, mode);
-				for (const [a, b] of [
-					[s1, s2],
-					[s2, s3],
+			// Calibrated role-scale pairs (`600-400`, `700-300`, `800-200`, `900-100`) resolved via
+			// Skeleton's `light-dark(var(--color-<role>-<light>), var(--color-<role>-<dark>))`
+			// achieve >= 4.5:1 normal-text contrast across solid and 10% tonal surfaces.
+			for (const role of [
+				'primary',
+				'secondary',
+				'tertiary',
+				'success',
+				'warning',
+				'error',
+				'surface',
+			] as const) {
+				for (const [lightShade, darkShade] of [
+					['600', '400'],
+					['700', '300'],
+					['800', '200'],
+					['900', '100'],
 				] as const) {
-					for (const t of [0, 0.25, 0.5, 0.75, 1]) {
-						expect(contrastRatio(loginFg, mixSrgbAlphaOklab(a, b, t))).toBeGreaterThanOrEqual(4.5);
-						expect(contrastRatio(loginFg, mixOklabWeight(a, b, t))).toBeGreaterThanOrEqual(4.5);
-					}
+					const fg = resolveColorExpr(
+						`light-dark(var(--color-${role}-${lightShade}), var(--color-${role}-${darkShade}))`,
+						vars,
+						mode,
+					);
+					const pairedVarFg = resolveColorExpr(
+						`var(--color-${role}-${lightShade}-${darkShade})`,
+						vars,
+						mode,
+					);
+					expect(pairedVarFg).toEqual(fg);
+					expect(contrastRatio(fg, surfaceBg)).toBeGreaterThanOrEqual(4.5);
+					expect(contrastRatio(fg, rootBg)).toBeGreaterThanOrEqual(4.5);
+					expect(contrastRatio(fg, tonalSurfaceMix)).toBeGreaterThanOrEqual(4.5);
 				}
 			}
 		},
