@@ -16,7 +16,7 @@ import respx
 
 from auth_helpers import authenticated_headers
 
-from afterword_engine import opml, profiles
+from afterword_engine import opml, profiles, security
 from afterword_engine.config import settings
 from afterword_engine.database import initialize, row, rows, transaction
 from afterword_engine.main import app, handle_job
@@ -540,6 +540,271 @@ def test_opml_reresolves_hosts_across_uploads_and_preserves_custom_validate_url(
             "https://custom-shared.example/b.xml",
         ]
     )
+
+
+def test_opml_reuses_security_public_target_policy(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    assert not hasattr(opml, "_public_url_target")
+    monkeypatch.setattr(
+        security,
+        "BLOCKED_HOSTS",
+        {*security.BLOCKED_HOSTS, "policy-blocked.example"},
+    )
+
+    dns_calls: list[tuple[str, int]] = []
+
+    def tracking_dns(host: str, port: int, *args, **kwargs):
+        normalized = host.lower().rstrip(".")
+        dns_calls.append((normalized, int(port)))
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", tracking_dns)
+
+    parse_calls: list[str] = []
+    real_parse_public_target = security.parse_public_target
+
+    def spy_parse_public_target(url: str, allow_http: bool = False):
+        parse_calls.append(url)
+        return real_parse_public_target(url, allow_http=allow_http)
+
+    monkeypatch.setattr(security, "parse_public_target", spy_parse_public_target)
+
+    opml_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Blocked Host" xmlUrl="https://policy-blocked.example/rss.xml" />
+    <outline text="Empty User" xmlUrl="https://@allowed.example/rss.xml" />
+    <outline text="Port Zero" xmlUrl="https://allowed.example:0/rss.xml" />
+    <outline text="Loopback Literal" xmlUrl="https://127.0.0.1/rss.xml" />
+    <outline text="IPv6 Loopback" xmlUrl="https://[::1]/rss.xml" />
+    <outline text="Allowed Feed" xmlUrl="https://allowed.example/valid.xml" />
+  </body>
+</opml>
+"""
+    result = import_opml_sources(opml_xml)
+    assert result["imported"] == 1
+    assert result["skipped"] == 5
+    assert [item["reason"] for item in result["skip_reasons"]] == [
+        "Local addresses are not allowed",
+        "Invalid public URL",
+        "Invalid public URL",
+        "Private, loopback, and link-local addresses are not allowed",
+        "Private, loopback, and link-local addresses are not allowed",
+    ]
+    assert len(parse_calls) == 6
+    assert dns_calls == [("allowed.example", 443)]
+
+    with pytest.raises(ValueError, match="Local addresses are not allowed"):
+        security.validate_public_url("https://policy-blocked.example/rss.xml")
+    with pytest.raises(ValueError, match="Invalid public URL"):
+        security.validate_public_url("https://allowed.example:0/rss.xml")
+
+
+def test_opml_bounds_aggregate_resolver_work_across_concurrent_imports(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    from concurrent.futures import ThreadPoolExecutor as RealThreadPoolExecutor
+
+    opml.shutdown_opml_resolver(wait=True)
+    monkeypatch.setattr(opml, "OPML_DNS_CONCURRENCY", 4)
+
+    created_executors: list[RealThreadPoolExecutor] = []
+    executor_lock = threading.Lock()
+
+    def counting_executor_factory(*args, **kwargs):
+        instance = RealThreadPoolExecutor(*args, **kwargs)
+        with executor_lock:
+            created_executors.append(instance)
+        return instance
+
+    monkeypatch.setattr(opml, "ThreadPoolExecutor", counting_executor_factory)
+
+    upload_count = 6
+    profile_ids: list[str] = []
+    for idx in range(upload_count):
+        account = profiles.create_account(
+            f"concurrent-importer-{idx}",
+            f"concurrent-importer-{idx}-strong-password",
+            role="user",
+        )
+        pid = account["profile_id"]
+        with profile_scope(pid):
+            initialize(seed_demo=False)
+        profile_ids.append(pid)
+
+    active = 0
+    max_active = 0
+    dns_calls: Counter[str] = Counter()
+    shared_started = threading.Event()
+    release_shared = threading.Event()
+    state_lock = threading.Lock()
+
+    def bounded_concurrent_dns(host: str, port: int, *args, **kwargs):
+        nonlocal active, max_active
+        normalized = host.lower().rstrip(".")
+        with state_lock:
+            active += 1
+            max_active = max(max_active, active)
+            dns_calls[normalized] += 1
+        try:
+            if normalized == "shared-burst.example":
+                shared_started.set()
+                assert release_shared.wait(timeout=5.0)
+            else:
+                time.sleep(0.02)
+            if normalized.endswith("-dead.example"):
+                raise socket.gaierror("Name or service not known")
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        finally:
+            with state_lock:
+                active -= 1
+
+    monkeypatch.setattr(socket, "getaddrinfo", bounded_concurrent_dns)
+
+    start_barrier = threading.Barrier(upload_count + 1, timeout=5.0)
+
+    def run_upload(upload_idx: int) -> tuple[dict, list[dict]]:
+        xml_payload = f"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="U{upload_idx} Shared" xmlUrl="https://shared-burst.example/u{upload_idx}.xml" />
+    <outline text="U{upload_idx} H0" xmlUrl="https://u{upload_idx}-h0.example/rss.xml" />
+    <outline text="U{upload_idx} Dead" xmlUrl="https://u{upload_idx}-dead.example/rss.xml" />
+    <outline text="U{upload_idx} H1" xmlUrl="https://u{upload_idx}-h1.example/rss.xml" />
+    <outline text="U{upload_idx} H2" xmlUrl="https://u{upload_idx}-h2.example/rss.xml" />
+    <outline text="U{upload_idx} H3" xmlUrl="https://u{upload_idx}-h3.example/rss.xml" />
+  </body>
+</opml>
+""".encode("utf-8")
+        start_barrier.wait(timeout=5.0)
+        with profile_scope(profile_ids[upload_idx]):
+            res = import_opml_sources(xml_payload)
+            inserted = rows(
+                "SELECT name, url FROM sources WHERE id IN (?,?,?,?,?) ORDER BY id",
+                tuple(res["source_ids"]),
+            )
+            return res, inserted
+
+    with RealThreadPoolExecutor(max_workers=upload_count) as caller_pool:
+        upload_futures = [
+            caller_pool.submit(run_upload, idx) for idx in range(upload_count)
+        ]
+        start_barrier.wait(timeout=5.0)
+        assert shared_started.wait(timeout=5.0)
+        # Let all 6 concurrent uploads register against the in-flight shared-burst lookup.
+        time.sleep(0.03)
+        release_shared.set()
+        outcomes = [fut.result(timeout=10.0) for fut in upload_futures]
+
+    # Across 6 concurrent uploads (31 distinct hosts, 36 candidate feeds), only ONE shared
+    # executor is created and aggregate concurrent DNS lookups never exceed OPML_DNS_CONCURRENCY (4).
+    assert len(created_executors) == 1
+    assert 2 <= max_active <= 4
+    assert dns_calls["shared-burst.example"] == 1
+
+    for idx, (res, inserted) in enumerate(outcomes):
+        assert res["imported"] == 5
+        assert res["skipped"] == 1
+        assert [item["name"] for item in inserted] == [
+            f"U{idx} Shared",
+            f"U{idx} H0",
+            f"U{idx} H1",
+            f"U{idx} H2",
+            f"U{idx} H3",
+        ]
+        assert res["skip_reasons"] == [
+            {
+                "url": f"https://u{idx}-dead.example/rss.xml",
+                "reason": "Host could not be resolved",
+            }
+        ]
+
+    # Concurrent 1-target uploads also share the aggregate semaphore without creating new executors.
+    max_active = 0
+    single_upload_count = 10
+    single_barrier = threading.Barrier(single_upload_count, timeout=5.0)
+
+    def run_single_target_upload(idx: int) -> dict:
+        payload = (
+            f'<opml version="2.0"><body>'
+            f'<outline text="Single {idx}" xmlUrl="https://single-burst-{idx}.example/rss.xml" />'
+            f"</body></opml>"
+        ).encode("utf-8")
+        single_barrier.wait(timeout=5.0)
+        with profile_scope(profile_ids[idx % len(profile_ids)]):
+            return import_opml_sources(payload)
+
+    with RealThreadPoolExecutor(max_workers=single_upload_count) as caller_pool:
+        single_results = list(
+            caller_pool.map(run_single_target_upload, range(single_upload_count))
+        )
+
+    assert all(item["imported"] == 1 for item in single_results)
+    assert len(created_executors) == 1
+    assert 2 <= max_active <= 4
+
+    opml.shutdown_opml_resolver(wait=True)
+
+
+@respx.mock
+def test_opml_retains_fetch_time_address_validation_on_sync(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    mapping = {
+        "rebind-fetch.example": "93.184.216.34",
+        "openlibrary.org": "93.184.216.35",
+        "www.googleapis.com": "93.184.216.36",
+    }
+    rebind_resolutions = 0
+
+    def dynamic_dns(host: str, port: int, *args, **kwargs):
+        nonlocal rebind_resolutions
+        normalized = host.lower().rstrip(".")
+        if normalized == "rebind-fetch.example":
+            rebind_resolutions += 1
+        ip = mapping.get(normalized)
+        if not ip:
+            raise socket.gaierror("Name or service not known")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", dynamic_dns)
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        con.execute("DELETE FROM candidates")
+
+    respx.route(host="openlibrary.org").mock(
+        return_value=httpx.Response(200, json={"docs": [], "numFound": 0})
+    )
+    respx.route(host="www.googleapis.com").mock(
+        return_value=httpx.Response(200, json={"items": [], "totalItems": 0})
+    )
+    rebind_route = respx.route(host="93.184.216.34").mock(
+        return_value=httpx.Response(200, text="<rss version='2.0'><channel/></rss>")
+    )
+
+    opml_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Rebind Feed" xmlUrl="https://rebind-fetch.example/rss.xml" />
+  </body>
+</opml>
+"""
+    imported = import_opml_sources(opml_xml)
+    assert imported["imported"] == 1
+    assert rebind_resolutions == 1
+    source_id = imported["source_ids"][0]
+
+    # Flip DNS to loopback after OPML import; sync must re-resolve at fetch time and block outbound traffic.
+    mapping["rebind-fetch.example"] = "127.0.0.1"
+    sync_result = asyncio.run(handle_job("sync"))
+    assert rebind_resolutions == 2
+    assert rebind_route.call_count == 0
+    assert len(sync_result["errors"]) == 1
+    assert "Private, loopback, and link-local" in sync_result["errors"][0]["error"]
+    stored = row("SELECT last_status FROM sources WHERE id=?", (source_id,))
+    assert stored is not None
+    assert "Private, loopback, and link-local" in (stored["last_status"] or "")
 
 
 @pytest.mark.parametrize(

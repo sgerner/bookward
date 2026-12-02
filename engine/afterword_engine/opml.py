@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 import contextvars
 from datetime import UTC, datetime
 from email.utils import format_datetime
 import json
 import re
 import sqlite3
+import threading
 from typing import Any, Literal
 from urllib.parse import urlparse, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
@@ -20,7 +22,7 @@ from pydantic import HttpUrl, TypeAdapter, ValidationError
 from .database import DEFAULT_SOURCE_URLS, rows, transaction
 from .ingestion import normalize_source_filters
 from .jobs import enqueue_job
-from .security import redact_url, safe_error_message
+from .security import PublicTarget, redact_url, safe_error_message
 from . import security
 
 OPML_MAX_BYTES = 2_000_000
@@ -32,6 +34,7 @@ OPML_FILENAME = "bookward-sources.opml"
 
 _HTTP_URL_ADAPTER = TypeAdapter(HttpUrl)
 _DEFAULT_VALIDATE_PUBLIC_URL = security.validate_public_url
+_DEFAULT_RESOLVE_PUBLIC_TARGET = security.resolve_public_target
 _RAW_DTD_OR_ENTITY_RE = re.compile(rb"<!\s*(?:doctype|entity)\b", re.IGNORECASE)
 _TEXT_DTD_OR_ENTITY_RE = re.compile(r"<!\s*(?:doctype|entity)\b", re.IGNORECASE)
 _XML_DECL_ENCODING_RE = re.compile(
@@ -216,32 +219,217 @@ def _canonical_url_key(raw_url: str) -> str:
     return _parse_candidate_url(raw_url)[0]
 
 
-def _public_url_target(raw_url: str) -> tuple[str, str, int]:
-    try:
-        parsed = urlparse(raw_url)
-    except ValueError as exc:
-        raise ValueError("Invalid public URL") from exc
-    if parsed.scheme != "https":
-        raise ValueError("Sources must use HTTPS")
+class _ResolverPool:
+    """Process-wide bounded DNS/URL resolver pool shared across concurrent OPML imports."""
+
+    def __init__(
+        self,
+        concurrency: int,
+        executor_factory: Callable[..., ThreadPoolExecutor],
+    ) -> None:
+        self.concurrency = concurrency
+        self._executor_factory = executor_factory
+        self.semaphore = threading.BoundedSemaphore(concurrency)
+        self._executor: ThreadPoolExecutor | None = None
+        self._executor_lock = threading.Lock()
+        self.inflight_lock = threading.Lock()
+        self.inflight: dict[PublicTarget, Future[str | None]] = {}
+
+    @contextmanager
+    def slot(self) -> Iterator[None]:
+        self.semaphore.acquire()
+        try:
+            yield
+        finally:
+            self.semaphore.release()
+
+    def executor(self) -> ThreadPoolExecutor:
+        if self._executor is None:
+            with self._executor_lock:
+                if self._executor is None:
+                    self._executor = self._executor_factory(
+                        max_workers=self.concurrency,
+                        thread_name_prefix="bookward-opml-dns",
+                    )
+        return self._executor
+
+    def shutdown(self, *, wait: bool = False) -> None:
+        with self._executor_lock:
+            executor = self._executor
+            self._executor = None
+        if executor is not None:
+            executor.shutdown(wait=wait)
+
+
+_RESOLVER_POOL_LOCK = threading.Lock()
+_RESOLVER_POOL: _ResolverPool | None = None
+
+
+def _resolver_pool() -> _ResolverPool:
+    global _RESOLVER_POOL
+    desired = max(1, int(OPML_DNS_CONCURRENCY))
+    factory = ThreadPoolExecutor
+    pool = _RESOLVER_POOL
     if (
-        not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
+        pool is not None
+        and pool.concurrency == desired
+        and pool._executor_factory is factory
     ):
-        raise ValueError("Invalid public URL")
+        return pool
+    stale_pool: _ResolverPool | None = None
+    with _RESOLVER_POOL_LOCK:
+        pool = _RESOLVER_POOL
+        if (
+            pool is None
+            or pool.concurrency != desired
+            or pool._executor_factory is not factory
+        ):
+            stale_pool = pool
+            pool = _ResolverPool(desired, factory)
+            _RESOLVER_POOL = pool
+    if stale_pool is not None:
+        stale_pool.shutdown(wait=False)
+    return pool
+
+
+def shutdown_opml_resolver(*, wait: bool = False) -> None:
+    """Shut down the shared OPML DNS executor if one was created."""
+
+    global _RESOLVER_POOL
+    with _RESOLVER_POOL_LOCK:
+        pool = _RESOLVER_POOL
+        _RESOLVER_POOL = None
+    if pool is not None:
+        pool.shutdown(wait=wait)
+
+
+def _check_public_target(target: PublicTarget) -> str | None:
     try:
-        raw_port = parsed.port
+        security.resolve_public_target_address(target)
     except ValueError as exc:
-        raise ValueError("Invalid public URL") from exc
-    if raw_port == 0:
-        raise ValueError("Invalid public URL")
-    host = parsed.hostname.lower().rstrip(".")
-    if not host:
-        raise ValueError("Invalid public URL")
-    if host in security.BLOCKED_HOSTS or host.endswith(".local"):
-        raise ValueError("Local addresses are not allowed")
-    port = raw_port if raw_port is not None else 443
-    return (parsed.scheme, host, port)
+        return str(exc)
+    return None
+
+
+def _run_inflight_public_target(
+    pool: _ResolverPool, target: PublicTarget
+) -> str | None:
+    try:
+        with pool.slot():
+            return _check_public_target(target)
+    finally:
+        with pool.inflight_lock:
+            pool.inflight.pop(target, None)
+
+
+def _resolve_public_targets(
+    pool: _ResolverPool, targets: Sequence[PublicTarget]
+) -> dict[PublicTarget, str | None]:
+    if not targets:
+        return {}
+    if len(targets) == 1:
+        only_target = targets[0]
+        own_future: Future[str | None] | None = None
+        with pool.inflight_lock:
+            existing = pool.inflight.get(only_target)
+            if existing is None:
+                own_future = Future()
+                own_future.set_running_or_notify_cancel()
+                pool.inflight[only_target] = own_future
+        if existing is not None:
+            return {only_target: existing.result()}
+        assert own_future is not None
+        try:
+            with pool.slot():
+                err = _check_public_target(only_target)
+        except BaseException as exc:
+            with pool.inflight_lock:
+                if pool.inflight.get(only_target) is own_future:
+                    pool.inflight.pop(only_target, None)
+            own_future.set_exception(exc)
+            raise
+        with pool.inflight_lock:
+            if pool.inflight.get(only_target) is own_future:
+                pool.inflight.pop(only_target, None)
+        own_future.set_result(err)
+        return {only_target: err}
+
+    with pool.inflight_lock:
+        futures: dict[PublicTarget, Future[str | None]] = {
+            target: existing
+            for target in targets
+            if (existing := pool.inflight.get(target)) is not None
+        }
+    if len(futures) < len(targets):
+        executor = pool.executor()
+        with pool.inflight_lock:
+            for target in targets:
+                if target in futures:
+                    continue
+                existing = pool.inflight.get(target)
+                if existing is None:
+                    existing = executor.submit(
+                        contextvars.copy_context().run,
+                        _run_inflight_public_target,
+                        pool,
+                        target,
+                    )
+                    pool.inflight[target] = existing
+                futures[target] = existing
+
+    errors: dict[PublicTarget, str | None] = {}
+    first_unexpected: BaseException | None = None
+    for target, future in futures.items():
+        try:
+            errors[target] = future.result()
+        except BaseException as exc:
+            if first_unexpected is None:
+                first_unexpected = exc
+    if first_unexpected is not None:
+        raise first_unexpected
+    return errors
+
+
+def _resolve_custom_targets(
+    pool: _ResolverPool,
+    targets: Mapping[str, str],
+    url_validator: Callable[[str], str],
+) -> dict[str, str | None]:
+    if not targets:
+        return {}
+
+    def check_url(target_url: str) -> str | None:
+        with pool.slot():
+            try:
+                url_validator(target_url)
+            except ValueError as exc:
+                return str(exc)
+            return None
+
+    if len(targets) == 1:
+        only_key, only_url = next(iter(targets.items()))
+        return {only_key: check_url(only_url)}
+
+    executor = pool.executor()
+    futures = {
+        target_key: executor.submit(
+            contextvars.copy_context().run,
+            check_url,
+            target_url,
+        )
+        for target_key, target_url in targets.items()
+    }
+    errors: dict[str, str | None] = {}
+    first_unexpected: BaseException | None = None
+    for target_key, future in futures.items():
+        try:
+            errors[target_key] = future.result()
+        except BaseException as exc:
+            if first_unexpected is None:
+                first_unexpected = exc
+    if first_unexpected is not None:
+        raise first_unexpected
+    return errors
 
 
 def _fallback_hostname_title(normalized_url: str) -> str:
@@ -297,9 +485,14 @@ def import_opml_sources(
             existing_urls.add(parse_url_once(stored_url)[0])
 
     url_validator = validate_url or security.validate_public_url
-    is_default_public_validator = url_validator is _DEFAULT_VALIDATE_PUBLIC_URL
+    is_default_public_validator = (
+        url_validator is _DEFAULT_VALIDATE_PUBLIC_URL
+        and security.resolve_public_target is _DEFAULT_RESOLVE_PUBLIC_TARGET
+    )
     seen_in_file: set[str] = set()
-    targets_to_validate: dict[tuple[str, str, int] | str, str] = {}
+    public_targets: list[PublicTarget] = []
+    seen_public_targets: set[PublicTarget] = set()
+    custom_targets: dict[str, str] = {}
     planned_entries: list[tuple[Any, ...]] = []
 
     for item in outlines:
@@ -331,55 +524,38 @@ def import_opml_sources(
                 planned_entries.append(("skip", raw_url, exc))
                 continue
 
-        target_key: tuple[str, str, int] | str
         if is_default_public_validator:
             try:
-                target_key = _public_url_target(raw_url)
+                public_target = security.parse_public_target(raw_url)
             except ValueError as exc:
                 planned_entries.append(("skip", raw_url, exc))
                 continue
             if normalized_url is None:
                 planned_entries.append(("skip", raw_url, "Invalid public URL"))
                 continue
+            if public_target not in seen_public_targets:
+                seen_public_targets.add(public_target)
+                public_targets.append(public_target)
+            planned_entries.append(
+                ("candidate_public", raw_url, normalized_url, item["title"], public_target)
+            )
         else:
-            target_key = key
+            custom_targets.setdefault(key, raw_url)
+            planned_entries.append(
+                ("candidate_custom", raw_url, normalized_url, item["title"], key)
+            )
 
-        targets_to_validate.setdefault(target_key, raw_url)
-        planned_entries.append(
-            ("candidate", raw_url, normalized_url, item["title"], target_key)
-        )
-
-    def check_target(target_url: str) -> ValueError | None:
-        try:
-            url_validator(target_url)
-        except ValueError as exc:
-            return exc
-        return None
-
-    target_errors: dict[tuple[str, str, int] | str, ValueError | None] = {}
-    if len(targets_to_validate) == 1:
-        only_key, only_url = next(iter(targets_to_validate.items()))
-        target_errors[only_key] = check_target(only_url)
-    elif len(targets_to_validate) > 1:
-        max_workers = min(max(1, OPML_DNS_CONCURRENCY), len(targets_to_validate))
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {
-                target_key: executor.submit(
-                    contextvars.copy_context().run,
-                    check_target,
-                    target_url,
-                )
-                for target_key, target_url in targets_to_validate.items()
-            }
-            first_unexpected: BaseException | None = None
-            for target_key, future in futures.items():
-                try:
-                    target_errors[target_key] = future.result()
-                except BaseException as exc:
-                    if first_unexpected is None:
-                        first_unexpected = exc
-            if first_unexpected is not None:
-                raise first_unexpected
+    pool = _resolver_pool()
+    public_target_errors = (
+        _resolve_public_targets(pool, public_targets)
+        if is_default_public_validator
+        else {}
+    )
+    custom_target_errors = (
+        {}
+        if is_default_public_validator
+        else _resolve_custom_targets(pool, custom_targets, url_validator)
+    )
 
     to_insert: list[tuple[str, str]] = []
     duplicates = 0
@@ -408,7 +584,11 @@ def import_opml_sources(
             continue
 
         _, raw_url, normalized_url, title, target_key = entry
-        target_error = target_errors.get(target_key)
+        target_error = (
+            public_target_errors.get(target_key)
+            if kind == "candidate_public"
+            else custom_target_errors.get(target_key)
+        )
         if target_error is not None:
             record_skip(raw_url, target_error)
             continue
