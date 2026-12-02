@@ -2,7 +2,7 @@ export type BackupStatus = {
   enabled: boolean;
   interval_hours: number;
   retention_count: number;
-  recovery_hold: boolean;
+  recovery_hold?: boolean;
   recovery_hold_at?: string | null;
   last_success_at: string | null;
   last_error: string | null;
