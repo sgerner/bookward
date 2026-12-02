@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import socket
@@ -16,7 +17,7 @@ import respx
 
 from auth_helpers import authenticated_headers
 
-from afterword_engine import opml, profiles
+from afterword_engine import opml, profiles, security
 from afterword_engine.config import settings
 from afterword_engine.database import initialize, row, rows, transaction
 from afterword_engine.main import app, handle_job
@@ -471,6 +472,89 @@ def test_opml_caps_dns_worker_concurrency_and_skips_executor_for_zero_or_one_tar
     batch = import_opml_sources(many_hosts_xml)
     assert batch["imported"] == 10
     assert 2 <= max_active <= 3
+
+
+def test_opml_uses_shared_public_url_target_policy(database, monkeypatch: pytest.MonkeyPatch):
+    target_calls: list[str] = []
+    dns_calls: list[str] = []
+    real_public_url_target = security.public_url_target
+
+    def recording_public_url_target(url: str, allow_http=False):
+        target_calls.append(url)
+        return real_public_url_target(url, allow_http)
+
+    def fake_getaddrinfo(host: str, port: int, *args, **kwargs):
+        dns_calls.append(host.lower().rstrip("."))
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(security, "public_url_target", recording_public_url_target)
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    urls = [
+        "https://shared-target.example/first.xml",
+        "https://SHARED-TARGET.example.:443/second.xml",
+    ]
+    opml_xml = (
+        '<opml version="2.0"><body>'
+        + "".join(
+            f'<outline text="Feed {index}" xmlUrl="{url}" />'
+            for index, url in enumerate(urls)
+        )
+        + "</body></opml>"
+    ).encode("utf-8")
+
+    result = import_opml_sources(opml_xml)
+
+    assert result["imported"] == 2
+    # OPML groups DNS lookups with the same policy helper used by validation itself.
+    assert Counter(target_calls) == Counter({urls[0]: 2, urls[1]: 1})
+    assert dns_calls == ["shared-target.example"]
+
+
+def test_opml_bounds_dns_resolver_concurrency_across_uploads(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+
+    def slow_getaddrinfo(host: str, port: int, *args, **kwargs):
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            time.sleep(0.03)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow_getaddrinfo)
+    upload_count = 2
+    feeds_per_upload = 24
+    start_uploads = threading.Barrier(upload_count)
+
+    def upload(index: int):
+        opml_xml = (
+            '<opml version="2.0"><body>'
+            + "".join(
+                f'<outline text="Upload {index} Feed {feed}" '
+                f'xmlUrl="https://upload-{index}-feed-{feed}.example/rss.xml" />'
+                for feed in range(feeds_per_upload)
+            )
+            + "</body></opml>"
+        ).encode("utf-8")
+        start_uploads.wait(timeout=5.0)
+        return import_opml_sources(opml_xml)
+
+    with ThreadPoolExecutor(max_workers=upload_count) as executor:
+        futures = [executor.submit(upload, index) for index in range(upload_count)]
+        results = [future.result(timeout=15.0) for future in futures]
+
+    assert [result["imported"] for result in results] == [feeds_per_upload] * upload_count
+    assert max_active > 1
+    assert max_active <= OPML_DNS_CONCURRENCY
 
 
 def test_opml_reresolves_hosts_across_uploads_and_preserves_custom_validate_url(

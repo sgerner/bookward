@@ -27,7 +27,7 @@ OPML_MAX_BYTES = 2_000_000
 OPML_MAX_UNIQUE_FEEDS = 250
 OPML_MAX_SKIP_REASONS = 25
 OPML_MAX_OUTLINES = 5_000
-OPML_DNS_CONCURRENCY = 16
+OPML_DNS_CONCURRENCY = security.PUBLIC_DNS_CONCURRENCY
 OPML_FILENAME = "bookward-sources.opml"
 
 _HTTP_URL_ADAPTER = TypeAdapter(HttpUrl)
@@ -216,34 +216,6 @@ def _canonical_url_key(raw_url: str) -> str:
     return _parse_candidate_url(raw_url)[0]
 
 
-def _public_url_target(raw_url: str) -> tuple[str, str, int]:
-    try:
-        parsed = urlparse(raw_url)
-    except ValueError as exc:
-        raise ValueError("Invalid public URL") from exc
-    if parsed.scheme != "https":
-        raise ValueError("Sources must use HTTPS")
-    if (
-        not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-    ):
-        raise ValueError("Invalid public URL")
-    try:
-        raw_port = parsed.port
-    except ValueError as exc:
-        raise ValueError("Invalid public URL") from exc
-    if raw_port == 0:
-        raise ValueError("Invalid public URL")
-    host = parsed.hostname.lower().rstrip(".")
-    if not host:
-        raise ValueError("Invalid public URL")
-    if host in security.BLOCKED_HOSTS or host.endswith(".local"):
-        raise ValueError("Local addresses are not allowed")
-    port = raw_port if raw_port is not None else 443
-    return (parsed.scheme, host, port)
-
-
 def _fallback_hostname_title(normalized_url: str) -> str:
     host = (urlparse(normalized_url).hostname or "").lower().rstrip(".")
     if host.startswith("www.") and len(host) > 4:
@@ -334,7 +306,7 @@ def import_opml_sources(
         target_key: tuple[str, str, int] | str
         if is_default_public_validator:
             try:
-                target_key = _public_url_target(raw_url)
+                target_key = security.public_url_target(raw_url)
             except ValueError as exc:
                 planned_entries.append(("skip", raw_url, exc))
                 continue

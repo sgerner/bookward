@@ -1,9 +1,12 @@
 import ipaddress
 import re
 import socket
+import threading
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
 BLOCKED_HOSTS = {"localhost", "localhost.localdomain", "metadata.google.internal"}
+PUBLIC_DNS_CONCURRENCY = 16
+_PUBLIC_DNS_LIMITER = threading.BoundedSemaphore(PUBLIC_DNS_CONCURRENCY)
 _ERROR_URL_RE = re.compile(r"https?://[^\s'\"<>]+")
 
 
@@ -81,14 +84,37 @@ def sanitize_pinned_error_message(
             )
     return safe_error_message(message, limit=limit)
 
-def resolve_public_target(url: str, allow_http=False):
-    parsed = urlparse(url)
-    if parsed.scheme not in ({"https", "http"} if allow_http else {"https"}): raise ValueError("Sources must use HTTPS")
-    if not parsed.hostname or parsed.username or parsed.password: raise ValueError("Invalid public URL")
-    host = parsed.hostname.lower().rstrip('.')
-    if host in BLOCKED_HOSTS or host.endswith('.local'): raise ValueError("Local addresses are not allowed")
-    try: infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == 'https' else 80), type=socket.SOCK_STREAM)
-    except OSError as exc: raise ValueError("Host could not be resolved") from exc
+
+def public_url_target(url: str, allow_http: bool = False) -> tuple[str, str, int]:
+    """Return the canonical scheme, host, and port accepted by public URL policy."""
+
+    try:
+        parsed = urlparse(url)
+        raw_port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid public URL") from exc
+    if parsed.scheme not in ({"https", "http"} if allow_http else {"https"}):
+        raise ValueError("Sources must use HTTPS")
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        raise ValueError("Invalid public URL")
+    host = parsed.hostname.lower().rstrip(".")
+    if not host:
+        raise ValueError("Invalid public URL")
+    if host in BLOCKED_HOSTS or host.endswith(".local"):
+        raise ValueError("Local addresses are not allowed")
+    if raw_port == 0:
+        raise ValueError("Invalid public URL")
+    port = raw_port or (443 if parsed.scheme == "https" else 80)
+    return parsed.scheme, host, port
+
+
+def resolve_public_target(url: str, allow_http: bool = False):
+    _, host, port = public_url_target(url, allow_http)
+    try:
+        with _PUBLIC_DNS_LIMITER:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError("Host could not be resolved") from exc
     addresses = []
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
