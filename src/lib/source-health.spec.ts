@@ -52,4 +52,18 @@ describe("source scan health formatting", () => {
     expect(sourceScanTone("2026-04-12T10:30:00Z", "empty:0")).toBe("warning");
     expect(sourceScanTone("2026-04-12T10:30:00Z", "filtered:0")).toBe("warning");
   });
+
+  it("renders a warning tone and message when post-audit sync marks a source unverified:0", () => {
+    const dated = formatSourceScanStatus("2026-04-12T10:30:00Z", "unverified:0");
+    const undated = formatSourceScanStatus(null, "unverified:0");
+
+    expect(dated).toBe(
+      "Scanned Apr 12 · Warning: 0 books passed catalog verification",
+    );
+    expect(undated).toBe("Warning: 0 books passed catalog verification");
+    expect(sourceScanTone("2026-04-12T10:30:00Z", "unverified:0")).toBe(
+      "warning",
+    );
+    expect(sourceScanTone(null, "unverified:0")).toBe("warning");
+  });
 });
