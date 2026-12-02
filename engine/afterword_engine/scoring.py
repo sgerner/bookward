@@ -35,6 +35,38 @@ def document(item):
         if str(value or "").strip()
     )
 
+class _CachedVectorList(list):
+    """Vector list carrying precomputed document hashes and SQLite cache metadata."""
+
+    __slots__ = (
+        "entity_type",
+        "embedding_backend",
+        "embedding_model",
+        "document_hashes",
+        "embedding_rows",
+        "queried_ids",
+    )
+
+    def __init__(
+        self,
+        iterable=(),
+        *,
+        entity_type=None,
+        embedding_backend=None,
+        embedding_model=None,
+        document_hashes=None,
+        embedding_rows=None,
+        queried_ids=None,
+    ):
+        super().__init__(iterable)
+        self.entity_type = entity_type
+        self.embedding_backend = embedding_backend
+        self.embedding_model = embedding_model
+        self.document_hashes = document_hashes if document_hashes is not None else {}
+        self.embedding_rows = embedding_rows if embedding_rows is not None else {}
+        self.queried_ids = queried_ids if queried_ids is not None else frozenset()
+
+
 @fenced_async
 async def cached_vectors(
     embedder,
@@ -54,7 +86,8 @@ async def cached_vectors(
     vectors, missing = [None] * len(items), []
 
     cached_by_id = {}
-    entity_ids = [item["id"] for item in items]
+    embedding_rows: dict[int, tuple[str, int]] = {}
+    entity_ids = [int(item["id"]) for item in items]
     # Keep the lookup bounded for large Goodreads imports while replacing the
     # per-item connection/query loop with a small number of batch reads.
     for start in range(0, len(entity_ids), 500):
@@ -62,22 +95,34 @@ async def cached_vectors(
         if not batch_ids:
             continue
         placeholders = ",".join("?" for _ in batch_ids)
-        cached_by_id.update(
-            {
-                int(cached["entity_id"]): cached
-                for cached in rows(
-                    f"SELECT entity_id,vector,dimensions,content_hash FROM embeddings "
-                    f"WHERE entity_type=? AND backend=? AND model=? "
-                    f"AND entity_id IN ({placeholders})",
-                    (entity_type, embedder.name, embedder.model, *batch_ids),
+        for cached in rows(
+            f"SELECT entity_id,vector,dimensions,content_hash FROM embeddings "
+            f"WHERE entity_type=? AND backend=? AND model=? "
+            f"AND entity_id IN ({placeholders})",
+            (entity_type, embedder.name, embedder.model, *batch_ids),
+        ):
+            entity_id = int(cached["entity_id"])
+            cached_by_id[entity_id] = cached
+            try:
+                stored_dims = (
+                    0
+                    if isinstance(cached["dimensions"], bool)
+                    else int(cached["dimensions"] or 0)
                 )
-            }
-        )
+            except (TypeError, ValueError, OverflowError):
+                stored_dims = 0
+            embedding_rows[entity_id] = (
+                str(cached["content_hash"] or ""),
+                stored_dims,
+            )
 
+    document_hashes: dict[int, str] = {}
     cached_dimensions = set()
     for index, item in enumerate(items):
+        entity_id = int(item["id"])
         text = document(item); digest = content_hash(text)
-        cached = None if force else cached_by_id.get(item["id"])
+        document_hashes[entity_id] = digest
+        cached = None if force else cached_by_id.get(entity_id)
         if cached and cached["content_hash"] == digest:
             vector = _cached_vector_values(cached)
             if vector is not None:
@@ -109,8 +154,10 @@ async def cached_vectors(
             raise ValueError("Embedding provider dimensions differ from valid cached vectors; rebuild the full cache")
         if persist:
             cache_rows = []
+            persisted_rows: dict[int, tuple[str, int]] = {}
             with transaction() as con:
                 for (index,item,_text,digest), vector in zip(missing,generated):
+                    entity_id = int(item["id"])
                     vectors[index] = vector
                     cache_rows.append(
                         (
@@ -123,6 +170,7 @@ async def cached_vectors(
                             digest,
                         )
                     )
+                    persisted_rows[entity_id] = (digest, len(vector))
                 con.executemany(
                     "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
                     "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_type,entity_id,backend,model) "
@@ -130,10 +178,19 @@ async def cached_vectors(
                     "content_hash=excluded.content_hash,updated_at=CURRENT_TIMESTAMP",
                     cache_rows,
                 )
+            embedding_rows.update(persisted_rows)
         else:
             for (index,_item,_text,_digest), vector in zip(missing,generated):
                 vectors[index] = vector
-    return vectors
+    return _CachedVectorList(
+        vectors,
+        entity_type=entity_type,
+        embedding_backend=embedder.name,
+        embedding_model=embedder.model,
+        document_hashes=document_hashes,
+        embedding_rows=embedding_rows,
+        queried_ids=frozenset(entity_ids),
+    )
 
 
 def _vector_dimensions(vectors):
@@ -364,6 +421,16 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                     persist_scoring_batch,
                 )
 
+                read_cache_matches = (
+                    getattr(read_vectors, "embedding_backend", None) == embedder.name
+                    and getattr(read_vectors, "embedding_model", None) == embedder.model
+                )
+                candidate_cache_matches = (
+                    getattr(all_candidate_vectors, "embedding_backend", None)
+                    == embedder.name
+                    and getattr(all_candidate_vectors, "embedding_model", None)
+                    == embedder.model
+                )
                 con.execute("SAVEPOINT scoring_batch_evidence")
                 evidence = build_scoring_batch_evidence(
                     con,
@@ -378,6 +445,30 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                     model=embedder.model,
                     scoring_batch_size=SCORING_BATCH_SIZE,
                     to_read_candidate_ids=to_read_written_ids,
+                    read_document_hashes=getattr(read_vectors, "document_hashes", None),
+                    candidate_document_hashes=getattr(
+                        all_candidate_vectors, "document_hashes", None
+                    ),
+                    read_embedding_rows=(
+                        getattr(read_vectors, "embedding_rows", None)
+                        if read_cache_matches
+                        else None
+                    ),
+                    candidate_embedding_rows=(
+                        getattr(all_candidate_vectors, "embedding_rows", None)
+                        if candidate_cache_matches
+                        else None
+                    ),
+                    queried_read_ids=(
+                        getattr(read_vectors, "queried_ids", None)
+                        if read_cache_matches
+                        else None
+                    ),
+                    queried_candidate_ids=(
+                        getattr(all_candidate_vectors, "queried_ids", None)
+                        if candidate_cache_matches
+                        else None
+                    ),
                 )
                 capture_status = persist_scoring_batch(
                     con, batch_id=batch_id, evidence=evidence
