@@ -112,6 +112,7 @@ export async function compileSvelteClientBundle(options: {
 	entryFile: string;
 	files: VirtualFiles;
 	includeTailwindAndLayoutCss?: boolean;
+	plugins?: Plugin[];
 }): Promise<{ js: string; css: string }> {
 	resolveChromeBinary();
 	const rootDir = process.cwd();
@@ -190,6 +191,7 @@ export async function compileSvelteClientBundle(options: {
 					filename.split(/[/\\]/).includes('node_modules') ? undefined : true,
 			},
 		}) as Plugin[]),
+		...(options.plugins ?? []),
 	];
 
 	const result = await build({
