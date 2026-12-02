@@ -26,6 +26,34 @@ def test_build_rerank_prompt_grounds_only_input_candidates() -> None:
     assert "Dune" in messages[1]["content"]
 
 
+def test_prompt_stops_matching_history_after_both_rating_buckets_fill(monkeypatch):
+    from afterword_engine import llm_reranker
+
+    original = llm_reranker._work_match_keys
+
+    def match_keys(item, **kwargs):
+        assert item.get("id") != 3
+        return original(item, **kwargs)
+
+    monkeypatch.setattr(llm_reranker, "_work_match_keys", match_keys)
+    messages = build_rerank_prompt(
+        [
+            {"id": 1, "title": "Liked", "author": "Author", "rating": 5, "read_at": "2024-03-01"},
+            {"id": 2, "title": "Disliked", "author": "Author", "rating": 1, "read_at": "2024-02-01"},
+            {"id": 3, "title": "Older", "author": "Author", "rating": 4, "read_at": "2024-01-01"},
+        ],
+        [],
+        interaction_events=[
+            {"candidate_id": 10, "title": "Saved", "author": "Another", "event_type": "save"}
+        ],
+        max_history_items=1,
+    )
+    payload = json.loads(messages[1]["content"])
+    assert [item["title"] for item in payload["rated_reads_liked"]] == ["Liked"]
+    assert [item["title"] for item in payload["rated_reads_disliked"]] == ["Disliked"]
+    assert [item["title"] for item in payload["recent_discovery_saved_books"]] == ["Saved"]
+
+
 def test_build_rerank_prompt_zero_data_leakage() -> None:
     reads = [{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}]
     candidates = [
@@ -4168,22 +4196,34 @@ def test_independent_review_failure_isolation_no_valid_ids_and_draft_test_hygien
 
     _setup_temp_engine_db(tmp_path, monkeypatch)
     with transaction() as con:
+        con.execute("DELETE FROM candidates")
         src_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
         for idx in range(5):
             con.execute(
                 "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
                 (f"Read {idx}", f"Author {idx}", 5.0, f"2026-09-0{idx + 1}", "manual"),
             )
-        con.execute(
-            "INSERT INTO candidates(title,author,description,genres,score,status,source_id,normalized_key) "
-            "VALUES('Alpha Book','Writer One','Sci-fi epic','[\"Sci-Fi\"]',88.0,'recommended',?,'alpha-book')",
-            (src_id,),
+        c1 = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,genres,score,status,source_id,normalized_key) "
+                "VALUES('Alpha Book','Writer One','Sci-fi epic','[\"Sci-Fi\"]',88.0,'recommended',?,'alpha-book')",
+                (src_id,),
+            ).lastrowid
         )
-        con.execute(
-            "INSERT INTO candidates(title,author,description,genres,score,status,source_id,normalized_key) "
-            "VALUES('Beta Book','Writer Two','Space opera','[\"Sci-Fi\"]',84.0,'recommended',?,'beta-book')",
-            (src_id,),
+        c2 = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,genres,score,status,source_id,normalized_key) "
+                "VALUES('Beta Book','Writer Two','Space opera','[\"Sci-Fi\"]',84.0,'recommended',?,'beta-book')",
+                (src_id,),
+            ).lastrowid
         )
+        for cid in (c1, c2):
+            con.execute(
+                "INSERT INTO candidate_quality(candidate_id,quality_status,quality_score,metadata_confidence) "
+                "VALUES(?,'accepted',0.85,0.8) "
+                "ON CONFLICT(candidate_id) DO UPDATE SET quality_status='accepted',quality_score=0.85,metadata_confidence=0.8",
+                (cid,),
+            )
 
     client = TestClient(main_module.app, headers=authenticated_headers())
 
@@ -4291,7 +4331,7 @@ def test_independent_review_failure_isolation_no_valid_ids_and_draft_test_hygien
     monkeypatch.setattr(reranker_module.httpx, "Client", BogusIdsClient)
 
     first_recs = client.get("/api/recommendations").json()
-    assert [r["title"] for r in first_recs["items"][:2]] == ["Alpha Book", "Beta Book"]
+    assert [r["title"] for r in first_recs[:2]] == ["Alpha Book", "Beta Book"]
     assert live_calls == 1
     degraded_state = main_module.safe_llm_rerank_settings()
     assert degraded_state["last_status"] == "failed"
@@ -4300,7 +4340,7 @@ def test_independent_review_failure_isolation_no_valid_ids_and_draft_test_hygien
 
     # Second load hits open circuit breaker immediately with zero network calls.
     second_recs = client.get("/api/recommendations").json()
-    assert [r["title"] for r in second_recs["items"][:2]] == ["Alpha Book", "Beta Book"]
+    assert [r["title"] for r in second_recs[:2]] == ["Alpha Book", "Beta Book"]
     assert live_calls == 1
 
     # 3. Direct custom `rerank_fn` exception redacts raw and Bearer secrets in warning logs too.
@@ -4314,7 +4354,7 @@ def test_independent_review_failure_isolation_no_valid_ids_and_draft_test_hygien
     monkeypatch.setattr(main_module, "rerank_with_llm_sync", exploding_rerank)
     with caplog.at_level(logging.WARNING):
         third_recs = client.get("/api/recommendations").json()
-    assert [r["title"] for r in third_recs["items"][:2]] == ["Alpha Book", "Beta Book"]
+    assert [r["title"] for r in third_recs[:2]] == ["Alpha Book", "Beta Book"]
     assert "sk-live-secret" not in caplog.text
     assert "tok-secondary" not in caplog.text
     assert "sk-live-secret" not in main_module.safe_llm_rerank_settings()["last_error"]

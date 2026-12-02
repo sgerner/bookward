@@ -37,6 +37,7 @@ from .security import (
 from .tenancy import current_profile_id, profile_database_path
 
 LOGGER = logging.getLogger(__name__)
+PERFORMANCE_LOGGER = logging.getLogger("uvicorn.error.bookward.performance")
 
 LLM_RERANK_MODES: tuple[str, ...] = ("cloud", "ollama", "openai-compatible")
 
@@ -860,6 +861,10 @@ def _build_rerank_prompt_data(
     liked: list[dict[str, Any]] = []
     disliked: list[dict[str, Any]] = []
     for _recency, r in ordered_reads:
+        # Once both buckets are full, more read identities cannot affect the
+        # prompt, including rated-read evidence from later interaction events.
+        if len(liked) == cap_items and len(disliked) == disliked_cap:
+            break
         title = " ".join(str(r.get("title") or "").split())[:140].strip()
         if not title:
             continue
@@ -885,13 +890,15 @@ def _build_rerank_prompt_data(
     rejected_discovery: list[dict[str, Any]] = []
 
     for decision in active_decisions:
+        event_type = decision["event_type"]
+        if event_type == "read" and len(liked) == cap_items and len(disliked) == disliked_cap:
+            continue
         if _is_on_slate(decision["raw_event"], cid=decision["cid"]):
             continue
         title = decision["title"]
         if not title:
             continue
         author = decision["author"]
-        event_type = decision["event_type"]
         if event_type in {"restore", "maybe_later", "undo"}:
             continue
         if event_type == "read":
@@ -1775,6 +1782,7 @@ def rerank_with_llm_sync(
     _set_last_rerank_error("")
     safe_candidates = [dict(c) for c in candidates]
     key = ""
+    provider_started = None
     try:
         if api_key is None:
             resolved_url, key = resolve_llm_rerank_credentials(api_url, None)
@@ -1844,6 +1852,7 @@ def rerank_with_llm_sync(
             "response_format": {"type": "json_object"},
             "messages": messages,
         }
+        provider_started = time.perf_counter()
         parsed = send_pinned_llm_json_request(
             method="POST",
             api_url=resolved_url,
@@ -1873,6 +1882,12 @@ def rerank_with_llm_sync(
             "applied": False,
             "reason": "fallback",
         }
+    finally:
+        if provider_started is not None:
+            PERFORMANCE_LOGGER.info(
+                "bookward_llm_provider elapsed_ms=%.1f",
+                (time.perf_counter() - provider_started) * 1000,
+            )
 
 
 _DEFAULT_RERANK_SYNC_FN = rerank_with_llm_sync
