@@ -1095,6 +1095,7 @@ export const actions: Actions = {
   },
   source: async ({ request }) => {
     const data = await request.formData();
+    const rawLabel = String(data.get("label") ?? "");
     const url = urlSchema.safeParse(data.get("url"));
     const label = z.preprocess(
       (value) =>
@@ -1108,6 +1109,7 @@ export const actions: Actions = {
       .catch("permanent")
       .parse(data.get("lifecycle"));
     const filters = sourceFiltersFromForm(data);
+    const confirmZeroMatch = ["1", "true"].includes(formText(data, "confirmZeroMatch").toLowerCase());
     if (!url.success || !label.success)
       return fail(400, { message: "Add a valid name and public URL." });
     const name = label.data ?? new URL(url.data).hostname.replace(/^www\./i, "");
@@ -1129,13 +1131,26 @@ export const actions: Actions = {
           : preview.count + untaggedCount;
       const hasDeferredUntagged =
         filters.include_genres.length > 0 && untaggedCount > 0 && rawCount > 0;
-      if (preview.count === 0 && !hasDeferredUntagged)
+      const hasFilters = Boolean(filters.include_genres.length || filters.exclude_genres.length);
+      const zeroMatch = preview.count === 0 && !hasDeferredUntagged;
+      const canConfirmZeroMatch = hasFilters && rawCount > 0;
+      if (zeroMatch && !canConfirmZeroMatch)
         return fail(400, {
-          message:
-            rawCount > 0 &&
-            (filters.include_genres.length || filters.exclude_genres.length)
-              ? "No books matched these filters."
-              : "No recognizable books were found at that URL.",
+          message: hasFilters && typeof preview.raw_count !== "number"
+            ? "No books matched these filters."
+            : "No recognizable books were found at that URL.",
+        });
+      if (zeroMatch && !confirmZeroMatch)
+        return fail(400, {
+          message: `0 of ${rawCount} book${rawCount === 1 ? "" : "s"} in this feed matched these filters. Confirm to save anyway.`,
+          sourceZeroMatchConfirm: {
+            label: rawLabel,
+            url: url.data,
+            lifecycle,
+            includeGenres: formText(data, "includeGenres"),
+            excludeGenres: formText(data, "excludeGenres"),
+            rawCount,
+          },
         });
       const resolvedUrl =
         typeof preview.url === "string" && preview.url.trim()
@@ -1179,8 +1194,11 @@ export const actions: Actions = {
               last_attempted_at: null,
             })
           : null;
+      const messageText = zeroMatch
+        ? `Zero-match ${lifecycle === "one_time" ? "one-time import" : "permanent source"} confirmed and added; its first scan is queued (0 of ${rawCount} book${rawCount === 1 ? "" : "s"} matched).`
+        : `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${detectedSummary}).`;
       return {
-        message: `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${detectedSummary}).`,
+        message: messageText,
         ...(sourceUpsert ? { delta: { sourceUpsert } } : {}),
         ...(jobId ? { job_id: jobId } : {}),
         ...(jobId && typeof created?.id === "number" ? { source_id: created.id } : {}),
@@ -1197,6 +1215,14 @@ export const actions: Actions = {
     const id = idSchema.safeParse(data.get("id"));
     const rawLabel = String(data.get("label") ?? "");
     const rawUrl = String(data.get("url") ?? "");
+    const hasFilterFields =
+      data.has("includeGenres") || data.has("excludeGenres");
+    const submittedFilters = hasFilterFields
+      ? sourceFiltersFromForm(data)
+      : null;
+    const confirmZeroMatch = ["1", "true"].includes(
+      formText(data, "confirmZeroMatch").toLowerCase(),
+    );
     if (!id.success) return fail(400, { message: "Invalid source." });
     const editState = { id: id.data, label: rawLabel, url: rawUrl };
     const label = z.string().trim().min(2).max(100).safeParse(rawLabel);
@@ -1237,7 +1263,7 @@ export const actions: Actions = {
             message: "A source with that URL already exists.",
             editSource: editState,
           });
-        const filters = current.filters ?? {
+        const filters = submittedFilters ?? current.filters ?? {
           include_genres: [],
           exclude_genres: [],
         };
@@ -1265,14 +1291,21 @@ export const actions: Actions = {
           filters.include_genres.length > 0 &&
           untaggedCount > 0 &&
           rawCount > 0;
-        if (preview.count === 0 && !hasDeferredUntagged)
+        const hasFilters = Boolean(filters.include_genres.length || filters.exclude_genres.length);
+        const zeroMatch = preview.count === 0 && !hasDeferredUntagged;
+        const canConfirmZeroMatch = hasFilters && rawCount > 0;
+        if (zeroMatch && !canConfirmZeroMatch)
           return fail(400, {
-            message:
-              rawCount > 0 &&
-              (filters.include_genres.length || filters.exclude_genres.length)
-                ? "No books matched these filters."
-                : "No recognizable books were found at that URL.",
+            message: hasFilters && typeof preview.raw_count !== "number"
+              ? "No books matched these filters."
+              : "No recognizable books were found at that URL.",
             editSource: editState,
+          });
+        if (zeroMatch && !confirmZeroMatch)
+          return fail(400, {
+            message: `0 of ${rawCount} book${rawCount === 1 ? "" : "s"} in this feed matched these filters. Confirm to save anyway (existing candidates will be kept).`,
+            editSource: editState,
+            editZeroMatchConfirm: { id: id.data, rawCount },
           });
         const resolvedUrl =
           typeof preview.url === "string" && preview.url.trim()
@@ -1295,7 +1328,7 @@ export const actions: Actions = {
           source?: Overview["sources"][number] | null;
         }>(`/api/sources/${id.data}`, {
           method: "PUT",
-          body: JSON.stringify({ name: label.data, url: resolvedUrl }),
+          body: JSON.stringify({ name: label.data, url: resolvedUrl, ...(submittedFilters ? { filters: submittedFilters } : {}) }),
         });
         const resolvedUrlChanged =
           resolvedComparable !== comparableSourceUrl(current.url);
@@ -1308,12 +1341,14 @@ export const actions: Actions = {
               ? `${preview.count} book${preview.count === 1 ? "" : "s"} matched, ${untaggedCount} untagged queued for catalog verification`
               : `${untaggedCount} untagged book${untaggedCount === 1 ? "" : "s"} queued for catalog verification`
             : `${preview.count} book${preview.count === 1 ? "" : "s"} detected`;
+        const scanQueued = current.enabled && resolvedUrlChanged;
+        const zeroMatchSummary = `0 of ${rawCount} book${rawCount === 1 ? "" : "s"} matched`;
+        const statusMessage = zeroMatch
+          ? `Zero-match source update confirmed and saved${scanQueued ? "; a fresh scan is queued" : ""} (${zeroMatchSummary}).`
+          : `Source updated${scanQueued ? "; a fresh scan is queued" : ""} (${detectedSummary}).`;
         return withQueuedJobId(
           {
-            message:
-              current.enabled && resolvedUrlChanged
-                ? `Source updated; a fresh scan is queued (${detectedSummary}).${provenanceNote}`
-                : `Source updated (${detectedSummary}).${provenanceNote}`,
+            message: statusMessage + provenanceNote,
             delta: {
               sourceUpsert: updated?.source
                 ? toPageSource(updated.source)
@@ -1321,6 +1356,7 @@ export const actions: Actions = {
                     ...current,
                     name: label.data,
                     url: resolvedUrl,
+                    ...(submittedFilters ? { filters: submittedFilters } : {}),
                     ...(resolvedUrlChanged
                       ? { last_scanned_at: null, last_attempted_at: null }
                       : {}),
@@ -1335,7 +1371,7 @@ export const actions: Actions = {
         source?: Overview["sources"][number] | null;
       }>(`/api/sources/${id.data}`, {
         method: "PUT",
-        body: JSON.stringify({ name: label.data }),
+        body: JSON.stringify({ name: label.data, ...(submittedFilters ? { filters: submittedFilters } : {}) }),
       });
       return withQueuedJobId(
         {
@@ -1343,7 +1379,11 @@ export const actions: Actions = {
           delta: {
             sourceUpsert: updated?.source
               ? toPageSource(updated.source)
-              : toPageSource({ ...current, name: label.data }),
+              : toPageSource({
+                  ...current,
+                  name: label.data,
+                  ...(submittedFilters ? { filters: submittedFilters } : {}),
+                }),
           },
         },
         updated?.job_id,
@@ -1365,7 +1405,9 @@ export const actions: Actions = {
     const submittedUrlRaw = formText(data, "url");
     const currentUrlRaw = formText(data, "currentUrl");
     const intent = formText(data, "intent") || "save";
-    const confirmZeroMatch = formText(data, "confirmZeroMatch") === "1";
+    const confirmZeroMatch = ["1", "true"].includes(
+      formText(data, "confirmZeroMatch").toLowerCase(),
+    );
 
     let targetUrl = "";
     let skipLivePreview = false;

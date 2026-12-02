@@ -51,7 +51,9 @@ export function sourceScanTone(
 ): SourceScanTone {
   if (isSourceScanActive(options)) return "idle";
   if (status?.startsWith("error:")) return "error";
-  if (status === "empty:0" || status === "filtered:0") return "warning";
+  if (status === "empty:0" || status === "filtered:0" || status === "unverified:0") {
+    return "warning";
+  }
   if (value) return "healthy";
   return "idle";
 }
@@ -76,6 +78,10 @@ export function formatSourceScanStatus(
   if (status === "filtered:0") {
     const warning = "Warning: 0 books matched genre filters (existing candidates kept)";
     return goodDate ? `Last good scan ${goodDate} · ${warning}` : warning;
+  }
+  if (status === "unverified:0") {
+    const warning = "Warning: 0 books passed catalog verification";
+    return goodDate ? `Scanned ${goodDate} · ${warning}` : warning;
   }
   if (!value) return "Not scanned yet";
   return goodDate ? `Scanned ${goodDate}` : "Scanned";
