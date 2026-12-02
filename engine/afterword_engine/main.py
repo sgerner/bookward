@@ -169,9 +169,12 @@ from .quality import (
     finish_candidate_quality_batch,
     get_candidate_quality_sweep_status,
     has_candidate_quality_audit_candidates,
+    intrinsic_local_rejection_flags,
+    is_intrinsically_rejected_candidate,
     prepare_candidate_quality_batch,
     quality_summary,
     reconcile_hidden_candidates,
+    _projected_verified_identity_row,
 )
 from . import llm_reranker
 from .llm_reranker import (
@@ -184,6 +187,7 @@ from .llm_reranker import (
 
 rerank_with_llm_sync = _default_rerank_with_llm_sync
 from .identity import (
+    AsymmetricIdentityLookup,
     ReadIdentityIndex,
     book_identity,
     book_identity_match_index,
@@ -3539,10 +3543,11 @@ def _overview_decision_archive_in_snapshot(
     cursor = connection.execute(query, params)
     while batch := cursor.fetchmany(256):
         for item in batch:
-            exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
+            projected_item = _projected_verified_identity_row(item)
+            exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected_item)
             if read_identity_index.matches(
-                item, candidate_keys=(exact_keys, prefix_keys)
-            ) or (exact_keys | prefix_keys) & shortlisted_keys:
+                projected_item, candidate_keys=(exact_keys, prefix_keys)
+            ) or _shortlist_matches_keys(shortlisted_keys, exact_keys, prefix_keys):
                 continue
 
             visible_count += 1
@@ -4241,6 +4246,16 @@ def _load_recommendation_read_context(connection=None):
     return _cached_recommendation_read_context(read_rows, read_metadata_rows)
 
 
+def _shortlist_matches_keys(
+    shortlisted_index,
+    exact_keys: set[tuple[str, ...]],
+    prefix_keys: set[tuple[str, ...]],
+) -> bool:
+    if hasattr(shortlisted_index, "matches_keys"):
+        return bool(shortlisted_index.matches_keys(exact_keys, prefix_keys))
+    return bool((exact_keys | prefix_keys) & shortlisted_index)
+
+
 def _recommendation_identity_context(connection=None, *, read_index=None):
     if read_index is None:
         read_index, _ = _load_recommendation_read_context(connection)
@@ -4250,13 +4265,17 @@ def _recommendation_identity_context(connection=None, *, read_index=None):
         else rows(sql, values)
     )
     projection = _candidate_quality_identity_projection(connection)
-    shortlist_rows = fetch(
-        f"SELECT c.*,{projection} "
-        "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE c.status IN ('saved','imported')"
-    )
-    shortlisted_keys = book_identity_match_index(shortlist_rows)
-    return read_index, shortlisted_keys
+    shortlist_rows = [
+        projected
+        for item in fetch(
+            f"SELECT c.*,{projection} "
+            "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+            "WHERE c.status IN ('saved','imported')"
+        )
+        if not read_index.matches(projected := _projected_verified_identity_row(item))
+    ]
+    shortlisted_lookup = AsymmetricIdentityLookup.from_rows(shortlist_rows)
+    return read_index, shortlisted_lookup
 
 
 def _recommendation_rows(
@@ -4345,7 +4364,8 @@ def _recommendation_rows(
     read_identity_index, shortlisted_keys = identity_context
     has_filters = bool((search and search.strip()) or (genre and genre.strip()))
     visible = []
-    seen_recommendation_keys = set()
+    seen_recommendation_exact_keys: set[tuple[str, ...]] = set()
+    seen_recommendation_any_keys: set[tuple[str, ...]] = set()
     for item in result:
         item.pop("active_decision_at", None)
         item.pop("active_decision_id", None)
@@ -4362,16 +4382,23 @@ def _recommendation_rows(
             if eligible_source is None:
                 continue
             item = apply_eligible_source_attribution(item, eligible_source)
-        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
-        if read_identity_index.matches(item, candidate_keys=(exact_keys, prefix_keys)):
+        projected_item = _projected_verified_identity_row(item)
+        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected_item)
+        if read_identity_index.matches(
+            projected_item, candidate_keys=(exact_keys, prefix_keys)
+        ):
             continue
-        keys = exact_keys | prefix_keys
-        if keys & shortlisted_keys:
+        if _shortlist_matches_keys(shortlisted_keys, exact_keys, prefix_keys):
             continue
-        if item["status"] == "recommended" and keys & seen_recommendation_keys:
+        if item["status"] == "recommended" and (
+            (exact_keys & seen_recommendation_any_keys)
+            or (prefix_keys & seen_recommendation_exact_keys)
+        ):
             continue
         if item["status"] == "recommended":
-            seen_recommendation_keys.update(keys)
+            seen_recommendation_exact_keys.update(exact_keys)
+            seen_recommendation_any_keys.update(exact_keys)
+            seen_recommendation_any_keys.update(prefix_keys)
         visible.append(item)
     if has_filters:
         visible = [
@@ -4856,7 +4883,13 @@ def _undo_feedback_in_connection(
     if not latest or int(latest["id"]) != decision_id:
         raise HTTPException(409, "Only the latest decision can be undone")
     current = con.execute(
-        "SELECT status FROM candidates WHERE id=?", (candidate_id,)
+        "SELECT c.status, c.title, c.author, c.source_url, c.isbn13, c.isbn10, c.genres, "
+        "COALESCE(q.quality_status, 'pending') AS quality_status, "
+        "COALESCE(q.flags_json, '[]') AS flags_json "
+        "FROM candidates c "
+        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+        "WHERE c.id=?",
+        (candidate_id,),
     ).fetchone()
     if not current:
         raise HTTPException(404, "Recommendation not found")
@@ -4869,7 +4902,23 @@ def _undo_feedback_in_connection(
     if current["status"] != expected_status:
         raise HTTPException(409, "The recommendation changed after this decision")
     raw_previous_status = str(decision["previous_status"])
-    previous_status = "new" if raw_previous_status == "hidden" else raw_previous_status
+    if raw_previous_status in {"new", "recommended", "hidden"} and is_intrinsically_rejected_candidate(
+        current, check_local_defects=True
+    ):
+        previous_status = "rejected"
+        local_reject = intrinsic_local_rejection_flags(current)
+        if str(current["quality_status"]).strip().casefold() != "rejected" and local_reject:
+            con.execute(
+                "INSERT INTO candidate_quality("
+                "candidate_id, quality_status, quality_score, flags_json, updated_at"
+                ") VALUES(?, 'rejected', 0, ?, CURRENT_TIMESTAMP) "
+                "ON CONFLICT(candidate_id) DO UPDATE SET "
+                "quality_status='rejected', quality_score=0, "
+                "flags_json=excluded.flags_json, updated_at=CURRENT_TIMESTAMP",
+                (candidate_id, json.dumps(local_reject, separators=(",", ":"))),
+            )
+    else:
+        previous_status = "new" if raw_previous_status == "hidden" else raw_previous_status
     con.execute(
         "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
         (previous_status, candidate_id),
@@ -6445,18 +6494,27 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
             read_identity_index, shortlisted_keys = _recommendation_identity_context(
                 connection
             )
-            seen_keys = set()
+            seen_exact_keys: set[tuple[str, ...]] = set()
+            seen_any_keys: set[tuple[str, ...]] = set()
             for candidate_id in ids:
                 candidate = candidate_rows.get(candidate_id)
                 if not candidate:
                     continue
-                exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(candidate)
-                if read_identity_index.matches(candidate, candidate_keys=(exact_keys, prefix_keys)):
+                projected_cand = _projected_verified_identity_row(candidate)
+                exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected_cand)
+                if read_identity_index.matches(
+                    projected_cand, candidate_keys=(exact_keys, prefix_keys)
+                ):
                     continue
-                keys = exact_keys | prefix_keys
-                if keys & shortlisted_keys or keys & seen_keys:
+                if (
+                    _shortlist_matches_keys(shortlisted_keys, exact_keys, prefix_keys)
+                    or (exact_keys & seen_any_keys)
+                    or (prefix_keys & seen_exact_keys)
+                ):
                     continue
-                seen_keys.update(keys)
+                seen_exact_keys.update(exact_keys)
+                seen_any_keys.update(exact_keys)
+                seen_any_keys.update(prefix_keys)
                 items.append(_format_recommendation_item(candidate))
     return {"period": period, "ids": ids, "found": True, "items": items}
 

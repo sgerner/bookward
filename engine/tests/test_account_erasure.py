@@ -2176,6 +2176,16 @@ def test_reset_reading_history_clears_feedback_unlocks_overlaps_and_populates_di
                 "WHERE candidate_id=?",
                 (intrinsic_bad_cid,),
             )
+            hidden_local_bad_cid = con.execute(
+                "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
+                "VALUES('Locked Tomb Complete Box Set','Tamsyn Muir','Bundle.',?,'hidden',0,'bad hidden bundle') RETURNING id",
+                (seeded["source_id"],),
+            ).fetchone()[0]
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='pending',flags_json='[\"read_overlap\"]' "
+                "WHERE candidate_id=?",
+                (hidden_local_bad_cid,),
+            )
 
             disabled_src_cid = con.execute(
                 "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
@@ -2227,6 +2237,11 @@ def test_reset_reading_history_clears_feedback_unlocks_overlaps_and_populates_di
             assert row("SELECT status FROM candidates WHERE id=?", (dup_low_cid,))["status"] == "hidden"
             assert row("SELECT status FROM candidates WHERE id=?", (passed_dup_cid,))["status"] == "hidden"
             assert row("SELECT status FROM candidates WHERE id=?", (intrinsic_bad_cid,))["status"] == "rejected"
+            assert row("SELECT status FROM candidates WHERE id=?", (hidden_local_bad_cid,))["status"] == "rejected"
+            assert row(
+                "SELECT quality_status FROM candidate_quality WHERE candidate_id=?",
+                (hidden_local_bad_cid,),
+            )["quality_status"] == "rejected"
             assert row("SELECT status FROM candidates WHERE id=?", (disabled_src_cid,))["status"] == "new"
 
             score_result = asyncio.run(handle_job("score"))

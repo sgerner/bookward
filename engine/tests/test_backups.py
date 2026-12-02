@@ -3035,3 +3035,24 @@ def test_admin_accounts_and_auth_admin_cli_list_and_clear_restore_journals(
     assert [
         item["profile_id"] for item in after_delete_listing["unattached_fenced_profiles"]
     ] == ["legacy"]
+
+
+def test_validate_snapshot_rejects_unknown_post_36_migration_versions(database, tmp_path):
+    import shutil
+    import sqlite3
+
+    from afterword_engine.overlap_migration import REVERSIBLE_OVERLAP_MIGRATION_VERSION
+
+    snap = backups.create_backup()
+    source_snap = backups.backup_directory() / f"{snap['id']}.sqlite3"
+    assert backups._validate_snapshot(source_snap) == REVERSIBLE_OVERLAP_MIGRATION_VERSION
+
+    unknown_branch_snap = tmp_path / "sibling-migration.sqlite3"
+    shutil.copy2(source_snap, unknown_branch_snap)
+    with sqlite3.connect(unknown_branch_snap) as con:
+        con.execute("INSERT INTO schema_migrations(version) VALUES(387)")
+        con.commit()
+
+    with pytest.raises(backups.BackupError, match="newer Bookward version"):
+        backups._validate_snapshot(unknown_branch_snap)
+

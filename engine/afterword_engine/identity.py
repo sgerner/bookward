@@ -1164,16 +1164,40 @@ class AsymmetricIdentityLookup:
     def __bool__(self) -> bool:
         return bool(self.any_match_keys)
 
-    def matches(self, item) -> bool:
-        """Return whether ``item`` matches any indexed row asymmetrically."""
+    def matches_keys(
+        self,
+        query_exact: set[tuple[str, ...]] | frozenset[tuple[str, ...]],
+        query_prefix: set[tuple[str, ...]] | frozenset[tuple[str, ...]] = frozenset(),
+    ) -> bool:
+        """Return whether precomputed ``(query_exact, query_prefix)`` match any indexed row."""
 
         if not self.any_match_keys:
             return False
-        query_exact, query_prefix = book_row_exact_and_prefix_match_keys(item)
         return bool(
             (query_exact & self.any_match_keys)
             or (query_prefix & self.exact_match_keys)
         )
+
+    def matches(
+        self,
+        item,
+        *,
+        candidate_keys=None,
+    ) -> bool:
+        """Return whether ``item`` matches any indexed row asymmetrically."""
+
+        if not self.any_match_keys:
+            return False
+        if candidate_keys is None:
+            query_exact, query_prefix = book_row_exact_and_prefix_match_keys(item)
+        elif hasattr(candidate_keys, "exact_keys") and hasattr(
+            candidate_keys, "prefix_keys"
+        ):
+            query_exact = candidate_keys.exact_keys
+            query_prefix = candidate_keys.prefix_keys
+        else:
+            query_exact, query_prefix = candidate_keys
+        return self.matches_keys(query_exact, query_prefix)
 
     def matching_rows(self, item) -> list[object]:
         """Return deduplicated indexed rows matching ``item`` in insertion order."""

@@ -26,12 +26,17 @@ import httpx
 from .config import settings
 from .database import RestoreEpochError, fenced_async, row, rows, transaction, upsert_setting
 from .http_bounds import stream_bytes_async
-from .identity import ReadIdentityIndex, book_row_identity_match_keys
+from .identity import (
+    AsymmetricIdentityLookup,
+    ReadIdentityIndex,
+    book_row_exact_and_prefix_match_keys,
+)
 from .ingestion import (
     apply_eligible_source_attribution,
     read_identity_rows_with_current_verified_work_ids,
     resolve_eligible_candidate_sources,
 )
+from .quality import _projected_verified_identity_row
 from .security import BLOCKED_HOSTS, safe_error_message, validate_public_url
 
 
@@ -390,8 +395,9 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
     read_index = ReadIdentityIndex.from_reads(
         read_identity_rows_with_current_verified_work_ids(read_rows, read_metadata)
     )
-    shortlist_index = ReadIdentityIndex.from_reads(
-        rows(
+    shortlist_rows = [
+        projected
+        for srow in rows(
             "SELECT c.*,q.openlibrary_work_id quality_openlibrary_work_id,"
             "q.work_id quality_work_id,q.provider quality_provider,"
             "q.provider_id AS quality_provider_id,"
@@ -401,15 +407,26 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.status IN ('saved','imported')"
         )
-    )
+        if not read_index.matches(projected := _projected_verified_identity_row(srow))
+    ]
+    shortlist_lookup = AsymmetricIdentityLookup.from_rows(shortlist_rows)
     selected = []
-    seen_keys = set()
+    seen_exact_keys: set[tuple[str, ...]] = set()
+    seen_any_keys: set[tuple[str, ...]] = set()
     for item in result:
-        keys = book_row_identity_match_keys(item)
-        if read_index.matches(item) or shortlist_index.matches(item) or keys & seen_keys:
+        projected_item = _projected_verified_identity_row(item)
+        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected_item)
+        if (
+            read_index.matches(projected_item, candidate_keys=(exact_keys, prefix_keys))
+            or shortlist_lookup.matches_keys(exact_keys, prefix_keys)
+            or (exact_keys & seen_any_keys)
+            or (prefix_keys & seen_exact_keys)
+        ):
             continue
         selected.append(item)
-        seen_keys.update(keys)
+        seen_exact_keys.update(exact_keys)
+        seen_any_keys.update(exact_keys)
+        seen_any_keys.update(prefix_keys)
         if len(selected) >= config["maximum_books"]:
             break
     result = selected

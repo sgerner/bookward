@@ -1221,6 +1221,14 @@ def test_initialize_rejects_duplicate_migration_version_numbers(tmp_path: Path, 
     with pytest.raises(RuntimeError, match="unique sequential versions"):
         initialize(seed_demo=False)
 
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [*MIGRATIONS, (latest_version - 1, "SELECT 1;")],
+    )
+    with pytest.raises(RuntimeError, match="unique sequential versions"):
+        initialize(seed_demo=False)
+
 
 def test_rss_url_switch_and_404_clear_stale_rss_preserving_csv_and_undo_hidden(
     tmp_path: Path, monkeypatch
