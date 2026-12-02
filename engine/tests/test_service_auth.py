@@ -151,7 +151,7 @@ def test_engine_rate_limits_mismatch_warnings_and_reports_suppressed_counts_with
     for step in range(5):
         now[0] = 1000.0 + step * 5.0
         res = client.get(
-            "/auth/me\r\ninjected",
+            "/auth/me%0d%0ainjected",
             headers={"x-bookward-service": supplied_secret},
         )
         assert res.status_code == 403
@@ -164,6 +164,7 @@ def test_engine_rate_limits_mismatch_warnings_and_reports_suppressed_counts_with
     assert len(warnings) == 1
     assert "ENGINE_SERVICE_SECRET" in warnings[0]
     assert "AFTERWORD_SERVICE_SECRET" in warnings[0]
+    assert "/auth/meinjected" in warnings[0]
     assert "suppressed" not in warnings[0]
     assert "\r" not in warnings[0]
     assert "\n" not in warnings[0]
