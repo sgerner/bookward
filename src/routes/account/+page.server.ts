@@ -82,6 +82,7 @@ const fail = (
 		message: string;
 		fieldErrors?: Record<string, string>;
 		values?: Record<string, string>;
+		code?: string;
 		rateLimited?: true;
 		retryAfterSeconds?: number;
 	}
@@ -223,7 +224,8 @@ export const actions: Actions = {
 		} catch (error) {
 			return fail(error instanceof EngineError ? error.status : 503, {
 				formId: 'unlink',
-				message: error instanceof Error ? error.message : 'Login method could not be removed.'
+				message: error instanceof Error ? error.message : 'Login method could not be removed.',
+				...(error instanceof EngineError && error.code ? { code: error.code } : {})
 			});
 		}
 	},
@@ -239,7 +241,8 @@ export const actions: Actions = {
 		} catch (error) {
 			return fail(error instanceof EngineError ? error.status : 503, {
 				formId: 'revokeSession',
-				message: error instanceof Error ? error.message : 'Session could not be signed out.'
+				message: error instanceof Error ? error.message : 'Session could not be signed out.',
+				...(error instanceof EngineError && error.code ? { code: error.code } : {})
 			});
 		}
 	},
@@ -260,7 +263,8 @@ export const actions: Actions = {
 		} catch (error) {
 			return fail(error instanceof EngineError ? error.status : 503, {
 				formId: 'revokeOtherSessions',
-				message: error instanceof Error ? error.message : 'Other sessions could not be signed out.'
+				message: error instanceof Error ? error.message : 'Other sessions could not be signed out.',
+				...(error instanceof EngineError && error.code ? { code: error.code } : {})
 			});
 		}
 	},

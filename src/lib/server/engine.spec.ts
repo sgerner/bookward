@@ -12,7 +12,6 @@ import {
 	engineStream,
 	isEngineUnavailable,
 	isServiceAuthMismatch,
-	probeEngineServiceAuth,
 	resetServiceAuthWarningState,
 	sanitizeEngineCode,
 	sanitizeEngineMessage,
@@ -394,59 +393,35 @@ describe('private engine client', () => {
 		expect(warnSpy).toHaveBeenCalledTimes(2);
 		expect(warnSpy.mock.calls[1]?.[0]).toContain('(3 mismatched requests suppressed)');
 		expect(sanitizeEngineMessage(`Leaked ${engineSecret}`, 403)).toBe('Leaked [redacted]');
-	});
 
-	it('runs non-blocking startup health probe and warns only on service_auth_mismatch', async () => {
-		const probeSecret = ['probe', 'secret', 'fixture'].join('-');
-		const warnings: string[] = [];
-
+		// Non-mismatch 403 errors (e.g. must_change_password) stay 403 without triggering mismatch handling.
 		vi.stubGlobal(
 			'fetch',
 			vi.fn().mockResolvedValueOnce(
-				new Response(JSON.stringify({ ok: true }), {
-					status: 200,
-					headers: { 'content-type': 'application/json' }
-				})
+				new Response(
+					JSON.stringify({
+						detail: 'Password change required before continuing.',
+						code: 'must_change_password'
+					}),
+					{
+						status: 403,
+						headers: { 'content-type': 'application/json' }
+					}
+				)
 			)
 		);
-		await expect(
-			probeEngineServiceAuth(
-				{ ENGINE_URL: 'http://127.0.0.1:8000', ENGINE_SERVICE_SECRET: ` ${probeSecret} ` },
-				{ warn: (msg) => warnings.push(msg) }
-			)
-		).resolves.toBe(true);
-		expect(warnings).toHaveLength(0);
-
-		vi.stubGlobal(
-			'fetch',
-			vi.fn().mockResolvedValueOnce(
-				new Response(JSON.stringify({ code: SERVICE_AUTH_MISMATCH_CODE }), {
-					status: 403,
-					headers: { 'content-type': 'application/json' }
-				})
-			)
-		);
-		await expect(
-			probeEngineServiceAuth(
-				{ ENGINE_URL: 'http://127.0.0.1:8000', ENGINE_SERVICE_SECRET: probeSecret },
-				{ warn: (msg) => warnings.push(msg) }
-			)
-		).resolves.toBe(false);
-		expect(warnings).toHaveLength(1);
-		expect(warnings[0]).toContain('startup probe');
-		expect(warnings[0]).not.toContain(probeSecret);
-
-		// Transient connection refusal during startup returns false quietly without false mismatch warnings.
-		resetServiceAuthWarningState();
-		warnings.length = 0;
-		vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new TypeError('fetch failed')));
-		await expect(
-			probeEngineServiceAuth(
-				{ ENGINE_URL: 'http://127.0.0.1:8000', ENGINE_SERVICE_SECRET: probeSecret },
-				{ warn: (msg) => warnings.push(msg) }
-			)
-		).resolves.toBe(false);
-		expect(warnings).toHaveLength(0);
+		let domainForbidden: unknown;
+		try {
+			await engine('/api/overview');
+		} catch (error) {
+			domainForbidden = error;
+		}
+		expect(domainForbidden).toBeInstanceOf(EngineError);
+		expect((domainForbidden as EngineError).status).toBe(403);
+		expect((domainForbidden as EngineError).code).toBe('must_change_password');
+		expect(isServiceAuthMismatch(domainForbidden)).toBe(false);
+		expect(isEngineUnavailable(domainForbidden)).toBe(false);
+		expect(warnSpy).toHaveBeenCalledTimes(2);
 	});
 
 	it('maps User-Agent strings to allowlisted coarse labels and strips spoofed client label headers', async () => {

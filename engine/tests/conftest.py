@@ -101,18 +101,6 @@ def disable_background_loops(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def reset_service_auth_warnings() -> Any:
-    """Ensure service-auth mismatch warning cooldown state never leaks across tests."""
-    main_mod = sys.modules.get("afterword_engine.main")
-    if main_mod is not None:
-        main_mod._reset_service_auth_warning_state()
-    yield
-    main_mod = sys.modules.get("afterword_engine.main")
-    if main_mod is not None:
-        main_mod._reset_service_auth_warning_state()
-
-
-@pytest.fixture(autouse=True)
 def fast_kdf_defaults(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ):

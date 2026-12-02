@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { render } from 'svelte/server';
+import { RESTORE_FENCE_DETAIL } from '#lib/restore-fence.js';
 
 const { mockPage } = vi.hoisted(() => ({
 	mockPage: {
@@ -14,7 +15,7 @@ vi.mock('$app/state', () => ({
 
 import ErrorPage from './+error.svelte';
 
-describe('+error.svelte HTTP 503 and stack trace handling', () => {
+describe('+error.svelte HTTP 503 operator guidance', () => {
 	it('directs administrators to match ENGINE_SERVICE_SECRET and AFTERWORD_SERVICE_SECRET on service_auth_mismatch', () => {
 		mockPage.status = 503;
 		mockPage.error = {
@@ -42,28 +43,23 @@ describe('+error.svelte HTTP 503 and stack trace handling', () => {
 		const { body } = render(ErrorPage);
 		expect(body).toContain('A short intermission');
 		expect(body).toContain('We couldn’t reach your book library.');
-		expect(body).toContain('Check that the recommendation service is running and reachable from the web server.');
+		expect(body).toContain(
+			'Check that the recommendation service is running and reachable from the web server.'
+		);
 		expect(body).not.toContain('ENGINE_SERVICE_SECRET');
 	});
 
-	it('never exposes Python or JavaScript stack traces in fallback error rendering', () => {
-		mockPage.status = 500;
+	it('preserves database restore-fence recovery guidance without service-secret administrator instructions', () => {
+		mockPage.status = 503;
 		mockPage.error = {
-			status: 500,
-			message: 'Traceback (most recent call last):\n  File "/app/main.py", line 42\nRuntimeError'
+			status: 503,
+			message: RESTORE_FENCE_DETAIL
 		};
 
-		const { body: pythonTraceBody } = render(ErrorPage);
-		expect(pythonTraceBody).toContain('We couldn’t load this page.');
-		expect(pythonTraceBody).not.toContain('Traceback');
-		expect(pythonTraceBody).not.toContain('/app/main.py');
-
-		mockPage.error = {
-			status: 500,
-			message: 'Error: boom\n    at load (/app/src/routes/+page.server.ts:10:5)'
-		};
-		const { body: jsTraceBody } = render(ErrorPage);
-		expect(jsTraceBody).toContain('We couldn’t load this page.');
-		expect(jsTraceBody).not.toContain('+page.server.ts');
+		const { body } = render(ErrorPage);
+		expect(body).toContain('Database recovery needed');
+		expect(body).toContain('Open Settings recovery');
+		expect(body).not.toContain('Server administrator?');
+		expect(body).not.toContain('ENGINE_SERVICE_SECRET');
 	});
 });

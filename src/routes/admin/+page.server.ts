@@ -45,7 +45,8 @@ const failure = (
 		message: error instanceof Error ? error.message : 'Account operation failed.',
 		error: true as const,
 		fieldErrors,
-		...(values ? { values } : {})
+		...(values ? { values } : {}),
+		...(error instanceof EngineError && error.code ? { code: error.code } : {})
 	});
 
 export const load: PageServerLoad = async ({ locals }) => {

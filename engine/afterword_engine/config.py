@@ -1,4 +1,3 @@
-import os
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
@@ -58,23 +57,13 @@ class Settings(BaseSettings):
     llm_rerank_top_k: int = 24
     llm_rerank_timeout_seconds: float = 25.0
     llm_rerank_max_delta: float = 1.2
-    # A shared secret between the SvelteKit server and engine. Accepts either
-    # AFTERWORD_SERVICE_SECRET or ENGINE_SERVICE_SECRET when one is unset and
-    # trims surrounding whitespace.
+    # A shared secret between the SvelteKit server and engine. Leave blank only
+    # when both containers communicate on a private network.
     service_secret: str = ""
     oidc_issuer: str = ""
     oidc_client_id: str = ""
     oidc_client_secret: str = ""
     oidc_redirect_uri: str = ""
     oidc_auto_provision: bool = False
-
-    def __init__(self, **values):
-        if "service_secret" not in values:
-            afterword_secret = (os.environ.get("AFTERWORD_SERVICE_SECRET") or "").strip()
-            engine_secret = (os.environ.get("ENGINE_SERVICE_SECRET") or "").strip()
-            values["service_secret"] = afterword_secret or engine_secret
-        elif values["service_secret"] is not None:
-            values["service_secret"] = str(values["service_secret"]).strip()
-        super().__init__(**values)
 
 settings = Settings()

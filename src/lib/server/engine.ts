@@ -161,21 +161,6 @@ export function isServiceAuthMismatchResponse(
   );
 }
 
-export function engineUnavailableErrorBody(
-  reasonOrError?: EngineUnavailableReason | unknown
-): Omit<App.Error, 'status'> {
-  if (
-    reasonOrError === SERVICE_AUTH_MISMATCH_CODE ||
-    isServiceAuthMismatch(reasonOrError)
-  ) {
-    return {
-      message: SERVICE_AUTH_MISMATCH_MESSAGE,
-      code: SERVICE_AUTH_MISMATCH_CODE
-    };
-  }
-  return { message: ENGINE_UNAVAILABLE_MESSAGE };
-}
-
 export function throwEngineUnavailable(
   reasonOrError?: EngineUnavailableReason | unknown
 ): never {
@@ -188,6 +173,17 @@ export function throwEngineUnavailable(
     });
   }
   httpError(503, ENGINE_UNAVAILABLE_MESSAGE);
+}
+
+function toServiceAuthMismatchError(context: string): EngineError {
+  recordServiceAuthMismatchWarning(context);
+  return new EngineError(
+    SERVICE_AUTH_MISMATCH_MESSAGE,
+    503,
+    undefined,
+    true,
+    SERVICE_AUTH_MISMATCH_CODE
+  );
 }
 
 export function isEngineUnavailable(error: unknown): boolean {
@@ -337,14 +333,7 @@ export async function engine<T>(path: string, init?: RequestInit, timeoutMs = 30
       code?: unknown;
     };
     if (isServiceAuthMismatchResponse(response.status, response.headers, payload)) {
-      recordServiceAuthMismatchWarning('engine request');
-      throw new EngineError(
-        SERVICE_AUTH_MISMATCH_MESSAGE,
-        503,
-        undefined,
-        true,
-        SERVICE_AUTH_MISMATCH_CODE
-      );
+      throw toServiceAuthMismatchError('engine request');
     }
     throw new EngineError(
       sanitizeEngineMessage(payload.detail, response.status),
@@ -358,36 +347,6 @@ export async function engine<T>(path: string, init?: RequestInit, timeoutMs = 30
     return (await response.json()) as T;
   } catch {
     throw new EngineError(ENGINE_UNAVAILABLE_MESSAGE, 503, true);
-  }
-}
-
-export async function probeEngineServiceAuth(
-  runtimeEnv: NodeJS.ProcessEnv = process.env,
-  options: { warn?: (message: string) => void; timeoutMs?: number } = {}
-): Promise<boolean> {
-  const targetBase = (runtimeEnv.ENGINE_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
-  const headers = new Headers({
-    accept: 'application/json',
-    'x-bookward-service-probe': '1'
-  });
-  const serviceSecret = runtimeEnv.ENGINE_SERVICE_SECRET?.trim();
-  if (serviceSecret) headers.set('x-bookward-service', serviceSecret);
-  try {
-    const response = await fetch(`${targetBase}/api/health`, {
-      method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(options.timeoutMs ?? 5_000)
-    });
-    if (!response.ok) {
-      const payload = (await response.json().catch(() => ({}))) as { code?: string };
-      if (isServiceAuthMismatchResponse(response.status, response.headers, payload)) {
-        recordServiceAuthMismatchWarning('startup probe', { warn: options.warn });
-        return false;
-      }
-    }
-    return response.ok;
-  } catch {
-    return false;
   }
 }
 
@@ -412,14 +371,7 @@ export async function engineStream(path: string, init?: RequestInit): Promise<Re
       code?: unknown;
     };
     if (isServiceAuthMismatchResponse(response.status, response.headers, payload)) {
-      recordServiceAuthMismatchWarning('engine stream');
-      throw new EngineError(
-        SERVICE_AUTH_MISMATCH_MESSAGE,
-        503,
-        undefined,
-        true,
-        SERVICE_AUTH_MISMATCH_CODE
-      );
+      throw toServiceAuthMismatchError('engine stream');
     }
     throw new EngineError(
       sanitizeEngineMessage(payload.detail, response.status),

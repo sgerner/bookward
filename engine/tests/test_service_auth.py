@@ -5,12 +5,19 @@ import pytest
 from fastapi.testclient import TestClient
 
 from afterword_engine import main, profiles
-from afterword_engine.config import Settings, settings
+from afterword_engine.config import settings
 from afterword_engine.main import app
 
 
 OWNER_PASSWORD = f"owner-fixture-{uuid.uuid4().hex}"  # ggignore
 WRONG_PASSWORD = f"wrong-fixture-{uuid.uuid4().hex}"  # ggignore
+
+
+@pytest.fixture(autouse=True)
+def reset_service_auth_warnings():
+    main._reset_service_auth_warning_state()
+    yield
+    main._reset_service_auth_warning_state()
 
 
 @pytest.fixture()
@@ -23,38 +30,8 @@ def isolated_auth_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return admin
 
 
-def test_settings_accepts_either_service_secret_env_var_and_trims_whitespace(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    primary_secret = f"primary-{uuid.uuid4().hex}"
-    fallback_secret = f"fallback-{uuid.uuid4().hex}"
-    explicit_secret = f"explicit-{uuid.uuid4().hex}"
-
-    monkeypatch.delenv("AFTERWORD_SERVICE_SECRET", raising=False)
-    monkeypatch.delenv("ENGINE_SERVICE_SECRET", raising=False)
-    assert Settings().service_secret == ""
-
-    monkeypatch.setenv("AFTERWORD_SERVICE_SECRET", f"  {primary_secret}\n")
-    assert Settings().service_secret == primary_secret
-
-    monkeypatch.delenv("AFTERWORD_SERVICE_SECRET", raising=False)
-    monkeypatch.setenv("ENGINE_SERVICE_SECRET", f"\t{fallback_secret}  ")
-    assert Settings().service_secret == fallback_secret
-
-    # Blank AFTERWORD_SERVICE_SECRET falls back to ENGINE_SERVICE_SECRET.
-    monkeypatch.setenv("AFTERWORD_SERVICE_SECRET", "   ")
-    assert Settings().service_secret == fallback_secret
-
-    # When both are non-empty, AFTERWORD_SERVICE_SECRET wins on the engine.
-    monkeypatch.setenv("AFTERWORD_SERVICE_SECRET", f" {primary_secret} ")
-    assert Settings().service_secret == primary_secret
-
-    assert Settings(service_secret=f"  {explicit_secret}  ").service_secret == explicit_secret
-    assert Settings(service_secret="   ").service_secret == ""
-
-
-def test_engine_rejects_missing_unexpected_and_mismatched_service_headers_with_403(
-    isolated_auth_db, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+def test_engine_rejects_missing_unexpected_blank_repeated_and_mismatched_service_headers_with_403(
+    isolated_auth_db, monkeypatch: pytest.MonkeyPatch
 ):
     configured_secret = f"engine-svc-{uuid.uuid4().hex}"
     web_secret = f"web-svc-{uuid.uuid4().hex}"
@@ -62,15 +39,18 @@ def test_engine_rejects_missing_unexpected_and_mismatched_service_headers_with_4
 
     # 1. Engine has empty secret, web sends x-bookward-service -> HTTP 403 service_auth_mismatch.
     monkeypatch.setattr(settings, "service_secret", "")
-    caplog.clear()
     unexpected = client.get("/auth/config", headers={"x-bookward-service": web_secret})
     assert unexpected.status_code == 403
-    assert unexpected.json()["code"] == "service_auth_mismatch"
+    assert unexpected.json() == {
+        "detail": main.SERVICE_AUTH_MISMATCH_DETAIL,
+        "code": "service_auth_mismatch",
+    }
     assert unexpected.headers.get("x-bookward-error-code") == "service_auth_mismatch"
     assert unexpected.headers.get("cache-control") == "no-store"
     assert web_secret not in unexpected.text
 
-    # 2. Engine has secret configured (with surrounding whitespace), missing/blank/mismatched header -> 403.
+    # 2. Engine has secret configured (with surrounding whitespace); missing, blank, repeated,
+    #    or mismatched x-bookward-service headers all return HTTP 403 service_auth_mismatch.
     monkeypatch.setattr(settings, "service_secret", f"  {configured_secret}  ")
     missing = client.get("/auth/config")
     assert missing.status_code == 403
@@ -79,6 +59,16 @@ def test_engine_rejects_missing_unexpected_and_mismatched_service_headers_with_4
     blank = client.get("/auth/config", headers={"x-bookward-service": "   "})
     assert blank.status_code == 403
     assert blank.json()["code"] == "service_auth_mismatch"
+
+    repeated = client.get(
+        "/auth/config",
+        headers=[
+            ("x-bookward-service", configured_secret),
+            ("x-bookward-service", configured_secret),
+        ],
+    )
+    assert repeated.status_code == 403
+    assert repeated.json()["code"] == "service_auth_mismatch"
 
     mismatched = client.get("/auth/config", headers={"x-bookward-service": web_secret})
     assert mismatched.status_code == 403
@@ -92,57 +82,24 @@ def test_engine_rejects_missing_unexpected_and_mismatched_service_headers_with_4
     assert matched.json()["local_login_enabled"] is True
 
 
-def test_health_endpoint_preserves_unauthenticated_200_and_validates_supplied_or_probed_credentials(
+def test_health_endpoint_remains_unauthenticated_when_service_secret_is_set(
     isolated_auth_db, monkeypatch: pytest.MonkeyPatch
 ):
     configured_secret = f"health-svc-{uuid.uuid4().hex}"
-    wrong_secret = f"wrong-svc-{uuid.uuid4().hex}"
     client = TestClient(app)
 
-    # Unauthenticated Docker HEALTHCHECK calls return 200 whether service_secret is unset or set.
     monkeypatch.setattr(settings, "service_secret", "")
     unauth_empty = client.get("/api/health")
     assert unauth_empty.status_code == 200
     assert unauth_empty.json() == {"ok": True}
-
-    # Probe without x-bookward-service succeeds when engine secret is also empty.
-    probe_empty = client.get("/api/health", headers={"x-bookward-service-probe": "1"})
-    assert probe_empty.status_code == 200
-    assert probe_empty.json() == {"ok": True}
-
-    # Unexpected x-bookward-service on /api/health when engine secret is empty returns 403.
-    unexpected_health = client.get("/api/health", headers={"x-bookward-service": wrong_secret})
-    assert unexpected_health.status_code == 403
-    assert unexpected_health.json()["code"] == "service_auth_mismatch"
 
     monkeypatch.setattr(settings, "service_secret", configured_secret)
     unauth_configured = client.get("/api/health")
     assert unauth_configured.status_code == 200
     assert unauth_configured.json() == {"ok": True}
 
-    # Startup probe without x-bookward-service fails with 403 when engine requires a secret.
-    probe_missing = client.get("/api/health", headers={"x-bookward-service-probe": "1"})
-    assert probe_missing.status_code == 403
-    assert probe_missing.json()["code"] == "service_auth_mismatch"
 
-    # Mismatched x-bookward-service on /api/health returns 403.
-    probe_wrong = client.get(
-        "/api/health",
-        headers={"x-bookward-service": wrong_secret, "x-bookward-service-probe": "1"},
-    )
-    assert probe_wrong.status_code == 403
-    assert probe_wrong.json()["code"] == "service_auth_mismatch"
-
-    # Matching x-bookward-service on /api/health returns 200.
-    probe_valid = client.get(
-        "/api/health",
-        headers={"x-bookward-service": configured_secret, "x-bookward-service-probe": "1"},
-    )
-    assert probe_valid.status_code == 200
-    assert probe_valid.json() == {"ok": True}
-
-
-def test_expired_sessions_and_wrong_passwords_still_return_401_without_service_auth_mismatch(
+def test_expired_sessions_wrong_passwords_and_domain_403s_stay_distinct_from_service_auth_mismatch(
     isolated_auth_db, monkeypatch: pytest.MonkeyPatch
 ):
     configured_secret = f"auth-svc-{uuid.uuid4().hex}"
@@ -167,6 +124,15 @@ def test_expired_sessions_and_wrong_passwords_still_return_401_without_service_a
     assert "code" not in bad_login.json()
     assert "service_auth_mismatch" not in bad_login.text
 
+    setup_locked = client.post(
+        "/auth/setup",
+        json={"username": "second-admin", "password": OWNER_PASSWORD},
+        headers=headers,
+    )
+    assert setup_locked.status_code == 403
+    assert setup_locked.json().get("code") != "service_auth_mismatch"
+    assert setup_locked.headers.get("x-bookward-error-code") != "service_auth_mismatch"
+
 
 def test_engine_rate_limits_mismatch_warnings_and_reports_suppressed_counts_without_secrets(
     isolated_auth_db, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -185,7 +151,7 @@ def test_engine_rate_limits_mismatch_warnings_and_reports_suppressed_counts_with
     for step in range(5):
         now[0] = 1000.0 + step * 5.0
         res = client.get(
-            "/auth/me%0d%0ainjected",
+            "/auth/me\r\ninjected",
             headers={"x-bookward-service": supplied_secret},
         )
         assert res.status_code == 403
@@ -207,8 +173,8 @@ def test_engine_rate_limits_mismatch_warnings_and_reports_suppressed_counts_with
     # Advance past the cooldown window; the next mismatch logs once with 4 suppressed requests.
     now[0] = 1000.0 + main.SERVICE_AUTH_WARN_COOLDOWN_SECONDS + 1.0
     res_after = client.get(
-        "/api/health",
-        headers={"x-bookward-service": supplied_secret, "x-bookward-service-probe": "1"},
+        "/auth/config",
+        headers={"x-bookward-service": supplied_secret},
     )
     assert res_after.status_code == 403
 

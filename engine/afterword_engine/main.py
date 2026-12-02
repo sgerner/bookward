@@ -1692,7 +1692,7 @@ app.add_middleware(
     # API.
     allow_origins=[settings.cors_origin],
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["accept", "content-type", "authorization", "x-api-key", "idempotency-key", "x-bookward-service", "x-bookward-service-probe", "x-bookward-session", "x-oidc-state"],
+    allow_headers=["accept", "content-type", "authorization", "x-api-key", "idempotency-key", "x-bookward-service", "x-bookward-session", "x-oidc-state"],
     allow_credentials=False,
 )
 
@@ -3694,14 +3694,7 @@ def overview_payload(
 
 
 @app.get("/api/health")
-async def health(request: Request):
-    if (
-        "x-bookward-service" in request.headers
-        or request.headers.get("x-bookward-service-probe") == "1"
-    ):
-        mismatch_response, _ = _verify_service_auth(request)
-        if mismatch_response is not None:
-            return mismatch_response
+async def health():
     return {"ok": True}
 
 
@@ -7009,8 +7002,8 @@ def api_root():
 
 
 @api_v1.get("/health")
-async def api_health(request: Request):
-    return await health(request)
+async def api_health():
+    return await health()
 
 
 @api_v1.get("/me")

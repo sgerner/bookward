@@ -120,6 +120,22 @@ describe('login page loader', () => {
 			status: 503,
 			body: { code: SERVICE_AUTH_MISMATCH_CODE, message: SERVICE_AUTH_MISMATCH_MESSAGE }
 		});
+
+		engine.mockRejectedValueOnce(
+			new EngineError(
+				SERVICE_AUTH_MISMATCH_MESSAGE,
+				503,
+				undefined,
+				true,
+				SERVICE_AUTH_MISMATCH_CODE
+			)
+		);
+		await expect(
+			load({ url: new URL('https://bookward.test/login'), locals: {} } as never)
+		).rejects.toMatchObject({
+			status: 503,
+			body: { code: SERVICE_AUTH_MISMATCH_CODE, message: SERVICE_AUTH_MISMATCH_MESSAGE }
+		});
 	});
 
 	it('forwards client IPs and distinguishes HTTP 429 wait guidance from HTTP 401 errors', async () => {
@@ -417,5 +433,39 @@ describe('login page actions', () => {
 			}
 		});
 		assertNoPasswordEcho(engineResult, lockedSetupCandidate);
+
+		engine.mockRejectedValueOnce(
+			new EngineError(
+				SERVICE_AUTH_MISMATCH_MESSAGE,
+				503,
+				undefined,
+				true,
+				SERVICE_AUTH_MISMATCH_CODE
+			)
+		);
+		const mismatchSetupCandidate = makeLongInput();
+		const mismatchSetupBody = new FormData();
+		mismatchSetupBody.set('username', 'admin');
+		mismatchSetupBody.set('password', mismatchSetupCandidate);
+		const mismatchSetupResult = await actions.setup!({
+			request: new Request('https://bookward.test/login?/setup', {
+				method: 'POST',
+				body: mismatchSetupBody
+			}),
+			cookies: { set: vi.fn() },
+			url: new URL('https://bookward.test/login')
+		} as never);
+		expect(mismatchSetupResult).toMatchObject({
+			status: 503,
+			data: {
+				formId: 'setup',
+				error: true,
+				code: SERVICE_AUTH_MISMATCH_CODE,
+				message: SERVICE_AUTH_MISMATCH_MESSAGE,
+				fieldErrors: {},
+				values: { username: 'admin' }
+			}
+		});
+		assertNoPasswordEcho(mismatchSetupResult, mismatchSetupCandidate);
 	});
 });

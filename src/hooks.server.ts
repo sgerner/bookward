@@ -11,8 +11,6 @@ import {
 	engine,
 	isPayloadTooLarge,
 	isServiceAuthMismatch,
-	probeEngineServiceAuth,
-	resetServiceAuthWarningState,
 	validateClientIpConfig
 } from '#lib/server/engine.js';
 import {
@@ -164,6 +162,31 @@ function wantsJsonAuthError(request: Request, path: string) {
 	return path.startsWith('/api/') || (request.headers.get('x-sveltekit-action') === 'true' && !path.startsWith('/auth/'));
 }
 
+function unauthenticatedResponse(
+	event: Parameters<Handle>[0]['event'],
+	path: string
+): Response {
+	// Enhanced SvelteKit actions outside `/auth/*` get JSON 401; native form posts redirect.
+	if (wantsJsonAuthError(event.request, path)) return jsonError(401, AUTH_REQUIRED_DETAIL);
+	if (path === '/auth/logout') throw redirect(303, '/login?manual=1');
+	const next = `${event.url.pathname}${event.url.search}`;
+	throw redirect(303, `/login?next=${encodeURIComponent(next)}`);
+}
+
+function unavailableDetail(reason?: EngineUnavailableReason): string {
+	return reason === SERVICE_AUTH_MISMATCH_CODE
+		? SERVICE_AUTH_MISMATCH_MESSAGE
+		: ENGINE_UNAVAILABLE_MESSAGE;
+}
+
+function unavailableJsonError(reason?: EngineUnavailableReason): Response {
+	return jsonError(
+		503,
+		unavailableDetail(reason),
+		reason === SERVICE_AUTH_MISMATCH_CODE ? SERVICE_AUTH_MISMATCH_CODE : undefined
+	);
+}
+
 async function sessionUser(token: string): Promise<SessionLookup> {
 	try {
 		const user = await engine<NonNullable<App.Locals['user']>>('/auth/me', {
@@ -205,8 +228,6 @@ async function submittedProfile(request: Request): Promise<string> {
 
 export const init: ServerInit = () => {
 	validateClientIpConfig(process.env, { warn: console.warn });
-	resetServiceAuthWarningState();
-	void probeEngineServiceAuth(process.env, { warn: console.warn });
 };
 
 export const handle: Handle = async ({ event, resolve }) => {
@@ -261,11 +282,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 		}
 
 		if (!session && path !== '/login' && !callback) {
-			// Enhanced SvelteKit actions outside `/auth/*` get JSON 401; native form posts redirect.
-			if (wantsJsonAuthError(event.request, path)) return jsonError(401, AUTH_REQUIRED_DETAIL);
-			if (path === '/auth/logout') throw redirect(303, '/login?manual=1');
-			const next = `${event.url.pathname}${event.url.search}`;
-			throw redirect(303, `/login?next=${encodeURIComponent(next)}`);
+			return unauthenticatedResponse(event, path);
 		}
 
 		if (!session) return withSecurityHeaders(await resolve(event));
@@ -274,27 +291,23 @@ export const handle: Handle = async ({ event, resolve }) => {
 		if (lookup.status === 'unauthenticated') {
 			event.cookies.delete(SESSION_COOKIE, sessionCookieDeleteOptions(event.url));
 			if (callback) return withSecurityHeaders(await resolve(event));
-			// Enhanced SvelteKit actions outside `/auth/*` get JSON 401; native form posts redirect.
-			if (wantsJsonAuthError(event.request, path)) return jsonError(401, AUTH_REQUIRED_DETAIL);
-			if (path === '/auth/logout') throw redirect(303, '/login?manual=1');
-			throw redirect(303, `/login?next=${encodeURIComponent(`${event.url.pathname}${event.url.search}`)}`);
+			return unauthenticatedResponse(event, path);
 		}
 		if (lookup.status === 'unavailable') {
-			const unavailableDetail =
-				lookup.reason === SERVICE_AUTH_MISMATCH_CODE
-					? SERVICE_AUTH_MISMATCH_MESSAGE
-					: ENGINE_UNAVAILABLE_MESSAGE;
-			const unavailableCode =
-				lookup.reason === SERVICE_AUTH_MISMATCH_CODE ? SERVICE_AUTH_MISMATCH_CODE : undefined;
 			if (path.startsWith('/api/') || mutation) {
 				if (path === '/auth/logout') {
 					event.cookies.delete(SESSION_COOKIE, sessionCookieDeleteOptions(event.url));
 					throw redirect(303, '/login?manual=1');
 				}
-				return jsonError(503, unavailableDetail, unavailableCode);
+				return unavailableJsonError(lookup.reason);
 			}
 			if (sessionBoundOidcStart) {
-				return withSecurityHeaders(new Response(unavailableDetail, { status: 503, headers: { 'cache-control': 'no-store' } }));
+				return withSecurityHeaders(
+					new Response(unavailableDetail(lookup.reason), {
+						status: 503,
+						headers: { 'cache-control': 'no-store' }
+					})
+				);
 			}
 			event.locals.engineUnavailable = true;
 			event.locals.engineUnavailableReason = lookup.reason;
