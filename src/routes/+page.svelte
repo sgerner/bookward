@@ -4216,7 +4216,6 @@
             <article
               data-book-card={book.id}
               use:trackRecommendation={{ candidateId: book.id }}
-              in:fly={{ y: 18, duration: motionDuration(380), delay: motionDelay(index) }}
               out:fade={{ duration: motionDuration(160) }}
               animate:flip={{ duration: motionDuration(360) }}
               class={`relative isolate card group grid min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 ${openReadMenuId === book.id ? "z-30 overflow-visible" : "overflow-hidden"} sm:grid-cols-[10rem_minmax(0,1fr)] ${index === 0 && view === "discover" ? "lg:col-span-2 lg:grid-cols-[12rem_minmax(0,1fr)]" : ""}`}
@@ -4230,13 +4229,14 @@
                 onclick={() => toggleRecommendationDetails(book.id)}
               >
                 {#if book.cover_url}<img
-                    in:fade={{ duration: motionDuration(340) }}
                     class="absolute inset-0 h-full w-full scale-105 object-cover opacity-75 blur-[2px] sm:scale-100 sm:opacity-100 sm:blur-none sm:transition sm:duration-500 sm:group-hover:scale-[1.05]"
                     src={book.cover_url}
                     alt=""
                     width="160"
                     height="240"
-                    loading={index > 2 ? "lazy" : "eager"}
+                    loading={index === 0 ? "eager" : "lazy"}
+                    fetchpriority={index === 0 && view === "discover" ? "high" : "auto"}
+                    decoding={index === 0 ? "auto" : "async"}
                     onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)}
                   />{/if}
               </BookCoverTrigger>
