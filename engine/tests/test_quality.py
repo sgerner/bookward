@@ -3703,6 +3703,143 @@ def test_candidate_quality_audit_remaining_matches_apple_books_retry_and_work_id
     assert candidate_quality_audit_remaining(mode="incremental") == 3
 
 
+@respx.mock
+def test_audit_resolves_isbn_backed_unknown_author_and_preserves_unescaped_xml_descriptions(
+    database, monkeypatch
+):
+    import socket
+    from afterword_engine.ingestion import scan_source
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("UPDATE candidates SET status='rejected'")
+        source_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle) VALUES(?,?,1,'web','permanent')",
+            ("Bookstore RSS", "https://bookstore.example.test/rss.xml"),
+        ).lastrowid
+
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <channel>
+        <title>Bookstore Picks</title>
+        <item>
+          <title>Dune</title>
+          <isbn>9780441172719</isbn>
+          <description>&amp;lt;p&amp;gt;Paul Atreides arrives on desert planet Arrakis.&amp;lt;/p&amp;gt;</description>
+          <category>Science Fiction</category>
+          <enclosure url="https://bookstore.example.test/covers/dune.jpg" type="image/jpeg" />
+          <link>https://bookstore.example.test/books/9780441172719</link>
+        </item>
+        <item>
+          <title>Book Review: Piranesi by Susanna Clarke</title>
+          <dc:creator>Staff Critic</dc:creator>
+          <description>&amp;lt;p&amp;gt;A labyrinth of halls flooded by oceanic tides.&amp;lt;/p&amp;gt;</description>
+          <category>Fantasy</category>
+          <enclosure url="https://bookstore.example.test/covers/piranesi.jpg" type="image/jpeg" />
+          <link>https://bookstore.example.test/reviews/piranesi</link>
+        </item>
+        <item>
+          <title>Store Holiday Schedule</title>
+          <description>Closed on Tuesday.</description>
+          <link>https://bookstore.example.test/news/schedule</link>
+        </item>
+      </channel>
+    </rss>"""
+
+    respx.get("https://93.184.216.34/rss.xml").mock(
+        return_value=httpx.Response(
+            200, headers={"content-type": "application/rss+xml"}, text=rss_xml
+        )
+    )
+
+    ol_calls: list[dict[str, str]] = []
+
+    def ol_handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        ol_calls.append(params)
+        if params.get("isbn") == "9780441172719":
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL893415W",
+                            "title": "Dune",
+                            "author_name": ["Frank Herbert"],
+                            "isbn": ["9780441172719"],
+                        }
+                    ]
+                },
+            )
+        if "Piranesi" in params.get("title", ""):
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL20856847W",
+                            "title": "Piranesi",
+                            "author_name": ["Susanna Clarke"],
+                            "isbn": ["9781635575637"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"docs": []})
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(side_effect=ol_handler)
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(APPLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"results": []}))
+
+    source_row = row("SELECT * FROM sources WHERE id=?", (source_id,))
+    collected = asyncio.run(scan_source(source_row))
+    assert collected == 3
+
+    audit_summary = asyncio.run(audit_candidates(only_pending=True))
+    assert audit_summary["accepted"] == 2
+    assert audit_summary["rejected"] >= 1
+
+    dune = row("SELECT * FROM candidates WHERE source_id=? AND title='Dune'", (source_id,))
+    dune_q = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (dune["id"],))
+    dune_prov = row(
+        "SELECT provider FROM metadata_field_provenance "
+        "WHERE entity_type='candidate' AND entity_id=? AND field='description'",
+        (dune["id"],),
+    )
+    assert dune["author"] == "Frank Herbert"
+    assert "frank herbert" in dune["normalized_key"]
+    assert dune["description"] == "Paul Atreides arrives on desert planet Arrakis."
+    assert "<p>" not in dune["description"]
+    assert dune_q["quality_status"] == "accepted"
+    assert dune_prov["provider"] == "source"
+    assert "unknown_author" not in json.loads(dune_q["flags_json"])
+
+    piranesi = row("SELECT * FROM candidates WHERE source_id=? AND title='Piranesi'", (source_id,))
+    piranesi_q = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (piranesi["id"],))
+    assert piranesi["author"] == "Susanna Clarke"
+    assert piranesi["cover_url"] == "https://bookstore.example.test/covers/piranesi.jpg"
+    assert json.loads(piranesi["genres"]) == ["Fantasy"]
+    assert "<p>" not in piranesi["description"]
+    assert piranesi_q["quality_status"] == "accepted"
+
+    holiday = row(
+        "SELECT * FROM candidates WHERE source_id=? AND title='Store Holiday Schedule'",
+        (source_id,),
+    )
+    holiday_q = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (holiday["id"],))
+    assert holiday_q["quality_status"] == "rejected"
+    assert "unknown_author" in json.loads(holiday_q["flags_json"])
+    assert not any("Holiday" in call.get("title", "") for call in ol_calls)
+
+
+
 def test_title_similarity_blocks_cross_volume_matches_and_preserves_same_volume_variants():
     from afterword_engine.quality import _title_similarity
 

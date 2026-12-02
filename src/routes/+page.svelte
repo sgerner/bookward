@@ -186,6 +186,18 @@
       includeGenres: string;
       excludeGenres: string;
     };
+    sourceZeroMatchConfirm?: {
+      label: string;
+      url: string;
+      lifecycle: "permanent" | "one_time";
+      includeGenres: string;
+      excludeGenres: string;
+      rawCount: number;
+    };
+    editZeroMatchConfirm?: {
+      id: number;
+      rawCount: number;
+    };
     opmlImport?: {
       imported: number;
       duplicates: number;
@@ -5087,8 +5099,26 @@
                                     </p>
                                     <InlineAlert
                                       size="sm"
-                                      message={formState?.error && formState?.editSource?.id === source.id ? formState.message : ""}
+                                      message={formState?.error && formState?.editSource?.id === source.id && formState?.editZeroMatchConfirm?.id !== source.id ? formState.message : ""}
                                     />
+                                    {#if formState?.editZeroMatchConfirm?.id === source.id}
+                                      <div
+                                        class="space-y-2 border-l-2 border-warning-500 preset-tonal-warning p-3 text-xs leading-5"
+                                        role="alert"
+                                      >
+                                        <p class="font-medium">
+                                          0 of {formState.editZeroMatchConfirm.rawCount} book{formState.editZeroMatchConfirm.rawCount === 1 ? "" : "s"} in this feed matched the active genre filters. Existing candidates will be retained, and no new books will import until a title matches.
+                                        </p>
+                                        <button
+                                          class="btn btn-sm btn-reflow min-h-9 preset-filled-warning-500"
+                                          type="submit"
+                                          name="confirmZeroMatch"
+                                          value="1"
+                                          disabled={isPending(`edit-source-${source.id}`)}
+                                          aria-busy={isPending(`edit-source-${source.id}`)}
+                                        ><TriangleAlert size={14} /> Confirm &amp; save zero-match source</button>
+                                      </div>
+                                    {/if}
                                     <button
                                       class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
                                       type="submit"
@@ -5332,6 +5362,7 @@
                     >Name (optional)<input
                       class="input mt-2 w-full min-w-0 max-w-full"
                       name="label"
+                      value={formState?.sourceZeroMatchConfirm?.label ?? ""}
                       placeholder="Defaults to the website name"
                     /></label
                   ><label
@@ -5340,16 +5371,20 @@
                       class="input mt-2 w-full min-w-0 max-w-full"
                       name="url"
                       type="url"
+                      value={formState?.sourceZeroMatchConfirm?.url ?? ""}
                       placeholder="https://…"
                       required
                     /></label
                   ><label
                     class="mt-4 block text-sm font-medium text-surface-800-200"
                     >Source type<select class="select mt-2 w-full min-w-0 max-w-full" name="lifecycle">
-                      <option value="permanent">Permanent feed · keep it fresh</option>
-                      <option value="one_time">One-time import · scan once</option>
+                      <option value="permanent" selected={(formState?.sourceZeroMatchConfirm?.lifecycle ?? "permanent") === "permanent"}>Permanent feed · keep it fresh</option>
+                      <option value="one_time" selected={formState?.sourceZeroMatchConfirm?.lifecycle === "one_time"}>One-time import · scan once</option>
                     </select></label
-                  ><details class="mt-4 border-l-2 border-tertiary-500/30 pl-3">
+                  ><details
+                    class="mt-4 border-l-2 border-tertiary-500/30 pl-3"
+                    open={Boolean(formState?.sourceZeroMatchConfirm) || undefined}
+                  >
                     <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-tertiary-600-400 hover:text-tertiary-500-300">
                       Optional filters
                     </summary>
@@ -5359,6 +5394,7 @@
                         <input
                           class="input mt-1 w-full min-w-0 max-w-full text-sm"
                           name="includeGenres"
+                          value={formState?.sourceZeroMatchConfirm?.includeGenres ?? ""}
                           placeholder="science fiction, fantasy"
                         />
                       </label>
@@ -5367,6 +5403,7 @@
                         <input
                           class="input mt-1 w-full min-w-0 max-w-full text-sm"
                           name="excludeGenres"
+                          value={formState?.sourceZeroMatchConfirm?.excludeGenres ?? ""}
                           placeholder="romance, cookbook"
                         />
                       </label>
@@ -5375,7 +5412,22 @@
                       </p>
                     </div>
                   </details
-                  ><button
+                  >{#if formState?.sourceZeroMatchConfirm}<div
+                      class="mt-4 space-y-2.5 border-l-2 border-warning-500 preset-tonal-warning p-3 text-xs leading-5"
+                      role="alert"
+                    >
+                      <p class="font-medium">
+                        0 of {formState.sourceZeroMatchConfirm.rawCount} book{formState.sourceZeroMatchConfirm.rawCount === 1 ? "" : "s"} in this feed matched these filters. Confirm to add the source anyway.
+                      </p>
+                      <button
+                        class="btn btn-reflow min-h-11 w-full preset-filled-warning-500"
+                        type="submit"
+                        name="confirmZeroMatch"
+                        value="1"
+                        disabled={isPending("source")}
+                        aria-busy={isPending("source")}
+                      ><TriangleAlert size={16} /> Confirm &amp; add zero-match source</button>
+                    </div>{/if}<button
                     class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-tertiary-500"
                     type="submit"
                     disabled={isPending("source")}

@@ -916,7 +916,53 @@ def _load_association_job_inputs() -> tuple[dict[str, Any], list[dict[str, Any]]
     return safe_association_settings(), rows("SELECT * FROM reads ORDER BY id")
 
 
+def sync_post_audit_source_health() -> int:
+    """Reconcile web source health after candidate quality audits complete."""
+
+    updated = 0
+    with transaction() as con:
+        candidates_by_source = con.execute(
+            """SELECT
+                s.id AS source_id,
+                s.last_status AS last_status,
+                COALESCE(SUM(CASE WHEN COALESCE(q.quality_status, 'pending') = 'accepted' THEN 1 ELSE 0 END), 0) AS accepted_count,
+                COALESCE(SUM(CASE WHEN COALESCE(q.quality_status, 'pending') = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count,
+                COUNT(c.id) AS total_count
+            FROM sources s
+            LEFT JOIN candidates c ON (
+                EXISTS (
+                    SELECT 1 FROM candidate_sources cs
+                    WHERE cs.candidate_id = c.id AND cs.source_id = s.id
+                )
+                OR c.source_id = s.id
+            )
+            LEFT JOIN candidate_quality q ON q.candidate_id = c.id
+            WHERE s.kind = 'web'
+              AND (s.last_status LIKE 'ok:%' OR s.last_status = 'unverified:0')
+            GROUP BY s.id, s.last_status"""
+        ).fetchall()
+        for entry in candidates_by_source:
+            current_status = str(entry["last_status"] or "")
+            accepted_count = int(entry["accepted_count"] or 0)
+            pending_count = int(entry["pending_count"] or 0)
+            total_count = int(entry["total_count"] or 0)
+            next_status = current_status
+            if current_status.startswith("ok:"):
+                if total_count > 0 and accepted_count == 0 and pending_count == 0:
+                    next_status = "unverified:0"
+            elif current_status == "unverified:0" and accepted_count > 0:
+                next_status = f"ok:{accepted_count}"
+            if next_status != current_status:
+                con.execute(
+                    "UPDATE sources SET last_status=? WHERE id=?",
+                    (next_status, entry["source_id"]),
+                )
+                updated += 1
+    return updated
+
+
 def _enqueue_post_audit_jobs(*, check_followup: bool = True) -> None:
+    sync_post_audit_source_health()
     if check_followup:
         _enqueue_candidate_quality_followup()
     _enqueue_metadata_if_remaining()
@@ -951,6 +997,7 @@ def _finish_candidate_quality_batch_job(
     started_at: str,
 ) -> dict[str, Any]:
     stopped = bool(quality.get("stopped"))
+    sync_post_audit_source_health()
     remaining = finish_candidate_quality_batch(
         mode=mode,
         started_at=started_at,
@@ -1011,6 +1058,7 @@ def _finish_candidate_quality_recovery_job(
     started: float,
     quality: dict[str, Any],
 ) -> tuple[bool, str | None]:
+    sync_post_audit_source_health()
     after_ts = _recovery_clock()
     followup_deferred = False
     followup_job_id = None
@@ -1364,7 +1412,7 @@ async def handle_job(kind: str):
                 "AND kind NOT IN ('builtin','association') "
                 "AND (lifecycle='permanent' OR ("
                 "lifecycle='one_time' AND last_scanned_at IS NULL "
-                "AND NOT (last_attempted_at IS NOT NULL AND COALESCE(last_status,'') IN ('empty:0','filtered:0'))"
+                "AND NOT (last_attempted_at IS NOT NULL AND COALESCE(last_status,'') IN ('empty:0','filtered:0','unverified:0'))"
                 ")) "
                 "ORDER BY id ASC",
             )
@@ -6098,7 +6146,8 @@ def _one_time_source_completed(source) -> bool:
         source["last_scanned_at"]
         or (
             source["last_attempted_at"]
-            and str(source["last_status"] or "") in {"empty:0", "filtered:0"}
+            and str(source["last_status"] or "")
+            in {"empty:0", "filtered:0", "unverified:0"}
         )
     )
 
