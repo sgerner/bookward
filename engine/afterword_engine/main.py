@@ -3328,7 +3328,9 @@ def _complete_tracked_recommendations(
                             direct_exception = exc
                             LOGGER.warning(
                                 "LLM reranker failed; preserving personalized slate: %s",
-                                safe_error_message(exc),
+                                llm_reranker.sanitize_llm_error(
+                                    exc, api_key=llm_cfg["api_key"]
+                                ),
                             )
                             recommended = unreranked_recommended
                             llm_diag = {"applied": False, "reason": "fallback"}
@@ -3340,14 +3342,19 @@ def _complete_tracked_recommendations(
                                 error="",
                                 private=prepared.get("private"),
                             )
-                        elif llm_diag.get("reason") == "fallback":
+                        elif not llm_diag.get("applied") and llm_diag.get("reason") in {
+                            "fallback",
+                            "no_valid_ids",
+                        }:
+                            default_err = (
+                                "LLM rankings did not match any candidate IDs"
+                                if llm_diag.get("reason") == "no_valid_ids"
+                                else "LLM reranking request failed"
+                            )
                             raw_err = (
                                 direct_exception
                                 if direct_exception is not None
-                                else (
-                                    llm_reranker.last_rerank_error()
-                                    or "LLM reranking request failed"
-                                )
+                                else (llm_reranker.last_rerank_error() or default_err)
                             )
                             err_msg = llm_reranker.sanitize_llm_error(
                                 raw_err,
@@ -6005,17 +6012,14 @@ def _saved_llm_target_matches(
         else settings.llm_rerank_api_url.strip()
     )
     saved_provider = current.get("llm_rerank_provider", "").strip().lower()
-    try:
-        saved_mode = llm_reranker.normalize_llm_rerank_mode(
-            current.get("llm_rerank_mode", ""), allow_blank=True
-        )
-    except ValueError:
-        saved_mode = ""
+    saved_mode = llm_reranker.effective_llm_rerank_mode(
+        current.get("llm_rerank_mode", "")
+    )
     req_provider = saved_provider if provider is None else provider.strip().lower()
     req_mode = (
         saved_mode
         if mode is None
-        else llm_reranker.normalize_llm_rerank_mode(mode, allow_blank=True)
+        else llm_reranker.effective_llm_rerank_mode(mode)
     )
     saved_origin = llm_reranker.normalized_llm_origin(saved_url)
     target_origin = llm_reranker.normalized_llm_origin(target_url)
@@ -6055,6 +6059,10 @@ def update_llm_rerank_settings(payload: LLMRerankSettingsIn):
             400, llm_reranker.sanitize_llm_error(exc, api_key=provided_key)
         ) from exc
     req_url = payload.api_url.strip()
+    if provided_key and not req_url:
+        raise HTTPException(
+            400, "LLM API URL is required when providing an API key"
+        )
     effective_url = req_url or settings.llm_rerank_api_url
     effective_model = payload.model.strip() or settings.llm_rerank_model
     same_saved_target = _saved_llm_target_matches(
@@ -6116,7 +6124,10 @@ def update_llm_rerank_settings(payload: LLMRerankSettingsIn):
         or effective_key != current_effective["api_key"]
         or payload.provider.strip().lower()
         != current_effective.get("provider", "").strip().lower()
-        or effective_mode != current_effective.get("mode", "").strip().lower()
+        or llm_reranker.effective_llm_rerank_mode(effective_mode)
+        != llm_reranker.effective_llm_rerank_mode(
+            current_effective.get("mode", "")
+        )
     )
     checked = False
     if payload.enabled and llm_changed:
@@ -6244,7 +6255,7 @@ def test_llm_rerank_settings(payload: LLMRerankTestIn = LLMRerankTestIn()):
         )
     except Exception as exc:
         err = llm_reranker.sanitize_llm_error(exc, api_key=api_key)
-        if matches_saved or not current_effective["enabled"]:
+        if matches_saved:
             _persist_llm_rerank_status(status="failed", error=err)
         if matches_saved and current_effective["enabled"]:
             llm_reranker.trip_circuit_breaker(
@@ -6257,9 +6268,8 @@ def test_llm_rerank_settings(payload: LLMRerankTestIn = LLMRerankTestIn()):
             )
         raise HTTPException(502, f"LLM connection test failed: {err}") from exc
 
-    if matches_saved or not current_effective["enabled"]:
-        _persist_llm_rerank_status(status="succeeded", error="")
     if matches_saved:
+        _persist_llm_rerank_status(status="succeeded", error="")
         llm_reranker.clear_circuit_breaker(profile_key)
     return {
         **result,
