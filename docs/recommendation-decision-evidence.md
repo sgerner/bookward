@@ -17,8 +17,9 @@ older telemetry rows.
 
 Each successful scoring job now writes an immutable batch containing the exact
 rated-read rows and vectors passed to the scorer, the full read identity
-projection used for exclusion, candidate-scoped `to_read_candidate_ids` (recording
-only which scored candidates in that batch matched the Goodreads `to-read` shelf,
+projection used for exclusion, candidate-scoped `to_read_candidate_ids` and
+`to_read_candidate_sources` (recording only which scored candidates in that batch
+matched imported `to-read` shelves and which tracker providers supplied them,
 without copying raw shelf titles, authors, or ISBNs), candidate scorer inputs and
 vectors, runtime source hashes/dependency versions across all twenty ranking and
 evidence modules, and both the pre-boost `base_score` and post-shelf `score` and

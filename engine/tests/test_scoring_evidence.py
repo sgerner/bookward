@@ -1571,3 +1571,179 @@ def test_shelf_and_read_evidence_purges_preserve_sequels_and_unboosted_batches_w
             ).fetchone()
             is None
         )
+
+
+def test_multi_tracker_to_read_explanations_replay_and_evidence_purge(database) -> None:
+    import hashlib
+
+    from afterword_engine.main import tracked_recommendations
+
+    _rated_id, _unrated_id, _excluded_id, eligible_id = _create_production_shape(database)
+    candidate_ids: dict[str, int] = {}
+
+    with transaction() as con:
+        candidate_specs = [
+            ("sg", "SG Solo Book", "Author SG"),
+            ("bw", "BW Solo Book", "Author BW"),
+            ("cl", "Calibre Solo Book", "Author CL"),
+            ("ol", "OL Solo Book", "Author OL"),
+            ("or", "OR Solo Book", "Author OR"),
+            ("lt", "LT Solo Book", "Author LT"),
+            ("dual", "Dual Shelf Book", "Author Dual"),
+            ("triple", "Triple Shelf Book", "Author Triple"),
+            ("dnf", "DNF Suppressed Book", "Author DNF"),
+        ]
+        for key, title, author in candidate_specs:
+            cid = _candidate(con, title, author)
+            candidate_ids[key] = cid
+            served = _served_candidate(con, cid)
+            _store_vector(con, "candidate", cid, served, [0.75, 0.35, 0.15])
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) VALUES(?, ?, ?, ?)",
+            [
+                ("to-read", "storygraph_csv", "SG Solo Book", "Author SG"),
+                ("to-read", "bookwyrm_csv", "BW Solo Book", "Author BW"),
+                ("to-read", "calibre_csv", "Calibre Solo Book", "Author CL"),
+                ("to-read", "openlibrary_csv", "OL Solo Book", "Author OL"),
+                ("to-read", "openreads_csv", "OR Solo Book", "Author OR"),
+                ("to-read", "librarything_tsv", "LT Solo Book", "Author LT"),
+                ("to-read", "storygraph_csv", "Dual Shelf Book", "Author Dual"),
+                ("to-read", "goodreads_csv", "Dual Shelf Book", "Author Dual"),
+                ("to-read", "bookwyrm_csv", "Triple Shelf Book", "Author Triple"),
+                ("to-read", "goodreads_rss", "Triple Shelf Book", "Author Triple"),
+                ("to-read", "storygraph_csv", "Triple Shelf Book", "Author Triple"),
+                ("did-not-finish", "storygraph_csv", "DNF Suppressed Book", "Author DNF"),
+            ],
+        )
+
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 10
+
+    expected_explanations = {
+        candidate_ids["sg"]: "On your StoryGraph to-read shelf",
+        candidate_ids["bw"]: "On your BookWyrm to-read shelf",
+        candidate_ids["cl"]: "On your Calibre to-read shelf",
+        candidate_ids["ol"]: "On your Open Library to-read shelf",
+        candidate_ids["or"]: "On your OpenReads to-read shelf",
+        candidate_ids["lt"]: "On your LibraryThing to-read shelf",
+        candidate_ids["dual"]: "On your Goodreads and StoryGraph to-read shelves",
+        candidate_ids["triple"]: "On your Goodreads, StoryGraph, and BookWyrm to-read shelves",
+    }
+
+    with connect() as con:
+        dnf_status = con.execute(
+            "SELECT status FROM candidates WHERE id=?", (candidate_ids["dnf"],)
+        ).fetchone()[0]
+        assert dnf_status == "hidden"
+
+        batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=?", (candidate_ids["sg"],)
+        ).fetchone()[0]
+        archived = load_scoring_batch(con, batch_id)
+        assert archived["capture_status"] == "complete"
+        decision = archived["decision"]
+        assert decision["input_selection"]["to_read_candidate_sources"] == {
+            str(candidate_ids["sg"]): ["storygraph"],
+            str(candidate_ids["bw"]): ["bookwyrm"],
+            str(candidate_ids["cl"]): ["calibre"],
+            str(candidate_ids["ol"]): ["openlibrary"],
+            str(candidate_ids["or"]): ["openreads"],
+            str(candidate_ids["lt"]): ["librarything"],
+            str(candidate_ids["dual"]): ["goodreads", "storygraph"],
+            str(candidate_ids["triple"]): ["goodreads", "storygraph", "bookwyrm"],
+        }
+        outputs_by_id = {
+            int(item["candidate_id"]): item for item in decision["candidate_outputs"]
+        }
+        assert candidate_ids["dnf"] not in outputs_by_id
+        assert outputs_by_id[eligible_id]["on_goodreads_to_read"] is False
+        for cid, expected_reason in expected_explanations.items():
+            assert outputs_by_id[cid]["on_goodreads_to_read"] is True
+            assert outputs_by_id[cid]["shelf_boost"] > 0
+            assert outputs_by_id[cid]["explanation"][0] == expected_reason
+
+        replayed = replay_scoring_batch(archived)
+        assert replayed["verification"]["matches_archived"] is True
+        assert verify_scoring_batch_replay(archived)["matches_archived"] is True
+
+        # Verify #411-style split ID lists replay and invalid provider rejection in load_scoring_batch.
+        split_decision = json.loads(json.dumps(decision, default=lambda v: list(v) if isinstance(v, bytes) else str(v)))
+        split_decision["vectors"] = decision["vectors"]
+        split_decision["input_selection"].pop("to_read_candidate_sources", None)
+        split_decision["input_selection"]["to_read_candidate_ids"] = [
+            candidate_ids["sg"],
+            candidate_ids["dual"],
+        ]
+        split_decision["input_selection"]["goodreads_to_read_candidate_ids"] = [
+            candidate_ids["dual"],
+        ]
+        split_decision["input_selection"]["storygraph_to_read_candidate_ids"] = [
+            candidate_ids["sg"],
+            candidate_ids["dual"],
+        ]
+        for out_item in split_decision["candidate_outputs"]:
+            if int(out_item["candidate_id"]) not in (
+                candidate_ids["sg"],
+                candidate_ids["dual"],
+            ):
+                out_item["on_goodreads_to_read"] = False
+                out_item["score"] = out_item["base_score"]
+                out_item["shelf_boost"] = 0.0
+                out_item["explanation"] = [
+                    r for r in out_item["explanation"] if "to-read shelf" not in r and "to-read shelves" not in r
+                ]
+        split_replayed = replay_scoring_batch(split_decision)
+        assert split_replayed["verification"]["matches_archived"] is True
+
+        compat_payload = json.loads(
+            zlib.decompress(
+                con.execute(
+                    "SELECT payload FROM scoring_batches WHERE id=?", (batch_id,)
+                ).fetchone()[0]
+            ).decode("utf-8")
+        )
+        bad_payload = json.loads(json.dumps(compat_payload))
+        bad_payload["input_selection"]["to_read_candidate_sources"][
+            str(candidate_ids["bw"])
+        ] = ["unknown_provider"]
+        bad_raw = json.dumps(bad_payload).encode("utf-8")
+        con.execute(
+            "INSERT INTO scoring_batches("
+            "id, captured_at, schema_version, capture_status, candidate_count, read_count, "
+            "payload_encoding, payload_bytes, payload_sha256, payload"
+            ") VALUES('bad-source-batch', '2026-03-01T00:00:00+00:00', 2, 'complete', 10, 2, "
+            "'zlib-json', ?, ?, ?)",
+            (
+                len(bad_raw),
+                hashlib.sha256(bad_raw).hexdigest(),
+                zlib.compress(bad_raw),
+            ),
+        )
+        with pytest.raises(ValueError, match="shelf match manifest is invalid"):
+            load_scoring_batch(con, "bad-source-batch")
+        con.execute("DELETE FROM scoring_batches WHERE id='bad-source-batch'")
+        con.commit()
+
+        _, served_run_id = tracked_recommendations(
+            status="recommended", limit=20, offset=0, connection=con
+        )
+
+    # Purging a BookWyrm shelf item removes batches and served runs/exposures referencing it.
+    with transaction() as con:
+        purged = purge_recommendation_evidence(
+            con,
+            shelf_items=[{"title": "BW Solo Book", "author": "Author BW"}],
+        )
+        assert purged["scoring_batches_removed"] >= 1
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id=?", (batch_id,)
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id=?", (served_run_id,)
+            ).fetchone()
+            is None
+        )
+

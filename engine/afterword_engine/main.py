@@ -5269,7 +5269,7 @@ def update_goodreads_rss_settings(payload: GoodreadsRSSSettingsIn):
             previous_rss_shelves = [
                 dict(row)
                 for row in con.execute(
-                    "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
+                    "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
                     "FROM goodreads_shelf_items WHERE source='goodreads_rss'"
                 ).fetchall()
             ]
