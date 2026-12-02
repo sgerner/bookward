@@ -468,13 +468,39 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
       "Discover read menu should use PopoverDialog topLayer",
     ).toBeDefined();
 
-    const librarrForm = elements.find((el) => el.attributes.get("id") === "librarr-settings");
+    const mountedReaderViews = elements.filter(
+      (el) => el.name === "SourcesView" || el.name === "SettingsView",
+    );
+    expect(mountedReaderViews).toHaveLength(2);
+    for (const viewEl of mountedReaderViews) {
+      expect(viewEl.start).toBeGreaterThanOrEqual(mainContent!.start);
+      expect(viewEl.end).toBeLessThanOrEqual(mainContent!.end);
+    }
+
+    const readerViewSources = [
+      "./components/reader/SourcesView.svelte",
+      "./components/reader/SettingsView.svelte",
+      "./components/reader/ReadingHistoryPanel.svelte",
+      "./components/reader/MarkReadModal.svelte",
+      "./components/reader/LibrarrModal.svelte",
+    ];
+    const subviewElements = readerViewSources.flatMap((path) => {
+      const els = collectElements(parse(readRelative(path), { modern: true }).fragment);
+      expect(
+        els.filter((el) => el.attributes.has("data-sticky-shell")),
+        `${path} should not duplicate data-sticky-shell`,
+      ).toEqual([]);
+      return els;
+    });
+    const allReaderElements = [...elements, ...subviewElements];
+
+    const librarrForm = allReaderElements.find((el) => el.attributes.get("id") === "librarr-settings");
     expect(librarrForm, "#librarr-settings form should exist").toBeDefined();
     const librarrClasses = (librarrForm!.attributes.get("class") ?? "").split(/\s+/);
     expect(librarrClasses).toContain("scroll-mt-4");
     expect(librarrClasses).not.toContain("scroll-mt-24");
 
-    const csvImportForm = elements.find(
+    const csvImportForm = allReaderElements.find(
       (el) => el.attributes.get("id") === "csv-import-settings",
     );
     expect(csvImportForm, "#csv-import-settings form should exist").toBeDefined();
@@ -483,9 +509,9 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
     expect(csvImportClasses).toContain("scroll-mt-4");
     expect(csvImportClasses).not.toContain("scroll-mt-24");
 
-    const srOnlySwitches = elements.filter((el) => el.name === "SwitchControl");
+    const srOnlySwitches = allReaderElements.filter((el) => el.name === "SwitchControl");
     expect(srOnlySwitches.length).toBeGreaterThanOrEqual(4);
-    for (const control of srOnlySwitches) {
+    for (const control of elements.filter((el) => el.name === "SwitchControl")) {
       expect(control.start).toBeGreaterThanOrEqual(shell.start);
       expect(control.end).toBeLessThanOrEqual(shell.end);
     }
@@ -805,7 +831,13 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
           const articleStyle = getComputedStyle(firstArticle);
 
           markReadBtn.click();
-          await new Promise((r) => setTimeout(r, 40));
+          for (
+            let i = 0;
+            i < 30 && !document.querySelector('dialog[open][aria-labelledby="mark-read-title"]');
+            i++
+          ) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
 
           const dialog = document.querySelector('dialog[open][aria-labelledby="mark-read-title"]');
           const pastBtn = dialog

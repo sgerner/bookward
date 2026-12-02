@@ -489,6 +489,7 @@ def main(argv: list[str] | None = None) -> None:
                     mpage.wait_for_timeout(320)
 
                     mpage.locator('nav[aria-label="Mobile navigation"] button:has-text("Settings")').click()
+                    mpage.wait_for_selector("#librarr-settings")
                     mpage.wait_for_timeout(80)
                     mpage.evaluate("document.getElementById('main-content').scrollTop = 320")
                     mpage.locator('nav[aria-label="Mobile navigation"] button:has-text("Saved")').click()

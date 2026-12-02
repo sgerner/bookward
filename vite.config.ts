@@ -89,6 +89,7 @@ const CHROMIUM_SPEC_FILES = [
 	'src/lib/motion.spec.ts',
 	'src/lib/sticky-shell-scroll-padding.spec.ts',
 	'src/lib/text-resize-spacing.spec.ts',
+	'src/routes/page-load.spec.ts',
 ];
 
 export default defineConfig({
