@@ -1435,7 +1435,7 @@ def test_impression_fatigue_and_llm_reranker_replay_without_network_or_secret_le
         )
 
 
-def test_runtime_source_lineage_covers_all_twenty_modules_and_tracks_stage_edits(
+def test_runtime_source_lineage_covers_all_twenty_two_modules_and_tracks_stage_edits(
     tmp_path: Path, monkeypatch
 ):
     import shutil
@@ -1443,12 +1443,13 @@ def test_runtime_source_lineage_covers_all_twenty_modules_and_tracks_stage_edits
     decision_evidence_module._runtime_source_lineage.cache_clear()
     try:
         lineage = decision_evidence_module._runtime_source_lineage()
-        assert len(lineage["source_hashes"]) == 21
+        assert len(lineage["source_hashes"]) == 22
         assert {
             "impression_fatigue.py",
             "llm_reranker.py",
             "read_dates.py",
             "run_metadata.py",
+            "evidence_archive.py",
             "decision_evidence.py",
             "scoring_evidence.py",
         }.issubset(lineage["source_hashes"])
@@ -1489,6 +1490,19 @@ def test_runtime_source_lineage_covers_all_twenty_modules_and_tracks_stage_edits
             != after_fatigue["source_hashes"]["llm_reranker.py"]
         )
         assert after_reranker["runtime_code_id"] != after_fatigue["runtime_code_id"]
+
+        (pkg_copy / "evidence_archive.py").write_text(
+            (pkg_copy / "evidence_archive.py").read_text(encoding="utf-8")
+            + "\n# archive version bump\n",
+            encoding="utf-8",
+        )
+        decision_evidence_module._runtime_source_lineage.cache_clear()
+        after_archive = decision_evidence_module._runtime_source_lineage()
+        assert (
+            after_archive["source_hashes"]["evidence_archive.py"]
+            != after_reranker["source_hashes"]["evidence_archive.py"]
+        )
+        assert after_archive["runtime_code_id"] != after_reranker["runtime_code_id"]
     finally:
         decision_evidence_module._runtime_source_lineage.cache_clear()
 
