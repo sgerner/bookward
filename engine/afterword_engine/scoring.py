@@ -476,7 +476,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                 )
                 continue
             base_score = float(candidate["score"])
-            matched_to_read_rows = to_read_lookup.matching_rows(candidate)
+            matched_to_read_rows = to_read_lookup.matching_rows(candidate, candidate_keys=candidate_keys)
             on_to_read = bool(matched_to_read_rows)
             matched_providers: list[str] = []
             if on_to_read:
