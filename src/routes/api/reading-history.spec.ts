@@ -760,15 +760,21 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
       timezoneId: "America/Los_Angeles",
     });
     const recentTitlesAfterSave = await session.evaluate<string[]>(`
-      (() => {
+      (async () => {
         const settingsBtn = [...document.querySelectorAll('header nav button')].find((b) =>
           (b.textContent ?? '').includes('Settings'),
         );
         settingsBtn.click();
         window.__flush();
-        const recentHeading = [...document.querySelectorAll('h2')].find((h) =>
-          (h.textContent ?? '').trim() === 'Recent reads',
-        );
+        let recentHeading = null;
+        for (let i = 0; i < 40; i++) {
+          recentHeading = [...document.querySelectorAll('h2')].find((h) =>
+            (h.textContent ?? '').trim() === 'Recent reads',
+          );
+          if (recentHeading) break;
+          await new Promise((r) => setTimeout(r, 15));
+          window.__flush();
+        }
         const section = recentHeading.closest('section');
         return [...section.querySelectorAll('span.font-medium')].map((el) =>
           (el.textContent ?? '').trim(),
@@ -786,14 +792,20 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
       historyInputMax: string;
       markReadInputMax: string;
     }>(`
-      (() => {
+      (async () => {
         window.__setFakeNow('2026-11-27T08:10:00Z');
         const viewHistoryBtn = [...document.querySelectorAll('button')].find((b) =>
           (b.textContent ?? '').includes('View full history'),
         );
         viewHistoryBtn.click();
         window.__flush();
-        const historyInput = document.getElementById('read-date-302');
+        let historyInput = null;
+        for (let i = 0; i < 40; i++) {
+          historyInput = document.getElementById('read-date-302');
+          if (historyInput) break;
+          await new Promise((r) => setTimeout(r, 15));
+          window.__flush();
+        }
         historyInput.dispatchEvent(new FocusEvent('focus'));
         window.__flush();
         const historyInputMax = historyInput.max;
@@ -811,7 +823,13 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
         );
         markReadBtn.click();
         window.__flush();
-        const markReadInput = document.getElementById('mark-read-date');
+        let markReadInput = null;
+        for (let i = 0; i < 40; i++) {
+          markReadInput = document.getElementById('mark-read-date');
+          if (markReadInput) break;
+          await new Promise((r) => setTimeout(r, 15));
+          window.__flush();
+        }
         const markReadInputMax = markReadInput.max;
         return { historyInputMax, markReadInputMax };
       })()
@@ -829,11 +847,13 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
     }>(`
       (async () => {
         // Close Mark Read if open and navigate back to Read history
-        const cancelBtn = [...document.querySelectorAll('button')].find((b) =>
-          (b.textContent ?? '').trim() === 'Cancel',
-        );
-        if (cancelBtn) {
-          cancelBtn.click();
+        const closeModalBtn =
+          document.querySelector('button[aria-label="Close Mark Read dialog"]') ??
+          [...document.querySelectorAll('button')].find((b) =>
+            (b.textContent ?? '').trim() === 'Not yet',
+          );
+        if (closeModalBtn) {
+          closeModalBtn.click();
           window.__flush();
         }
         const navBtn = [...document.querySelectorAll('header nav button')].find((b) =>
@@ -846,6 +866,11 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
         );
         readTabBtn.click();
         window.__flush();
+        for (let i = 0; i < 40; i++) {
+          if (document.getElementById('read-date-301')) break;
+          await new Promise((r) => setTimeout(r, 15));
+          window.__flush();
+        }
 
         // Start a deferred failing date save on Station Eleven (301)
         window.__nextPutMode = 'deferred-fail';
