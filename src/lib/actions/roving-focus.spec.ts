@@ -268,4 +268,55 @@ describe('rovingFocus action', () => {
 		expect(preventDelete).toHaveBeenCalledTimes(1);
 		expect(onClear).toHaveBeenCalledTimes(2);
 	});
+
+	it('supports role="tab" tablists using aria-selected="true" and toggle groups using aria-pressed="true" when selectedIndex is omitted', () => {
+		const tabs = Array.from({ length: 3 }, (_, idx) => {
+			const tab = createFakeRadio(false);
+			tab.setAttribute('role', 'tab');
+			tab.attributes.delete('aria-checked');
+			tab.setAttribute('aria-selected', idx === 1 ? 'true' : 'false');
+			return tab;
+		});
+		const { node, dispatch } = createFakeContainer(tabs);
+		const onMove = vi.fn();
+
+		rovingFocus(node, {
+			columns: 1,
+			itemSelector: '[role="tab"]:not(:disabled)',
+			onMove,
+		});
+
+		expect(tabs.map((t) => t.getAttribute('tabindex'))).toEqual(['-1', '0', '-1']);
+
+		const preventDefault = vi.fn();
+		dispatch('keydown', { key: 'ArrowRight', target: tabs[1], preventDefault });
+		expect(preventDefault).toHaveBeenCalledTimes(1);
+		expect(tabs[2].focus).toHaveBeenCalledTimes(1);
+		expect(onMove).toHaveBeenCalledWith(2);
+		expect(tabs.map((t) => t.getAttribute('tabindex'))).toEqual(['-1', '-1', '0']);
+
+		const toggles = Array.from({ length: 3 }, (_, idx) => {
+			const toggle = createFakeRadio(false);
+			toggle.attributes.delete('role');
+			toggle.attributes.delete('aria-checked');
+			toggle.setAttribute('aria-pressed', idx === 2 ? 'true' : 'false');
+			return toggle;
+		});
+		const toggleGroup = createFakeContainer(toggles);
+		rovingFocus(toggleGroup.node, {
+			columns: 1,
+			itemSelector: 'button[aria-pressed]:not(:disabled)',
+		});
+
+		expect(toggles.map((t) => t.getAttribute('tabindex'))).toEqual(['-1', '-1', '0']);
+		const preventHome = vi.fn();
+		toggleGroup.dispatch('keydown', { key: 'Home', target: toggles[2], preventDefault: preventHome });
+		expect(preventHome).toHaveBeenCalledTimes(1);
+		expect(toggles[0].focus).toHaveBeenCalledTimes(1);
+		expect(toggles.map((t) => t.getAttribute('tabindex'))).toEqual(['0', '-1', '-1']);
+
+		// Focus leaving group restores tabindex="0" to the aria-pressed="true" toggle
+		toggleGroup.dispatch('focusout', { target: toggles[0], relatedTarget: null });
+		expect(toggles.map((t) => t.getAttribute('tabindex'))).toEqual(['-1', '-1', '0']);
+	});
 });
