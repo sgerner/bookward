@@ -1994,9 +1994,10 @@ MIGRATIONS = [
         CREATE TABLE IF NOT EXISTS scoring_batch_shelf_matches (
             key_kind TEXT NOT NULL CHECK(key_kind IN ('exact', 'prefix', 'candidate')),
             match_key TEXT NOT NULL,
+            shelf_provider TEXT NOT NULL DEFAULT 'goodreads' CHECK(length(shelf_provider) > 0),
             batch_id TEXT NOT NULL REFERENCES scoring_batches(id) ON DELETE CASCADE,
             candidate_id INTEGER NOT NULL,
-            PRIMARY KEY (key_kind, match_key, batch_id, candidate_id)
+            PRIMARY KEY (key_kind, match_key, shelf_provider, batch_id, candidate_id)
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS idx_scoring_batch_shelf_matches_batch
             ON scoring_batch_shelf_matches(batch_id);
@@ -2007,8 +2008,9 @@ MIGRATIONS = [
         CREATE TABLE IF NOT EXISTS recommendation_run_shelf_matches (
             key_kind TEXT NOT NULL CHECK(key_kind IN ('exact', 'prefix', 'candidate')),
             match_key TEXT NOT NULL,
+            shelf_provider TEXT NOT NULL DEFAULT 'goodreads' CHECK(length(shelf_provider) > 0),
             run_id TEXT NOT NULL REFERENCES recommendation_run_evidence(run_id) ON DELETE CASCADE,
-            PRIMARY KEY (key_kind, match_key, run_id)
+            PRIMARY KEY (key_kind, match_key, shelf_provider, run_id)
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS idx_recommendation_run_shelf_matches_run
             ON recommendation_run_shelf_matches(run_id);
@@ -2019,9 +2021,10 @@ MIGRATIONS = [
         CREATE TABLE IF NOT EXISTS recommendation_exposure_shelf_matches (
             key_kind TEXT NOT NULL CHECK(key_kind IN ('exact', 'prefix', 'candidate')),
             match_key TEXT NOT NULL,
+            shelf_provider TEXT NOT NULL DEFAULT 'goodreads' CHECK(length(shelf_provider) > 0),
             run_id TEXT NOT NULL,
             candidate_id INTEGER NOT NULL,
-            PRIMARY KEY (key_kind, match_key, run_id, candidate_id),
+            PRIMARY KEY (key_kind, match_key, shelf_provider, run_id, candidate_id),
             FOREIGN KEY (run_id, candidate_id)
                 REFERENCES recommendation_evidence_exposures(run_id, candidate_id)
                 ON DELETE CASCADE
@@ -2044,6 +2047,8 @@ MIGRATIONS = [
         """,
     ),
 ]
+
+SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION = 37
 
 # Digest settings are stored in the same encrypted key/value store as the
 # other installation settings. The API exposes a safe, typed projection while
@@ -3401,258 +3406,9 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
 def _backfill_shelf_evidence_matches_migration(con: sqlite3.Connection) -> None:
     """Create shelf-match index tables and backfill existing archive rows via streaming cursors."""
 
-    import zlib
-    from .decision_evidence import (
-        _batch_payload_shelf_match_rows,
-        _candidate_has_shelf_evidence,
-        _run_pools_shelf_match_rows,
-        _shelf_evidence_match_entries,
-    )
+    from .shelf_evidence_index import backfill_shelf_evidence_matches
 
-    previous_row_factory = con.row_factory
-    con.row_factory = sqlite3.Row
-    try:
-        tables = {
-            str(item[0])
-            for item in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
-        for parent_table in (
-            "scoring_batches",
-            "recommendation_run_evidence",
-            "recommendation_evidence_exposures",
-        ):
-            if parent_table not in tables:
-                continue
-            cols = {
-                str(col[1])
-                for col in con.execute(f"PRAGMA table_info({parent_table})").fetchall()
-            }
-            if "shelf_evidence_indexed" not in cols:
-                con.execute(
-                    f"ALTER TABLE {parent_table} "
-                    "ADD COLUMN shelf_evidence_indexed INTEGER NOT NULL DEFAULT 0 "
-                    "CHECK(shelf_evidence_indexed IN (0, 1))"
-                )
-
-        if "scoring_batches" in tables:
-            con.execute(
-                """
-                CREATE TABLE IF NOT EXISTS scoring_batch_shelf_matches (
-                    key_kind TEXT NOT NULL CHECK(key_kind IN ('exact', 'prefix', 'candidate')),
-                    match_key TEXT NOT NULL,
-                    batch_id TEXT NOT NULL REFERENCES scoring_batches(id) ON DELETE CASCADE,
-                    candidate_id INTEGER NOT NULL,
-                    PRIMARY KEY (key_kind, match_key, batch_id, candidate_id)
-                ) WITHOUT ROWID
-                """
-            )
-            con.execute(
-                "CREATE INDEX IF NOT EXISTS idx_scoring_batch_shelf_matches_batch "
-                "ON scoring_batch_shelf_matches(batch_id)"
-            )
-            con.execute(
-                "CREATE TRIGGER IF NOT EXISTS scoring_batch_shelf_matches_immutable "
-                "BEFORE UPDATE ON scoring_batch_shelf_matches "
-                "BEGIN SELECT RAISE(ABORT,'scoring batch shelf matches are immutable'); END"
-            )
-
-        if "recommendation_run_evidence" in tables:
-            con.execute(
-                """
-                CREATE TABLE IF NOT EXISTS recommendation_run_shelf_matches (
-                    key_kind TEXT NOT NULL CHECK(key_kind IN ('exact', 'prefix', 'candidate')),
-                    match_key TEXT NOT NULL,
-                    run_id TEXT NOT NULL REFERENCES recommendation_run_evidence(run_id) ON DELETE CASCADE,
-                    PRIMARY KEY (key_kind, match_key, run_id)
-                ) WITHOUT ROWID
-                """
-            )
-            con.execute(
-                "CREATE INDEX IF NOT EXISTS idx_recommendation_run_shelf_matches_run "
-                "ON recommendation_run_shelf_matches(run_id)"
-            )
-            con.execute(
-                "CREATE TRIGGER IF NOT EXISTS recommendation_run_shelf_matches_immutable "
-                "BEFORE UPDATE ON recommendation_run_shelf_matches "
-                "BEGIN SELECT RAISE(ABORT,'recommendation run shelf matches are immutable'); END"
-            )
-
-        if "recommendation_evidence_exposures" in tables:
-            con.execute(
-                """
-                CREATE TABLE IF NOT EXISTS recommendation_exposure_shelf_matches (
-                    key_kind TEXT NOT NULL CHECK(key_kind IN ('exact', 'prefix', 'candidate')),
-                    match_key TEXT NOT NULL,
-                    run_id TEXT NOT NULL,
-                    candidate_id INTEGER NOT NULL,
-                    PRIMARY KEY (key_kind, match_key, run_id, candidate_id),
-                    FOREIGN KEY (run_id, candidate_id)
-                        REFERENCES recommendation_evidence_exposures(run_id, candidate_id)
-                        ON DELETE CASCADE
-                ) WITHOUT ROWID
-                """
-            )
-            con.execute(
-                "CREATE INDEX IF NOT EXISTS idx_recommendation_exposure_shelf_matches_exposure "
-                "ON recommendation_exposure_shelf_matches(run_id, candidate_id)"
-            )
-            con.execute(
-                "CREATE TRIGGER IF NOT EXISTS recommendation_exposure_shelf_matches_immutable "
-                "BEFORE UPDATE ON recommendation_exposure_shelf_matches "
-                "BEGIN SELECT RAISE(ABORT,'recommendation exposure shelf matches are immutable'); END"
-            )
-
-        try:
-            con.execute("DROP TRIGGER IF EXISTS scoring_batches_immutable")
-            con.execute("DROP TRIGGER IF EXISTS recommendation_run_evidence_immutable")
-            con.execute(
-                "DROP TRIGGER IF EXISTS recommendation_evidence_exposures_immutable"
-            )
-
-            if "scoring_batches" in tables:
-                for brow in con.execute(
-                    "SELECT id, capture_status, payload_encoding, payload "
-                    "FROM scoring_batches WHERE shelf_evidence_indexed = 0"
-                ):
-                    bid = str(brow["id"] or "")
-                    if (
-                        not bid
-                        or brow["capture_status"] != "complete"
-                        or brow["payload_encoding"] != "zlib-json"
-                        or not brow["payload"]
-                    ):
-                        continue
-                    try:
-                        bpayload = json.loads(zlib.decompress(bytes(brow["payload"])))
-                    except Exception:
-                        continue
-                    if not isinstance(bpayload, Mapping):
-                        continue
-                    match_rows = _batch_payload_shelf_match_rows(bid, bpayload)
-                    if match_rows:
-                        con.executemany(
-                            "INSERT OR IGNORE INTO scoring_batch_shelf_matches("
-                            "key_kind, match_key, batch_id, candidate_id) "
-                            "VALUES(?, ?, ?, ?)",
-                            match_rows,
-                        )
-                con.execute(
-                    "UPDATE scoring_batches SET shelf_evidence_indexed = 1 "
-                    "WHERE shelf_evidence_indexed = 0"
-                )
-
-            if "recommendation_run_evidence" in tables:
-                for rrow in con.execute(
-                    "SELECT run_id, capture_status, payload_encoding, payload "
-                    "FROM recommendation_run_evidence WHERE shelf_evidence_indexed = 0"
-                ):
-                    rid = str(rrow["run_id"] or "")
-                    if (
-                        not rid
-                        or rrow["capture_status"] != "complete"
-                        or rrow["payload_encoding"] != "zlib-json"
-                        or not rrow["payload"]
-                    ):
-                        continue
-                    try:
-                        rpayload = json.loads(zlib.decompress(bytes(rrow["payload"])))
-                    except Exception:
-                        continue
-                    pools = (
-                        rpayload.get("pools")
-                        if isinstance(rpayload, Mapping)
-                        else None
-                    )
-                    if not isinstance(pools, Mapping):
-                        continue
-                    match_rows = _run_pools_shelf_match_rows(rid, pools)
-                    if match_rows:
-                        con.executemany(
-                            "INSERT OR IGNORE INTO recommendation_run_shelf_matches("
-                            "key_kind, match_key, run_id) VALUES(?, ?, ?)",
-                            match_rows,
-                        )
-                con.execute(
-                    "UPDATE recommendation_run_evidence SET shelf_evidence_indexed = 1 "
-                    "WHERE shelf_evidence_indexed = 0"
-                )
-
-            if "recommendation_evidence_exposures" in tables:
-                for erow in con.execute(
-                    "SELECT run_id, candidate_id, candidate_snapshot_json "
-                    "FROM recommendation_evidence_exposures "
-                    "WHERE shelf_evidence_indexed = 0"
-                ):
-                    rid = str(erow["run_id"] or "")
-                    raw_cid = erow["candidate_id"]
-                    if not rid or raw_cid is None or isinstance(raw_cid, bool):
-                        continue
-                    cid = int(raw_cid)
-                    if cid <= 0:
-                        continue
-                    try:
-                        esnap = json.loads(erow["candidate_snapshot_json"] or "{}")
-                    except Exception:
-                        continue
-                    if not isinstance(esnap, Mapping) or not _candidate_has_shelf_evidence(esnap):
-                        continue
-                    exp_rows = [
-                        (key_kind, match_key, rid, cid)
-                        for key_kind, match_key in _shelf_evidence_match_entries(
-                            esnap, candidate_id=cid
-                        )
-                    ]
-                    if exp_rows:
-                        con.executemany(
-                            "INSERT OR IGNORE INTO recommendation_exposure_shelf_matches("
-                            "key_kind, match_key, run_id, candidate_id) "
-                            "VALUES(?, ?, ?, ?)",
-                            exp_rows,
-                        )
-                con.execute(
-                    "UPDATE recommendation_evidence_exposures "
-                    "SET shelf_evidence_indexed = 1 WHERE shelf_evidence_indexed = 0"
-                )
-        finally:
-            if "scoring_batches" in tables:
-                con.execute(
-                    "CREATE TRIGGER IF NOT EXISTS scoring_batches_immutable "
-                    "BEFORE UPDATE ON scoring_batches "
-                    "BEGIN SELECT RAISE(ABORT,'scoring batch evidence is immutable'); END"
-                )
-            if "recommendation_run_evidence" in tables:
-                con.execute(
-                    "CREATE TRIGGER IF NOT EXISTS recommendation_run_evidence_immutable "
-                    "BEFORE UPDATE ON recommendation_run_evidence "
-                    "BEGIN SELECT RAISE(ABORT,'recommendation run evidence is immutable'); END"
-                )
-            if "recommendation_evidence_exposures" in tables:
-                con.execute(
-                    "CREATE TRIGGER IF NOT EXISTS recommendation_evidence_exposures_immutable "
-                    "BEFORE UPDATE ON recommendation_evidence_exposures "
-                    "BEGIN SELECT RAISE(ABORT,'recommendation evidence exposures are immutable'); END"
-                )
-
-        if "scoring_batches" in tables:
-            con.execute(
-                "CREATE INDEX IF NOT EXISTS idx_scoring_batches_shelf_unindexed "
-                "ON scoring_batches(capture_status, id) "
-                "WHERE shelf_evidence_indexed = 0"
-            )
-        if "recommendation_run_evidence" in tables:
-            con.execute(
-                "CREATE INDEX IF NOT EXISTS idx_recommendation_run_evidence_shelf_unindexed "
-                "ON recommendation_run_evidence(capture_status, run_id) "
-                "WHERE shelf_evidence_indexed = 0"
-            )
-        if "recommendation_evidence_exposures" in tables:
-            con.execute(
-                "CREATE INDEX IF NOT EXISTS idx_recommendation_evidence_exposures_shelf_unindexed "
-                "ON recommendation_evidence_exposures(run_id, candidate_id) "
-                "WHERE shelf_evidence_indexed = 0"
-            )
-    finally:
-        con.row_factory = previous_row_factory
+    backfill_shelf_evidence_matches(con)
 
 
 def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:

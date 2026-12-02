@@ -18,7 +18,6 @@ import numpy as np
 
 from .decision_evidence import (
     MAX_STORED_EVIDENCE_BYTES,
-    _batch_payload_shelf_match_rows,
     _canonical_json,
     _identity_hash,
     _json_value,
@@ -30,6 +29,7 @@ from .decision_evidence import (
 )
 from .embeddings import content_hash
 from .scoring import document
+from .shelf_evidence_index import batch_payload_shelf_match_rows_with_status
 
 
 LOGGER = logging.getLogger(__name__)
@@ -633,10 +633,10 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
             has_batch_index_col
             and _sqlite_table_exists(connection, "scoring_batch_shelf_matches")
         )
-        batch_match_rows = (
-            _batch_payload_shelf_match_rows(batch_id, evidence)
+        batch_match_rows, batch_shelf_indexed = (
+            batch_payload_shelf_match_rows_with_status(batch_id, evidence)
             if has_batch_match_table
-            else []
+            else ([], False)
         )
     except _LimitError as exc:
         return _insert_incomplete(connection, batch_id=batch_id, evidence=evidence, reason=exc.reason)
@@ -650,7 +650,7 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
             "INSERT INTO scoring_batches("
             "id,schema_version,capture_status,reason,captured_at,payload_encoding,payload,payload_sha256,"
             "payload_bytes,read_count,candidate_count,vector_count,shelf_evidence_indexed) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)",
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 batch_id,
                 schema_version,
@@ -664,6 +664,7 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
                 len(evidence["read_history"]),
                 len(evidence["candidate_outputs"]),
                 len(vector_records),
+                1 if (has_batch_match_table and batch_shelf_indexed) else 0,
             ),
         )
     else:
@@ -690,7 +691,7 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
     if batch_match_rows:
         connection.executemany(
             "INSERT OR IGNORE INTO scoring_batch_shelf_matches("
-            "key_kind,match_key,batch_id,candidate_id) VALUES(?,?,?,?)",
+            "key_kind,match_key,shelf_provider,batch_id,candidate_id) VALUES(?,?,?,?,?)",
             batch_match_rows,
         )
     for entity_type, entity_id, backend, model, dimensions, raw, artifact_hash in vector_records:

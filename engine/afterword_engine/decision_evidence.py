@@ -29,6 +29,17 @@ from .database import connect, upsert_setting
 from .embeddings import content_hash
 from .identity import book_identity
 from .scoring import document
+from .shelf_evidence_index import (
+    batch_payload_shelf_candidate_ids,
+    candidate_has_shelf_evidence,
+    encode_shelf_candidate_key,
+    encode_shelf_match_key,
+    exposure_shelf_match_rows_with_status,
+    iter_run_shelf_evidenced_snapshots,
+    query_run_shelf_matches_table,
+    query_scoring_batch_shelf_matches,
+    run_pools_shelf_match_rows_with_status,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -1858,15 +1869,15 @@ def archive_served_exposures(
             if not 0 < propensity <= 1:
                 continue
             payload, snapshot_status, snapshot_dict = _build_candidate_snapshot(item)
-            exposure_match_rows = (
-                [
-                    (key_kind, match_key, run_id, candidate_id)
-                    for key_kind, match_key in _shelf_evidence_match_entries(
-                        snapshot_dict, candidate_id=candidate_id
-                    )
-                ]
-                if has_exposure_match_table and _candidate_has_shelf_evidence(snapshot_dict)
-                else []
+            exposure_match_rows, exposure_shelf_indexed = (
+                exposure_shelf_match_rows_with_status(
+                    run_id,
+                    candidate_id,
+                    snapshot_dict,
+                    source_item=item if isinstance(item, Mapping) else None,
+                )
+                if has_exposure_match_table
+                else ([], False)
             )
             precomputed_identity = (
                 identity_hashes.get(candidate_id)
@@ -1890,7 +1901,7 @@ def archive_served_exposures(
                     "INSERT INTO recommendation_evidence_exposures("
                     "run_id,candidate_id,identity_hash,rank,score,propensity,presented_at,"
                     "candidate_snapshot_json,snapshot_status,shelf_evidence_indexed) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,1)",
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
                     (
                         run_id,
                         candidate_id,
@@ -1901,6 +1912,7 @@ def archive_served_exposures(
                         presented_at,
                         payload,
                         snapshot_status,
+                        1 if (has_exposure_match_table and exposure_shelf_indexed) else 0,
                     ),
                 )
             else:
@@ -1923,7 +1935,7 @@ def archive_served_exposures(
             if exposure_match_rows:
                 connection.executemany(
                     "INSERT OR IGNORE INTO recommendation_exposure_shelf_matches("
-                    "key_kind,match_key,run_id,candidate_id) VALUES(?,?,?,?)",
+                    "key_kind,match_key,shelf_provider,run_id,candidate_id) VALUES(?,?,?,?,?)",
                     exposure_match_rows,
                 )
             archived += 1
@@ -2142,10 +2154,12 @@ def persist_run_evidence(connection, *, run_id: str, evidence: Mapping[str, Any]
             has_run_index_col
             and _sqlite_table_exists(connection, "recommendation_run_shelf_matches")
         )
-        run_match_rows = (
-            _run_pools_shelf_match_rows(run_id, pool_payload)
+        run_match_rows, run_shelf_indexed = (
+            run_pools_shelf_match_rows_with_status(
+                run_id, pool_payload, stage_delta_keys=_STAGE_DELTA_KEY_SET
+            )
             if has_run_match_table
-            else []
+            else ([], False)
         )
     except _EvidenceLimitError as exc:
         _incomplete_row(connection, run_id, exc.reason, captured_at)
@@ -2161,7 +2175,7 @@ def persist_run_evidence(connection, *, run_id: str, evidence: Mapping[str, Any]
             "INSERT INTO recommendation_run_evidence("
             "run_id,schema_version,capture_status,reason,captured_at,payload_encoding,"
             "payload,payload_sha256,payload_bytes,vector_count,shelf_evidence_indexed) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,1)",
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (
                 run_id,
                 schema_version,
@@ -2173,6 +2187,7 @@ def persist_run_evidence(connection, *, run_id: str, evidence: Mapping[str, Any]
                 payload_sha256,
                 len(raw_json),
                 len(vector_records),
+                1 if (has_run_match_table and run_shelf_indexed) else 0,
             ),
         )
     else:
@@ -2197,7 +2212,7 @@ def persist_run_evidence(connection, *, run_id: str, evidence: Mapping[str, Any]
     if run_match_rows:
         connection.executemany(
             "INSERT OR IGNORE INTO recommendation_run_shelf_matches("
-            "key_kind,match_key,run_id) VALUES(?,?,?)",
+            "key_kind,match_key,shelf_provider,run_id) VALUES(?,?,?,?)",
             run_match_rows,
         )
     for descriptor, raw, artifact_hash in vector_records:
@@ -2831,247 +2846,13 @@ def archive_recommendation_outcome(
         return False
 
 
-def _candidate_has_shelf_evidence(item: Mapping[str, Any]) -> bool:
-    """Return whether a candidate row or snapshot carries Goodreads shelf state."""
-
-    if bool(item.get("on_goodreads_to_read")):
-        return True
-    try:
-        if float(item.get("shelf_boost") or 0.0) > 0:
-            return True
-    except (TypeError, ValueError, OverflowError):
-        pass
-    explanation = item.get("explanation")
-    if isinstance(explanation, str):
-        if "On your Goodreads to-read shelf" not in explanation:
-            return False
-        try:
-            explanation = json.loads(explanation)
-        except (TypeError, ValueError):
-            return False
-    return (
-        isinstance(explanation, Sequence)
-        and not isinstance(explanation, (str, bytes))
-        and "On your Goodreads to-read shelf" in explanation
-    )
-
-
-def _batch_payload_has_any_shelf_evidence(payload: Mapping[str, Any]) -> set[int]:
-    """Return candidate IDs carrying Goodreads shelf state inside a batch payload."""
-
-    matched_ids: set[int] = set()
-    input_selection = payload.get("input_selection")
-    if isinstance(input_selection, Mapping):
-        for raw_cid in input_selection.get("to_read_candidate_ids") or ():
-            if not isinstance(raw_cid, bool):
-                try:
-                    matched_ids.add(int(raw_cid))
-                except (TypeError, ValueError, OverflowError):
-                    pass
-    for item in payload.get("candidate_outputs") or ():
-        if not isinstance(item, Mapping):
-            continue
-        if (
-            _candidate_has_shelf_evidence(item)
-            and item.get("candidate_id") is not None
-            and not isinstance(item.get("candidate_id"), bool)
-        ):
-            try:
-                matched_ids.add(int(item["candidate_id"]))
-            except (TypeError, ValueError, OverflowError):
-                pass
-    return matched_ids
-
-
-def _encode_shelf_match_key(key: Sequence[str]) -> str:
-    """Serialize an exact or prefix match tuple with json.dumps (never _canonical_json)."""
-
-    return json.dumps(key, ensure_ascii=False, separators=(",", ":"))
-
-
-def _encode_shelf_candidate_key(candidate_id: int) -> str:
-    """Serialize a positive integer candidate ID key with json.dumps."""
-
-    return json.dumps(int(candidate_id))
-
-
-def _shelf_evidence_match_entries(
-    item: Mapping[str, Any],
-    *,
-    candidate_id: int | None = None,
-) -> list[tuple[str, str]]:
-    """Return deduplicated (key_kind, match_key) pairs for a shelf-evidenced snapshot.
-
-    Uses json.dumps directly without calling _canonical_json, _identity_hash, or
-    content_hash, and without mutating _TrackedDict or _TrackedList instances.
-    """
-
-    from .identity import book_row_exact_and_prefix_match_keys
-
-    exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
-    entries: set[tuple[str, str]] = set()
-    for key in exact_keys:
-        entries.add(("exact", _encode_shelf_match_key(key)))
-    for key in prefix_keys:
-        entries.add(("prefix", _encode_shelf_match_key(key)))
-    resolved_cid = candidate_id
-    if resolved_cid is None:
-        resolved_cid = _candidate_id(item) or _profile_candidate_id(item)
-    if resolved_cid is not None and resolved_cid > 0:
-        entries.add(("candidate", _encode_shelf_candidate_key(resolved_cid)))
-    return sorted(entries)
-
-
-def _iter_run_shelf_evidenced_snapshots(pools: Mapping[str, Any]):
-    """Yield (candidate_id, hydrated_snapshot) for shelf-evidenced items across run pools.
-
-    Hydrates compact stage deltas from pools["base"] into plain read-only dicts
-    without mutating _TrackedDict or _TrackedList instances.
-    """
-
-    base_by_id: dict[int, Mapping[str, Any]] = {}
-    indexed_base_ids: set[int] = set()
-    base_items = pools.get("base")
-    if isinstance(base_items, Sequence) and not isinstance(base_items, (str, bytes)):
-        for bitem in base_items:
-            if not isinstance(bitem, Mapping):
-                continue
-            bcid = _candidate_id(bitem) or _profile_candidate_id(bitem)
-            if bcid is not None:
-                base_by_id[bcid] = bitem
-            if _candidate_has_shelf_evidence(bitem):
-                if bcid is not None:
-                    indexed_base_ids.add(bcid)
-                yield bcid, bitem
-
-    for pool_key in ("personalized", "final"):
-        stage_items = pools.get(pool_key)
-        if not isinstance(stage_items, Sequence) or isinstance(stage_items, (str, bytes)):
-            continue
-        for pitem in stage_items:
-            if not isinstance(pitem, Mapping):
-                continue
-            cid = _candidate_id(pitem) or _profile_candidate_id(pitem)
-            base_item = base_by_id.get(cid) if cid is not None else None
-            if base_item is not None:
-                is_compact_delta = set(pitem).issubset(_STAGE_DELTA_KEY_SET)
-                if is_compact_delta and cid in indexed_base_ids:
-                    continue
-                hydrated: dict[str, Any] = dict(base_item)
-                for key, value in pitem.items():
-                    if key in {"fatigue_penalty", "propensity"} and value is None:
-                        hydrated.pop(key, None)
-                    else:
-                        hydrated[key] = value
-                if _candidate_has_shelf_evidence(hydrated):
-                    if cid is not None and is_compact_delta:
-                        indexed_base_ids.add(cid)
-                    yield cid, hydrated
-            elif _candidate_has_shelf_evidence(pitem):
-                yield cid, pitem
-
-
-def _batch_payload_shelf_match_rows(
-    batch_id: str,
-    payload: Mapping[str, Any],
-) -> list[tuple[str, str, str, int]]:
-    """Return sorted (key_kind, match_key, batch_id, candidate_id) rows for a batch payload."""
-
-    boosted_ids = _batch_payload_has_any_shelf_evidence(payload)
-    if not boosted_ids:
-        return []
-    rows_set: set[tuple[str, str, str, int]] = set()
-    for cinput in payload.get("candidate_inputs") or ():
-        if (
-            not isinstance(cinput, Mapping)
-            or cinput.get("id") is None
-            or isinstance(cinput.get("id"), bool)
-        ):
-            continue
-        try:
-            cid = int(cinput["id"])
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if cid <= 0 or cid not in boosted_ids:
-            continue
-        for key_kind, match_key in _shelf_evidence_match_entries(
-            cinput, candidate_id=cid
-        ):
-            rows_set.add((key_kind, match_key, batch_id, cid))
-    return sorted(rows_set)
-
-
-def _run_pools_shelf_match_rows(
-    run_id: str,
-    pools: Mapping[str, Any],
-) -> list[tuple[str, str, str]]:
-    """Return sorted (key_kind, match_key, run_id) rows for a run's pools."""
-
-    rows_set: set[tuple[str, str, str]] = set()
-    for cid, snap in _iter_run_shelf_evidenced_snapshots(pools):
-        for key_kind, match_key in _shelf_evidence_match_entries(
-            snap, candidate_id=cid
-        ):
-            rows_set.add((key_kind, match_key, run_id))
-    return sorted(rows_set)
-
-
-_SHELF_MATCH_QUERY_CHUNK_SIZE = 400
-
-
-def _query_scoring_batch_shelf_matches(
-    connection,
-    *,
-    key_kind: str,
-    encoded_keys: Sequence[str],
-    chunk_size: int = _SHELF_MATCH_QUERY_CHUNK_SIZE,
-) -> tuple[set[str], set[int]]:
-    matched_batches: set[str] = set()
-    matched_cids: set[int] = set()
-    for start in range(0, len(encoded_keys), chunk_size):
-        chunk = encoded_keys[start : start + chunk_size]
-        if not chunk:
-            continue
-        marks = ",".join("?" for _ in chunk)
-        for row in connection.execute(
-            "SELECT batch_id, candidate_id FROM scoring_batch_shelf_matches "
-            f"WHERE key_kind=? AND match_key IN ({marks})",
-            (key_kind, *chunk),
-        ):
-            bid = row[0]
-            if bid:
-                matched_batches.add(str(bid))
-            raw_cid = row[1]
-            if raw_cid is not None and not isinstance(raw_cid, bool):
-                cid = int(raw_cid)
-                if cid > 0:
-                    matched_cids.add(cid)
-    return matched_batches, matched_cids
-
-
-def _query_run_shelf_matches_table(
-    connection,
-    table_name: str,
-    *,
-    key_kind: str,
-    encoded_keys: Sequence[str],
-    chunk_size: int = _SHELF_MATCH_QUERY_CHUNK_SIZE,
-) -> set[str]:
-    matched_runs: set[str] = set()
-    for start in range(0, len(encoded_keys), chunk_size):
-        chunk = encoded_keys[start : start + chunk_size]
-        if not chunk:
-            continue
-        marks = ",".join("?" for _ in chunk)
-        for row in connection.execute(
-            f"SELECT DISTINCT run_id FROM {table_name} "
-            f"WHERE key_kind=? AND match_key IN ({marks})",
-            (key_kind, *chunk),
-        ):
-            rid = row[0]
-            if rid:
-                matched_runs.add(str(rid))
-    return matched_runs
+# Backward-compatible aliases kept while `shelf_evidence_index` owns the indexing layer.
+_candidate_has_shelf_evidence = candidate_has_shelf_evidence
+_batch_payload_has_any_shelf_evidence = batch_payload_shelf_candidate_ids
+_encode_shelf_match_key = encode_shelf_match_key
+_encode_shelf_candidate_key = encode_shelf_candidate_key
+_query_scoring_batch_shelf_matches = query_scoring_batch_shelf_matches
+_query_run_shelf_matches_table = query_run_shelf_matches_table
 
 
 def purge_recommendation_evidence(
@@ -3531,7 +3312,9 @@ def purge_recommendation_evidence(
                     pools = rpayload.get("pools") if isinstance(rpayload, Mapping) else None
                     if not isinstance(pools, Mapping):
                         continue
-                    for cid, pitem in _iter_run_shelf_evidenced_snapshots(pools):
+                    for cid, pitem, _pprovs in iter_run_shelf_evidenced_snapshots(
+                        pools, stage_delta_keys=_STAGE_DELTA_KEY_SET
+                    ):
                         if (
                             cid is not None and cid in live_matched_shelf_cids
                         ) or shelf_lookup.matches(pitem):

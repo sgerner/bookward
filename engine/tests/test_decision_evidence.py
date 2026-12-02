@@ -2412,11 +2412,27 @@ def test_shelf_match_indexing_hydrates_compact_deltas_without_mutating_tracked_s
                 "SELECT DISTINCT key_kind FROM recommendation_exposure_shelf_matches WHERE run_id='compact-shelf-run'"
             ).fetchall()
         }
+        from afterword_engine.shelf_evidence_index import encode_shelf_match_key
+
         assert run_kinds == {"exact", "prefix", "candidate"}
         assert exposure_kinds == {"exact", "prefix", "candidate"}
+        assert {
+            str(r[0])
+            for r in con.execute(
+                "SELECT DISTINCT shelf_provider FROM recommendation_run_shelf_matches "
+                "WHERE run_id='compact-shelf-run'"
+            ).fetchall()
+        } == {"goodreads"}
+        assert {
+            str(r[0])
+            for r in con.execute(
+                "SELECT DISTINCT shelf_provider FROM recommendation_exposure_shelf_matches "
+                "WHERE run_id='compact-shelf-run'"
+            ).fetchall()
+        } == {"goodreads"}
 
         # Verify stage_only_cand's compact delta in final_pool was hydrated from pools["base"]!
-        stage_prefix_key = decision_evidence_module._encode_shelf_match_key(
+        stage_prefix_key = encode_shelf_match_key(
             ("set:stage writer", "stage delta hydrated book")
         )
         assert (

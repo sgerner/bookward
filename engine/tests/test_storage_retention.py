@@ -20,7 +20,13 @@ import afterword_engine.decision_evidence as decision_evidence_module
 import afterword_engine.ingestion as ingestion_module
 import afterword_engine.main as main_module
 from afterword_engine.config import Settings, settings
-from afterword_engine.database import MIGRATIONS, connect, initialize, transaction
+from afterword_engine.database import (
+    MIGRATIONS,
+    SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION,
+    connect,
+    initialize,
+    transaction,
+)
 from afterword_engine.decision_evidence import (
     build_decision_evidence,
     is_evidence_rotation_enabled,
@@ -371,7 +377,9 @@ def test_migration_37_backfills_shelf_evidence_matches_idempotently(tmp_path: Pa
     monkeypatch.setattr(settings, "db", str(db_path))
     monkeypatch.setattr(settings, "backup_dir", "")
 
-    pre_37 = [item for item in MIGRATIONS if item[0] < 37]
+    pre_37 = [
+        item for item in MIGRATIONS if item[0] < SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
+    ]
     monkeypatch.setattr("afterword_engine.database.MIGRATIONS", pre_37)
     initialize(seed_demo=False)
 
@@ -541,21 +549,30 @@ def test_migration_37_backfills_shelf_evidence_matches_idempotently(tmp_path: Pa
             with pytest.raises(sqlite3.IntegrityError, match="immutable"):
                 con.execute(update_sql, params)
 
-        # Verify query plans use WITHOUT ROWID PRIMARY KEY and partial unindexed indexes.
+        # Verify query plans use WITHOUT ROWID PRIMARY KEY (both unscoped and provider-scoped)
+        # and partial unindexed indexes.
+        assert {
+            str(r[0])
+            for r in con.execute(
+                "SELECT DISTINCT shelf_provider FROM scoring_batch_shelf_matches WHERE batch_id=?",
+                (shelf_batch_id,),
+            ).fetchall()
+        } == {"goodreads"}
         for match_table, col in (
             ("scoring_batch_shelf_matches", "batch_id, candidate_id"),
             ("recommendation_run_shelf_matches", "run_id"),
             ("recommendation_exposure_shelf_matches", "run_id"),
         ):
-            plan = " | ".join(
-                str(r["detail"])
-                for r in con.execute(
-                    f"EXPLAIN QUERY PLAN SELECT {col} FROM {match_table} "
-                    "WHERE key_kind='exact' AND match_key IN ('a', 'b')"
-                ).fetchall()
-            )
-            assert "PRIMARY KEY" in plan
-            assert "SCAN" not in plan
+            for provider_clause in ("", " AND shelf_provider IN ('goodreads', 'any')"):
+                plan = " | ".join(
+                    str(r["detail"])
+                    for r in con.execute(
+                        f"EXPLAIN QUERY PLAN SELECT {col} FROM {match_table} "
+                        f"WHERE key_kind='exact' AND match_key IN ('a', 'b'){provider_clause}"
+                    ).fetchall()
+                )
+                assert "PRIMARY KEY" in plan
+                assert "SCAN" not in plan
 
         for fallback_sql, idx_name in (
             (
