@@ -451,6 +451,27 @@ def test_capture_caps_and_storage_quota_fail_open_with_explicit_incomplete_marke
         assert loaded["reason"] == "storage_quota_exceeded"
 
 
+def test_capture_checks_quota_before_building_snapshots(database, monkeypatch):
+    with transaction() as con:
+        candidate = _candidate(con, "Quota Book", "C. Author")
+        con.execute(
+            "UPDATE recommendation_evidence_budget SET used_bytes=? WHERE id=1",
+            (decision_evidence_module.MAX_STORED_EVIDENCE_BYTES - 99,),
+        )
+        decision_evidence_module.set_evidence_rotation_enabled(False, con)
+        with monkeypatch.context() as patch:
+            def unexpected_snapshot(*args, **kwargs):
+                pytest.fail("Replay capture attempted to build a snapshot at quota")
+
+            patch.setattr(decision_evidence_module, "_snapshot", unexpected_snapshot)
+            evidence = _build(con, [candidate], [], {})
+        assert evidence["capture_status"] == "incomplete"
+        assert evidence["reason"] == "storage_quota_exceeded"
+
+        decision_evidence_module.set_evidence_rotation_enabled(True, con)
+        assert _build(con, [candidate], [], {})["capture_status"] == "complete"
+
+
 @pytest.mark.parametrize(
     "status,limit,offset",
     [(None, 2, 1), ("recommended", 2, 1)],
