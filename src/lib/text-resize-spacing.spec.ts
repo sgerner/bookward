@@ -1073,6 +1073,9 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             clippedButtonCount: number;
             restoredFocusStartsWithMarkRead: boolean;
           }>(`(async () => {
+            for (let i = 0; i < 30 && !document.querySelector('dialog[open][aria-labelledby="mark-read-title"]'); i++) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
             const dialog = document.querySelector('dialog[open][aria-labelledby="mark-read-title"]');
             const isModalTopLayer = Boolean(dialog && dialog.matches(':modal'));
             const clippedTextCount = Array.from(dialog.querySelectorAll('.text-reflow')).filter(

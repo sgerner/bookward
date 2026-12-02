@@ -1102,10 +1102,21 @@ describe('ThemePicker and +page.svelte ARIA wiring', () => {
 			),
 		).toHaveLength(1);
 
-		const pageSource = readFileSync(
+		const pageOnlySource = readFileSync(
 			fileURLToPath(new URL('../../routes/+page.svelte', import.meta.url)),
 			'utf8',
 		);
+		const readerSubFiles = [
+			'./reader/SourcesView.svelte',
+			'./reader/SettingsView.svelte',
+			'./reader/ReadingHistoryPanel.svelte',
+			'./reader/MarkReadModal.svelte',
+			'./reader/LibrarrModal.svelte',
+		];
+		const readerSubSources = readerSubFiles.map((rel) =>
+			readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8'),
+		);
+		const pageSource = [pageOnlySource, ...readerSubSources].join('\n');
 		expect(pageSource).toContain('<ChipToggle');
 		expect(pageSource).toContain('id="mark-read-rating-label"');
 		expect(pageSource).toContain('labelledBy="mark-read-rating-label"');
@@ -1113,20 +1124,26 @@ describe('ThemePicker and +page.svelte ARIA wiring', () => {
 		expect(pageSource).not.toContain('SwitchField');
 		expect(pageSource).not.toMatch(/<input[^>]*role="switch"/);
 
-		const pageElements = collectAstElements(parse(pageSource, { modern: true }).fragment);
-		const stickyShell = pageElements.find(
+		const shellElements = collectAstElements(parse(pageOnlySource, { modern: true }).fragment);
+		const stickyShell = shellElements.find(
 			(el) => getStaticAttr(el, 'data-sticky-shell') !== undefined,
 		);
 		expect(stickyShell).toBeDefined();
+		for (const viewComp of shellElements.filter(
+			(el) => el.type === 'Component' && (el.name === 'SourcesView' || el.name === 'SettingsView'),
+		)) {
+			expect(viewComp.start).toBeGreaterThanOrEqual(stickyShell!.start);
+			expect(viewComp.end).toBeLessThanOrEqual(stickyShell!.end);
+		}
 
+		const pageElements = [
+			...shellElements,
+			...readerSubSources.flatMap((src) => collectAstElements(parse(src, { modern: true }).fragment)),
+		];
 		const switchControls = pageElements.filter(
 			(el) => el.type === 'Component' && el.name === 'SwitchControl',
 		);
 		expect(switchControls).toHaveLength(6);
-		for (const sw of switchControls) {
-			expect(sw.start).toBeGreaterThanOrEqual(stickyShell!.start);
-			expect(sw.end).toBeLessThanOrEqual(stickyShell!.end);
-		}
 
 		const digestSwitches = switchControls.filter((sw) =>
 			(getStaticAttr(sw, 'id') ?? '').startsWith('digest-'),
