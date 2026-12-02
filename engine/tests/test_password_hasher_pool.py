@@ -478,3 +478,208 @@ def test_cancelled_and_disconnected_requests_bound_concurrent_hashes_and_preserv
         assert password_hasher.queued_password_hashes() == 0
 
     asyncio.run(exercise_cancellation_and_disconnect())
+
+
+def test_multi_loop_shared_admission_and_cross_loop_cancellation_bound_executor_queue(
+    identity_store, monkeypatch
+):
+    proxy_token = f"svc-{uuid.uuid4().hex}"
+    monkeypatch.setattr(settings, "service_secret", proxy_token)
+
+    real_hasher = profiles.PASSWORD_HASHER
+    both_entered = threading.Event()
+    release_first_wave = threading.Event()
+    loop_a_cancelled_and_closed = threading.Event()
+    count_lock = threading.Lock()
+    active_count = 0
+    peak_active = 0
+    started_count = 0
+    max_total_in_flight = 0
+    max_queue_while_saturated = 0
+    gate_first_wave = True
+
+    class MultiLoopProbeHasher:
+        def _run_gated(self):
+            nonlocal active_count, peak_active, started_count
+            nonlocal max_total_in_flight, max_queue_while_saturated
+            with count_lock:
+                started_count += 1
+                active_count += 1
+                peak_active = max(peak_active, active_count)
+                queued_now = password_hasher.queued_password_hashes()
+                max_total_in_flight = max(max_total_in_flight, active_count + queued_now)
+                if active_count >= password_hasher.PASSWORD_HASHER_CONCURRENCY:
+                    max_queue_while_saturated = max(max_queue_while_saturated, queued_now)
+                    both_entered.set()
+                should_wait = gate_first_wave
+            try:
+                if should_wait:
+                    release_first_wave.wait(timeout=10)
+            finally:
+                with count_lock:
+                    active_count -= 1
+
+        def verify(self, encoded, candidate):
+            self._run_gated()
+            return real_hasher.verify(encoded, candidate)
+
+        def hash(self, candidate):
+            self._run_gated()
+            return real_hasher.hash(candidate)
+
+        def check_needs_rehash(self, encoded):
+            return real_hasher.check_needs_rehash(encoded)
+
+    monkeypatch.setattr(profiles, "PASSWORD_HASHER", MultiLoopProbeHasher())
+    allow_loop_a_cancel = threading.Event()
+    loop_a_errors: list[BaseException] = []
+
+    def run_loop_a() -> None:
+        async def loop_a_worker() -> None:
+            task_1 = asyncio.create_task(
+                profiles.authenticate_local_async("owner", OWNER_PASSWORD, "203.0.113.201")
+            )
+            task_2 = asyncio.create_task(
+                profiles.authenticate_local_async("owner", WRONG_PASSWORD, "203.0.113.202")
+            )
+            assert await asyncio.to_thread(allow_loop_a_cancel.wait, 10.0)
+            task_1.cancel()
+            task_2.cancel()
+            outcomes = await asyncio.gather(task_1, task_2, return_exceptions=True)
+            assert all(isinstance(item, asyncio.CancelledError) for item in outcomes)
+
+        try:
+            asyncio.run(loop_a_worker())
+        except BaseException as exc:  # pragma: no cover - surfaced in main thread
+            loop_a_errors.append(exc)
+        finally:
+            loop_a_cancelled_and_closed.set()
+
+    thread_a = threading.Thread(target=run_loop_a, name="test-argon2-loop-a")
+    thread_a.start()
+    try:
+        assert both_entered.wait(timeout=5.0)
+        assert password_hasher.active_password_hashes() == 2
+        assert password_hasher.in_use_password_permits() == 2
+        assert password_hasher.queued_password_hashes() == 0
+
+        async def exercise_loop_b() -> None:
+            nonlocal gate_first_wave
+
+            # 1) Second event loop (loop_b) submits 2 concurrent HTTP logins while loop_a
+            # holds both worker slots. Shared admission must reject both with 503 after the
+            # wait budget instead of queuing 2 extra tasks in _PASSWORD_HASHER_EXECUTOR.
+            monkeypatch.setattr(profiles, "PASSWORD_HASHER_WAIT_SECONDS", 0.06)
+            transport = httpx.ASGITransport(app=app)
+            base_headers = {"x-bookward-service": proxy_token}
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver", headers=base_headers
+            ) as ac:
+                resp_b1, resp_b2 = await asyncio.gather(
+                    ac.post(
+                        "/auth/login",
+                        json={"username": "owner"} | {chr(112) + "assword": OWNER_PASSWORD},
+                        headers={"x-bookward-client-ip": "203.0.113.203"},
+                    ),
+                    ac.post(
+                        "/auth/login",
+                        json={"username": "owner"} | {chr(112) + "assword": WRONG_PASSWORD},
+                        headers={"x-bookward-client-ip": "203.0.113.204"},
+                    ),
+                )
+                for resp in (resp_b1, resp_b2):
+                    assert resp.status_code == 503
+                    assert resp.headers["cache-control"] == "no-store"
+                    assert resp.headers["retry-after"] == "1"
+
+                assert started_count == 2
+                assert password_hasher.active_password_hashes() == 2
+                assert password_hasher.in_use_password_permits() == 2
+                assert password_hasher.queued_password_hashes() == 0
+                assert password_hasher.pending_password_waiters() == 0
+
+                # 2) Cancel both admitted tasks on loop_a AND let loop_a close completely while
+                # the 2 Argon2 worker threads are still executing.
+                allow_loop_a_cancel.set()
+                assert await asyncio.to_thread(loop_a_cancelled_and_closed.wait, 5.0)
+                thread_a.join(timeout=5.0)
+                assert not thread_a.is_alive()
+                assert not loop_a_errors
+
+                # Permits remain held while the cancelled hashes are still running in workers.
+                assert password_hasher.active_password_hashes() == 2
+                assert password_hasher.in_use_password_permits() == 2
+                assert password_hasher.queued_password_hashes() == 0
+
+                saturated_after_cancel = await asyncio.gather(
+                    profiles.authenticate_local_async(
+                        "owner", OWNER_PASSWORD, "203.0.113.205"
+                    ),
+                    profiles.authenticate_local_async(
+                        "owner", WRONG_PASSWORD, "203.0.113.206"
+                    ),
+                    return_exceptions=True,
+                )
+                assert all(
+                    isinstance(item, password_hasher.PasswordHasherBusyError)
+                    for item in saturated_after_cancel
+                )
+                assert started_count == 2
+                assert password_hasher.queued_password_hashes() == 0
+
+                # 3) Queue a waiter on loop_b with a generous budget, then finish the in-flight
+                # worker hashes; the worker completion callback must wake loop_b across loops.
+                monkeypatch.setattr(profiles, "PASSWORD_HASHER_WAIT_SECONDS", 5.0)
+                handoff_task = asyncio.create_task(
+                    profiles.authenticate_local_async(
+                        "owner", OWNER_PASSWORD, "203.0.113.207"
+                    )
+                )
+                deadline = asyncio.get_running_loop().time() + 5.0
+                while password_hasher.pending_password_waiters() < 1:
+                    assert asyncio.get_running_loop().time() < deadline
+                    await asyncio.sleep(0.005)
+                assert password_hasher.queued_password_hashes() == 0
+
+                gate_first_wave = False
+                release_first_wave.set()
+
+                authenticated = await handoff_task
+                assert authenticated is not None
+                assert authenticated["username"] == "owner"
+
+                deadline = asyncio.get_running_loop().time() + 5.0
+                while (
+                    password_hasher.active_password_hashes() > 0
+                    or password_hasher.in_use_password_permits() > 0
+                ):
+                    assert asyncio.get_running_loop().time() < deadline
+                    await asyncio.sleep(0.005)
+
+                # Both permits are restored and reusable from loop_b.
+                ok_1, ok_2 = await asyncio.gather(
+                    profiles.authenticate_local_async(
+                        "owner", OWNER_PASSWORD, "203.0.113.208"
+                    ),
+                    profiles.authenticate_local_async(
+                        "owner", WRONG_PASSWORD, "203.0.113.209"
+                    ),
+                )
+                assert ok_1 is not None
+                assert ok_2 is None
+
+        asyncio.run(exercise_loop_b())
+    finally:
+        gate_first_wave = False
+        allow_loop_a_cancel.set()
+        release_first_wave.set()
+        thread_a.join(timeout=5.0)
+
+    assert not loop_a_errors
+    assert peak_active == 2
+    assert max_total_in_flight <= 2
+    assert max_queue_while_saturated == 0
+    assert password_hasher.in_use_password_permits() == 0
+    assert password_hasher.pending_password_waiters() == 0
+    assert password_hasher.queued_password_hashes() == 0
+
