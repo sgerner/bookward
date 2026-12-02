@@ -318,6 +318,7 @@
   let readingHistoryImmediate = $state(false);
   let readingHistoryVisibleCount = $state(30);
   let readingHistoryStatusMessage = $state("");
+  let readingHistoryLoadError = $state(false);
   // Keep identity sentinels outside `$state` to avoid proxying server arrays
   // and retriggering synchronization effects unnecessarily.
   let previousDataBooks: PageBook[] | null = untrack(() => data.books);
@@ -367,6 +368,8 @@
   } | null>(null);
   let librarrSearchTrigger = $state(0);
   let librarrOpener = $state<Element | null>(null);
+  let librarrModalLoading = $state(false);
+  let librarrModalLoadError = $state(false);
   let digestMode = $state(initialUrlState.digestMode);
   let selectedDigestIds = $state<Set<number>>(new Set());
   let apiTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
@@ -816,11 +819,15 @@
 
   function requestReadingHistoryPanel() {
     if (typeof window === "undefined") return;
+    readingHistoryLoadError = false;
     if (!ReadingHistoryPanelComponent) {
       readingHistoryStatusMessage = "Loading your read books…";
       readingHistoryImmediate = true;
     }
-    void loadReadingHistoryPanel();
+    void loadReadingHistoryPanel().catch(() => {
+      readingHistoryLoadError = true;
+      readingHistoryStatusMessage = "";
+    });
   }
 
   const urlNavigation = createUrlNavigationController({
@@ -2147,8 +2154,34 @@
       typeof document !== "undefined" ? document.activeElement : null;
     librarrSearchBook = book;
     librarrSearchTrigger += 1;
-    librarrSearchOpen = true;
-    void loadLibrarrModal();
+    librarrModalLoadError = false;
+    loadLibrarrSearchModal();
+  }
+  function loadLibrarrSearchModal() {
+    librarrModalLoading = true;
+    librarrModalLoadError = false;
+    void loadLibrarrModal()
+      .then(() => {
+        librarrModalLoading = false;
+        librarrSearchOpen = true;
+      })
+      .catch(async () => {
+        librarrModalLoading = false;
+        librarrSearchOpen = false;
+        librarrModalLoadError = true;
+        await tick();
+        if (isFocusableTarget(librarrOpener)) {
+          librarrOpener.focus({ preventScroll: true });
+        }
+      });
+  }
+  function dismissLibrarrLoadError() {
+    librarrModalLoadError = false;
+    void tick().then(() => {
+      if (isFocusableTarget(librarrOpener)) {
+        librarrOpener.focus({ preventScroll: true });
+      }
+    });
   }
   function openMarkRead(book: PageBook, options: { historical?: boolean } = {}) {
     const activeBeforeOpen =
@@ -2773,6 +2806,34 @@
         immediate
         announceOnMount
       />
+      {#if librarrModalLoading}
+        <p
+          class="mb-4 rounded-container border border-primary-500/25 preset-tonal-surface p-4 text-sm text-surface-800-200"
+          role="status"
+          aria-live="polite"
+          aria-busy="true"
+        >Opening Librarr search…</p>
+      {:else if librarrModalLoadError}
+        <div
+          class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-container border border-warning-500/30 preset-tonal-surface p-4 text-sm"
+          role="alert"
+        >
+          <p>Could not load Librarr search.</p>
+          <div class="flex flex-wrap gap-2">
+            <button
+              type="button"
+              class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+              aria-label="Retry Librarr search"
+              onclick={loadLibrarrSearchModal}
+            >Try again</button>
+            <button
+              type="button"
+              class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+              onclick={dismissLibrarrLoadError}
+            >Dismiss</button>
+          </div>
+        </div>
+      {/if}
       {#if undoBanner || transientNotice}
         <div
           inert={Boolean(markReadBook || librarrSearchOpen)}
@@ -3356,15 +3417,29 @@
         {:else}
           <section
             aria-label="Read books"
-            aria-busy="true"
+            aria-busy={!readingHistoryLoadError}
             class="min-w-0"
           >
-            <div
-              class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300"
-              aria-busy="true"
-            >
-              <RefreshCw size={17} class="animate-spin" />Loading your read books…
-            </div>
+            {#if readingHistoryLoadError}
+              <div
+                class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center text-sm text-surface-700-300"
+              >
+                <p role="alert">Could not load your read books.</p>
+                <button
+                  type="button"
+                  class="btn btn-reflow min-h-11 preset-filled-primary-500"
+                  aria-label="Retry loading read books"
+                  onclick={requestReadingHistoryPanel}
+                >Try again</button>
+              </div>
+            {:else}
+              <div
+                class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300"
+                aria-busy="true"
+              >
+                <RefreshCw size={17} class="animate-spin" />Loading your read books…
+              </div>
+            {/if}
           </section>
         {/if}
       {/snippet}

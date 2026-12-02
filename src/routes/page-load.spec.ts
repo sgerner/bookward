@@ -466,9 +466,35 @@ describe("lazy view/modal client interactions and focus restoration", () => {
   let session: CdpBrowserSession;
 
   beforeAll(async () => {
+    const pageSource = readFileSync(new URL("./+page.svelte", import.meta.url), "utf8");
+    const lazyPageSource = pageSource
+      .replace(
+        '<script lang="ts">',
+        `<script lang="ts">
+          function testLazyImport<T>(key: string, load: () => Promise<T>): Promise<T> {
+            const testWindow = window as unknown as { __failLazyImport?: string };
+            if (testWindow.__failLazyImport === key) {
+              testWindow.__failLazyImport = "";
+              return Promise.reject<T>(new Error("Simulated lazy import failure"));
+            }
+            return load();
+          }
+        `,
+      )
+      .replace(
+        /import\(\s*("#lib\/components\/reader\/ReadingHistoryPanel\.svelte")\s*\)/,
+        'testLazyImport("history", () => import($1))',
+      )
+      .replace(
+        /import\(\s*("#lib\/components\/reader\/LibrarrModal\.svelte")\s*\)/,
+        'testLazyImport("librarr", () => import($1))',
+      );
+    expect(lazyPageSource).toContain('testLazyImport("history"');
+    expect(lazyPageSource).toContain('testLazyImport("librarr"');
     const bundle = await compileSvelteClientBundle({
       entryFile: "src/routes/__virtual_lazy_entry.ts",
       files: {
+        "src/routes/+page.svelte": lazyPageSource,
         "src/routes/__virtual_LazyHost.svelte": `
           <script lang="ts">
             import ReaderPage from './+page.svelte';
@@ -585,6 +611,11 @@ describe("lazy view/modal client interactions and focus restoration", () => {
 
           (window as unknown as { __historyFetches: string[] }).__historyFetches = [];
           (window as unknown as { __scoreQueries: string[] }).__scoreQueries = [];
+          (window as unknown as { __lazyUnhandledRejections: string[] }).__lazyUnhandledRejections = [];
+          window.addEventListener('unhandledrejection', (event) => {
+            (window as unknown as { __lazyUnhandledRejections: string[] }).__lazyUnhandledRejections.push(String(event.reason));
+            event.preventDefault();
+          });
           window.fetch = async (input, init) => {
             const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
             const parsed = new URL(rawUrl, 'http://bookward.test');
@@ -710,8 +741,12 @@ describe("lazy view/modal client interactions and focus restoration", () => {
 
     // 2. Enable Librarr, open LibrarrModal from Shortlist, close it, and verify focus returns to exact opener button
     const librarrModalFocus = await session.evaluate<{
+      loadErrorVisible: boolean;
+      retryText: string | null;
+      failureFocusRestored: boolean;
       openedModal: boolean;
       restoredAriaLabel: string | null;
+      unhandledLazyRejections: string[];
     }>(`(async () => {
       window.__host.connectLibrarr();
       window.__flush();
@@ -724,7 +759,16 @@ describe("lazy view/modal client interactions and focus restoration", () => {
 
       const findBtn = document.querySelector('button[aria-label^="Find in Librarr:"]');
       findBtn.focus();
+      window.__failLazyImport = 'librarr';
       findBtn.click();
+      for (let i = 0; i < 30 && !document.querySelector('button[aria-label="Retry Librarr search"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const retryButton = document.querySelector('button[aria-label="Retry Librarr search"]');
+      const loadErrorVisible = Boolean(retryButton && retryButton.closest('[role="alert"]'));
+      const retryText = retryButton?.textContent?.trim() ?? null;
+      const failureFocusRestored = document.activeElement === findBtn;
+      retryButton?.click();
       for (let i = 0; i < 30 && !document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]'); i++) {
         await new Promise((r) => setTimeout(r, 15));
       }
@@ -735,19 +779,30 @@ describe("lazy view/modal client interactions and focus restoration", () => {
         await new Promise((r) => setTimeout(r, 15));
       }
       return {
+        loadErrorVisible,
+        retryText,
+        failureFocusRestored,
         openedModal,
         restoredAriaLabel: document.activeElement?.getAttribute('aria-label') ?? null,
+        unhandledLazyRejections: window.__lazyUnhandledRejections,
       };
     })()`);
     expect(librarrModalFocus).toEqual({
+      loadErrorVisible: true,
+      retryText: "Try again",
+      failureFocusRestored: true,
       openedModal: true,
       restoredAriaLabel: "Find in Librarr: The Dispossessed by Ursula K. Le Guin",
+      unhandledLazyRejections: [],
     });
 
     // 3. Open Reading History (fetches once for profile-a + ?ids=12 only), switch away & back (cached, no re-fetch), then switch profile-b (re-fetches!)
     const historyTelemetry = await session.evaluate<{
+      historyLoadErrorVisible: boolean;
+      historyFetchesBeforeRetry: number;
       historyFetches: string[];
       scoreQueries: string[];
+      unhandledLazyRejections: string[];
     }>(`(async () => {
       const clickNav = (label) => {
         const btn = Array.from(document.querySelectorAll('header nav button')).find(
@@ -761,7 +816,17 @@ describe("lazy view/modal client interactions and focus restoration", () => {
       const readChip = Array.from(document.querySelectorAll('section[aria-label="History filters"] button')).find(
         (b) => b.textContent?.includes('Read'),
       );
+      window.__failLazyImport = 'history';
       readChip.click();
+      for (let i = 0; i < 30 && !document.querySelector('button[aria-label="Retry loading read books"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const historyRetry = document.querySelector('button[aria-label="Retry loading read books"]');
+      const historyLoadErrorVisible = Boolean(
+        historyRetry && historyRetry.closest('section[aria-label="Read books"]')?.querySelector('[role="alert"]'),
+      );
+      const historyFetchesBeforeRetry = window.__historyFetches.length;
+      historyRetry?.click();
       for (let i = 0; i < 30 && (!document.querySelector('section[aria-label="Read books"] article') || window.__scoreQueries.length < 1); i++) {
         await new Promise((r) => setTimeout(r, 15));
       }
@@ -783,13 +848,21 @@ describe("lazy view/modal client interactions and focus restoration", () => {
         await new Promise((r) => setTimeout(r, 15));
       }
       return {
+        historyLoadErrorVisible,
+        historyFetchesBeforeRetry,
         historyFetches: window.__historyFetches,
         scoreQueries: window.__scoreQueries,
+        unhandledLazyRejections: window.__lazyUnhandledRejections,
       };
     })()`);
+    expect(historyTelemetry.historyLoadErrorVisible).toBe(true);
+    expect(historyTelemetry.historyFetchesBeforeRetry).toBe(0);
     expect(historyTelemetry).toEqual({
+      historyLoadErrorVisible: true,
+      historyFetchesBeforeRetry: 0,
       historyFetches: ["profile-a", "profile-b"],
       scoreQueries: ["profile-a:?ids=12", "profile-b:?ids=12"],
+      unhandledLazyRejections: [],
     });
   });
 });
