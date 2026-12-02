@@ -60,6 +60,9 @@ def test_resolve_embedding_target_resolves_provider_defaults_without_side_effect
         "hashing-768",
     )
     assert resolve_embedding_target("local", "test-model") == ("local", "test-model")
+    assert resolve_embedding_target(
+        "sentence-transformers", "hashing-768"
+    ) == ("sentence-transformers", "sentence-transformers/all-MiniLM-L6-v2")
     assert resolve_embedding_target("openai-compatible", "hashing-768") == (
         "openai-compatible",
         "",
@@ -71,18 +74,6 @@ def test_resolve_embedding_target_resolves_provider_defaults_without_side_effect
     assert resolve_embedding_target(
         "openai-compatible", "text-embedding-3-small"
     ) == ("openai-compatible", "text-embedding-3-small")
-
-
-@pytest.mark.parametrize("invalid_model", ["", "   ", "hashing-768"])
-def test_get_embedder_rejects_blank_or_local_sentinel_on_openai_compatible(
-    invalid_model,
-):
-    with pytest.raises(ValueError, match="explicit model name"):
-        get_embedder(
-            backend="openai-compatible",
-            model=invalid_model,
-            url="http://127.0.0.1:8080/v1",
-        )
 
 
 def test_get_embedder_respects_cleared_api_key_over_env_default(monkeypatch):

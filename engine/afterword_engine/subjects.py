@@ -270,26 +270,10 @@ def _normalize_subjects_uncached(value: object, limit: int = 8) -> list[str]:
     subjects: list[str] = []
     seen: set[str] = set()
     for cleaned in _iter_raw_subjects(value):
-        while cleaned:
-            if _is_system_subject(cleaned):
-                cleaned = ""
-                break
-            next_cleaned = _CLASSIFICATION_PREFIX.sub("", cleaned).strip(" \t\r\n,;|")
-            if next_cleaned == cleaned:
-                break
-            cleaned = next_cleaned
-        if not cleaned:
+        if _is_system_subject(cleaned):
             continue
         for segment in _split_subject_segments(cleaned):
-            subject = segment[:160].strip(" \t\r\n,;|")
-            while subject:
-                if _is_system_subject(subject):
-                    subject = ""
-                    break
-                next_subject = _CLASSIFICATION_PREFIX.sub("", subject).strip(" \t\r\n,;|")
-                if next_subject == subject:
-                    break
-                subject = next_subject
+            subject = _CLASSIFICATION_PREFIX.sub("", segment[:160].strip()).strip(" \t\r\n,;|")
             if not subject or len(subject) > 80 or _is_system_subject(subject):
                 continue
             key = _subject_key(subject)

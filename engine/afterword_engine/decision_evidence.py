@@ -1614,6 +1614,13 @@ def build_decision_evidence(
                 if source_hash
                 else "cache_row_missing"
             )
+            dimension_status = (
+                "cache_match"
+                if stored_dimensions == dimensions
+                else "cache_mismatch"
+                if stored_dimensions
+                else "cache_row_missing"
+            )
             spec = _vector_spec_bytes(backend, model, dimensions)
             artifact_hash = hashlib.sha256(spec + b"\0" + raw_vector).hexdigest()
             vector_sha256 = hashlib.sha256(raw_vector).hexdigest()
@@ -1628,9 +1635,13 @@ def build_decision_evidence(
                 ("artifact_hash", artifact_hash),
                 ("vector_sha256", vector_sha256),
             ]
-            if source_hash_status == "cache_mismatch":
-                manifest_entries.append(("source_hash_status", "cache_mismatch"))
-                manifest_entries.append(("stored_cache_content_hash", source_hash))
+            if source_hash_status != "cache_match":
+                manifest_entries.append(("source_hash_status", source_hash_status))
+                if source_hash_status == "cache_mismatch":
+                    manifest_entries.append(("stored_cache_content_hash", source_hash))
+            if dimension_status == "cache_mismatch":
+                manifest_entries.append(("dimension_status", "cache_mismatch"))
+                manifest_entries.append(("stored_cache_dimensions", stored_dimensions))
             vector_manifest_list.append(
                 _TrackedDict(
                     manifest_entries,
@@ -1650,14 +1661,7 @@ def build_decision_evidence(
                         ("stored_cache_content_hash", source_hash),
                         ("source_hash_status", source_hash_status),
                         ("stored_cache_dimensions", stored_dimensions),
-                        (
-                            "dimension_status",
-                            "cache_match"
-                            if stored_dimensions == dimensions
-                            else "cache_mismatch"
-                            if stored_dimensions
-                            else "cache_row_missing",
-                        ),
+                        ("dimension_status", dimension_status),
                         ("artifact_hash", artifact_hash),
                         ("vector_sha256", vector_sha256),
                         ("vector_bytes", raw_vector),
@@ -2015,10 +2019,17 @@ def persist_run_evidence(connection, *, run_id: str, evidence: Mapping[str, Any]
                 "artifact_hash": artifact_hash,
                 "vector_sha256": vector_sha256,
             }
-            if artifact.get("source_hash_status") == "cache_mismatch":
-                descriptor["source_hash_status"] = "cache_mismatch"
-                descriptor["stored_cache_content_hash"] = str(
-                    artifact.get("stored_cache_content_hash") or ""
+            artifact_hash_status = artifact.get("source_hash_status")
+            if artifact_hash_status in {"cache_mismatch", "cache_row_missing"}:
+                descriptor["source_hash_status"] = artifact_hash_status
+                if artifact_hash_status == "cache_mismatch":
+                    descriptor["stored_cache_content_hash"] = str(
+                        artifact.get("stored_cache_content_hash") or ""
+                    )
+            if artifact.get("dimension_status") == "cache_mismatch":
+                descriptor["dimension_status"] = "cache_mismatch"
+                descriptor["stored_cache_dimensions"] = int(
+                    artifact.get("stored_cache_dimensions") or 0
                 )
             vector_records.append((descriptor, raw, artifact_hash))
             manifest.append(descriptor)
@@ -2235,9 +2246,19 @@ def load_decision_evidence(connection, run_id: str) -> dict[str, Any] | None:
             or hashlib.sha256(vector_bytes).hexdigest() != descriptor.get("vector_sha256")
         ):
             raise ValueError("Recommendation evidence vector checksum does not match")
+        loaded_hash_status = str(descriptor.get("source_hash_status") or "cache_match")
+        loaded_dim_status = str(
+            descriptor.get("dimension_status")
+            or (
+                "cache_row_missing"
+                if loaded_hash_status == "cache_row_missing"
+                else "cache_match"
+            )
+        )
         vectors.append(
             {
-                "source_hash_status": "cache_match",
+                "source_hash_status": loaded_hash_status,
+                "dimension_status": loaded_dim_status,
                 **descriptor,
                 "vector_bytes": vector_bytes,
             }

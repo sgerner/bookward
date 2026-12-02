@@ -5181,8 +5181,7 @@ def _normalize_stored_candidate_subject_ids() -> set[int]:
             ensure_ascii=False,
             separators=(",", ":"),
         )
-        raw_trimmed = (raw_genres.strip() if isinstance(raw_genres, str) else "") or "[]"
-        if normalized != raw_trimmed:
+        if normalized != (raw_genres or "[]"):
             candidate_id = int(candidate["id"])
             updates.append((normalized, candidate_id))
             updated_ids.add(candidate_id)

@@ -77,11 +77,6 @@
   import { tokenForView } from "#lib/api-token-ui.js";
   import { payloadErrorMessage } from "#lib/client-errors.js";
   import {
-    embeddingModelPlaceholder,
-    resolveEmbeddingModel,
-    transitionEmbeddingProviderModel,
-  } from "#lib/embedding-settings.js";
-  import {
     canRunDigestNow,
     canTestDigestChannel,
     hasUnsavedDigestChanges,
@@ -480,7 +475,6 @@
   let embeddingBackendOverride = $state<string | null>(null);
   let embeddingModelOverride = $state<string | null>(null);
   let embeddingUrlOverride = $state<string | null>(null);
-  let embeddingModelTouched = $state(false);
   type LlmCatalogProvider = {
     id: string;
     name: string;
@@ -928,14 +922,7 @@
     embeddingBackendOverride ?? workspaceProfile.embedding_backend,
   );
   const embeddingModel = $derived(
-    embeddingModelOverride ??
-      (workspaceProfile.embedding_backend !== "local" &&
-      workspaceProfile.embedding_model === "hashing-768"
-        ? resolveEmbeddingModel(
-            workspaceProfile.embedding_backend,
-            workspaceProfile.embedding_model,
-          )
-        : workspaceProfile.embedding_model),
+    embeddingModelOverride ?? workspaceProfile.embedding_model,
   );
   const embeddingUrl = $derived(
     embeddingUrlOverride ?? workspaceProfile.embedding_url,
@@ -2542,6 +2529,24 @@
     };
   }
 
+  const DEFAULT_EMBEDDING_MODELS: Record<string, string> = {
+    local: "hashing-768",
+    fastembed: "BAAI/bge-small-en-v1.5",
+    ollama: "qwen3-embedding:0.6b",
+    "openai-compatible": "",
+  };
+
+  function handleEmbeddingBackendChange(event: Event) {
+    const nextBackend = (event.currentTarget as HTMLSelectElement).value;
+    if (nextBackend === workspaceProfile.embedding_backend) {
+      embeddingBackendOverride = null;
+      embeddingModelOverride = null;
+      return;
+    }
+    embeddingBackendOverride = nextBackend;
+    embeddingModelOverride = DEFAULT_EMBEDDING_MODELS[nextBackend] ?? "";
+  }
+
   function optimisticLibrarr(formData: FormData, context?: OptimisticContext) {
     const isDisconnect =
       context?.action.search.includes("/disconnectLibrar") ||
@@ -2580,35 +2585,9 @@
     };
   }
 
-  function handleEmbeddingBackendChange(event: Event) {
-    const nextBackend = (event.currentTarget as HTMLSelectElement).value;
-    if (!embeddingModelTouched && nextBackend === workspaceProfile.embedding_backend) {
-      embeddingBackendOverride = null;
-      embeddingModelOverride = null;
-      return;
-    }
-    const nextModel = transitionEmbeddingProviderModel({
-      previousBackend: embeddingBackend,
-      nextBackend,
-      currentModel: embeddingModel,
-      modelTouched: embeddingModelTouched,
-    });
-    embeddingBackendOverride = nextBackend;
-    embeddingModelOverride = nextModel;
-  }
-
   function optimisticEmbeddings(formData: FormData) {
-    const previous = {
-      backend: embeddingBackendOverride,
-      model: embeddingModelOverride,
-      url: embeddingUrlOverride,
-      touched: embeddingModelTouched,
-    };
     const nextBackend = String(formData.get("backend") ?? "");
-    const nextModel = resolveEmbeddingModel(
-      nextBackend,
-      String(formData.get("model") ?? ""),
-    );
+    const nextModel = String(formData.get("model") ?? "");
     const nextUrl = String(formData.get("url") ?? "");
     embeddingBackendOverride = nextBackend;
     embeddingModelOverride = nextModel;
@@ -2618,13 +2597,11 @@
         embeddingBackendOverride = null;
         embeddingModelOverride = null;
         embeddingUrlOverride = null;
-        embeddingModelTouched = false;
       },
       rollback: () => {
-        embeddingBackendOverride = previous.backend;
-        embeddingModelOverride = previous.model;
-        embeddingUrlOverride = previous.url;
-        embeddingModelTouched = previous.touched;
+        embeddingBackendOverride = null;
+        embeddingModelOverride = null;
+        embeddingUrlOverride = null;
       },
     };
   }
@@ -5991,13 +5968,11 @@
                       class="input mt-2"
                       name="model"
                       value={embeddingModel}
-                      placeholder={embeddingModelPlaceholder(embeddingBackend)}
-                      oninput={(event) => {
-                        embeddingModelOverride = (
+                      oninput={(event) =>
+                        (embeddingModelOverride = (
                           event.currentTarget as HTMLInputElement
-                        ).value;
-                        embeddingModelTouched = true;
-                      }}
+                        ).value)}
+                      placeholder="qwen3-embedding:0.6b"
                       required
                     /></label
                   ><label class="block text-sm font-medium text-surface-800-200"
@@ -6007,11 +5982,6 @@
                       type="url"
                       value={embeddingUrl}
                       placeholder="http://ollama:11434"
-                      oninput={(event) => {
-                        embeddingUrlOverride = (
-                          event.currentTarget as HTMLInputElement
-                        ).value;
-                      }}
                     /></label
                   ><label class="block text-sm font-medium text-surface-800-200"
                     >API key<input
@@ -6051,13 +6021,12 @@
                     />
                     <div class="min-w-0 flex-1">
                       <p class="text-base font-semibold text-surface-950-50">
-                        Changing providers queues a full rebuild automatically
+                        Changing providers usually requires a full rebuild
                       </p>
                       <p class="mt-1 text-sm leading-6 text-surface-800-200">
-                        Embeddings are not compatible between models. Saving a
-                        new provider, model, or endpoint queues a background
-                        rebuild automatically, or you can trigger one manually
-                        below.
+                        Embeddings are not compatible between models. Rebuild
+                        the entire database after changing providers or models
+                        before scoring new books.
                       </p>
                     </div>
                   </div>

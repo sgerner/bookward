@@ -129,18 +129,6 @@ def test_read_embedding_document_preserves_historical_cache_representation():
     assert document({"title": "A read", "author": "Writer", "rating": 5}) == "A read Writer [] "
 
 
-def test_subjects_converge_in_one_pass_for_compound_classification_and_pipe_delimiters():
-    once = normalize_subjects(
-        [
-            "813.54 | Science Fiction",
-            "813.54 | ; | 823.914 | Literary Fiction",
-            "89.70 | nyt:hardcover-fiction=2024-01-01",
-        ]
-    )
-    assert once == ["Science Fiction", "Literary Fiction"]
-    assert normalize_subjects(once) == once
-
-
 def test_subjects_exclude_raw_series_tags_and_extract_series_subjects_separately():
     from afterword_engine.subjects import extract_series_subjects
 

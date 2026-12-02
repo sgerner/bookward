@@ -256,14 +256,15 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
             apply_eligible_source_attribution(dict(item), eligible_source)
         )
     candidates = eligible_candidates
+    if not candidates: return 0
     interaction_candidates = rows(
         """SELECT DISTINCT c.* FROM candidates c WHERE c.id IN (
             SELECT candidate_id FROM (
                 SELECT candidate_id,occurred_at FROM recommendation_events
-                WHERE event_type IN ('save','reject','maybe_later','restore','read','librarr_import')
+                WHERE event_type IN ('save','reject','restore','read','librarr_import')
                 UNION ALL
                 SELECT f.candidate_id,f.created_at FROM feedback f
-                WHERE f.action IN ('save','reject','maybe_later','restore')
+                WHERE f.action IN ('save','reject','restore')
                   AND f.undone_at IS NULL
                   AND NOT EXISTS (
                     SELECT 1 FROM recommendation_events e
@@ -272,16 +273,13 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
             ) ORDER BY datetime(occurred_at) DESC LIMIT 5000
         ) ORDER BY c.id"""
     )
-    if not candidates and not interaction_candidates:
-        return 0
     candidate_items_by_id = {int(item["id"]): item for item in candidates}
     for item in interaction_candidates:
         candidate_items_by_id.setdefault(int(item["id"]), item)
     candidate_items = list(candidate_items_by_id.values())
-    if candidates:
-        from .publication_year_metadata import attach_publication_years
-        with connect() as con:
-            attach_publication_years(con, reads, candidates)
+    from .publication_year_metadata import attach_publication_years
+    with connect() as con:
+        attach_publication_years(con, reads, candidates)
     embedder = embedder or get_embedder(backend, model, url, api_key)
     read_vectors = await cached_vectors(embedder,"read",reads)
     all_candidate_vectors = await cached_vectors(
@@ -290,8 +288,6 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         candidate_items,
         expected_dimensions=_vector_dimensions(read_vectors),
     )
-    if not candidates:
-        return 0
     vectors_by_id = {
         int(item["id"]): vector
         for item, vector in zip(candidate_items, all_candidate_vectors)

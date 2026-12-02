@@ -20,7 +20,6 @@ import {
   isRestoreFenceMessage,
 } from "#lib/restore-fence.js";
 import { toPageBook } from "#lib/server/recommendations.js";
-import { resolveEmbeddingModel } from "#lib/embedding-settings.js";
 import { z } from "zod";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
 
@@ -1919,31 +1918,14 @@ export const actions: Actions = {
     const backend = z
       .enum(["local", "fastembed", "ollama", "openai-compatible"])
       .safeParse(data.get("backend"));
-    if (!backend.success)
+    const model = z.string().trim().min(2).safeParse(data.get("model"));
+    if (!backend.success || !model.success)
       return fail(400, { message: "Choose an embedding backend and model." });
-    const rawModel = String(data.get("model") ?? "").trim();
-    if (
-      backend.data === "openai-compatible" &&
-      (rawModel.length < 2 || rawModel === "hashing-768")
-    ) {
-      return fail(400, {
-        message: "Enter an explicit model name for an OpenAI-compatible provider.",
-      });
-    }
-    if (rawModel.length > 0 && rawModel.length < 2) {
-      return fail(400, { message: "Choose an embedding backend and model." });
-    }
-    const model = resolveEmbeddingModel(backend.data, rawModel);
-    if (model.length < 2) {
-      return fail(400, { message: "Choose an embedding backend and model." });
-    }
     const submittedUrl = String(data.get("url") || "");
     const clearApiKey = data.get("clearApiKey") === "on";
     const submittedKey = clearApiKey ? "" : String(data.get("apiKey") || "");
     try {
       const saved = await engine<{
-        saved?: boolean;
-        job_id?: string | number | null;
         embedding?: { model?: string };
         settings?: {
           embedding_backend?: string;
@@ -1957,7 +1939,7 @@ export const actions: Actions = {
           method: "PUT",
           body: JSON.stringify({
             embedding_backend: backend.data,
-            embedding_model: model,
+            embedding_model: model.data,
             embedding_url: submittedUrl,
             embedding_api_key: submittedKey,
             ...(clearApiKey ? { clear_embedding_api_key: true } : {}),
@@ -1969,7 +1951,7 @@ export const actions: Actions = {
       const resolvedModel =
         saved?.settings?.embedding_model ??
         saved?.embedding?.model ??
-        model;
+        model.data;
       const apiKeySet =
         typeof saved?.settings?.embedding_api_key_set === "boolean"
           ? saved.settings.embedding_api_key_set
@@ -1979,9 +1961,7 @@ export const actions: Actions = {
               ? true
               : undefined;
       return {
-        message: saved?.job_id
-          ? "Embedding provider saved and checked; embedding rebuild queued."
-          : "Embedding provider saved and checked.",
+        message: "Embedding provider saved and checked.",
         delta: {
           profile: {
             embedding_backend:
