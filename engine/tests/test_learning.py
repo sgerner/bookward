@@ -2961,6 +2961,9 @@ def test_sql_impression_timestamp_us_matches_python_read_time_across_formats_and
         "2026-02-29T12:00:00Z",
         "2026-04-31T00:00:00Z",
         "2026-03-10T24:00:00Z",
+        "2026-03-10T12:34:56+24:00",
+        "2026-03-10T12:34:56+00:60",
+        "2026-03-10T12:34:56+05:30:15",
         "2026-03-10T12:34:56.Z",
         "2026-03-10T12:34:56.",
         "2026-03-10T12:34:56.123xyz",
@@ -3104,7 +3107,7 @@ def test_impression_tie_breaking_straddling_visible_at_and_manual_read_endpoints
         con.execute(
             "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
             "WHERE run_id=? AND candidate_id=?",
-            ("2026-03-09T18:00:00.250000Z", "   ", sib_run_a, sibling_a),
+            ("2026-03-09T18:00:00.250000Z", "malformed-visible-at", sib_run_a, sibling_a),
         )
         con.execute(
             "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
@@ -3223,6 +3226,10 @@ def test_existing_profile_migration_upgrades_and_query_plans(
             ("Legacy Candidate 1", "Legacy Author 1"),
         )
         if pre_analyze:
+            raw_con.execute(
+                "CREATE INDEX IF NOT EXISTS idx_recommendation_impressions_effective_time "
+                "ON recommendation_impressions(candidate_id, presented_at DESC, id DESC)"
+            )
             raw_con.execute("ANALYZE")
         raw_con.commit()
     finally:
@@ -3266,6 +3273,7 @@ def test_existing_profile_migration_upgrades_and_query_plans(
             "WHERE type='index' AND name='idx_recommendation_impressions_effective_time'"
         ).fetchone()
         assert index_sql_row is not None
+        assert "COALESCE(" in index_sql_row[0]
 
         stat_rows = con.execute(
             "SELECT idx, stat FROM sqlite_stat1 "
@@ -3317,4 +3325,172 @@ def test_existing_profile_migration_upgrades_and_query_plans(
     summary = attribute_read_outcomes()
     assert summary["reads_attributed"] == 1
     assert summary["outcomes_created"] == 1
+
+
+def test_lifespan_upgrades_existing_legacy_and_secondary_profiles_with_indexed_query_plans(
+    tmp_path,
+    monkeypatch,
+):
+    import sqlite3
+    import afterword_engine.learning as learning_mod
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import (
+        IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION,
+        MIGRATIONS,
+        _execute_migration_script,
+        connect,
+        profile_database_path,
+    )
+    from afterword_engine.tenancy import profile_scope
+
+    legacy_db = tmp_path / "data" / "afterword.db"
+    legacy_db.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "db", str(legacy_db))
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    profiles.initialize_auth()
+    admin = profiles.create_first_admin("owner", "correct-horse-battery-staple-1")
+    reader = profiles.create_account("reader", "correct-horse-battery-staple-2")
+    assert admin["profile_id"] == "legacy"
+    secondary_profile_id = reader["profile_id"]
+    assert secondary_profile_id != "legacy"
+
+    pre_upgrade_version = IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION - 1
+
+    def _seed_pre_upgrade_profile(db_file, label: str) -> tuple[int, str]:
+        db_file.parent.mkdir(parents=True, exist_ok=True)
+        raw_con = sqlite3.connect(db_file)
+        try:
+            raw_con.execute("DROP TABLE IF EXISTS schema_migrations")
+            raw_con.execute(
+                "CREATE TABLE schema_migrations ("
+                "version INTEGER PRIMARY KEY, "
+                "applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+            )
+            for version, script in MIGRATIONS:
+                if version > pre_upgrade_version:
+                    break
+                _execute_migration_script(raw_con, script)
+                raw_con.execute(
+                    "INSERT INTO schema_migrations(version) VALUES(?)", (version,)
+                )
+            source_id = raw_con.execute(
+                "INSERT INTO sources(name, url, kind, enabled) "
+                "VALUES(?, ?, 'rss', 1) RETURNING id",
+                (f"{label} Feed", f"https://example.com/{label}.xml"),
+            ).fetchone()[0]
+            cand_id = int(
+                raw_con.execute(
+                    "INSERT INTO candidates(source_id, title, author, status, score, normalized_key) "
+                    "VALUES(?, ?, ?, 'recommended', 91.0, ?) RETURNING id",
+                    (source_id, f"{label} Book", f"{label} Author", f"{label}-book"),
+                ).fetchone()[0]
+            )
+            raw_con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status, quality_score) "
+                "VALUES(?, 'accepted', 1.0)",
+                (cand_id,),
+            )
+            winner_run = ""
+            for idx in range(1, 41):
+                run_id = f"{label}-run-{idx:03d}"
+                raw_con.execute(
+                    "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+                    "VALUES(?, 'ranked_diverse_slate', '1', 1, '2026-02-01T00:00:00Z')",
+                    (run_id,),
+                )
+                day_num = ((idx - 1) % 28) + 1
+                presented_at = f"2026-02-{day_num:02d}T10:00:00.{idx:06d}+00:00"
+                visible_at = (
+                    f"2026/02/{day_num:02d} 12:15:00.{idx:06d}+0200"
+                    if idx == 28
+                    else None
+                )
+                if idx == 28:
+                    winner_run = run_id
+                raw_con.execute(
+                    "INSERT INTO recommendation_impressions("
+                    "run_id, candidate_id, rank, score, propensity, presented_at, visible_at"
+                    ") VALUES(?, ?, 1, 91.0, 1.0, ?, ?)",
+                    (run_id, cand_id, presented_at, visible_at),
+                )
+            raw_con.execute(
+                "INSERT INTO reads(title, author, rating, read_at, source) "
+                "VALUES(?, ?, 5.0, '2026-03-05', 'goodreads_csv')",
+                (f"{label} Book", f"{label} Author"),
+            )
+            raw_con.execute("ANALYZE")
+            raw_con.commit()
+            return cand_id, winner_run
+        finally:
+            raw_con.close()
+
+    expected_by_profile = {
+        "legacy": _seed_pre_upgrade_profile(legacy_db, "legacy"),
+        secondary_profile_id: _seed_pre_upgrade_profile(
+            profile_database_path(secondary_profile_id), "secondary"
+        ),
+    }
+
+    with TestClient(app) as client:
+        assert client.get("/api/health").status_code == 200
+
+    for pid, (target_cand, winner_run) in expected_by_profile.items():
+        with profile_scope(pid):
+            with connect() as con:
+                versions = [
+                    int(item[0])
+                    for item in con.execute(
+                        "SELECT version FROM schema_migrations ORDER BY version"
+                    ).fetchall()
+                ]
+                assert versions == list(range(1, len(MIGRATIONS) + 1))
+                stat = con.execute(
+                    "SELECT stat FROM sqlite_stat1 "
+                    "WHERE tbl='recommendation_impressions' "
+                    "AND idx='idx_recommendation_impressions_effective_time'"
+                ).fetchone()
+                assert stat is not None
+
+                captured: list[str] = []
+                con.set_trace_callback(captured.append)
+                try:
+                    found = learning_mod._latest_preceding_impression_before_cutoff(
+                        con, target_cand, 1_800_000_000_000_000
+                    )
+                finally:
+                    con.set_trace_callback(None)
+                assert found is not None
+                assert found["run_id"] == winner_run
+
+                plan = [
+                    " ".join(str(part) for part in item)
+                    for item in con.execute(
+                        f"EXPLAIN QUERY PLAN {captured[0]}"
+                    ).fetchall()
+                ]
+                imp_steps = [
+                    line for line in plan if "recommendation_impressions" in line
+                ]
+                assert imp_steps
+                assert all(
+                    "SEARCH recommendation_impressions USING INDEX idx_recommendation_impressions_effective_time"
+                    in line
+                    for line in imp_steps
+                )
+                assert not any("TEMP B-TREE" in line for line in plan)
+
+            summary = attribute_read_outcomes()
+            assert summary["reads_attributed"] == 1
+            assert summary["outcomes_created"] == 1
+            attributed_event = row(
+                "SELECT run_id, candidate_id FROM recommendation_events WHERE event_type='read'"
+            )
+            assert (attributed_event["run_id"], attributed_event["candidate_id"]) == (
+                winner_run,
+                target_cand,
+            )
+
 

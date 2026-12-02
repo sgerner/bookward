@@ -112,10 +112,11 @@ def sql_impression_timestamp_us(column_expr: str) -> str:
     )
 
 
-IMPRESSION_EFFECTIVE_US_SQL = sql_impression_timestamp_us(
-    "COALESCE(NULLIF(trim(visible_at), ''), presented_at)"
-)
 IMPRESSION_PRESENTED_US_SQL = sql_impression_timestamp_us("presented_at")
+IMPRESSION_VISIBLE_US_SQL = sql_impression_timestamp_us("NULLIF(trim(visible_at), '')")
+IMPRESSION_EFFECTIVE_US_SQL = (
+    f"COALESCE({IMPRESSION_VISIBLE_US_SQL}, {IMPRESSION_PRESENTED_US_SQL})"
+)
 
 MIGRATIONS = [
     (1, SCHEMA),
@@ -2025,7 +2026,8 @@ MIGRATIONS = [
         IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION,
         f"""
         -- CREATE_IMPRESSION_EFFECTIVE_TIME_INDEX
-        CREATE INDEX IF NOT EXISTS idx_recommendation_impressions_effective_time
+        DROP INDEX IF EXISTS idx_recommendation_impressions_effective_time;
+        CREATE INDEX idx_recommendation_impressions_effective_time
             ON recommendation_impressions(
                 candidate_id,
                 {IMPRESSION_EFFECTIVE_US_SQL} DESC,

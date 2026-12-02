@@ -589,6 +589,17 @@ def _read_time(value: Any):
             return None, False
         if raw[-1:] in ("Z", "z"):
             raw = f"{raw[:-1]}+00:00"
+        time_part = raw[11:]
+        tz_pos = max(time_part.find("+"), time_part.find("-"))
+        if tz_pos != -1:
+            tz_body = time_part[tz_pos + 1 :]
+            tz_parts = tz_body.split(":") if ":" in tz_body else [tz_body[:2], tz_body[2:4], tz_body[4:]]
+            if (
+                len(tz_parts) >= 2
+                and tz_parts[1]
+                and int(tz_parts[1]) >= 60
+            ) or (len(tz_parts) >= 3 and tz_parts[2] not in ("", "00")):
+                return None, False
         parsed = datetime.fromisoformat(raw)
     except (TypeError, ValueError):
         return None, False
@@ -668,9 +679,9 @@ def _read_label(read: dict[str, Any]):
 
 
 def _impression_sort_key(impression) -> tuple[datetime, int]:
-    visible_raw = str(impression["visible_at"] or "").strip()
-    raw_time = visible_raw or impression["presented_at"]
-    parsed, _ = _read_time(raw_time)
+    parsed, _ = _read_time(impression["visible_at"])
+    if parsed is None:
+        parsed, _ = _read_time(impression["presented_at"])
     if parsed is None:
         parsed = datetime.min.replace(tzinfo=UTC)
     return (parsed, int(impression["id"]))
