@@ -554,7 +554,8 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
     csv_data = (
         "Title,Authors,Contributors,ISBN/UID,Format,Read Status,Date Added,Last Date Read,Dates Read,Star Rating\n"
         'Project Hail Mary,Andy Weir,,9780593135204,hardcover,to-read,2026/01/10,,,\n'
-        'Piranesi,"Susanna Clarke, Coauthor",,b4f901a2-7c4d-4f1b-9a2e-1234567890ab,digital,currently-reading,2026/02/01,,,\n'
+        'Piranesi,"Susanna Clarke, Coauthor","Ken Liu (Translator), Extra Author (Author)",b4f901a2-7c4d-4f1b-9a2e-1234567890ab,digital,currently-reading,2026/02/01,,,\n'
+        'Paused Odyssey,"Walter M. Miller, Jr.","Charles Vess (Illustrator)",9780553273816,paperback,paused,2026/02/05,,,\n'
         'Abandoned Tome,Some Writer,,9780306406157,paperback,did-not-finish,2026/02/10,2026/02/15,2026/02/10-2026/02/15,1.5\n'
         'The Martian,Andy Weir,,0553418025,paperback,read,2025/04/01,2025/05/01,2025/04/20-2025/05/01,4.75\n'
     ).encode("utf-8")
@@ -568,7 +569,8 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
             "SELECT title, author, rating, read_at, isbn, source FROM reads"
         ).fetchall()
         shelves = con.execute(
-            "SELECT shelf, title, author, isbn FROM goodreads_shelf_items ORDER BY shelf"
+            "SELECT shelf, title, author, additional_authors, isbn "
+            "FROM goodreads_shelf_items ORDER BY shelf, title"
         ).fetchall()
         shortlist_count = con.execute(
             "SELECT COUNT(*) FROM candidates WHERE status='saved'"
@@ -580,8 +582,10 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
         ("The Martian", "Andy Weir", 4.75, "2025/05/01", "9780553418026", "storygraph_csv")
     ]
     assert shelves == [
-        ("currently-reading", "Piranesi", "Susanna Clarke", None),
-        ("to-read", "Project Hail Mary", "Andy Weir", "9780593135204"),
+        ("currently-reading", "Paused Odyssey", "Walter M. Miller, Jr.", "", "9780553273816"),
+        ("currently-reading", "Piranesi", "Susanna Clarke", "Coauthor, Extra Author", None),
+        ("did-not-finish", "Abandoned Tome", "Some Writer", "", "9780306406157"),
+        ("to-read", "Project Hail Mary", "Andy Weir", "", "9780593135204"),
     ]
     assert shortlist_count == 0
 
@@ -594,13 +598,15 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
     con = sqlite3.connect(db_path)
     try:
         remaining_shelves = con.execute(
-            "SELECT shelf, title, author FROM goodreads_shelf_items"
+            "SELECT shelf, title, author FROM goodreads_shelf_items ORDER BY shelf, title"
         ).fetchall()
     finally:
         con.close()
 
     assert remaining_shelves == [
+        ("currently-reading", "Paused Odyssey", "Walter M. Miller, Jr."),
         ("currently-reading", "Piranesi", "Susanna Clarke"),
+        ("did-not-finish", "Abandoned Tome", "Some Writer"),
     ]
 
 
@@ -1977,4 +1983,285 @@ def test_migration_37_widens_shelf_sources_preserves_extra_schema_and_keeps_hidd
         ("goodreads_rss", "to-read", "Goodreads RSS Queue"),
         ("storygraph_csv", "to-read", "StoryGraph Queue One"),
     ]
+
+
+def test_schema_36_upgrade_and_repeat_imports_with_goodreads_shelf_retain_lossless_ratings(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import json
+    from afterword_engine.database import MIGRATIONS, _execute_migration_script, connect, transaction
+    from afterword_engine.ingestion import import_csv, import_goodreads_shelves
+    from afterword_engine.scoring_evidence import load_scoring_batch, verify_scoring_batch_replay
+
+    db_path = tmp_path / "schema_36_repeat_import.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+
+    # Build an authentic schema-36 database with existing Goodreads CSV + legacy shelves,
+    # v36 candidate_quality triggers, and a hidden candidate.
+    raw_con = sqlite3.connect(db_path)
+    try:
+        raw_con.execute(
+            "CREATE TABLE schema_migrations ("
+            "version INTEGER PRIMARY KEY, "
+            "applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        for version, script in MIGRATIONS:
+            if version > 36:
+                break
+            _execute_migration_script(raw_con, script)
+            raw_con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
+
+        assert raw_con.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 36
+        # Schema 36 rejected both storygraph_csv source and did-not-finish shelf.
+        with pytest.raises(sqlite3.IntegrityError):
+            raw_con.execute(
+                "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+                "VALUES('did-not-finish', 'storygraph_csv', 'Blocked Pre-37', 'Author')"
+            )
+
+        source_id = raw_con.execute(
+            "INSERT INTO sources(name, url, kind, weight, enabled) "
+            "VALUES('Curated Feed', 'https://example.com/curated.xml', 'rss', 1.0, 1)"
+        ).lastrowid
+        pre_hidden_cid = raw_con.execute(
+            "INSERT INTO candidates(source_id, title, author, status, normalized_key) "
+            "VALUES(?, 'Preexisting Hidden', 'Author H', 'hidden', 'preexisting hidden author h')",
+            (source_id,),
+        ).lastrowid
+        temp_cid = raw_con.execute(
+            "INSERT INTO candidates(source_id, title, author, status, normalized_key) "
+            "VALUES(?, 'Trigger Probe', 'Author P', 'new', 'trigger probe author p')",
+            (source_id,),
+        ).lastrowid
+        raw_con.executemany(
+            "INSERT INTO goodreads_shelf_items("
+            "shelf, source, title, author, isbn, openlibrary_work_id, updated_at"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "to-read",
+                    "goodreads_csv",
+                    "Goodreads Kept Queue",
+                    "Ursula K. Le Guin",
+                    "9780441478125",
+                    "/works/OL59863W",
+                    "2026-03-01 00:00:00",
+                ),
+                (
+                    "currently-reading",
+                    "goodreads_csv",
+                    "Shared Active Read",
+                    "Susanna Clarke",
+                    "9781635575637",
+                    "/works/OL20899838W",
+                    "2026-03-01 00:00:00",
+                ),
+                (
+                    "to-read",
+                    "legacy",
+                    "Legacy Carried WorkId",
+                    "Octavia E. Butler",
+                    "9780446675505",
+                    "/works/OL19812W",
+                    "2026-03-01 00:00:00",
+                ),
+            ],
+        )
+        raw_con.commit()
+    finally:
+        raw_con.close()
+
+    # Upgrade schema 36 -> 37 cleanly and verify idempotency across repeated initialize().
+    initialize(seed_demo=False)
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        versions = [
+            r[0] for r in con.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
+        ]
+        assert versions[-2:] == [36, 37]
+        assert (
+            con.execute("SELECT status FROM candidates WHERE id=?", (pre_hidden_cid,)).fetchone()[0]
+            == "hidden"
+        )
+        # Verify v36 candidate_quality_after_delete trigger remained intact.
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM candidate_quality WHERE candidate_id=?", (temp_cid,)
+            ).fetchone()[0]
+            == 1
+        )
+        con.execute("DELETE FROM candidates WHERE id=?", (temp_cid,))
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM candidate_quality WHERE candidate_id=?", (temp_cid,)
+            ).fetchone()[0]
+            == 0
+        )
+
+        # Add candidates matching Goodreads, StoryGraph, shared shelves, paused, and DNF.
+        candidate_specs = [
+            (301, "Goodreads Kept Queue", "Ursula K. Le Guin", "new"),
+            (302, "StoryGraph Kept Queue", "N. K. Jemisin", "new"),
+            (303, "Both Queues Book", "Ted Chiang", "new"),
+            (304, "Dropped StoryGraph DNF", "Some Writer", "new"),
+            (305, "Paused StoryGraph Book", "Paused Writer", "new"),
+            (306, "Shared Active Read", "Susanna Clarke", "new"),
+            (307, "User Rejected DNF", "Rejected Writer", "rejected"),
+        ]
+        for cid, title, author, initial_status in candidate_specs:
+            con.execute(
+                "INSERT INTO candidates("
+                "id, source_id, title, author, description, genres, status, normalized_key"
+                ") VALUES(?, ?, ?, ?, 'Speculative fiction novel', '[\"science fiction\"]', ?, ?)",
+                (cid, source_id, title, author, initial_status, normalize_key(title, author)),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, "
+                "metadata_confidence=1.0 WHERE candidate_id=?",
+                (cid,),
+            )
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status) "
+            "VALUES(307, 'reject', 'recommended')"
+        )
+
+    # Also add Goodreads `Both Queues Book` via Goodreads RSS shelf sync so both sources share a to-read item.
+    rss_to_read = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Both Queues Book</title>
+        <author_name>Ted Chiang</author_name>
+      </item>
+    </channel></rss>"""
+    rss_empty = b"""<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>"""
+
+    async def fake_rss_fetch(url: str, **kwargs):
+        return (rss_to_read if "shelf=to-read" in url else rss_empty), "application/xml"
+
+    monkeypatch.setattr("afterword_engine.ingestion.fetch_bytes", fake_rss_fetch)
+    asyncio.run(import_goodreads_shelves("https://www.goodreads.com/review/list_rss/12345?shelf=read"))
+
+    # First StoryGraph CSV import with lossless fractional ratings (both quarter-star and arbitrary decimal),
+    # plus to-read, paused, and did-not-finish shelves.
+    sg_import_1 = (
+        "Title,Authors,Contributors,ISBN/UID,Read Status,Date Added,Last Date Read,Star Rating\n"
+        "Quarter Star Gem, Ursula K. Le Guin ,,9780441007318,read,2026/01/01,2026/01/05,4.75\n"
+        "NonQuarter Decimal Import, Ted Chiang ,,9781101972120,read,2026/01/02,2026/01/06,4.3\n"
+        "Tiny Fractional Import, Experimental Author ,,,read,2026/01/03,2026/01/07,0.1\n"
+        "StoryGraph Kept Queue,N. K. Jemisin,,9780316229296,to-read,2026/02/01,,\n"
+        "Both Queues Book,Ted Chiang,,,to-read,2026/02/02,,\n"
+        "Paused StoryGraph Book,Paused Writer,,,paused,2026/02/03,,\n"
+        "Dropped StoryGraph DNF,Some Writer,,,did-not-finish,2026/02/04,2026/02/10,1.25\n"
+        "User Rejected DNF,Rejected Writer,,,did-not-finish,2026/02/05,,\n"
+        "Shared Active Read,Susanna Clarke,,9781635575637,currently-reading,2026/02/06,,\n"
+    ).encode("utf-8")
+    assert import_csv(sg_import_1) == {"imported": 3, "source": "storygraph_csv"}
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE goodreads_shelf_items SET openlibrary_work_id='/works/OL_SG_KEPT' "
+            "WHERE source='storygraph_csv' AND title='StoryGraph Kept Queue'"
+        )
+
+    assert asyncio.run(score_all("local", "hashing-768")) >= 3
+
+    with connect() as con:
+        batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=302"
+        ).fetchone()[0]
+        assert batch_id is not None
+        loaded_batch = load_scoring_batch(con, batch_id)
+        assert verify_scoring_batch_replay(loaded_batch)["matches_archived"] is True
+
+        status_by_id = {
+            r["id"]: (r["status"], json.loads(r["explanation"] or "[]"))
+            for r in con.execute(
+                "SELECT id, status, explanation FROM candidates WHERE id BETWEEN 301 AND 307"
+            ).fetchall()
+        }
+    assert status_by_id[301][0] == "recommended"
+    assert "On your Goodreads to-read shelf" in status_by_id[301][1]
+    assert status_by_id[302][0] == "recommended"
+    assert "On your StoryGraph to-read shelf" in status_by_id[302][1]
+    assert status_by_id[303][0] == "recommended"
+    assert "On your Goodreads and StoryGraph to-read shelves" in status_by_id[303][1]
+    assert status_by_id[304][0] == "hidden"
+    assert status_by_id[305][0] == "hidden"
+    assert status_by_id[306][0] == "hidden"
+    assert status_by_id[307][0] == "rejected"
+
+    # Repeat StoryGraph import:
+    # - Drops `Dropped StoryGraph DNF`, `Paused StoryGraph Book`, `User Rejected DNF`, and `Shared Active Read`
+    # - Keeps `StoryGraph Kept Queue` (with blank ISBN so fallback + openlibrary_work_id retention are tested)
+    # - Re-exports the fractional reads as unrated (blank Star Rating) -> lossless ratings 4.75, 4.3, 0.1 must survive!
+    sg_import_2 = (
+        "Title,Authors,ISBN/UID,Read Status,Date Added,Last Date Read,Star Rating\n"
+        "Quarter Star Gem,Ursula K. Le Guin,9780441007318,read,2026/01/01,2026/01/05,\n"
+        "NonQuarter Decimal Import,Ted Chiang,9781101972120,read,2026/01/02,2026/01/06,\n"
+        "Tiny Fractional Import,Experimental Author,,read,2026/01/03,2026/01/07,0\n"
+        "StoryGraph Kept Queue,N. K. Jemisin,,to-read,2026/02/01,,\n"
+    ).encode("utf-8")
+    assert import_csv(sg_import_2) == {"imported": 3, "source": "storygraph_csv"}
+
+    # Repeat Goodreads CSV import carrying forward `Legacy Carried WorkId` work_id while keeping StoryGraph untouched.
+    gr_repeat = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "NonQuarter Decimal Import,Ted Chiang,0,2026/01/06,2026/01/02,read,=\"9781101972120\"\n"
+        "Goodreads Kept Queue,Ursula K. Le Guin,0,,2026/03/01,to-read,\n"
+        "Shared Active Read,Susanna Clarke,0,,2026/03/01,currently-reading,=\"9781635575637\"\n"
+        "Legacy Carried WorkId,Octavia E. Butler,0,,2026/03/01,to-read,\n"
+    ).encode("utf-8")
+    assert import_csv(gr_repeat) == {"imported": 1, "source": "goodreads_csv"}
+
+    with connect() as con:
+        stored_ratings = {
+            r["title"]: r["rating"]
+            for r in con.execute("SELECT title, rating FROM reads").fetchall()
+        }
+        shelves_after = {
+            (r["source"], r["title"]): (r["shelf"], r["isbn"], r["openlibrary_work_id"])
+            for r in con.execute(
+                "SELECT source, title, shelf, isbn, openlibrary_work_id FROM goodreads_shelf_items"
+            ).fetchall()
+        }
+        statuses_after_purge = {
+            r["id"]: r["status"]
+            for r in con.execute(
+                "SELECT id, status FROM candidates WHERE id IN (?, 304, 305, 306, 307)",
+                (pre_hidden_cid,),
+            ).fetchall()
+        }
+
+    assert stored_ratings["Quarter Star Gem"] == pytest.approx(4.75)
+    assert stored_ratings["NonQuarter Decimal Import"] == pytest.approx(4.3)
+    assert stored_ratings["Tiny Fractional Import"] == pytest.approx(0.1)
+
+    # Goodreads CSV & RSS shelves and StoryGraph surviving shelf coexist with work_ids and fallback ISBNs intact.
+    assert shelves_after[("goodreads_csv", "Goodreads Kept Queue")] == (
+        "to-read",
+        "9780441478125",
+        "/works/OL59863W",
+    )
+    assert shelves_after[("goodreads_csv", "Legacy Carried WorkId")] == (
+        "to-read",
+        "9780446675505",
+        "/works/OL19812W",
+    )
+    assert shelves_after[("goodreads_rss", "Both Queues Book")] == ("to-read", None, None)
+    assert shelves_after[("storygraph_csv", "StoryGraph Kept Queue")] == (
+        "to-read",
+        "9780316229296",
+        "/works/OL_SG_KEPT",
+    )
+    assert ("storygraph_csv", "Dropped StoryGraph DNF") not in shelves_after
+    assert ("storygraph_csv", "Paused StoryGraph Book") not in shelves_after
+
+    # Candidates suppressed only by removed StoryGraph shelves unhide to 'new', while
+    # Goodreads-suppressed (306) and user-rejected (307) candidates keep their statuses.
+    assert statuses_after_purge[304] == "new"
+    assert statuses_after_purge[305] == "new"
+    assert statuses_after_purge[306] == "hidden"
+    assert statuses_after_purge[307] == "rejected"
+    assert statuses_after_purge[pre_hidden_cid] == "hidden"
 

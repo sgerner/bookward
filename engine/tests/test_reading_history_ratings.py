@@ -50,14 +50,21 @@ def test_inline_rating_set_change_clear_and_validation(database):
     assert body["read_at"] == "2026-08-14"
     assert body["job_id"]
 
-    # Change rating via PUT from 5 -> 3 -> 1
-    mid_resp = client.put(f"/api/reading-history/{read_id}", json={"rating": "3"})
-    assert mid_resp.status_code == 200
-    assert mid_resp.json()["rating"] == 3
-
-    low_resp = client.put(f"/api/reading-history/{read_id}", json={"rating": 1})
-    assert low_resp.status_code == 200
-    assert low_resp.json()["rating"] == 1
+    # Change rating via PUT across whole and quarter-star steps
+    for step_payload, expected_step in [
+        ("3", 3),
+        (4.25, 4.25),
+        ("4.75", 4.75),
+        (0.25, 0.25),
+        ("0.5", 0.5),
+        (4.0, 4),
+        (1, 1),
+    ]:
+        step_resp = client.put(
+            f"/api/reading-history/{read_id}", json={"rating": step_payload}
+        )
+        assert step_resp.status_code == 200
+        assert step_resp.json()["rating"] == expected_step
 
     # Missing rating key returns 422 instead of silently clearing the stored rating
     missing_key = client.put(f"/api/reading-history/{read_id}", json={})
@@ -86,10 +93,27 @@ def test_inline_rating_set_change_clear_and_validation(database):
         assert empty_resp.status_code == 400
         assert row("SELECT rating FROM reads WHERE id=?", (read_id,))["rating"] == 4
 
-    # Reject invalid ratings and missing IDs
-    for invalid in [0, -1, 6, 3.5, 4.0, True, False, "0", "6", "4.5", "five", [], {}]:
+    # Reject invalid ratings (including non-quarter decimals and zero) and missing IDs
+    for invalid in [0, 0.0, -1, -0.25, 5.25, 6, 4.3, 3.33, True, False, "0", "6", "4.3", "5.25", "five", [], {}]:
         bad = client.put(f"/api/reading-history/{read_id}", json={"rating": invalid})
         assert bad.status_code == 422, f"Expected 422 for {invalid!r}, got {bad.status_code}"
+
+    # Lossless non-quarter imported rating (e.g. 4.3) survives read_at-only updates and API reads
+    with transaction() as con:
+        lossless_id = con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) "
+            "VALUES('Lossless Import','Decimal Author',4.3,'2026-07-01','storygraph_csv')"
+        ).lastrowid
+    date_only_resp = client.put(
+        f"/api/reading-history/{lossless_id}", json={"read_at": "2026-07-15"}
+    )
+    assert date_only_resp.status_code == 200
+    assert date_only_resp.json()["rating"] == pytest.approx(4.3)
+    assert date_only_resp.json()["read_at"] == "2026-07-15"
+    listed_lossless = next(
+        item for item in client.get("/api/reading-history").json() if item["id"] == lossless_id
+    )
+    assert listed_lossless["rating"] == pytest.approx(4.3)
 
     assert client.put("/api/reading-history/999999", json={"rating": 4}).status_code == 404
     assert client.put("/api/reading-history/0", json={"rating": 4}).status_code == 404
@@ -1003,3 +1027,55 @@ def test_migration_34_repairs_stored_zero_ratings_updates_outcomes_preserves_met
 
     initialize(seed_demo=False)
     assert rows("SELECT id FROM jobs WHERE kind='score'") == []
+
+
+def test_sub_one_quarter_star_ratings_participate_in_scoring_prompts_and_history_scores(database):
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        candidate_id = con.execute(
+            "INSERT INTO candidates(title,author,genres,description,score,status,source_id,normalized_key) "
+            "VALUES('Sub Star Echo','Quarter Writer','[\"science fiction\"]','Orbital relay drama.',50,'saved',?,?)",
+            (source_id, "sub star echo::quarter writer"),
+        ).lastrowid
+        sibling_id = con.execute(
+            "INSERT INTO candidates(title,author,genres,description,score,status,source_id,normalized_key) "
+            "VALUES('Sub Star Sequel','Quarter Writer','[\"science fiction\"]','Orbital relay sequel.',50,'recommended',?,?)",
+            (source_id, "sub star sequel::quarter writer"),
+        ).lastrowid
+        anchor_read_id = con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) "
+            "VALUES('Positive Anchor','Other Writer',4.75,'2026-08-01','storygraph_csv')"
+        ).lastrowid
+        for cid in (candidate_id, sibling_id):
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.95,metadata_confidence=1.0 "
+                "WHERE candidate_id=?",
+                (cid,),
+            )
+
+    mark_resp = client.post(
+        f"/api/recommendations/{candidate_id}/read",
+        json={"rating": 0.25, "read_at": "2026-08-10"},
+    )
+    assert mark_resp.status_code == 200
+    assert mark_resp.json()["rating"] == pytest.approx(0.25)
+
+    scored_count = asyncio.run(score_all())
+    assert scored_count >= 1
+
+    prompt = build_rerank_prompt(
+        rows("SELECT title, author, rating FROM reads ORDER BY id"),
+        [{"id": sibling_id, "title": "Sub Star Sequel", "author": "Quarter Writer", "score": 45}],
+    )
+    payload = json.loads(prompt[1]["content"])
+    assert [b["title"] for b in payload["rated_reads_liked"]] == ["Positive Anchor"]
+    assert [b["title"] for b in payload["rated_reads_disliked"]] == ["Sub Star Echo"]
+
+    scores_resp = client.get("/api/reading-history/scores?offset=0&limit=20")
+    assert scores_resp.status_code == 200
+    by_id = {item["id"]: item["algorithm_score"] for item in scores_resp.json()}
+    assert by_id[anchor_read_id] is not None
+    assert by_id[mark_resp.json()["read_id"]] is not None

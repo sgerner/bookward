@@ -2757,12 +2757,17 @@ def _batch_payload_has_any_shelf_evidence(payload: Mapping[str, Any]) -> set[int
     matched_ids: set[int] = set()
     input_selection = payload.get("input_selection")
     if isinstance(input_selection, Mapping):
-        for raw_cid in input_selection.get("to_read_candidate_ids") or ():
-            if not isinstance(raw_cid, bool):
-                try:
-                    matched_ids.add(int(raw_cid))
-                except (TypeError, ValueError, OverflowError):
-                    pass
+        for key in (
+            "to_read_candidate_ids",
+            "goodreads_to_read_candidate_ids",
+            "storygraph_to_read_candidate_ids",
+        ):
+            for raw_cid in input_selection.get(key) or ():
+                if not isinstance(raw_cid, bool):
+                    try:
+                        matched_ids.add(int(raw_cid))
+                    except (TypeError, ValueError, OverflowError):
+                        pass
     for item in payload.get("candidate_outputs") or ():
         if not isinstance(item, Mapping):
             continue

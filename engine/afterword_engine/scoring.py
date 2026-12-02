@@ -214,7 +214,7 @@ def _provider_vector_values(vectors):
 
 @fenced_async
 async def score_all(backend=None, model=None, url=None, api_key=None, embedder=None):
-    reads = rows("SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id")
+    reads = rows("SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id")
     read_history = rows("SELECT * FROM reads ORDER BY id")
     read_metadata_rows = rows(
         "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
@@ -326,12 +326,16 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         shelf_rows = con.execute(
             "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id FROM goodreads_shelf_items"
         ).fetchall()
-    currently_reading_rows: list[dict] = []
+    suppressed_shelf_rows: list[dict] = []
     to_read_rows: list[dict] = []
     for srow in shelf_rows:
-        target = currently_reading_rows if srow["shelf"] == "currently-reading" else to_read_rows
+        target = (
+            suppressed_shelf_rows
+            if srow["shelf"] in {"currently-reading", "did-not-finish"}
+            else to_read_rows
+        )
         target.append(dict(srow))
-    currently_reading_lookup = AsymmetricIdentityLookup.from_rows(currently_reading_rows)
+    suppressed_shelf_lookup = AsymmetricIdentityLookup.from_rows(suppressed_shelf_rows)
     to_read_lookup = AsymmetricIdentityLookup.from_rows(to_read_rows)
 
     ranked = rank_candidates(reads, read_vectors, candidates, candidate_vectors)
@@ -343,7 +347,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         to_read_written_ids: list[int] = []
         to_read_written_sources: dict[int, list[str]] = {}
         for candidate in ranked:
-            if currently_reading_lookup.matches(candidate) and candidate.get("status") in {"new", "recommended"}:
+            if suppressed_shelf_lookup.matches(candidate) and candidate.get("status") in {"new", "recommended"}:
                 con.execute(
                     "UPDATE candidates SET status='hidden', score=0, explanation='[]', score_batch_id=NULL, "
                     "updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('new', 'recommended')",

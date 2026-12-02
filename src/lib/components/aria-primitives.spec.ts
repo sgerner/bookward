@@ -622,12 +622,18 @@ describe('StarRating and ThemePicker real Svelte 5 client DOM & AXTree interacti
 			hasClearAfterBackspace: false,
 		});
 
+		const fineSelectAx = await session.getAxSummary('[data-rating-select="history-10"]');
+		expect(fineSelectAx.name).toBe('Rating for Piranesi in 0.25-star steps');
+
 		const quarterAndHalfChecks = await session.evaluate<{
 			fills475: Array<string | null>;
 			afterClearButton: string;
 			fills35: Array<string | null>;
 			afterDelete: string;
 			fills05: Array<string | null>;
+			afterSelect025: string;
+			fills025: Array<string | null>;
+			afterSelectUnrated: string;
 		}>(`
 			(() => {
 				const readFills = () =>
@@ -659,7 +665,28 @@ describe('StarRating and ThemePicker real Svelte 5 client DOM & AXTree interacti
 				window.__flush();
 				const fills05 = readFills();
 
-				return { fills475, afterClearButton, fills35, afterDelete, fills05 };
+				const fineSelect = document.querySelector('[data-rating-select="history-10"]');
+				fineSelect.value = '0.25';
+				fineSelect.dispatchEvent(new Event('change', { bubbles: true }));
+				window.__flush();
+				const afterSelect025 = String(document.getElementById('commit-log').textContent ?? '').split('|')[0];
+				const fills025 = readFills();
+
+				fineSelect.value = '';
+				fineSelect.dispatchEvent(new Event('change', { bubbles: true }));
+				window.__flush();
+				const afterSelectUnrated = String(document.getElementById('commit-log').textContent ?? '').split('|')[0];
+
+				return {
+					fills475,
+					afterClearButton,
+					fills35,
+					afterDelete,
+					fills05,
+					afterSelect025,
+					fills025,
+					afterSelectUnrated,
+				};
 			})()
 		`);
 		expect(quarterAndHalfChecks).toEqual({
@@ -668,6 +695,9 @@ describe('StarRating and ThemePicker real Svelte 5 client DOM & AXTree interacti
 			fills35: ['100', '100', '100', '50', '0'],
 			afterDelete: 'null',
 			fills05: ['50', '0', '0', '0', '0'],
+			afterSelect025: '0.25',
+			fills025: ['25', '0', '0', '0', '0'],
+			afterSelectUnrated: 'null',
 		});
 
 		// 4. Arrow movement + focusout restores tabindex="0" across rated StarRating, unrated StarRating, and ThemePicker

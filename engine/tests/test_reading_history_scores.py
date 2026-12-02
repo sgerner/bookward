@@ -75,7 +75,7 @@ def test_100_read_profile_scores_in_single_pass_with_single_rated_read_scan_and_
             self._inner = inner
 
         def execute(self, sql: str, parameters=()):
-            if "FROM reads WHERE rating BETWEEN 1 AND 5" in sql:
+            if "FROM reads WHERE rating > 0 AND rating <= 5" in sql:
                 rated_read_queries.append(sql)
             return self._inner.execute(sql, parameters)
 
@@ -107,7 +107,7 @@ def test_100_read_profile_scores_in_single_pass_with_single_rated_read_scan_and_
         rated_reads = [
             dict(row)
             for row in con.execute(
-                "SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id"
+                "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id"
             ).fetchall()
         ]
     embedder = get_embedder("local", "local-hash-v1", "", "")
@@ -471,7 +471,7 @@ def test_reading_history_scores_ids_query_preserves_leave_one_out_math_order_and
             rated_reads = [
                 dict(row)
                 for row in con.execute(
-                    "SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id"
+                    "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id"
                 ).fetchall()
             ]
 

@@ -502,7 +502,7 @@ def score_from_similarities(
     if sims.shape != (len(history),) or not np.isfinite(sims).all():
         raise ValueError("one finite similarity is required for each history row")
     ratings = np.asarray([float(row.get("rating") or 0) for row in history], dtype=np.float64)
-    if np.any((ratings < 1) | (ratings > 5)):
+    if np.any(~np.isfinite(ratings) | (ratings <= 0) | (ratings > 5)):
         raise ValueError("history must contain rated works only")
     positive = ratings >= 4
     negative = ratings <= 2

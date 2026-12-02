@@ -410,16 +410,45 @@ describe("page actions", () => {
   it("rejects an invalid manual read rating without contacting the engine", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
-    const body = new FormData();
-    body.set("id", "42");
-    body.set("rating", "6");
-    const result = await actions.markRead!({
-      request: new Request("http://afterword.test", { method: "POST", body }),
+    for (const badRating of ["6", "0", "4.3", "5.25"]) {
+      const body = new FormData();
+      body.set("id", "42");
+      body.set("rating", badRating);
+      const result = await actions.markRead!({
+        request: new Request("http://afterword.test", { method: "POST", body }),
+        cookies: { get: vi.fn() },
+      } as never);
+
+      expect(result).toMatchObject({ status: 400 });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: "read", rating: 4.25 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const quarterBody = new FormData();
+    quarterBody.set("id", "42");
+    quarterBody.set("rating", "4.25");
+    const quarterResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: quarterBody }),
       cookies: { get: vi.fn() },
     } as never);
-
-    expect(result).toMatchObject({ status: 400 });
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(quarterResult).toEqual({
+      message: "Marked Read and added to your history with a 4.25-star rating.",
+      delta: {
+        books: [{ id: 42, status: "read" }],
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining("/api/recommendations/42/read"),
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ rating: 4.25 }),
+      }),
+    );
   });
 
   it("creates and revokes API tokens through the engine actions", async () => {

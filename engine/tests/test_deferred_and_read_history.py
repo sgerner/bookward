@@ -497,7 +497,8 @@ def test_put_reading_history_updates_and_clears_fields_reconciles_outcomes_and_v
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": ""}).status_code == 400
     assert client.put(f"/api/reading-history/{read_id}", json={"read_at": ""}).status_code == 400
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": True}).status_code == 422
-    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 3.5}).status_code == 422
+    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 4.3}).status_code == 422
+    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 5.25}).status_code == 422
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": 0}).status_code == 422
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": 6}).status_code == 422
     assert client.put("/api/reading-history/0", json={"rating": 4}).status_code == 404

@@ -1,5 +1,6 @@
 """Pure, bounded recommendation ranking from read and candidate embeddings."""
 
+import math
 import re
 from collections.abc import Sequence
 from typing import Any
@@ -254,7 +255,11 @@ def rank_candidates(
     candidate_matrix = normalized_vector_matrix(candidate_vectors, dimensions or None)
     unique: dict[str, tuple[dict[str, Any], np.ndarray]] = {}
     for read, vector in zip(reads, read_matrix):
-        if not 1 <= float(read.get("rating") or 0) <= 5:
+        try:
+            raw_rating = float(read.get("rating") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(raw_rating) or not 0 < raw_rating <= 5:
             continue
         identity = book_identity(read.get("title", ""), read.get("author", ""))
         previous = unique.get(identity)

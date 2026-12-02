@@ -4137,7 +4137,7 @@ def test_score_all_rejects_candidate_provider_dimension_change_before_persist(da
         async def embed(self, texts):
             return [[1.0, 0.0] for _ in texts]
 
-    reads = rows("SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id")
+    reads = rows("SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id")
     assert reads
     with transaction() as con:
         for item in reads:
@@ -4177,7 +4177,7 @@ def test_score_all_rejects_cross_kind_valid_cache_dimension_mismatch(database):
             self.calls += 1
             return [[1.0, 0.0, 0.0] for _ in texts]
 
-    reads = rows("SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id")
+    reads = rows("SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id")
     candidates = rows("SELECT * FROM candidates ORDER BY id")
     assert reads and candidates
     with transaction() as con:
@@ -4272,7 +4272,7 @@ def test_reading_history_score_path_rejects_cross_kind_dimension_change(database
         async def embed(self, texts):
             return [[1.0, 0.0] for _ in texts]
 
-    reads = rows("SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id")
+    reads = rows("SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id")
     assert reads
     with transaction() as con:
         for item in reads:
@@ -6737,11 +6737,11 @@ def test_storygraph_csv_splits_coauthors_and_preserves_generational_and_roman_su
     from afterword_engine.identity import ReadIdentityIndex
 
     payload = (
-        "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
-        '"This Is How You Lose the Time War","Amal El-Mohtar, Max Gladstone",9781534431003,read,2024/01/18,4.75\n'
-        '"A Canticle for Leibowitz","Walter M. Miller, Jr.",0553273817,read,2023/06/19,4.25\n'
-        '"House of Sand and Fog","Andre Dubus, III",9780375727344,read,2023/07/01,4.0\n'
-        '"Collaborative Anthology","Kurt Vonnegut, Jr., Harlan Ellison, Ursula K. Le Guin",,read,2024/05/10,4.5\n'
+        "Title,Authors,Contributors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
+        '"This Is How You Lose the Time War","Amal El-Mohtar","Max Gladstone, Someone (Narrator)",9781534431003,read,2024/01/18,4.75\n'
+        '"A Canticle for Leibowitz","Walter M. Miller, Jr.","Ken Liu (Translator)",0553273817,read,2023/06/19,4.25\n'
+        '"House of Sand and Fog","Andre Dubus, III",,9780375727344,read,2023/07/01,4.0\n'
+        '"Collaborative Anthology","Kurt Vonnegut, Jr., Harlan Ellison","Ursula K. Le Guin (Author)",,read,2024/05/10,4.5\n'
     ).encode("utf-8")
 
     assert import_csv(payload) == {"imported": 4, "source": "storygraph_csv"}

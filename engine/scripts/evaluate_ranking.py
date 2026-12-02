@@ -347,7 +347,7 @@ def prepare(data, backend, model):
     valid = []
     excluded = {"unrated": 0, "undated": 0, "missing_or_stale_vector": 0, "duplicate_work": 0}
     for item in projected_reads:
-        if item.get("rating") is None or not 1 <= float(item["rating"]) <= 5:
+        if item.get("rating") is None or not 0 < float(item["rating"]) <= 5:
             excluded["unrated"] += 1
             continue
         date = read_time(item.get("read_at"))

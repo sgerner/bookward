@@ -1,6 +1,6 @@
 <script lang="ts">
 	import RadioGroup from './RadioGroup.svelte';
-	import { starButtonLabel } from '#lib/reading-history-ratings.js';
+	import { isQuarterStarRating, starButtonLabel } from '#lib/reading-history-ratings.js';
 
 	type Props = {
 		value?: number | null;
@@ -36,14 +36,22 @@
 
 	const fallbackLabelId = $props.id();
 	const fractionalDescriptionId = `${fallbackLabelId}-fractional`;
+	const fineSelectId = `${fallbackLabelId}-fine`;
 	const resolvedLabelledBy = $derived(labelledBy ?? fallbackLabelId);
 	const resolvedSize = $derived(size ?? (groupKey ? 'sm' : 'md'));
 	const resolvedSelectOnMove = $derived(selectOnMove ?? onchange === undefined);
 	const ratings = $derived(Array.from({ length: max }, (_, index) => index + 1));
+	const quarterRatings = $derived(
+		Array.from({ length: max * 4 }, (_, index) => (index + 1) / 4),
+	);
 	const hasRating = $derived(
 		typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= max,
 	);
 	const isFractional = $derived(hasRating && !Number.isInteger(value));
+	const hasNonQuarterLosslessValue = $derived(
+		hasRating && typeof value === 'number' && !isQuarterStarRating(value, max),
+	);
+	const fineSelectValue = $derived(hasRating && typeof value === 'number' ? String(value) : '');
 	const checkedValue = $derived(
 		hasRating && typeof value === 'number'
 			? Math.min(max, Math.max(1, Math.round(value)))
@@ -101,6 +109,21 @@
 			ratingGroup?.focusFirst();
 		}
 	}
+
+	function handleFineSelectChange(event: Event) {
+		const target = event.currentTarget as HTMLSelectElement;
+		const raw = target.value;
+		if (raw === '') {
+			if (!hasRating) return;
+			value = clearToNull ? null : 0;
+			onchange?.(null, target, false);
+			return;
+		}
+		const parsed = Number(raw);
+		if (isQuarterStarRating(parsed, max)) {
+			selectRating(parsed, target);
+		}
+	}
 </script>
 
 <div
@@ -112,7 +135,7 @@
 	{/if}
 	{#if isFractional}
 		<span id={fractionalDescriptionId} class="sr-only">
-			Current rating: {value} out of {max} stars. Selecting a star saves a whole-star rating.
+			Current rating: {value} out of {max} stars. Selecting a star saves a whole-star rating, or choose a 0.25-star step.
 		</span>
 	{/if}
 	<RadioGroup
@@ -167,6 +190,26 @@
 			</button>
 		{/snippet}
 	</RadioGroup>
+	<label for={fineSelectId} class="sr-only">{label} in 0.25-star steps</label>
+	<select
+		id={fineSelectId}
+		{disabled}
+		aria-busy={busy}
+		data-rating-select={groupKey}
+		value={fineSelectValue}
+		class={`star-rating-fine select w-auto min-w-[6.75rem] max-w-full preset-tonal-surface disabled:cursor-not-allowed disabled:opacity-60 ${
+			resolvedSize === 'sm' ? 'min-h-9 py-1 text-xs' : 'min-h-11 py-1.5 text-sm'
+		}`}
+		onchange={handleFineSelectChange}
+	>
+		<option value="">Unrated</option>
+		{#if hasNonQuarterLosslessValue && typeof value === 'number'}
+			<option value={String(value)} disabled>{starButtonLabel(value)}</option>
+		{/if}
+		{#each quarterRatings as step (step)}
+			<option value={String(step)}>{starButtonLabel(step)}</option>
+		{/each}
+	</select>
 	{#if hasRating}
 		<button
 			type="button"
@@ -174,7 +217,7 @@
 			aria-busy={busy}
 			data-rating-clear={groupKey}
 			class={`star-rating-clear btn btn-sm btn-reflow ml-1 preset-tonal-surface ${
-				resolvedSize === 'sm' ? 'min-h-9 text-xs' : 'min-h-10'
+				resolvedSize === 'sm' ? 'min-h-9 text-xs' : 'min-h-11'
 			}`}
 			onclick={(event) => clearFromButton(event.currentTarget)}
 		>
@@ -250,6 +293,7 @@
 	}
 
 	.star-rating-btn:focus-visible,
+	.star-rating-fine:focus-visible,
 	.star-rating-clear:focus-visible {
 		outline: 2px solid var(--focus-ring-outer);
 		outline-offset: 2px;
@@ -258,6 +302,7 @@
 			0 0 0 4px var(--focus-ring-outer);
 	}
 
+	.star-rating-fine,
 	.star-rating-clear {
 		border: 1px solid var(--control-border);
 	}
@@ -302,6 +347,7 @@
 		}
 
 		.star-rating-btn:focus-visible,
+		.star-rating-fine:focus-visible,
 		.star-rating-clear:focus-visible {
 			outline: 2px solid Highlight;
 			outline-offset: 2px;

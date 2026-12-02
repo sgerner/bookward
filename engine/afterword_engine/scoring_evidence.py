@@ -806,6 +806,27 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
                     )
                 ):
                     raise ValueError("Scoring batch Goodreads shelf match manifest is invalid")
+        for provider_key in (
+            "goodreads_to_read_candidate_ids",
+            "storygraph_to_read_candidate_ids",
+        ):
+            raw_provider_ids = (
+                input_selection.get(provider_key)
+                if isinstance(input_selection, dict)
+                else None
+            )
+            if raw_provider_ids is not None:
+                if (
+                    not isinstance(raw_provider_ids, list)
+                    or len(raw_provider_ids) > MAX_SCORING_CANDIDATES
+                    or any(
+                        isinstance(cid, bool) or not isinstance(cid, int)
+                        for cid in raw_provider_ids
+                    )
+                    or len(set(raw_provider_ids)) != len(raw_provider_ids)
+                    or not set(raw_provider_ids).issubset(set(to_read_ids))
+                ):
+                    raise ValueError("Scoring batch Goodreads shelf match manifest is invalid")
     vectors = []
     for descriptor in payload.get("vectors", []):
         if not isinstance(descriptor, dict):
@@ -979,12 +1000,32 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
         }
         raw_sources = input_selection.get("to_read_candidate_sources")
         sources_map = raw_sources if isinstance(raw_sources, Mapping) else {}
+        gr_list = input_selection.get("goodreads_to_read_candidate_ids")
+        sg_list = input_selection.get("storygraph_to_read_candidate_ids")
+        gr_ids = (
+            {int(cid) for cid in gr_list if not isinstance(cid, bool)}
+            if isinstance(gr_list, list)
+            else set()
+        )
+        sg_ids = (
+            {int(cid) for cid in sg_list if not isinstance(cid, bool)}
+            if isinstance(sg_list, list)
+            else set()
+        )
+        has_provider_id_lists = isinstance(gr_list, list) or isinstance(sg_list, list)
         for cid in to_read_ids:
             providers = sources_map.get(str(cid))
             if providers is None:
                 providers = sources_map.get(cid)
             if isinstance(providers, Iterable) and not isinstance(providers, (str, bytes)):
                 to_read_explanations[cid] = format_to_read_shelf_explanation(providers)
+            elif has_provider_id_lists:
+                list_providers: list[str] = []
+                if cid in gr_ids:
+                    list_providers.append("goodreads")
+                if cid in sg_ids:
+                    list_providers.append("storygraph")
+                to_read_explanations[cid] = format_to_read_shelf_explanation(list_providers)
             else:
                 to_read_explanations[cid] = GOODREADS_TO_READ_EXPLANATION
     else:

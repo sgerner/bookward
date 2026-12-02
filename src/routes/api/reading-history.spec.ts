@@ -117,17 +117,28 @@ describe("reading-history endpoints", () => {
     });
   });
 
-  it("coerces valid digit strings and rejects invalid IDs, missing rating keys, empty strings, or out-of-range ratings with 400", async () => {
-    engineMock.mockResolvedValue({
-      id: 12,
-      title: "Piranesi",
-      author: "Susanna Clarke",
-      rating: 4,
-      read_at: null,
-      source: "goodreads_csv",
-      created_at: "2026-09-10T00:00:00Z",
-      job_id: "job-score-2",
-    });
+  it("coerces valid whole and quarter-star strings and rejects invalid IDs, missing rating keys, empty strings, or non-quarter/out-of-range ratings with 400", async () => {
+    engineMock
+      .mockResolvedValueOnce({
+        id: 12,
+        title: "Piranesi",
+        author: "Susanna Clarke",
+        rating: 4,
+        read_at: null,
+        source: "goodreads_csv",
+        created_at: "2026-09-10T00:00:00Z",
+        job_id: "job-score-2",
+      })
+      .mockResolvedValueOnce({
+        id: 12,
+        title: "Piranesi",
+        author: "Susanna Clarke",
+        rating: 4.25,
+        read_at: null,
+        source: "storygraph_csv",
+        created_at: "2026-09-10T00:00:00Z",
+        job_id: "job-score-2b",
+      });
 
     const response = await PUT({
       params: { id: "12" },
@@ -144,13 +155,30 @@ describe("reading-history endpoints", () => {
       body: JSON.stringify({ rating: 4 }),
     });
 
+    const quarterResponse = await PUT({
+      params: { id: "12" },
+      request: new Request("http://bookward.test/api/reading-history/12", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ rating: "4.25" }),
+      }),
+    } as never);
+
+    expect(quarterResponse.status).toBe(200);
+    expect(engineMock).toHaveBeenLastCalledWith("/api/reading-history/12", {
+      method: "PUT",
+      body: JSON.stringify({ rating: 4.25 }),
+    });
+
     for (const badBody of [
       {},
       { rating: "" },
       { rating: "   " },
       { rating: 0 },
+      { rating: 5.25 },
       { rating: 6 },
-      { rating: 3.5 },
+      { rating: 4.3 },
+      { rating: "3.33" },
       { rating: true },
       { rating: "five" },
     ]) {
@@ -177,7 +205,7 @@ describe("reading-history endpoints", () => {
       expect(badIdResponse.status).toBe(400);
     }
 
-    expect(engineMock).toHaveBeenCalledTimes(1);
+    expect(engineMock).toHaveBeenCalledTimes(2);
   });
 
   it("forwards upstream engine errors and statuses for client rollback", async () => {

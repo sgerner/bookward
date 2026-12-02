@@ -107,9 +107,11 @@ def replay(records, min_history=100, *, history_mode="expanding", cuts=None):
 def fit_calibrator(scores, ratings, method):
     if method == "linear":
         model = Ridge(alpha=10.0).fit(scores[:, None], ratings)
-        return lambda values: np.clip(model.predict(values[:, None]), 1, 5)
+        lower = min(1.0, float(np.min(ratings))) if len(ratings) else 1.0
+        return lambda values: np.clip(model.predict(values[:, None]), lower, 5)
     if method == "isotonic":
-        model = IsotonicRegression(y_min=1, y_max=5, out_of_bounds="clip").fit(scores, ratings)
+        lower = min(1.0, float(np.min(ratings))) if len(ratings) else 1.0
+        model = IsotonicRegression(y_min=lower, y_max=5, out_of_bounds="clip").fit(scores, ratings)
         return lambda values: model.predict(values)
     raise ValueError(f"Unknown calibration method: {method}")
 
@@ -119,7 +121,7 @@ def metrics(ratings, predictions):
     predictions = np.asarray(predictions, dtype=np.float64)
     residual = predictions - ratings
     rho = spearmanr(ratings, predictions).statistic if len(np.unique(ratings)) > 1 and len(np.unique(predictions)) > 1 else None
-    gain = 2 ** (ratings - 1) - 1
+    gain = np.maximum(0.0, 2 ** (ratings - 1) - 1)
     positive, negative = predictions[ratings >= 4], predictions[ratings < 4]
     auc = ((positive[:, None] > negative).sum() + .5 * (positive[:, None] == negative).sum()) / (len(positive) * len(negative)) if len(positive) and len(negative) else None
     return {
@@ -156,7 +158,7 @@ def _score_deciles(ratings: np.ndarray, scores: np.ndarray) -> list[dict[str, fl
         count = int(len(cohort))
         cohort_ratings = ratings[cohort]
         high_count = int(np.sum(cohort_ratings >= 4))
-        low_count = int(np.sum(cohort_ratings <= 2))
+        low_count = int(np.sum((cohort_ratings > 0) & (cohort_ratings <= 2)))
         deciles.append({
             "decile": index,
             "count": count,
@@ -192,14 +194,14 @@ def raw_ranking_metrics(ratings, scores):
             "score_deciles": _score_deciles(ratings, scores),
         }
 
-    gains = 2 ** (ratings - 1) - 1
+    gains = np.maximum(0.0, 2 ** (ratings - 1) - 1)
     rho = (
         spearmanr(ratings, scores).statistic
         if len(np.unique(ratings)) > 1 and len(np.unique(scores)) > 1
         else None
     )
     high = ratings >= 4
-    low = ratings <= 2
+    low = (ratings > 0) & (ratings <= 2)
     non_neutral = high | low
     high_top_20, _ = tail_metrics_at_k(scores, high, k=20, lowest=False)
     low_bottom_20, _ = tail_metrics_at_k(scores, low, k=20, lowest=True)

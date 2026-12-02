@@ -1984,7 +1984,7 @@ MIGRATIONS = [
         DROP TABLE IF EXISTS goodreads_shelf_items_v3;
         CREATE TABLE goodreads_shelf_items_v3 (
             id INTEGER PRIMARY KEY,
-            shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading')),
+            shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading', 'did-not-finish')),
             source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'storygraph_csv', 'legacy')),
             title TEXT NOT NULL,
             author TEXT NOT NULL,
@@ -3103,7 +3103,7 @@ def _rebuild_goodreads_shelf_items_migration(con: sqlite3.Connection) -> None:
 
 
 def _widen_goodreads_shelf_items_sources_migration(con: sqlite3.Connection) -> None:
-    """Widen goodreads_shelf_items.source CHECK to allow 'storygraph_csv' while preserving rows, columns, and indexes."""
+    """Widen goodreads_shelf_items shelf/source CHECK constraints for StoryGraph while preserving rows, columns, and indexes."""
 
     table_exists = con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='goodreads_shelf_items'"
@@ -3113,7 +3113,7 @@ def _widen_goodreads_shelf_items_sources_migration(con: sqlite3.Connection) -> N
             """
             CREATE TABLE goodreads_shelf_items (
                 id INTEGER PRIMARY KEY,
-                shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading')),
+                shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading', 'did-not-finish')),
                 source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'storygraph_csv', 'legacy')),
                 title TEXT NOT NULL,
                 author TEXT NOT NULL,
@@ -3200,7 +3200,7 @@ def _widen_goodreads_shelf_items_sources_migration(con: sqlite3.Connection) -> N
         f"""
         CREATE TABLE goodreads_shelf_items_v3 (
             id INTEGER PRIMARY KEY,
-            shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading')),
+            shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading', 'did-not-finish')),
             source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN ('goodreads_csv', 'goodreads_rss', 'storygraph_csv', 'legacy')),
             title TEXT NOT NULL,
             author TEXT NOT NULL,

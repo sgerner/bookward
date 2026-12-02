@@ -170,6 +170,20 @@ describe('shared StarRating component', () => {
 		expect(halfStar.match(/data-partial="true"/g)).toHaveLength(1);
 		expect(halfStar).toContain('data-rating-star="recent-16-1" data-active="true" data-partial="true" data-fill="50"');
 		expect(halfStar).toContain('aria-label="1 star" aria-checked="true" tabindex="0"');
+		expect(halfStar).toContain('data-rating-select="recent-16"');
+		expect(halfStar).toContain('>Rating for Novella in 0.25-star steps</label>');
 		expect(halfStar).toContain('Clear rating');
+
+		const nonQuarterLossless = render(StarRating, {
+			props: {
+				value: 4.3,
+				label: 'Rating for Imported Decimal Book',
+				groupKey: 'history-17',
+			},
+		}).body;
+		expect(nonQuarterLossless).toContain('4.3 out of 5 stars');
+		expect(nonQuarterLossless).toContain('data-rating-star="history-17-5" data-active="true" data-partial="true" data-fill="30"');
+		expect(nonQuarterLossless).toContain('<option value="4.3" disabled="" selected="">4.3 stars</option>');
+		expect(nonQuarterLossless).toContain('Clear rating');
 	});
 });

@@ -609,7 +609,7 @@ def _read_label(read: dict[str, Any]):
         rating = float(rating)
     except (TypeError, ValueError):
         return 0.75, "completed_unrated", 0.4
-    if not math.isfinite(rating) or rating <= 0:
+    if not math.isfinite(rating) or rating <= 0 or rating > 5:
         return 0.75, "completed_unrated", 0.4
     if rating >= 4:
         return 1.0, "rating_positive", 1.0
