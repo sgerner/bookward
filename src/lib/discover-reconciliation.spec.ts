@@ -1486,12 +1486,23 @@ describe("Discover session controller: #441 deltas, delayed responses, overlappi
 
 describe("+page.svelte UI form wiring & multi-click Discover session flow", () => {
   it("wires decide, undoDecision, markRead, shortlistBulk, importLibrar, and Discover manual retry UI onto non-invalidating session controllers", () => {
-    const source = readFileSync(
+    const pageSource = readFileSync(
       fileURLToPath(new URL("../routes/+page.svelte", import.meta.url)),
       "utf8",
     );
-    const ast = parse(source, { modern: true });
-    const forms = collectActionForms(ast.fragment);
+    const markReadModalSource = readFileSync(
+      fileURLToPath(
+        new URL("./components/reader/MarkReadModal.svelte", import.meta.url),
+      ),
+      "utf8",
+    );
+    const pageForms = collectActionForms(
+      parse(pageSource, { modern: true }).fragment,
+    ).map((form) => ({ ...form, source: pageSource }));
+    const markReadForms = collectActionForms(
+      parse(markReadModalSource, { modern: true }).fragment,
+    ).map((form) => ({ ...form, source: markReadModalSource }));
+    const forms = [...pageForms, ...markReadForms];
 
     const expectedEnhancers: Record<string, string[]> = {
       "?/decide": ["use:enhance={setPending("],
@@ -1512,7 +1523,7 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
       ).toBeGreaterThan(0);
       matchedFormCount += actionForms.length;
       for (const form of actionForms) {
-        const snippet = source.slice(form.start, form.end);
+        const snippet = form.source.slice(form.start, form.end);
         expect(
           allowedSnippets.some((expected) => snippet.includes(expected)),
           `Expected ${actionName} form to use ${allowedSnippets.join(" or ")}:\n${snippet.slice(0, 220)}`,
@@ -1521,16 +1532,18 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
     }
     expect(matchedFormCount).toBeGreaterThanOrEqual(9);
 
-    const importForms = forms.filter((form) => form.action === "?/importLibrar");
-    expect(importForms.length).toBe(1);
-    expect(source.slice(importForms[0].start, importForms[0].end)).toContain(
-      'name="run_id"',
+    const importForms = pageForms.filter(
+      (form) => form.action === "?/importLibrar",
     );
+    expect(importForms.length).toBe(1);
+    expect(
+      pageSource.slice(importForms[0].start, importForms[0].end),
+    ).toContain('name="run_id"');
 
-    expect(source).toContain("flushTelemetry: () => telemetry.flush()");
-    expect(source).toContain("createDiscoverSessionController");
-    expect(source).toContain("retryDiscover()");
-    expect(source).not.toContain('optimisticBookStatus(id, "imported")');
+    expect(pageSource).toContain("flushTelemetry: () => telemetry.flush()");
+    expect(pageSource).toContain("createDiscoverSessionController");
+    expect(pageSource).toContain("retryDiscover()");
+    expect(pageSource).not.toContain('optimisticBookStatus(id, "imported")');
   });
 
   it("executes a 5-click Discover triage + pagination + undo + Shortlist Librarr import + shallow-routed reload flow within 1 recommendation run using live #441 offsets", async () => {
