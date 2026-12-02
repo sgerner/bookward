@@ -9,6 +9,7 @@ import hmac
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
 import weakref
@@ -188,7 +189,7 @@ from .identity import (
     book_identity,
     book_identity_match_index,
     book_openlibrary_work_id,
-    book_row_identity_match_keys,
+    book_row_exact_and_prefix_match_keys,
     derive_series_label,
 )
 from .isbn import isbn_parts
@@ -911,7 +912,53 @@ def _load_association_job_inputs() -> tuple[dict[str, Any], list[dict[str, Any]]
     return safe_association_settings(), rows("SELECT * FROM reads ORDER BY id")
 
 
+def sync_post_audit_source_health() -> int:
+    """Reconcile web source health after candidate quality audits complete."""
+
+    updated = 0
+    with transaction() as con:
+        candidates_by_source = con.execute(
+            """SELECT
+                s.id AS source_id,
+                s.last_status AS last_status,
+                COALESCE(SUM(CASE WHEN COALESCE(q.quality_status, 'pending') = 'accepted' THEN 1 ELSE 0 END), 0) AS accepted_count,
+                COALESCE(SUM(CASE WHEN COALESCE(q.quality_status, 'pending') = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count,
+                COUNT(c.id) AS total_count
+            FROM sources s
+            LEFT JOIN candidates c ON (
+                EXISTS (
+                    SELECT 1 FROM candidate_sources cs
+                    WHERE cs.candidate_id = c.id AND cs.source_id = s.id
+                )
+                OR c.source_id = s.id
+            )
+            LEFT JOIN candidate_quality q ON q.candidate_id = c.id
+            WHERE s.kind = 'web'
+              AND (s.last_status LIKE 'ok:%' OR s.last_status = 'unverified:0')
+            GROUP BY s.id, s.last_status"""
+        ).fetchall()
+        for entry in candidates_by_source:
+            current_status = str(entry["last_status"] or "")
+            accepted_count = int(entry["accepted_count"] or 0)
+            pending_count = int(entry["pending_count"] or 0)
+            total_count = int(entry["total_count"] or 0)
+            next_status = current_status
+            if current_status.startswith("ok:"):
+                if total_count > 0 and accepted_count == 0 and pending_count == 0:
+                    next_status = "unverified:0"
+            elif current_status == "unverified:0" and accepted_count > 0:
+                next_status = f"ok:{accepted_count}"
+            if next_status != current_status:
+                con.execute(
+                    "UPDATE sources SET last_status=? WHERE id=?",
+                    (next_status, entry["source_id"]),
+                )
+                updated += 1
+    return updated
+
+
 def _enqueue_post_audit_jobs(*, check_followup: bool = True) -> None:
+    sync_post_audit_source_health()
     if check_followup:
         _enqueue_candidate_quality_followup()
     _enqueue_metadata_if_remaining()
@@ -946,6 +993,7 @@ def _finish_candidate_quality_batch_job(
     started_at: str,
 ) -> dict[str, Any]:
     stopped = bool(quality.get("stopped"))
+    sync_post_audit_source_health()
     remaining = finish_candidate_quality_batch(
         mode=mode,
         started_at=started_at,
@@ -1006,6 +1054,7 @@ def _finish_candidate_quality_recovery_job(
     started: float,
     quality: dict[str, Any],
 ) -> tuple[bool, str | None]:
+    sync_post_audit_source_health()
     after_ts = _recovery_clock()
     followup_deferred = False
     followup_job_id = None
@@ -1359,7 +1408,7 @@ async def handle_job(kind: str):
                 "AND kind NOT IN ('builtin','association') "
                 "AND (lifecycle='permanent' OR ("
                 "lifecycle='one_time' AND last_scanned_at IS NULL "
-                "AND NOT (last_attempted_at IS NOT NULL AND COALESCE(last_status,'') IN ('empty:0','filtered:0'))"
+                "AND NOT (last_attempted_at IS NOT NULL AND COALESCE(last_status,'') IN ('empty:0','filtered:0','unverified:0'))"
                 ")) "
                 "ORDER BY id ASC",
             )
@@ -4121,26 +4170,52 @@ def _candidate_quality_identity_projection(connection=None) -> str:
     )
 
 
+_READ_IDENTITY_CACHE_MAX_ENTRIES = 8
+_READ_IDENTITY_CACHE: OrderedDict[str, tuple[bytes, ReadIdentityIndex]] = OrderedDict()
+_READ_IDENTITY_CACHE_LOCK = threading.Lock()
+
+
+def _cached_read_identity_index(read_rows, read_metadata_rows):
+    # Fingerprint the actual inputs so external edits, restores, and uncommitted
+    # changes on the caller's connection all produce the correct index.
+    fingerprint = hashlib.sha256(
+        json.dumps((read_rows, read_metadata_rows), separators=(",", ":"), sort_keys=True).encode()
+    ).digest()
+    database_path = str(profile_database_path().resolve())
+    with _READ_IDENTITY_CACHE_LOCK:
+        cached = _READ_IDENTITY_CACHE.get(database_path)
+        if cached is not None and cached[0] == fingerprint:
+            _READ_IDENTITY_CACHE.move_to_end(database_path)
+            return cached[1]
+
+    index = ReadIdentityIndex.from_reads(
+        read_identity_rows_with_current_verified_work_ids(read_rows, read_metadata_rows)
+    )
+    with _READ_IDENTITY_CACHE_LOCK:
+        _READ_IDENTITY_CACHE[database_path] = (fingerprint, index)
+        _READ_IDENTITY_CACHE.move_to_end(database_path)
+        if len(_READ_IDENTITY_CACHE) > _READ_IDENTITY_CACHE_MAX_ENTRIES:
+            _READ_IDENTITY_CACHE.popitem(last=False)
+    return index
+
+
 def _recommendation_identity_context(connection=None):
     fetch = (
         lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()]
         if connection is not None
         else rows(sql, values)
     )
-    read_rows = fetch("SELECT * FROM reads")
+    read_rows = fetch("SELECT * FROM reads ORDER BY id")
     try:
         read_metadata_rows = fetch(
             "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
-            "FROM read_metadata WHERE verified_work_id!=''"
+            "FROM read_metadata WHERE verified_work_id!='' ORDER BY read_id"
         )
     except sqlite3.OperationalError as exc:
         if "no such table: read_metadata" not in str(exc).casefold():
             raise
         read_metadata_rows = []
-    read_identity_rows = read_identity_rows_with_current_verified_work_ids(
-        read_rows, read_metadata_rows
-    )
-    read_identity_index = ReadIdentityIndex.from_reads(read_identity_rows)
+    read_identity_index = _cached_read_identity_index(read_rows, read_metadata_rows)
     projection = _candidate_quality_identity_projection(connection)
     shortlist_rows = fetch(
         f"SELECT c.*,{projection} "
@@ -4258,7 +4333,6 @@ def _recommendation_rows(
         if item["status"] == "saved":
             visible.append(item)
             continue
-        keys = book_row_identity_match_keys(item)
         if item["status"] == "imported":
             if not include_imported:
                 continue
@@ -4269,7 +4343,11 @@ def _recommendation_rows(
             if eligible_source is None:
                 continue
             item = apply_eligible_source_attribution(item, eligible_source)
-        if read_identity_index.matches(item) or keys & shortlisted_keys:
+        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
+        if read_identity_index.matches(item, candidate_keys=(exact_keys, prefix_keys)):
+            continue
+        keys = exact_keys | prefix_keys
+        if keys & shortlisted_keys:
             continue
         if item["status"] == "recommended" and keys & seen_recommendation_keys:
             continue
@@ -5733,7 +5811,8 @@ def _one_time_source_completed(source) -> bool:
         source["last_scanned_at"]
         or (
             source["last_attempted_at"]
-            and str(source["last_status"] or "") in {"empty:0", "filtered:0"}
+            and str(source["last_status"] or "")
+            in {"empty:0", "filtered:0", "unverified:0"}
         )
     )
 
@@ -6329,8 +6408,11 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
                 candidate = candidate_rows.get(candidate_id)
                 if not candidate:
                     continue
-                keys = book_row_identity_match_keys(candidate)
-                if read_identity_index.matches(candidate) or keys & shortlisted_keys or keys & seen_keys:
+                exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(candidate)
+                if read_identity_index.matches(candidate, candidate_keys=(exact_keys, prefix_keys)):
+                    continue
+                keys = exact_keys | prefix_keys
+                if keys & shortlisted_keys or keys & seen_keys:
                     continue
                 seen_keys.update(keys)
                 items.append(_format_recommendation_item(candidate))
