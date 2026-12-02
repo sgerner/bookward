@@ -1928,6 +1928,7 @@ export const actions: Actions = {
       const saved = await engine<{
         saved?: boolean;
         rebuild_job_id?: string | number | null;
+        job_id?: string | number | null;
         embedding?: { model?: string };
         settings?: {
           embedding_backend?: string;
@@ -1962,8 +1963,9 @@ export const actions: Actions = {
             : submittedKey.trim()
               ? true
               : undefined;
+      const rebuildJobId = saved?.rebuild_job_id ?? saved?.job_id;
       return {
-        message: saved?.rebuild_job_id
+        message: rebuildJobId
           ? "Embedding provider saved and checked. Embedding rebuild queued."
           : "Embedding provider saved and checked.",
         delta: {

@@ -3845,6 +3845,42 @@ describe("page actions", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("also reports a queued embedding rebuild when configureEmbeddings receives job_id", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          saved: true,
+          embedding: { ok: true, checked: true },
+          job_id: "job-rebuild-405",
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.set("backend", "fastembed");
+    body.set("model", "BAAI/bge-small-en-v1.5");
+    body.set("url", "");
+    body.set("apiKey", "");
+    const result = await actions.configureEmbeddings!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(result).toEqual({
+      message: "Embedding provider saved and checked. Embedding rebuild queued.",
+      delta: {
+        profile: {
+          embedding_backend: "fastembed",
+          embedding_model: "BAAI/bge-small-en-v1.5",
+          embedding_url: "",
+        },
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("gives configureEmbeddings a 120-second proxy budget for 45-second cold warmups and surfaces 400 host rejections", async () => {
     vi.useFakeTimers();
     const timeoutSpy = vi.spyOn(AbortSignal, "timeout");

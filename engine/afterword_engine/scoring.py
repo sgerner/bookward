@@ -5,7 +5,15 @@ from datetime import UTC, datetime
 
 import numpy as np
 
-from .database import RestoreEpochError, fenced_async, rows, transaction, connect
+from .database import (
+    JobClaimError,
+    RestoreEpochError,
+    SupersededEmbeddingTargetError,
+    connect,
+    fenced_async,
+    rows,
+    transaction,
+)
 from .embeddings import (
     EmbeddingTargetFence,
     EmbeddingTargetSupersededError,
@@ -16,6 +24,11 @@ from .embeddings import (
     read_embedding_target_fence,
     vector_blob,
     verify_embedding_target_fence,
+)
+from .jobs import (
+    fenced_write_transaction,
+    run_fenced_write_stage,
+    verify_active_job_claim,
 )
 from .ranking import rank_candidates
 from .identity import ReadIdentityIndex
@@ -119,33 +132,36 @@ async def cached_vectors(
             )
         if cached_dimensions and dimensions not in cached_dimensions:
             raise ValueError("Embedding provider dimensions differ from valid cached vectors; rebuild the full cache")
+        for (index, item, _text, digest), vector in zip(missing, generated):
+            vectors[index] = vector
         if persist:
-            cache_rows = []
-            with transaction() as con:
-                verify_embedding_target_fence(con, expected_fence)
-                for (index,item,_text,digest), vector in zip(missing,generated):
-                    vectors[index] = vector
-                    cache_rows.append(
-                        (
-                            entity_type,
-                            item["id"],
-                            embedder.name,
-                            embedder.model,
-                            vector_blob(vector),
-                            len(vector),
-                            digest,
-                        )
-                    )
-                con.executemany(
-                    "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
-                    "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_type,entity_id,backend,model) "
-                    "DO UPDATE SET vector=excluded.vector,dimensions=excluded.dimensions,"
-                    "content_hash=excluded.content_hash,updated_at=CURRENT_TIMESTAMP",
-                    cache_rows,
+            cache_rows = [
+                (
+                    entity_type,
+                    item["id"],
+                    embedder.name,
+                    embedder.model,
+                    vector_blob(vector),
+                    len(vector),
+                    digest,
                 )
-        else:
-            for (index,_item,_text,_digest), vector in zip(missing,generated):
-                vectors[index] = vector
+                for (_index, item, _text, digest), vector in zip(missing, generated)
+            ]
+
+            def _persist_generated_vectors() -> None:
+                with fenced_write_transaction(
+                    expected_fence=expected_fence,
+                    check_embedding_target=True,
+                ) as con:
+                    con.executemany(
+                        "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
+                        "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_type,entity_id,backend,model) "
+                        "DO UPDATE SET vector=excluded.vector,dimensions=excluded.dimensions,"
+                        "content_hash=excluded.content_hash,updated_at=CURRENT_TIMESTAMP",
+                        cache_rows,
+                    )
+
+            await run_fenced_write_stage(_persist_generated_vectors)
     return vectors
 
 
@@ -208,6 +224,7 @@ async def score_all(
     expected_fence: EmbeddingTargetFence | None = None,
 ):
     with connect() as con:
+        verify_active_job_claim(con)
         fence = (
             expected_fence
             if expected_fence is not None
@@ -287,17 +304,22 @@ async def score_all(
         if int(item["id"]) not in discover_eligible_ids
     ]
     if demote_ids:
-        with transaction() as con:
-            verify_embedding_target_fence(con, fence)
-            for start in range(0, len(demote_ids), 400):
-                batch = demote_ids[start : start + 400]
-                placeholders = ",".join("?" for _ in batch)
-                con.execute(
-                    f"""UPDATE candidates SET status='new', score=0, explanation='[]',
-                    score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
-                    WHERE status='recommended' AND id IN ({placeholders})""",
-                    batch,
-                )
+        def _demote_ineligible_candidates() -> None:
+            with fenced_write_transaction(
+                expected_fence=fence,
+                check_embedding_target=True,
+            ) as con:
+                for start in range(0, len(demote_ids), 400):
+                    batch = demote_ids[start : start + 400]
+                    placeholders = ",".join("?" for _ in batch)
+                    con.execute(
+                        f"""UPDATE candidates SET status='new', score=0, explanation='[]',
+                        score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP
+                        WHERE status='recommended' AND id IN ({placeholders})""",
+                        batch,
+                    )
+
+        await run_fenced_write_stage(_demote_ineligible_candidates)
     eligible_candidates = []
     for item in candidates:
         if read_identity_index.matches(item):
@@ -317,10 +339,10 @@ async def score_all(
         """SELECT DISTINCT c.* FROM candidates c WHERE c.id IN (
             SELECT candidate_id FROM (
                 SELECT candidate_id,occurred_at FROM recommendation_events
-                WHERE event_type IN ('save','reject','restore','read','librarr_import')
+                WHERE event_type IN ('save','reject','maybe_later','restore','read','librarr_import')
                 UNION ALL
                 SELECT f.candidate_id,f.created_at FROM feedback f
-                WHERE f.action IN ('save','reject','restore')
+                WHERE f.action IN ('save','reject','maybe_later','restore')
                   AND f.undone_at IS NULL
                   AND NOT EXISTS (
                     SELECT 1 FROM recommendation_events e
@@ -367,99 +389,106 @@ async def score_all(
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
     batch_id = uuid.uuid4().hex
     captured_at = datetime.now(UTC).isoformat()
-    with transaction() as con:
-        verify_embedding_target_fence(con, fence)
-        written = []
-        to_read_written_ids: list[int] = []
-        for candidate in ranked:
-            if currently_reading_lookup.matches(candidate) and candidate.get("status") in {"new", "recommended"}:
-                con.execute(
-                    "UPDATE candidates SET status='hidden', score=0, explanation='[]', score_batch_id=NULL, "
-                    "updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('new', 'recommended')",
-                    (candidate["id"],),
-                )
-                continue
-            base_score = float(candidate["score"])
-            on_to_read = to_read_lookup.matches(candidate)
-            if on_to_read:
-                candidate["score"] = round(min(100.0, base_score + 10.0), 1)
-                explanation = list(candidate.get("explanation") or [])
-                if "On your Goodreads to-read shelf" not in explanation:
-                    explanation.insert(0, "On your Goodreads to-read shelf")
-                candidate["explanation"] = explanation
-            candidate["base_score"] = base_score
-            candidate["shelf_boost"] = round(float(candidate["score"]) - base_score, 1)
-            candidate["on_goodreads_to_read"] = on_to_read
-            cursor = con.execute(
-                "UPDATE candidates SET score=?, explanation=?, score_batch_id=NULL, "
-                "status=CASE WHEN status='new' THEN 'recommended' ELSE status END, "
-                "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (candidate["score"], json.dumps(candidate["explanation"]), candidate["id"]),
-            )
-            if cursor.rowcount != 1:
-                continue
-            con.execute(
-                "UPDATE candidate_quality SET metadata_confidence=?,updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
-                (candidate["metadata_confidence"], candidate["id"]),
-            )
-            written.append(candidate)
-            if on_to_read:
-                to_read_written_ids.append(int(candidate["id"]))
-        if written:
-            written_ids = {int(item["id"]) for item in written}
-            written_inputs = [
-                candidate_inputs_by_id[candidate_id]
-                for candidate_id in candidate_inputs_by_id
-                if candidate_id in written_ids
-            ]
-            written_vectors = {
-                candidate_id: vectors_by_id[candidate_id]
-                for candidate_id in written_ids
-            }
-            try:
-                from .scoring_evidence import (
-                    build_scoring_batch_evidence,
-                    persist_scoring_batch,
-                )
-
-                con.execute("SAVEPOINT scoring_batch_evidence")
-                evidence = build_scoring_batch_evidence(
-                    con,
-                    captured_at=captured_at,
-                    read_history=read_identity_history,
-                    rated_reads=reads,
-                    candidates=written_inputs,
-                    ranked=written,
-                    read_vectors=read_vectors,
-                    candidate_vectors=written_vectors,
-                    backend=embedder.name,
-                    model=embedder.model,
-                    scoring_batch_size=SCORING_BATCH_SIZE,
-                    to_read_candidate_ids=to_read_written_ids,
-                )
-                capture_status = persist_scoring_batch(
-                    con, batch_id=batch_id, evidence=evidence
-                )
-                if capture_status in {"complete", "incomplete"}:
-                    marks = ",".join("?" for _ in written_ids)
+    def _publish_scored_batch() -> None:
+        with fenced_write_transaction(
+            expected_fence=fence,
+            check_embedding_target=True,
+        ) as con:
+            written = []
+            to_read_written_ids: list[int] = []
+            for candidate in ranked:
+                if currently_reading_lookup.matches(candidate) and candidate.get("status") in {"new", "recommended"}:
                     con.execute(
-                        f"UPDATE candidates SET score_batch_id=? WHERE id IN ({marks})",
-                        (batch_id, *sorted(written_ids)),
+                        "UPDATE candidates SET status='hidden', score=0, explanation='[]', score_batch_id=NULL, "
+                        "updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('new', 'recommended')",
+                        (candidate["id"],),
                     )
-                con.execute("RELEASE SAVEPOINT scoring_batch_evidence")
-            except (
-                RestoreEpochError,
-                ProfileDeletedError,
-                EmbeddingTargetSupersededError,
-            ):
-                raise
-            except Exception:
+                    continue
+                base_score = float(candidate["score"])
+                on_to_read = to_read_lookup.matches(candidate)
+                if on_to_read:
+                    candidate["score"] = round(min(100.0, base_score + 10.0), 1)
+                    explanation = list(candidate.get("explanation") or [])
+                    if "On your Goodreads to-read shelf" not in explanation:
+                        explanation.insert(0, "On your Goodreads to-read shelf")
+                    candidate["explanation"] = explanation
+                candidate["base_score"] = base_score
+                candidate["shelf_boost"] = round(float(candidate["score"]) - base_score, 1)
+                candidate["on_goodreads_to_read"] = on_to_read
+                cursor = con.execute(
+                    "UPDATE candidates SET score=?, explanation=?, score_batch_id=NULL, "
+                    "status=CASE WHEN status='new' THEN 'recommended' ELSE status END, "
+                    "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (candidate["score"], json.dumps(candidate["explanation"]), candidate["id"]),
+                )
+                if cursor.rowcount != 1:
+                    continue
+                con.execute(
+                    "UPDATE candidate_quality SET metadata_confidence=?,updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
+                    (candidate["metadata_confidence"], candidate["id"]),
+                )
+                written.append(candidate)
+                if on_to_read:
+                    to_read_written_ids.append(int(candidate["id"]))
+            if written:
+                written_ids = {int(item["id"]) for item in written}
+                written_inputs = [
+                    candidate_inputs_by_id[candidate_id]
+                    for candidate_id in candidate_inputs_by_id
+                    if candidate_id in written_ids
+                ]
+                written_vectors = {
+                    candidate_id: vectors_by_id[candidate_id]
+                    for candidate_id in written_ids
+                }
                 try:
-                    con.execute("ROLLBACK TO SAVEPOINT scoring_batch_evidence")
+                    from .scoring_evidence import (
+                        build_scoring_batch_evidence,
+                        persist_scoring_batch,
+                    )
+
+                    con.execute("SAVEPOINT scoring_batch_evidence")
+                    evidence = build_scoring_batch_evidence(
+                        con,
+                        captured_at=captured_at,
+                        read_history=read_identity_history,
+                        rated_reads=reads,
+                        candidates=written_inputs,
+                        ranked=written,
+                        read_vectors=read_vectors,
+                        candidate_vectors=written_vectors,
+                        backend=embedder.name,
+                        model=embedder.model,
+                        scoring_batch_size=SCORING_BATCH_SIZE,
+                        to_read_candidate_ids=to_read_written_ids,
+                    )
+                    capture_status = persist_scoring_batch(
+                        con, batch_id=batch_id, evidence=evidence
+                    )
+                    if capture_status in {"complete", "incomplete"}:
+                        marks = ",".join("?" for _ in written_ids)
+                        con.execute(
+                            f"UPDATE candidates SET score_batch_id=? WHERE id IN ({marks})",
+                            (batch_id, *sorted(written_ids)),
+                        )
                     con.execute("RELEASE SAVEPOINT scoring_batch_evidence")
+                except (
+                    RestoreEpochError,
+                    ProfileDeletedError,
+                    JobClaimError,
+                    EmbeddingTargetSupersededError,
+                    SupersededEmbeddingTargetError,
+                ):
+                    raise
                 except Exception:
-                    pass
-                LOGGER.warning("Could not persist base-score evidence; scores were still written")
+                    try:
+                        con.execute("ROLLBACK TO SAVEPOINT scoring_batch_evidence")
+                        con.execute("RELEASE SAVEPOINT scoring_batch_evidence")
+                    except Exception:
+                        pass
+                    LOGGER.warning("Could not persist base-score evidence; scores were still written")
+
+    await run_fenced_write_stage(_publish_scored_batch)
     return len(candidates)
 
 
@@ -481,6 +510,7 @@ async def rebuild_all_embeddings(
     replacement set has been generated successfully.
     """
     with connect() as con:
+        verify_active_job_claim(con)
         fence = (
             expected_fence
             if expected_fence is not None
@@ -504,29 +534,56 @@ async def rebuild_all_embeddings(
         persist=False,
         expected_dimensions=_vector_dimensions(read_vectors),
     )
-    with transaction() as con:
-        verify_embedding_target_fence(con, fence)
-        con.execute(
-            "DELETE FROM embeddings WHERE backend=? AND model=?",
-            (embedder.name, embedder.model),
-        )
-        for entity_type, items, vectors in (
-            ("read", reads, read_vectors),
-            ("candidate", candidates, candidate_vectors),
-        ):
-            for item, vector in zip(items, vectors):
-                con.execute(
-                    "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) VALUES(?,?,?,?,?,?,?)",
-                    (
-                        entity_type,
-                        item["id"],
-                        embedder.name,
-                        embedder.model,
-                        vector_blob(vector),
-                        len(vector),
-                        content_hash(document(item)),
-                    ),
-                )
+
+    def _replace_target_vectors() -> None:
+        with fenced_write_transaction(
+            expected_fence=fence,
+            check_embedding_target=True,
+        ) as con:
+            for entity_type, items, vectors in (
+                ("read", reads, read_vectors),
+                ("candidate", candidates, candidate_vectors),
+            ):
+                active_ids = {int(item["id"]) for item in items}
+                if items:
+                    upsert_rows = [
+                        (
+                            entity_type,
+                            item["id"],
+                            embedder.name,
+                            embedder.model,
+                            vector_blob(vector),
+                            len(vector),
+                            content_hash(document(item)),
+                        )
+                        for item, vector in zip(items, vectors)
+                    ]
+                    con.executemany(
+                        "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
+                        "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_type,entity_id,backend,model) "
+                        "DO UPDATE SET vector=excluded.vector,dimensions=excluded.dimensions,"
+                        "content_hash=excluded.content_hash,updated_at=CURRENT_TIMESTAMP",
+                        upsert_rows,
+                    )
+                existing_rows = con.execute(
+                    "SELECT rowid, entity_id FROM embeddings "
+                    "WHERE entity_type=? AND backend=? AND model=?",
+                    (entity_type, embedder.name, embedder.model),
+                ).fetchall()
+                orphan_rowids = [
+                    int(existing["rowid"])
+                    for existing in existing_rows
+                    if int(existing["entity_id"]) not in active_ids
+                ]
+                for start in range(0, len(orphan_rowids), 400):
+                    chunk = orphan_rowids[start : start + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    con.execute(
+                        f"DELETE FROM embeddings WHERE rowid IN ({placeholders})",
+                        chunk,
+                    )
+
+    await run_fenced_write_stage(_replace_target_vectors)
     with embedding_target_fence_scope(fence):
         scored = await score_all(
             backend,

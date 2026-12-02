@@ -39,7 +39,7 @@ def database(tmp_path: Path):
 
 
 class _CachedEmbedder:
-    name = "fastembed"
+    name = "local"
     model = "test-model"
 
     async def embed(self, _texts):
@@ -78,7 +78,7 @@ def _store_vector(con, entity_type, entity_id, item, vector):
         (
             entity_type,
             entity_id,
-            "fastembed",
+            "local",
             "test-model",
             vector_blob(array),
             int(array.size),
@@ -93,7 +93,7 @@ def _create_production_shape(database):
         con.execute("DELETE FROM candidates")
         con.execute("DELETE FROM reads")
         con.execute(
-            "INSERT INTO settings(key,value,secret) VALUES('embedding_backend','fastembed',0) "
+            "INSERT INTO settings(key,value,secret) VALUES('embedding_backend','local',0) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
         )
         con.execute(
@@ -533,7 +533,7 @@ def test_run_purge_keeps_vectors_still_used_by_scoring_batch(database):
         assert run_evidence["capture_status"] == "complete", dict(run_evidence)
         shared_hash = con.execute(
             "SELECT artifact_hash FROM recommendation_evidence_vectors "
-            "WHERE backend='fastembed' AND model='test-model' AND vector=?",
+            "WHERE backend='local' AND model='test-model' AND vector=?",
             (vector_blob(shared_vector),),
         ).fetchone()[0]
         assert con.execute(
@@ -562,7 +562,7 @@ def test_read_purge_removes_serving_run_that_references_score_batch(database):
         vector = np.frombuffer(
             con.execute(
                 "SELECT vector FROM embeddings WHERE entity_type='candidate' AND entity_id=? "
-                "AND backend='fastembed' AND model='test-model'",
+                "AND backend='local' AND model='test-model'",
                 (eligible_id,),
             ).fetchone()[0],
             dtype="<f4",

@@ -26,9 +26,15 @@ import numpy as np
 
 from .config import settings
 from .database import connect, upsert_setting
-from .embeddings import content_hash, resolve_embedding_target
+from .embeddings import content_hash
 from .identity import book_identity
 from .scoring import document
+from .scoring_batch_lineage import (
+    active_scoring_embedding_lineage,
+    inspect_legacy_batch_policy_lineage,
+    legacy_batch_policy_lineage,
+    load_batch_embedding_lineage_map,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -1178,17 +1184,7 @@ def _budget_allows(
 
 
 def _embedding_configuration(connection) -> tuple[str, str]:
-    configured = {
-        str(row["key"]): str(row["value"])
-        for row in connection.execute(
-            "SELECT key,value FROM settings WHERE key IN ('embedding_backend','embedding_model')"
-        ).fetchall()
-    }
-    resolved_backend, resolved_model = resolve_embedding_target(
-        configured.get("embedding_backend") or settings.embedding_backend,
-        configured.get("embedding_model") or settings.embedding_model,
-    )
-    return _safe_identifier(resolved_backend), _safe_identifier(resolved_model)
+    return active_scoring_embedding_lineage(connection)
 
 
 def _inspect_legacy_batch_policy_target(
@@ -1197,28 +1193,8 @@ def _inspect_legacy_batch_policy_target(
     payload_bytes: Any = None,
     payload_sha256: Any = None,
 ) -> tuple[str, str, bool]:
-    if str(payload_encoding or "") != "zlib-json" or payload is None:
-        return "", "", True
-    try:
-        raw_json = zlib.decompress(bytes(payload))
-        if payload_bytes is not None and int(payload_bytes) != len(raw_json):
-            return "", "", True
-        if payload_sha256 and hashlib.sha256(raw_json).hexdigest() != str(payload_sha256):
-            return "", "", True
-        parsed = json.loads(raw_json)
-    except Exception:
-        return "", "", True
-    if not isinstance(parsed, Mapping):
-        return "", "", True
-    if "policy" not in parsed:
-        return "", "", False
-    policy = parsed.get("policy")
-    if not isinstance(policy, Mapping):
-        return "", "", True
-    return (
-        _safe_identifier(policy.get("embedding_backend"), fallback=""),
-        _safe_identifier(policy.get("embedding_model"), fallback=""),
-        True,
+    return inspect_legacy_batch_policy_lineage(
+        payload_encoding, payload, payload_bytes, payload_sha256
     )
 
 
@@ -1228,10 +1204,9 @@ def _legacy_batch_policy_target(
     payload_bytes: Any = None,
     payload_sha256: Any = None,
 ) -> tuple[str, str]:
-    backend, model, _ = _inspect_legacy_batch_policy_target(
+    return legacy_batch_policy_lineage(
         payload_encoding, payload, payload_bytes, payload_sha256
     )
-    return backend, model
 
 
 def _embedding_hashes(connection, backend: str, model: str, candidate_ids: list[int]):
@@ -1276,69 +1251,12 @@ def _base_score_provenance(
             resolved_backend, resolved_model = _embedding_configuration(connection)
             active_backend = active_backend or resolved_backend
             active_model = active_model or resolved_model
-        legacy_complete_batch_ids: set[str] = set()
-        ordered_batch_ids = sorted(batch_ids)
-        for start in range(0, len(ordered_batch_ids), 400):
-            batch = ordered_batch_ids[start : start + 400]
-            if not batch:
-                continue
-            marks = ",".join("?" for _ in batch)
-            rows = connection.execute(
-                "SELECT b.id,b.capture_status,b.embedding_backend,b.embedding_model,"
-                "c.candidate_id,c.score,c.identity_hash,"
-                "c.input_content_hash FROM scoring_batches b "
-                "LEFT JOIN scoring_batch_candidates c ON c.batch_id=b.id "
-                f"WHERE b.id IN ({marks})",
-                batch,
-            ).fetchall()
-            for row in rows:
-                batch_id = str(row["id"])
-                status_val = str(row["capture_status"])
-                batch_status[batch_id] = status_val
-                if batch_id not in batch_targets:
-                    raw_backend = str(row["embedding_backend"] or "")
-                    raw_model = str(row["embedding_model"] or "")
-                    parsed_backend = (
-                        _safe_identifier(raw_backend, fallback="") if raw_backend else ""
-                    )
-                    parsed_model = (
-                        _safe_identifier(raw_model, fallback="") if raw_model else ""
-                    )
-                    batch_targets[batch_id] = (parsed_backend, parsed_model)
-                    batch_target_enforced[batch_id] = bool(raw_backend or raw_model)
-                    if status_val == "complete" and (not parsed_backend or not parsed_model):
-                        legacy_complete_batch_ids.add(batch_id)
-                if row["candidate_id"] is not None:
-                    batch_rows[(batch_id, int(row["candidate_id"]))] = dict(row)
-        ordered_legacy_ids = sorted(legacy_complete_batch_ids)
-        for start in range(0, len(ordered_legacy_ids), 100):
-            batch = ordered_legacy_ids[start : start + 100]
-            if not batch:
-                continue
-            marks = ",".join("?" for _ in batch)
-            legacy_rows = connection.execute(
-                "SELECT id,payload_encoding,payload,payload_bytes,payload_sha256 "
-                f"FROM scoring_batches WHERE id IN ({marks})",
-                batch,
-            ).fetchall()
-            for row in legacy_rows:
-                batch_id = str(row["id"])
-                existing_backend, existing_model = batch_targets.get(batch_id, ("", ""))
-                legacy_backend, legacy_model, legacy_enforced = (
-                    _inspect_legacy_batch_policy_target(
-                        row["payload_encoding"],
-                        row["payload"],
-                        row["payload_bytes"],
-                        row["payload_sha256"],
-                    )
-                )
-                batch_targets[batch_id] = (
-                    existing_backend or legacy_backend,
-                    existing_model or legacy_model,
-                )
-                batch_target_enforced[batch_id] = (
-                    batch_target_enforced.get(batch_id, False) or legacy_enforced
-                )
+        (
+            batch_status,
+            batch_targets,
+            batch_target_enforced,
+            batch_rows,
+        ) = load_batch_embedding_lineage_map(connection, batch_ids)
     except Exception:
         LOGGER.warning("Base-score lineage lookup failed; retaining unknown provenance")
         fallback = {

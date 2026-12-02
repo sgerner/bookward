@@ -10,6 +10,7 @@ import time
 import weakref
 from collections.abc import Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from datetime import UTC, date, datetime, timedelta
@@ -41,6 +42,8 @@ METADATA_PROVENANCE_MAX_BYTES = 8192
 SEEDED_DEFAULT_SOURCES_KEY = "seeded_default_source_urls"
 RESTORE_EPOCH_KEY = "restore_epoch"
 RESTORE_QUIESCENCE_TIMEOUT_SECONDS = 5.0
+LEGACY_SEQUENTIAL_MIGRATION_MAX = 36
+SCORING_BATCH_LINEAGE_MIGRATION_VERSION = 387
 SECRET_SETTING_KEYS: frozenset[str] = frozenset(
     {
         "association_google_books_api_key",
@@ -59,6 +62,14 @@ SECRET_SETTING_KEYS: frozenset[str] = frozenset(
 
 class RestoreEpochError(RuntimeError):
     """Raised when a pre-restore task attempts to write after profile recovery."""
+
+
+class JobClaimError(RuntimeError):
+    """Raised when a worker job loses its lease or is cancelled before writing."""
+
+
+class SupersededEmbeddingTargetError(RuntimeError):
+    """Raised when the active embedding target changes before a background write commits."""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, secret INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -1978,8 +1989,9 @@ MIGRATIONS = [
         """,
     ),
     (
-        37,
+        SCORING_BATCH_LINEAGE_MIGRATION_VERSION,
         """
+        -- DYNAMIC_SCORING_BATCH_LINEAGE_COLUMNS
         ALTER TABLE scoring_batches ADD COLUMN embedding_backend TEXT NOT NULL DEFAULT '';
         ALTER TABLE scoring_batches ADD COLUMN embedding_model TEXT NOT NULL DEFAULT '';
         """,
@@ -2040,6 +2052,27 @@ class _ActiveWorkerJob:
     cancel: object
     loop_thread_id: int
     done: threading.Event
+
+
+@dataclass(eq=False)
+class _ActiveWriteStage:
+    cancelled: threading.Event
+    done: threading.Event
+
+
+_CURRENT_WRITE_STAGE: ContextVar[_ActiveWriteStage | None] = ContextVar(
+    "afterword_current_write_stage",
+    default=None,
+)
+
+
+def current_write_stage() -> _ActiveWriteStage | None:
+    return _CURRENT_WRITE_STAGE.get()
+
+
+def _is_current_write_stage_cancelled() -> bool:
+    stage = _CURRENT_WRITE_STAGE.get()
+    return bool(stage is not None and stage.cancelled.is_set())
 
 
 TOMBSTONE_SUFFIX = ".bookward-deleted"
@@ -2158,7 +2191,28 @@ class _ProfileDatabaseLock:
         self._restoring_count = 0
         self._quiesce_deadlines: dict[int, list[float]] = {}
         self._active_jobs: set[_ActiveWorkerJob] = set()
+        self._active_write_stages: set[_ActiveWriteStage] = set()
         self._active_schedulers: set[tuple[object, int]] = set()
+
+    def notify_waiters(self) -> None:
+        with self._condition:
+            self._condition.notify_all()
+
+    def register_write_stage(self, stage: _ActiveWriteStage) -> None:
+        with self._condition:
+            if self._deleted or self._closing_for_delete:
+                stage.cancelled.set()
+                stage.done.set()
+                raise ProfileDeletedError("Profile has been deleted")
+            if self._restoring_count > 0:
+                stage.cancelled.set()
+            self._active_write_stages.add(stage)
+
+    def unregister_write_stage(self, stage: _ActiveWriteStage) -> None:
+        with self._condition:
+            self._active_write_stages.discard(stage)
+            self._condition.notify_all()
+        stage.done.set()
 
     def _mark_deleted(self) -> None:
         with self._condition:
@@ -2261,6 +2315,11 @@ class _ProfileDatabaseLock:
             self._restoring_count += 1
             self._quiesce_deadlines.setdefault(current_thread, []).append(deadline)
             jobs_to_cancel = list(self._active_jobs)
+            stages_to_cancel = list(self._active_write_stages)
+            for stage in stages_to_cancel:
+                stage.cancelled.set()
+            if stages_to_cancel:
+                self._condition.notify_all()
         try:
             for job_handle in jobs_to_cancel:
                 job_handle.cancel()
@@ -2269,6 +2328,9 @@ class _ProfileDatabaseLock:
                     continue
                 remaining = max(0.0, deadline - time.monotonic())
                 job_handle.done.wait(timeout=remaining)
+            for stage in stages_to_cancel:
+                remaining = max(0.0, deadline - time.monotonic())
+                stage.done.wait(timeout=remaining)
             with self._condition:
                 while any(
                     thread_id != current_thread
@@ -2297,6 +2359,8 @@ class _ProfileDatabaseLock:
             owns_connection = self._connections_by_thread.get(owner, 0) > 0
             if self._closing_for_delete and self._writer != owner and not owns_connection:
                 raise ProfileDeletedError("Profile has been deleted")
+            if _is_current_write_stage_cancelled() and not owns_connection and self._writer != owner:
+                raise JobClaimError("Worker write stage was cancelled before acquiring connection")
             while (
                 not self._deleted
                 and (
@@ -2308,11 +2372,15 @@ class _ProfileDatabaseLock:
                     )
                 )
             ):
+                if _is_current_write_stage_cancelled() and not owns_connection and self._writer != owner:
+                    raise JobClaimError("Worker write stage was cancelled while waiting for connection")
                 self._condition.wait()
             if self._deleted or (
                 self._closing_for_delete and self._writer != owner and not owns_connection
             ):
                 raise ProfileDeletedError("Profile has been deleted")
+            if _is_current_write_stage_cancelled() and not owns_connection and self._writer != owner:
+                raise JobClaimError("Worker write stage was cancelled before acquiring connection")
             self._connections += 1
             self._connections_by_thread[owner] = (
                 self._connections_by_thread.get(owner, 0) + 1
@@ -2440,6 +2508,8 @@ class _ProfileDatabaseLock:
         owner = threading.get_ident()
         with self._condition:
             jobs_to_cancel = list(self._active_jobs)
+            for stage in self._active_write_stages:
+                stage.cancelled.set()
             if self._writer == owner:
                 self._write_depth += 1
                 self._closing_for_delete = True
@@ -3339,6 +3409,23 @@ def purge_demo_reads(con: sqlite3.Connection) -> int:
     return deleted or len(orphan_demo_events)
 
 
+def _apply_scoring_batch_lineage_columns_migration(con: sqlite3.Connection) -> None:
+    """Idempotently add scoring-batch embedding lineage columns."""
+
+    existing_cols = {
+        str(col[1])
+        for col in con.execute("PRAGMA table_info(scoring_batches)").fetchall()
+    }
+    if "embedding_backend" not in existing_cols:
+        con.execute(
+            "ALTER TABLE scoring_batches ADD COLUMN embedding_backend TEXT NOT NULL DEFAULT ''"
+        )
+    if "embedding_model" not in existing_cols:
+        con.execute(
+            "ALTER TABLE scoring_batches ADD COLUMN embedding_model TEXT NOT NULL DEFAULT ''"
+        )
+
+
 def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
     """Execute complete SQL statements on the caller's active transaction."""
 
@@ -3347,6 +3434,9 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
         return
     if "-- DYNAMIC_REPAIR_ZERO_READ_RATINGS" in script:
         _repair_zero_read_ratings_migration(con)
+        return
+    if "-- DYNAMIC_SCORING_BATCH_LINEAGE_COLUMNS" in script:
+        _apply_scoring_batch_lineage_columns_migration(con)
         return
     start = 0
     for index, character in enumerate(script):
@@ -3362,10 +3452,28 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
 
 def _validate_migrations() -> None:
     versions = [version for version, _ in MIGRATIONS]
-    expected = list(range(1, len(MIGRATIONS) + 1))
-    if versions != expected:
+    if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in versions):
         raise RuntimeError(
-            f"MIGRATIONS must have unique sequential versions 1..{len(MIGRATIONS)}, got {versions}"
+            f"MIGRATIONS must have unique sequential versions, got {versions}"
+        )
+    legacy_versions = [v for v in versions if v <= LEGACY_SEQUENTIAL_MIGRATION_MAX]
+    expected_legacy = list(
+        range(1, min(len(versions), LEGACY_SEQUENTIAL_MIGRATION_MAX) + 1)
+    )
+    post_legacy = [v for v in versions if v > LEGACY_SEQUENTIAL_MIGRATION_MAX]
+    strictly_increasing_post_legacy = all(
+        left < right for left, right in zip(post_legacy, post_legacy[1:])
+    )
+    if (
+        len(versions) != len(legacy_versions) + len(post_legacy)
+        or legacy_versions != expected_legacy
+        or (post_legacy and len(legacy_versions) != LEGACY_SEQUENTIAL_MIGRATION_MAX)
+        or not strictly_increasing_post_legacy
+        or versions != sorted(versions)
+    ):
+        raise RuntimeError(
+            f"MIGRATIONS must have unique sequential versions 1..{LEGACY_SEQUENTIAL_MIGRATION_MAX} "
+            f"followed by strictly increasing unique versions, got {versions}"
         )
 
 

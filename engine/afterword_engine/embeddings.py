@@ -14,6 +14,7 @@ import httpx
 import numpy as np
 from sklearn.feature_extraction.text import HashingVectorizer
 from .config import settings
+from .database import SupersededEmbeddingTargetError
 from .http_bounds import stream_json_async
 from .security import (
     redact_url,
@@ -247,10 +248,18 @@ EMBEDDING_DEFAULT_MODELS = {
 
 
 def resolve_embedding_target(backend=None, model=None) -> tuple[str, str]:
-    resolved_backend = str(backend or settings.embedding_backend).strip() or "local"
-    raw_model = str(model or "").strip()
+    resolved_backend = (
+        str(settings.embedding_backend if backend is None else backend).strip()
+        or str(settings.embedding_backend).strip()
+        or "local"
+    )
+    raw_model = str(settings.embedding_model if model is None else model).strip()
     if resolved_backend == "local":
-        return "local", "hashing-768"
+        return (
+            ("local", "hashing-768")
+            if not raw_model or raw_model in EMBEDDING_DEFAULT_MODELS.values()
+            else ("local", raw_model)
+        )
     resolved_model = (
         EMBEDDING_DEFAULT_MODELS.get(resolved_backend, "")
         if not raw_model or raw_model == "hashing-768"
@@ -270,8 +279,7 @@ class EmbeddingTargetFence:
     generation: int = 0
 
 
-class EmbeddingTargetSupersededError(RuntimeError):
-    """Raised when the active embedding configuration changed before commit."""
+EmbeddingTargetSupersededError = SupersededEmbeddingTargetError
 
 
 _ACTIVE_EMBEDDING_TARGET_FENCE: ContextVar[EmbeddingTargetFence | None] = ContextVar(
@@ -298,15 +306,23 @@ def normalize_embedding_url(url=None) -> str:
 
 
 def resolve_embedding_target_spec(
-    cfg: Mapping[str, Any] | None = None,
+    backend: Any = None,
+    model: Any = None,
+    url: Any = None,
 ) -> tuple[str, str, str]:
-    source = cfg or {}
-    resolved_backend, resolved_model = resolve_embedding_target(
-        source.get("embedding_backend", settings.embedding_backend),
-        source.get("embedding_model", settings.embedding_model),
-    )
+    if isinstance(backend, Mapping) and model is None and url is None:
+        source = backend
+        resolved_backend, resolved_model = resolve_embedding_target(
+            source.get("embedding_backend", settings.embedding_backend),
+            source.get("embedding_model", settings.embedding_model),
+        )
+        normalized_url = normalize_embedding_url(
+            source.get("embedding_url", settings.embedding_url)
+        )
+        return resolved_backend, resolved_model, normalized_url
+    resolved_backend, resolved_model = resolve_embedding_target(backend, model)
     normalized_url = normalize_embedding_url(
-        source.get("embedding_url", settings.embedding_url)
+        settings.embedding_url if url is None else url
     )
     return resolved_backend, resolved_model, normalized_url
 

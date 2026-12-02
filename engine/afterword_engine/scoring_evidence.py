@@ -16,18 +16,28 @@ from typing import Any
 
 import numpy as np
 
+from .database import (
+    JobClaimError,
+    RestoreEpochError,
+    SupersededEmbeddingTargetError,
+)
 from .decision_evidence import (
     MAX_STORED_EVIDENCE_BYTES,
     _canonical_json,
     _identity_hash,
     _json_value,
-    _legacy_batch_policy_target,
     _runtime_source_lineage,
     _safe_identifier,
     rotate_recommendation_evidence_if_needed,
 )
 from .embeddings import content_hash
 from .scoring import document
+from .scoring_batch_lineage import (
+    batch_embedding_lineage_columns,
+    resolve_stored_batch_embedding_lineage,
+    safe_lineage_identifier,
+)
+from .tenancy import ProfileDeletedError
 
 
 LOGGER = logging.getLogger(__name__)
@@ -147,26 +157,16 @@ def _incomplete(
         "candidate_count": max(0, int(candidate_count)),
         "vector_count": max(0, int(vector_count)),
         "embedding_backend": (
-            _safe_identifier(embedding_backend, fallback="") if embedding_backend else ""
+            safe_lineage_identifier(embedding_backend, fallback="") if embedding_backend else ""
         ),
         "embedding_model": (
-            _safe_identifier(embedding_model, fallback="") if embedding_model else ""
+            safe_lineage_identifier(embedding_model, fallback="") if embedding_model else ""
         ),
     }
 
 
 def _batch_embedding_columns(evidence: Mapping[str, Any]) -> tuple[str, str]:
-    policy = evidence.get("policy")
-    raw_backend = evidence.get("embedding_backend") or (
-        policy.get("embedding_backend") if isinstance(policy, Mapping) else ""
-    )
-    raw_model = evidence.get("embedding_model") or (
-        policy.get("embedding_model") if isinstance(policy, Mapping) else ""
-    )
-    return (
-        _safe_identifier(raw_backend, fallback="") if raw_backend else "",
-        _safe_identifier(raw_model, fallback="") if raw_model else "",
-    )
+    return batch_embedding_lineage_columns(evidence)
 
 
 def build_scoring_batch_evidence(
@@ -432,6 +432,13 @@ def build_scoring_batch_evidence(
         ]
         evidence["_vector_bytes"] = vector_bytes_total
         return evidence
+    except (
+        RestoreEpochError,
+        ProfileDeletedError,
+        JobClaimError,
+        SupersededEmbeddingTargetError,
+    ):
+        raise
     except _LimitError as exc:
         return _incomplete(
             exc.reason,
@@ -637,6 +644,13 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
             > MAX_STORED_EVIDENCE_BYTES
         ):
             raise _LimitError("storage_quota_exceeded")
+    except (
+        RestoreEpochError,
+        ProfileDeletedError,
+        JobClaimError,
+        SupersededEmbeddingTargetError,
+    ):
+        raise
     except _LimitError as exc:
         return _insert_incomplete(connection, batch_id=batch_id, evidence=evidence, reason=exc.reason)
     except Exception:
@@ -710,8 +724,8 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
     ).fetchone()
     if row is None:
         return None
-    stored_backend = _safe_identifier(row["embedding_backend"], fallback="") if row["embedding_backend"] else ""
-    stored_model = _safe_identifier(row["embedding_model"], fallback="") if row["embedding_model"] else ""
+    stored_backend = safe_lineage_identifier(row["embedding_backend"], fallback="") if row["embedding_backend"] else ""
+    stored_model = safe_lineage_identifier(row["embedding_model"], fallback="") if row["embedding_model"] else ""
     result = {
         "schema_version": int(row["schema_version"]),
         "capture_status": str(row["capture_status"]),
@@ -757,14 +771,9 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
         ):
             raise ValueError("Scoring batch Goodreads shelf match manifest is invalid")
     if not result["embedding_backend"] or not result["embedding_model"]:
-        legacy_backend, legacy_model = _legacy_batch_policy_target(
-            row["payload_encoding"],
-            row["payload"],
-            row["payload_bytes"],
-            row["payload_sha256"],
-        )
-        result["embedding_backend"] = result["embedding_backend"] or legacy_backend
-        result["embedding_model"] = result["embedding_model"] or legacy_model
+        resolved_backend, resolved_model = resolve_stored_batch_embedding_lineage(row)
+        result["embedding_backend"] = result["embedding_backend"] or resolved_backend
+        result["embedding_model"] = result["embedding_model"] or resolved_model
     vectors = []
     for descriptor in payload.get("vectors", []):
         if not isinstance(descriptor, dict):

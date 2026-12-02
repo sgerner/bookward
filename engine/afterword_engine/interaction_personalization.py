@@ -199,8 +199,8 @@ def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarra
             )
         }
     backend, model = resolve_embedding_target(
-        configured.get("embedding_backend") or settings.embedding_backend,
-        configured.get("embedding_model") or settings.embedding_model,
+        configured.get("embedding_backend", settings.embedding_backend),
+        configured.get("embedding_model", settings.embedding_model),
     )
     hashes = {item_id: content_hash(document(item)) for item_id, item in item_by_id.items()}
     embedding_rows: dict[int, tuple[str, int]] = {}
