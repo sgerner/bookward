@@ -7,6 +7,7 @@ import html
 import json
 import re
 import unicodedata
+from functools import lru_cache
 
 
 _CLASSIFICATION_PREFIX = re.compile(r"^\s*\d{2,3}\.\d{1,3}\s+")
@@ -95,11 +96,22 @@ def extract_series_subjects(value: object, limit: int = 4) -> list[str]:
     return found
 
 
-def _subject_key(value: str) -> str:
+def _subject_key_uncached(value: str) -> str:
     normalized = unicodedata.normalize("NFKD", value).casefold()
     return " ".join(
         "".join(char if char.isalnum() else " " for char in normalized).split()
     )
+
+
+@lru_cache(maxsize=4096)
+def _cached_subject_key(value: str) -> str:
+    return _subject_key_uncached(value)
+
+
+def _subject_key(value: str) -> str:
+    if type(value) is str and len(value) <= 512:
+        return _cached_subject_key(value)
+    return _subject_key_uncached(value)
 
 
 _RAW_NOISE_SUBJECTS = (
@@ -249,7 +261,7 @@ def _split_subject_segments(subject: str) -> list[str]:
     return segments
 
 
-def normalize_subjects(value: object, limit: int = 8) -> list[str]:
+def _normalize_subjects_uncached(value: object, limit: int = 8) -> list[str]:
     """Return concise topical labels, dropping catalog codes and list metadata."""
 
     if limit <= 0:
@@ -290,6 +302,29 @@ def normalize_subjects(value: object, limit: int = 8) -> list[str]:
             if len(subjects) >= max(0, limit):
                 return subjects
     return subjects
+
+
+@lru_cache(maxsize=512)
+def _cached_normalize_subjects(
+    value: str | tuple[str, ...], limit: int
+) -> tuple[str, ...]:
+    return tuple(_normalize_subjects_uncached(value, limit))
+
+
+def normalize_subjects(value: object, limit: int = 8) -> list[str]:
+    """Return concise topical labels, dropping catalog codes and list metadata."""
+
+    if type(limit) is int and 0 < limit <= 64:
+        if type(value) is str and len(value) <= 4096:
+            return list(_cached_normalize_subjects(value, limit))
+        if (
+            type(value) in (list, tuple)
+            and len(value) <= 128
+            and all(type(subject) is str for subject in value)
+            and sum(len(subject) for subject in value) <= 4096
+        ):
+            return list(_cached_normalize_subjects(tuple(value), limit))
+    return _normalize_subjects_uncached(value, limit)
 
 
 def _sentence_case_if_lower(value: str) -> str:
