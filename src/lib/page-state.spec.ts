@@ -21,7 +21,6 @@ import {
   reconcileBookMutation,
   reconcilePagedBooks,
   runPagedRecommendationsRequest,
-  runReadingHistoryScoreBatches,
   runReadingHistoryScoreIdBatches,
   shouldReloadForSourceToggle,
   sortReadingHistory,
@@ -584,135 +583,6 @@ describe("batched reading-history score buffering and sorting", () => {
     ).toEqual([1, 3, 2]);
   });
 
-  it("preserves readingHistoryScoreOffset and buffered scores on partial batch failure, then retries from the failed offset", async () => {
-    const requestedRanges: Array<[number, number]> = [];
-    let failSecondBatchOnce = true;
-
-    const makePatch = (id: number): ReadingHistoryScorePatch => ({
-      id,
-      algorithm_score: 50 + (id % 40),
-      algorithm_explanation: [`Score for ${id}`],
-      metadata_confidence: 1,
-    });
-
-    let readingHistoryScoreOffset = 0;
-    let bufferedReadingHistoryScores = new Map<
-      number,
-      ReadingHistoryScorePatch
-    >();
-
-    const firstAttempt = await runReadingHistoryScoreBatches({
-      total: 430,
-      startOffset: readingHistoryScoreOffset,
-      initialBuffer: bufferedReadingHistoryScores,
-      fetchBatch: async (offset, limit) => {
-        requestedRanges.push([offset, limit]);
-        if (offset === 200 && failSecondBatchOnce) {
-          failSecondBatchOnce = false;
-          return {
-            ok: false,
-            status: 502,
-            message: "Second batch timed out.",
-          };
-        }
-        const count = Math.min(limit, 430 - offset);
-        return {
-          ok: true,
-          status: 200,
-          scores: Array.from({ length: count }, (_, idx) =>
-            makePatch(offset + idx + 1),
-          ),
-        };
-      },
-      onBatch: ({ nextOffset, buffered }) => {
-        readingHistoryScoreOffset = nextOffset;
-        bufferedReadingHistoryScores = buffered;
-      },
-    });
-
-    expect(firstAttempt.status).toBe("error");
-    if (firstAttempt.status !== "error") throw new Error("Expected error");
-    expect(firstAttempt.message).toBe("Second batch timed out.");
-    expect(readingHistoryScoreOffset).toBe(200);
-    expect(bufferedReadingHistoryScores.size).toBe(200);
-    expect(requestedRanges).toEqual([
-      [0, 200],
-      [200, 200],
-    ]);
-
-    // Retrying resumes from readingHistoryScoreOffset (200) without re-fetching offset 0.
-    const retryAttempt = await runReadingHistoryScoreBatches({
-      total: 430,
-      startOffset: readingHistoryScoreOffset,
-      initialBuffer: bufferedReadingHistoryScores,
-      fetchBatch: async (offset, limit) => {
-        requestedRanges.push([offset, limit]);
-        const count = Math.min(limit, 430 - offset);
-        return {
-          ok: true,
-          status: 200,
-          scores: Array.from({ length: count }, (_, idx) =>
-            makePatch(offset + idx + 1),
-          ),
-        };
-      },
-      onBatch: ({ nextOffset, buffered }) => {
-        readingHistoryScoreOffset = nextOffset;
-        bufferedReadingHistoryScores = buffered;
-      },
-    });
-
-    expect(retryAttempt.status).toBe("ready");
-    if (retryAttempt.status !== "ready") throw new Error("Expected ready");
-    expect(readingHistoryScoreOffset).toBe(600);
-    expect(retryAttempt.buffered.size).toBe(430);
-    expect(requestedRanges).toEqual([
-      [0, 200],
-      [200, 200],
-      [200, 200],
-      [400, 200],
-    ]);
-  });
-
-  it("steps down from 200-row batches to 20-row batches if the server enforces the legacy 20-row limit", async () => {
-    const requestedRanges: Array<[number, number]> = [];
-    const outcome = await runReadingHistoryScoreBatches({
-      total: 35,
-      startOffset: 0,
-      initialBuffer: new Map(),
-      fetchBatch: async (offset, limit) => {
-        requestedRanges.push([offset, limit]);
-        if (limit > 20) {
-          return {
-            ok: false,
-            status: 400,
-            message: "Invalid reading history score range.",
-          };
-        }
-        const count = Math.min(limit, 35 - offset);
-        return {
-          ok: true,
-          status: 200,
-          scores: Array.from({ length: count }, (_, idx) => ({
-            id: offset + idx + 1,
-            algorithm_score: 75,
-            algorithm_explanation: [],
-            metadata_confidence: 1,
-          })),
-        };
-      },
-    });
-
-    expect(outcome.status).toBe("ready");
-    if (outcome.status !== "ready") throw new Error("Expected ready");
-    expect(outcome.buffered.size).toBe(35);
-    expect(requestedRanges).toEqual([
-      [0, 200],
-      [0, 20],
-      [20, 20],
-    ]);
-  });
-
   it("keeps dated reads ahead of undated past reads under recent, oldest, and pending score sorts", () => {
     const items = [
       {
@@ -778,45 +648,41 @@ describe("batched reading-history score buffering and sorting", () => {
       metadata_confidence: null as number | null,
     }));
 
-    let scoreOffset = 0;
+    const allIds = readingHistory.map((item) => item.id);
     let activeCycleScores = new Map<number, ReadingHistoryScorePatch>();
     let failSecondBatch = true;
 
-    const firstRun = await runReadingHistoryScoreBatches({
-      total: readingHistory.length,
-      startOffset: scoreOffset,
+    const firstRun = await runReadingHistoryScoreIdBatches({
+      ids: allIds,
       initialBuffer: activeCycleScores,
-      fetchBatch: async (offset, limit) => {
-        if (offset === 200 && failSecondBatch) {
+      fetchBatch: async (ids) => {
+        if (ids[0] === 201 && failSecondBatch) {
           failSecondBatch = false;
           return { ok: false, status: 502, message: "Upstream score timeout." };
         }
-        const count = Math.min(limit, readingHistory.length - offset);
         return {
           ok: true,
           status: 200,
-          scores: Array.from({ length: count }, (_, idx) => {
-            const id = offset + idx + 1;
-            return {
-              id,
-              algorithm_score: id === 5 ? 99.4 : id === 2 ? 88.1 : 60 + (id % 20),
-              algorithm_explanation: [`Reason ${id}`],
-              metadata_confidence: 1,
-            };
-          }),
+          scores: ids.map((id) => ({
+            id,
+            algorithm_score: id === 5 ? 99.4 : id === 2 ? 88.1 : 60 + (id % 20),
+            algorithm_explanation: [`Reason ${id}`],
+            metadata_confidence: 1,
+          })),
         };
       },
-      onBatch: ({ nextOffset, batch, buffered }) => {
-        const batchMap = new Map(batch.map((patch) => [patch.id, patch]));
+      onBatch: ({ scores, buffered }) => {
+        const batchMap = new Map(scores.map((patch) => [patch.id, patch]));
         readingHistory = applyReadingHistoryScores(readingHistory, batchMap);
         activeCycleScores = buffered;
-        scoreOffset = nextOffset;
       },
     });
 
     // Even though batch 2 failed, batch 1 (200 books) is already applied to readingHistory!
     expect(firstRun.status).toBe("error");
-    expect(scoreOffset).toBe(200);
+    if (firstRun.status !== "error") throw new Error("Expected error");
+    expect(firstRun.remainingIds).toHaveLength(60);
+    expect(firstRun.remainingIds[0]).toBe(201);
     expect(
       countActiveCycleReadingHistoryScores(readingHistory, activeCycleScores),
     ).toBe(200);
@@ -840,32 +706,24 @@ describe("batched reading-history score buffering and sorting", () => {
     ).map((item) => item.id);
     expect(tailIds).toEqual(expectedChronologicalTail);
 
-    // Retry scoring resumes from offset 200 and finishes remaining 60 books
-    const retryRun = await runReadingHistoryScoreBatches({
-      total: readingHistory.length,
-      startOffset: scoreOffset,
+    // Retry scoring resumes from remainingIds (201..260) and finishes remaining 60 books
+    const retryRun = await runReadingHistoryScoreIdBatches({
+      ids: firstRun.remainingIds,
       initialBuffer: activeCycleScores,
-      fetchBatch: async (offset, limit) => {
-        const count = Math.min(limit, readingHistory.length - offset);
-        return {
-          ok: true,
-          status: 200,
-          scores: Array.from({ length: count }, (_, idx) => {
-            const id = offset + idx + 1;
-            return {
-              id,
-              algorithm_score: id === 250 ? 99.9 : 55,
-              algorithm_explanation: [`Reason ${id}`],
-              metadata_confidence: 1,
-            };
-          }),
-        };
-      },
-      onBatch: ({ nextOffset, batch, buffered }) => {
-        const batchMap = new Map(batch.map((patch) => [patch.id, patch]));
+      fetchBatch: async (ids) => ({
+        ok: true,
+        status: 200,
+        scores: ids.map((id) => ({
+          id,
+          algorithm_score: id === 250 ? 99.9 : 55,
+          algorithm_explanation: [`Reason ${id}`],
+          metadata_confidence: 1,
+        })),
+      }),
+      onBatch: ({ scores, buffered }) => {
+        const batchMap = new Map(scores.map((patch) => [patch.id, patch]));
         readingHistory = applyReadingHistoryScores(readingHistory, batchMap);
         activeCycleScores = buffered;
-        scoreOffset = nextOffset;
       },
     });
     expect(retryRun.status).toBe("ready");
@@ -877,11 +735,9 @@ describe("batched reading-history score buffering and sorting", () => {
     ).toBe(250);
 
     // Post-edit refresh resets activeCycleScores; if batch 1 fails, active-cycle count is 0 (not stale 260!)
-    scoreOffset = 0;
     activeCycleScores = new Map();
-    const failedPostEditRefresh = await runReadingHistoryScoreBatches({
-      total: readingHistory.length,
-      startOffset: scoreOffset,
+    const failedPostEditRefresh = await runReadingHistoryScoreIdBatches({
+      ids: allIds,
       initialBuffer: activeCycleScores,
       fetchBatch: async () => ({
         ok: false,
