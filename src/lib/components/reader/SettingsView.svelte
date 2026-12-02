@@ -1023,7 +1023,7 @@
         <h2
           class="text-reflow text-lg font-semibold text-surface-950-50"
         >
-          CSV library export
+          CSV or TSV library export
         </h2>
       </div>
       <span class="badge shrink-0 preset-tonal-surface"
@@ -1031,15 +1031,15 @@
       >
     </div>
     <p class="mt-1 text-sm leading-6 text-surface-700-300">
-      Import completed books, ratings, and read dates from a Goodreads or The StoryGraph CSV export. Bookward detects the format automatically.
+      Import completed books, ratings, read dates, and unread shelves from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing exports. Bookward detects the format automatically.
     </p>
     <label
       class="mt-5 block min-w-0 text-sm font-medium text-surface-800-200"
-      >Goodreads or StoryGraph CSV<input
+      >CSV or TSV export<input
         class="input mt-2"
         name="file"
         type="file"
-        accept=".csv,text/csv"
+        accept=".csv,.tsv,text/csv,text/tab-separated-values"
         required
       /></label
     ><button
@@ -1050,7 +1050,7 @@
       >{#if isPending("csv-import")}<RefreshCw
           size={16}
           class="animate-spin"
-        />{:else}<Upload size={16} />{/if} Import CSV</button
+        />{:else}<Upload size={16} />{/if} Import CSV or TSV</button
     >
   </form>
   <form
