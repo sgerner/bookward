@@ -256,6 +256,253 @@ def test_scoring_job_archives_and_replays_actual_scored_inputs(database):
         assert stale["candidates"][0]["input_freshness"] == "stale_batch_input"
 
 
+def test_score_all_reuses_cached_vector_hashes_and_embedding_rows_with_lazy_fallback(
+    database, monkeypatch
+):
+    from afterword_engine import scoring as scoring_module
+    from afterword_engine import scoring_evidence as scoring_evidence_module
+    from afterword_engine.scoring import cached_vectors
+
+    rated_id, _unrated_id, _excluded_id, eligible_id = _create_production_shape(database)
+    with transaction() as con:
+        fresh_read_id = con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) "
+            "VALUES('Fresh Rated Read','F. Reader',4,'2025-01-15','fixture')"
+        ).lastrowid
+        fresh_candidate_id = _candidate(con, "Fresh Generated Candidate", "G. Writer")
+
+    class _GeneratingEmbedder:
+        name = "local"
+        model = "test-model"
+
+        async def embed(self, texts):
+            return [[0.55, 0.45, 0.35] for _ in texts]
+
+    scoring_hash_calls: list[str] = []
+    evidence_hash_calls: list[str] = []
+    cache_row_queries: list[list[tuple[str, int]]] = []
+    canonical_calls: list[int] = []
+    real_content_hash = content_hash
+    real_vector_cache_rows = scoring_evidence_module._vector_cache_rows
+    real_canonical_json = scoring_evidence_module._canonical_json
+
+    def _count_scoring_hash(text: str) -> str:
+        scoring_hash_calls.append(text)
+        return real_content_hash(text)
+
+    def _count_evidence_hash(text: str) -> str:
+        evidence_hash_calls.append(text)
+        return real_content_hash(text)
+
+    def _count_vector_cache_rows(con, *, backend: str, model: str, entities):
+        cache_row_queries.append(list(entities))
+        return real_vector_cache_rows(
+            con, backend=backend, model=model, entities=entities
+        )
+
+    def _count_canonical_json(value) -> bytes:
+        encoded = real_canonical_json(value)
+        canonical_calls.append(len(encoded))
+        return encoded
+
+    monkeypatch.setattr(scoring_module, "content_hash", _count_scoring_hash)
+    monkeypatch.setattr(scoring_evidence_module, "content_hash", _count_evidence_hash)
+    monkeypatch.setattr(
+        scoring_evidence_module, "_vector_cache_rows", _count_vector_cache_rows
+    )
+    monkeypatch.setattr(
+        scoring_evidence_module, "_canonical_json", _count_canonical_json
+    )
+
+    assert asyncio.run(score_all(embedder=_GeneratingEmbedder())) == 2
+    # 2 rated reads + 2 eligible candidates hashed once in cached_vectors; zero in scoring_evidence.
+    assert len(scoring_hash_calls) == 4
+    assert evidence_hash_calls == []
+    assert cache_row_queries == []
+    # Exactly 1 _canonical_json call across build_scoring_batch_evidence + persist_scoring_batch.
+    assert len(canonical_calls) == 1
+
+    with connect() as con:
+        batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=?", (eligible_id,)
+        ).fetchone()[0]
+        raw_stored_json = zlib.decompress(
+            con.execute(
+                "SELECT payload FROM scoring_batches WHERE id=?", (batch_id,)
+            ).fetchone()[0]
+        )
+        evidence_hash_calls.clear()
+        archived = load_scoring_batch(con, batch_id)
+        # load_scoring_batch only hashes candidate inputs (2 candidates).
+        assert len(evidence_hash_calls) == 2
+
+        vectors_by_key = {
+            (item["entity_type"], int(item["entity_id"])): item
+            for item in archived["decision"]["vectors"]
+        }
+        assert len(vectors_by_key) == 4
+        for key in (
+            ("read", int(rated_id)),
+            ("read", int(fresh_read_id)),
+            ("candidate", int(eligible_id)),
+            ("candidate", int(fresh_candidate_id)),
+        ):
+            assert vectors_by_key[key]["source_hash_status"] == "cache_match"
+            assert vectors_by_key[key]["dimension_status"] == "cache_match"
+        assert verify_scoring_batch_replay(archived)["matches_archived"] is True
+        assert verify_scoring_batch_replay(archived)["max_score_drift"] == 0.0
+
+        # Direct build_scoring_batch_evidence fallback without precomputed metadata
+        # computes content_hash once per entity, queries _vector_cache_rows once, and
+        # produces byte-identical canonical JSON.
+        evidence_hash_calls.clear()
+        cache_row_queries.clear()
+        canonical_calls.clear()
+        dec = archived["decision"]
+        read_vecs = [
+            np.frombuffer(
+                vectors_by_key[("read", int(item["id"]))]["vector_bytes"], dtype="<f4"
+            )
+            for item in dec["rated_read_inputs"]
+        ]
+        cand_vecs = {
+            int(item["id"]): np.frombuffer(
+                vectors_by_key[("candidate", int(item["id"]))]["vector_bytes"],
+                dtype="<f4",
+            )
+            for item in dec["candidate_inputs"]
+        }
+        fallback = build_scoring_batch_evidence(
+            con,
+            captured_at=archived["captured_at"],
+            read_history=dec["read_history"],
+            rated_reads=dec["rated_read_inputs"],
+            candidates=dec["candidate_inputs"],
+            ranked=[
+                {**item, "id": item["candidate_id"]}
+                for item in dec["candidate_outputs"]
+            ],
+            read_vectors=read_vecs,
+            candidate_vectors=cand_vecs,
+            backend=dec["policy"]["embedding_backend"],
+            model=dec["policy"]["embedding_model"],
+            scoring_batch_size=dec["policy"]["scoring_batch_size"],
+            to_read_candidate_ids=dec["input_selection"]["to_read_candidate_ids"],
+        )
+        assert fallback["capture_status"] == "complete"
+        assert len(evidence_hash_calls) == 4
+        assert len(cache_row_queries) == 1
+        assert len(canonical_calls) == 1
+        assert fallback["_raw_json"] == raw_stored_json
+
+        # Partial metadata fallback only hashes and queries missing entities.
+        evidence_hash_calls.clear()
+        cache_row_queries.clear()
+        partial = build_scoring_batch_evidence(
+            con,
+            captured_at=archived["captured_at"],
+            read_history=dec["read_history"],
+            rated_reads=dec["rated_read_inputs"],
+            candidates=dec["candidate_inputs"],
+            ranked=[
+                {**item, "id": item["candidate_id"]}
+                for item in dec["candidate_outputs"]
+            ],
+            read_vectors=read_vecs,
+            candidate_vectors=cand_vecs,
+            backend=dec["policy"]["embedding_backend"],
+            model=dec["policy"]["embedding_model"],
+            scoring_batch_size=dec["policy"]["scoring_batch_size"],
+            to_read_candidate_ids=dec["input_selection"]["to_read_candidate_ids"],
+            read_document_hashes={
+                int(rated_id): vectors_by_key[("read", int(rated_id))][
+                    "source_content_hash"
+                ]
+            },
+            read_embedding_rows={
+                int(rated_id): (
+                    vectors_by_key[("read", int(rated_id))][
+                        "stored_cache_content_hash"
+                    ],
+                    3,
+                )
+            },
+        )
+        assert partial["_raw_json"] == raw_stored_json
+        assert len(evidence_hash_calls) == 3
+        assert cache_row_queries == [
+            [
+                ("read", int(fresh_read_id)),
+                ("candidate", int(eligible_id)),
+                ("candidate", int(fresh_candidate_id)),
+            ]
+        ]
+
+    # Verify cached_vectors persist=False preserves actual SQLite cache metadata
+    # instead of recording false cache matches for unpersisted vectors.
+    with transaction() as con:
+        missing_read_id = con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) "
+            "VALUES('Unpersisted Read','N. Cache',5,'2025-02-01','fixture')"
+        ).lastrowid
+        stale_cand_id = _candidate(con, "Stale Cache Candidate", "S. Cache")
+        con.execute(
+            "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
+            "VALUES('candidate',?,'local','test-model',?,2,'stale-hash')",
+            (stale_cand_id, vector_blob([0.2, 0.8])),
+        )
+        missing_read = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (missing_read_id,)).fetchone()
+        )
+        stale_cand = _served_candidate(con, stale_cand_id)
+
+    unpersisted_reads = asyncio.run(
+        cached_vectors(
+            _GeneratingEmbedder(), "read", [missing_read], force=True, persist=False
+        )
+    )
+    unpersisted_cands = asyncio.run(
+        cached_vectors(
+            _GeneratingEmbedder(), "candidate", [stale_cand], force=True, persist=False
+        )
+    )
+    assert isinstance(unpersisted_reads, list)
+    assert int(missing_read_id) in unpersisted_reads.queried_ids
+    assert int(missing_read_id) not in unpersisted_reads.embedding_rows
+    assert unpersisted_cands.embedding_rows[int(stale_cand_id)] == ("stale-hash", 2)
+
+    ranked_preview = rank_candidates(
+        [missing_read], unpersisted_reads, [stale_cand], unpersisted_cands
+    )
+    cache_row_queries.clear()
+    with connect() as con:
+        preview_ev = build_scoring_batch_evidence(
+            con,
+            captured_at="2026-10-03T00:00:00+00:00",
+            read_history=[missing_read],
+            rated_reads=[missing_read],
+            candidates=[stale_cand],
+            ranked=ranked_preview,
+            read_vectors=unpersisted_reads,
+            candidate_vectors={int(stale_cand_id): unpersisted_cands[0]},
+            backend="local",
+            model="test-model",
+            scoring_batch_size=SCORING_BATCH_SIZE,
+            candidate_document_hashes=unpersisted_cands.document_hashes,
+            candidate_embedding_rows=unpersisted_cands.embedding_rows,
+            queried_candidate_ids=unpersisted_cands.queried_ids,
+        )
+    assert cache_row_queries == []
+    preview_vecs = {
+        (item["entity_type"], int(item["entity_id"])): item
+        for item in preview_ev["vectors"]
+    }
+    assert preview_vecs[("read", int(missing_read_id))]["source_hash_status"] == "cache_row_missing"
+    assert preview_vecs[("read", int(missing_read_id))]["dimension_status"] == "cache_row_missing"
+    assert preview_vecs[("candidate", int(stale_cand_id))]["source_hash_status"] == "cache_mismatch"
+    assert preview_vecs[("candidate", int(stale_cand_id))]["dimension_status"] == "cache_mismatch"
+
+
 def test_score_all_filters_only_current_verified_metadata_work_aliases_and_archives_them(database):
     rated_id, unrated_id, raw_excluded_id, eligible_id = _create_production_shape(database)
     work_ids = {
@@ -710,8 +957,9 @@ def test_scoring_batch_archives_goodreads_shelves_and_replays_zero_drift(databas
             "impression_fatigue.py",
             "llm_reranker.py",
             "read_dates.py",
+            "evidence_archive.py",
         }.issubset(decision["policy"]["source_hashes"])
-        assert len(decision["policy"]["source_hashes"]) == 20
+        assert len(decision["policy"]["source_hashes"]) == 21
 
         outputs_by_id = {
             int(item["candidate_id"]): item for item in decision["candidate_outputs"]
@@ -936,6 +1184,305 @@ def test_legacy_v1_scoring_batch_loads_and_replays_and_rejects_raw_shelf_payload
 
     assert invalid_build["capture_status"] == "incomplete"
     assert invalid_build["reason"] == "invalid_shelf_match_manifest"
+
+
+def test_scoring_batch_raw_json_reused_when_clean_and_reverified_on_mutation(
+    database, monkeypatch
+):
+    from afterword_engine import scoring_evidence as scoring_evidence_module
+
+    rated_id, _unrated_id, _excluded_id, eligible_id = _create_production_shape(database)
+    canonical_calls: list[int] = []
+    real_canonical_json = scoring_evidence_module._canonical_json
+
+    def _counting_canonical_json(value) -> bytes:
+        encoded = real_canonical_json(value)
+        canonical_calls.append(len(encoded))
+        return encoded
+
+    monkeypatch.setattr(
+        scoring_evidence_module, "_canonical_json", _counting_canonical_json
+    )
+
+    with connect() as con:
+        all_reads = [
+            dict(r) for r in con.execute("SELECT * FROM reads ORDER BY id").fetchall()
+        ]
+        rated_reads = [r for r in all_reads if r["id"] == rated_id]
+        cand = _served_candidate(con, eligible_id)
+        read_vec = np.asarray([0.8, 0.2, 0.1], dtype=np.float32)
+        cand_vec = np.asarray([0.7, 0.4, 0.2], dtype=np.float32)
+        ranked = rank_candidates(rated_reads, [read_vec], [cand], [cand_vec])
+
+        def _make_evidence():
+            return build_scoring_batch_evidence(
+                con,
+                captured_at="2026-10-02T00:00:00+00:00",
+                read_history=all_reads,
+                rated_reads=rated_reads,
+                candidates=[cand],
+                ranked=ranked,
+                read_vectors=[read_vec],
+                candidate_vectors={eligible_id: cand_vec},
+                backend="local",
+                model="test-model",
+                scoring_batch_size=SCORING_BATCH_SIZE,
+            )
+
+        ev_clean = _make_evidence()
+        ev_top = _make_evidence()
+        ev_nested = _make_evidence()
+        ev_orig = _make_evidence()
+        ev_tampered_vec = _make_evidence()
+
+    with transaction() as con:
+        # 1) Unmodified evidence reuses _raw_json without re-encoding on persist.
+        canonical_calls.clear()
+        assert (
+            scoring_evidence_module.persist_scoring_batch(
+                con, batch_id="batch-raw-clean", evidence=ev_clean
+            )
+            == "complete"
+        )
+        assert canonical_calls == []
+
+        # 2) Top-level field mutation triggers re-encoding without manual _raw_json update.
+        canonical_calls.clear()
+        ev_top["captured_at"] = "2026-01-01T00:00:00+00:00"
+        assert (
+            scoring_evidence_module.persist_scoring_batch(
+                con, batch_id="batch-raw-top", evidence=ev_top
+            )
+            == "complete"
+        )
+        assert len(canonical_calls) == 1
+
+        # 3) Nested _TrackedDict / _TrackedList mutation triggers re-encoding.
+        canonical_calls.clear()
+        ev_nested["policy"]["scoring_batch_size"] = 128
+        ev_nested["input_selection"]["to_read_candidate_ids"].append(eligible_id)
+        ev_nested["candidate_outputs"][0]["on_goodreads_to_read"] = True
+        assert (
+            scoring_evidence_module.persist_scoring_batch(
+                con, batch_id="batch-raw-nested", evidence=ev_nested
+            )
+            == "complete"
+        )
+        assert len(canonical_calls) == 1
+
+        # 4) Shallow-copied dict without _RawJsonState root identity re-encodes and re-verifies.
+        canonical_calls.clear()
+        ev_copy = dict(ev_orig)
+        ev_copy["captured_at"] = "2026-02-02T00:00:00+00:00"
+        assert (
+            scoring_evidence_module.persist_scoring_batch(
+                con, batch_id="batch-raw-copy", evidence=ev_copy
+            )
+            == "complete"
+        )
+        assert len(canonical_calls) == 1
+
+        # 5) Tampering with vector_bytes marks _RawJsonState dirty and triggers sha256 rejection.
+        ev_tampered_vec["_vector_artifacts"][0]["vector_bytes"] = np.asarray(
+            [0.1, 0.2, 0.3], dtype="<f4"
+        ).tobytes()
+        assert (
+            scoring_evidence_module.persist_scoring_batch(
+                con, batch_id="batch-tampered-vec", evidence=ev_tampered_vec
+            )
+            == "incomplete"
+        )
+
+    with connect() as con:
+        loaded_clean = load_scoring_batch(con, "batch-raw-clean")
+        loaded_top = load_scoring_batch(con, "batch-raw-top")
+        loaded_nested = load_scoring_batch(con, "batch-raw-nested")
+        loaded_copy = load_scoring_batch(con, "batch-raw-copy")
+        loaded_tampered = load_scoring_batch(con, "batch-tampered-vec")
+
+    assert verify_scoring_batch_replay(loaded_clean)["matches_archived"] is True
+    assert loaded_top["captured_at"] == "2026-01-01T00:00:00+00:00"
+    assert loaded_top["decision"]["captured_at"] == "2026-01-01T00:00:00+00:00"
+    assert verify_scoring_batch_replay(loaded_top)["matches_archived"] is True
+    assert loaded_nested["decision"]["policy"]["scoring_batch_size"] == 128
+    assert loaded_nested["decision"]["input_selection"]["to_read_candidate_ids"] == [
+        eligible_id
+    ]
+    assert loaded_copy["decision"]["captured_at"] == "2026-02-02T00:00:00+00:00"
+    assert verify_scoring_batch_replay(loaded_copy)["matches_archived"] is True
+    assert loaded_tampered["capture_status"] == "incomplete"
+    assert loaded_tampered["reason"] == "invalid_vector_checksum"
+
+
+def test_persist_scoring_batch_deduplicates_and_chunks_400_key_vector_queries(database):
+    from afterword_engine import scoring_evidence as scoring_evidence_module
+
+    rated_id, _unrated_id, _excluded_id, _eligible_id = _create_production_shape(database)
+    with connect() as con:
+        all_reads = [
+            dict(r) for r in con.execute("SELECT * FROM reads ORDER BY id").fetchall()
+        ]
+        rated_reads = [r for r in all_reads if r["id"] == rated_id]
+
+    read_vec = np.asarray([0.8, 0.2, 0.1, 0.0], dtype=np.float32)
+
+    def _build_large_batch(con, *, unique_cand_count: int, dup_cand_count: int):
+        total_cands = unique_cand_count + dup_cand_count
+        candidates = []
+        cand_vectors = {}
+        shared_dup_vec = np.asarray([0.5, 0.5, 0.5, 0.5], dtype=np.float32)
+        for idx in range(1, total_cands + 1):
+            cid = 10_000 + idx
+            candidates.append(
+                {
+                    "id": cid,
+                    "title": f"Batch Book {idx:04d}",
+                    "author": f"Author {idx:04d}",
+                    "description": f"Description {idx:04d}",
+                    "genres": '["Science fiction"]',
+                    "status": "recommended",
+                    "source_weight": 1.0,
+                    "catalog_confidence": 0.85,
+                }
+            )
+            if idx <= unique_cand_count:
+                cand_vectors[cid] = np.asarray(
+                    [float(idx) / 1000.0, 0.3, 0.2, 0.1], dtype=np.float32
+                )
+            else:
+                # Duplicate vector bytes share the first unique candidate's or shared hash.
+                cand_vectors[cid] = shared_dup_vec
+        ranked = rank_candidates(
+            rated_reads,
+            [read_vec],
+            candidates,
+            [cand_vectors[int(item["id"])] for item in candidates],
+        )
+        return build_scoring_batch_evidence(
+            con,
+            captured_at="2026-10-04T00:00:00+00:00",
+            read_history=all_reads,
+            rated_reads=rated_reads,
+            candidates=candidates,
+            ranked=ranked,
+            read_vectors=[read_vec],
+            candidate_vectors=cand_vectors,
+            backend="local",
+            model="test-model",
+            scoring_batch_size=SCORING_BATCH_SIZE,
+        )
+
+    # Batch 1: 1 read + 398 unique candidates + 26 duplicates sharing 1 vector = 400 unique hashes across 425 vectors.
+    # Deduplicating unique_vector_bytes BEFORE chunking executes exactly 1 IN query (<= 400 unique keys).
+    with connect() as con:
+        ev_400_unique = _build_large_batch(
+            con, unique_cand_count=398, dup_cand_count=26
+        )
+        # Batch 2: 1 read + 428 unique candidates + 20 duplicates sharing 1 vector = 430 unique hashes across 449 vectors.
+        # Executes 2 chunked IN queries (400 + 30) and counts only the 30 newly unseen vectors against budget.
+        ev_430_unique = _build_large_batch(
+            con, unique_cand_count=428, dup_cand_count=20
+        )
+
+    traced_batch_1: list[str] = []
+    traced_batch_2: list[str] = []
+    with transaction() as con:
+        con.set_trace_callback(traced_batch_1.append)
+        try:
+            assert (
+                scoring_evidence_module.persist_scoring_batch(
+                    con, batch_id="batch-400-unique", evidence=ev_400_unique
+                )
+                == "complete"
+            )
+        finally:
+            con.set_trace_callback(None)
+
+        con.set_trace_callback(traced_batch_2.append)
+        try:
+            assert (
+                scoring_evidence_module.persist_scoring_batch(
+                    con, batch_id="batch-430-unique", evidence=ev_430_unique
+                )
+                == "complete"
+            )
+        finally:
+            con.set_trace_callback(None)
+
+    for traced, expected_in_chunks, expected_vectors in (
+        (traced_batch_1, 1, 425),
+        (traced_batch_2, 2, 449),
+    ):
+        assert not [
+            sql
+            for sql in traced
+            if "SELECT 1 FROM recommendation_evidence_vectors WHERE artifact_hash=" in sql
+        ]
+        in_queries = [
+            sql
+            for sql in traced
+            if "SELECT artifact_hash FROM recommendation_evidence_vectors WHERE artifact_hash IN ("
+            in sql
+        ]
+        assert len(in_queries) == expected_in_chunks
+        # Individual single-row INSERT + per-vector collision SELECT statements are preserved.
+        vector_inserts = [
+            sql
+            for sql in traced
+            if sql.startswith("INSERT OR IGNORE INTO recommendation_evidence_vectors(")
+        ]
+        collision_selects = [
+            sql
+            for sql in traced
+            if sql.startswith(
+                "SELECT vector FROM recommendation_evidence_vectors WHERE artifact_hash="
+            )
+        ]
+        assert len(vector_inserts) >= expected_vectors
+        assert all("),(" not in sql for sql in vector_inserts)
+        assert len(collision_selects) == expected_vectors
+
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM recommendation_evidence_vectors"
+            ).fetchone()[0]
+            == 430
+        )
+        expected_budget = (
+            sum(
+                192
+                + len(row["reason"].encode("utf-8"))
+                + len(row["captured_at"].encode("utf-8"))
+                + int(row["payload_len"])
+                for row in con.execute(
+                    "SELECT reason, captured_at, COALESCE(length(payload), 0) AS payload_len "
+                    "FROM scoring_batches"
+                ).fetchall()
+            )
+            + con.execute(
+                "SELECT COALESCE(SUM(length(vector)), 0) FROM recommendation_evidence_vectors"
+            ).fetchone()[0]
+            + 96
+            * con.execute("SELECT COUNT(*) FROM scoring_batch_vectors").fetchone()[0]
+            + con.execute(
+                "SELECT COALESCE(SUM(96 + length(identity_hash) + length(input_content_hash)), 0) "
+                "FROM scoring_batch_candidates"
+            ).fetchone()[0]
+            + 64 * con.execute("SELECT COUNT(*) FROM scoring_batch_reads").fetchone()[0]
+        )
+        assert (
+            con.execute(
+                "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"
+            ).fetchone()[0]
+            == expected_budget
+        )
+        loaded_1 = load_scoring_batch(con, "batch-400-unique")
+        loaded_2 = load_scoring_batch(con, "batch-430-unique")
+        assert verify_scoring_batch_replay(loaded_1)["matches_archived"] is True
+        assert verify_scoring_batch_replay(loaded_1)["max_score_drift"] == 0.0
+        assert verify_scoring_batch_replay(loaded_2)["matches_archived"] is True
+        assert verify_scoring_batch_replay(loaded_2)["max_score_drift"] == 0.0
 
 
 def test_goodreads_shelf_delete_and_reset_purge_evidence_while_preserving_feedback_and_promoted_reads(
@@ -1680,3 +2227,688 @@ def test_shelf_and_read_evidence_purges_preserve_sequels_and_unboosted_batches_w
             ).fetchone()
             is None
         )
+
+
+def test_score_all_avoids_duplicate_reads_scan_and_coordinates_archive_and_quota_reuse(
+    database, monkeypatch
+):
+    import ast
+    import afterword_engine.decision_evidence as decision_evidence_module
+    import afterword_engine.scoring_evidence as scoring_evidence_module
+    from afterword_engine import database as database_module
+
+    scoring_src = Path(scoring_evidence_module.__file__).read_text(encoding="utf-8")
+    scoring_tree = ast.parse(scoring_src)
+    imported_from_decision = {
+        alias.name
+        for node in ast.walk(scoring_tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "decision_evidence"
+        for alias in node.names
+    }
+    assert imported_from_decision == set()
+    assert "MAX_SCORING_FIELD_BYTES" not in scoring_src
+    assert "counted_new_hashes" not in scoring_src
+
+    rated_id, unrated_id, _excluded_id, eligible_id = _create_production_shape(database)
+    with transaction() as con:
+        rated_row = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (rated_id,)).fetchone()
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,"
+            "identity_provider_id,identity_hash) VALUES(?,?,?,?,?)",
+            (
+                rated_id,
+                "/works/OL999W",
+                "openlibrary",
+                "/works/OL999W",
+                read_metadata_identity_hash(rated_row),
+            ),
+        )
+
+    executed_rows_sql: list[str] = []
+    real_rows = database_module.rows
+
+    def _spy_rows(sql: str, params=()):
+        executed_rows_sql.append(" ".join(sql.split()))
+        return real_rows(sql, params)
+
+    monkeypatch.setattr("afterword_engine.scoring.rows", _spy_rows)
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+
+    reads_table_queries = [
+        sql for sql in executed_rows_sql if "FROM reads" in sql
+    ]
+    assert reads_table_queries == ["SELECT * FROM reads ORDER BY id"]
+
+    with connect() as con:
+        batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=?", (eligible_id,)
+        ).fetchone()[0]
+        archived = load_scoring_batch(con, batch_id)["decision"]
+        # attach_publication_years mutates rated_reads copies without mutating read_history.
+        rated_by_id = {int(r["id"]): r for r in archived["rated_read_inputs"]}
+        history_by_id = {int(r["id"]): r for r in archived["read_history"]}
+        assert rated_by_id[rated_id].get("publication_work_id") == "/works/OL999W"
+        assert "first_publication_year" in rated_by_id[rated_id]
+        assert "publication_work_id" not in history_by_id[rated_id]
+        assert "first_publication_year" not in history_by_id[rated_id]
+        assert "first_publication_year" not in history_by_id[unrated_id]
+
+    # Verify persist_scoring_batch queries recommendation_evidence_budget once via
+    # rotate_recommendation_evidence_if_needed and reuses used_bytes_after (both below
+    # and above the 80% high watermark), with zero pre-rotation vector queries.
+    with connect() as con:
+        all_reads = [dict(r) for r in con.execute("SELECT * FROM reads ORDER BY id").fetchall()]
+        rated_reads = [dict(r) for r in all_reads if r["id"] == rated_id]
+        cand = _served_candidate(con, eligible_id)
+        read_vec = np.asarray([0.8, 0.2, 0.1], dtype=np.float32)
+        cand_vec = np.asarray([0.7, 0.4, 0.2], dtype=np.float32)
+        ranked = rank_candidates(rated_reads, [read_vec], [cand], [cand_vec])
+        ev_1 = build_scoring_batch_evidence(
+            con,
+            captured_at="2026-10-01T00:00:00+00:00",
+            read_history=all_reads,
+            rated_reads=rated_reads,
+            candidates=[cand],
+            ranked=ranked,
+            read_vectors=[read_vec],
+            candidate_vectors={eligible_id: cand_vec},
+            backend="local",
+            model="test-model",
+            scoring_batch_size=SCORING_BATCH_SIZE,
+        )
+        ev_2 = build_scoring_batch_evidence(
+            con,
+            captured_at="2026-10-02T00:00:00+00:00",
+            read_history=all_reads,
+            rated_reads=rated_reads,
+            candidates=[cand],
+            ranked=ranked,
+            read_vectors=[read_vec],
+            candidate_vectors={eligible_id: cand_vec},
+            backend="local",
+            model="test-model",
+            scoring_batch_size=SCORING_BATCH_SIZE,
+        )
+
+    events: list[str] = []
+    real_rotate = decision_evidence_module.rotate_recommendation_evidence_if_needed
+
+    def _spy_rotate(con, **kwargs):
+        events.append("rotate")
+        return real_rotate(con, **kwargs)
+
+    monkeypatch.setattr(
+        decision_evidence_module,
+        "rotate_recommendation_evidence_if_needed",
+        _spy_rotate,
+    )
+
+    with transaction() as con:
+        purge_recommendation_evidence(con, clear_all_evidence=True)
+        decision_evidence_module.set_evidence_rotation_enabled(True, connection=con)
+        traced_below: list[str] = []
+        con.set_trace_callback(traced_below.append)
+        try:
+            events.clear()
+            assert (
+                scoring_evidence_module.persist_scoring_batch(
+                    con, batch_id="quota-reuse-old", evidence=ev_1
+                )
+                == "complete"
+            )
+        finally:
+            con.set_trace_callback(None)
+
+        budget_selects_below = [
+            sql
+            for sql in traced_below
+            if "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1" in sql
+        ]
+        rotation_setting_selects_below = [
+            sql for sql in traced_below if "evidence_rotation_enabled" in sql
+        ]
+        assert len(budget_selects_below) == 1
+        assert rotation_setting_selects_below == []
+        assert events == ["rotate"]
+
+        # Unlink candidates from quota-reuse-old and tighten quota so batch 2 triggers
+        # watermark rotation, evicts quota-reuse-old, and reuses rotation["used_bytes_after"].
+        con.execute("UPDATE candidates SET score_batch_id=NULL")
+        single_batch_bytes = int(
+            con.execute(
+                "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"
+            ).fetchone()[0]
+        )
+        tight_quota = int(single_batch_bytes * 1.4)
+        monkeypatch.setattr(
+            decision_evidence_module, "MAX_STORED_EVIDENCE_BYTES", tight_quota
+        )
+        traced_above: list[str] = []
+        con.set_trace_callback(traced_above.append)
+        try:
+            assert (
+                scoring_evidence_module.persist_scoring_batch(
+                    con, batch_id="quota-reuse-new", evidence=ev_2
+                )
+                == "complete"
+            )
+        finally:
+            con.set_trace_callback(None)
+
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id='quota-reuse-old'"
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM scoring_batches WHERE id='quota-reuse-new'"
+            ).fetchone()
+            is not None
+        )
+        # Only rotate_recommendation_evidence_if_needed queried recommendation_evidence_budget;
+        # persist_scoring_batch did not issue a trailing SELECT used_bytes after the IN recount.
+        vec_recount_idx = next(
+            idx
+            for idx, sql in enumerate(traced_above)
+            if "SELECT artifact_hash FROM recommendation_evidence_vectors WHERE artifact_hash IN ("
+            in sql
+        )
+        trailing_budget_selects = [
+            sql
+            for sql in traced_above[vec_recount_idx:]
+            if "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1" in sql
+        ]
+        assert trailing_budget_selects == []
+
+        # Active candidate link retains quota-reuse-new across rotation, and a 500-byte
+        # dynamic quota monkeypatch skips even the incomplete marker ("unavailable").
+        con.execute(
+            "UPDATE candidates SET score_batch_id='quota-reuse-new' WHERE id=?",
+            (eligible_id,),
+        )
+        monkeypatch.setattr(decision_evidence_module, "MAX_STORED_EVIDENCE_BYTES", 500)
+        assert (
+            scoring_evidence_module.persist_scoring_batch(
+                con, batch_id="quota-too-small", evidence=ev_2
+            )
+            == "unavailable"
+        )
+
+
+def test_scoring_batch_byte_for_byte_archive_parity(database):
+    import hashlib
+    from afterword_engine import scoring_evidence as scoring_evidence_module
+    from afterword_engine.ingestion import read_identity_rows_with_current_verified_work_ids
+    from afterword_engine.publication_year_metadata import attach_publication_years
+
+    rated_id, unrated_id, _excluded_id, eligible_id = _create_production_shape(database)
+    with transaction() as con:
+        boosted_id = _candidate(con, "Parity Boosted Candidate", "B. Author")
+        fresh_cand_id = _candidate(con, "Parity Fresh Candidate", "F. Author")
+        con.execute(
+            "UPDATE candidate_quality SET isbn13='9780316769488' WHERE candidate_id=?",
+            (boosted_id,),
+        )
+        _store_vector(
+            con,
+            "candidate",
+            boosted_id,
+            _served_candidate(con, boosted_id),
+            [0.75, 0.35, 0.15],
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,title,author,isbn,added_at) "
+            "VALUES('to-read','Parity Boosted Candidate','B. Author','9780316769488','2026-09-10')"
+        )
+        rated_row = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (rated_id,)).fetchone()
+        )
+        unrated_row = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (unrated_id,)).fetchone()
+        )
+        con.executemany(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,"
+            "identity_provider_id,identity_hash) VALUES(?,?,?,?,?)",
+            [
+                (
+                    rated_id,
+                    "/works/OL777W",
+                    "openlibrary",
+                    "/works/OL777W",
+                    read_metadata_identity_hash(rated_row),
+                ),
+                (
+                    unrated_id,
+                    "/works/OL888W",
+                    "openlibrary",
+                    "/works/OL888W",
+                    read_metadata_identity_hash(unrated_row),
+                ),
+            ],
+        )
+
+    class _FixedEmbedder:
+        name = "local"
+        model = "test-model"
+
+        async def embed(self, texts):
+            return [[0.6, 0.5, 0.2] for _ in texts]
+
+    assert asyncio.run(score_all(embedder=_FixedEmbedder())) == 3
+
+    with connect() as con:
+        batch_id = con.execute(
+            "SELECT score_batch_id FROM candidates WHERE id=?", (eligible_id,)
+        ).fetchone()[0]
+        batch_row = con.execute(
+            "SELECT * FROM scoring_batches WHERE id=?", (batch_id,)
+        ).fetchone()
+        loaded = load_scoring_batch(con, batch_id)
+
+        # Reconstruct expected archive independently from SQLite tables using main's
+        # unoptimized two-query + per-entity hash + json.dumps formula.
+        ref_read_history = [
+            dict(r) for r in con.execute("SELECT * FROM reads ORDER BY id").fetchall()
+        ]
+        ref_rated_reads = [
+            dict(r)
+            for r in con.execute(
+                "SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id"
+            ).fetchall()
+        ]
+        ref_meta_rows = [
+            dict(r)
+            for r in con.execute(
+                "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
+                "FROM read_metadata WHERE verified_work_id!=''"
+            ).fetchall()
+        ]
+        ref_identity_rows = read_identity_rows_with_current_verified_work_ids(
+            ref_read_history, ref_meta_rows
+        )
+        archived_dec = loaded["decision"]
+        cand_ids_in_order = [int(item["id"]) for item in archived_dec["candidate_inputs"]]
+        ref_candidates = []
+        for cid in cand_ids_in_order:
+            row = dict(
+                con.execute(
+                    "SELECT c.*, s.name source_name, COALESCE(s.weight, 1.0) source_weight, "
+                    "q.openlibrary_work_id quality_openlibrary_work_id, "
+                    "q.work_id quality_work_id, q.provider quality_provider, "
+                    "q.provider_id AS quality_provider_id, q.isbn13 quality_isbn13, "
+                    "q.isbn10 quality_isbn10, COALESCE(q.isbn_verified, 0) quality_isbn_verified, "
+                    "q.quality_status quality_status, q.audit_version quality_audit_version, "
+                    "CASE WHEN q.quality_score>0 THEN q.quality_score "
+                    "WHEN q.quality_status='accepted' THEN 0.85 ELSE 0 END AS catalog_confidence "
+                    "FROM candidates c LEFT JOIN sources s ON s.id=c.source_id "
+                    "JOIN candidate_quality q ON q.candidate_id=c.id WHERE c.id=?",
+                    (cid,),
+                ).fetchone()
+            )
+            # Before score_all updated status/score/score_batch_id, candidate inputs had pre-update fields.
+            row["status"] = "new"
+            row["score"] = 0.0
+            row["score_batch_id"] = None
+            ref_candidates.append(row)
+        attach_publication_years(con, ref_rated_reads, ref_candidates)
+
+        def _plain_proj(row, fields):
+            out = {}
+            for f in fields:
+                if f in row:
+                    val = row[f].item() if isinstance(row[f], np.generic) else row[f]
+                    out[f] = val
+            return out
+
+        emb_rows = {
+            (str(r["entity_type"]), int(r["entity_id"])): (
+                bytes(r["vector"]),
+                str(r["content_hash"] or ""),
+                int(r["dimensions"] or 0),
+            )
+            for r in con.execute(
+                "SELECT entity_type,entity_id,vector,content_hash,dimensions "
+                "FROM embeddings WHERE backend='local' AND model='test-model'"
+            ).fetchall()
+        }
+        spec_bytes = json.dumps(
+            {
+                "backend": "local",
+                "model": "test-model",
+                "dimensions": 3,
+                "encoding": "float32-le",
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        ref_vectors = []
+        expected_vec_blobs = {}
+        for etype, item in [
+            *(("read", r) for r in ref_rated_reads),
+            *(("candidate", c) for c in ref_candidates),
+        ]:
+            eid = int(item["id"])
+            raw_vec, stored_h, stored_d = emb_rows[(etype, eid)]
+            src_h = content_hash(document(dict(item)))
+            art_h = hashlib.sha256(spec_bytes + b"\0" + raw_vec).hexdigest()
+            vec_h = hashlib.sha256(raw_vec).hexdigest()
+            expected_vec_blobs[art_h] = raw_vec
+            ref_vectors.append(
+                {
+                    "entity_type": etype,
+                    "entity_id": eid,
+                    "backend": "local",
+                    "model": "test-model",
+                    "dimensions": 3,
+                    "encoding": "float32-le",
+                    "source_content_hash": src_h,
+                    "stored_cache_content_hash": stored_h,
+                    "source_hash_status": "cache_match" if stored_h == src_h else "cache_mismatch",
+                    "stored_cache_dimensions": stored_d,
+                    "artifact_hash": art_h,
+                    "vector_sha256": vec_h,
+                    "dimension_status": "cache_match" if stored_d == 3 else "cache_mismatch",
+                }
+            )
+
+        ref_payload = {
+            "schema_version": 2,
+            "capture_status": "complete",
+            "captured_at": str(batch_row["captured_at"]),
+            "policy": archived_dec["policy"],
+            "input_selection": {
+                "rated_read_ids": [int(r["id"]) for r in ref_rated_reads],
+                "candidate_filter": (
+                    "active_new_or_recommended_accepted_enabled_not_in_any_read_identity_or_"
+                    "current_verified_openlibrary_read_work_id"
+                ),
+                "candidate_count": 3,
+                "to_read_candidate_ids": [int(boosted_id)],
+            },
+            "read_history": [
+                _plain_proj(r, scoring_evidence_module.READ_FIELDS)
+                for r in ref_read_history
+            ],
+            "read_identity_projection": [
+                _plain_proj(r, scoring_evidence_module.IDENTITY_READ_FIELDS)
+                for r in ref_identity_rows
+            ],
+            "rated_read_inputs": [
+                _plain_proj(r, scoring_evidence_module.READ_FIELDS)
+                for r in ref_rated_reads
+            ],
+            "candidate_inputs": [
+                _plain_proj(c, scoring_evidence_module.CANDIDATE_FIELDS)
+                for c in ref_candidates
+            ],
+            "candidate_outputs": archived_dec["candidate_outputs"],
+            "vectors": ref_vectors,
+        }
+        expected_raw_json = json.dumps(
+            ref_payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        expected_packed = zlib.compress(expected_raw_json, level=1)
+
+        assert zlib.decompress(bytes(batch_row["payload"])) == expected_raw_json
+        assert bytes(batch_row["payload"]) == expected_packed
+        assert int(batch_row["payload_bytes"]) == len(expected_raw_json)
+        assert str(batch_row["payload_sha256"]) == hashlib.sha256(expected_raw_json).hexdigest()
+
+        stored_vecs = {
+            str(r["artifact_hash"]): bytes(r["vector"])
+            for r in con.execute(
+                "SELECT artifact_hash, vector FROM recommendation_evidence_vectors"
+            ).fetchall()
+        }
+        assert stored_vecs == expected_vec_blobs
+        assert {int(fresh_cand_id), int(boosted_id), int(eligible_id)} == set(cand_ids_in_order)
+        assert verify_scoring_batch_replay(loaded)["matches_archived"] is True
+
+
+def test_persist_scoring_batch_revalidates_mutated_and_caller_provided_snapshots(
+    database, monkeypatch, caplog
+):
+    import copy
+    import logging
+    from afterword_engine import scoring_evidence as scoring_evidence_module
+
+    rated_id, _unrated_id, _excluded_id, eligible_id = _create_production_shape(database)
+    with connect() as con:
+        raw_reads = [
+            dict(r) for r in con.execute("SELECT * FROM reads ORDER BY id").fetchall()
+        ]
+        rated_reads = [dict(r) for r in raw_reads if r["id"] == rated_id]
+        cand = _served_candidate(con, eligible_id)
+        read_vec = np.asarray([0.8, 0.2, 0.1], dtype=np.float32)
+        cand_vec = np.asarray([0.7, 0.4, 0.2], dtype=np.float32)
+        ranked = rank_candidates(rated_reads, [read_vec], [cand], [cand_vec])
+
+        def _fresh_ev():
+            return build_scoring_batch_evidence(
+                con,
+                captured_at="2026-11-01T00:00:00+00:00",
+                read_history=raw_reads,
+                rated_reads=rated_reads,
+                candidates=[cand],
+                ranked=ranked,
+                read_vectors=[read_vec],
+                candidate_vectors={eligible_id: cand_vec},
+                backend="local",
+                model="test-model",
+                scoring_batch_size=SCORING_BATCH_SIZE,
+            )
+
+        clean_ev = _fresh_ev()
+
+        # Construct a plain caller-provided snapshot dict (no _raw_json, no _raw_json_state,
+        # raw SQLite columns like `source` / `normalized_key` + numpy scalar values).
+        caller_ev = {
+            key: copy.deepcopy(dict(val) if isinstance(val, dict) else list(val) if isinstance(val, list) else val)
+            for key, val in clean_ev.items()
+            if not key.startswith("_")
+        }
+        caller_ev["read_history"] = [
+            {**dict(r), "source": "raw_db_column", "id": np.int64(r["id"])}
+            for r in raw_reads
+        ]
+        caller_ev["rated_read_inputs"] = [
+            {**dict(r), "rating": np.float32(r["rating"]), "source": "raw_db_column"}
+            for r in rated_reads
+        ]
+        caller_ev["candidate_inputs"] = [
+            {
+                **dict(cand),
+                "normalized_key": "should-be-projected-away",
+                "api_key": "must-never-persist",
+                "source_weight": np.float32(cand["source_weight"]),
+            }
+        ]
+        caller_ev["_vector_artifacts"] = [dict(item) for item in clean_ev["_vector_artifacts"]]
+        caller_ev["_candidate_descriptors"] = [
+            dict(item) for item in clean_ev["_candidate_descriptors"]
+        ]
+
+        bad_cases: list[tuple[str, dict, str]] = []
+
+        # 1) Oversized string mutated into candidate_inputs
+        ev_oversized = _fresh_ev()
+        ev_oversized["candidate_inputs"][0]["description"] = "x" * (24 * 1024 + 5)
+        bad_cases.append(("mut-oversized", ev_oversized, "field_limit_exceeded"))
+
+        # 2) Non-finite float mutated into read_history
+        ev_nan_read = _fresh_ev()
+        ev_nan_read["read_history"][0]["rating"] = float("nan")
+        bad_cases.append(("mut-nan-read", ev_nan_read, "non_finite_value"))
+
+        # 3a) Non-finite float mutated into candidate_outputs
+        ev_inf_out = _fresh_ev()
+        ev_inf_out["candidate_outputs"][0]["base_score"] = float("inf")
+        bad_cases.append(("mut-inf-output", ev_inf_out, "non_finite_value"))
+
+        # 3b) Non-numeric base_score mutated into candidate_outputs
+        ev_bad_out = _fresh_ev()
+        ev_bad_out["candidate_outputs"][0]["base_score"] = "not-a-float"
+        bad_cases.append(("mut-bad-output", ev_bad_out, "invalid_candidate_output"))
+
+        # 4) Mutated candidate description diverges from _candidate_descriptors input_content_hash
+        ev_stale_cand_hash = _fresh_ev()
+        ev_stale_cand_hash["candidate_inputs"][0]["description"] = "Tampered after build."
+        bad_cases.append(("mut-cand-desc", ev_stale_cand_hash, "invalid_candidate_manifest"))
+
+        # 5) Mutated candidate title diverges from _candidate_descriptors identity_hash
+        ev_stale_id_hash = _fresh_ev()
+        ev_stale_id_hash["candidate_inputs"][0]["title"] = "Tampered Title"
+        bad_cases.append(("mut-cand-title", ev_stale_id_hash, "invalid_candidate_manifest"))
+
+        # 6) Mutated candidate output score diverges from _candidate_descriptors score
+        ev_score_mismatch = _fresh_ev()
+        ev_score_mismatch["candidate_outputs"][0]["score"] = round(
+            float(ev_score_mismatch["candidate_outputs"][0]["score"]) - 3.5, 1
+        )
+        bad_cases.append(("mut-cand-score", ev_score_mismatch, "invalid_candidate_manifest"))
+
+        # 7) Mutated rated_read_inputs description diverges from vectors source_content_hash
+        ev_read_tamper = _fresh_ev()
+        ev_read_tamper["rated_read_inputs"][0]["description"] = "Tampered read text."
+        bad_cases.append(("mut-read-desc", ev_read_tamper, "invalid_read_manifest"))
+
+        # 8) Mismatched read_identity_projection vs read_history IDs
+        ev_id_proj = _fresh_ev()
+        ev_id_proj["read_identity_projection"].pop()
+        bad_cases.append(("mut-id-proj", ev_id_proj, "invalid_read_manifest"))
+
+        # 9) Tampered vectors manifest artifact_hash while _vector_artifacts is intact
+        ev_manifest_hash = _fresh_ev()
+        ev_manifest_hash["vectors"][0]["artifact_hash"] = "0" * 64
+        bad_cases.append(("mut-vec-manifest-hash", ev_manifest_hash, "invalid_vector_checksum"))
+
+        # 10) Caller-provided NaN float32 vector bytes even with matching SHA-256 digests
+        ev_nan_vec = _fresh_ev()
+        nan_bytes = np.asarray([np.nan, 0.2, 0.1], dtype="<f4").tobytes()
+        nan_art_hash, nan_vec_sha = scoring_evidence_module._compute_vector_digests(
+            "local", "test-model", 3, nan_bytes
+        )
+        ev_nan_vec["_vector_artifacts"][0]["vector_bytes"] = nan_bytes
+        ev_nan_vec["_vector_artifacts"][0]["artifact_hash"] = nan_art_hash
+        ev_nan_vec["_vector_artifacts"][0]["vector_sha256"] = nan_vec_sha
+        ev_nan_vec["vectors"][0]["artifact_hash"] = nan_art_hash
+        ev_nan_vec["vectors"][0]["vector_sha256"] = nan_vec_sha
+        bad_cases.append(("caller-nan-vec", ev_nan_vec, "invalid_vector_artifact"))
+
+        # 11) Duplicate vector entity identity in _vector_artifacts
+        ev_dup_vec = _fresh_ev()
+        ev_dup_vec["_vector_artifacts"].append(dict(ev_dup_vec["_vector_artifacts"][0]))
+        bad_cases.append(("caller-dup-vec", ev_dup_vec, "duplicate_vector_identity"))
+
+        ev_non_mapping_vec = {**_fresh_ev(), "_vector_artifacts": [None]}
+
+    digest_calls: list[tuple[str, str, int]] = []
+    real_digests = scoring_evidence_module._compute_vector_digests
+
+    def _spy_digests(backend: str, model: str, dimensions: int, raw: bytes, **kwargs):
+        digest_calls.append((backend, model, dimensions))
+        return real_digests(backend, model, dimensions, raw, **kwargs)
+
+    monkeypatch.setattr(scoring_evidence_module, "_compute_vector_digests", _spy_digests)
+
+    with transaction() as con:
+        # Clean snapshot skips vector digest recomputation during persist.
+        digest_calls.clear()
+        assert (
+            scoring_evidence_module.persist_scoring_batch(
+                con, batch_id="reval-clean", evidence=clean_ev
+            )
+            == "complete"
+        )
+        assert digest_calls == []
+
+        # Caller-provided plain dict snapshot recomputes vector digests, projects away extra keys,
+        # and persists byte-identical canonical JSON.
+        digest_calls.clear()
+        assert (
+            scoring_evidence_module.persist_scoring_batch(
+                con, batch_id="reval-caller", evidence=caller_ev
+            )
+            == "complete"
+        )
+        assert len(digest_calls) == 2
+
+        for batch_id, bad_ev, _expected_reason in bad_cases:
+            assert (
+                scoring_evidence_module.persist_scoring_batch(
+                    con, batch_id=batch_id, evidence=bad_ev
+                )
+                == "incomplete"
+            )
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="afterword_engine.scoring_evidence"):
+            assert (
+                scoring_evidence_module.persist_scoring_batch(
+                    con, batch_id="reval-non-mapping-vec", evidence=ev_non_mapping_vec
+                )
+                == "incomplete"
+            )
+        assert any(
+            "Scoring batch evidence validation failed" in rec.message
+            for rec in caplog.records
+        )
+
+    with connect() as con:
+        clean_blob = con.execute(
+            "SELECT payload, payload_sha256 FROM scoring_batches WHERE id='reval-clean'"
+        ).fetchone()
+        caller_blob = con.execute(
+            "SELECT payload, payload_sha256 FROM scoring_batches WHERE id='reval-caller'"
+        ).fetchone()
+        assert bytes(caller_blob["payload"]) == bytes(clean_blob["payload"])
+        assert str(caller_blob["payload_sha256"]) == str(clean_blob["payload_sha256"])
+        caller_json = zlib.decompress(bytes(caller_blob["payload"])).decode("utf-8")
+        assert "should-be-projected-away" not in caller_json
+        assert "must-never-persist" not in caller_json
+        assert "raw_db_column" not in caller_json
+        loaded_caller = load_scoring_batch(con, "reval-caller")
+        assert verify_scoring_batch_replay(loaded_caller)["matches_archived"] is True
+
+        for batch_id, _bad_ev, expected_reason in [
+            *bad_cases,
+            ("reval-non-mapping-vec", ev_non_mapping_vec, "validation_failed"),
+        ]:
+            row = con.execute(
+                "SELECT capture_status, reason, payload FROM scoring_batches WHERE id=?",
+                (batch_id,),
+            ).fetchone()
+            assert row["capture_status"] == "incomplete", batch_id
+            assert row["reason"] == expected_reason, (batch_id, row["reason"])
+            assert row["payload"] is None
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM scoring_batch_vectors WHERE batch_id=?",
+                    (batch_id,),
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM scoring_batch_candidates WHERE batch_id=?",
+                    (batch_id,),
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM scoring_batch_reads WHERE batch_id=?",
+                    (batch_id,),
+                ).fetchone()[0]
+                == 0
+            )

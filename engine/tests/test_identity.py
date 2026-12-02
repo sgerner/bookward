@@ -1557,3 +1557,311 @@ def test_score_all_shelf_boost_and_currently_reading_do_not_collide_across_serie
     assert rows_by_id[drawing_cid]["status"] == "recommended"
     assert "On your Goodreads to-read shelf" not in rows_by_id[drawing_cid]["explanation"]
     assert rows_by_id[obelisk_cid]["status"] == "recommended"
+
+
+def test_author_and_row_key_helpers_return_independent_mutable_sets():
+    from afterword_engine.identity import book_author_identity_keys
+
+    authors = book_author_identity_keys("Neil Gaiman", "Terry Pratchett")
+    authors.clear()
+    assert book_author_identity_keys("Neil Gaiman", "Terry Pratchett") == {
+        "neil gaiman",
+        "terry pratchett",
+    }
+
+    row = {
+        "title": "The Left Hand of Darkness: An Anniversary Tale",
+        "author": "Ursula K. Le Guin",
+        "isbn13": "9780441478125",
+    }
+    exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(row)
+    expected_exact = set(exact_keys)
+    expected_prefix = set(prefix_keys)
+    exact_keys.clear()
+    prefix_keys.clear()
+    assert book_row_exact_and_prefix_match_keys(row) == (expected_exact, expected_prefix)
+
+
+def test_single_pass_matching_parity_across_exact_prefix_unknown_and_coauthor_cases():
+    from afterword_engine.identity import (
+        AsymmetricIdentityLookup,
+        book_rows_match_asymmetrically,
+    )
+
+    reads = [
+        {"title": "Piranesi", "author": "Susanna Clarke", "isbn": "9781635575637"},
+        {
+            "title": "The Left Hand of Darkness: The Winter Planet",
+            "author": "Ursula K. Le Guin",
+        },
+        {"title": "The Dark Tower: The Gunslinger", "author": "Stephen King"},
+        {"title": "Heartstopper (Heartstopper, #2)", "author": "Alice Oseman"},
+        {
+            "title": "This Is How You Lose the Time War: The Letters",
+            "author": "Amal El-Mohtar",
+            "additional_authors": "Max Gladstone",
+        },
+        {"title": "Mystery Without Attribution", "author": "Unknown author"},
+        {"title": "Blank Attribution Chronicle", "author": ""},
+        {"title": "Anthology Collection", "author": "Various"},
+        {
+            "title": "Catalog Verified Work",
+            "author": "Catalog Writer",
+            "openlibrary_work_id": "/works/OL424242W",
+        },
+    ]
+    read_index = ReadIdentityIndex.from_reads(reads)
+    shelf_lookup = AsymmetricIdentityLookup.from_rows(reads)
+
+    cases = [
+        # Exact, suffix, genre/edition subtitle, ISBN-10/13, and work-ID parity
+        ({"title": "Piranesi: A Novel (Unabridged)", "author": "Susanna Clarke"}, True, True),
+        ({"title": "Completely Different", "author": "Someone Else", "isbn10": "163557563X"}, True, True),
+        (
+            {
+                "title": "Unverified Bag Collision",
+                "author": "Someone Else",
+                "quality_isbn13": "9781635575637",
+                "quality_isbn_verified": 0,
+                "quality_status": "accepted",
+                "quality_audit_version": "candidate-quality-v6",
+            },
+            False,
+            False,
+        ),
+        (
+            {
+                "title": "Translated Title",
+                "author": "Catalog Writer",
+                "source_url": "https://openlibrary.org/works/OL424242W",
+            },
+            True,
+            True,
+        ),
+        (
+            {
+                "title": "Edition Only URL",
+                "author": "Other Writer",
+                "source_url": "https://openlibrary.org/books/OL424242M",
+            },
+            False,
+            False,
+        ),
+        # Prefix vs sequel/volume separation
+        ({"title": "The Left Hand of Darkness", "author": "Ursula K Le Guin"}, True, True),
+        (
+            {"title": "The Dark Tower: The Drawing of the Three", "author": "Stephen King"},
+            False,
+            False,
+        ),
+        ({"title": "Heartstopper", "author": "Alice Oseman"}, False, False),
+        ({"title": "Heartstopper (Vol. 2)", "author": "Alice Oseman"}, True, True),
+        # Co-author asymmetry and full-contributor prefix guardrails
+        (
+            {
+                "title": "This Is How You Lose the Time War: The Letters",
+                "author": "Max Gladstone",
+            },
+            True,
+            True,
+        ),
+        (
+            {
+                "title": "This Is How You Lose the Time War",
+                "author": "Max Gladstone & Amal El-Mohtar",
+            },
+            True,
+            True,
+        ),
+        (
+            {
+                "title": "This Is How You Lose the Time War: A Companion Guide",
+                "author": "Max Gladstone",
+            },
+            False,
+            False,
+        ),
+        # Unknown-author fallback vs non-author placeholders
+        ({"title": "Mystery Without Attribution", "author": "Discovered Author"}, True, False),
+        ({"title": "Blank Attribution Chronicle: A Novel", "author": "Discovered Author"}, True, False),
+        ({"title": "Piranesi", "author": "Unknown author"}, True, False),
+        ({"title": "Piranesi", "author": ""}, True, False),
+        ({"title": "Piranesi", "author": "Various"}, False, False),
+        ({"title": "Anthology Collection", "author": "Discovered Author"}, False, False),
+        ({"title": "Mystery Without Attribution", "author": "III"}, False, False),
+    ]
+
+    for candidate, expected_read_match, expected_asymmetric_match in cases:
+        candidate_keys = book_row_exact_and_prefix_match_keys(candidate)
+        assert read_index.matches(candidate) is expected_read_match, candidate
+        assert (
+            read_index.matches(candidate, candidate_keys=candidate_keys)
+            is expected_read_match
+        ), candidate
+        assert shelf_lookup.matches(candidate) is expected_asymmetric_match, candidate
+        assert (
+            shelf_lookup.matches(candidate, candidate_keys=candidate_keys)
+            is expected_asymmetric_match
+        ), candidate
+        assert (
+            any(book_rows_match_asymmetrically(read, candidate) for read in reads)
+            is expected_asymmetric_match
+        ), candidate
+
+
+def test_read_identity_matches_skips_title_fallback_when_no_unknown_author_reads(
+    monkeypatch,
+):
+    from afterword_engine import identity as identity_mod
+
+    index = ReadIdentityIndex.from_reads(
+        [{"title": "Dune", "author": "Frank Herbert"}]
+    )
+    assert not index.unknown_author_title_keys
+
+    candidate = {
+        "title": "The Left Hand of Darkness: An Unread Edition",
+        "author": "Ursula K. Le Guin",
+    }
+    candidate_keys = book_row_exact_and_prefix_match_keys(candidate)
+
+    title_split_calls = 0
+    orig_readonly = identity_mod._split_title_keys_readonly
+
+    def counting_readonly(value):
+        nonlocal title_split_calls
+        title_split_calls += 1
+        return orig_readonly(value)
+
+    monkeypatch.setattr(identity_mod, "_split_title_keys_readonly", counting_readonly)
+    assert index.matches(candidate, candidate_keys=candidate_keys) is False
+    assert title_split_calls == 0
+
+
+def test_single_pass_per_row_parsing_across_serving_digest_scoring_and_quality(
+    database, tmp_path, monkeypatch
+):
+    from afterword_engine import identity as identity_mod
+    from afterword_engine import main as main_mod
+    from afterword_engine import profiles
+    from afterword_engine.quality import _dedupe_and_hide
+
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+    profiles.initialize_auth()
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM goodreads_shelf_items")
+        con.executemany(
+            "INSERT INTO reads(title, author, additional_authors, rating, isbn, source) "
+            "VALUES(?, ?, ?, 5, ?, 'goodreads_csv')",
+            [
+                ("Read Alpha: A Novel", "Author One", "Coauthor Two", "9780306406157"),
+                ("Read Beta", "Author Three", "", ""),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) VALUES(?, 'goodreads_rss', ?, ?)",
+            [
+                ("currently-reading", "Shelf Reading Book", "Shelf Author One"),
+                ("to-read", "Shelf Wanted Book", "Shelf Author Two"),
+            ],
+        )
+
+    saved_id = add_candidate("Saved Book", "Saved Author", status="saved")
+    imported_id = add_candidate("Imported Book", "Imported Author", status="imported")
+    rec_one = add_candidate(
+        "Candidate One: The First Horizon",
+        "Writer One",
+        status="recommended",
+        score=91.0,
+    )
+    rec_two = add_candidate(
+        "Shelf Wanted Book: An Expanded Tale",
+        "Shelf Author Two",
+        status="recommended",
+        score=88.0,
+    )
+    rejected_id = add_candidate(
+        "Rejected Candidate",
+        "Writer Rejected",
+        status="rejected",
+        score=70.0,
+    )
+    with transaction() as con:
+        for cid in (saved_id, imported_id, rec_one, rec_two, rejected_id):
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.9 "
+                "WHERE candidate_id=?",
+                (cid,),
+            )
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action) VALUES(?, 'reject')",
+            (rejected_id,),
+        )
+        con.execute(
+            "INSERT INTO notification_deliveries(period_key, channel, status, recipient, candidate_ids) "
+            "VALUES('2026-W48', 'discord', 'sent', 'https://discord.com/api/webhooks/1/2', ?)",
+            (json.dumps([rec_one]),),
+        )
+
+    row_parse_calls = 0
+    orig_isbn_keys = identity_mod._isbn_match_keys
+
+    def counting_isbn_keys(item):
+        nonlocal row_parse_calls
+        row_parse_calls += 1
+        return orig_isbn_keys(item)
+
+    monkeypatch.setattr(identity_mod, "_isbn_match_keys", counting_isbn_keys)
+
+    # Cold overview: 2 reads + 2 shortlist (saved/imported) + 3 non-shortlist candidates (rec_one, rec_two, rejected_id) = 7 row parses
+    main_mod._READ_IDENTITY_CACHE.clear()
+    row_parse_calls = 0
+    payload = main_mod.overview_payload(recommendation_limit=24, decision_limit=24)
+    assert len(payload["recommendations"]) == 4
+    assert row_parse_calls == 7
+
+    # Warm overview: read index cached (0 reads) + 2 shortlist + 3 non-shortlist candidates = 5 row parses (1x per candidate)
+    row_parse_calls = 0
+    main_mod.overview_payload(recommendation_limit=24, decision_limit=24)
+    assert row_parse_calls == 5
+
+    # Warm recommendation_list: 2 shortlist + 2 active non-shortlist candidates = 4 row parses
+    row_parse_calls = 0
+    recs = recommendation_list(limit=24, include_imported=True)
+    assert len(recs) == 4
+    assert row_parse_calls == 4
+
+    # Warm digest_review: 2 shortlist + 1 digest candidate = 3 row parses
+    row_parse_calls = 0
+    review = main_mod.digest_review(period="2026-W48")
+    assert len(review["items"]) == 1
+    assert row_parse_calls == 3
+
+    # digest._candidate_rows: 2 reads + 2 shortlist + 2 recommended = 6 row parses (1x per row)
+    row_parse_calls = 0
+    digest_selected = _candidate_rows(
+        {"minimum_score": 80.0, "only_new": False, "maximum_books": 5},
+        include_seen=True,
+    )
+    assert len(digest_selected) == 2
+    assert row_parse_calls == 6
+
+    # quality._dedupe_and_hide: 2 active + 2 reads + 2 shortlist = 6 row parses (active reused across 3 passes)
+    row_parse_calls = 0
+    with transaction() as con:
+        _dedupe_and_hide(con)
+    assert row_parse_calls == 6
+
+    # score_all: 2 reads + 2 eligible candidates + 2 shelf items = 6 row parses (candidates reused across read + 2 shelf checks)
+    class FakeEmbedder:
+        name, model = "test", "single-pass-score"
+
+        async def embed(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    row_parse_calls = 0
+    assert asyncio.run(score_all(embedder=FakeEmbedder())) == 2
+    assert row_parse_calls == 6
