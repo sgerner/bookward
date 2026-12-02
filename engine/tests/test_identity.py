@@ -16,12 +16,28 @@ from afterword_engine.identity import (
     book_identity_match_index,
     book_identity_matches,
     book_openlibrary_work_id,
+    book_row_exact_and_prefix_match_keys,
     book_row_identity_match_keys,
     normalize_key,
     read_metadata_identity_hash,
 )
 from afterword_engine.main import recommendation_list
 from afterword_engine.scoring import score_all
+
+
+def test_read_identity_matches_precomputed_keys_with_unknown_author_fallback():
+    index = ReadIdentityIndex.from_reads([
+        {"title": "Dune", "author": "Frank Herbert"},
+        {"title": "A Book Without Attribution", "author": "Unknown author"},
+    ])
+    for candidate, expected in [
+        ({"title": "Dune: A Novel", "author": "Frank Herbert"}, True),
+        ({"title": "Dune: Messiah", "author": "Frank Herbert"}, False),
+        ({"title": "A Book Without Attribution", "author": "Example Author"}, True),
+    ]:
+        keys = book_row_exact_and_prefix_match_keys(candidate)
+        assert index.matches(candidate) is expected
+        assert index.matches(candidate, candidate_keys=keys) is expected
 
 
 @pytest.fixture()
