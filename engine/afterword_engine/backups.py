@@ -52,6 +52,19 @@ from .maintenance import (
 )
 from .secrets import clear_auth_registry_key_cache, installation_key, installation_key_path
 from .security import safe_error_message
+from .snapshot_manifests import (
+    BACKUP_TRIGGERS,
+    MANIFEST_MAX_BYTES,
+    MANIFEST_TEMP_PREFIX,
+    SAFETY_BACKUP_RETENTION_COUNT,
+    collect_snapshot_counts as _collect_snapshot_counts,
+    manifest_sidecar_path as _manifest_sidecar,
+    non_safety_backups,
+    partition_backups_for_retention,
+    read_snapshot_manifest as _read_snapshot_manifest,
+    remove_orphan_manifests,
+    write_snapshot_manifest as _write_snapshot_manifest,
+)
 from .tenancy import (
     ProfileDeletedError,
     allow_restore_database_access,
@@ -66,9 +79,6 @@ BACKUP_ID = re.compile(r"^bookward-(\d{8}T\d{6}Z)-([0-9a-f]{8})$")
 AUTH_BACKUP_ID = re.compile(r"^bookward-auth-(\d{8}T\d{6}Z)-([0-9a-f]{8})$")
 BACKUP_INTERVAL_MAX_HOURS = 24 * 30
 BACKUP_RETENTION_MAX = 100
-SAFETY_BACKUP_RETENTION_COUNT = 3
-BACKUP_TRIGGERS = ("scheduled", "manual", "safety")
-MANIFEST_MAX_BYTES = 64 * 1024
 _SNAPSHOT_TRIGGER: ContextVar[str] = ContextVar("bookward_snapshot_trigger", default="manual")
 PROFILE_BACKUP_FAILURE_RETRY_SECONDS = 3600
 LAST_ERROR_KEY = "backup_last_error"
@@ -269,130 +279,8 @@ def _key_sidecar(backup_path: Path) -> Path:
     return backup_path.with_name(f"{backup_path.stem}.secret.key")
 
 
-def _manifest_sidecar(backup_path: Path) -> Path:
-    return backup_path.with_name(f"{backup_path.stem}.manifest.json")
-
-
-def _collect_snapshot_counts(con: sqlite3.Connection) -> dict[str, int]:
-    tables = {
-        str(item[0])
-        for item in con.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        )
-    }
-    reads_count = (
-        int(con.execute("SELECT COUNT(*) FROM reads").fetchone()[0] or 0)
-        if "reads" in tables
-        else 0
-    )
-    shortlist_count = 0
-    if "candidates" in tables:
-        candidate_columns = {
-            str(item[1]) for item in con.execute("PRAGMA table_info(candidates)")
-        }
-        if "status" in candidate_columns:
-            shortlist_count = int(
-                con.execute(
-                    "SELECT COUNT(*) FROM candidates WHERE status IN ('saved', 'imported')"
-                ).fetchone()[0]
-                or 0
-            )
-        else:
-            shortlist_count = int(
-                con.execute("SELECT COUNT(*) FROM candidates").fetchone()[0] or 0
-            )
-    sources_count = (
-        int(con.execute("SELECT COUNT(*) FROM sources").fetchone()[0] or 0)
-        if "sources" in tables
-        else 0
-    )
-    return {
-        "reads_count": max(0, reads_count),
-        "shortlist_count": max(0, shortlist_count),
-        "sources_count": max(0, sources_count),
-    }
-
-
-def _write_snapshot_manifest(
-    backup_path: Path,
-    *,
-    trigger: str,
-    created_at: str,
-    counts: dict[str, int],
-) -> None:
-    """Write snapshot origin and content counts beside the snapshot, mode 0600."""
-
-    normalized_trigger = trigger if trigger in BACKUP_TRIGGERS else "manual"
-    sidecar = _manifest_sidecar(backup_path)
-    payload = json.dumps(
-        {
-            "version": 1,
-            "trigger": normalized_trigger,
-            "created_at": created_at,
-            "reads_count": int(counts.get("reads_count", 0)),
-            "shortlist_count": int(counts.get("shortlist_count", 0)),
-            "sources_count": int(counts.get("sources_count", 0)),
-        },
-        separators=(",", ":"),
-    ).encode("utf-8")
-    descriptor, name = tempfile.mkstemp(
-        prefix=".bookward-manifest-", suffix=".tmp", dir=sidecar.parent
-    )
-    os.fchmod(descriptor, 0o600)
-    temporary = Path(name)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, sidecar)
-        os.chmod(sidecar, 0o600)
-    except Exception:
-        temporary.unlink(missing_ok=True)
-        raise
-
-
-def _parse_manifest_count(value: object) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return None
-    return value
-
-
-def _read_snapshot_manifest(backup_path: Path) -> dict[str, str | int | None]:
-    defaults: dict[str, str | int | None] = {
-        "trigger": "unknown",
-        "reads_count": None,
-        "shortlist_count": None,
-        "sources_count": None,
-    }
-    sidecar = _manifest_sidecar(backup_path)
-    try:
-        if sidecar.is_symlink() or not sidecar.is_file():
-            return defaults
-        stat_result = sidecar.stat()
-        if stat_result.st_size <= 0 or stat_result.st_size > MANIFEST_MAX_BYTES:
-            return defaults
-        raw = json.loads(sidecar.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return defaults
-    if not isinstance(raw, dict):
-        return defaults
-    raw_trigger = raw.get("trigger")
-    trigger = (
-        raw_trigger
-        if isinstance(raw_trigger, str) and raw_trigger in BACKUP_TRIGGERS
-        else "unknown"
-    )
-    return {
-        "trigger": trigger,
-        "reads_count": _parse_manifest_count(raw.get("reads_count")),
-        "shortlist_count": _parse_manifest_count(raw.get("shortlist_count")),
-        "sources_count": _parse_manifest_count(raw.get("sources_count")),
-    }
-
-
 def _has_configured_key() -> bool:
-    return bool(os.getenv("AFTERWORD_SECRET_KEY", ""))
+    return bool(os.getenv("AFTERWORD_SECRET_KEY", "").strip())
 
 
 def _write_generated_key_sidecar(backup_path: Path) -> None:
@@ -575,9 +463,7 @@ def backup_status() -> dict:
             last_error = "Backup status is temporarily unavailable."
     storage = database_storage_metrics(backups)
     interval = backup_interval_hours()
-    regular_backups = [
-        item for item in backups if item.get("trigger") != "safety"
-    ]
+    regular_backups = non_safety_backups(backups)
     last_success = (
         regular_backups[0]["created_at"]
         if regular_backups
@@ -636,9 +522,7 @@ def backup_is_due(now: datetime | None = None) -> bool:
     interval = backup_interval_hours()
     if interval <= 0:
         return False
-    backups = [
-        item for item in list_backups() if item.get("trigger") != "safety"
-    ]
+    backups = non_safety_backups(list_backups())
     if not backups:
         return True
     latest = datetime.fromisoformat(backups[0]["created_at"])
@@ -1547,30 +1431,13 @@ def _prune_backups(*, expire_before: datetime | None = None) -> None:
         if selected_id:
             protected_ids.add(selected_id)
     retained = list_backups()
-    keep = []
-    expired = []
-    retention = backup_retention_count()
-    safety_retention = SAFETY_BACKUP_RETENTION_COUNT
-    regular_index = 0
-    safety_index = 0
-    for item in retained:
-        is_safety = item.get("trigger") == "safety"
-        bucket_index = safety_index if is_safety else regular_index
-        bucket_limit = safety_retention if is_safety else retention
-        if is_safety:
-            safety_index += 1
-        else:
-            regular_index += 1
-        if item["id"] in protected_ids:
-            keep.append(item)
-            continue
-        created_at = datetime.fromisoformat(item["created_at"])
-        if bucket_index >= bucket_limit or (
-            expire_before is not None and created_at <= expire_before
-        ):
-            expired.append(item)
-        else:
-            keep.append(item)
+    keep, expired = partition_backups_for_retention(
+        retained,
+        regular_limit=backup_retention_count(),
+        safety_limit=SAFETY_BACKUP_RETENTION_COUNT,
+        protected_ids=protected_ids,
+        expire_before=expire_before,
+    )
     retained_ids = {item["id"] for item in keep} | protected_ids
     for old in expired:
         if old["id"] in retained_ids:
@@ -1578,6 +1445,7 @@ def _prune_backups(*, expire_before: datetime | None = None) -> None:
         try:
             path = _backup_path(old["id"])
             path.unlink()
+            _remove_sidecars(path)
             _key_sidecar(path).unlink(missing_ok=True)
             _manifest_sidecar(path).unlink(missing_ok=True)
         except (OSError, BackupError):
@@ -1585,6 +1453,18 @@ def _prune_backups(*, expire_before: datetime | None = None) -> None:
     directory = backup_directory()
     if not directory.is_dir():
         return
+    for suffix in ("-wal", "-shm", "-journal"):
+        for wal_sidecar in directory.glob(f"bookward-*.sqlite3{suffix}"):
+            backup_id = wal_sidecar.name.removesuffix(f".sqlite3{suffix}")
+            if (
+                BACKUP_ID.fullmatch(backup_id)
+                and backup_id not in retained_ids
+                and not wal_sidecar.is_symlink()
+            ):
+                try:
+                    wal_sidecar.unlink(missing_ok=True)
+                except OSError:
+                    LOGGER.warning("Could not remove an orphaned Bookward SQLite sidecar")
     for sidecar in directory.glob("bookward-*.secret.key"):
         backup_id = sidecar.name.removesuffix(".secret.key")
         if backup_id not in retained_ids and not sidecar.is_symlink():
@@ -1592,13 +1472,7 @@ def _prune_backups(*, expire_before: datetime | None = None) -> None:
                 sidecar.unlink(missing_ok=True)
             except OSError:
                 LOGGER.warning("Could not remove an orphaned Bookward key recovery file")
-    for manifest_file in directory.glob("bookward-*.manifest.json"):
-        backup_id = manifest_file.name.removesuffix(".manifest.json")
-        if backup_id not in retained_ids and not manifest_file.is_symlink():
-            try:
-                manifest_file.unlink(missing_ok=True)
-            except OSError:
-                LOGGER.warning("Could not remove an orphaned Bookward backup manifest")
+    remove_orphan_manifests(directory, retained_ids)
 
 
 def purge_profile_backups(profile_id: str | None = None) -> int:
@@ -1621,7 +1495,7 @@ def purge_profile_backups(profile_id: str | None = None) -> int:
                     (name.startswith("bookward-") and not name.startswith("bookward-auth-"))
                     or name.startswith(".bookward-backup-")
                     or name.startswith(".bookward-key-")
-                    or name.startswith(".bookward-manifest-")
+                    or name.startswith(MANIFEST_TEMP_PREFIX)
                 ):
                     try:
                         entry.unlink(missing_ok=True)
@@ -2189,7 +2063,7 @@ def _validate_snapshot_key(backup_path: Path, key_sidecar: Path | None) -> None:
         raw_key = (
             key_sidecar.read_bytes().strip()
             if key_sidecar is not None
-            else os.getenv("AFTERWORD_SECRET_KEY", "").encode()
+            else os.getenv("AFTERWORD_SECRET_KEY", "").strip().encode()
         )
         cipher = Fernet(raw_key)
         uri = backup_path.resolve().as_uri() + "?mode=ro"

@@ -208,6 +208,9 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain("14 reads · 5 shortlisted · 3 sources");
     expect(body).toContain("12 reads · 4 shortlisted · 1 source");
     expect(body).toContain("1 read · 0 shortlisted · 2 sources");
+    expect(body).toContain("Dec 1, 2025, 12:00 AM UTC · Saved snapshot · 400 KB");
+    expect(body).not.toContain("null read");
+    expect(body).not.toContain("undefined");
     expect(body).toContain("central account registry");
     expect(body).toContain("bkw_");
 
