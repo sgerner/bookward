@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { getSharedRatingSession } from "./components/reader/shared-rating-session";
 import { createHistoryEditRefreshCoordinator } from "./history-edit-refresh";
 
 function jsonResponse(payload: unknown, status = 200) {
@@ -171,5 +172,60 @@ describe("createHistoryEditRefreshCoordinator", () => {
 
     expect(refreshDiscoverNow).toHaveBeenCalledTimes(1);
     expect(coordinator.isDiscoverDirty()).toBe(false);
+  });
+});
+
+describe("getSharedRatingSession history-edit refresh integration", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("forwards follow-up scoring job_id from PUT /api/reading-history/[id] to onHistoryEditCommitted and falls back to scoreRefreshListeners when absent", async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          item: { id: 12, rating: 5 },
+          job_id: "job-rating-99",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const session = getSharedRatingSession({});
+    const scoreRefreshListener = vi.fn();
+    session.subscribeScoreRefresh(scoreRefreshListener);
+    const onHistoryEditCommitted = vi.fn();
+    const announceSuccess = vi.fn();
+
+    session.setHandlers({
+      getProfileHeaders: () => ({ "x-bookward-profile": "alice-profile" }),
+      announceSuccess,
+      announceError: vi.fn(),
+      onHistoryEditCommitted,
+    });
+
+    await session.controller.update(
+      { id: 12, title: "Left Hand of Darkness", rating: null },
+      5,
+      "history",
+    );
+
+    expect(onHistoryEditCommitted).toHaveBeenCalledTimes(1);
+    expect(onHistoryEditCommitted).toHaveBeenCalledWith("job-rating-99");
+    expect(scoreRefreshListener).not.toHaveBeenCalled();
+
+    // Without onHistoryEditCommitted (standalone component mount), falls back to scoreRefreshListeners
+    session.setHandlers({
+      getProfileHeaders: () => ({ "x-bookward-profile": "alice-profile" }),
+      announceSuccess,
+      announceError: vi.fn(),
+    });
+    await session.controller.update(
+      { id: 12, title: "Left Hand of Darkness", rating: 5 },
+      4,
+      "history",
+    );
+    expect(scoreRefreshListener).toHaveBeenCalledTimes(1);
   });
 });
