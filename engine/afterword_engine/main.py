@@ -103,6 +103,7 @@ from .opml import (
     OPMLTooLargeError,
     export_sources_opml,
     import_opml_sources,
+    shutdown_opml_resolver,
 )
 from .jobs import enqueue_job, worker_loop
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, _vector_dimensions
@@ -1494,7 +1495,10 @@ async def lifespan(app):
                 # from serving. Its worker retries initialization with backoff.
                 LOGGER.exception("Could not initialize profile %s during startup", profile_id)
     if not settings.enable_background_loops:
-        yield
+        try:
+            yield
+        finally:
+            shutdown_opml_resolver()
         return
     stop = asyncio.Event()
     worker = asyncio.create_task(worker_loop(handle_job, stop))
@@ -1530,6 +1534,7 @@ async def lifespan(app):
     try:
         yield
     finally:
+        shutdown_opml_resolver()
         stop.set()
         try:
             done, pending = await asyncio.wait(
@@ -3488,6 +3493,7 @@ def _overview_job_state(connection) -> tuple[dict[str, bool], dict[str, Any]]:
             matched = True
         elif kind in {"candidate_quality", "candidate_quality_recovery"}:
             scoring_active = True
+            matched = True
         if matched and job_id:
             job_ids.append(job_id)
     source_ids.sort()
@@ -5739,7 +5745,7 @@ def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int, int, int
 
 def _source_toggle_job_id(
     source_id: int, source, became_enabled: bool, purged_demo: int
-) -> str | int | None:
+) -> int | None:
     if became_enabled and source["kind"] not in {"builtin", "association"}:
         if _completed_one_time_snapshot(source):
             return enqueue_job("score", dedupe=True)

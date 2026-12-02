@@ -10,7 +10,6 @@ import math
 import re
 import sqlite3
 import unicodedata
-from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
@@ -34,7 +33,6 @@ from .covers import (
     wait_for_openlibrary_request_slot,
 )
 from .database import (
-    connect,
     demote_orphaned_recommended_candidates,
     normalize_key,
     persist_metadata_field_provenance,
@@ -4751,6 +4749,8 @@ async def enrich_book_metadata(items):
     lookup_cache = {}
     google_books_api_key = (
         await asyncio.to_thread(private_setting, "association_google_books_api_key", "")
+        if profile_database_path().exists()
+        else ""
     ).strip()
 
     async with metadata_client() as client:

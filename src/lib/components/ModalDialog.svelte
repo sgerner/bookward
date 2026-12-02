@@ -18,6 +18,7 @@
 		onClose?: () => void;
 		closeOnBackdrop?: boolean;
 		restoreFocus?: boolean;
+		opener?: Element | null;
 		fallback?: ModalFocusTarget | readonly ModalFocusTarget[];
 	};
 
@@ -43,7 +44,12 @@
 		initialOptions: ModalDialogActionOptions = {},
 	) {
 		let options = initialOptions;
-		const previousFocus = typeof document !== 'undefined' ? document.activeElement : null;
+		let previousFocus =
+			options.opener !== undefined
+				? options.opener
+				: typeof document !== 'undefined'
+					? document.activeElement
+					: null;
 		const usedShowModal = typeof node.showModal === 'function';
 
 		if (usedShowModal) {
@@ -115,6 +121,9 @@
 		return {
 			update(nextOptions: ModalDialogActionOptions = {}) {
 				options = nextOptions;
+				if (nextOptions.opener !== undefined) {
+					previousFocus = nextOptions.opener;
+				}
 				focusTrap?.update({
 					opener: previousFocus,
 					fallback: options.fallback,
@@ -161,6 +170,7 @@
 		ariaDescribedby = undefined,
 		closeOnBackdrop = true,
 		restoreFocus = true,
+		opener = undefined,
 		fallback = undefined,
 		onClose = undefined,
 		class: className = '',
@@ -173,6 +183,7 @@
 		ariaDescribedby?: string;
 		closeOnBackdrop?: boolean;
 		restoreFocus?: boolean;
+		opener?: Element | null;
 		fallback?: ModalFocusTarget | readonly ModalFocusTarget[];
 		onClose?: () => void;
 		class?: string;
@@ -189,7 +200,7 @@
 
 {#if open}
 	<dialog
-		use:attachModalDialog={{ onClose, closeOnBackdrop, restoreFocus, fallback }}
+		use:attachModalDialog={{ onClose, closeOnBackdrop, restoreFocus, opener, fallback }}
 		{id}
 		aria-label={ariaLabel}
 		aria-labelledby={ariaLabelledby}

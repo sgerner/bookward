@@ -11,6 +11,25 @@ describe("source scan health formatting", () => {
     expect(sourceScanTone("2026-04-12T10:30:00Z", "ok:14")).toBe("healthy");
   });
 
+  it("reports Scanning… with an idle tone while a scan job is active", () => {
+    expect(
+      formatSourceScanStatus("2026-04-12T10:30:00Z", "error:Timeout", {
+        scanning: true,
+      }),
+    ).toBe("Scanning…");
+    expect(formatSourceScanStatus(null, null, true)).toBe("Scanning…");
+    expect(
+      sourceScanTone("2026-04-12T10:30:00Z", "error:Timeout", {
+        scanning: true,
+      }),
+    ).toBe("idle");
+    expect(
+      formatSourceScanStatus("2026-04-12T10:30:00Z", "ok:14", {
+        scanning: false,
+      }),
+    ).toBe("Scanned Apr 12");
+  });
+
   it("preserves the last good scan date alongside hostname errors", () => {
     expect(
       formatSourceScanStatus(

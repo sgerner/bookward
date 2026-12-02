@@ -1,4 +1,9 @@
 export type SourceScanTone = "healthy" | "warning" | "error" | "idle";
+export type SourceScanOptions = boolean | { scanning?: boolean };
+
+function isScanning(options?: SourceScanOptions): boolean {
+  return typeof options === "boolean" ? options : Boolean(options?.scanning);
+}
 
 export function formatScanDateLabel(value: string | null | undefined): string | null {
   if (!value) return null;
@@ -11,7 +16,9 @@ export function formatScanDateLabel(value: string | null | undefined): string | 
 export function sourceScanTone(
   value: string | null | undefined,
   status: string | null | undefined,
+  options?: SourceScanOptions,
 ): SourceScanTone {
+  if (isScanning(options)) return "idle";
   if (status?.startsWith("error:")) return "error";
   if (status === "empty:0" || status === "filtered:0" || status === "unverified:0") {
     return "warning";
@@ -23,7 +30,9 @@ export function sourceScanTone(
 export function formatSourceScanStatus(
   value: string | null | undefined,
   status: string | null | undefined,
+  options?: SourceScanOptions,
 ): string {
+  if (isScanning(options)) return "Scanning…";
   const goodDate = formatScanDateLabel(value);
   if (status?.startsWith("error:")) {
     const detail = status.slice("error:".length).trim().replace(/\s+/g, " ");
