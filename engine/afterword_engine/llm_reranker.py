@@ -32,6 +32,7 @@ from .http_bounds import (
 )
 from .identity import ReadIdentityIndex, book_identity, book_row_identity_match_keys
 from .security import (
+    redact_url,
     resolve_public_target,
     safe_error_message,
     sanitize_pinned_error_message,
@@ -1273,24 +1274,24 @@ def _resolve_allowed_hosts(
     }
 
 
-def _evaluate_llm_outbound_target(
+def _try_evaluate_llm_outbound_target(
     url: str,
     allowed_hosts: set[str] | None = None,
     *,
     mode: str = "",
     endpoint: str = "chat",
     has_api_key: bool = True,
-) -> _EvaluatedLLMTarget:
-    """Single outbound-target policy shared by URL validation, IP pinning, and redirect hops."""
+) -> tuple[_EvaluatedLLMTarget | None, str | None]:
+    """Evaluate outbound target rules and return either a validated target or a static error string."""
     adapter = get_llm_reranker_adapter(mode, allow_blank=True)
     if endpoint not in {"chat", "models", "base", "exact"}:
-        raise ValueError(f"Unsupported LLM endpoint target: {endpoint!r}")
+        return None, "Unsupported LLM endpoint target"
 
     cleaned = str(url or "").strip()
     if not cleaned:
-        raise ValueError("LLM API URL is required")
+        return None, "LLM API URL is required"
     if "\\" in cleaned or any(ord(ch) < 33 or ord(ch) == 127 for ch in cleaned):
-        raise ValueError("LLM API URL contains invalid characters")
+        return None, "LLM API URL contains invalid characters"
 
     parsed = urlparse(cleaned)
     if parsed.scheme == "https":
@@ -1300,28 +1301,28 @@ def _evaluate_llm_outbound_target(
         scheme = "http"
         default_port = 80
     else:
-        raise ValueError("LLM API URL must use HTTP or HTTPS")
+        return None, "LLM API URL must use HTTP or HTTPS"
 
     if not parsed.hostname:
-        raise ValueError("LLM API URL must include a hostname")
+        return None, "LLM API URL must include a hostname"
     if parsed.username or parsed.password or parsed.params:
-        raise ValueError("LLM API URL cannot contain credentials or URL parameters")
+        return None, "LLM API URL cannot contain credentials or URL parameters"
     if not adapter.allows_query_and_fragment and (parsed.query or parsed.fragment):
-        raise ValueError("Ollama URL cannot contain query parameters or fragments")
+        return None, "Ollama URL cannot contain query parameters or fragments"
 
     try:
         port_num = parsed.port
-    except ValueError as exc:
-        raise ValueError("Invalid port in LLM API URL") from exc
+    except ValueError:
+        return None, "Invalid port in LLM API URL"
 
     port_suffix = ""
     if port_num is not None:
         if not (1 <= port_num <= 65535):
-            raise ValueError("Invalid port in LLM API URL")
+            return None, "Invalid port in LLM API URL"
         if port_num != default_port:
             port_str = str(int(port_num))
             if not port_str.isdigit():
-                raise ValueError("Invalid port in LLM API URL")
+                return None, "Invalid port in LLM API URL"
             port_suffix = f":{port_str}"
 
     raw_path = parsed.path or ""
@@ -1333,11 +1334,11 @@ def _evaluate_llm_outbound_target(
         or ".." in unquoted_path.split("/")
         or not _SAFE_OPTIONAL_PATH_RE.fullmatch(raw_path)
     ):
-        raise ValueError("LLM API URL contains an invalid path")
+        return None, "LLM API URL contains an invalid path"
 
     raw_query = parsed.query or ""
     if raw_query and not _SAFE_LLM_QUERY_RE.fullmatch(raw_query):
-        raise ValueError("LLM API URL contains invalid query characters")
+        return None, "LLM API URL contains invalid query characters"
 
     hosts = _resolve_allowed_hosts(adapter, allowed_hosts)
     requested_host = parsed.hostname.lower().rstrip(".")
@@ -1347,11 +1348,13 @@ def _evaluate_llm_outbound_target(
     effective_has_key = adapter.requires_api_key or bool(has_api_key)
     if scheme == "http" and effective_has_key and matched_allowed is None:
         if adapter.mode == "cloud":
-            raise ValueError(
-                "LLM API URL must use HTTPS in cloud mode; switch to Ollama or OpenAI-compatible mode for local HTTP servers"
+            return (
+                None,
+                "LLM API URL must use HTTPS in cloud mode; switch to Ollama or OpenAI-compatible mode for local HTTP servers",
             )
-        raise ValueError(
-            "LLM API URL must use HTTPS when an API key is configured unless the host is allowlisted"
+        return (
+            None,
+            "LLM API URL must use HTTPS when an API key is configured unless the host is allowlisted",
         )
 
     effective_host = matched_allowed if matched_allowed is not None else requested_host
@@ -1361,7 +1364,7 @@ def _evaluate_llm_outbound_target(
         else effective_host
     )
     if not _SAFE_AUTHORITY_HOST_RE.fullmatch(authority_host):
-        raise ValueError("Invalid host in LLM API URL")
+        return None, "Invalid host in LLM API URL"
 
     authority = f"{authority_host}{port_suffix}"
     sanitized_url = f"{scheme}://{authority}{raw_path}"
@@ -1379,25 +1382,49 @@ def _evaluate_llm_outbound_target(
             ".." in endpoint_path.split("/")
             or not _SAFE_ENDPOINT_PATH_RE.fullmatch(endpoint_path)
         ):
-            raise ValueError("Invalid endpoint path in LLM API URL")
+            return None, "Invalid endpoint path in LLM API URL"
         canonical_url = f"{scheme}://{authority}{endpoint_path}{query_suffix}"
 
-    return _EvaluatedLLMTarget(
-        adapter=adapter,
-        scheme=scheme,
-        default_port=default_port,
-        port_suffix=port_suffix,
-        requested_host=requested_host,
-        effective_host=effective_host,
-        authority=authority,
-        raw_path=raw_path,
-        endpoint_path=endpoint_path,
-        query_suffix=query_suffix,
-        sanitized_url=sanitized_url,
-        canonical_url=canonical_url,
-        matched_allowed=matched_allowed,
-        effective_has_key=effective_has_key,
+    return (
+        _EvaluatedLLMTarget(
+            adapter=adapter,
+            scheme=scheme,
+            default_port=default_port,
+            port_suffix=port_suffix,
+            requested_host=requested_host,
+            effective_host=effective_host,
+            authority=authority,
+            raw_path=raw_path,
+            endpoint_path=endpoint_path,
+            query_suffix=query_suffix,
+            sanitized_url=sanitized_url,
+            canonical_url=canonical_url,
+            matched_allowed=matched_allowed,
+            effective_has_key=effective_has_key,
+        ),
+        None,
     )
+
+
+def _evaluate_llm_outbound_target(
+    url: str,
+    allowed_hosts: set[str] | None = None,
+    *,
+    mode: str = "",
+    endpoint: str = "chat",
+    has_api_key: bool = True,
+) -> _EvaluatedLLMTarget:
+    """Single outbound-target policy shared by URL validation, IP pinning, and redirect hops."""
+    target, error_message = _try_evaluate_llm_outbound_target(
+        url,
+        allowed_hosts=allowed_hosts,
+        mode=mode,
+        endpoint=endpoint,
+        has_api_key=has_api_key,
+    )
+    if error_message is not None or target is None:
+        raise ValueError(error_message or "Invalid LLM API URL")
+    return target
 
 
 def validate_llm_api_url(
@@ -1566,25 +1593,24 @@ def check_llm_rerank_offline_compatibility(
             "message": "Enter a local server URL to use offline LLM reranking.",
         }
 
-    try:
-        target = _evaluate_llm_outbound_target(
-            raw_url,
-            allowed_hosts=allowed_hosts,
-            mode=resolved_mode,
-            endpoint="chat",
-            has_api_key=has_key,
-        )
-    except ValueError as exc:
+    target, validation_error = _try_evaluate_llm_outbound_target(
+        raw_url,
+        allowed_hosts=allowed_hosts,
+        mode=resolved_mode,
+        endpoint="chat",
+        has_api_key=has_key,
+    )
+    if validation_error is not None or target is None:
         return {
             "offline_compatible": False,
             "compatible": False,
             "mode": resolved_mode,
-            "api_url": raw_url,
+            "api_url": redact_url(raw_url),
             "uses_models_dev_catalog": False,
             "host_allowlisted": False,
             "requires_api_key": False,
             "reason": "invalid_api_url",
-            "message": safe_error_message(exc),
+            "message": validation_error or "Invalid LLM API URL",
         }
 
     if target.matched_allowed is not None:

@@ -4249,6 +4249,18 @@ def test_offline_mode_compatibility_checks_and_airgapped_execution(
     assert public_oa["compatible"] is True
     assert public_oa["reason"] == "public_endpoint_requires_network"
 
+    invalid_url_compat = check_llm_rerank_offline_compatibility(
+        mode="ollama",
+        api_url="http://user:secret@ollama:11434?token=leak",
+        allowed_hosts={"ollama", "vllm"},
+    )
+    assert invalid_url_compat["offline_compatible"] is False
+    assert invalid_url_compat["compatible"] is False
+    assert invalid_url_compat["reason"] == "invalid_api_url"
+    assert "credentials" in invalid_url_compat["message"]
+    assert "secret" not in invalid_url_compat["api_url"]
+    assert "leak" not in invalid_url_compat["api_url"]
+
     # Simulate an air-gapped environment: external DNS fails and models.dev is unreachable
     def airgapped_dns(host, port, *args, **kwargs):
         raise socket.gaierror(socket.EAI_AGAIN, f"Offline: cannot resolve {host}")
