@@ -1635,5 +1635,3 @@ def test_sqlite_live_pipeline_replays_cutoffs_across_undo_rating_edits_and_same_
         assert by_cand_after[cand_read_edit["id"]]["label_kind"] == "rating_negative"
         assert by_cand_after[cand_same_day["id"]]["label"] is None
         assert by_cand_after[cand_undated_hist["id"]]["label"] is None
-
-
