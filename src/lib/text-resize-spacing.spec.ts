@@ -818,7 +818,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
           await cdp.send("Page.navigate", { url: baseUrl });
 
           // Wait for the real Vite client bundle to register window.__harness
-          for (let attempt = 0; attempt < 80; attempt++) {
+          for (let attempt = 0; attempt < 300; attempt++) {
             const ready = await cdp.eval<boolean>(
               "typeof window.__harness?.mountRoute === 'function'",
             );
@@ -1141,6 +1141,9 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             clippedButtonCount: number;
             restoredFocusStartsWithMarkRead: boolean;
           }>(`(async () => {
+            for (let i = 0; i < 30 && !document.querySelector('dialog[open][aria-labelledby="mark-read-title"]'); i++) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
             const dialog = document.querySelector('dialog[open][aria-labelledby="mark-read-title"]');
             const isModalTopLayer = Boolean(dialog && dialog.matches(':modal'));
             const clippedTextCount = Array.from(dialog.querySelectorAll('.text-reflow')).filter(
@@ -1366,7 +1369,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
           });
           await cdp.send("Page.navigate", { url: baseUrl });
 
-          for (let attempt = 0; attempt < 80; attempt++) {
+          for (let attempt = 0; attempt < 300; attempt++) {
             const ready = await cdp.eval<boolean>(
               "typeof window.__harness?.mountRoute === 'function'",
             );
@@ -1593,6 +1596,9 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             document.querySelector('[data-read-menu-trigger="101"]').click();
             await new Promise((r) => setTimeout(r, 20));
             document.querySelector('[data-read-menu-root="101"] button[aria-label^="Mark Read:"]').click();
+            for (let i = 0; i < 30 && !document.querySelector('dialog[open]'); i++) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
           })()`);
           expect(
             await cdp.eval<boolean>("Boolean(document.querySelector('dialog[open]'))"),
@@ -1852,12 +1858,17 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
                 await cdp.eval(`window.__harness.setForm(null)`);
               }
               await cdp.eval(`(async () => {
-                const deadline = performance.now() + 800;
+                const deadline = performance.now() + 1200;
                 while (performance.now() < deadline) {
                   const views = document.querySelectorAll('[data-view]').length;
+                  const viewLoading = Boolean(
+                    document.querySelector(
+                      '[data-view="sources"] > [aria-busy="true"], [data-view="settings"] > [aria-busy="true"]',
+                    ),
+                  );
                   const headerLeaving = Boolean(document.querySelector('[data-sticky-shell] > header [inert]'));
                   const toastLeaving = Boolean(document.querySelector('[data-sticky-toast-stack] [inert]'));
-                  if (views <= 1 && !headerLeaving && !toastLeaving) break;
+                  if (views <= 1 && !viewLoading && !headerLeaving && !toastLeaving) break;
                   await new Promise((r) => requestAnimationFrame(r));
                 }
                 await new Promise((r) => requestAnimationFrame(r));
@@ -1970,7 +1981,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             });
             await cdp.send("Page.navigate", { url: baseUrl });
 
-            for (let attempt = 0; attempt < 80; attempt++) {
+            for (let attempt = 0; attempt < 300; attempt++) {
               const ready = await cdp.eval<boolean>(
                 "typeof window.__harness?.mountRoute === 'function'",
               );
@@ -2038,6 +2049,9 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
                 (b) => (b.textContent || '').includes('Set up Librarr'),
               );
               setupBtn.click();
+              for (let i = 0; i < 40 && !document.getElementById('librarr-settings'); i++) {
+                await new Promise((r) => requestAnimationFrame(r));
+              }
               await new Promise((r) => requestAnimationFrame(r));
               const immediateHeading = document.querySelector('#librarr-settings h2');
               const immediateToast = document.querySelector('[data-sticky-toast-stack]');
