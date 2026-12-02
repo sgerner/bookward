@@ -261,6 +261,16 @@ html:has([data-sticky-shell]) {
 		0 0 0 4px var(--focus-ring-outer);
 }
 
+.focus-ring:not(:disabled):focus-visible {
+	z-index: 1;
+}
+
+.focus-ring.preset-filled-primary-500:not(:disabled):focus-visible {
+	box-shadow:
+		0 0 0 2px var(--focus-ring-swatch-inner),
+		0 0 0 4px var(--focus-ring-outer);
+}
+
 .focus-ring-inset:not(:disabled):focus-visible {
 	outline: 2px solid var(--focus-ring-outer);
 	outline-offset: -2px;
@@ -346,6 +356,7 @@ html:has([data-sticky-shell]) {
 	.focus-ring:not(:disabled):focus-visible {
 		outline: 2px solid Highlight;
 		outline-offset: 2px;
+		box-shadow: none;
 	}
 
 	.focus-ring-inset:not(:disabled):focus-visible {
