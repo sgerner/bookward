@@ -567,6 +567,14 @@ def validate_vector_artifacts(
                 or artifact.get("vector_sha256") != vector_sha256
             ):
                 raise error_cls("invalid_vector_checksum")
+            if (
+                artifact.get("artifact_hash") is not None
+                and artifact.get("artifact_hash") != artifact_hash
+            ) or (
+                artifact.get("vector_sha256") is not None
+                and artifact.get("vector_sha256") != vector_sha256
+            ):
+                raise error_cls("invalid_vector_checksum")
         descriptor = {
             "entity_type": entity_type,
             "entity_id": entity_id,
@@ -598,10 +606,11 @@ def enforce_archive_quota(
     non_vector_bytes: int,
     max_bytes: int,
     rotate_fn: Callable[..., Any],
+    used_bytes_fn: Callable[[Any], int] = archive_used_bytes,
     exclude_run_ids: Iterable[str] = (),
     error_cls: type[Exception] = EvidenceLimitError,
 ) -> int:
-    rotate_fn(
+    rotation = rotate_fn(
         connection,
         incoming_bytes=int(non_vector_bytes) + sum(unique_vector_bytes.values()),
         max_bytes=max_bytes,
@@ -624,7 +633,10 @@ def enforce_archive_quota(
         for artifact_hash, byte_len in unique_vector_bytes.items()
         if artifact_hash not in existing_hashes
     )
-    used_bytes = archive_used_bytes(connection)
+    if isinstance(rotation, Mapping) and rotation.get("used_bytes_after") is not None:
+        used_bytes = int(rotation["used_bytes_after"])
+    else:
+        used_bytes = int(used_bytes_fn(connection))
     if used_bytes + int(non_vector_bytes) + new_vector_bytes > int(max_bytes):
         raise error_cls("storage_quota_exceeded")
     return new_vector_bytes
@@ -739,6 +751,10 @@ def load_verified_vectors(
         )
         if (
             str(linked["encoding"]) != "float32-le"
+            or descriptor.get("encoding") != "float32-le"
+            or descriptor.get("backend") != str(linked["backend"])
+            or descriptor.get("model") != str(linked["model"])
+            or int(descriptor.get("dimensions") or 0) != dimensions
             or len(raw) != dimensions * 4
             or expected_artifact_hash != artifact_hash
             or expected_vector_sha256 != descriptor.get("vector_sha256")

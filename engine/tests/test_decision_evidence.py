@@ -1435,7 +1435,7 @@ def test_impression_fatigue_and_llm_reranker_replay_without_network_or_secret_le
         )
 
 
-def test_runtime_source_lineage_covers_all_modules_and_tracks_shared_archive_edits(
+def test_runtime_source_lineage_covers_all_twenty_one_modules_and_tracks_stage_edits(
     tmp_path: Path, monkeypatch
 ):
     import shutil
@@ -1492,7 +1492,7 @@ def test_runtime_source_lineage_covers_all_modules_and_tracks_shared_archive_edi
 
         (pkg_copy / "evidence_archive.py").write_text(
             (pkg_copy / "evidence_archive.py").read_text(encoding="utf-8")
-            + "\n# shared archive version bump\n",
+            + "\n# archive version bump\n",
             encoding="utf-8",
         )
         decision_evidence_module._runtime_source_lineage.cache_clear()

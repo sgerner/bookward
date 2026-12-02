@@ -17,7 +17,6 @@ from .embeddings import content_hash
 from .evidence_archive import (
     MAX_VECTOR_DIMENSIONS as MAX_SCORING_VECTOR_DIMENSIONS,
     SUPPORTED_ARCHIVE_SCHEMA_VERSIONS as SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS,
-    archive_used_bytes,
     bounded_materialize,
     build_vector_artifacts,
     canonical_json as _canonical_json,
@@ -360,7 +359,7 @@ def _insert_incomplete(connection, *, batch_id: str, evidence: Mapping[str, Any]
     bounded_reason = str(reason)[:80]
     captured_at = str(evidence.get("captured_at") or _utc_now())
     marker_bytes = 192 + len(bounded_reason.encode("utf-8")) + len(captured_at.encode("utf-8"))
-    used_bytes = archive_used_bytes(connection)
+    used_bytes = _decision_evidence._evidence_used_bytes(connection)
     if used_bytes + marker_bytes > _decision_evidence.MAX_STORED_EVIDENCE_BYTES:
         LOGGER.warning("Scoring batch evidence marker skipped because the shared evidence budget is full")
         return "unavailable"
@@ -462,6 +461,7 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
             non_vector_bytes=header_bytes + len(packed) + reference_bytes + read_reference_bytes,
             max_bytes=_decision_evidence.MAX_STORED_EVIDENCE_BYTES,
             rotate_fn=_decision_evidence.rotate_recommendation_evidence_if_needed,
+            used_bytes_fn=_decision_evidence._evidence_used_bytes,
             error_cls=_LimitError,
         )
     except _LimitError as exc:
