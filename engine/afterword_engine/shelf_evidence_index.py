@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import zlib
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
+
+from .evidence_archive import read_zlib_json_mapping
 
 
 GOODREADS_SHELF_PROVIDER = "goodreads"
@@ -751,13 +752,10 @@ def backfill_shelf_evidence_matches(con: sqlite3.Connection) -> None:
                     if brow["capture_status"] != "complete":
                         indexed_batch_ids.append(bid)
                         continue
-                    if brow["payload_encoding"] != "zlib-json" or not brow["payload"]:
-                        continue
-                    try:
-                        bpayload = json.loads(zlib.decompress(bytes(brow["payload"])))
-                    except Exception:
-                        continue
-                    if not isinstance(bpayload, Mapping):
+                    bpayload = read_zlib_json_mapping(
+                        brow["payload_encoding"], brow["payload"]
+                    )
+                    if bpayload is None:
                         continue
                     match_rows, fully_indexed = batch_payload_shelf_match_rows_with_status(
                         bid, bpayload
@@ -788,13 +786,10 @@ def backfill_shelf_evidence_matches(con: sqlite3.Connection) -> None:
                     if rrow["capture_status"] != "complete":
                         indexed_run_ids.append(rid)
                         continue
-                    if rrow["payload_encoding"] != "zlib-json" or not rrow["payload"]:
-                        continue
-                    try:
-                        rpayload = json.loads(zlib.decompress(bytes(rrow["payload"])))
-                    except Exception:
-                        continue
-                    if not isinstance(rpayload, Mapping):
+                    rpayload = read_zlib_json_mapping(
+                        rrow["payload_encoding"], rrow["payload"]
+                    )
+                    if rpayload is None:
                         continue
                     pools = rpayload.get("pools")
                     if not isinstance(pools, Mapping):

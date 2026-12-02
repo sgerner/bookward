@@ -1179,6 +1179,15 @@ def build_decision_evidence(
         base_items = _bounded_materialize(
             base_pool, limit=MAX_POOL_ITEMS, reason="pool_limit_exceeded"
         )
+        # A captured candidate identity alone costs 72 bytes plus its hash.
+        # Leave the exact quota check and any rotation to the writer transaction.
+        if (
+            base_items
+            and _evidence_used_bytes(connection) + 72 + 64 > MAX_STORED_EVIDENCE_BYTES
+            and not is_evidence_rotation_enabled(connection)
+            and any(_candidate_id(item) is not None for item in base_items)
+        ):
+            raise _EvidenceLimitError("storage_quota_exceeded")
         personalized_items = _bounded_materialize(
             personalized_pool, limit=MAX_POOL_ITEMS, reason="pool_limit_exceeded"
         )
