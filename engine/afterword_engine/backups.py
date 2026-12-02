@@ -256,8 +256,10 @@ def _auth_id_time(backup_id: str) -> datetime | None:
 
 def has_auth_backups() -> bool:
     directory = auth_backup_directory()
-    if not directory.is_dir():
+    if not directory.exists():
         return False
+    if directory.is_symlink() or not directory.is_dir():
+        return True
     try:
         for path in directory.iterdir():
             if path.is_symlink() or path.suffix != ".sqlite3":
@@ -266,6 +268,25 @@ def has_auth_backups() -> bool:
                 return True
     except OSError:
         LOGGER.exception("Could not inspect the identity-registry backup directory")
+        return True
+    return False
+
+
+def has_profile_backups() -> bool:
+    directory = backup_directory()
+    if not directory.exists():
+        return False
+    if directory.is_symlink() or not directory.is_dir():
+        return True
+    try:
+        for path in directory.iterdir():
+            if path.is_symlink() or path.suffix != ".sqlite3":
+                continue
+            if _id_time(path.stem) and path.is_file():
+                return True
+    except OSError:
+        LOGGER.exception("Could not inspect the private Bookward backup directory")
+        return True
     return False
 
 
@@ -377,8 +398,11 @@ def _set_last_error(message: str) -> None:
         else:
             _RESTORE_JOURNAL_ERRORS.pop(str(journal), None)
         return
+    live_path = profile_database_path()
+    if not live_path.is_file() or _file_size(live_path) == 0:
+        return
     try:
-        with database_lock(profile_database_path()).try_shared() as acquired:
+        with database_lock(live_path).try_shared() as acquired:
             if not acquired:
                 LOGGER.warning(
                     "Skipped persisting backup status while profile database is locked"
@@ -491,6 +515,8 @@ def _read_auth_restore_hold(path: Path) -> str | bool | None:
 
 
 def _recovery_hold_value() -> str | bool | None:
+    if _has_restore_journal():
+        return True
     path = profile_database_path()
     if not path.is_file():
         return None
@@ -522,8 +548,18 @@ def dismiss_recovery_hold(*, confirm: bool = False) -> dict:
     with _profile_backup_lock(live_path), database_lock(live_path):
         if _has_restore_journal():
             raise BackupError(RESTORE_FENCE_DETAIL)
-        with unbind_restore_epoch(), transaction() as con:
-            con.execute("DELETE FROM settings WHERE key=?", (RECOVERY_HOLD_KEY,))
+        if live_path.is_file():
+            if _file_size(live_path) == 0:
+                raise BackupError(
+                    "The profile database is not initialized; restore a snapshot or start Bookward before releasing the recovery hold."
+                )
+            try:
+                with unbind_restore_epoch(), transaction() as con:
+                    con.execute("DELETE FROM settings WHERE key=?", (RECOVERY_HOLD_KEY,))
+            except (sqlite3.Error, OSError) as exc:
+                raise BackupError(
+                    "The profile database is unavailable; restore a snapshot before releasing the recovery hold."
+                ) from exc
     return backup_status()
 
 
@@ -567,13 +603,20 @@ def dismiss_auth_recovery_hold(*, confirm: bool = False) -> dict:
 
     path = auth_path()
     with _AUTH_BACKUP_LOCK, _profile_backup_lock(path), database_lock(path):
-        if not path.is_file():
+        if not path.is_file() or _file_size(path) == 0:
             raise BackupError("The Bookward identity registry is not available.")
-        con = sqlite3.connect(path, timeout=30)
+        try:
+            con = sqlite3.connect(path, timeout=30)
+        except sqlite3.Error as exc:
+            raise BackupError("The Bookward identity registry is not available.") from exc
         try:
             con.execute("BEGIN IMMEDIATE")
             con.execute("DELETE FROM auth_meta WHERE key=?", (AUTH_BACKUP_HOLD_KEY,))
             con.commit()
+        except (sqlite3.Error, OSError) as exc:
+            if con.in_transaction:
+                con.rollback()
+            raise BackupError("The Bookward identity registry is not available.") from exc
         except Exception:
             if con.in_transaction:
                 con.rollback()
@@ -1599,7 +1642,10 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
             os.fsync(handle.fileno())
         # Protect the selected snapshot from retention pruning before taking
         # the safety copy, and preserve the operator safety copy itself.
-        safety_backup = create_auth_backup(prune=False) if live.is_file() else None
+        can_snapshot_live = (
+            live.is_file() and _file_size(live) > 0 and live_hold is not True
+        )
+        safety_backup = create_auth_backup(prune=False) if can_snapshot_live else None
         _replace_auth_registry(staged, live, on_replace=mark_replaced)
         _record_auth_backup_state(restore_at=datetime.now(UTC).isoformat(timespec="seconds"))
         return {"restored": True, "sessions_revoked": True, "api_tokens_revoked": True}
@@ -1712,7 +1758,7 @@ def _prune_backups(
         protected_ids.add(safety_id)
         if selected_id:
             protected_ids.add(selected_id)
-    if recovery_hold_active():
+    if recovery_hold_active() or auth_recovery_hold_active():
         return
     if preserve_ids:
         protected_ids.update(preserve_ids)
@@ -2197,11 +2243,34 @@ def clear_interrupted_restore_journal() -> bool:
     lock = database_lock(live_path)
     with (
         _profile_backup_lock(live_path),
+        unbind_restore_epoch(),
         lock.quiesce() as deadline,
         lock.exclusive(deadline),
     ):
         existed = _has_restore_journal()
         _clear_restore_journal()
+        if existed and has_profile_backups() and _file_size(live_path) > 0:
+            try:
+                with allow_restore_database_access(), transaction() as con:
+                    tables = {
+                        row[0]
+                        for row in con.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table' AND name='settings'"
+                        )
+                    }
+                    if "settings" in tables:
+                        con.execute(
+                            "INSERT OR IGNORE INTO settings(key,value,secret) VALUES(?,?,0)",
+                            (
+                                RECOVERY_HOLD_KEY,
+                                _utc_now().isoformat(timespec="seconds"),
+                            ),
+                        )
+            except (sqlite3.Error, OSError):
+                LOGGER.warning(
+                    "Could not persist recovery hold after clearing restore journal; failing closed on subsequent checks",
+                    exc_info=True,
+                )
         return existed
 
 
@@ -2281,6 +2350,18 @@ def recover_interrupted_restore() -> bool:
             safety_key, clear_key = _rollback_key_for_snapshot(
                 safety_path, journal, had_key_file
             )
+            existing_live_hold = _read_profile_restore_hold(
+                live_path, treat_uninitialized_as_held=False
+            )
+            safety_hold = _read_profile_restore_hold(
+                safety_path, treat_uninitialized_as_held=False
+            )
+            if isinstance(existing_live_hold, str):
+                rollback_hold_at = existing_live_hold
+            elif isinstance(safety_hold, str):
+                rollback_hold_at = safety_hold
+            else:
+                rollback_hold_at = _utc_now().isoformat(timespec="seconds")
             live_parent = live_path.parent
             live_parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             staged, next_epoch = _stage_restored_database(
@@ -2288,6 +2369,7 @@ def recover_interrupted_restore() -> bool:
                 live_parent,
                 minimum_epoch=_read_file_restore_epoch(live_path),
                 migrate=True,
+                recovery_hold_at=rollback_hold_at,
             )
             try:
                 if clear_key:
@@ -2766,6 +2848,7 @@ def restore_backup(backup_id: str) -> dict:
                                     live_path.parent,
                                     minimum_epoch=_read_file_restore_epoch(live_path),
                                     migrate=True,
+                                    recovery_hold_at=hold_timestamp,
                                 )
                                 if clear_key:
                                     _replace_live_database(

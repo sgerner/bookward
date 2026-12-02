@@ -87,7 +87,7 @@ describe('admin identity backup recovery hold', () => {
 		engine.mockReset();
 	});
 
-	it('loads identity recovery hold status and requires confirmation before dismissal', async () => {
+	it('loads read-only identity recovery hold status with CLI release guidance and exposes no browser dismiss action', async () => {
 		const accounts = {
 			accounts: [
 				{
@@ -151,6 +151,7 @@ describe('admin identity backup recovery hold', () => {
 		expect(data.identityBackup?.backups[0].id).toBe(
 			'bookward-auth-20261120T190000Z-aaaa1111'
 		);
+		expect('dismissIdentityHold' in actions).toBe(false);
 
 		const rendered = render(AdminPage, {
 			props: {
@@ -169,16 +170,14 @@ describe('admin identity backup recovery hold', () => {
 			}
 		});
 		expect(rendered.body).toContain('Recovery hold · backups paused');
-		expect(rendered.body).toContain('Bookward initialized a new account registry');
-		expect(rendered.body).toContain('even after an offline restore');
-		expect(rendered.body).toContain('Release recovery hold &amp; resume backups');
 		expect(rendered.body).toContain(
-			'afterword_engine.auth_admin restore bookward-auth-20261120T190000Z-aaaa1111 --confirm'
+			'Recovery hold active — scheduled identity backups are paused'
 		);
 		expect(rendered.body).toContain(
-			'value="bookward-auth-20261120T190000Z-aaaa1111" selected'
+			'afterword_engine.auth_admin release-hold auth --confirm'
 		);
-		expect(rendered.body).toContain('?/dismissIdentityHold');
+		expect(rendered.body).not.toContain('?/dismissIdentityHold');
+		expect(rendered.body).not.toContain('identityBackupId');
 
 		const unreadableRendered = render(AdminPage, {
 			props: {
@@ -209,44 +208,10 @@ describe('admin identity backup recovery hold', () => {
 		expect(unreadableRendered.body).toContain(
 			'Bookward could not read recovery-hold status from the account registry'
 		);
-		expect(unreadableRendered.body).not.toContain('initialized a new account registry');
+		expect(unreadableRendered.body).not.toContain(
+			'Recovery hold active — scheduled identity backups are paused'
+		);
 		expect(unreadableRendered.body).not.toContain('?/dismissIdentityHold');
-
-		engine.mockReset();
-		const rejected = await actions.dismissIdentityHold!({
-			request: new Request('https://bookward.test/admin', {
-				method: 'POST',
-				body: new FormData()
-			})
-		} as never);
-		expect(rejected).toMatchObject({
-			status: 400,
-			data: {
-				formId: 'dismissIdentityHold',
-				error: true
-			}
-		});
-		expect(engine).not.toHaveBeenCalled();
-
-		engine.mockResolvedValueOnce({ dismissed: true });
-		const body = new FormData();
-		body.set('confirm', 'KEEP');
-		await expect(
-			actions.dismissIdentityHold!({
-				request: new Request('https://bookward.test/admin', {
-					method: 'POST',
-					body
-				})
-			} as never)
-		).resolves.toEqual({
-			formId: 'dismissIdentityHold',
-			message:
-				'Account-registry recovery hold dismissed. Scheduled backups have resumed.'
-		});
-		expect(engine).toHaveBeenCalledWith('/admin/auth-backups/recovery-hold/dismiss', {
-			method: 'POST',
-			body: JSON.stringify({ confirm: true })
-		});
 	});
 });
 

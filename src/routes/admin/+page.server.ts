@@ -208,29 +208,6 @@ export const actions: Actions = {
 			return failure(formId, error, mappedFieldErrors);
 		}
 	},
-	dismissIdentityHold: async ({ request }) => {
-		const form = await request.formData();
-		if (String(form.get('confirm') || '').trim() !== 'KEEP') {
-			return fail(400, {
-				formId: 'dismissIdentityHold',
-				message: 'Confirm keeping the current account registry before resuming scheduled backups.',
-				error: true as const,
-				fieldErrors: {}
-			});
-		}
-		try {
-			await engine('/admin/auth-backups/recovery-hold/dismiss', {
-				method: 'POST',
-				body: JSON.stringify({ confirm: true })
-			});
-			return {
-				formId: 'dismissIdentityHold',
-				message: 'Account-registry recovery hold dismissed. Scheduled backups have resumed.'
-			};
-		} catch (error) {
-			return failure('dismissIdentityHold', error);
-		}
-	},
 	unlock: async ({ request }) => {
 		const form = await request.formData();
 		const account_id = String(form.get('account_id') || '').trim();

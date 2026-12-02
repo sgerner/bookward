@@ -2963,7 +2963,7 @@ describe("page actions", () => {
     });
   });
 
-  it("exposes recovery hold status and requires confirmation before dismissing or overriding a hold", async () => {
+  it("exposes recovery hold status without a browser dismiss action and forwards confirmed manual backup requests", async () => {
     const overview = {
       recommendations: [],
       history: [],
@@ -3022,47 +3022,33 @@ describe("page actions", () => {
     expect(loaded.backupStatus.backups[0].id).toBe(
       "bookward-20261120T190000Z-aaaa1111",
     );
+    expect("dismissRecoveryHold" in actions).toBe(false);
 
     fetchMock.mockClear();
-    const unconfirmedDismiss = await actions.dismissRecoveryHold!({
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          detail:
+            "A recovery hold is active for this profile database. Confirm creating a manual snapshot while keeping the recovery hold active.",
+        }),
+        {
+          status: 409,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    const unconfirmedCreate = await actions.createBackup!({
       request: new Request("http://afterword.test", {
         method: "POST",
         body: new FormData(),
       }),
     } as never);
-    expect(unconfirmedDismiss).toMatchObject({ status: 400 });
-    expect(fetchMock).not.toHaveBeenCalled();
-
-    fetchMock.mockResolvedValueOnce(
-      new Response(JSON.stringify({ dismissed: true }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }),
-    );
-    const confirmedBody = new FormData();
-    confirmedBody.set("confirm", "KEEP");
-    await expect(
-      actions.dismissRecoveryHold!({
-        request: new Request("http://afterword.test", {
-          method: "POST",
-          body: confirmedBody,
-        }),
-      } as never),
-    ).resolves.toEqual({
-      message:
-        "Recovery hold dismissed. Scheduled backups have resumed for this database.",
-      delta: {
-        backupStatus: {
-          recovery_hold: false,
-          recovery_hold_at: null,
-        },
-      },
-    });
+    expect(unconfirmedCreate).toMatchObject({ status: 409 });
     expect(fetchMock).toHaveBeenCalledWith(
-      "http://127.0.0.1:8000/api/backups/recovery-hold/dismiss",
+      "http://127.0.0.1:8000/api/backups/create",
       expect.objectContaining({
         method: "POST",
-        body: JSON.stringify({ confirm: true }),
+        body: JSON.stringify({}),
       }),
     );
 
@@ -3084,7 +3070,7 @@ describe("page actions", () => {
       ),
     );
     const createBody = new FormData();
-    createBody.set("confirmClearHold", "CONFIRM");
+    createBody.set("confirmRecoveryHold", "CONFIRM");
     const createdResult = await actions.createBackup!({
       request: new Request("http://afterword.test", {
         method: "POST",
@@ -3103,7 +3089,7 @@ describe("page actions", () => {
       "http://127.0.0.1:8000/api/backups/create",
       expect.objectContaining({
         method: "POST",
-        body: JSON.stringify({ confirm_clear_hold: true }),
+        body: JSON.stringify({ confirm_recovery_hold: true }),
       }),
     );
   });

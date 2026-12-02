@@ -1040,6 +1040,19 @@ def _safe_has_restore_journal(profile_id: str) -> bool:
         return False
 
 
+def _safe_has_recovery_hold(profile_id: str) -> bool:
+    from . import backups
+    from .tenancy import profile_database_path
+
+    try:
+        db_path = profile_database_path(profile_id)
+    except ValueError:
+        return False
+    return bool(
+        backups._read_profile_restore_hold(db_path, treat_uninitialized_as_held=False)
+    )
+
+
 def accounts_list():
     now_dt = utc_now()
     cutoff = iso(now_dt - LOGIN_LOCKOUT_WINDOW)
@@ -2233,7 +2246,7 @@ def profile_ids(active_only: bool = True) -> list[str]:
         return [row[0] for row in con.execute(f"SELECT id FROM profiles {where} ORDER BY created_at,id")]
 
 
-def profiles_journal_summary() -> list[dict]:
+def profiles_journal_summary(*, include_recovery_hold: bool = False) -> list[dict]:
     from .database import is_profile_tombstoned
 
     rows: list[dict] = []
@@ -2258,30 +2271,31 @@ def profiles_journal_summary() -> list[dict]:
                     continue
             except ValueError:
                 pass
-            rows.append(
-                {
-                    "profile_id": pid,
-                    "profile_display_name": str(row["profile_display_name"] or ""),
-                    "profile_status": str(row["profile_status"] or "active"),
-                    "account_id": str(row["account_id"]) if row["account_id"] else None,
-                    "username": str(row["username"]) if row["username"] else None,
-                    "account_display_name": str(row["account_display_name"]) if row["account_display_name"] else None,
-                    "account_status": str(row["account_status"]) if row["account_status"] else None,
-                    "has_restore_journal": _safe_has_restore_journal(pid),
-                }
-            )
+            entry = {
+                "profile_id": pid,
+                "profile_display_name": str(row["profile_display_name"] or ""),
+                "profile_status": str(row["profile_status"] or "active"),
+                "account_id": str(row["account_id"]) if row["account_id"] else None,
+                "username": str(row["username"]) if row["username"] else None,
+                "account_display_name": str(row["account_display_name"]) if row["account_display_name"] else None,
+                "account_status": str(row["account_status"]) if row["account_status"] else None,
+                "has_restore_journal": _safe_has_restore_journal(pid),
+            }
+            if include_recovery_hold:
+                entry["has_recovery_hold"] = _safe_has_recovery_hold(pid)
+            rows.append(entry)
     if "legacy" not in seen_ids:
-        rows.insert(
-            0,
-            {
-                "profile_id": "legacy",
-                "profile_display_name": "My profile",
-                "profile_status": "active",
-                "account_id": None,
-                "username": None,
-                "account_display_name": None,
-                "account_status": None,
-                "has_restore_journal": _safe_has_restore_journal("legacy"),
-            },
-        )
+        legacy_entry = {
+            "profile_id": "legacy",
+            "profile_display_name": "My profile",
+            "profile_status": "active",
+            "account_id": None,
+            "username": None,
+            "account_display_name": None,
+            "account_status": None,
+            "has_restore_journal": _safe_has_restore_journal("legacy"),
+        }
+        if include_recovery_hold:
+            legacy_entry["has_recovery_hold"] = _safe_has_recovery_hold("legacy")
+        rows.insert(0, legacy_entry)
     return rows

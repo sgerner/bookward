@@ -166,15 +166,17 @@ describe("+page.svelte URL state & Read history initial render", () => {
       },
     });
     expect(persistedRender.body).toContain("Recovery hold · backups paused");
-    expect(persistedRender.body).toContain("Bookward initialized a new profile database");
     expect(persistedRender.body).toContain(
-      "even after restoring a backup or creating a manual snapshot",
+      "Recovery hold active — scheduled backups are paused",
     );
-    expect(persistedRender.body).toContain("Release recovery hold &amp; resume backups");
+    expect(persistedRender.body).toContain(
+      "afterword_engine.auth_admin release-hold",
+    );
     expect(persistedRender.body).toContain(
       "Snapshot this current database while keeping the recovery hold active",
     );
-    expect(persistedRender.body).toContain("?/dismissRecoveryHold");
+    expect(persistedRender.body).toContain('name="confirmRecoveryHold"');
+    expect(persistedRender.body).not.toContain("?/dismissRecoveryHold");
 
     const unreadableData = createPageData();
     Object.assign(unreadableData.backupStatus, {
@@ -203,7 +205,10 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(unreadableRender.body).toContain(
       "Bookward could not read recovery-hold status from the current profile database",
     );
-    expect(unreadableRender.body).not.toContain("initialized a new profile database");
+    expect(unreadableRender.body).not.toContain(
+      "Recovery hold active — scheduled backups are paused",
+    );
+    expect(unreadableRender.body).toContain('name="confirmRecoveryHold"');
     expect(unreadableRender.body).not.toContain("?/dismissRecoveryHold");
   });
 

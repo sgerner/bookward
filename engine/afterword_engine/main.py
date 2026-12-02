@@ -57,8 +57,6 @@ from .backups import (
     backup_status,
     compact_database,
     create_backup,
-    dismiss_auth_recovery_hold,
-    dismiss_recovery_hold,
     has_pending_auth_backup_scrubs,
     has_restore_journal,
     identity_backup_status,
@@ -2389,10 +2387,6 @@ class BackupCreateIn(BaseModel):
     confirm_recovery_hold: bool = False
 
 
-class RecoveryHoldDismissIn(BaseModel):
-    confirm: bool = False
-
-
 @app.get("/api/backups")
 def get_backup_status():
     return backup_status()
@@ -2402,21 +2396,6 @@ def get_backup_status():
 def get_identity_backup_status(request: Request):
     _require_admin(request)
     return identity_backup_status()
-
-
-@app.post("/admin/auth-backups/recovery-hold/dismiss")
-def dismiss_identity_backup_hold(payload: RecoveryHoldDismissIn, request: Request):
-    _require_admin(request)
-    if not payload.confirm:
-        raise HTTPException(
-            400,
-            "Confirm keeping the current account registry before resuming scheduled backups.",
-        )
-    try:
-        status = dismiss_auth_recovery_hold(confirm=True)
-    except BackupError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    return {"dismissed": True, "status": status}
 
 
 @app.post("/api/backups/create")
@@ -2434,20 +2413,6 @@ def make_backup(payload: BackupCreateIn | None = Body(default=None)):
     except BackupError as exc:
         raise HTTPException(500, str(exc)) from exc
     return {"backup": created, "status": backup_status()}
-
-
-@app.post("/api/backups/recovery-hold/dismiss")
-def dismiss_database_backup_hold(payload: RecoveryHoldDismissIn):
-    if not payload.confirm:
-        raise HTTPException(
-            400,
-            "Confirm keeping the current database before resuming scheduled backups.",
-        )
-    try:
-        status = dismiss_recovery_hold(confirm=True)
-    except BackupError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    return {"dismissed": True, "status": status}
 
 
 class StorageRetentionIn(BaseModel):

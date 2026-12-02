@@ -650,7 +650,7 @@ export const actions: Actions = {
         {
           method: "POST",
           body: JSON.stringify(
-            confirmHold ? { confirm_clear_hold: true } : {},
+            confirmHold ? { confirm_recovery_hold: true } : {},
           ),
         },
         10 * 60_000,
@@ -672,39 +672,6 @@ export const actions: Actions = {
               },
             }
           : {}),
-      };
-    } catch (error) {
-      return fail(engineStatus(error), { message: message(error) });
-    }
-  },
-  dismissRecoveryHold: async ({ request }) => {
-    const data = await request.formData();
-    if (formText(data, "confirm") !== "KEEP")
-      return fail(400, {
-        message:
-          "Confirm keeping the current database before resuming scheduled backups.",
-      });
-    try {
-      const result = await engine<{
-        dismissed?: boolean;
-        status?: Partial<BackupStatus>;
-      }>("/api/backups/recovery-hold/dismiss", {
-        method: "POST",
-        body: JSON.stringify({ confirm: true }),
-      });
-      return {
-        message:
-          "Recovery hold dismissed. Scheduled backups have resumed for this database.",
-        delta: {
-          backupStatus:
-            result?.status && typeof result.status === "object"
-              ? {
-                  ...result.status,
-                  recovery_hold: Boolean(result.status.recovery_hold),
-                  recovery_hold_at: result.status.recovery_hold_at ?? null,
-                }
-              : { recovery_hold: false, recovery_hold_at: null },
-        },
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });

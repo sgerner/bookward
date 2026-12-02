@@ -3388,7 +3388,7 @@ def initialize(*, seed_demo: bool = True):
             if not has_legacy_rows:
                 from . import backups
 
-                has_surviving_backups = bool(backups.list_backups())
+                has_surviving_backups = backups.has_profile_backups()
         for version, script in MIGRATIONS:
             if version in applied:
                 continue

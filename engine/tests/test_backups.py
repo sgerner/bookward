@@ -5,6 +5,7 @@ import sqlite3
 import stat
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1420,9 +1421,13 @@ def test_multi_profile_recovery_hold_restore_and_dismissal_preserve_retention_on
         assert backups.backup_is_due() is True
 
 
-def test_recovery_hold_api_exposes_safe_metadata_and_requires_confirmation(
-    tmp_path: Path, monkeypatch
+def test_recovery_hold_api_is_read_only_for_release_and_cli_releases_holds(
+    tmp_path: Path, monkeypatch, capsys, caplog
 ):
+    import subprocess
+    import sys
+    from afterword_engine import auth_admin
+
     monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
     monkeypatch.setattr(settings, "backup_dir", "")
     monkeypatch.setattr(settings, "backup_interval_hours", 24)
@@ -1430,14 +1435,16 @@ def test_recovery_hold_api_exposes_safe_metadata_and_requires_confirmation(
     monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
     monkeypatch.delenv("AFTERWORD_AUTH_PASSWORD", raising=False)
 
+    owner_cred = f"pw-{uuid.uuid4().hex}"
+    secret_val = f"tok-{uuid.uuid4().hex}"
     profiles.initialize_auth()
-    profiles.create_first_admin("owner", "owner-password-with-enough-length")
+    profiles.create_first_admin("owner", owner_cred)
     with profile_scope("legacy"):
         initialize(seed_demo=False)
         with transaction() as con:
             con.execute(
                 "INSERT INTO settings(key,value,secret) VALUES(?,?,1)",
-                ("api_hold_secret", seal("top-secret-token")),
+                ("api_hold_secret", seal(secret_val)),
             )
         aged = _backdate_profile_snapshot(
             backups.create_backup()["id"],
@@ -1450,8 +1457,10 @@ def test_recovery_hold_api_exposes_safe_metadata_and_requires_confirmation(
 
     _wipe_live_data_volume(tmp_path)
     profiles.initialize_auth()
-    admin = profiles.create_first_admin("new-admin", "new-admin-password-long")
-    reader = profiles.create_account("new-reader", "new-reader-password-long")
+    admin_cred = f"pw-{uuid.uuid4().hex}"
+    reader_cred = f"pw-{uuid.uuid4().hex}"
+    admin = profiles.create_first_admin("new-admin", admin_cred)
+    reader = profiles.create_account("new-reader", reader_cred)
     with profile_scope("legacy"):
         initialize()
     with profile_scope(reader["profile_id"]):
@@ -1464,6 +1473,28 @@ def test_recovery_hold_api_exposes_safe_metadata_and_requires_confirmation(
     admin_headers = {"x-bookward-session": admin_session}
     reader_headers = {"x-bookward-session": reader_session}
 
+    # Reconciled with #437: recovery-hold dismissal is CLI-only, not exposed over HTTP.
+    openapi_paths = app.openapi()["paths"]
+    assert "/api/backups/recovery-hold/dismiss" not in openapi_paths
+    assert "/admin/auth-backups/recovery-hold/dismiss" not in openapi_paths
+    for headers in (reader_headers, admin_headers):
+        assert (
+            client.post(
+                "/api/backups/recovery-hold/dismiss",
+                json={"confirm": True},
+                headers=headers,
+            ).status_code
+            == 404
+        )
+        assert (
+            client.post(
+                "/admin/auth-backups/recovery-hold/dismiss",
+                json={"confirm": True},
+                headers=headers,
+            ).status_code
+            == 404
+        )
+
     profile_status = client.get("/api/backups", headers=admin_headers)
     assert profile_status.status_code == 200
     payload = profile_status.json()
@@ -1471,22 +1502,23 @@ def test_recovery_hold_api_exposes_safe_metadata_and_requires_confirmation(
     assert payload["backups"][0]["id"] == aged
     assert str(tmp_path) not in profile_status.text
     assert "secret.key" not in profile_status.text
-    assert "top-secret-token" not in profile_status.text
+    assert secret_val not in profile_status.text
+
+    auth_status = client.get("/admin/auth-backups", headers=admin_headers)
+    assert auth_status.status_code == 200
+    auth_payload = auth_status.json()
+    assert auth_payload["recovery_hold"] is True
+    assert auth_payload["backups"][0]["id"] == aged_auth
+    assert str(tmp_path) not in auth_status.text
+    assert client.get("/admin/auth-backups", headers=reader_headers).status_code == 403
 
     blocked_create = client.post("/api/backups/create", json={}, headers=admin_headers)
     assert blocked_create.status_code == 409
     assert [item["id"] for item in backups.list_backups()] == [aged]
 
-    blocked_dismiss = client.post(
-        "/api/backups/recovery-hold/dismiss",
-        json={"confirm": False},
-        headers=admin_headers,
-    )
-    assert blocked_dismiss.status_code == 400
-
     confirmed_create = client.post(
         "/api/backups/create",
-        json={"confirm_clear_hold": True},
+        json={"confirm_recovery_hold": True},
         headers=admin_headers,
     )
     assert confirmed_create.status_code == 200
@@ -1498,49 +1530,125 @@ def test_recovery_hold_api_exposes_safe_metadata_and_requires_confirmation(
     ]
     assert (backups.backup_directory() / f"{aged}.secret.key").is_file()
 
-    # Unconfirmed create is still blocked until the hold is explicitly dismissed.
+    # Legacy alias confirm_clear_hold remains accepted and also keeps recovery_hold=True.
+    alias_create = client.post(
+        "/api/backups/create",
+        json={"confirm_clear_hold": True},
+        headers=admin_headers,
+    )
+    assert alias_create.status_code == 200
+    assert alias_create.json()["status"]["recovery_hold"] is True
+    assert len(alias_create.json()["status"]["backups"]) == 3
+
+    # Unconfirmed create is still blocked until the hold is explicitly released via CLI.
     assert (
         client.post("/api/backups/create", json={}, headers=admin_headers).status_code
         == 409
     )
-    dismissed_profile = client.post(
-        "/api/backups/recovery-hold/dismiss",
-        json={"confirm": True},
-        headers=admin_headers,
-    )
-    assert dismissed_profile.status_code == 200
-    assert dismissed_profile.json()["status"]["recovery_hold"] is False
 
-    auth_status = client.get("/admin/auth-backups", headers=admin_headers)
-    assert auth_status.status_code == 200
-    auth_payload = auth_status.json()
-    assert auth_payload["recovery_hold"] is True
-    assert auth_payload["backups"][0]["id"] == aged_auth
-    assert str(tmp_path) not in auth_status.text
+    # CLI holds lists active holds by default, and --all includes clear profiles.
+    capsys.readouterr()
+    auth_admin.main(["holds"])
+    holds_out = capsys.readouterr().out
+    assert "auth-registry\tstatus=active\taccount=-\theld" in holds_out
+    assert "legacy\tstatus=active\taccount=new-admin\theld" in holds_out
+    assert reader["profile_id"] not in holds_out
 
+    auth_admin.main(["holds", "--all"])
+    holds_all_out = capsys.readouterr().out
     assert (
-        client.post(
-            "/admin/auth-backups/recovery-hold/dismiss",
-            json={"confirm": True},
-            headers=reader_headers,
-        ).status_code
-        == 403
+        f"{reader['profile_id']}\tstatus=active\taccount=new-reader\tclear"
+        in holds_all_out
     )
+
+    # CLI release-hold requires --confirm and rejects unknown/tombstoned/fenced targets.
+    with pytest.raises(SystemExit) as missing_confirm:
+        auth_admin.main(["release-hold", "legacy"])
+    assert missing_confirm.value.code == 2
+    assert "--confirm" in capsys.readouterr().err
+    assert backups.recovery_hold_active() is True
+
+    with pytest.raises(SystemExit) as bad_target:
+        auth_admin.main(["release-hold", "bad\r\ntarget", "--confirm"])
+    assert bad_target.value.code == 2
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as missing_profile:
+        auth_admin.main(
+            ["release-hold", "00000000000000000000000000000000", "--confirm"]
+        )
+    assert missing_profile.value.code == 2
+    capsys.readouterr()
+
+    tomb_cred = f"pw-{uuid.uuid4().hex}"
+    tomb_acct = profiles.create_account("tomb-reader", tomb_cred)
+    tomb_pid = tomb_acct["profile_id"]
+    profiles.delete_account(tomb_acct["id"], actor_account_id=admin["id"])
+    with pytest.raises(SystemExit) as tomb_err:
+        auth_admin.main(["release-hold", tomb_pid, "--confirm"])
+    assert tomb_err.value.code == 2
+    tomb_err_text = capsys.readouterr().err
     assert (
-        client.post(
-            "/admin/auth-backups/recovery-hold/dismiss",
-            json={"confirm": False},
-            headers=admin_headers,
-        ).status_code
-        == 400
+        "Account deletion is incomplete" in tomb_err_text
+        or "Profile not found" in tomb_err_text
     )
-    dismissed_auth = client.post(
-        "/admin/auth-backups/recovery-hold/dismiss",
-        json={"confirm": True},
-        headers=admin_headers,
+
+    # Release profile hold via CLI and verify audit log + HTTP status update.
+    caplog.set_level(logging.WARNING, logger="afterword_engine.auth_admin")
+    caplog.clear()
+    auth_admin.main(["release-hold", "legacy", "--confirm"])
+    release_legacy_out = capsys.readouterr().out
+    assert "Released recovery hold for profile legacy." in release_legacy_out
+    assert client.get("/api/backups", headers=admin_headers).json()["recovery_hold"] is False
+
+    # Re-running release-hold on an already clear profile is idempotent.
+    auth_admin.main(["release-hold", "legacy", "--confirm"])
+    assert "No active recovery hold found for profile legacy." in capsys.readouterr().out
+
+    # Subprocess CLI invocation works for holds and release-hold auth --confirm.
+    engine_dir = Path(__file__).resolve().parents[1]
+    env = {
+        **{k: v for k, v in __import__("os").environ.items() if not k.startswith("AFTERWORD_")},
+        "AFTERWORD_DB": str(tmp_path / "afterword.db"),
+    }
+    sub_holds = subprocess.run(
+        [sys.executable, "-m", "afterword_engine.auth_admin", "holds"],
+        cwd=engine_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
     )
-    assert dismissed_auth.status_code == 200
-    assert dismissed_auth.json()["status"]["recovery_hold"] is False
+    assert "auth-registry\tstatus=active\taccount=-\theld" in sub_holds.stdout
+    assert "legacy" not in sub_holds.stdout
+
+    sub_release_auth = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "afterword_engine.auth_admin",
+            "release-hold",
+            "auth",
+            "--confirm",
+        ],
+        cwd=engine_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Released recovery hold for auth-registry." in sub_release_auth.stdout
+    assert (
+        client.get("/admin/auth-backups", headers=admin_headers).json()["recovery_hold"]
+        is False
+    )
+
+    audit_warnings = [
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.name == "afterword_engine.auth_admin" and rec.levelname == "WARNING"
+    ]
+    assert any("profile_id=legacy" in msg and "actor=cli" in msg for msg in audit_warnings)
 
 
 def test_confirmed_create_skips_prune_when_clearing_hold_and_prunes_oldest_on_next_backup(
@@ -4222,12 +4330,17 @@ def test_recovery_retention_preserves_all_snapshots_and_sidecars_until_explicit_
         item["id"] for item in backups.identity_backup_status()["backups"]
     } == expected_auth_during_hold
 
-    # Explicit operator release: normal pruning resumes for Alice, disabled_acct, and auth-registry!
+    # Explicit CLI operator release: normal pruning resumes for Alice, disabled_acct, and auth-registry!
+    from afterword_engine import auth_admin
+
+    auth_admin.main(["release-hold", alice["profile_id"], "--confirm"])
+    auth_admin.main(["release-hold", disabled_acct["profile_id"], "--confirm"])
+    auth_admin.main(["release-hold", "auth", "--confirm"])
     with profile_scope(alice["profile_id"]):
-        assert backups.dismiss_recovery_hold(confirm=True)["recovery_hold"] is False
+        assert backups.recovery_hold_active() is False
     with profile_scope(disabled_acct["profile_id"]):
-        assert backups.dismiss_recovery_hold(confirm=True)["recovery_hold"] is False
-    assert backups.dismiss_auth_recovery_hold(confirm=True)["recovery_hold"] is False
+        assert backups.recovery_hold_active() is False
+    assert backups.auth_recovery_hold_active() is False
 
     asyncio.run(run_one_scheduler_cycle())
 
@@ -4419,3 +4532,364 @@ def test_admin_accounts_and_auth_admin_cli_list_and_clear_restore_journals(
     assert [
         item["profile_id"] for item in after_delete_listing["unattached_fenced_profiles"]
     ] == ["legacy"]
+
+
+def test_interrupted_restore_fresh_registry_and_confirmed_manual_backup_retain_snapshots_until_cli_release(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """Validate retention=1 protection across an interrupted restore, a fresh identity
+    registry, and a confirmed manual backup until explicit CLI release-hold."""
+    from afterword_engine import auth_admin
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.setattr(settings, "backup_interval_hours", 24)
+    monkeypatch.setattr(settings, "backup_retention_count", 1)
+    monkeypatch.setattr(backups, "BACKUP_INITIAL_DELAY_SECONDS", 0)
+    monkeypatch.setattr(backups, "BACKUP_POLL_SECONDS", 0.05)
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+    monkeypatch.delenv("AFTERWORD_AUTH_PASSWORD", raising=False)
+
+    orig_wait_for = asyncio.wait_for
+
+    async def run_one_scheduler_cycle() -> None:
+        stop = asyncio.Event()
+        wait_calls = 0
+
+        async def stop_at_end_of_cycle(awaitable, timeout):
+            nonlocal wait_calls
+            wait_calls += 1
+            if wait_calls >= 2:
+                stop.set()
+            return await orig_wait_for(awaitable, timeout=timeout)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(backups.asyncio, "wait_for", stop_at_end_of_cycle)
+            await orig_wait_for(backups.backup_scheduler_loop(stop), timeout=10)
+
+    now = datetime.now(UTC)
+    profiles.initialize_auth()
+    owner = profiles.create_first_admin("owner", f"pw-{uuid.uuid4().hex}")
+    reader_a = profiles.create_account("reader-a", f"pw-{uuid.uuid4().hex}")
+    reader_b = profiles.create_account("reader-b", f"pw-{uuid.uuid4().hex}")
+    reader_c = profiles.create_account("reader-c", f"pw-{uuid.uuid4().hex}")
+
+    # Seed two historical auth snapshots (>24h old) and recover a 0-byte corrupt
+    # auth.sqlite3 via CLI restore BEFORE future_t1 so the scheduler also exercises
+    # auth-registry hold retention across future_t1!
+    auth_bdir = backups.auth_backup_directory()
+    extra_user = profiles.create_account("ephemeral", f"pw-{uuid.uuid4().hex}")
+    created_auth = backups.create_auth_backup()["id"]
+    shutil_copy = (auth_bdir / f"{created_auth}.sqlite3").read_bytes()
+    synthetic_older_auth = "bookward-auth-20260101T000000Z-11112222"
+    older_auth_path = auth_bdir / f"{synthetic_older_auth}.sqlite3"
+    older_auth_path.write_bytes(shutil_copy)
+    older_auth_path.chmod(0o600)
+    second_auth_old = _backdate_auth_snapshot(created_auth, now - timedelta(hours=36))
+    assert {p.stem for p in auth_bdir.glob("bookward-auth-*.sqlite3")} == {
+        second_auth_old,
+        synthetic_older_auth,
+    }
+
+    def _seed_profile_with_two_aged_snapshots_and_distinct_keys(pid: str) -> tuple[Path, list[str]]:
+        with profile_scope(pid):
+            initialize(seed_demo=False)
+            bdir = backups.backup_directory()
+            kpath = installation_key_path()
+            assert kpath is not None
+            with transaction() as con:
+                con.execute(
+                    "INSERT INTO settings(key,value,secret) VALUES(?,?,1)",
+                    ("vault_tok", seal(f"tok-1-{uuid.uuid4().hex}")),
+                )
+            s1_raw = backups.create_backup()["id"]
+            s1_db_bytes = (bdir / f"{s1_raw}.sqlite3").read_bytes()
+            s1_key_bytes = (bdir / f"{s1_raw}.secret.key").read_bytes()
+
+            # Rotate key + re-initialize to produce a second snapshot with a distinct .secret.key.
+            live_db = profile_database_path()
+            live_db.unlink()
+            Path(f"{live_db}-wal").unlink(missing_ok=True)
+            Path(f"{live_db}-shm").unlink(missing_ok=True)
+            kpath.unlink()
+            initialize(seed_demo=False)
+            # Clear the fresh-init hold so we also test an interrupted restore that starts UNHELD!
+            auth_admin.main(["release-hold", pid, "--confirm"])
+            capsys.readouterr()
+            with transaction() as con:
+                con.execute(
+                    "INSERT INTO settings(key,value,secret) VALUES(?,?,1)",
+                    ("vault_tok", seal(f"tok-2-{uuid.uuid4().hex}")),
+                )
+            s2_raw = backups.create_backup()["id"]
+            # Restore s1 alongside s2 so both aged snapshots + distinct .secret.key sidecars exist.
+            (bdir / f"{s1_raw}.sqlite3").write_bytes(s1_db_bytes)
+            (bdir / f"{s1_raw}.sqlite3").chmod(0o600)
+            (bdir / f"{s1_raw}.secret.key").write_bytes(s1_key_bytes)
+            (bdir / f"{s1_raw}.secret.key").chmod(0o600)
+            s1 = _backdate_profile_snapshot(s1_raw, now - timedelta(hours=72))
+            s2 = _backdate_profile_snapshot(s2_raw, now - timedelta(hours=48))
+            assert (bdir / f"{s1}.secret.key").read_bytes() != (
+                bdir / f"{s2}.secret.key"
+            ).read_bytes()
+            assert backups.recovery_hold_active() is False
+            return bdir, [s1, s2]
+
+    bdir_a, snaps_a = _seed_profile_with_two_aged_snapshots_and_distinct_keys(
+        reader_a["profile_id"]
+    )
+    bdir_b, snaps_b = _seed_profile_with_two_aged_snapshots_and_distinct_keys(
+        reader_b["profile_id"]
+    )
+    bdir_c, snaps_c = _seed_profile_with_two_aged_snapshots_and_distinct_keys(
+        reader_c["profile_id"]
+    )
+
+    # --- 1. Interrupted restore retention validation ---
+    # 1a) reader_a crashes mid-swap (with live DB unlinked!) from an UNHELD live DB.
+    with profile_scope(reader_a["profile_id"]):
+        live_a = profile_database_path()
+
+        def crash_unlinking_live(staged, key_source=None, **_kwargs):
+            assert key_source is not None
+            live_a.unlink(missing_ok=True)
+            staged.unlink(missing_ok=True)
+            raise _SimulatedCrash("mid-swap crash with missing live db")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(backups, "_replace_live_database", crash_unlinking_live)
+            with pytest.raises(_SimulatedCrash):
+                backups.restore_backup(snaps_a[0])
+
+        assert backups.has_restore_journal() is True
+        assert not live_a.exists()
+        # Safety snapshot was created before crash; neither aged snapshot nor sidecar was pruned!
+        fenced_ids_a = {item["id"] for item in backups.list_backups()}
+        assert set(snaps_a).issubset(fenced_ids_a)
+        assert len(fenced_ids_a) == 3
+        # Direct _prune_backups() while fenced with missing live_a MUST fail closed (no deletion).
+        backups._prune_backups()
+        assert {item["id"] for item in backups.list_backups()} == fenced_ids_a
+        for sid in fenced_ids_a:
+            assert (bdir_a / f"{sid}.secret.key").is_file()
+
+    # CLI release-hold refuses while fenced; CLI holds surfaces fenced state.
+    with pytest.raises(SystemExit) as fenced_release_err:
+        auth_admin.main(["release-hold", reader_a["profile_id"], "--confirm"])
+    assert fenced_release_err.value.code == 2
+    assert "interrupted restore" in capsys.readouterr().err
+    auth_admin.main(["holds"])
+    assert f"{reader_a['profile_id']}\tstatus=active\taccount=reader-a\tfenced" in capsys.readouterr().out
+
+    # 1b) reader_b has an unrecoverable journal (missing safety_backup) -> recovered via alternate restore_backup().
+    with profile_scope(reader_b["profile_id"]):
+        journal_b = backups._restore_journal_path()
+        journal_b.write_text(
+            json.dumps(
+                {
+                    "safety_backup": "bookward-20260101T000000Z-deadbeef",
+                    "selected_backup": snaps_b[0],
+                }
+            ),
+            encoding="utf-8",
+        )
+        journal_b.chmod(0o600)
+
+    # 1c) reader_c has a stuck restore journal -> operator runs CLI clear-journal --confirm.
+    with profile_scope(reader_c["profile_id"]):
+        journal_c = backups._restore_journal_path()
+        journal_c.write_text(
+            json.dumps({"safety_backup": "bookward-20260101T000000Z-cafebabe"}),
+            encoding="utf-8",
+        )
+        journal_c.chmod(0o600)
+
+    # Also corrupt auth.sqlite3 to 0 bytes and recover via CLI restore before future_t1:
+    auth_live = profiles.auth_path()
+    auth_live.write_bytes(b"")
+    Path(f"{auth_live}-wal").unlink(missing_ok=True)
+    Path(f"{auth_live}-shm").unlink(missing_ok=True)
+    auth_admin.main(["restore", second_auth_old, "--confirm"])
+    capsys.readouterr()
+    assert backups.auth_recovery_hold_active() is True
+    assert {p.stem for p in auth_bdir.glob("bookward-auth-*.sqlite3")} == {
+        second_auth_old,
+        synthetic_older_auth,
+    }
+
+    # Scheduler cycle while all three profiles are fenced and auth is held must preserve every snapshot and sidecar!
+    future_t1 = now + timedelta(hours=30)
+    monkeypatch.setattr(backups, "_utc_now", lambda: future_t1)
+    asyncio.run(run_one_scheduler_cycle())
+    with profile_scope(reader_a["profile_id"]):
+        assert {item["id"] for item in backups.list_backups()} == fenced_ids_a
+    with profile_scope(reader_b["profile_id"]):
+        assert {item["id"] for item in backups.list_backups()} == set(snaps_b)
+    with profile_scope(reader_c["profile_id"]):
+        assert {item["id"] for item in backups.list_backups()} == set(snaps_c)
+    assert {p.stem for p in auth_bdir.glob("bookward-auth-*.sqlite3")} == {
+        second_auth_old,
+        synthetic_older_auth,
+    }
+
+    # Now recover all three interrupted-restore paths:
+    # reader_a: automatic recover_interrupted_restore() rollback
+    with profile_scope(reader_a["profile_id"]):
+        assert backups.recover_interrupted_restore() is True
+        assert backups.has_restore_journal() is False
+        assert backups.recovery_hold_active() is True
+    # reader_b: alternate snapshot restore_backup() when safety_backup was missing
+    with profile_scope(reader_b["profile_id"]):
+        backups.restore_backup(snaps_b[0])
+        assert backups.has_restore_journal() is False
+        assert backups.recovery_hold_active() is True
+    # reader_c: CLI clear-journal --confirm
+    auth_admin.main(["clear-journal", reader_c["profile_id"], "--confirm"])
+    capsys.readouterr()
+    with profile_scope(reader_c["profile_id"]):
+        assert backups.has_restore_journal() is False
+        assert backups.recovery_hold_active() is True
+
+    # Run a scheduler cycle (+45h) while reader_a, reader_b, and reader_c are active
+    # accounts in the restored registry: none of their snapshots or sidecars may be pruned!
+    future_t1b = now + timedelta(hours=45)
+    monkeypatch.setattr(backups, "_utc_now", lambda: future_t1b)
+    asyncio.run(run_one_scheduler_cycle())
+
+    # --- 2. Fresh identity registry validation ---
+    # Seed legacy with two aged snapshots (>60h old) BEFORE wiping auth.sqlite3 so we also
+    # verify that when ONLY the identity registry is fresh (legacy DB still intact & unheld),
+    # auth_recovery_hold_active() protects existing profile snapshots from retention=1 pruning!
+    with profile_scope("legacy"):
+        initialize(seed_demo=False)
+        legacy_bdir = backups.backup_directory()
+        legacy_first_raw = backups.create_backup()["id"]
+        legacy_first_db = (legacy_bdir / f"{legacy_first_raw}.sqlite3").read_bytes()
+        legacy_first_key = (legacy_bdir / f"{legacy_first_raw}.secret.key").read_bytes()
+        legacy_second_raw = backups.create_backup()["id"]
+        (legacy_bdir / f"{legacy_first_raw}.sqlite3").write_bytes(legacy_first_db)
+        (legacy_bdir / f"{legacy_first_raw}.sqlite3").chmod(0o600)
+        (legacy_bdir / f"{legacy_first_raw}.secret.key").write_bytes(legacy_first_key)
+        (legacy_bdir / f"{legacy_first_raw}.secret.key").chmod(0o600)
+        legacy_older = _backdate_profile_snapshot(
+            legacy_first_raw, now - timedelta(hours=70)
+        )
+        legacy_aged = _backdate_profile_snapshot(
+            legacy_second_raw, now - timedelta(hours=60)
+        )
+        assert backups.recovery_hold_active() is False
+
+    # Simulate a completely fresh identity registry (auth.sqlite3 wiped while auth backups remain):
+    auth_live.unlink()
+    Path(f"{auth_live}-wal").unlink(missing_ok=True)
+    Path(f"{auth_live}-shm").unlink(missing_ok=True)
+    profiles.initialize_auth()
+    assert backups.auth_recovery_hold_active() is True
+    fresh_admin = profiles.create_first_admin("fresh-admin", f"pw-{uuid.uuid4().hex}")
+    rebound_reader_a = profiles.create_account("rebound-a", f"pw-{uuid.uuid4().hex}")
+    del owner, extra_user
+
+    # Scheduler cycle while ONLY auth.sqlite3 is in recovery hold (legacy DB unheld) must NOT prune legacy_older or legacy_aged!
+    future_t1c = now + timedelta(hours=50)
+    monkeypatch.setattr(backups, "_utc_now", lambda: future_t1c)
+    asyncio.run(run_one_scheduler_cycle())
+    with profile_scope("legacy"):
+        assert {legacy_older, legacy_aged}.issubset(
+            {item["id"] for item in backups.list_backups()}
+        )
+        assert (legacy_bdir / f"{legacy_older}.secret.key").is_file()
+        assert (legacy_bdir / f"{legacy_aged}.secret.key").is_file()
+
+    # Manual/admin create_auth_backup() while held preserves hold and retains all prior auth snapshots!
+    manual_auth = backups.create_auth_backup()["id"]
+    expected_auth_ids = {second_auth_old, synthetic_older_auth, manual_auth}
+    assert backups.auth_recovery_hold_active() is True
+    assert {item["id"] for item in backups.identity_backup_status()["backups"]} == expected_auth_ids
+
+    # Releasing a hold on a 0-byte uninitialized profile DB fails cleanly via CLI parser.error (exit 2).
+    with profile_scope(rebound_reader_a["profile_id"]):
+        uninit_db = profile_database_path()
+        uninit_db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        uninit_db.write_bytes(b"")
+    with pytest.raises(SystemExit) as zero_byte_release:
+        auth_admin.main(["release-hold", rebound_reader_a["profile_id"], "--confirm"])
+    assert zero_byte_release.value.code == 2
+    capsys.readouterr()
+    with profile_scope(rebound_reader_a["profile_id"]):
+        uninit_db.unlink(missing_ok=True)
+
+    # --- 3. Confirmed manual backup validation ---
+    # Wipe legacy DB to arm fresh-DB hold over surviving snapshots and test confirmed manual backup.
+    with profile_scope("legacy"):
+        pre_wipe_legacy_ids = {item["id"] for item in backups.list_backups()}
+        assert {legacy_older, legacy_aged}.issubset(pre_wipe_legacy_ids)
+        legacy_live = profile_database_path()
+        legacy_live.unlink()
+        Path(f"{legacy_live}-wal").unlink(missing_ok=True)
+        Path(f"{legacy_live}-shm").unlink(missing_ok=True)
+        (tmp_path / "secret.key").unlink(missing_ok=True)
+        initialize(seed_demo=False)
+        assert backups.recovery_hold_active() is True
+
+    fresh_session, _ = profiles.create_session(fresh_admin["id"])
+    client = TestClient(app)
+    headers = {"x-bookward-session": fresh_session}
+    assert client.post("/api/backups/create", json={}, headers=headers).status_code == 409
+    manual_resp = client.post(
+        "/api/backups/create",
+        json={"confirm_recovery_hold": True},
+        headers=headers,
+    )
+    assert manual_resp.status_code == 200
+    manual_legacy_id = manual_resp.json()["backup"]["id"]
+    expected_legacy_ids = pre_wipe_legacy_ids | {manual_legacy_id}
+    assert manual_resp.json()["status"]["recovery_hold"] is True
+    assert {item["id"] for item in manual_resp.json()["status"]["backups"]} == expected_legacy_ids
+
+    # Advance clock +60h and run scheduler cycles: EVERY snapshot + sidecar across
+    # reader_a, reader_b, reader_c, legacy, and auth-registry MUST still be retained!
+    future_t2 = now + timedelta(hours=60)
+    monkeypatch.setattr(backups, "_utc_now", lambda: future_t2)
+    asyncio.run(run_one_scheduler_cycle())
+
+    with profile_scope(reader_a["profile_id"]):
+        assert backups.recovery_hold_active() is True
+        assert {item["id"] for item in backups.list_backups()} == fenced_ids_a
+        for sid in fenced_ids_a:
+            assert (bdir_a / f"{sid}.secret.key").is_file()
+    with profile_scope(reader_b["profile_id"]):
+        assert backups.recovery_hold_active() is True
+        assert {item["id"] for item in backups.list_backups()} == set(snaps_b)
+        for sid in snaps_b:
+            assert (bdir_b / f"{sid}.secret.key").is_file()
+    with profile_scope(reader_c["profile_id"]):
+        assert backups.recovery_hold_active() is True
+        assert {item["id"] for item in backups.list_backups()} == set(snaps_c)
+        for sid in snaps_c:
+            assert (bdir_c / f"{sid}.secret.key").is_file()
+    with profile_scope("legacy"):
+        assert backups.recovery_hold_active() is True
+        assert {item["id"] for item in backups.list_backups()} == expected_legacy_ids
+        for sid in expected_legacy_ids:
+            assert (legacy_bdir / f"{sid}.secret.key").is_file()
+    assert backups.auth_recovery_hold_active() is True
+    assert {item["id"] for item in backups.identity_backup_status()["backups"]} == expected_auth_ids
+
+    # Explicit CLI release-hold on legacy and auth resumes normal retention=1 pruning on next cycle!
+    auth_admin.main(["release-hold", "legacy", "--confirm"])
+    auth_admin.main(["release-hold", "auth", "--confirm"])
+    capsys.readouterr()
+
+    future_t3 = now + timedelta(hours=90)
+    monkeypatch.setattr(backups, "_utc_now", lambda: future_t3)
+    asyncio.run(run_one_scheduler_cycle())
+
+    with profile_scope("legacy"):
+        kept_legacy = backups.list_backups()
+        assert len(kept_legacy) == 1
+        assert (legacy_bdir / f"{kept_legacy[0]['id']}.secret.key").is_file()
+        assert not (legacy_bdir / f"{legacy_aged}.sqlite3").exists()
+        assert not (legacy_bdir / f"{legacy_aged}.secret.key").exists()
+    kept_auth = backups.identity_backup_status()["backups"]
+    assert len(kept_auth) == 1
+    assert kept_auth[0]["id"] not in {second_auth_old, synthetic_older_auth}
