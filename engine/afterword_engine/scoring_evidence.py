@@ -902,7 +902,13 @@ def _insert_incomplete(connection, *, batch_id: str, evidence: Mapping[str, Any]
     return "incomplete"
 
 
-def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, Any]) -> str:
+def persist_scoring_batch(
+    connection,
+    *,
+    batch_id: str,
+    evidence: Mapping[str, Any],
+    candidate_match_keys: Mapping[int, Any] | None = None,
+) -> str:
     """Persist a complete batch or an explicit small incomplete marker."""
 
     if evidence.get("capture_status") != "complete":
@@ -1112,7 +1118,11 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
             )
         )
         batch_match_rows, batch_shelf_indexed = (
-            batch_payload_shelf_match_rows_with_status(batch_id, index_source)
+            batch_payload_shelf_match_rows_with_status(
+                batch_id,
+                index_source,
+                candidate_match_keys=candidate_match_keys if unmodified_raw_json else None,
+            )
             if has_batch_match_table
             else ([], False)
         )

@@ -2970,6 +2970,9 @@ def _prepare_tracked_recommendations(
     }
     can_personalize = status in (None, "", "all", "recommended")
     fallback_triggered = False
+    candidate_match_keys: dict[
+        int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+    ] = {}
     if can_personalize:
         try:
             # Score the full eligible recommendation pool before pagination so
@@ -2983,6 +2986,7 @@ def _prepare_tracked_recommendations(
                 identity_context=identity_context,
                 include_imported=include_imported,
                 format_urls=False,
+                candidate_match_keys=candidate_match_keys,
             )
             if not is_filtered:
                 base_pool = [dict(item) for item in ranked]
@@ -3084,6 +3088,7 @@ def _prepare_tracked_recommendations(
                 recommended_limit=recommended_limit,
                 identity_context=identity_context,
                 include_imported=include_imported,
+                candidate_match_keys=candidate_match_keys,
             )
             learning_metadata = {
                 "mode": "base_ranker_fallback",
@@ -3130,6 +3135,7 @@ def _prepare_tracked_recommendations(
         "personalized_pool": personalized_pool,
         "ranked": ranked,
         "recommendations": recommendations,
+        "candidate_match_keys": candidate_match_keys,
         "interaction_events": interaction_events,
         "cached_vectors": cached_vectors,
         "document_hashes": document_hashes,
@@ -3372,6 +3378,7 @@ def _complete_tracked_recommendations(
         limit=limit,
         ranking_metadata=learning_metadata,
         discovery_slate_metadata=discovery_metadata,
+        candidate_match_keys=prepared.get("candidate_match_keys"),
     )
     performance_logger.info(
         "bookward_recommendation_persist elapsed_ms=%.1f",
@@ -4274,6 +4281,10 @@ def _recommendation_rows(
     genre: str | None = None,
     identity_context=None,
     include_imported: bool = False,
+    candidate_match_keys: dict[
+        int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+    ]
+    | None = None,
 ):
     decision_statuses = {"rejected", "maybe_later"}
     is_decision_archive = bool(statuses) and set(statuses).issubset(decision_statuses)
@@ -4373,6 +4384,8 @@ def _recommendation_rows(
             continue
         if item["status"] == "recommended":
             seen_recommendation_keys.update(keys)
+        if candidate_match_keys is not None and item.get("id") is not None:
+            candidate_match_keys[int(item["id"])] = (exact_keys, prefix_keys)
         visible.append(item)
     if has_filters:
         visible = [
@@ -4414,6 +4427,10 @@ def recommendation_list(
     identity_context=None,
     include_imported: bool = False,
     format_urls: bool = True,
+    candidate_match_keys: dict[
+        int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+    ]
+    | None = None,
 ):
     effective_include_imported = include_imported or status in {"saved", "imported", "all"}
     if identity_context is None:
@@ -4426,6 +4443,7 @@ def recommendation_list(
             search=search,
             genre=genre,
             identity_context=identity_context,
+            candidate_match_keys=candidate_match_keys,
         )
         result.extend(
             _recommendation_rows(
@@ -4436,6 +4454,7 @@ def recommendation_list(
                 genre=genre,
                 identity_context=identity_context,
                 include_imported=effective_include_imported,
+                candidate_match_keys=candidate_match_keys,
             )
         )
     else:
@@ -4455,6 +4474,7 @@ def recommendation_list(
             genre=genre,
             identity_context=identity_context,
             include_imported=effective_include_imported,
+            candidate_match_keys=candidate_match_keys,
         )
     provenance_series_map = _load_candidate_provenance_series_tags(
         [int(item["id"]) for item in result if item.get("id") is not None],

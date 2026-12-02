@@ -282,6 +282,7 @@ def shelf_evidence_match_entries(
     item: Mapping[str, Any] | None,
     *,
     candidate_id: int | None = None,
+    precomputed_keys: tuple[Iterable[Sequence[str]], Iterable[Sequence[str]]] | None = None,
 ) -> list[tuple[str, str]]:
     """Return deduplicated `(key_kind, match_key)` pairs for a shelf-evidenced snapshot.
 
@@ -289,11 +290,19 @@ def shelf_evidence_match_entries(
     `content_hash`, and without mutating `_TrackedDict` or `_TrackedList` instances.
     """
 
-    from .identity import book_row_exact_and_prefix_match_keys
-
     entries: set[tuple[str, str]] = set()
     resolved_cid = _positive_int(candidate_id)
-    if isinstance(item, Mapping):
+    if precomputed_keys is not None:
+        exact_keys, prefix_keys = precomputed_keys
+        for key in exact_keys:
+            entries.add(("exact", encode_shelf_match_key(key)))
+        for key in prefix_keys:
+            entries.add(("prefix", encode_shelf_match_key(key)))
+        if resolved_cid is None and isinstance(item, Mapping):
+            resolved_cid = snapshot_candidate_id(item)
+    elif isinstance(item, Mapping):
+        from .identity import book_row_exact_and_prefix_match_keys
+
         exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
         for key in exact_keys:
             entries.add(("exact", encode_shelf_match_key(key)))
@@ -370,6 +379,11 @@ def iter_run_shelf_evidenced_snapshots(
 def batch_payload_shelf_match_rows_with_status(
     batch_id: str,
     payload: Mapping[str, Any],
+    *,
+    candidate_match_keys: Mapping[
+        int, tuple[Iterable[Sequence[str]], Iterable[Sequence[str]]]
+    ]
+    | None = None,
 ) -> tuple[list[tuple[str, str, str, str, int]], bool]:
     """Return `(rows, fully_indexed)` for `scoring_batch_shelf_matches`.
 
@@ -413,7 +427,14 @@ def batch_payload_shelf_match_rows_with_status(
     rows_set: set[tuple[str, str, str, str, int]] = set()
     for cid, provs in providers_by_cid.items():
         source_snap = inputs_by_cid.get(cid) or outputs_map.get(cid)
-        entries = shelf_evidence_match_entries(source_snap, candidate_id=cid)
+        precomputed = (
+            candidate_match_keys.get(cid)
+            if isinstance(candidate_match_keys, Mapping)
+            else None
+        )
+        entries = shelf_evidence_match_entries(
+            source_snap, candidate_id=cid, precomputed_keys=precomputed
+        )
         if not entries:
             fully_indexed = False
             continue
@@ -436,6 +457,10 @@ def run_pools_shelf_match_rows_with_status(
     pools: Mapping[str, Any],
     *,
     stage_delta_keys: frozenset[str] = DEFAULT_STAGE_DELTA_KEYS,
+    candidate_match_keys: Mapping[
+        int, tuple[Iterable[Sequence[str]], Iterable[Sequence[str]]]
+    ]
+    | None = None,
 ) -> tuple[list[tuple[str, str, str, str]], bool]:
     """Return `(rows, fully_indexed)` for `recommendation_run_shelf_matches`.
 
@@ -447,7 +472,14 @@ def run_pools_shelf_match_rows_with_status(
     for cid, snap, provs in iter_run_shelf_evidenced_snapshots(
         pools, stage_delta_keys=stage_delta_keys
     ):
-        entries = shelf_evidence_match_entries(snap, candidate_id=cid)
+        precomputed = (
+            candidate_match_keys.get(cid)
+            if isinstance(candidate_match_keys, Mapping) and cid is not None
+            else None
+        )
+        entries = shelf_evidence_match_entries(
+            snap, candidate_id=cid, precomputed_keys=precomputed
+        )
         if not entries:
             fully_indexed = False
             continue
@@ -475,6 +507,8 @@ def exposure_shelf_match_rows_with_status(
     snapshot_dict: Mapping[str, Any],
     *,
     source_item: Mapping[str, Any] | None = None,
+    snapshot_status: str = "complete",
+    candidate_match_keys: dict[int, Any] | Mapping[int, Any] | None = None,
 ) -> tuple[list[tuple[str, str, str, str, int]], bool]:
     """Return `(rows, fully_indexed)` for `recommendation_exposure_shelf_matches`.
 
@@ -490,9 +524,32 @@ def exposure_shelf_match_rows_with_status(
     cid = _positive_int(candidate_id)
     if cid is None:
         return [], False
-    entries_set = set(shelf_evidence_match_entries(snapshot_dict, candidate_id=cid))
-    if isinstance(source_item, Mapping) and source_item is not snapshot_dict:
-        entries_set.update(shelf_evidence_match_entries(source_item, candidate_id=cid))
+    precomputed = (
+        candidate_match_keys.get(cid)
+        if isinstance(candidate_match_keys, Mapping)
+        else None
+    )
+    if precomputed is not None:
+        entries_set = set(
+            shelf_evidence_match_entries(
+                snapshot_dict, candidate_id=cid, precomputed_keys=precomputed
+            )
+        )
+    elif snapshot_status == "complete" and bool(snapshot_dict):
+        from .identity import book_row_exact_and_prefix_match_keys
+
+        parsed_pair = book_row_exact_and_prefix_match_keys(snapshot_dict)
+        if isinstance(candidate_match_keys, dict):
+            candidate_match_keys[cid] = parsed_pair
+        entries_set = set(
+            shelf_evidence_match_entries(
+                snapshot_dict, candidate_id=cid, precomputed_keys=parsed_pair
+            )
+        )
+    else:
+        entries_set = set(shelf_evidence_match_entries(snapshot_dict, candidate_id=cid))
+        if isinstance(source_item, Mapping) and source_item is not snapshot_dict:
+            entries_set.update(shelf_evidence_match_entries(source_item, candidate_id=cid))
     if not entries_set:
         return [], False
     rows = sorted(

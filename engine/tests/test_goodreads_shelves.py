@@ -1960,10 +1960,16 @@ def test_multi_provider_source_scoped_stale_shelf_deletion_preserves_other_provi
     import json
     import zlib
 
+    import numpy as np
     from afterword_engine.database import connect, transaction
     from afterword_engine.decision_evidence import archive_served_exposures, persist_run_evidence
+    from afterword_engine.embeddings import content_hash, vector_blob
     from afterword_engine.ingestion import purge_deleted_shelf_evidence
-    from afterword_engine.scoring_evidence import persist_scoring_batch
+    from afterword_engine.scoring import SCORING_BATCH_SIZE, document
+    from afterword_engine.scoring_evidence import (
+        build_scoring_batch_evidence,
+        persist_scoring_batch,
+    )
     from afterword_engine.shelf_evidence_index import (
         COMBINED_TO_READ_EXPLANATION as COMBINED_TO_READ_SHELF_EXPLANATION,
         GOODREADS_TO_READ_EXPLANATION as GOODREADS_TO_READ_SHELF_EXPLANATION,
@@ -1996,17 +2002,48 @@ def test_multi_provider_source_scoped_stale_shelf_deletion_preserves_other_provi
             ALTER TABLE goodreads_shelf_items_multi RENAME TO goodreads_shelf_items;
             """
         )
+        con.execute("UPDATE settings SET value='local' WHERE key='embedding_backend'")
+        con.execute("UPDATE settings SET value='hashing-768' WHERE key='embedding_model'")
         con.execute(
             "INSERT INTO sources(id, name, url, kind, enabled) "
             "VALUES(999, 'Curated', 'https://example.com/feed', 'rss', 1)"
         )
         con.execute(
-            "INSERT INTO candidates(id, source_id, title, author, description, genres, status, normalized_key) "
-            "VALUES(401, 999, 'Shared Cross-Provider Book', 'M. Author', 'Desc', '[\"fiction\"]', 'recommended', ?)",
+            "INSERT INTO candidates(id, source_id, title, author, description, genres, isbn13, status, normalized_key) "
+            "VALUES(401, 999, 'Shared Cross-Provider Book', 'M. Author', 'Desc', '[\"fiction\"]', '9780143127741', 'recommended', ?)",
             (normalize_key("Shared Cross-Provider Book", "M. Author"),),
         )
         con.execute(
-            "UPDATE candidate_quality SET quality_status='accepted', isbn13='9780143127741' WHERE candidate_id=401"
+            "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.9, "
+            "metadata_confidence=0.85, isbn13='9780143127741' WHERE candidate_id=401"
+        )
+        read_id = int(
+            con.execute(
+                "INSERT INTO reads(title, author, rating, read_at, source) "
+                "VALUES('Anchor Read', 'R. Author', 5.0, '2026-01-01', 'fixture')"
+            ).lastrowid
+        )
+        read_row = dict(con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone())
+        cand_row = {
+            **dict(con.execute("SELECT * FROM candidates WHERE id=401").fetchone()),
+            "genres": ["fiction"],
+            "source_weight": 1.0,
+            "catalog_confidence": 0.9,
+            "quality_status": "accepted",
+            "quality_score": 0.9,
+            "quality_isbn13": "9780143127741",
+        }
+        vec_read = np.asarray([0.8, 0.6, 0.0, 0.0], dtype=np.float32)
+        vec_cand = np.asarray([0.7, 0.7, 0.1, 0.0], dtype=np.float32)
+        con.execute(
+            "INSERT INTO embeddings(entity_type, entity_id, backend, model, vector, dimensions, content_hash) "
+            "VALUES('read', ?, 'local', 'hashing-768', ?, 4, ?)",
+            (read_id, vector_blob(vec_read), content_hash(document(read_row))),
+        )
+        con.execute(
+            "INSERT INTO embeddings(entity_type, entity_id, backend, model, vector, dimensions, content_hash) "
+            "VALUES('candidate', 401, 'local', 'hashing-768', ?, 4, ?)",
+            (vector_blob(vec_cand), content_hash(document(cand_row))),
         )
 
         # Seed Goodreads CSV, Goodreads RSS, and StoryGraph CSV to-read rows for the same book.
@@ -2024,56 +2061,32 @@ def test_multi_provider_source_scoped_stale_shelf_deletion_preserves_other_provi
         ) -> tuple[str, str]:
             batch_id = f"batch-{suffix}"
             run_id = f"run-{suffix}"
-            batch_payload = {
-                "schema_version": 2,
-                "capture_status": "complete",
-                "captured_at": "2026-11-15T00:00:00Z",
-                "input_selection": {
-                    "to_read_candidate_ids": [401],
-                    "to_read_candidate_sources": {"401": sources_list},
-                },
-                "read_history": [],
-                "rated_read_inputs": [],
-                "candidate_inputs": [
+            batch_ev = build_scoring_batch_evidence(
+                con,
+                captured_at="2026-11-15T00:00:00Z",
+                read_history=[read_row],
+                rated_reads=[read_row],
+                candidates=[cand_row],
+                ranked=[
                     {
-                        "id": 401,
-                        "source_id": 999,
-                        "title": "Shared Cross-Provider Book",
-                        "author": "M. Author",
-                        "isbn13": "9780143127741",
-                    }
-                ],
-                "candidate_outputs": [
-                    {
-                        "candidate_id": 401,
+                        **cand_row,
                         "score": 88.0,
+                        "base_score": 78.0,
+                        "shelf_boost": 10.0,
+                        "metadata_confidence": 0.85,
                         "on_goodreads_to_read": True,
                         "explanation": [explanation_label],
                     }
                 ],
-            }
-            raw_batch_bytes = json.dumps(batch_payload).encode("utf-8")
-            h_hex = hashlib.sha256(suffix.encode()).hexdigest()
-            assert (
-                persist_scoring_batch(
-                    con,
-                    batch_id=batch_id,
-                    evidence={
-                        **batch_payload,
-                        "_raw_json": raw_batch_bytes,
-                        "_vector_artifacts": [],
-                        "_candidate_descriptors": [
-                            {
-                                "candidate_id": 401,
-                                "score": 88.0,
-                                "identity_hash": h_hex,
-                                "input_content_hash": h_hex,
-                            }
-                        ],
-                    },
-                )
-                == "complete"
+                read_vectors=[vec_read],
+                candidate_vectors={401: vec_cand},
+                backend="local",
+                model="hashing-768",
+                scoring_batch_size=SCORING_BATCH_SIZE,
+                to_read_candidate_ids=[401],
             )
+            batch_ev["input_selection"]["to_read_candidate_sources"] = {"401": list(sources_list)}
+            assert persist_scoring_batch(con, batch_id=batch_id, evidence=batch_ev) == "complete"
             con.execute(
                 "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count) "
                 "VALUES(?, 'p', 'v1', 1)",

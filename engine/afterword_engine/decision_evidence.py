@@ -1574,6 +1574,7 @@ def archive_served_exposures(
     recommendations: Iterable[Mapping[str, Any]],
     presented_at: str,
     identity_hashes: Mapping[int, str] | None = None,
+    candidate_match_keys: dict[int, Any] | Mapping[int, Any] | None = None,
 ) -> int:
     """Copy actual returned slots into the cleanup-independent evidence tables."""
 
@@ -1608,6 +1609,8 @@ def archive_served_exposures(
                     candidate_id,
                     snapshot_dict,
                     source_item=item if isinstance(item, Mapping) else None,
+                    snapshot_status=snapshot_status,
+                    candidate_match_keys=candidate_match_keys,
                 )
                 if has_exposure_match_table
                 else ([], False)
@@ -1697,7 +1700,13 @@ def _incomplete_row(connection, run_id: str, reason: str, captured_at: str) -> N
     )
 
 
-def persist_run_evidence(connection, *, run_id: str, evidence: Mapping[str, Any]) -> str:
+def persist_run_evidence(
+    connection,
+    *,
+    run_id: str,
+    evidence: Mapping[str, Any],
+    candidate_match_keys: Mapping[int, Any] | None = None,
+) -> str:
     """Persist a complete snapshot atomically, or a small incomplete marker."""
 
     status = evidence.get("capture_status")
@@ -1832,7 +1841,10 @@ def persist_run_evidence(connection, *, run_id: str, evidence: Mapping[str, Any]
         )
         run_match_rows, run_shelf_indexed = (
             run_pools_shelf_match_rows_with_status(
-                run_id, pool_payload, stage_delta_keys=_STAGE_DELTA_KEY_SET
+                run_id,
+                pool_payload,
+                stage_delta_keys=_STAGE_DELTA_KEY_SET,
+                candidate_match_keys=candidate_match_keys if unmodified_raw_json else None,
             )
             if has_run_match_table
             else ([], False)
