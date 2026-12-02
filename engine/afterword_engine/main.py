@@ -144,6 +144,7 @@ from .learning import (
     _impression_precedes,
     _read_label,
     _read_time,
+    _run_impression,
     _validate_identifier,
 )
 from .read_dates import read_day
@@ -2528,9 +2529,23 @@ class SourcePreviewIn(UrlIn):
     filters: SourceFilters = Field(default_factory=SourceFilters)
 
 
+def _normalize_optional_run_id(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
+    return value
+
+
 class FeedbackIn(BaseModel):
     action: Literal["save", "reject", "maybe_later", "restore"]
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
+
+    @field_validator("run_id", mode="before")
+    @classmethod
+    def normalize_run_id(cls, value: Any) -> Any:
+        return _normalize_optional_run_id(value)
 
 
 class UndoFeedbackIn(BaseModel):
@@ -2609,6 +2624,11 @@ class TelemetryEventIn(BaseModel):
     source: str = Field(default="ui", min_length=1, max_length=32)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("run_id", mode="before")
+    @classmethod
+    def normalize_run_id(cls, value: Any) -> Any:
+        return _normalize_optional_run_id(value)
+
     @field_validator("event_type")
     @classmethod
     def valid_event_type(cls, value: str) -> str:
@@ -2635,6 +2655,11 @@ class BulkFeedbackIn(BaseModel):
     action: Literal["save", "reject", "restore"]
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
     run_ids: dict[int, str] | None = None
+
+    @field_validator("run_id", mode="before")
+    @classmethod
+    def normalize_run_id(cls, value: Any) -> Any:
+        return _normalize_optional_run_id(value)
 
     @field_validator("run_ids")
     @classmethod
@@ -2863,27 +2888,17 @@ def _format_recommendation_item(
     return formatted
 
 
-def _load_llm_rerank_inputs(connection, interaction_events: list[dict[str, Any]]):
+def _load_llm_rerank_inputs(
+    connection, interaction_events: list[dict[str, Any]], *, projected_reads=None
+):
     fetch = (
         (lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()])
         if connection is not None
         else rows
     )
-    raw_reads = fetch(
-        "SELECT * FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC"
-    )
-    try:
-        read_metadata_rows = fetch(
-            "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
-            "FROM read_metadata WHERE verified_work_id!=''"
-        )
-    except sqlite3.OperationalError as exc:
-        if "no such table: read_metadata" not in str(exc).casefold():
-            raise
-        read_metadata_rows = []
-    read_rows = read_identity_rows_with_current_verified_work_ids(
-        raw_reads, read_metadata_rows
-    )
+    if projected_reads is None:
+        _, projected_reads = _load_recommendation_read_context(connection)
+    read_rows = [dict(item) for item in projected_reads]
 
     event_cids = sorted(
         {
@@ -2957,11 +2972,14 @@ def _prepare_tracked_recommendations(
     identity_context=None,
     include_imported: bool = False,
     private: dict | None = None,
+    projected_reads=None,
     pool_summary: dict[str, Any] | None = None,
     candidate_ids: Sequence[int] | None = None,
     surface: str | None = None,
     track: bool = True,
+    track_impressions: bool = True,
 ) -> dict[str, Any]:
+    effective_track = bool(track and track_impressions)
     ranking_at = datetime.now(UTC)
     is_filtered = bool((search and search.strip()) or (genre and genre.strip()))
     base_pool = personalized_pool = None
@@ -3063,7 +3081,7 @@ def _prepare_tracked_recommendations(
                 personalized_pool = _project_stage_pool(ranked)
             learning_metadata.update(diagnostics)
             has_recommended = any(item.get("status") == "recommended" for item in ranked)
-            if track and not is_filtered and has_recommended:
+            if effective_track and not is_filtered and has_recommended:
                 try:
                     llm_cfg = {
                         **effective_llm_rerank_settings(connection, private),
@@ -3073,7 +3091,7 @@ def _prepare_tracked_recommendations(
                     llm_active = bool(llm_cfg["enabled"] and str(llm_cfg["api_key"]).strip())
                     if llm_active:
                         read_rows, llm_events = _load_llm_rerank_inputs(
-                            connection, interaction_events
+                            connection, interaction_events, projected_reads=projected_reads
                         )
                 except Exception as exc:
                     LOGGER.warning(
@@ -3190,6 +3208,7 @@ def _complete_tracked_recommendations(
     *,
     connection=None,
     track: bool = True,
+    track_impressions: bool = True,
 ):
     status = prepared["status"]
     limit = prepared["limit"]
@@ -3215,6 +3234,7 @@ def _complete_tracked_recommendations(
     discovery_metadata = prepared["discovery_metadata"]
     llm_cfg = prepared["llm_cfg"]
     llm_rerank_output: dict[str, Any] | None = None
+    performance_logger = logging.getLogger("uvicorn.error.bookward.performance")
     final_pool = None
 
     if can_personalize and not prepared["fallback_triggered"] and ranked is not None:
@@ -3231,6 +3251,7 @@ def _complete_tracked_recommendations(
                         if rerank_with_llm_sync is not _default_rerank_with_llm_sync
                         else llm_reranker.rerank_with_llm_sync
                     )
+                    rerank_started = time.perf_counter()
                     try:
                         recommended, llm_diag = rerank_fn(
                             prepared["read_rows"],
@@ -3249,6 +3270,12 @@ def _complete_tracked_recommendations(
                         recommended = unreranked_recommended
                         llm_diag = {"applied": False, "reason": "fallback"}
                     llm_rerank_output = llm_diag
+                    cached = llm_diag.get("cached")
+                    performance_logger.info(
+                        "bookward_llm_rerank elapsed_ms=%.1f cache=%s",
+                        (time.perf_counter() - rerank_started) * 1000,
+                        "hit" if cached is True else "miss" if cached is False else "unavailable",
+                    )
                     learning_metadata["llm_rerank"] = {
                         key: value
                         for key, value in llm_diag.items()
@@ -3339,9 +3366,11 @@ def _complete_tracked_recommendations(
                 "base_ranker_fallback"
             )
 
-    if not can_personalize or not track:
+    if not can_personalize or not track or not track_impressions:
         # Non-ranking or explicitly untracked requests never create a
         # recommendation run or explore the tail.
+        return recommendations, ""
+    if not recommendations and surface == "digest_review":
         return recommendations, ""
     # Keep exploration outside the scorer and behind an environment flag.  A
     # disabled deployment receives the same deterministic order and scores as
@@ -3397,6 +3426,7 @@ def _complete_tracked_recommendations(
             "reason": "base_ranker_fallback" if can_personalize else "non_ranking_request",
             "captured_at": ranking_at.isoformat(),
         }
+    persist_started = time.perf_counter()
     run_id = create_recommendation_run(
         recommendations,
         decision_evidence=decision_evidence,
@@ -3405,6 +3435,10 @@ def _complete_tracked_recommendations(
         surface=surface,
         ranking_metadata=learning_metadata,
         discovery_slate_metadata=discovery_metadata,
+    )
+    performance_logger.info(
+        "bookward_recommendation_persist elapsed_ms=%.1f",
+        (time.perf_counter() - persist_started) * 1000,
     )
     return recommendations, run_id
 
@@ -3455,7 +3489,9 @@ def tracked_recommendations(
     candidate_ids: Sequence[int] | None = None,
     surface: str | None = None,
     track: bool = True,
+    track_impressions: bool = True,
 ):
+    effective_track = bool(track and track_impressions)
     if connection is not None:
         prepared = _prepare_tracked_recommendations(
             status=status,
@@ -3471,10 +3507,14 @@ def tracked_recommendations(
             pool_summary=pool_summary,
             candidate_ids=candidate_ids,
             surface=surface,
-            track=track,
+            track=effective_track,
+            track_impressions=track_impressions,
         )
         return _complete_tracked_recommendations(
-            prepared, connection=connection, track=track
+            prepared,
+            connection=connection,
+            track=effective_track,
+            track_impressions=track_impressions,
         )
 
     with connect() as read_con:
@@ -3492,16 +3532,151 @@ def tracked_recommendations(
             pool_summary=pool_summary,
             candidate_ids=candidate_ids,
             surface=surface,
-            track=track,
+            track=effective_track,
+            track_impressions=track_impressions,
         )
         if not prepared["llm_active"]:
             return _complete_tracked_recommendations(
-                prepared, connection=read_con, track=track
+                prepared,
+                connection=read_con,
+                track=effective_track,
+                track_impressions=track_impressions,
             )
     # Release _LockedConnection before executing outbound LLM network I/O.
     return _complete_tracked_recommendations(
-        prepared, connection=None, track=track
+        prepared,
+        connection=None,
+        track=effective_track,
+        track_impressions=track_impressions,
     )
+
+
+def _decision_archive_query(
+    connection,
+    *,
+    statuses: tuple[str, ...],
+    select_fields: str,
+    candidate_ids: Sequence[int] | None = None,
+):
+    """Build the ordered active-decision query shared by the archive readers."""
+    archive_terms = []
+    if "rejected" in statuses:
+        archive_terms.append(
+            "(c.status='rejected' AND EXISTS(SELECT 1 FROM feedback f "
+            "WHERE f.candidate_id=c.id AND f.action='reject' AND f.undone_at IS NULL))"
+        )
+    if "maybe_later" in statuses:
+        archive_terms.append("c.status='maybe_later'")
+    clauses = ["(" + " OR ".join(archive_terms) + ")"]
+    params: list[object] = []
+    if candidate_ids is not None:
+        if not candidate_ids:
+            return "", []
+        placeholders = ",".join("?" for _ in candidate_ids)
+        clauses.append(f"c.id IN ({placeholders})")
+        params.extend(candidate_ids)
+
+    decision_select = (
+        ",COALESCE((SELECT f.created_at FROM feedback f "
+        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
+        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
+        "ORDER BY f.id DESC LIMIT 1),c.updated_at,c.created_at) active_decision_at"
+        ",COALESCE((SELECT f.id FROM feedback f "
+        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
+        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
+        "ORDER BY f.id DESC LIMIT 1),0) active_decision_id"
+    )
+    query = (
+        f"SELECT {select_fields}{decision_select} "
+        "FROM candidates c "
+        "LEFT JOIN sources s ON s.id=c.source_id "
+        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+        "WHERE "
+        + " AND ".join(clauses)
+        + " ORDER BY COALESCE(unixepoch(active_decision_at,'subsec'),0) DESC,"
+        "active_decision_at DESC,active_decision_id DESC,c.score DESC,c.id DESC"
+    )
+    return query, params
+
+
+def _overview_decision_archive(connection, *, limit: int, identity_context):
+    """Read the archive summary and page from one SQLite snapshot."""
+    connection.execute("SAVEPOINT overview_decision_archive")
+    try:
+        return _overview_decision_archive_in_snapshot(
+            connection, limit=limit, identity_context=identity_context
+        )
+    except Exception:
+        connection.execute("ROLLBACK TO overview_decision_archive")
+        raise
+    finally:
+        connection.execute("RELEASE overview_decision_archive")
+
+
+def _overview_decision_archive_in_snapshot(
+    connection, *, limit: int, identity_context
+):
+    """Summarize the full archive while materializing full rows only for its page."""
+    read_identity_index, shortlisted_keys = identity_context
+    quality_identity = _candidate_quality_identity_projection(connection)
+    scan_fields = (
+        "c.id,c.title,c.author,c.source_url,c.isbn10,c.isbn13,c.genres,"
+        f"{quality_identity}"
+    )
+    query, params = _decision_archive_query(
+        connection,
+        statuses=("rejected", "maybe_later"),
+        select_fields=scan_fields,
+    )
+
+    page_ids: list[int] = []
+    visible_count = 0
+    genre_names: dict[str, str] = {}
+    cursor = connection.execute(query, params)
+    while batch := cursor.fetchmany(256):
+        for item in batch:
+            exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
+            if read_identity_index.matches(
+                item, candidate_keys=(exact_keys, prefix_keys)
+            ) or (exact_keys | prefix_keys) & shortlisted_keys:
+                continue
+
+            visible_count += 1
+            if visible_count <= limit:
+                page_ids.append(int(item["id"]))
+            for genre in normalize_subjects(_parse_json_list(item["genres"]), limit=8):
+                cleaned = str(genre).strip()
+                if cleaned:
+                    genre_names.setdefault(cleaned.casefold(), cleaned)
+
+    decisions: list[dict[str, Any]] = []
+    if page_ids:
+        full_fields = (
+            "c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
+            f"q.metadata_confidence,{quality_identity}"
+        )
+        query, params = _decision_archive_query(
+            connection,
+            statuses=("rejected", "maybe_later"),
+            select_fields=full_fields,
+            candidate_ids=page_ids,
+        )
+        full_rows = {
+            int(item["id"]): dict(item)
+            for item in connection.execute(query, params).fetchall()
+        }
+        for candidate_id in page_ids:
+            item = full_rows.get(candidate_id)
+            if item is None:
+                continue
+            item.pop("active_decision_at", None)
+            item.pop("active_decision_id", None)
+            decisions.append(_format_recommendation_item(item))
+
+    decision_genres = sorted(
+        genre_names.values(), key=lambda value: (value.casefold(), value)
+    )
+    return decisions, visible_count > limit, decision_genres
 
 
 def overview_payload(
@@ -3510,7 +3685,9 @@ def overview_payload(
     recommendation_limit: int | None = None,
     decision_limit: int = 24,
     track_recommendations: bool = True,
+    track_impressions: bool = True,
 ):
+    effective_track = bool(track_recommendations and track_impressions)
     deferred_prepared = None
     recommendations = None
     run_id = None
@@ -3582,7 +3759,8 @@ def overview_payload(
             "scanning": scanning_active,
             "scoring": scoring_active,
         }
-        identity_context = _recommendation_identity_context(connection)
+        read_index, projected_reads = _load_recommendation_read_context(connection)
+        identity_context = _recommendation_identity_context(connection, read_index=read_index)
         private = private_settings(connection)
         prepared = _prepare_tracked_recommendations(
             connection=connection,
@@ -3591,27 +3769,23 @@ def overview_payload(
             identity_context=identity_context,
             include_imported=True,
             private=private,
+            projected_reads=projected_reads,
             pool_summary=pool_summary,
-            track=track_recommendations,
+            track=effective_track,
+            track_impressions=track_impressions,
         )
         if prepared["llm_active"]:
             deferred_prepared = prepared
         else:
             recommendations, run_id = _complete_tracked_recommendations(
-                prepared, connection=connection, track=track_recommendations
+                prepared,
+                connection=connection,
+                track=effective_track,
+                track_impressions=track_impressions,
             )
-        all_decision_rows = _recommendation_rows(
-            connection,
-            statuses=("rejected", "maybe_later"),
-            limit=None,
-            identity_context=identity_context,
+        decisions, decisions_has_more, decision_genres = _overview_decision_archive(
+            connection, limit=decision_limit, identity_context=identity_context
         )
-        decision_genres = _distinct_genres(all_decision_rows)
-        decisions_has_more = len(all_decision_rows) > decision_limit
-        decisions = [
-            _format_recommendation_item(item)
-            for item in all_decision_rows[:decision_limit]
-        ]
         sources_list = [
             _serialize_source(item)
             for item in connection.execute(
@@ -3632,10 +3806,15 @@ def overview_payload(
 
     if deferred_prepared is not None:
         recommendations, run_id = _complete_tracked_recommendations(
-            deferred_prepared, connection=None, track=track_recommendations
+            deferred_prepared,
+            connection=None,
+            track=effective_track,
+            track_impressions=track_impressions,
         )
     for item in recommendations:
-        item["recommendation_run_id"] = run_id
+        item["recommendation_run_id"] = (
+            run_id if item.get("status") == "recommended" else ""
+        )
     served_recommended = sum(
         1 for item in recommendations if item.get("status") == "recommended"
     )
@@ -3670,11 +3849,13 @@ def overview(
     recommendation_limit: int | None = Query(default=None, ge=1, le=100),
     decision_limit: int = Query(default=24, ge=1, le=24),
     track_recommendations: bool = Query(default=True),
+    track_impressions: bool = Query(default=True),
 ):
     return overview_payload(
         recommendation_limit=recommendation_limit,
         decision_limit=decision_limit,
         track_recommendations=track_recommendations,
+        track_impressions=track_impressions,
     )
 
 
@@ -4127,11 +4308,13 @@ def _candidate_quality_identity_projection(connection=None) -> str:
 
 
 _READ_IDENTITY_CACHE_MAX_ENTRIES = 8
-_READ_IDENTITY_CACHE: OrderedDict[str, tuple[bytes, ReadIdentityIndex]] = OrderedDict()
+_READ_IDENTITY_CACHE: OrderedDict[
+    str, tuple[bytes, ReadIdentityIndex, list[dict[str, Any]]]
+] = OrderedDict()
 _READ_IDENTITY_CACHE_LOCK = threading.Lock()
 
 
-def _cached_read_identity_index(read_rows, read_metadata_rows):
+def _cached_recommendation_read_context(read_rows, read_metadata_rows):
     # Fingerprint the actual inputs so external edits, restores, and uncommitted
     # changes on the caller's connection all produce the correct index.
     fingerprint = hashlib.sha256(
@@ -4142,26 +4325,25 @@ def _cached_read_identity_index(read_rows, read_metadata_rows):
         cached = _READ_IDENTITY_CACHE.get(database_path)
         if cached is not None and cached[0] == fingerprint:
             _READ_IDENTITY_CACHE.move_to_end(database_path)
-            return cached[1]
+            return cached[1], cached[2]
 
-    index = ReadIdentityIndex.from_reads(
-        read_identity_rows_with_current_verified_work_ids(read_rows, read_metadata_rows)
-    )
+    projected = read_identity_rows_with_current_verified_work_ids(read_rows, read_metadata_rows)
+    index = ReadIdentityIndex.from_reads(projected)
     with _READ_IDENTITY_CACHE_LOCK:
-        _READ_IDENTITY_CACHE[database_path] = (fingerprint, index)
+        _READ_IDENTITY_CACHE[database_path] = (fingerprint, index, projected)
         _READ_IDENTITY_CACHE.move_to_end(database_path)
         if len(_READ_IDENTITY_CACHE) > _READ_IDENTITY_CACHE_MAX_ENTRIES:
             _READ_IDENTITY_CACHE.popitem(last=False)
-    return index
+    return index, projected
 
 
-def _recommendation_identity_context(connection=None):
+def _load_recommendation_read_context(connection=None):
     fetch = (
         lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()]
         if connection is not None
         else rows(sql, values)
     )
-    read_rows = fetch("SELECT * FROM reads ORDER BY id")
+    read_rows = fetch("SELECT * FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC")
     try:
         read_metadata_rows = fetch(
             "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
@@ -4171,7 +4353,17 @@ def _recommendation_identity_context(connection=None):
         if "no such table: read_metadata" not in str(exc).casefold():
             raise
         read_metadata_rows = []
-    read_identity_index = _cached_read_identity_index(read_rows, read_metadata_rows)
+    return _cached_recommendation_read_context(read_rows, read_metadata_rows)
+
+
+def _recommendation_identity_context(connection=None, *, read_index=None):
+    if read_index is None:
+        read_index, _ = _load_recommendation_read_context(connection)
+    fetch = (
+        lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()]
+        if connection is not None
+        else rows(sql, values)
+    )
     projection = _candidate_quality_identity_projection(connection)
     shortlist_rows = fetch(
         f"SELECT c.*,{projection} "
@@ -4179,7 +4371,7 @@ def _recommendation_identity_context(connection=None):
         "WHERE c.status IN ('saved','imported')"
     )
     shortlisted_keys = book_identity_match_index(shortlist_rows)
-    return read_identity_index, shortlisted_keys
+    return read_index, shortlisted_keys
 
 
 def _recommendation_rows(
@@ -4228,49 +4420,31 @@ def _recommendation_rows(
         clauses.append(f"c.id IN ({id_placeholders})")
         params.extend(clean_candidate_ids)
     if statuses:
-        if is_decision_archive:
-            archive_terms = []
-            if "rejected" in statuses:
-                archive_terms.append(
-                    "(c.status='rejected' AND EXISTS(SELECT 1 FROM feedback f "
-                    "WHERE f.candidate_id=c.id AND f.action='reject' AND f.undone_at IS NULL))"
-                )
-            if "maybe_later" in statuses:
-                archive_terms.append("c.status='maybe_later'")
-            clauses.append("(" + " OR ".join(archive_terms) + ")")
-        else:
+        if not is_decision_archive:
             placeholders = ",".join("?" for _ in statuses)
             clauses.append(f"c.status IN ({placeholders})")
             params.extend(statuses)
-    decision_select = (
-        ",COALESCE((SELECT f.created_at FROM feedback f "
-        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
-        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
-        "ORDER BY f.id DESC LIMIT 1),c.updated_at,c.created_at) active_decision_at"
-        ",COALESCE((SELECT f.id FROM feedback f "
-        "WHERE f.candidate_id=c.id AND f.undone_at IS NULL "
-        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
-        "ORDER BY f.id DESC LIMIT 1),0) active_decision_id"
-        if is_decision_archive
-        else ""
-    )
-    order_clause = (
-        " ORDER BY COALESCE(unixepoch(active_decision_at,'subsec'),0) DESC,"
-        "active_decision_at DESC,active_decision_id DESC,c.score DESC,c.id DESC"
-        if is_decision_archive
-        else " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, c.score DESC, c.id DESC"
-    )
     projection = _candidate_quality_identity_projection(connection)
-    query = (
-        f"SELECT c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
-        f"q.metadata_confidence,{projection}{decision_select} "
-        "FROM candidates c "
-        "LEFT JOIN sources s ON s.id=c.source_id "
-        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE "
-        + " AND ".join(clauses)
-        + order_clause
+    select_fields = (
+        f"c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
+        f"q.metadata_confidence,{projection}"
     )
+    if is_decision_archive:
+        query, params = _decision_archive_query(
+            connection,
+            statuses=statuses,
+            select_fields=select_fields,
+        )
+    else:
+        query = (
+            f"SELECT {select_fields} "
+            "FROM candidates c "
+            "LEFT JOIN sources s ON s.id=c.source_id "
+            "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+            "WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY CASE c.status WHEN 'recommended' THEN 0 ELSE 1 END, c.score DESC, c.id DESC"
+        )
     result = (
         [dict(item) for item in connection.execute(query, params).fetchall()]
         if connection is not None
@@ -4447,7 +4621,9 @@ def recommendations(
         include_imported=status in {"saved", "imported", "all"},
     )
     for item in values:
-        item["recommendation_run_id"] = run_id
+        item["recommendation_run_id"] = (
+            run_id if item.get("status") == "recommended" else ""
+        )
     if run_id:
         response.headers["X-Bookward-Recommendation-Run"] = run_id
     return values
@@ -4834,9 +5010,15 @@ def _undo_feedback_in_connection(
         "maybe_later": "maybe_later",
         "restore": "recommended",
     }[decision["action"]]
-    if current["status"] != expected_status:
-        raise HTTPException(409, "The recommendation changed after this decision")
     raw_previous_status = str(decision["previous_status"])
+    expected_statuses = (
+        {"recommended", "new"}
+        if decision["action"] == "restore"
+        and raw_previous_status in {"saved", "imported"}
+        else {expected_status}
+    )
+    if current["status"] not in expected_statuses:
+        raise HTTPException(409, "The recommendation changed after this decision")
     previous_status = "new" if raw_previous_status == "hidden" else raw_previous_status
     con.execute(
         "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -4871,27 +5053,93 @@ def _undo_feedback_in_connection(
     restored_label: float | None = None
     restored_label_kind: str | None = None
     restored_confidence: float | None = None
-    if compensation == "librarr_import":
-        restored_label = 1.0
-        restored_label_kind = "librarr_import"
-        restored_confidence = 0.7
-        prior_import = con.execute(
-            "SELECT e.run_id FROM recommendation_events e "
-            "JOIN recommendation_impressions i ON i.run_id=e.run_id AND i.candidate_id=e.candidate_id "
-            "WHERE e.candidate_id=? AND e.event_type='librarr_import' AND e.run_id IS NOT NULL "
-            "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
-            (candidate_id,),
+    if compensation in {"save", "reject", "librarr_import"}:
+        target_label_kind = (
+            "librarr_import" if compensation == "librarr_import" else "explicit_feedback"
+        )
+        existing_live_outcome = con.execute(
+            "SELECT o.id FROM recommendation_outcomes o "
+            "LEFT JOIN recommendation_events e ON e.id=o.event_id "
+            "LEFT JOIN recommendation_impressions i ON i.id=o.impression_id "
+            "WHERE o.label_kind=? AND (e.candidate_id=? OR i.candidate_id=?) "
+            "LIMIT 1",
+            (target_label_kind, candidate_id, candidate_id),
         ).fetchone()
-        if prior_import is None:
-            prior_import = con.execute(
-                "SELECT o.run_id FROM recommendation_evidence_outcomes o "
-                "JOIN recommendation_impressions i ON i.run_id=o.run_id AND i.candidate_id=o.candidate_id "
-                "WHERE o.candidate_id=? AND o.label_kind='librarr_import' "
-                "ORDER BY datetime(o.attributed_at) DESC, o.id DESC LIMIT 1",
-                (candidate_id,),
+        if existing_live_outcome is None:
+            prior_event = con.execute(
+                "SELECT e.event_key, e.run_id, e.occurred_at "
+                "FROM recommendation_events e "
+                "LEFT JOIN feedback f "
+                "  ON e.event_key LIKE 'feedback:%' "
+                " AND CAST(SUBSTR(e.event_key, 10) AS INTEGER) = f.id "
+                "WHERE e.candidate_id=? "
+                "  AND e.event_type=? "
+                "  AND e.event_key!=? "
+                "  AND e.event_key NOT LIKE 'undo-feedback:%' "
+                "  AND (f.id IS NULL OR f.undone_at IS NULL) "
+                "ORDER BY datetime(e.occurred_at) DESC, e.id DESC "
+                "LIMIT 1",
+                (candidate_id, compensation, f"feedback:{decision_id}"),
             ).fetchone()
-        if prior_import is not None:
-            restored_run_id = str(prior_import["run_id"])
+            resolved_run_id: str | None = None
+            if prior_event is not None:
+                explicit_prior_run = str(prior_event["run_id"] or "").strip()
+                if explicit_prior_run:
+                    if _run_impression(con, explicit_prior_run, candidate_id) is not None:
+                        resolved_run_id = explicit_prior_run
+                else:
+                    ee_row = con.execute(
+                        "SELECT ee.revision, ee.run_id "
+                        "FROM recommendation_evidence_events ee "
+                        "WHERE ee.event_key=? ORDER BY ee.revision ASC LIMIT 1",
+                        (prior_event["event_key"],),
+                    ).fetchone()
+                    if ee_row is not None:
+                        archived_run = (
+                            str(ee_row["run_id"] or "").strip()
+                            if int(ee_row["revision"]) == 1
+                            else ""
+                        )
+                        if (
+                            archived_run
+                            and _run_impression(con, archived_run, candidate_id)
+                            is not None
+                        ):
+                            resolved_run_id = archived_run
+                    else:
+                        eo_row = con.execute(
+                            "SELECT o.run_id FROM recommendation_evidence_outcomes o "
+                            "JOIN recommendation_impressions i "
+                            "  ON i.run_id=o.run_id AND i.candidate_id=o.candidate_id "
+                            "WHERE o.event_key=? LIMIT 1",
+                            (prior_event["event_key"],),
+                        ).fetchone()
+                        if eo_row is not None:
+                            resolved_run_id = str(eo_row["run_id"])
+                        else:
+                            raw_imp = con.execute(
+                                "SELECT i.run_id FROM recommendation_impressions i "
+                                "WHERE i.candidate_id=? "
+                                "  AND datetime(COALESCE(i.visible_at, i.presented_at)) <= datetime(?) "
+                                "  AND NOT EXISTS ("
+                                "      SELECT 1 FROM recommendation_run_evidence re "
+                                "      WHERE re.run_id=i.run_id"
+                                "  ) "
+                                "ORDER BY datetime(COALESCE(i.visible_at, i.presented_at)) DESC, i.id DESC "
+                                "LIMIT 1",
+                                (candidate_id, prior_event["occurred_at"]),
+                            ).fetchone()
+                            if raw_imp is not None:
+                                resolved_run_id = str(raw_imp["run_id"])
+                if resolved_run_id is not None:
+                    restored_run_id = resolved_run_id
+                    restored_label = 0.0 if compensation == "reject" else 1.0
+                    restored_label_kind = target_label_kind
+                    restored_confidence = (
+                        0.7
+                        if compensation == "librarr_import"
+                        else (0.8 if explicit_prior_run else 0.5)
+                    )
     try:
         record_event_in_connection(
             con,
@@ -5144,6 +5392,11 @@ def post_telemetry_events(payload: TelemetryBatchIn):
 class LibrarrImportIn(BaseModel):
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
 
+    @field_validator("run_id", mode="before")
+    @classmethod
+    def normalize_run_id(cls, value: Any) -> Any:
+        return _normalize_optional_run_id(value)
+
 
 def _record_librarr_import_in_connection(con, candidate_id: int, *, run_id: str | None = None):
     next_seq = int(
@@ -5306,6 +5559,11 @@ class LibrarrDownloadIn(BaseModel):
     result: dict[str, Any]
     candidate_id: int | None = Field(default=None, gt=0)
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
+
+    @field_validator("run_id", mode="before")
+    @classmethod
+    def normalize_run_id(cls, value: Any) -> Any:
+        return _normalize_optional_run_id(value)
 
 
 @app.post("/api/librarr/download")
@@ -6410,6 +6668,14 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
             # books from a stale link whose delivery history has been pruned or
             # never existed.
             return {"period": period, "ids": [], "found": False}
+    if not ids:
+        return {
+            "period": period,
+            "ids": [],
+            "found": True,
+            "recommendation_run_id": "",
+            "items": [],
+        }
     items, run_id = tracked_recommendations(
         status="recommended",
         limit=max(1, len(ids)),
@@ -6417,7 +6683,9 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
         surface="digest_review",
     )
     for item in items:
-        item["recommendation_run_id"] = run_id
+        item["recommendation_run_id"] = (
+            run_id if item.get("status") == "recommended" else ""
+        )
     return {
         "period": period,
         "ids": ids,

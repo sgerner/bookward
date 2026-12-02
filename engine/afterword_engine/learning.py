@@ -237,6 +237,10 @@ def _values_equal(left: Any, right: float | None) -> bool:
 def validate_candidate_run_id(con, candidate_id: int | None, run_id: str | None) -> str | None:
     if run_id is None:
         return None
+    if isinstance(run_id, str):
+        run_id = run_id.strip()
+        if not run_id:
+            return None
     _validate_identifier(run_id, "recommendation run")
     if candidate_id is None or int(candidate_id) <= 0 or not _candidate_exists(con, int(candidate_id)):
         raise ValueError("Recommendation not found")
@@ -271,8 +275,9 @@ def _existing_event_matches(
 
 
 def _find_latest_impression(con, candidate_id: int, run_id: str | None = None):
-    if run_id:
-        return _run_impression(con, run_id, candidate_id)
+    normalized_run_id = run_id.strip() if isinstance(run_id, str) else run_id
+    if normalized_run_id:
+        return _run_impression(con, normalized_run_id, candidate_id)
     return con.execute(
         "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
         "FROM recommendation_impressions WHERE candidate_id=? "
@@ -347,6 +352,8 @@ def record_event_in_connection(
     candidate_id = int(candidate_id)
     if candidate_id <= 0 or not _candidate_exists(con, candidate_id):
         raise ValueError("Recommendation not found")
+    if isinstance(run_id, str):
+        run_id = run_id.strip() or None
     if run_id is not None:
         _validate_identifier(run_id, "recommendation run")
         if _run_impression(con, run_id, candidate_id) is None:
@@ -364,12 +371,22 @@ def record_event_in_connection(
     read_changed = False
     effective_run_id = run_id
     active_import = None
-    if not existing and event_type == "librarr_import":
+    if (
+        not existing
+        and event_type == "librarr_import"
+        and not event_key.startswith("undo-feedback:")
+    ):
         latest_lifecycle = con.execute(
-            "SELECT id,event_key,run_id,event_type FROM recommendation_events "
-            "WHERE candidate_id=? AND event_type IN "
+            "SELECT e.id,e.event_key,e.run_id,e.event_type "
+            "FROM recommendation_events e "
+            "LEFT JOIN feedback f ON e.event_key GLOB 'feedback:[0-9]*' "
+            "AND f.id=CAST(SUBSTR(e.event_key, 10) AS INTEGER) "
+            "AND f.candidate_id=e.candidate_id "
+            "WHERE e.candidate_id=? AND e.event_type IN "
             "('save','reject','maybe_later','restore','read','librarr_import') "
-            "ORDER BY datetime(occurred_at) DESC, id DESC LIMIT 1",
+            "AND NOT (e.event_key GLOB 'undo-feedback:*') "
+            "AND NOT (f.id IS NOT NULL AND NULLIF(f.undone_at, '') IS NOT NULL) "
+            "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
             (candidate_id,),
         ).fetchone()
         if latest_lifecycle and latest_lifecycle["event_type"] == "librarr_import":
@@ -451,8 +468,12 @@ def record_event_in_connection(
         if (
             active_import is not None
             and con.execute(
-                "SELECT 1 FROM recommendation_outcomes WHERE event_id=? LIMIT 1",
-                (event_id,),
+                "SELECT 1 FROM recommendation_outcomes o "
+                "LEFT JOIN recommendation_events e ON e.id=o.event_id "
+                "LEFT JOIN recommendation_impressions i ON i.id=o.impression_id "
+                "WHERE o.label_kind='librarr_import' "
+                "AND (o.event_id=? OR e.candidate_id=? OR i.candidate_id=?) LIMIT 1",
+                (event_id, candidate_id, candidate_id),
             ).fetchone()
             is not None
         ):
@@ -517,24 +538,16 @@ def record_event_in_connection(
             occurred_at=timestamp,
         )
     elif active_import is not None and outcome_status in {"created", "updated"}:
-        rev_row = con.execute(
-            "SELECT MAX(revision) revision FROM recommendation_evidence_events WHERE event_key=?",
-            (event_key,),
-        ).fetchone()
-        archived_revision = (
-            int(rev_row["revision"])
-            if rev_row and rev_row["revision"] is not None
-            else archive_recommendation_event(
-                con,
-                event_key=event_key,
-                run_id=effective_run_id,
-                fallback_run_id=fallback_archive_run_id,
-                candidate_id=candidate_id,
-                event_type=event_type,
-                value=value,
-                source=source,
-                occurred_at=timestamp,
-            )
+        archived_revision = archive_recommendation_event(
+            con,
+            event_key=event_key,
+            run_id=effective_run_id,
+            fallback_run_id=fallback_archive_run_id,
+            candidate_id=candidate_id,
+            event_type=event_type,
+            value=value,
+            source=source,
+            occurred_at=timestamp,
         )
     if (
         archived_revision is not None

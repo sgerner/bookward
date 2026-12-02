@@ -302,7 +302,10 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   const books = overview.recommendations.map((book) =>
     toPageBook({
       ...book,
-      recommendation_run_id: book.recommendation_run_id ?? runId,
+      recommendation_run_id:
+        book.status === "recommended"
+          ? (book.recommendation_run_id ?? runId)
+          : "",
     }),
   );
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));
@@ -323,7 +326,10 @@ export const load: PageServerLoad = async ({ url, locals }) => {
       digestReviewBooks = review.items.map((item) =>
         toPageBook({
           ...item,
-          recommendation_run_id: item.recommendation_run_id ?? digestRunId,
+          recommendation_run_id:
+            item.status === "recommended"
+              ? (item.recommendation_run_id ?? digestRunId)
+              : "",
         }),
       );
     } else {

@@ -1214,24 +1214,14 @@ def _embedding_hashes(connection, backend: str, model: str, candidate_ids: list[
 
 def _base_score_provenance(
     connection,
-    base_items,
+    by_id: Mapping[int, Mapping[str, Any]],
+    batch_ids: set[str],
     actual_document_hashes,
     *,
     identity_hashes: Mapping[int, str] | None = None,
     state: _RawJsonState | None = None,
 ):
     """Verify each served materialized score against its immutable job link."""
-
-    by_id: dict[int, Mapping[str, Any]] = {}
-    batch_ids: set[str] = set()
-    for item in base_items:
-        candidate_id = _candidate_id(item)
-        if candidate_id is None:
-            continue
-        by_id[candidate_id] = item
-        batch_id = item.get("score_batch_id")
-        if isinstance(batch_id, str) and batch_id:
-            batch_ids.add(batch_id)
 
     batch_rows: dict[tuple[str, int], dict[str, Any]] = {}
     batch_status: dict[str, str] = {}
@@ -1413,15 +1403,35 @@ def build_decision_evidence(
         )
 
         raw_state = _RawJsonState()
-        base_snapshots = _TrackedList(
-            (_snapshot(item, POOL_FIELDS, state=raw_state) for item in base_items),
-            state=raw_state,
-        )
-        base_by_id = {
-            cid: snap
-            for snap in base_snapshots
-            if (cid := _candidate_id(snap)) is not None
-        }
+        base_by_id: dict[int, Mapping[str, Any]] = {}
+        provenance_by_id: dict[int, Mapping[str, Any]] = {}
+        provenance_batch_ids: set[str] = set()
+        candidate_by_id: dict[int, Mapping[str, Any]] = {}
+        pool_ids: set[int] = set()
+        identity_records: dict[int, tuple[str, str]] = {}
+
+        def snapshot_base_items():
+            for item in base_items:
+                snap = _snapshot(item, POOL_FIELDS, state=raw_state)
+                candidate_id = _candidate_id(snap)
+                if candidate_id is not None:
+                    # Delta reconstruction and score provenance historically
+                    # use the last row for duplicate ids, while vector/doc
+                    # identity lookup uses the first row.
+                    base_by_id[candidate_id] = snap
+                    provenance_by_id[candidate_id] = item
+                    candidate_by_id.setdefault(candidate_id, item)
+                    pool_ids.add(candidate_id)
+                    identity_records.setdefault(
+                        candidate_id,
+                        (str(item.get("title") or ""), str(item.get("author") or "")),
+                    )
+                    batch_id = item.get("score_batch_id")
+                    if isinstance(batch_id, str) and batch_id:
+                        provenance_batch_ids.add(batch_id)
+                yield snap
+
+        base_snapshots = _TrackedList(snapshot_base_items(), state=raw_state)
         pools = _TrackedDict(
             [
                 ("base", base_snapshots),
@@ -1452,19 +1462,6 @@ def build_decision_evidence(
             (_snapshot(item, PROFILE_FIELDS, state=raw_state) for item in profile_items),
             state=raw_state,
         )
-        candidate_by_id: dict[int, Mapping[str, Any]] = {}
-        pool_ids: set[int] = set()
-        identity_records: dict[int, tuple[str, str]] = {}
-        for item in base_items:
-            candidate_id = _candidate_id(item)
-            if candidate_id is None:
-                continue
-            pool_ids.add(candidate_id)
-            candidate_by_id.setdefault(candidate_id, item)
-            identity_records.setdefault(
-                candidate_id,
-                (str(item.get("title") or ""), str(item.get("author") or "")),
-            )
         for items in (personalized_items, final_items):
             for item in items:
                 candidate_id = _candidate_id(item)
@@ -1727,7 +1724,8 @@ def build_decision_evidence(
         )
         provenance_block = _base_score_provenance(
             connection,
-            base_items,
+            provenance_by_id,
+            provenance_batch_ids,
             actual_document_hashes,
             identity_hashes=identity_hashes,
             state=raw_state,
@@ -2246,9 +2244,32 @@ def load_decision_evidence(connection, run_id: str) -> dict[str, Any] | None:
     result["events"] = [
         dict(item)
         for item in connection.execute(
-            "SELECT event_key,revision,candidate_id,event_type,value,source,occurred_at "
-            "FROM recommendation_evidence_events WHERE run_id=? ORDER BY id",
-            (run_id,),
+            "SELECT e.event_key,e.revision,e.candidate_id,e.event_type,e.value,e.source,e.occurred_at "
+            "FROM recommendation_evidence_events e "
+            "WHERE e.run_id=? "
+            "OR (e.run_id IS NULL AND ("
+            "EXISTS (SELECT 1 FROM recommendation_evidence_events e2 "
+            "WHERE e2.run_id=? AND e2.event_key=e.event_key) "
+            "OR EXISTS (SELECT 1 FROM recommendation_evidence_outcomes o2 "
+            "WHERE o2.run_id=? AND o2.event_key=e.event_key) "
+            "OR (e.event_key GLOB 'undo-feedback:[0-9]*' AND ("
+            "EXISTS (SELECT 1 FROM recommendation_evidence_events ef "
+            "WHERE ef.run_id=? AND ef.event_key='feedback:' || SUBSTR(e.event_key, 15)) "
+            "OR EXISTS (SELECT 1 FROM recommendation_evidence_outcomes of2 "
+            "WHERE of2.run_id=? AND of2.event_key='feedback:' || SUBSTR(e.event_key, 15)) "
+            "OR (NOT EXISTS (SELECT 1 FROM recommendation_evidence_events ef2 "
+            "WHERE ef2.run_id IS NOT NULL AND ef2.event_key='feedback:' || SUBSTR(e.event_key, 15)) "
+            "AND NOT EXISTS (SELECT 1 FROM recommendation_evidence_outcomes of3 "
+            "WHERE of3.event_key='feedback:' || SUBSTR(e.event_key, 15)) "
+            "AND (EXISTS (SELECT 1 FROM recommendation_evidence_exposures ex "
+            "WHERE ex.run_id=? AND ex.candidate_id=e.candidate_id) "
+            "OR EXISTS (SELECT 1 FROM recommendation_evidence_events ec "
+            "WHERE ec.run_id=? AND ec.candidate_id=e.candidate_id) "
+            "OR EXISTS (SELECT 1 FROM recommendation_evidence_outcomes oc "
+            "WHERE oc.run_id=? AND oc.candidate_id=e.candidate_id))"
+            "))))) "
+            "ORDER BY e.id",
+            (run_id, run_id, run_id, run_id, run_id, run_id, run_id, run_id),
         ).fetchall()
     ]
     result["outcomes"] = [
@@ -2557,6 +2578,35 @@ def archive_recommendation_event(
             ).fetchone()
             is not None
         )
+        if not has_prior_evidence and event_key.startswith("undo-feedback:"):
+            undone_id = event_key.removeprefix("undo-feedback:")
+            undone_key = f"feedback:{undone_id}" if undone_id.isdigit() else ""
+            has_prior_evidence = (
+                bool(undone_key)
+                and (
+                    connection.execute(
+                        "SELECT 1 FROM recommendation_evidence_events WHERE event_key=? LIMIT 1",
+                        (undone_key,),
+                    ).fetchone()
+                    is not None
+                    or connection.execute(
+                        "SELECT 1 FROM recommendation_evidence_outcomes WHERE event_key=? LIMIT 1",
+                        (undone_key,),
+                    ).fetchone()
+                    is not None
+                )
+            ) or (
+                connection.execute(
+                    "SELECT 1 FROM recommendation_evidence_events WHERE candidate_id=? LIMIT 1",
+                    (candidate_id,),
+                ).fetchone()
+                is not None
+                or connection.execute(
+                    "SELECT 1 FROM recommendation_evidence_outcomes WHERE candidate_id=? LIMIT 1",
+                    (candidate_id,),
+                ).fetchone()
+                is not None
+            )
         if not has_prior_evidence:
             return None
     else:
@@ -3168,6 +3218,7 @@ def purge_recommendation_evidence(
                 )
         else:
             purged_run_event_key_set: set[str] = set()
+            purged_run_candidate_id_set: set[int] = set()
             for start in range(0, len(run_list), 400):
                 batch = run_list[start : start + 400]
                 run_marks = ",".join("?" for _ in batch)
@@ -3179,6 +3230,17 @@ def purge_recommendation_evidence(
                         (*batch, *batch),
                     ).fetchall()
                     if row["event_key"]
+                )
+                purged_run_candidate_id_set.update(
+                    int(row["candidate_id"])
+                    for row in connection.execute(
+                        f"SELECT DISTINCT candidate_id FROM recommendation_evidence_exposures WHERE run_id IN ({run_marks}) AND candidate_id IS NOT NULL "
+                        f"UNION SELECT DISTINCT candidate_id FROM recommendation_evidence_events WHERE run_id IN ({run_marks}) AND candidate_id IS NOT NULL "
+                        f"UNION SELECT DISTINCT candidate_id FROM recommendation_evidence_outcomes WHERE run_id IN ({run_marks}) AND candidate_id IS NOT NULL "
+                        f"UNION SELECT DISTINCT candidate_id FROM recommendation_impressions WHERE run_id IN ({run_marks}) AND candidate_id IS NOT NULL",
+                        (*batch, *batch, *batch, *batch),
+                    ).fetchall()
+                    if row["candidate_id"] is not None
                 )
                 removed_runs += int(
                     connection.execute(
@@ -3211,6 +3273,63 @@ def purge_recommendation_evidence(
                     "SELECT 1 FROM recommendation_evidence_outcomes o2 "
                     "WHERE o2.event_key=recommendation_evidence_events.event_key)",
                     key_batch,
+                )
+            targeted_undo_keys = sorted(
+                f"undo-feedback:{key.removeprefix('feedback:')}"
+                for key in purged_run_event_key_set
+                if key.startswith("feedback:") and key.removeprefix("feedback:").isdigit()
+            )
+            for start in range(0, len(targeted_undo_keys), 400):
+                undo_batch = targeted_undo_keys[start : start + 400]
+                undo_marks = ",".join("?" for _ in undo_batch)
+                connection.execute(
+                    "DELETE FROM recommendation_evidence_events "
+                    f"WHERE run_id IS NULL AND event_key IN ({undo_marks}) "
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM recommendation_evidence_events e2 "
+                    "WHERE e2.event_key=recommendation_evidence_events.event_key "
+                    "AND e2.run_id IS NOT NULL) "
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM recommendation_evidence_outcomes o2 "
+                    "WHERE o2.event_key=recommendation_evidence_events.event_key) "
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM recommendation_evidence_events ef "
+                    "WHERE ef.event_key='feedback:' || SUBSTR(recommendation_evidence_events.event_key, 15) "
+                    "AND ef.run_id IS NOT NULL) "
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM recommendation_evidence_outcomes of2 "
+                    "WHERE of2.event_key='feedback:' || SUBSTR(recommendation_evidence_events.event_key, 15))",
+                    undo_batch,
+                )
+            purged_run_cids = sorted(purged_run_candidate_id_set)
+            for start in range(0, len(purged_run_cids), 400):
+                cid_batch = purged_run_cids[start : start + 400]
+                cid_marks = ",".join("?" for _ in cid_batch)
+                connection.execute(
+                    "DELETE FROM recommendation_evidence_events "
+                    f"WHERE run_id IS NULL AND event_key GLOB 'undo-feedback:[0-9]*' "
+                    f"AND candidate_id IN ({cid_marks}) "
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM recommendation_evidence_events e2 "
+                    "WHERE e2.event_key=recommendation_evidence_events.event_key "
+                    "AND e2.run_id IS NOT NULL) "
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM recommendation_evidence_outcomes o2 "
+                    "WHERE o2.event_key=recommendation_evidence_events.event_key) "
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM recommendation_evidence_exposures ex "
+                    "WHERE ex.candidate_id=recommendation_evidence_events.candidate_id) "
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM recommendation_evidence_events ec "
+                    "WHERE ec.candidate_id=recommendation_evidence_events.candidate_id "
+                    "AND ec.run_id IS NOT NULL) "
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM recommendation_evidence_outcomes oc "
+                    "WHERE oc.candidate_id=recommendation_evidence_events.candidate_id) "
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM recommendation_impressions ri "
+                    "WHERE ri.candidate_id=recommendation_evidence_events.candidate_id)",
+                    cid_batch,
                 )
     if candidates:
         connection.execute(

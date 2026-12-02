@@ -339,16 +339,25 @@ describe("+page.svelte URL state & Read history initial render", () => {
                 return new Response(null, { status: 404 });
               }
               if (url.includes('/api/librarr/search')) {
+                const isDigestPick = url.includes('Digest+Pick+Alpha') || url.includes('Digest%20Pick%20Alpha');
                 return new Response(
                   JSON.stringify({
                     results: [
-                      {
-                        id: 'remote-book-77',
-                        title: 'Shortlisted Acquisition Pick',
-                        author: 'Archive Author',
-                        format: 'audiobook',
-                        score: 95,
-                      },
+                      isDigestPick
+                        ? {
+                            id: 'remote-book-1',
+                            title: 'Digest Pick Alpha',
+                            author: 'Writer Alpha',
+                            format: 'audiobook',
+                            score: 97,
+                          }
+                        : {
+                            id: 'remote-book-77',
+                            title: 'Shortlisted Acquisition Pick',
+                            author: 'Archive Author',
+                            format: 'audiobook',
+                            score: 95,
+                          },
                     ],
                   }),
                   { status: 200, headers: { 'content-type': 'application/json' } },
@@ -423,21 +432,33 @@ describe("+page.svelte URL state & Read history initial render", () => {
           Array<{ url: string; method: string; body: string | null }>
         >(`
           (async () => {
+            const digestSearchTrigger = document.querySelector(
+              'button[aria-label="Find in Librarr: Digest Pick Alpha by Writer Alpha"]',
+            );
+            if (!digestSearchTrigger) throw new Error('Digest Librarr search trigger not found');
+            digestSearchTrigger.click();
+            await new Promise((r) => setTimeout(r, 150));
+
+            const digestAddBtn = document.querySelector(
+              'button[aria-label="Add Digest Pick Alpha to Librarr"]',
+            );
+            if (!digestAddBtn) throw new Error('Digest Librarr Add button not found');
+            digestAddBtn.click();
+            await new Promise((r) => setTimeout(r, 120));
+
             const shortlistNav = Array.from(document.querySelectorAll('button')).find((btn) =>
               (btn.textContent || '').includes('Shortlist'),
             );
             if (!shortlistNav) throw new Error('Shortlist nav button not found');
             shortlistNav.click();
-            await new Promise((r) => setTimeout(r, 80));
+            await new Promise((r) => setTimeout(r, 100));
 
-            const searchTrigger = Array.from(document.querySelectorAll('button')).find((btn) =>
-              (btn.getAttribute('aria-label') || '').includes('Librarr') ||
-              (btn.textContent || '').includes('Find in Librarr') ||
-              (btn.textContent || '').includes('Librarr'),
+            const searchTrigger = document.querySelector(
+              'button[aria-label="Find in Librarr: Shortlisted Acquisition Pick by Archive Author"]',
             );
-            if (!searchTrigger) throw new Error('Librarr search trigger not found');
+            if (!searchTrigger) throw new Error('Shortlist Librarr search trigger not found');
             searchTrigger.click();
-            await new Promise((r) => setTimeout(r, 120));
+            await new Promise((r) => setTimeout(r, 150));
 
             const addBtn = document.querySelector(
               'button[aria-label="Add Shortlisted Acquisition Pick to Librarr"]',
@@ -455,11 +476,17 @@ describe("+page.svelte URL state & Read history initial render", () => {
         const downloads = librarrRequests.filter((req) =>
           req.url.includes("/api/librarr/download"),
         );
-        expect(downloads).toHaveLength(1);
+        expect(downloads).toHaveLength(2);
         expect(JSON.parse(String(downloads[0].body))).toMatchObject({
-          candidate_id: 77,
-          run_id: "run-shortlist-7777",
+          candidate_id: 1,
+          run_id: "run-digest-1111",
         });
+        const shortlistDownloadPayload = JSON.parse(String(downloads[1].body)) as Record<
+          string,
+          unknown
+        >;
+        expect(shortlistDownloadPayload.candidate_id).toBe(77);
+        expect(shortlistDownloadPayload).not.toHaveProperty("run_id");
 
         const telemetryEvents = librarrRequests
           .filter((req) => req.url.includes("/api/telemetry/events") && req.body)

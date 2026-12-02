@@ -4995,4 +4995,102 @@ describe("page actions", () => {
       },
     });
   });
+
+  it("scopes recommendation_run_id to recommended items and keeps digest=1 without digest_period free of digest review fetches", async () => {
+    const overview = {
+      recommendation_run_id: "run-discover-9000",
+      recommendations: [
+        {
+          id: 101,
+          recommendation_run_id: "run-discover-9000",
+          title: "Unread Discover Pick",
+          author: "Author One",
+          description: "Summary",
+          cover_url: "",
+          source_url: "https://books.example/101",
+          release_date: "2026-10-01",
+          date_kind: "day",
+          genres: ["Science Fiction"],
+          score: 93,
+          metadata_confidence: 0.9,
+          explanation: ["Matches rated books"],
+          status: "recommended",
+          source_name: "Feed A",
+        },
+        {
+          id: 102,
+          recommendation_run_id: "run-stale-saved",
+          title: "Already Shortlisted Pick",
+          author: "Author Two",
+          description: "Summary",
+          cover_url: "",
+          source_url: "https://books.example/102",
+          release_date: "2026-10-02",
+          date_kind: "day",
+          genres: ["Fantasy"],
+          score: 89,
+          metadata_confidence: 0.9,
+          explanation: ["Trusted list"],
+          status: "saved",
+          source_name: "Feed B",
+        },
+      ],
+      decisions: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(overview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const loaded = (await load({
+      url: new URL("http://afterword.test/?view=discover&digest=1"),
+      locals: { user: null },
+    } as never)) as {
+      books: Array<{ id: number; status: string; recommendation_run_id: string }>;
+      digestReview: { requested: boolean; ids: number[]; books: unknown[] };
+    };
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toContain(
+      "/api/overview?recommendation_limit=24&decision_limit=24",
+    );
+    expect(String(fetchMock.mock.calls[0][0])).not.toContain("track_recommendations=false");
+    expect(loaded.digestReview).toEqual({
+      requested: false,
+      ids: [],
+      books: [],
+    });
+    expect(loaded.books.map((book) => ({
+      id: book.id,
+      status: book.status,
+      recommendation_run_id: book.recommendation_run_id,
+    }))).toEqual([
+      {
+        id: 101,
+        status: "recommended",
+        recommendation_run_id: "run-discover-9000",
+      },
+      {
+        id: 102,
+        status: "saved",
+        recommendation_run_id: "",
+      },
+    ]);
+  });
 });

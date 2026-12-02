@@ -574,9 +574,16 @@
         book.genres.some((item) => item.trim().toLowerCase() === genre))
     );
   }
+  function normalizeBookProvenance(book: PageBook): PageBook {
+    return book.status === "recommended" || !book.recommendation_run_id
+      ? book
+      : { ...book, recommendation_run_id: "" };
+  }
   function withStatusOverride(book: PageBook): PageBook {
     const status = bookStatusOverrides[book.id];
-    return status === undefined ? book : { ...book, status };
+    return normalizeBookProvenance(
+      status === undefined ? book : { ...book, status },
+    );
   }
   function sourceEnabled(source: { id: number; enabled: number }) {
     return sourceEnabledOverrides[source.id] ?? Boolean(source.enabled);
@@ -614,27 +621,43 @@
   );
   const allBooks = $derived.by(() => {
     const byId = new Map<number, PageBook>();
-    for (const book of [
-      ...(workspaceDigestBooks ?? []),
-      ...workspaceBooks,
-      ...workspaceDecisions,
-      ...additionalDiscoverBooks,
-      ...filteredDiscoverBooks,
-      ...additionalDecisionBooks,
-      ...queriedDecisionBooks,
-      ...detachedBooks.values(),
-    ]) {
+    const orderedSlices = digestRequested
+      ? [
+          ...(workspaceDigestBooks ?? []),
+          ...workspaceBooks,
+          ...additionalDiscoverBooks,
+          ...filteredDiscoverBooks,
+          ...workspaceDecisions,
+          ...additionalDecisionBooks,
+          ...queriedDecisionBooks,
+          ...detachedBooks.values(),
+        ]
+      : [
+          ...workspaceBooks,
+          ...additionalDiscoverBooks,
+          ...filteredDiscoverBooks,
+          ...(workspaceDigestBooks ?? []),
+          ...workspaceDecisions,
+          ...additionalDecisionBooks,
+          ...queriedDecisionBooks,
+          ...detachedBooks.values(),
+        ];
+    for (const raw of orderedSlices) {
+      const book = withStatusOverride(raw);
       const existing = byId.get(book.id);
       if (!existing) {
-        byId.set(book.id, withStatusOverride(book));
-      } else if (!existing.recommendation_run_id && book.recommendation_run_id) {
-        byId.set(
-          book.id,
-          withStatusOverride({
-            ...existing,
-            recommendation_run_id: book.recommendation_run_id,
-          }),
-        );
+        byId.set(book.id, book);
+      } else if (
+        digestRequested &&
+        existing.status === "recommended" &&
+        !existing.recommendation_run_id &&
+        book.status === "recommended" &&
+        book.recommendation_run_id
+      ) {
+        byId.set(book.id, {
+          ...existing,
+          recommendation_run_id: book.recommendation_run_id,
+        });
       }
     }
     return [...byId.values()];
@@ -901,12 +924,43 @@
     if (readingHistoryScoreState === "error") return false;
     return !attemptedReadingHistoryScoreIds.has(item.id);
   }
+  function resolveActiveSurfaceBook(candidateId: number): PageBook | undefined {
+    if (activeView === "discover") {
+      const activeList = digestRequested ? activeDigestReviewBooks : discoverViewBooks;
+      return (
+        activeList.find((book) => book.id === candidateId) ??
+        (digestRequested
+          ? undefined
+          : unfilteredDiscoverBooks.find((book) => book.id === candidateId)) ??
+        allBooks.find((book) => book.id === candidateId)
+      );
+    }
+    if (activeView === "saved") {
+      return (
+        savedBooks.find((book) => book.id === candidateId) ??
+        allBooks.find((book) => book.id === candidateId)
+      );
+    }
+    if (activeView === "decisions") {
+      return (
+        decisionBooks.find((book) => book.id === candidateId) ??
+        allBooks.find((book) => book.id === candidateId)
+      );
+    }
+    return allBooks.find((book) => book.id === candidateId);
+  }
   const selectedDigestCount = $derived(selectedDigestIds.size);
   const selectedDigestEntries = $derived.by(() => {
     if (!selectedDigestIds.size) return [] as Array<{ id: number; runId: string }>;
-    const booksById = new Map(allBooks.map((book) => [book.id, book]));
+    const activeList = digestRequested ? activeDigestReviewBooks : discoverViewBooks;
+    const activeById = new Map(activeList.map((book) => [book.id, book]));
+    const fallbackById = new Map(allBooks.map((book) => [book.id, book]));
     return [...selectedDigestIds].map((id) => {
-      const runId = booksById.get(id)?.recommendation_run_id?.trim() ?? "";
+      const book = activeById.get(id) ?? fallbackById.get(id);
+      const runId =
+        book?.status === "recommended"
+          ? (book.recommendation_run_id?.trim() ?? "")
+          : "";
       return { id, runId: runId.length >= 8 ? runId : "" };
     });
   });
@@ -3146,7 +3200,17 @@
     eventType: "visible" | "detail_open" | "source_open" | "librarr_search",
     metadata: Record<string, unknown> = {},
   ) {
-    const runId = String(allBooks.find((book) => book.id === candidateId)?.recommendation_run_id || "");
+    const book = resolveActiveSurfaceBook(candidateId);
+    if (
+      eventType === "visible" &&
+      (activeView !== "discover" || book?.status !== "recommended")
+    ) {
+      return;
+    }
+    const runId =
+      activeView === "discover" && book?.status === "recommended"
+        ? String(book.recommendation_run_id || "").trim()
+        : "";
     telemetry.enqueue({
       candidate_id: candidateId,
       event_type: eventType,
@@ -3590,9 +3654,13 @@
     librarrSearchError = "";
     librarrSearchMessage = "";
     try {
-      const runId = librarrSearchBook
-        ? String(allBooks.find((book) => book.id === librarrSearchBook?.id)?.recommendation_run_id || "").trim()
-        : "";
+      const targetBook = librarrSearchBook
+        ? resolveActiveSurfaceBook(librarrSearchBook.id)
+        : undefined;
+      const runId =
+        activeView === "discover" && targetBook?.status === "recommended"
+          ? String(targetBook.recommendation_run_id || "").trim()
+          : "";
       const response = await fetch("/api/librarr/download", {
         method: "POST",
         headers: { "content-type": "application/json", ...profileHeaders },

@@ -503,6 +503,19 @@ def test_digest_review_mints_personalized_run_and_replays_evidence(database):
                 json.dumps(digest_pick_ids),
             ),
         )
+        con.execute(
+            "INSERT INTO notification_deliveries("
+            "id,period_key,channel,status,recipient,candidate_ids"
+            ") VALUES(?,?,?,?,?,?)",
+            (
+                "delivery-2026-w40-resolved",
+                "2026-W40",
+                "discord",
+                "sent",
+                "webhook",
+                json.dumps([already_shortlisted_id]),
+            ),
+        )
 
     expected_items, _ = tracked_recommendations(
         status="recommended",
@@ -516,23 +529,42 @@ def test_digest_review_mints_personalized_run_and_replays_evidence(database):
     assert expected_by_id[seeded_ids[29]] != 70.0
 
     with TestClient(app, headers=authenticated_headers()) as client:
-        untracked = client.get(
-            "/api/overview",
-            params={
-                "recommendation_limit": 24,
-                "decision_limit": 24,
-                "track_recommendations": "false",
-            },
-        )
-        assert untracked.status_code == 200
-        untracked_payload = untracked.json()
-        assert untracked_payload["recommendation_run_id"] == ""
-        assert all(
-            item["recommendation_run_id"] == ""
-            for item in untracked_payload["recommendations"]
-        )
+        # Pure preview requests stay strictly read-only (#394 coordination).
+        preview_res = client.get("/api/digest/preview")
+        assert preview_res.status_code == 200
         assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == 0
         assert row("SELECT COUNT(*) count FROM recommendation_impressions")["count"] == 0
+
+        for flag_name in ("track_recommendations", "track_impressions"):
+            untracked = client.get(
+                "/api/overview",
+                params={
+                    "recommendation_limit": 24,
+                    "decision_limit": 24,
+                    flag_name: "false",
+                },
+            )
+            assert untracked.status_code == 200
+            untracked_payload = untracked.json()
+            assert untracked_payload["recommendation_run_id"] == ""
+            assert all(
+                item["recommendation_run_id"] == ""
+                for item in untracked_payload["recommendations"]
+            )
+            assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == 0
+            assert row("SELECT COUNT(*) count FROM recommendation_impressions")["count"] == 0
+
+        # A resolved digest period with zero unread recommended books mints zero runs.
+        resolved_review = client.get("/api/digest/review", params={"period": "2026-W40"})
+        assert resolved_review.status_code == 200
+        assert resolved_review.json() == {
+            "period": "2026-W40",
+            "ids": [already_shortlisted_id],
+            "found": True,
+            "recommendation_run_id": "",
+            "items": [],
+        }
+        assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == 0
 
         review_res = client.get("/api/digest/review", params={"period": "2026-W39"})
         assert review_res.status_code == 200
@@ -545,6 +577,7 @@ def test_digest_review_mints_personalized_run_and_replays_evidence(database):
             item["id"] for item in expected_items
         ]
         for item in review["items"]:
+            assert item["status"] == "recommended"
             assert item["recommendation_run_id"] == run_id
             assert item["score"] == pytest.approx(expected_by_id[item["id"]])
             assert item["explanation"]
@@ -579,9 +612,82 @@ def test_digest_review_mints_personalized_run_and_replays_evidence(database):
         v1_payload = v1_overview.json()
         v1_run_id = v1_payload["recommendation_run_id"]
         assert isinstance(v1_run_id, str) and len(v1_run_id) >= 8
-        assert len(v1_payload["recommendations"]) > 0
+        assert any(
+            item["status"] == "recommended" for item in v1_payload["recommendations"]
+        )
+        assert any(
+            item["status"] == "saved" for item in v1_payload["recommendations"]
+        )
         assert all(
-            item["recommendation_run_id"] == v1_run_id
+            item["recommendation_run_id"]
+            == (v1_run_id if item["status"] == "recommended" else "")
             for item in v1_payload["recommendations"]
         )
 
+
+def test_overview_decision_archive_summarizes_visible_rows_beyond_the_page(database):
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM read_metadata")
+        candidate_ids = [
+            _seed_candidate(
+                con,
+                title=f"Archive Entry {idx:02d}",
+                author=f"Archive Author {idx:02d}",
+                score=float(100 - idx),
+                genres=[f"Archive Genre {idx:02d}"],
+            )
+            for idx in range(1, 29)
+        ]
+
+        read_excluded_id = candidate_ids[0]
+        saved_identity_id = candidate_ids[1]
+        saved_duplicate_id = candidate_ids[2]
+        shared_isbn = "9780306406157"
+        con.execute(
+            "INSERT INTO reads(title,author,source) VALUES(?,?,?)",
+            ("Archive Entry 01", "Archive Author 01", "manual"),
+        )
+        con.execute(
+            "UPDATE candidates SET status='saved',isbn13=? WHERE id=?",
+            (shared_isbn, saved_identity_id),
+        )
+        con.execute(
+            "UPDATE candidates SET isbn13=? WHERE id=?",
+            (shared_isbn, saved_duplicate_id),
+        )
+        rejected_ids = [
+            candidate_id
+            for candidate_id in candidate_ids
+            if candidate_id != saved_identity_id
+        ]
+        con.executemany(
+            "UPDATE candidates SET status='rejected' WHERE id=?",
+            [(candidate_id,) for candidate_id in rejected_ids],
+        )
+        con.executemany(
+            "INSERT INTO feedback(candidate_id,action) VALUES(?,'reject')",
+            [(candidate_id,) for candidate_id in rejected_ids],
+        )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        all_visible = client.get(
+            "/api/recommendations", params={"status": "decisions", "limit": 100}
+        )
+        assert all_visible.status_code == 200
+        all_visible = all_visible.json()
+        visible_ids = [item["id"] for item in all_visible]
+        assert len(visible_ids) == 25
+        assert read_excluded_id not in visible_ids
+        assert saved_duplicate_id not in visible_ids
+
+        overview = client.get("/api/overview?decision_limit=2")
+        assert overview.status_code == 200
+        payload = overview.json()
+        assert [item["id"] for item in payload["decisions"]] == visible_ids[:2]
+        assert payload["decisions_has_more"] is True
+        assert payload["decision_genres"] == [
+            f"Archive Genre {idx:02d}" for idx in range(4, 29)
+        ]
