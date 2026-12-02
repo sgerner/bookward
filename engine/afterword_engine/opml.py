@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+import contextvars
 from datetime import UTC, datetime
 from email.utils import format_datetime
 import json
@@ -25,9 +27,11 @@ OPML_MAX_BYTES = 2_000_000
 OPML_MAX_UNIQUE_FEEDS = 250
 OPML_MAX_SKIP_REASONS = 25
 OPML_MAX_OUTLINES = 5_000
+OPML_DNS_CONCURRENCY = 16
 OPML_FILENAME = "bookward-sources.opml"
 
 _HTTP_URL_ADAPTER = TypeAdapter(HttpUrl)
+_DEFAULT_VALIDATE_PUBLIC_URL = security.validate_public_url
 _RAW_DTD_OR_ENTITY_RE = re.compile(rb"<!\s*(?:doctype|entity)\b", re.IGNORECASE)
 _TEXT_DTD_OR_ENTITY_RE = re.compile(r"<!\s*(?:doctype|entity)\b", re.IGNORECASE)
 _XML_DECL_ENCODING_RE = re.compile(
@@ -179,12 +183,13 @@ def parse_opml_outlines(content: bytes) -> list[dict[str, str]]:
     return outlines
 
 
-def _canonical_url_key(raw_url: str) -> str:
+def _parse_candidate_url(raw_url: str) -> tuple[str, str | None]:
     cleaned = raw_url.strip()
     if not cleaned or len(cleaned) > 2048:
-        return cleaned
+        return cleaned, None
     try:
-        return str(_HTTP_URL_ADAPTER.validate_python(cleaned))
+        normalized = str(_HTTP_URL_ADAPTER.validate_python(cleaned))
+        return normalized, normalized
     except ValidationError:
         pass
     try:
@@ -201,10 +206,42 @@ def _canonical_url_key(raw_url: str) -> str:
                 else f"{host}:{parsed.port}"
             )
             path = parsed.path or "/"
-            return urlunsplit((scheme, netloc, path, parsed.query, parsed.fragment))
+            return urlunsplit((scheme, netloc, path, parsed.query, parsed.fragment)), None
     except ValueError:
         pass
-    return cleaned
+    return cleaned, None
+
+
+def _canonical_url_key(raw_url: str) -> str:
+    return _parse_candidate_url(raw_url)[0]
+
+
+def _public_url_target(raw_url: str) -> tuple[str, str, int]:
+    try:
+        parsed = urlparse(raw_url)
+    except ValueError as exc:
+        raise ValueError("Invalid public URL") from exc
+    if parsed.scheme != "https":
+        raise ValueError("Sources must use HTTPS")
+    if (
+        not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError("Invalid public URL")
+    try:
+        raw_port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid public URL") from exc
+    if raw_port == 0:
+        raise ValueError("Invalid public URL")
+    host = parsed.hostname.lower().rstrip(".")
+    if not host:
+        raise ValueError("Invalid public URL")
+    if host in security.BLOCKED_HOSTS or host.endswith(".local"):
+        raise ValueError("Local addresses are not allowed")
+    port = raw_port if raw_port is not None else 443
+    return (parsed.scheme, host, port)
 
 
 def _fallback_hostname_title(normalized_url: str) -> str:
@@ -233,12 +270,21 @@ def import_opml_sources(
     normalized_filters = normalize_source_filters(filters or {})
     outlines = parse_opml_outlines(content)
 
+    parsed_urls: dict[str, tuple[str, str | None]] = {}
+
+    def parse_url_once(raw_url: str) -> tuple[str, str | None]:
+        cached = parsed_urls.get(raw_url)
+        if cached is None:
+            cached = _parse_candidate_url(raw_url)
+            parsed_urls[raw_url] = cached
+        return cached
+
     unique_keys: set[str] = set()
     for item in outlines:
         raw_url = item["url"]
         if not raw_url:
             continue
-        key = _canonical_url_key(raw_url)
+        key, _ = parse_url_once(raw_url)
         unique_keys.add(key)
         if len(unique_keys) > OPML_MAX_UNIQUE_FEEDS:
             raise ValueError(f"OPML exceeds the {OPML_MAX_UNIQUE_FEEDS}-feed limit")
@@ -248,10 +294,93 @@ def import_opml_sources(
         stored_url = str(existing["url"] or "").strip()
         if stored_url:
             existing_urls.add(stored_url)
-            existing_urls.add(_canonical_url_key(stored_url))
+            existing_urls.add(parse_url_once(stored_url)[0])
 
     url_validator = validate_url or security.validate_public_url
+    is_default_public_validator = url_validator is _DEFAULT_VALIDATE_PUBLIC_URL
     seen_in_file: set[str] = set()
+    targets_to_validate: dict[tuple[str, str, int] | str, str] = {}
+    planned_entries: list[tuple[Any, ...]] = []
+
+    for item in outlines:
+        raw_url = item["url"]
+        if not raw_url:
+            planned_entries.append(("skip", "", "Missing feed URL"))
+            continue
+        if len(raw_url) > 2048:
+            planned_entries.append(("skip", raw_url[:256], "Invalid public URL"))
+            continue
+
+        key, normalized_url = parse_url_once(raw_url)
+        if key in seen_in_file:
+            planned_entries.append(("duplicate",))
+            continue
+        seen_in_file.add(key)
+
+        if raw_url in existing_urls or key in existing_urls:
+            planned_entries.append(("duplicate",))
+            continue
+
+        if reject_inline_nyt_key is not None:
+            try:
+                reject_inline_nyt_key(raw_url)
+            except HTTPException as exc:
+                planned_entries.append(("skip", raw_url, exc.detail))
+                continue
+            except ValueError as exc:
+                planned_entries.append(("skip", raw_url, exc))
+                continue
+
+        target_key: tuple[str, str, int] | str
+        if is_default_public_validator:
+            try:
+                target_key = _public_url_target(raw_url)
+            except ValueError as exc:
+                planned_entries.append(("skip", raw_url, exc))
+                continue
+            if normalized_url is None:
+                planned_entries.append(("skip", raw_url, "Invalid public URL"))
+                continue
+        else:
+            target_key = key
+
+        targets_to_validate.setdefault(target_key, raw_url)
+        planned_entries.append(
+            ("candidate", raw_url, normalized_url, item["title"], target_key)
+        )
+
+    def check_target(target_url: str) -> ValueError | None:
+        try:
+            url_validator(target_url)
+        except ValueError as exc:
+            return exc
+        return None
+
+    target_errors: dict[tuple[str, str, int] | str, ValueError | None] = {}
+    if len(targets_to_validate) == 1:
+        only_key, only_url = next(iter(targets_to_validate.items()))
+        target_errors[only_key] = check_target(only_url)
+    elif len(targets_to_validate) > 1:
+        max_workers = min(max(1, OPML_DNS_CONCURRENCY), len(targets_to_validate))
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {
+                target_key: executor.submit(
+                    contextvars.copy_context().run,
+                    check_target,
+                    target_url,
+                )
+                for target_key, target_url in targets_to_validate.items()
+            }
+            first_unexpected: BaseException | None = None
+            for target_key, future in futures.items():
+                try:
+                    target_errors[target_key] = future.result()
+                except BaseException as exc:
+                    if first_unexpected is None:
+                        first_unexpected = exc
+            if first_unexpected is not None:
+                raise first_unexpected
+
     to_insert: list[tuple[str, str]] = []
     duplicates = 0
     skipped = 0
@@ -268,44 +397,23 @@ def import_opml_sources(
                 }
             )
 
-    for item in outlines:
-        raw_url = item["url"]
-        if not raw_url:
-            record_skip("", "Missing feed URL")
-            continue
-        if len(raw_url) > 2048:
-            record_skip(raw_url[:256], "Invalid public URL")
-            continue
-
-        key = _canonical_url_key(raw_url)
-        if key in seen_in_file:
+    for entry in planned_entries:
+        kind = entry[0]
+        if kind == "duplicate":
             duplicates += 1
             continue
-        seen_in_file.add(key)
-
-        if raw_url in existing_urls or key in existing_urls:
-            duplicates += 1
+        if kind == "skip":
+            _, skip_url, reason = entry
+            record_skip(skip_url, reason)
             continue
 
-        if reject_inline_nyt_key is not None:
-            try:
-                reject_inline_nyt_key(raw_url)
-            except HTTPException as exc:
-                record_skip(raw_url, exc.detail)
-                continue
-            except ValueError as exc:
-                record_skip(raw_url, exc)
-                continue
-
-        try:
-            url_validator(raw_url)
-        except ValueError as exc:
-            record_skip(raw_url, exc)
+        _, raw_url, normalized_url, title, target_key = entry
+        target_error = target_errors.get(target_key)
+        if target_error is not None:
+            record_skip(raw_url, target_error)
             continue
 
-        try:
-            normalized_url = str(_HTTP_URL_ADAPTER.validate_python(raw_url))
-        except ValidationError:
+        if normalized_url is None:
             record_skip(raw_url, "Invalid public URL")
             continue
 
@@ -313,7 +421,6 @@ def import_opml_sources(
             duplicates += 1
             continue
 
-        title = item["title"]
         name = (
             title[:100].strip()
             if len(title) >= 2
