@@ -26,6 +26,34 @@ def test_build_rerank_prompt_grounds_only_input_candidates() -> None:
     assert "Dune" in messages[1]["content"]
 
 
+def test_prompt_stops_matching_history_after_both_rating_buckets_fill(monkeypatch):
+    from afterword_engine import llm_reranker
+
+    original = llm_reranker._work_match_keys
+
+    def match_keys(item, **kwargs):
+        assert item.get("id") != 3
+        return original(item, **kwargs)
+
+    monkeypatch.setattr(llm_reranker, "_work_match_keys", match_keys)
+    messages = build_rerank_prompt(
+        [
+            {"id": 1, "title": "Liked", "author": "Author", "rating": 5, "read_at": "2024-03-01"},
+            {"id": 2, "title": "Disliked", "author": "Author", "rating": 1, "read_at": "2024-02-01"},
+            {"id": 3, "title": "Older", "author": "Author", "rating": 4, "read_at": "2024-01-01"},
+        ],
+        [],
+        interaction_events=[
+            {"candidate_id": 10, "title": "Saved", "author": "Another", "event_type": "save"}
+        ],
+        max_history_items=1,
+    )
+    payload = json.loads(messages[1]["content"])
+    assert [item["title"] for item in payload["rated_reads_liked"]] == ["Liked"]
+    assert [item["title"] for item in payload["rated_reads_disliked"]] == ["Disliked"]
+    assert [item["title"] for item in payload["recent_discovery_saved_books"]] == ["Saved"]
+
+
 def test_build_rerank_prompt_zero_data_leakage() -> None:
     reads = [{"title": "Dune", "author": "Frank Herbert", "rating": 5.0}]
     candidates = [
