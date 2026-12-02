@@ -3524,8 +3524,31 @@ describe("page actions", () => {
     }
   });
 
+  async function advanceCsvJobTimers<T>(
+    pending: T | Promise<T>,
+    ms: number,
+  ): Promise<T> {
+    const promise = Promise.resolve(pending);
+    let settled = false;
+    promise.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    while (!settled && vi.getTimerCount() === 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    if (!settled) {
+      await vi.advanceTimersByTimeAsync(ms);
+    }
+    return promise;
+  }
+
   it("imports a StoryGraph CSV export, awaits initial rescoring, and handles queued or failed jobs", async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toNotFake: ["setImmediate", "clearImmediate"] });
     try {
       const fetchMock = vi
         .fn()
@@ -3569,11 +3592,12 @@ describe("page actions", () => {
         );
         return body;
       };
-      const completePromise = actions.importCsv!({
-        request: new Request("http://afterword.test", { method: "POST", body: makeStoryGraphForm() }),
-      } as never);
-      await vi.advanceTimersByTimeAsync(1_000);
-      const result = await completePromise;
+      const result = await advanceCsvJobTimers(
+        actions.importCsv!({
+          request: new Request("http://afterword.test", { method: "POST", body: makeStoryGraphForm() }),
+        } as never),
+        1_000,
+      );
       expect(result).toEqual({
         message: "Imported 3 books from The StoryGraph and refreshed recommendations.",
         reloadWorkspace: true,
@@ -3608,11 +3632,14 @@ describe("page actions", () => {
           },
         );
       });
-      const runningPromise = actions.importCsv!({
-        request: new Request("http://afterword.test", { method: "POST", body: makeStoryGraphForm() }),
-      } as never);
-      await vi.advanceTimersByTimeAsync(10_500);
-      await expect(runningPromise).resolves.toEqual({
+      await expect(
+        advanceCsvJobTimers(
+          actions.importCsv!({
+            request: new Request("http://afterword.test", { method: "POST", body: makeStoryGraphForm() }),
+          } as never),
+          10_500,
+        ),
+      ).resolves.toEqual({
         message: "Imported 1 book from The StoryGraph. Recommendation refresh is still running (job-sg-r).",
         reloadWorkspace: true,
       });
@@ -3639,11 +3666,14 @@ describe("page actions", () => {
             },
           ),
         );
-      const failedPromise = actions.importCsv!({
-        request: new Request("http://afterword.test", { method: "POST", body: makeStoryGraphForm() }),
-      } as never);
-      await vi.advanceTimersByTimeAsync(500);
-      await expect(failedPromise).resolves.toMatchObject({
+      await expect(
+        advanceCsvJobTimers(
+          actions.importCsv!({
+            request: new Request("http://afterword.test", { method: "POST", body: makeStoryGraphForm() }),
+          } as never),
+          500,
+        ),
+      ).resolves.toMatchObject({
         status: 502,
         data: { message: "Embedding backend unreachable.", error: true },
       });
@@ -3653,7 +3683,7 @@ describe("page actions", () => {
   });
 
   it("retains importGoodreadsCsv compatibility and surfaces 400 format errors clearly", async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toNotFake: ["setImmediate", "clearImmediate"] });
     try {
       const fetchMock = vi
         .fn()
@@ -3695,14 +3725,18 @@ describe("page actions", () => {
           type: "text/csv",
         }),
       );
-      const goodreadsPromise = actions.importGoodreadsCsv!({
-        request: new Request("http://afterword.test", { method: "POST", body: validBody }),
-      } as never);
-      await vi.advanceTimersByTimeAsync(500);
-      await expect(goodreadsPromise).resolves.toEqual({
+      await expect(
+        advanceCsvJobTimers(
+          actions.importGoodreadsCsv!({
+            request: new Request("http://afterword.test", { method: "POST", body: validBody }),
+          } as never),
+          500,
+        ),
+      ).resolves.toEqual({
         message: "Imported 1 book from Goodreads and refreshed recommendations.",
         reloadWorkspace: true,
       });
+      vi.useRealTimers();
 
       const invalidBody = new FormData();
       invalidBody.set(
