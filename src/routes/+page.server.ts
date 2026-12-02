@@ -927,37 +927,59 @@ export const actions: Actions = {
     }
     try {
       if (decisions.length === 1) {
-        const result = await engine<{ id?: number; status?: string }>(
+        const result = await engine<{ id?: unknown; status?: unknown }>(
           `/api/recommendations/${decisions[0].id}/undo`,
           {
             method: "POST",
             body: JSON.stringify({ decision_id: decisions[0].decision_id }),
           },
         );
+        const restoredId = Number(result?.id);
+        const resolvedId =
+          Number.isInteger(restoredId) && restoredId > 0
+            ? restoredId
+            : decisions[0].id;
         const effectiveStatus =
-          typeof result?.status === "string" && result.status
-            ? result.status
+          typeof result?.status === "string" && result.status.trim()
+            ? result.status.trim()
             : "recommended";
         return {
           message: "Decision undone.",
           delta: {
-            books: [{ id: decisions[0].id, status: effectiveStatus }],
+            books: [{ id: resolvedId, status: effectiveStatus }],
           },
+          ...(effectiveStatus !== "recommended"
+            ? { undone_items: [{ id: resolvedId, status: effectiveStatus }] }
+            : {}),
         };
       }
       const result = await engine<{
-        items?: Array<{ id: number; status: string }>;
+        items?: Array<{ id?: unknown; status?: unknown }>;
       }>("/api/recommendations/bulk-undo", {
         method: "POST",
         body: JSON.stringify({ decisions }),
       });
+      const parsedItems = Array.isArray(result?.items)
+        ? result.items
+            .map((item) => ({
+              id: Number(item?.id),
+              status:
+                typeof item?.status === "string" ? item.status.trim() : "",
+            }))
+            .filter(
+              (item) => Number.isInteger(item.id) && item.id > 0 && item.status,
+            )
+        : [];
       const books =
-        Array.isArray(result?.items) && result.items.length > 0
-          ? result.items.map((item) => ({ id: item.id, status: item.status }))
+        parsedItems.length > 0
+          ? parsedItems
           : decisions.map((item) => ({ id: item.id, status: "recommended" }));
       return {
         message: "Decisions undone.",
         delta: { books },
+        ...(parsedItems.some((item) => item.status !== "recommended")
+          ? { undone_items: parsedItems }
+          : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1897,8 +1919,16 @@ export const actions: Actions = {
       .or(z.literal(""))
       .catch("")
       .parse(data.get("run_id"));
+    const mediaType = z
+      .enum(["ebook", "audiobook"])
+      .optional()
+      .catch(undefined)
+      .parse(data.get("media_type") || undefined);
     if (!id.success) return fail(400, { message: "Invalid book." });
     try {
+      const payload: Record<string, string> = {};
+      if (runId) payload.run_id = runId;
+      if (mediaType) payload.media_type = mediaType;
       const result = await engine<{
         id?: number;
         status?: string;
@@ -1907,7 +1937,7 @@ export const actions: Actions = {
         `/api/recommendations/${id.data}/import`,
         {
           method: "POST",
-          body: JSON.stringify(runId ? { run_id: runId } : {}),
+          body: JSON.stringify(payload),
         },
       );
       const effectiveStatus =

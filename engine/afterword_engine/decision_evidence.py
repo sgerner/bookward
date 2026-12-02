@@ -2607,21 +2607,16 @@ def retract_recommendation_outcome_evidence(
     source: str,
     occurred_at: str,
     event_key: str | None = None,
-    label_kinds: Sequence[str] = ("explicit_feedback",),
 ) -> int:
     """Append retraction revisions so replay hides retracted explicit feedback without deleting rows."""
 
-    kinds = tuple(dict.fromkeys(str(kind) for kind in label_kinds if kind))
-    if not kinds:
-        return 0
-    kind_marks = ",".join("?" for _ in kinds)
     params: tuple[Any, ...]
     if event_key is not None:
-        where_clause = f"o.event_key=? AND o.label_kind IN ({kind_marks})"
-        params = (event_key, *kinds)
+        where_clause = "o.event_key=? AND o.label_kind='explicit_feedback'"
+        params = (event_key,)
     else:
-        where_clause = f"o.candidate_id=? AND o.label_kind IN ({kind_marks})"
-        params = (int(candidate_id), *kinds)
+        where_clause = "o.candidate_id=? AND o.label_kind='explicit_feedback'"
+        params = (int(candidate_id),)
     active_keys = [
         str(item["event_key"])
         for item in connection.execute(

@@ -7,6 +7,8 @@ by wishlist imports and the interactive search flow.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+import hashlib
 import json
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -56,6 +58,42 @@ def canonical_librarr_url(value: str | None) -> str:
     authority = f"{host_part}:{port}" if port is not None and not default_port else host_part
     path = parsed.path.rstrip("/")
     return urlunsplit((scheme, authority, path, "", ""))
+
+
+def wishlist_idempotency_key(
+    *,
+    book_key: str,
+    media_type: str | None,
+    service_url: str | None,
+) -> str:
+    """Return a deterministic wishlist handoff key scoped by book, media format, and service URL."""
+
+    normalized_book = str(book_key or "").strip()
+    if not normalized_book:
+        raise ValueError("Book identity is required for Librarr wishlist handoff")
+    media = normalize_media_type(media_type)
+    canonical_url = canonical_librarr_url(service_url)
+    return hashlib.sha256(
+        f"wishlist:{normalized_book}:{media}:{canonical_url}".encode("utf-8")
+    ).hexdigest()
+
+
+def download_idempotency_key(
+    *,
+    book_key: str,
+    media_type: str | None,
+    result: Mapping[str, Any],
+    service_url: str | None,
+) -> str:
+    """Return a deterministic download handoff key scoped by book, media format, service URL, and result."""
+
+    normalized_book = str(book_key or "").strip()
+    media = normalize_media_type(media_type)
+    canonical_url = canonical_librarr_url(service_url)
+    encoded = json.dumps(dict(result), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(
+        f"download:{normalized_book}:{media}:{canonical_url}:{encoded}".encode("utf-8")
+    ).hexdigest()
 
 
 def _service(config: dict[str, Any]) -> tuple[str, dict[str, str]]:

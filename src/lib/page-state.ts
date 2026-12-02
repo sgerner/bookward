@@ -552,8 +552,22 @@ export function reconcileBookMutation<T extends { id: number; status: string }>(
   );
 
   const inServerSlice =
-    serverBooks.some((book) => book.id === id) ||
-    serverDecisions.some((book) => book.id === id);
+    nextStatus === "recommended"
+      ? serverBooks.some(
+          (book) => book.id === id && book.status === "recommended",
+        )
+      : nextStatus === "rejected" || nextStatus === "maybe_later"
+        ? serverDecisions.some(
+            (book) => book.id === id && book.status === nextStatus,
+          )
+        : nextStatus === "saved" || nextStatus === "imported"
+          ? serverBooks.some(
+              (book) =>
+                book.id === id &&
+                (book.status === "saved" || book.status === "imported"),
+            )
+          : serverBooks.some((book) => book.id === id) ||
+            serverDecisions.some((book) => book.id === id);
   if (inServerSlice || !snapshot) {
     return reconciled;
   }
@@ -594,94 +608,6 @@ export function reconcileBookMutation<T extends { id: number; status: string }>(
   }
 
   return reconciled;
-}
-
-export function reconcileClientSliceMutation<T extends { id: number; status: string }>(params: {
-  filteredDiscoverBooks: readonly T[];
-  filteredDiscoverOffset: number;
-  queriedDecisionBooks: readonly T[];
-  queriedDecisionOffset: number;
-  queriedDecisionLoadedKey: string;
-  decisionFilter: DecisionFilter;
-  id: number;
-  nextStatus: string;
-  knownBook?: T;
-  matchesDecisionsFilter?: (book: T) => boolean;
-}): {
-  filteredDiscoverBooks: T[];
-  filteredDiscoverOffset: number;
-  queriedDecisionBooks: T[];
-  queriedDecisionOffset: number;
-} {
-  const {
-    id,
-    nextStatus,
-    knownBook,
-    queriedDecisionLoadedKey,
-    decisionFilter,
-    matchesDecisionsFilter,
-  } = params;
-  let filteredDiscoverOffset = params.filteredDiscoverOffset;
-  const prevFilteredDiscover = params.filteredDiscoverBooks.find((item) => item.id === id);
-  if (
-    prevFilteredDiscover &&
-    prevFilteredDiscover.status === "recommended" &&
-    nextStatus !== "recommended"
-  ) {
-    filteredDiscoverOffset = Math.max(0, filteredDiscoverOffset - 1);
-  } else if (
-    prevFilteredDiscover &&
-    prevFilteredDiscover.status !== "recommended" &&
-    nextStatus === "recommended"
-  ) {
-    filteredDiscoverOffset += 1;
-  }
-
-  let queriedDecisionOffset = params.queriedDecisionOffset;
-  const prevQueriedDecision = params.queriedDecisionBooks.find((item) => item.id === id);
-  const wasDecision = Boolean(
-    prevQueriedDecision &&
-      ["rejected", "maybe_later"].includes(prevQueriedDecision.status),
-  );
-  const isDecision = ["rejected", "maybe_later"].includes(nextStatus);
-  if (wasDecision && !isDecision) {
-    queriedDecisionOffset = Math.max(0, queriedDecisionOffset - 1);
-  } else if (!wasDecision && isDecision && prevQueriedDecision) {
-    queriedDecisionOffset += 1;
-  }
-
-  const updateSlice = (items: readonly T[]): T[] =>
-    items.some((item) => item.id === id)
-      ? items.map((item) => (item.id === id ? { ...item, status: nextStatus } : item))
-      : (items as T[]);
-
-  const filteredDiscoverBooks =
-    nextStatus === "recommended"
-      ? updateSlice(params.filteredDiscoverBooks)
-      : params.filteredDiscoverBooks.filter((item) => item.id !== id);
-  let queriedDecisionBooks: T[];
-  if (
-    isDecision &&
-    !prevQueriedDecision &&
-    queriedDecisionLoadedKey !== "" &&
-    knownBook &&
-    (decisionFilter === "all" || decisionFilter === nextStatus) &&
-    (matchesDecisionsFilter ? matchesDecisionsFilter(knownBook) : true)
-  ) {
-    queriedDecisionBooks = [{ ...knownBook, status: nextStatus }, ...params.queriedDecisionBooks];
-    queriedDecisionOffset += 1;
-  } else if (isDecision) {
-    queriedDecisionBooks = updateSlice(params.queriedDecisionBooks);
-  } else {
-    queriedDecisionBooks = params.queriedDecisionBooks.filter((item) => item.id !== id);
-  }
-
-  return {
-    filteredDiscoverBooks,
-    filteredDiscoverOffset,
-    queriedDecisionBooks,
-    queriedDecisionOffset,
-  };
 }
 
 export type RecommendationsStatus =
@@ -1491,7 +1417,7 @@ export function applyBookStatusDeltas<
     const updatedBook: T =
       known.status === nextStatus ? known : { ...known, status: nextStatus };
 
-    if (nextStatus === "read") {
+    if (nextStatus === "read" || nextStatus === "new") {
       nextDetachedBooks.delete(id);
       continue;
     }

@@ -828,6 +828,9 @@ describe('Undo decision form enhancement', () => {
 				events.push('clearUndoSnapshots');
 			},
 			announceError: vi.fn(),
+			onFailure: ({ status, terminalConflict, ids }) => {
+				events.push(`onFailure:${status}:${terminalConflict}:${ids.join(',')}`);
+			},
 			onFinally: async ({ failed, terminalConflict, submitter: finalSubmitter, state }) => {
 				expect(finalSubmitter).toBe(submitter);
 				events.push(`onFinally:${failed}:${terminalConflict}:${state.token}`);
@@ -867,6 +870,7 @@ describe('Undo decision form enhancement', () => {
 			'rollback',
 			'clearUndoSnapshots',
 			'clearUndoKey',
+			'onFailure:409:true:31',
 			'pending:false',
 			'onFinally:true:true:handoff-31'
 		]);

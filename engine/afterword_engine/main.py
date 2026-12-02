@@ -110,11 +110,12 @@ from .ranking import normalize_explanation_items, rank_candidates
 from .secrets import auth_registry_key, installation_key_path
 from .librarr import (
     StreamingUnsupportedError,
-    canonical_librarr_url,
     download as librarr_download,
+    download_idempotency_key,
     normalize_media_type,
     open_search_stream as librarr_open_search_stream,
     search as librarr_search,
+    wishlist_idempotency_key,
 )
 from .exploration import epsilon_tail_explore
 from .impression_fatigue import (
@@ -141,9 +142,11 @@ from .learning import (
     record_events,
     sync_read_rating_in_connection,
     validate_candidate_run_id,
+    _find_latest_impression,
     _impression_precedes,
     _read_label,
     _read_time,
+    _run_impression,
     _validate_identifier,
 )
 from .read_dates import read_day
@@ -4686,6 +4689,18 @@ def _is_candidate_restorable(candidate, *, con=None) -> bool:
     return True
 
 
+def _resolve_restore_target_status(
+    candidate,
+    *,
+    previous_status: str,
+    con=None,
+) -> str:
+    if previous_status in {"saved", "imported"}:
+        return "recommended" if _is_candidate_restorable(candidate, con=con) else "new"
+    _ensure_candidate_restorable(candidate, con=con)
+    return "recommended"
+
+
 def _ensure_candidate_restorable(candidate, *, con=None) -> None:
     candidate_dict = dict(candidate)
     has_enabled_source = bool(int(candidate_dict.get("source_enabled") or 0))
@@ -4736,21 +4751,14 @@ def _clear_explicit_feedback_outcomes(
     event_type: str,
     source: str = "ui",
     event_key: str | None = None,
-    include_librarr_import: bool = False,
 ) -> None:
     now = datetime.now(UTC).isoformat()
-    label_kinds = (
-        ("explicit_feedback", "librarr_import")
-        if include_librarr_import
-        else ("explicit_feedback",)
-    )
-    kind_marks = ",".join("?" for _ in label_kinds)
     if event_key is not None:
         con.execute(
-            f"DELETE FROM recommendation_outcomes "
-            f"WHERE label_kind IN ({kind_marks}) AND event_id=("
+            "DELETE FROM recommendation_outcomes "
+            "WHERE label_kind='explicit_feedback' AND event_id=("
             "SELECT id FROM recommendation_events WHERE event_key=?)",
-            (*label_kinds, event_key),
+            (event_key,),
         )
         retract_recommendation_outcome_evidence(
             con,
@@ -4759,15 +4767,14 @@ def _clear_explicit_feedback_outcomes(
             source=source,
             occurred_at=now,
             event_key=event_key,
-            label_kinds=label_kinds,
         )
         return
     con.execute(
-        f"DELETE FROM recommendation_outcomes "
-        f"WHERE label_kind IN ({kind_marks}) AND ("
+        "DELETE FROM recommendation_outcomes "
+        "WHERE label_kind='explicit_feedback' AND ("
         "event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?) "
         "OR impression_id IN (SELECT id FROM recommendation_impressions WHERE candidate_id=?))",
-        (*label_kinds, candidate_id, candidate_id),
+        (candidate_id, candidate_id),
     )
     retract_recommendation_outcome_evidence(
         con,
@@ -4775,7 +4782,6 @@ def _clear_explicit_feedback_outcomes(
         event_type=event_type,
         source=source,
         occurred_at=now,
-        label_kinds=label_kinds,
     )
 
 
@@ -4801,37 +4807,22 @@ def feedback(candidate_id: int, payload: FeedbackIn):
             raise HTTPException(404, "Recommendation not found")
         previous_status = str(candidate["status"])
         if payload.action == "restore":
-            pending_import = con.execute(
-                "SELECT 1 FROM librarr_imports WHERE candidate_id=? AND status='pending' LIMIT 1",
-                (candidate_id,),
-            ).fetchone()
-            if pending_import is not None:
-                raise HTTPException(409, "This book is currently being imported to Librarr")
-            if previous_status in {"saved", "imported"}:
-                status = (
-                    "recommended"
-                    if _is_candidate_restorable(candidate, con=con)
-                    else "new"
-                )
-            else:
-                _ensure_candidate_restorable(candidate, con=con)
+            status = _resolve_restore_target_status(
+                candidate,
+                previous_status=previous_status,
+                con=con,
+            )
         con.execute("UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (status,candidate_id))
         feedback_id = con.execute(
             "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
             (candidate_id, payload.action, previous_status),
         ).lastrowid
-        if payload.action == "restore":
-            con.execute(
-                "DELETE FROM librarr_imports WHERE candidate_id=? AND status!='pending'",
-                (candidate_id,),
-            )
         if payload.action in {"restore", "maybe_later"}:
             _clear_explicit_feedback_outcomes(
                 con,
                 candidate_id,
                 event_type=payload.action,
                 source="ui",
-                include_librarr_import=(payload.action == "restore"),
             )
         label = 1.0 if payload.action == "save" else 0.0 if payload.action == "reject" else None
         try:
@@ -4933,13 +4924,114 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
             event_type=compensation,
             source="ui_undo",
         )
+    undone_event = con.execute(
+        "SELECT id,run_id FROM recommendation_events WHERE event_key=?",
+        (f"feedback:{decision_id}",),
+    ).fetchone()
+    undone_run_id = (
+        str(undone_event["run_id"])
+        if undone_event and undone_event["run_id"]
+        else None
+    )
+    if undone_run_id and _run_impression(con, undone_run_id, candidate_id) is None:
+        undone_run_id = None
+
+    undo_run_id: str | None = undone_run_id
+    undo_label: float | None = None
+    undo_label_kind: str | None = None
+    undo_confidence: float | None = None
+
+    if compensation in {"save", "reject", "maybe_later"}:
+        prior_event = con.execute(
+            "SELECT e.id,e.event_key,e.run_id,e.event_type "
+            "FROM recommendation_events e "
+            "WHERE e.candidate_id=? "
+            "AND e.event_type IN ('save','reject','maybe_later','restore') "
+            "AND e.event_key NOT GLOB 'undo-feedback:*' "
+            "AND NOT EXISTS ("
+            "    SELECT 1 FROM feedback f "
+            "    WHERE f.id = CASE "
+            "        WHEN e.event_key GLOB 'feedback:*' "
+            "        THEN CAST(substr(e.event_key, 10) AS INTEGER) "
+            "    END "
+            "    AND e.event_key = 'feedback:' || f.id "
+            "    AND NULLIF(f.undone_at, '') IS NOT NULL"
+            ") "
+            "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
+            (candidate_id,),
+        ).fetchone()
+        if prior_event is not None and str(prior_event["event_type"]) == compensation:
+            prior_run_id = (
+                str(prior_event["run_id"]) if prior_event["run_id"] else None
+            )
+            if prior_run_id and _run_impression(con, prior_run_id, candidate_id) is None:
+                prior_run_id = None
+            if compensation in {"save", "reject"}:
+                archived_prior = con.execute(
+                    "SELECT run_id,confidence "
+                    "FROM recommendation_evidence_outcomes "
+                    "WHERE event_key=? AND label_kind='explicit_feedback' "
+                    "ORDER BY event_revision DESC, id DESC LIMIT 1",
+                    (str(prior_event["event_key"]),),
+                ).fetchone()
+                if (
+                    prior_run_id is None
+                    and archived_prior is not None
+                    and archived_prior["run_id"]
+                    and _run_impression(con, str(archived_prior["run_id"]), candidate_id)
+                    is not None
+                ):
+                    prior_run_id = str(archived_prior["run_id"])
+                has_live_prior_outcome = (
+                    con.execute(
+                        "SELECT 1 FROM recommendation_outcomes "
+                        "WHERE label_kind='explicit_feedback' AND event_id IN ("
+                        "    SELECT id FROM recommendation_events WHERE candidate_id=?"
+                        ") LIMIT 1",
+                        (candidate_id,),
+                    ).fetchone()
+                    is not None
+                )
+                if not has_live_prior_outcome:
+                    undo_run_id = prior_run_id
+                    undo_label = 1.0 if compensation == "save" else 0.0
+                    undo_label_kind = "explicit_feedback"
+                    if (
+                        archived_prior is not None
+                        and prior_run_id == str(archived_prior["run_id"])
+                    ):
+                        undo_confidence = float(archived_prior["confidence"])
+                    else:
+                        undo_confidence = 0.8 if prior_run_id else 0.5
+                else:
+                    undo_run_id = undone_run_id or prior_run_id
+            else:
+                undo_run_id = undone_run_id or prior_run_id
+    elif compensation == "librarr_import" and undo_run_id is None:
+        prior_import = con.execute(
+            "SELECT run_id FROM recommendation_events "
+            "WHERE candidate_id=? AND event_type='librarr_import' "
+            "AND event_key NOT GLOB 'undo-feedback:*' "
+            "AND run_id IS NOT NULL "
+            "ORDER BY datetime(occurred_at) DESC, id DESC LIMIT 1",
+            (candidate_id,),
+        ).fetchone()
+        if prior_import and prior_import["run_id"]:
+            candidate_import_run = str(prior_import["run_id"])
+            if _run_impression(con, candidate_import_run, candidate_id) is not None:
+                undo_run_id = candidate_import_run
+
     try:
         record_event_in_connection(
             con,
             event_key=f"undo-feedback:{decision_id}",
             candidate_id=candidate_id,
             event_type=compensation,
+            run_id=undo_run_id,
             source="ui_undo",
+            label=undo_label,
+            label_kind=undo_label_kind,
+            confidence=undo_confidence,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -5042,14 +5134,6 @@ def bulk_feedback(payload: BulkFeedbackIn):
         }
         found = [candidate_id for candidate_id in ids if candidate_id in candidate_rows]
         if payload.action == "restore":
-            if found:
-                found_placeholders = ",".join("?" for _ in found)
-                pending_import = con.execute(
-                    f"SELECT 1 FROM librarr_imports WHERE candidate_id IN ({found_placeholders}) AND status='pending' LIMIT 1",
-                    found,
-                ).fetchone()
-                if pending_import is not None:
-                    raise HTTPException(409, "This book is currently being imported to Librarr")
             for candidate_id in found:
                 if candidate_rows[candidate_id] not in {"saved", "imported"}:
                     _ensure_candidate_restorable(rows_found_by_id[candidate_id], con=con)
@@ -5068,12 +5152,14 @@ def bulk_feedback(payload: BulkFeedbackIn):
         for candidate_id in found:
             previous_status = candidate_rows[candidate_id]
             target_status = (
-                "recommended"
-                if _is_candidate_restorable(rows_found_by_id[candidate_id], con=con)
-                else "new"
-            ) if (
-                payload.action == "restore" and previous_status in {"saved", "imported"}
-            ) else status
+                _resolve_restore_target_status(
+                    rows_found_by_id[candidate_id],
+                    previous_status=previous_status,
+                    con=con,
+                )
+                if payload.action == "restore"
+                else status
+            )
             applied_statuses.add(target_status)
             con.execute(
                 "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -5084,16 +5170,11 @@ def bulk_feedback(payload: BulkFeedbackIn):
                 (candidate_id, payload.action, previous_status),
             ).lastrowid
             if payload.action == "restore":
-                con.execute(
-                    "DELETE FROM librarr_imports WHERE candidate_id=? AND status!='pending'",
-                    (candidate_id,),
-                )
                 _clear_explicit_feedback_outcomes(
                     con,
                     candidate_id,
                     event_type="restore",
                     source="ui",
-                    include_librarr_import=True,
                 )
             candidate_run_id = (
                 payload.run_id if candidate_id in run_candidate_ids else None
@@ -5167,22 +5248,77 @@ def post_telemetry_events(payload: TelemetryBatchIn):
 
 class LibrarrImportIn(BaseModel):
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
+    media_type: str | None = None
 
 
-def _record_librarr_import_in_connection(con, candidate_id: int, *, run_id: str | None = None):
+def _librarr_book_key(
+    candidate: Mapping[str, Any] | None,
+    fallback_result: Mapping[str, Any] | None = None,
+) -> str:
+    if candidate is not None:
+        identity = book_identity(
+            candidate.get("title"), candidate.get("author")
+        ).strip("\x1f ")
+        if identity:
+            return identity
+        normalized = str(candidate.get("normalized_key") or "").strip()
+        if normalized:
+            return normalized
+        if candidate.get("id") is not None:
+            return f"candidate:{int(candidate['id'])}"
+    if fallback_result is not None:
+        identity = book_identity(
+            fallback_result.get("title"), fallback_result.get("author")
+        ).strip("\x1f ")
+        if identity:
+            return identity
+    return ""
+
+
+def _record_librarr_import_in_connection(
+    con,
+    candidate_id: int,
+    *,
+    run_id: str | None = None,
+    duplicate_handoff: bool = False,
+):
+    cid = int(candidate_id)
+    if duplicate_handoff:
+        existing_import = con.execute(
+            "SELECT id,run_id FROM recommendation_events "
+            "WHERE candidate_id=? AND event_type='librarr_import' "
+            "AND event_key NOT GLOB 'undo-feedback:*' "
+            "ORDER BY datetime(occurred_at) DESC, id DESC LIMIT 1",
+            (cid,),
+        ).fetchone()
+        if existing_import is not None and (
+            existing_import["run_id"] is not None or run_id is None
+        ):
+            return {"id": int(existing_import["id"]), "duplicate": True, "outcome": "unchanged"}
+    has_impression_import_outcome = False
+    impression = _find_latest_impression(con, cid, run_id)
+    if impression is not None:
+        has_impression_import_outcome = (
+            con.execute(
+                "SELECT 1 FROM recommendation_outcomes "
+                "WHERE impression_id=? AND label_kind='librarr_import' LIMIT 1",
+                (int(impression["id"]),),
+            ).fetchone()
+            is not None
+        )
     next_seq = int(
         con.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM recommendation_events").fetchone()[0]
     )
     return record_event_in_connection(
         con,
-        event_key=f"librarr-import:{int(candidate_id)}:{next_seq:08d}",
-        candidate_id=int(candidate_id),
+        event_key=f"librarr-import:{cid}:{next_seq:08d}",
+        candidate_id=cid,
         event_type="librarr_import",
         run_id=run_id,
         source="librarr",
-        label=1.0,
-        label_kind="librarr_import",
-        confidence=0.7,
+        label=None if has_impression_import_outcome else 1.0,
+        label_kind=None if has_impression_import_outcome else "librarr_import",
+        confidence=None if has_impression_import_outcome else 0.7,
     )
 
 
@@ -5190,6 +5326,11 @@ def _record_librarr_import_in_connection(con, candidate_id: int, *, run_id: str 
 @fenced_async
 async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Body(default=None)):
     run_id = payload.run_id if isinstance(payload, LibrarrImportIn) else None
+    requested_media_type = (
+        payload.media_type
+        if isinstance(payload, LibrarrImportIn) and payload.media_type is not None
+        else None
+    )
     with connect() as con:
         candidate_row = con.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
         if not candidate_row:
@@ -5207,37 +5348,67 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
     if not raw_librarr_url or not librarr_api_key:
         raise HTTPException(409, "Connect Librarr first")
     try:
-        media_type = normalize_media_type(config.get("librarr_media_type"))
+        media_type = normalize_media_type(
+            requested_media_type
+            if requested_media_type is not None
+            else config.get("librarr_media_type")
+        )
+        key = wishlist_idempotency_key(
+            book_key=_librarr_book_key(candidate),
+            media_type=media_type,
+            service_url=raw_librarr_url,
+        )
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc)) from exc
-    canonical_url = canonical_librarr_url(raw_librarr_url)
-    key = hashlib.sha256(
-        f"{candidate_id}:{candidate['normalized_key']}:{media_type}:{canonical_url}".encode()
-    ).hexdigest()
-    existing = row("SELECT * FROM librarr_imports WHERE idempotency_key=? AND status='complete'", (key,))
-    if existing:
-        with transaction() as con:
+    allowed = {host.strip().lower() for host in settings.librarr_allowed_hosts.split(",") if host.strip()}
+    with transaction() as con:
+        attempt = con.execute(
+            "SELECT status,remote_id FROM librarr_imports WHERE idempotency_key=?",
+            (key,),
+        ).fetchone()
+        if attempt and attempt["status"] == "complete":
             current = con.execute("SELECT status FROM candidates WHERE id=?", (candidate_id,)).fetchone()
             current_status = str(current["status"]) if current else str(candidate["status"])
-            if current_status != "read":
+            if current_status in {"saved", "imported"}:
                 if current_status != "imported":
                     con.execute(
-                        "UPDATE candidates SET status='imported',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status!='read'",
+                        "UPDATE candidates SET status='imported',updated_at=CURRENT_TIMESTAMP "
+                        "WHERE id=? AND status IN ('saved','imported')",
                         (candidate_id,),
                     )
                 current_status = "imported"
-                _record_librarr_import_in_connection(con, candidate_id, run_id=run_id)
-        return {"id": candidate_id, "status": current_status, "remote_id": existing["remote_id"], "duplicate": True}
-    if candidate["status"] not in {"saved", "imported"}:
-        raise HTTPException(409, "Shortlist this book before importing it")
-    with transaction() as con:
-        attempt = con.execute("SELECT status FROM librarr_imports WHERE idempotency_key=?",(key,)).fetchone()
-        if attempt and attempt["status"] == "pending": raise HTTPException(409,"This book is already being imported")
-        if attempt: con.execute("UPDATE librarr_imports SET status='pending',error=NULL,updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=?",(key,))
-        else: con.execute("INSERT INTO librarr_imports(candidate_id,idempotency_key,status) VALUES(?,?,'pending')",(candidate_id,key))
+                _record_librarr_import_in_connection(
+                    con,
+                    candidate_id,
+                    run_id=run_id,
+                    duplicate_handoff=True,
+                )
+            return {
+                "id": candidate_id,
+                "status": current_status,
+                "remote_id": attempt["remote_id"],
+                "duplicate": True,
+            }
+        if candidate["status"] not in {"saved", "imported"}:
+            raise HTTPException(409, "Shortlist this book before importing it")
+        try:
+            validate_service_url(raw_librarr_url, allowed)
+        except ValueError as exc:
+            raise HTTPException(502, f"Librarr request failed: {safe_error_message(exc, limit=1000)}") from exc
+        if attempt and attempt["status"] == "pending":
+            raise HTTPException(409, "This book is already being imported")
+        if attempt:
+            con.execute(
+                "UPDATE librarr_imports SET candidate_id=?,status='pending',error=NULL,updated_at=CURRENT_TIMESTAMP "
+                "WHERE idempotency_key=?",
+                (candidate_id, key),
+            )
+        else:
+            con.execute(
+                "INSERT INTO librarr_imports(candidate_id,idempotency_key,status) VALUES(?,?,'pending')",
+                (candidate_id, key),
+            )
     try:
-        allowed = {host.strip().lower() for host in settings.librarr_allowed_hosts.split(",") if host.strip()}
-        validate_service_url(raw_librarr_url, allowed)
         async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client:
             _response, body = await stream_bytes_async(
                 client,
@@ -5258,11 +5429,23 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
                 data = {}
         remote_id = str(data.get("id", "imported"))
         with transaction() as con:
-            con.execute("INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id) VALUES(?,?, 'complete',?) ON CONFLICT(idempotency_key) DO UPDATE SET status='complete',remote_id=excluded.remote_id,updated_at=CURRENT_TIMESTAMP", (candidate_id, key, remote_id))
+            con.execute(
+                "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id,error) "
+                "VALUES(?,?,'complete',?,NULL) "
+                "ON CONFLICT(idempotency_key) DO UPDATE SET "
+                "candidate_id=excluded.candidate_id,status='complete',remote_id=excluded.remote_id,"
+                "error=NULL,updated_at=CURRENT_TIMESTAMP",
+                (candidate_id, key, remote_id),
+            )
             current = con.execute("SELECT status FROM candidates WHERE id=?", (candidate_id,)).fetchone()
             current_status = str(current["status"]) if current else "imported"
-            if current_status != "read":
-                con.execute("UPDATE candidates SET status='imported',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status!='read'", (candidate_id,))
+            if current_status in {"saved", "imported"}:
+                if current_status != "imported":
+                    con.execute(
+                        "UPDATE candidates SET status='imported',updated_at=CURRENT_TIMESTAMP "
+                        "WHERE id=? AND status IN ('saved','imported')",
+                        (candidate_id,),
+                    )
                 current_status = "imported"
                 _record_librarr_import_in_connection(con, candidate_id, run_id=run_id)
         return {"id": candidate_id, "status": current_status, "remote_id": remote_id}
@@ -5349,7 +5532,10 @@ async def download_librarr(payload: LibrarrDownloadIn):
         media = normalize_media_type(payload.media_type)
         with connect() as con:
             candidate_row = (
-                con.execute("SELECT id,status FROM candidates WHERE id=?", (payload.candidate_id,)).fetchone()
+                con.execute(
+                    "SELECT id,title,author,normalized_key,status FROM candidates WHERE id=?",
+                    (payload.candidate_id,),
+                ).fetchone()
                 if payload.candidate_id
                 else None
             )
@@ -5357,9 +5543,13 @@ async def download_librarr(payload: LibrarrDownloadIn):
                 raise HTTPException(404, "Recommendation not found")
             candidate = dict(candidate_row) if candidate_row else None
             validate_candidate_run_id(con, int(candidate["id"]) if candidate else None, payload.run_id)
-        encoded = json.dumps(payload.result, sort_keys=True, separators=(",", ":"))
-        key = hashlib.sha256(f"{media}:{encoded}".encode()).hexdigest()
         config = {**private_settings(), "librarr_allowed_hosts": settings.librarr_allowed_hosts}
+        key = download_idempotency_key(
+            book_key=_librarr_book_key(candidate, payload.result),
+            media_type=media,
+            result=payload.result,
+            service_url=str(config.get("librarr_url") or ""),
+        )
         result = await librarr_download(config, payload.result, media, key)
         response: dict[str, Any] = {"ok": True, "media_type": media, "result": result}
         if candidate:

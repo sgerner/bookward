@@ -154,6 +154,13 @@ export function createUndoDecisionSubmit<
 	clearUndoSnapshots?: (ids: number[]) => void;
 	announceError: (message: string) => void;
 	onSuccess?: (data?: TData, formData?: FormData) => void;
+	onFailure?: (params: {
+		status: number;
+		terminalConflict: boolean;
+		ids: number[];
+		data?: TData;
+		formData: FormData;
+	}) => void;
 	onBeforeOptimistic?: (params: {
 		formData: FormData;
 		submitter: HTMLElement | null;
@@ -222,6 +229,14 @@ export function createUndoDecisionSubmit<
 						result.type === 'success' ? (result.data as TData | undefined) : undefined;
 					options.onSuccess?.(payload, formData);
 					change?.commit?.();
+				} else if (result.type === 'failure') {
+					options.onFailure?.({
+						status: result.status,
+						terminalConflict,
+						ids,
+						data: result.data as TData | undefined,
+						formData
+					});
 				}
 			} catch (error) {
 				failed = true;

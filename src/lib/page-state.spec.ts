@@ -17,7 +17,6 @@ import {
   parseReadingHistoryScoreIds,
   readUrlViewState,
   reconcileBookMutation,
-  reconcileClientSliceMutation,
   reconcilePagedBooks,
   runPagedRecommendationsRequest,
   runReadingHistoryScoreIdBatches,
@@ -506,7 +505,7 @@ describe("paged card reconciliation past item 24", () => {
     ]);
   });
 
-  it("removes Librarr-acquired books from filtered Discover and keeps them available for Shortlist", () => {
+  it("reconciles filtered Discover Librarr acquisitions and Shortlist Undo via applyBookStatusDeltas and reconcileBookMutation", () => {
     const serverBooks = [book(1, "recommended")];
     const additionalDiscoverBooks = [
       book(25, "recommended"),
@@ -518,23 +517,26 @@ describe("paged card reconciliation past item 24", () => {
       book(99, "recommended"),
     ];
 
-    const clientSlices = reconcileClientSliceMutation({
-      filteredDiscoverBooks,
-      filteredDiscoverOffset: 3,
-      queriedDecisionBooks: [],
-      queriedDecisionOffset: 0,
-      queriedDecisionLoadedKey: "",
-      decisionFilter: "all",
-      id: 99,
-      nextStatus: "imported",
-      knownBook: book(99, "recommended"),
-      matchesDecisionsFilter: () => true,
-    });
-    expect(clientSlices.filteredDiscoverBooks?.map((item) => item.id)).toEqual([
-      1,
-      25,
-    ]);
-    expect(clientSlices.filteredDiscoverOffset).toBe(2);
+    const applied = applyBookStatusDeltas(
+      {
+        serverBooks,
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks,
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks,
+        queriedDecisionBooks: [],
+        detachedBooks: new Map<number, TestBook>(),
+      },
+      [{ id: 99, status: "imported" }],
+    );
+    expect(
+      applied.filteredDiscoverBooks
+        .filter((item) => item.status === "recommended")
+        .map((item) => item.id),
+    ).toEqual([1, 25]);
+    expect(applied.filteredDiscoverOffset).toBe(2);
+    expect(applied.detachedBooks.get(99)).toEqual(book(99, "imported"));
 
     // Once server overview refreshes with the newly imported shortlist card,
     // additionalDiscoverBooks drops any stale Discover entry while Shortlist shows it as imported.
@@ -561,9 +563,35 @@ describe("paged card reconciliation past item 24", () => {
     expect(merged.find((item) => item.id === 99)).toEqual(
       book(99, "imported"),
     );
+
+    // Status-aware inServerSlice check: if serverDecisions still carries a stale 'rejected' row
+    // while Undo restores 'recommended', reconcileBookMutation preserves the restored 'recommended' snapshot;
+    // when Undo restores 'saved', additionalDiscoverBooks stays clean while applyBookStatusDeltas patches Shortlist.
+    const restoredDiscover = reconcileBookMutation({
+      serverBooks: [book(1, "recommended")],
+      serverDecisions: [book(99, "rejected")],
+      additionalDiscoverBooks: [],
+      additionalDecisionBooks: [],
+      id: 99,
+      nextStatus: "recommended",
+      snapshot: book(99, "recommended"),
+    });
+    expect(restoredDiscover.additionalDiscoverBooks).toEqual([
+      book(99, "recommended"),
+    ]);
+    const restoredShortlist = reconcileBookMutation({
+      serverBooks: [book(1, "recommended")],
+      serverDecisions: [],
+      additionalDiscoverBooks: [book(99, "recommended")],
+      additionalDecisionBooks: [],
+      id: 99,
+      nextStatus: "saved",
+      snapshot: book(99, "saved"),
+    });
+    expect(restoredShortlist.additionalDiscoverBooks).toEqual([]);
   });
 
-  it("keeps dormant 'new' Shortlist removals out of Discover and History slices", () => {
+  it("keeps dormant 'new' Shortlist removals out of Discover, History, and detached slices, then restores on Undo", () => {
     const reconciled = reconcileBookMutation({
       serverBooks: [book(1, "recommended")],
       serverDecisions: [],
@@ -576,24 +604,35 @@ describe("paged card reconciliation past item 24", () => {
     expect(reconciled.additionalDiscoverBooks).toEqual([]);
     expect(reconciled.additionalDecisionBooks).toEqual([]);
 
-    const clientSlices = reconcileClientSliceMutation({
-      filteredDiscoverBooks: [book(1, "recommended")],
-      filteredDiscoverOffset: 1,
-      queriedDecisionBooks: [book(200, "maybe_later")],
-      queriedDecisionOffset: 1,
-      queriedDecisionLoadedKey: "all::",
-      decisionFilter: "all",
-      id: 42,
-      nextStatus: "new",
-      knownBook: book(42, "saved"),
-      matchesDecisionsFilter: () => true,
-    });
-    expect(clientSlices.filteredDiscoverBooks).toEqual([
-      book(1, "recommended"),
-    ]);
-    expect(clientSlices.queriedDecisionBooks).toEqual([
-      book(200, "maybe_later"),
-    ]);
+    const afterRemove = applyBookStatusDeltas(
+      {
+        serverBooks: [book(1, "recommended")],
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [book(1, "recommended")],
+        queriedDecisionBooks: [book(200, "maybe_later")],
+        detachedBooks: new Map<number, TestBook>([[42, book(42, "imported")]]),
+      },
+      [{ id: 42, status: "new" }],
+      {
+        queriedDecisionApiStatus: "decisions",
+        hasLoadedQueriedDecisions: true,
+      },
+    );
+    expect(afterRemove.detachedBooks.has(42)).toBe(false);
+    expect(afterRemove.filteredDiscoverBooks).toEqual([book(1, "recommended")]);
+    expect(afterRemove.queriedDecisionBooks).toEqual([book(200, "maybe_later")]);
+
+    const afterUndo = applyBookStatusDeltas(
+      afterRemove,
+      [{ id: 42, status: "imported" }],
+      {
+        fallbackSnapshots: new Map([[42, book(42, "imported")]]),
+      },
+    );
+    expect(afterUndo.detachedBooks.get(42)).toEqual(book(42, "imported"));
   });
 });
 

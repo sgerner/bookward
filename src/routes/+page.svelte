@@ -5,6 +5,7 @@
   import { page } from "$app/state";
   import { onMount, tick, untrack } from "svelte";
   import { flip } from "svelte/animate";
+  import { SvelteMap } from "svelte/reactivity";
   import { fade, fly, scale, slide } from "svelte/transition";
   import {
     ArrowRight,
@@ -405,7 +406,7 @@
   );
   let previousDiscoverSearch = "";
   let previousDiscoverGenre = "";
-  const undoBookSnapshots = new Map<
+  const undoBookSnapshots = new SvelteMap<
     number,
     {
       book: PageBook;
@@ -627,6 +628,11 @@
     ]) {
       if (!byId.has(book.id)) {
         byId.set(book.id, withStatusOverride(book));
+      }
+    }
+    for (const [id, snap] of undoBookSnapshots) {
+      if (!byId.has(id) && bookStatusOverrides[id] !== undefined) {
+        byId.set(id, withStatusOverride(snap.book));
       }
     }
     return [...byId.values()];
@@ -2275,9 +2281,12 @@
     const decisionIndex = additionalDecisionBooks.findIndex((item) => item.id === id);
     const book = allBooks.find((item) => item.id === id);
     if (!book) return;
+    const previousUndoSnapshot = undoBookSnapshots.get(id);
+    let mutatedUndoSnapshot = false;
     if (
       recordUndo &&
-      ["saved", "rejected", "maybe_later", "recommended", "new"].includes(status)
+      ["saved", "rejected", "maybe_later", "recommended", "new"].includes(status) &&
+      book.status !== "read"
     ) {
       undoBookSnapshots.set(id, {
         book: { ...book },
@@ -2285,13 +2294,9 @@
         discoverIndex,
         decisionIndex,
       });
-    } else if (
-      status === "recommended" ||
-      status === "new" ||
-      status === "read" ||
-      status === "imported"
-    ) {
-      undoBookSnapshots.delete(id);
+      mutatedUndoSnapshot = true;
+    } else if (status === "read") {
+      mutatedUndoSnapshot = undoBookSnapshots.delete(id);
     }
     const snapshot = { ...book };
     const previous = bookStatusOverrides[id];
@@ -2305,7 +2310,13 @@
         );
       },
       rollback: () => {
-        if (recordUndo) undoBookSnapshots.delete(id);
+        if (mutatedUndoSnapshot) {
+          if (previousUndoSnapshot !== undefined) {
+            undoBookSnapshots.set(id, previousUndoSnapshot);
+          } else {
+            undoBookSnapshots.delete(id);
+          }
+        }
         if (bookStatusOverrides[id] !== status) return;
         const next = { ...bookStatusOverrides };
         if (previous === undefined) delete next[id];
@@ -2475,13 +2486,14 @@
     }
   }
 
-  function optimisticImport(formData: FormData) {
+  function optimisticImport(formData: FormData): OptimisticChange | undefined {
     const id = Number(formData.get("id"));
     if (!Number.isInteger(id)) return undefined;
     const change = optimisticBookStatus(id, "imported");
     return {
       commit: () => {
         notifications.clearUndoForBook(id);
+        undoBookSnapshots.delete(id);
         change?.commit?.();
       },
       rollback: () => change?.rollback?.(),
@@ -3113,11 +3125,14 @@
     return `${resultIdentity(result)}-${index}`;
   }
   function resultIdentity(result: LibrarrResult) {
-    return resultText(
+    const raw = resultText(
       result,
       ["id", "guid", "isbn", "asin"],
       `${resultTitle(result)}-${resultAuthor(result)}-${resultFormat(result)}`,
-    ).trim().toLocaleLowerCase();
+    )
+      .trim()
+      .toLocaleLowerCase();
+    return `${librarrSearchedMediaType}:${raw}`;
   }
   function openLibrarrSearch(book: {
     id: number;

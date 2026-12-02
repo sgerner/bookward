@@ -2964,6 +2964,7 @@ describe("page actions", () => {
     vi.stubGlobal("fetch", fetchMock);
     const body = new FormData();
     body.set("id", "12");
+    body.set("media_type", "ebook");
     const result = await actions.importLibrar!({
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
@@ -2973,6 +2974,70 @@ describe("page actions", () => {
       delta: {
         books: [{ id: 12, status: "imported" }],
       },
+    });
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      media_type: "ebook",
+    });
+  });
+
+  it("returns undone_items alongside delta when undoDecision restores shortlist saved/imported statuses", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 12, status: "imported" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            undone: 2,
+            items: [
+              { id: 7, status: "saved" },
+              { id: 8, status: "imported" },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const singleBody = new FormData();
+    singleBody.append("id", "12");
+    singleBody.append("decision_id", "88");
+    const singleResult = await actions.undoDecision!({
+      request: new Request("http://afterword.test", { method: "POST", body: singleBody }),
+    } as never);
+    expect(singleResult).toEqual({
+      message: "Decision undone.",
+      delta: { books: [{ id: 12, status: "imported" }] },
+      undone_items: [{ id: 12, status: "imported" }],
+    });
+
+    const bulkBody = new FormData();
+    bulkBody.append("id", "7");
+    bulkBody.append("decision_id", "21");
+    bulkBody.append("id", "8");
+    bulkBody.append("decision_id", "22");
+    const bulkResult = await actions.undoDecision!({
+      request: new Request("http://afterword.test", { method: "POST", body: bulkBody }),
+    } as never);
+    expect(bulkResult).toEqual({
+      message: "Decisions undone.",
+      delta: {
+        books: [
+          { id: 7, status: "saved" },
+          { id: 8, status: "imported" },
+        ],
+      },
+      undone_items: [
+        { id: 7, status: "saved" },
+        { id: 8, status: "imported" },
+      ],
     });
   });
 
