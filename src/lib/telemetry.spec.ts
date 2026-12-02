@@ -66,44 +66,69 @@ describe("recommendation telemetry client", () => {
     client.destroy();
   });
 
-  it("emits visible events only when discovery tracking is enabled", async () => {
+  it("emits visible events only when discovery tracking is enabled and shares one observer", async () => {
     const { observeRecommendationVisibility } = await import("./telemetry");
+    const instances: FakeObserver[] = [];
     const observed: HTMLElement[] = [];
-    let callback: IntersectionObserverCallback | undefined;
+    const unobserved: HTMLElement[] = [];
     const disconnectMock = vi.fn();
     class FakeObserver {
+      readonly callback: IntersectionObserverCallback;
       constructor(cb: IntersectionObserverCallback) {
-        callback = cb;
+        this.callback = cb;
+        instances.push(this);
       }
       observe(target: Element) {
         observed.push(target as HTMLElement);
       }
+      unobserve(target: Element) {
+        unobserved.push(target as HTMLElement);
+      }
       disconnect() {
         disconnectMock();
+      }
+      trigger(target: Element, isIntersecting = true) {
+        this.callback(
+          [{ target, isIntersecting } as IntersectionObserverEntry],
+          this as unknown as IntersectionObserver,
+        );
       }
     }
     vi.stubGlobal("IntersectionObserver", FakeObserver);
     try {
       const visibleIds: number[] = [];
       const shortlistNode = {} as HTMLElement;
+      const secondDiscoverNode = {} as HTMLElement;
       const shortlistAction = observeRecommendationVisibility(shortlistNode, {
         candidateId: 42,
         enabled: false,
         onVisible: (id) => visibleIds.push(id),
       });
+      expect(instances).toHaveLength(0);
       expect(observed).toHaveLength(0);
       expect(visibleIds).toEqual([]);
 
-      // Switching the same card to discover enables observation and fires once on intersect.
+      // Switching the card to discover and adding a second discover card shares one observer.
       shortlistAction.update({
         candidateId: 42,
         enabled: true,
         onVisible: (id) => visibleIds.push(id),
       });
-      expect(observed).toEqual([shortlistNode]);
-      callback?.([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
-      callback?.([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+      const secondAction = observeRecommendationVisibility(secondDiscoverNode, {
+        candidateId: 99,
+        enabled: true,
+        onVisible: (id) => visibleIds.push(id),
+      });
+      expect(instances).toHaveLength(1);
+      expect(observed).toEqual([shortlistNode, secondDiscoverNode]);
+      instances[0].trigger(shortlistNode, true);
+      instances[0].trigger(shortlistNode, true);
       expect(visibleIds).toEqual([42]);
+      expect(unobserved).toEqual([shortlistNode]);
+      expect(disconnectMock).toHaveBeenCalledTimes(0);
+
+      secondAction.destroy();
+      expect(unobserved).toEqual([shortlistNode, secondDiscoverNode]);
       expect(disconnectMock).toHaveBeenCalledTimes(1);
       shortlistAction.destroy();
     } finally {

@@ -127,6 +127,8 @@ export function createTelemetryClient(options: TelemetryOptions = {}) {
 
 export type TelemetryClient = ReturnType<typeof createTelemetryClient>;
 
+import { onceVisible } from "./actions/once-visible.js";
+
 export type VisibilityTrackingOptions = {
   candidateId: number;
   enabled?: boolean;
@@ -139,42 +141,25 @@ export function observeRecommendationVisibility(
 ) {
   let detail = initialDetail;
   let sent = false;
-  let observing = false;
+  let subscription: ReturnType<typeof onceVisible> | undefined;
 
   const markVisible = () => {
     if (sent || detail.enabled === false) return;
     sent = true;
+    subscription = undefined;
     detail.onVisible(detail.candidateId);
-    stopObserving();
   };
 
-  const observer =
-    typeof IntersectionObserver === "undefined"
-      ? undefined
-      : new IntersectionObserver(
-          (entries) => {
-            if (entries.some((entry) => entry.isIntersecting)) markVisible();
-          },
-          { threshold: 0.25 },
-        );
-
   function startObserving() {
-    if (sent || detail.enabled === false) return;
-    if (observer) {
-      if (!observing) {
-        observer.observe(node);
-        observing = true;
-      }
-    } else {
-      markVisible();
-    }
+    if (sent || detail.enabled === false || subscription) return;
+    subscription = onceVisible(node, markVisible);
   }
 
   function stopObserving() {
-    if (observer && observing) {
-      observer.disconnect();
-      observing = false;
-    }
+    if (!subscription) return;
+    const active = subscription;
+    subscription = undefined;
+    active.destroy();
   }
 
   startObserving();

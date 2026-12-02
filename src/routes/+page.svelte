@@ -1076,6 +1076,9 @@
     else next.add(id);
     expandedSynopses = next;
   }
+  const synopsisChecks = new Map<Element, () => void>();
+  let synopsisObserver: ResizeObserver | null = null;
+
   function measureSynopsisOverflow(node: HTMLElement, id: number) {
     let currentId = id;
     const check = () => {
@@ -1095,16 +1098,29 @@
         }
       });
     };
-    check();
-    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(check) : null;
-    observer?.observe(node);
+    if (typeof ResizeObserver === "undefined") {
+      check();
+    } else {
+      synopsisObserver ??= new ResizeObserver((entries) => {
+        for (const entry of entries) synopsisChecks.get(entry.target)?.();
+      });
+      synopsisChecks.set(node, check);
+      // The observer's initial notification measures after layout.
+      synopsisObserver.observe(node);
+    }
     return {
       update(nextId: number) {
+        if (currentId === nextId) return;
         currentId = nextId;
         check();
       },
       destroy() {
-        observer?.disconnect();
+        if (!synopsisChecks.delete(node)) return;
+        synopsisObserver?.unobserve(node);
+        if (synopsisChecks.size === 0) {
+          synopsisObserver?.disconnect();
+          synopsisObserver = null;
+        }
       },
     };
   }
