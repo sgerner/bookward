@@ -22,6 +22,18 @@ from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
+from .identity import (
+    ReadIdentityIndex,
+    _isbn_match_keys,
+    _is_unknown_author_row,
+    _split_title_match_keys,
+    book_identity,
+    book_openlibrary_work_id,
+    book_row_author_identity_keys,
+    book_row_exact_and_prefix_match_keys,
+    read_metadata_identity_hash,
+)
+
 
 DEFAULT_K = 20
 DEFAULT_BOOTSTRAP_ITERATIONS = 1000
@@ -32,6 +44,11 @@ DEFAULT_MINIMUMS = {
     "positive_impressions": 20,
     "negative_impressions": 20,
 }
+
+HISTORICAL_READ_SOURCES = frozenset(
+    {"manual_history", "goodreads_csv", "storygraph_csv"}
+)
+INACTIVE_CANDIDATE_STATUSES = frozenset({"rejected", "hidden"})
 
 CARD_INSPECTION_KINDS = frozenset({"detail_open", "source_open", "librarr_search"})
 EXPLICIT_REJECTION_KINDS = frozenset({"reject", "explicit_feedback"})
@@ -750,6 +767,52 @@ def cluster_bootstrap(
     }
 
 
+def _parse_cutoff(cutoff: datetime | str | None) -> datetime | None:
+    if cutoff is None:
+        return None
+    if isinstance(cutoff, datetime):
+        return _time(cutoff)
+    if isinstance(cutoff, str):
+        parsed = _time(cutoff)
+        if parsed is None:
+            raise ValueError(f"Invalid cutoff timestamp: {cutoff!r}")
+        return parsed
+    raise TypeError(f"Unsupported cutoff type: {type(cutoff).__name__}")
+
+
+def _parse_read_time(value: Any) -> tuple[datetime | None, bool]:
+    if isinstance(value, datetime):
+        dt = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+        return dt, False
+    raw = str(value or "").strip()
+    if not raw:
+        return None, False
+    if len(raw) == 10 and ":" not in raw:
+        for parser in (
+            datetime.fromisoformat,
+            lambda text: datetime.strptime(text, "%Y/%m/%d"),
+        ):
+            try:
+                parsed = parser(raw)
+                return parsed.replace(tzinfo=UTC), True
+            except ValueError:
+                continue
+    if "/" in raw and ":" not in raw and " " not in raw and "T" not in raw and "t" not in raw:
+        try:
+            parsed = datetime.strptime(raw, "%Y/%m/%d")
+            return parsed.replace(tzinfo=UTC), True
+        except ValueError:
+            return None, False
+    if "-" in raw and ":" not in raw and " " not in raw and "T" not in raw and "t" not in raw:
+        try:
+            parsed = datetime.strptime(raw, "%Y-%m-%d")
+            return parsed.replace(tzinfo=UTC), True
+        except ValueError:
+            return None, False
+    parsed_ts = _time(raw)
+    return (parsed_ts, False) if parsed_ts is not None else (None, False)
+
+
 def _parse_event_metadata(raw: Any) -> dict[str, Any]:
     if isinstance(raw, Mapping):
         return dict(raw)
@@ -764,13 +827,402 @@ def _parse_event_metadata(raw: Any) -> dict[str, Any]:
 
 def _read_label_from_value(value: Any) -> tuple[float, str, float]:
     rating = _as_float(value)
-    if rating is None or rating <= 0:
+    if rating is None or rating <= 0 or rating > 5:
         return 0.75, "completed_unrated", 0.4
     if rating >= 4:
         return 1.0, "rating_positive", 1.0
     if 0 < rating <= 2:
         return 0.0, "rating_negative", 1.0
     return 0.5, "rating_neutral", 0.25
+
+
+def _canonical_prefixed_int(value: Any, prefix: str) -> int | None:
+    raw = str(value or "")
+    if not raw.startswith(prefix):
+        return None
+    suffix = raw[len(prefix) :]
+    if not suffix:
+        return None
+    try:
+        parsed = int(suffix)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if parsed < 0 or raw != f"{prefix}{parsed}":
+        return None
+    return parsed
+
+
+def _feedback_decision_id(event_key: Any) -> int | None:
+    return _canonical_prefixed_int(event_key, "feedback:")
+
+
+def _undo_target_decision_id(event_key: Any) -> int | None:
+    return _canonical_prefixed_int(event_key, "undo-feedback:")
+
+
+def _is_undo_compensation_event(event: Mapping[str, Any]) -> bool:
+    if str(event.get("event_key") or "").startswith("undo-feedback:"):
+        return True
+    if str(event.get("source") or "").strip().casefold() == "ui_undo":
+        return True
+    raw_id = event.get("id")
+    if raw_id is not None and not isinstance(raw_id, bool):
+        try:
+            return int(raw_id) < 0
+        except (TypeError, ValueError, OverflowError):
+            return False
+    return False
+
+
+def _is_decision_undone_at(
+    decision_id: int | None,
+    undo_by_decision: Mapping[int, Mapping[str, Any]],
+    cutoff: datetime | None,
+) -> bool:
+    if decision_id is None:
+        return False
+    info = undo_by_decision.get(decision_id)
+    if not info or not info.get("undone"):
+        return False
+    if cutoff is None:
+        return True
+    undo_dt = _time(info.get("undo_at"))
+    if undo_dt is None:
+        return True
+    return undo_dt < cutoff
+
+
+def _project_read_verified_work_ids(
+    reads: Sequence[Mapping[str, Any]],
+    metadata_rows: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    metadata_by_read_id: dict[int, dict[str, Any]] = {}
+    for metadata in metadata_rows:
+        try:
+            metadata_by_read_id[int(metadata["read_id"])] = dict(metadata)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+
+    projected: list[dict[str, Any]] = []
+    for read in reads:
+        item = dict(read)
+        try:
+            metadata = metadata_by_read_id.get(int(item["id"]))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            metadata = None
+        if metadata is None:
+            projected.append(item)
+            continue
+        if str(metadata.get("identity_hash") or "") != read_metadata_identity_hash(item):
+            projected.append(item)
+            continue
+        if str(metadata.get("identity_provider") or "").strip().casefold() != "openlibrary":
+            projected.append(item)
+            continue
+        work_id = book_openlibrary_work_id(
+            {"openlibrary_work_id": metadata.get("verified_work_id") or ""}
+        )
+        provider_work_id = book_openlibrary_work_id(
+            {"openlibrary_work_id": metadata.get("identity_provider_id") or ""}
+        )
+        if not work_id or work_id != provider_work_id:
+            projected.append(item)
+            continue
+        current_work_id = book_openlibrary_work_id(item)
+        if current_work_id and current_work_id != work_id:
+            projected.append(item)
+            continue
+        item.update(
+            quality_work_id=work_id,
+            quality_provider="openlibrary",
+            read_metadata_work_id=work_id,
+            read_metadata_identity_provider="openlibrary",
+            read_metadata_identity_provider_id=provider_work_id,
+            read_metadata_identity_hash=str(metadata["identity_hash"]),
+        )
+        projected.append(item)
+    return projected
+
+
+def _enrich_candidates_with_quality(
+    candidates: Sequence[Mapping[str, Any]],
+    quality_rows: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    quality_by_cid: dict[int, Mapping[str, Any]] = {}
+    for q in quality_rows:
+        cid = q.get("candidate_id")
+        if cid is not None and not isinstance(cid, bool):
+            try:
+                quality_by_cid[int(cid)] = q
+            except (TypeError, ValueError, OverflowError):
+                continue
+
+    enriched: list[dict[str, Any]] = []
+    for cand in candidates:
+        row = dict(cand)
+        cid_raw = row.get("id")
+        q: Mapping[str, Any] = {}
+        if cid_raw is not None and not isinstance(cid_raw, bool):
+            try:
+                q = quality_by_cid.get(int(cid_raw), {})
+            except (TypeError, ValueError, OverflowError):
+                q = {}
+        q_status = str(q.get("quality_status") or row.get("quality_status") or "")
+        non_quarantine = q_status != "quarantine"
+        if non_quarantine:
+            row.setdefault("quality_openlibrary_work_id", q.get("openlibrary_work_id") or "")
+            row.setdefault("quality_work_id", q.get("work_id") or "")
+            row.setdefault("quality_provider", q.get("provider") or "")
+            row.setdefault("quality_provider_id", q.get("provider_id") or "")
+            row.setdefault("quality_isbn13", q.get("isbn13") or "")
+            row.setdefault("quality_isbn10", q.get("isbn10") or "")
+            row.setdefault("quality_isbn_verified", q.get("isbn_verified") or 0)
+        else:
+            row["quality_openlibrary_work_id"] = ""
+            row["quality_work_id"] = ""
+            row["quality_provider"] = ""
+            row["quality_provider_id"] = ""
+            row["quality_isbn13"] = ""
+            row["quality_isbn10"] = ""
+            row["quality_isbn_verified"] = 0
+        row["quality_status"] = q_status
+        row.setdefault("quality_audit_version", q.get("audit_version") or "")
+        enriched.append(row)
+    return enriched
+
+
+def _match_candidates_by_read_id(
+    projected_reads: Sequence[Mapping[str, Any]],
+    candidates: Sequence[dict[str, Any]],
+) -> dict[int, list[dict[str, Any]]]:
+    if not projected_reads or not candidates:
+        return {}
+    slice_index = ReadIdentityIndex.from_reads(projected_reads)
+    indexed_candidates: list[
+        tuple[int, dict[str, Any], set[tuple[str, ...]], set[tuple[str, ...]]]
+    ] = []
+    for order_idx, candidate in enumerate(candidates):
+        cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(candidate)
+        if slice_index.matches(candidate, candidate_keys=(cand_exact, cand_prefix)):
+            indexed_candidates.append((order_idx, candidate, cand_exact, cand_prefix))
+    if not indexed_candidates:
+        return {}
+
+    by_exact_match_key: dict[tuple[str, ...], list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+    by_any_match_key: dict[tuple[str, ...], list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+    unknown_cand_by_exact_title: dict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+    unknown_cand_by_any_title: dict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+    known_cand_by_exact_title: dict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+    known_cand_by_any_title: dict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+
+    for order_idx, candidate, cand_exact, cand_prefix in indexed_candidates:
+        entry = (order_idx, candidate)
+        for key in cand_exact:
+            by_exact_match_key[key].append(entry)
+            by_any_match_key[key].append(entry)
+        for key in cand_prefix:
+            by_any_match_key[key].append(entry)
+
+        cand_exact_titles, cand_prefix_titles = _split_title_match_keys(candidate.get("title"))
+        if _is_unknown_author_row(candidate):
+            for title_key in cand_exact_titles:
+                unknown_cand_by_exact_title[title_key].append(entry)
+                unknown_cand_by_any_title[title_key].append(entry)
+            for title_key in cand_prefix_titles:
+                unknown_cand_by_any_title[title_key].append(entry)
+        elif book_row_author_identity_keys(candidate):
+            for title_key in cand_exact_titles:
+                known_cand_by_exact_title[title_key].append(entry)
+                known_cand_by_any_title[title_key].append(entry)
+            for title_key in cand_prefix_titles:
+                known_cand_by_any_title[title_key].append(entry)
+
+    matches_by_read_id: dict[int, list[dict[str, Any]]] = {}
+    for read in projected_reads:
+        try:
+            read_id = int(read["id"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        matched_by_order: dict[int, dict[str, Any]] = {}
+        read_exact, read_prefix = book_row_exact_and_prefix_match_keys(read)
+        for key in read_exact:
+            for order_idx, candidate in by_any_match_key.get(key, ()):
+                matched_by_order[order_idx] = candidate
+        for key in read_prefix:
+            for order_idx, candidate in by_exact_match_key.get(key, ()):
+                matched_by_order[order_idx] = candidate
+
+        read_exact_titles, read_prefix_titles = _split_title_match_keys(read.get("title"))
+        for title_key in read_exact_titles:
+            for order_idx, candidate in unknown_cand_by_any_title.get(title_key, ()):
+                matched_by_order[order_idx] = candidate
+        for title_key in read_prefix_titles:
+            for order_idx, candidate in unknown_cand_by_exact_title.get(title_key, ()):
+                matched_by_order[order_idx] = candidate
+
+        if _is_unknown_author_row(read):
+            for title_key in read_exact_titles:
+                for order_idx, candidate in known_cand_by_any_title.get(title_key, ()):
+                    matched_by_order[order_idx] = candidate
+            for title_key in read_prefix_titles:
+                for order_idx, candidate in known_cand_by_exact_title.get(title_key, ()):
+                    matched_by_order[order_idx] = candidate
+
+        if matched_by_order:
+            matches_by_read_id[read_id] = [
+                matched_by_order[idx] for idx in sorted(matched_by_order)
+            ]
+    return matches_by_read_id
+
+
+def _effective_read_timing(
+    *,
+    read_row: Mapping[str, Any] | None,
+    event: Mapping[str, Any] | None,
+) -> tuple[datetime | None, bool, Any, str]:
+    meta = _parse_event_metadata(event.get("metadata")) if event is not None else {}
+    source_name = (
+        str(
+            (read_row.get("source") if read_row is not None else None)
+            or meta.get("read_source")
+            or (event.get("source") if event is not None else None)
+            or ""
+        )
+        .strip()
+        .casefold()
+    )
+    if meta.get("historical") is True:
+        return None, False, None, source_name
+    meta_precision = str(meta.get("time_precision") or "").strip().casefold()
+
+    if read_row is not None:
+        read_time, day_precision = _parse_read_time(read_row.get("read_at"))
+        if read_time is not None:
+            completion_raw = read_row.get("read_at")
+            if meta_precision == "day" or (
+                source_name in {"goodreads_csv", "storygraph_csv"}
+                and meta_precision != "timestamp"
+            ):
+                day_precision = True
+            return read_time, day_precision, completion_raw, source_name
+        if source_name in HISTORICAL_READ_SOURCES or meta_precision == "unknown":
+            return None, False, None, source_name
+        fallback_raw = read_row.get("created_at") or (
+            event.get("occurred_at") if event is not None else None
+        )
+        read_time, day_precision = _parse_read_time(fallback_raw)
+        if read_time is None:
+            return None, False, None, source_name
+        return read_time, day_precision, fallback_raw, source_name
+
+    if meta_precision == "unknown":
+        return None, False, None, source_name
+    completion_raw = event.get("occurred_at") if event is not None else None
+    read_time, day_precision = _parse_read_time(completion_raw)
+    if read_time is None:
+        return None, False, None, source_name
+    if meta_precision == "day" or (
+        source_name in {"goodreads_csv", "storygraph_csv"}
+        and meta_precision != "timestamp"
+    ):
+        day_precision = True
+    return read_time, day_precision, completion_raw, source_name
+
+
+def _impression_precedes_read(
+    impression: Mapping[str, Any],
+    read_time: datetime,
+    day_precision: bool,
+    *,
+    allow_equal_timestamp: bool = False,
+) -> bool:
+    served_raw = (
+        impression.get("visible_at")
+        or impression.get("presented_at")
+        or impression.get("exposure_at")
+        or impression.get("run_created_at")
+    )
+    exposure_time, _ = _parse_read_time(served_raw)
+    if exposure_time is None:
+        return False
+    presented_raw = impression.get("presented_at")
+    presented_time = _parse_read_time(presented_raw)[0] if presented_raw else None
+
+    if day_precision:
+        if exposure_time.date() >= read_time.date():
+            return False
+        if presented_time is not None and presented_time.date() >= read_time.date():
+            return False
+        return True
+
+    if allow_equal_timestamp:
+        if exposure_time > read_time:
+            return False
+        if presented_time is not None and presented_time > read_time:
+            return False
+        return True
+
+    if exposure_time >= read_time:
+        return False
+    if presented_time is not None and presented_time >= read_time:
+        return False
+    return True
+
+
+def _select_preceding_read_impression_id(
+    matched_candidates: Sequence[Mapping[str, Any]],
+    candidate_impressions_map: Mapping[Any, Sequence[Mapping[str, Any]]],
+    *,
+    read_row: Mapping[str, Any] | None,
+    read_time: datetime,
+    day_precision: bool,
+    preferred_candidate_id: Any = None,
+) -> Any:
+    exact_identity = (
+        book_identity(read_row.get("title", ""), read_row.get("author", ""))
+        if read_row is not None
+        else "\x1f"
+    )
+    read_isbn_keys = _isbn_match_keys(read_row) if read_row is not None else set()
+
+    best_key: tuple[Any, ...] | None = None
+    best_imp_id: Any = None
+    for cand in matched_candidates:
+        cand_id = cand.get("id")
+        impressions_for_cand = candidate_impressions_map.get(cand_id, ())
+        preceding = [
+            imp
+            for imp in impressions_for_cand
+            if _impression_precedes_read(imp, read_time, day_precision)
+        ]
+        if not preceding:
+            continue
+        chosen_imp = max(
+            preceding,
+            key=lambda imp: (
+                _time_sort_key(imp.get("exposure_at"))[0],
+                _outcome_seq(imp),
+            ),
+        )
+        exposure_dt = _time_sort_key(chosen_imp.get("exposure_at"))[0]
+        cand_num = _outcome_seq(cand)
+        rank_key = (
+            exposure_dt,
+            1
+            if exact_identity != "\x1f"
+            and book_identity(cand.get("title", ""), cand.get("author", "")) == exact_identity
+            else 0,
+            1 if bool(read_isbn_keys and (_isbn_match_keys(cand) & read_isbn_keys)) else 0,
+            1 if preferred_candidate_id is not None and cand_id == preferred_candidate_id else 0,
+            1 if str(cand.get("status") or "") not in INACTIVE_CANDIDATE_STATUSES else 0,
+            float(_as_float(cand.get("score"), default=0.0) or 0.0),
+            _outcome_seq(chosen_imp),
+            -cand_num,
+        )
+        if best_key is None or rank_key > best_key:
+            best_key = rank_key
+            best_imp_id = chosen_imp.get("id")
+    return best_imp_id
 
 
 def _resolve_candidate_impression_id(
@@ -786,13 +1238,19 @@ def _resolve_candidate_impression_id(
             (imp for imp in candidate_impressions if str(imp.get("run_id")) == run_str),
             None,
         )
-        return matched.get("id") if matched is not None else None
+        if matched is None:
+            return None
+        imp_time = _time(matched.get("exposure_at"))
+        if cutoff is not None and imp_time is not None and imp_time >= cutoff:
+            return None
+        return matched.get("id")
     ev_time = _time(event.get("occurred_at"))
     eligible: list[Mapping[str, Any]] = []
     for imp in candidate_impressions:
         imp_time = _time(imp.get("exposure_at"))
-        if cutoff is not None and imp_time is not None and imp_time >= cutoff:
-            continue
+        if cutoff is not None:
+            if imp_time is None or imp_time >= cutoff:
+                continue
         if ev_time is not None and imp_time is not None and imp_time > ev_time:
             continue
         eligible.append(imp)
@@ -813,14 +1271,24 @@ def _reconstruct_impression_outcomes(
     cutoff: datetime | None,
 ) -> list[dict[str, Any]]:
     impression_id = context.get("impression_id")
+    undo_by_decision: Mapping[int, Mapping[str, Any]] = context.get("undo_by_decision", {})
     outcomes: list[dict[str, Any]] = []
+
+    has_primary_import_before_cutoff = any(
+        not _is_at_or_after(ts, cutoff)
+        for ts in context.get("candidate_primary_import_times", ())
+    )
 
     for item in context.get("inspection_and_import_events", ()):
         ev = item["event"]
         if _is_at_or_after(ev.get("occurred_at"), cutoff):
             continue
-        stored = item.get("outcome")
         ev_type = str(ev.get("event_type") or "")
+        is_undo = _is_undo_compensation_event(ev)
+        if is_undo:
+            if ev_type != "librarr_import" or has_primary_import_before_cutoff:
+                continue
+        stored = item.get("outcome")
         if stored is not None:
             entry = dict(stored)
             entry["attributed_at"] = ev.get("occurred_at") or stored.get("attributed_at")
@@ -852,18 +1320,69 @@ def _reconstruct_impression_outcomes(
             if _is_at_or_after(ev.get("occurred_at"), cutoff):
                 continue
             ev_type = str(ev.get("event_type") or "")
+            if _is_undo_compensation_event(ev):
+                if ev_type not in {"save", "reject"} or active_explicit is not None:
+                    continue
+                stored = item.get("outcome")
+                archived = item.get("archived_outcome")
+                target_imp_id = (
+                    stored.get("impression_id")
+                    if stored is not None and stored.get("impression_id") is not None
+                    else _resolve_candidate_impression_id(
+                        candidate_impressions,
+                        ev,
+                        cutoff=cutoff,
+                    )
+                )
+                if target_imp_id is None:
+                    continue
+                label = 1.0 if ev_type == "save" else 0.0
+                confidence = (
+                    stored.get("confidence")
+                    if stored is not None and stored.get("confidence") is not None
+                    else (
+                        archived.get("confidence")
+                        if archived is not None and archived.get("confidence") is not None
+                        else (0.8 if ev.get("run_id") is not None else 0.5)
+                    )
+                )
+                active_explicit = (
+                    target_imp_id,
+                    {
+                        "impression_id": target_imp_id,
+                        "event_id": ev.get("id"),
+                        "label": label,
+                        "label_kind": "explicit_feedback",
+                        "confidence": confidence,
+                        "attributed_at": ev.get("occurred_at"),
+                    },
+                )
+                continue
+
+            decision_id = item.get("decision_id")
+            if _is_decision_undone_at(decision_id, undo_by_decision, cutoff):
+                continue
+
             if ev_type in {"restore", "maybe_later"}:
                 active_explicit = None
                 continue
             if ev_type not in {"save", "reject"}:
                 continue
             stored = item.get("outcome")
+            archived = item.get("archived_outcome")
+            effective_ev = ev
+            if (
+                ev.get("run_id") is None
+                and archived is not None
+                and archived.get("run_id") is not None
+            ):
+                effective_ev = {**ev, "run_id": archived.get("run_id")}
             if stored is not None and stored.get("impression_id") is not None:
                 target_imp_id = stored.get("impression_id")
             else:
                 target_imp_id = _resolve_candidate_impression_id(
                     candidate_impressions,
-                    ev,
+                    effective_ev,
                     cutoff=cutoff,
                 )
             if target_imp_id is None:
@@ -873,7 +1392,11 @@ def _reconstruct_impression_outcomes(
             confidence = (
                 stored.get("confidence")
                 if stored is not None and stored.get("confidence") is not None
-                else (0.8 if ev.get("run_id") is not None else 0.5)
+                else (
+                    archived.get("confidence")
+                    if archived is not None and archived.get("confidence") is not None
+                    else (0.8 if effective_ev.get("run_id") is not None else 0.5)
+                )
             )
             label_kind = (
                 str(stored.get("label_kind"))
@@ -896,26 +1419,30 @@ def _reconstruct_impression_outcomes(
             outcomes.append(active_explicit[1])
 
     for item in context.get("read_histories", ()):
-        ev = item["event"]
-        if _is_at_or_after(ev.get("occurred_at"), cutoff):
+        completion_at = item.get("completion_at")
+        if _is_at_or_after(completion_at, cutoff):
             continue
+        ev = item.get("event")
         edits = item.get("edits", ())
         stored = item.get("outcome")
+        read_id = item.get("read_id")
         if not edits:
-            if stored is not None:
+            if stored is not None and stored.get("impression_id") == impression_id:
                 entry = dict(stored)
-                entry["attributed_at"] = ev.get("occurred_at") or stored.get("attributed_at")
+                entry["attributed_at"] = completion_at or stored.get("attributed_at")
                 outcomes.append(entry)
             else:
-                label, label_kind, confidence = _read_label_from_value(ev.get("value"))
+                raw_val = item.get("value")
+                label, label_kind, confidence = _read_label_from_value(raw_val)
                 outcomes.append(
                     {
                         "impression_id": impression_id,
-                        "event_id": ev.get("id"),
+                        "event_id": ev.get("id") if ev is not None else None,
+                        "read_id": read_id,
                         "label": label,
                         "label_kind": label_kind,
                         "confidence": confidence,
-                        "attributed_at": ev.get("occurred_at"),
+                        "attributed_at": completion_at,
                     }
                 )
             continue
@@ -930,18 +1457,18 @@ def _reconstruct_impression_outcomes(
             effective_at = (
                 last_edit.get("occurred_at")
                 if effective_value is not None
-                else ev.get("occurred_at")
+                else completion_at
             )
         else:
             first_meta = _parse_event_metadata(edits[0].get("metadata"))
             effective_value = first_meta.get("previous_value")
-            effective_at = ev.get("occurred_at")
+            effective_at = completion_at
         label, label_kind, confidence = _read_label_from_value(effective_value)
         outcomes.append(
             {
                 "impression_id": impression_id,
-                "event_id": ev.get("id"),
-                "read_id": stored.get("read_id") if stored is not None else None,
+                "event_id": ev.get("id") if ev is not None else None,
+                "read_id": read_id,
                 "label": label,
                 "label_kind": label_kind,
                 "confidence": confidence,
@@ -1168,8 +1695,11 @@ def _read_json_or_sqlite(path: Path) -> dict[str, Any]:
         con.row_factory = sqlite3.Row
         tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
-        def fetch(table: str) -> list[dict[str, Any]]:
-            return [dict(row) for row in con.execute(f"SELECT * FROM {table}")] if table in tables else []
+        def fetch(table: str, query: str | None = None) -> list[dict[str, Any]]:
+            if table not in tables:
+                return []
+            sql = query if query is not None else f"SELECT * FROM {table}"
+            return [dict(row) for row in con.execute(sql)]
 
         result = {
             table: fetch(table)
@@ -1179,37 +1709,69 @@ def _read_json_or_sqlite(path: Path) -> dict[str, Any]:
                 "recommendation_outcomes",
             )
         }
-        if "recommendation_events" in tables:
-            result["recommendation_events"] = fetch("recommendation_events")
+        optional_queries = {
+            "recommendation_events": "SELECT * FROM recommendation_events",
+            "feedback": "SELECT * FROM feedback",
+            "reads": "SELECT * FROM reads",
+            "read_metadata": (
+                "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
+                "FROM read_metadata WHERE verified_work_id!=''"
+            ),
+            "candidates": (
+                "SELECT id,title,author,source_url,status,score,isbn13,isbn10 "
+                "FROM candidates"
+            ),
+            "candidate_quality": "SELECT * FROM candidate_quality",
+            "recommendation_evidence_events": (
+                "SELECT id,event_key,revision,run_id,candidate_id,event_type,value,source,occurred_at,archived_at "
+                "FROM recommendation_evidence_events"
+            ),
+            "recommendation_evidence_outcomes": (
+                "SELECT id,run_id,event_key,event_revision,candidate_id,rank,score,propensity,"
+                "presented_at,visible_at,label,label_kind,confidence,attributed_at "
+                "FROM recommendation_evidence_outcomes"
+            ),
+        }
+        for table, sql in optional_queries.items():
+            if table in tables:
+                result[table] = fetch(table, sql)
         return result
 
 
-def load_rows(source: str | Path | Mapping[str, Any]) -> list[dict[str, Any]]:
+def load_rows(
+    source: str | Path | Mapping[str, Any],
+    *,
+    cutoff: datetime | str | None = None,
+) -> list[dict[str, Any]]:
     """Load joined recommendation impressions and observed outcomes."""
 
+    cutoff_dt = _parse_cutoff(cutoff)
     data = dict(source) if isinstance(source, Mapping) else _read_json_or_sqlite(Path(source))
     runs = {str(row["id"]): row for row in data.get("recommendation_runs", [])}
     impressions = list(data.get("recommendation_impressions", []))
     outcomes_by_impression: dict[Any, list[Mapping[str, Any]]] = defaultdict(list)
-    outcomes_by_imp_event: dict[tuple[Any, Any], Mapping[str, Any]] = {}
     outcomes_by_event_id: dict[Any, list[Mapping[str, Any]]] = defaultdict(list)
     for outcome in data.get("recommendation_outcomes", []):
         imp_id = outcome.get("impression_id")
         outcomes_by_impression[imp_id].append(outcome)
         ev_id = outcome.get("event_id")
         if ev_id is not None:
-            outcomes_by_imp_event[(imp_id, ev_id)] = outcome
             outcomes_by_event_id[ev_id].append(outcome)
 
     raw_events = data.get("recommendation_events")
-    if raw_events is None:
+    raw_feedback = data.get("feedback")
+    raw_reads = data.get("reads")
+    if raw_events is None and raw_feedback is None and raw_reads is None:
         values: list[dict[str, Any]] = []
         for impression in impressions:
             run = runs.get(str(impression.get("run_id")), {})
+            run_or_presented = run.get("created_at") or impression.get("presented_at")
+            if cutoff_dt is not None and run_or_presented is not None and _is_at_or_after(run_or_presented, cutoff_dt):
+                continue
             candidates = outcomes_by_impression.get(impression.get("id"), [])
             outcome = _select_primary_outcome(candidates)
             raw_confidence = outcome.get("confidence") if outcome is not None else None
-            values.append({
+            built = {
                 "run_id": impression.get("run_id"),
                 "run_created_at": run.get("created_at"),
                 "created_at": run.get("created_at"),
@@ -1224,39 +1786,145 @@ def load_rows(source: str | Path | Mapping[str, Any]) -> list[dict[str, Any]]:
                 "label_kind": outcome.get("label_kind") if outcome else None,
                 "attributed_at": outcome.get("attributed_at") if outcome else None,
                 "observed_outcomes": [dict(item) for item in candidates],
-            })
+            }
+            values.append(_censor_row(built, cutoff_dt) if cutoff_dt is not None else built)
         return values
 
-    impression_by_run_candidate: dict[tuple[str, Any], Mapping[str, Any]] = {}
+    impressions_by_id: dict[Any, dict[str, Any]] = {}
+    impression_by_run_candidate: dict[tuple[str, Any], dict[str, Any]] = {}
     candidate_impressions_map: dict[Any, list[dict[str, Any]]] = defaultdict(list)
     for impression in impressions:
         run = runs.get(str(impression.get("run_id")), {})
         cand_id = impression.get("candidate_id")
+        imp_record = {
+            "id": impression.get("id"),
+            "run_id": impression.get("run_id"),
+            "candidate_id": cand_id,
+            "presented_at": impression.get("presented_at"),
+            "visible_at": impression.get("visible_at"),
+            "run_created_at": run.get("created_at"),
+            "exposure_at": (
+                impression.get("visible_at")
+                or impression.get("presented_at")
+                or run.get("created_at")
+            ),
+        }
+        impressions_by_id[impression.get("id")] = imp_record
         if impression.get("run_id") is not None:
-            impression_by_run_candidate[(str(impression.get("run_id")), cand_id)] = impression
-        candidate_impressions_map[cand_id].append(
-            {
-                "id": impression.get("id"),
-                "run_id": impression.get("run_id"),
-                "exposure_at": (
-                    impression.get("visible_at")
-                    or impression.get("presented_at")
-                    or run.get("created_at")
-                ),
-            }
-        )
+            impression_by_run_candidate[(str(impression.get("run_id")), cand_id)] = imp_record
+        candidate_impressions_map[cand_id].append(imp_record)
+
+    enriched_candidates = _enrich_candidates_with_quality(
+        data.get("candidates", ()),
+        data.get("candidate_quality", ()),
+    )
+    candidates_by_id: dict[Any, dict[str, Any]] = {
+        cand.get("id"): cand for cand in enriched_candidates
+    }
+
+    non_demo_reads = [
+        dict(r)
+        for r in (raw_reads or ())
+        if str(r.get("source") or "").strip().casefold() != "demo"
+    ]
+    projected_reads = _project_read_verified_work_ids(
+        non_demo_reads,
+        data.get("read_metadata", ()),
+    )
+    reads_by_id: dict[int, dict[str, Any]] = {}
+    for r in projected_reads:
+        try:
+            reads_by_id[int(r["id"])] = r
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    matches_by_read_id = _match_candidates_by_read_id(
+        projected_reads,
+        enriched_candidates,
+    )
+
+    archived_read_events_by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rev in data.get("recommendation_evidence_events", ()):
+        if str(rev.get("event_type") or "") == "read" and rev.get("event_key"):
+            archived_read_events_by_key[str(rev["event_key"])].append(dict(rev))
+    for revs in archived_read_events_by_key.values():
+        revs.sort(key=lambda r: (_outcome_seq({"id": r.get("revision")}), _outcome_seq(r)))
+
+    archived_outcomes_by_key_rev: dict[tuple[str, int], dict[str, Any]] = {}
+    archived_explicit_by_event_key: dict[str, dict[str, Any]] = {}
+    for arch_out in data.get("recommendation_evidence_outcomes", ()):
+        ev_key = str(arch_out.get("event_key") or "")
+        if not ev_key:
+            continue
+        rev_num = _outcome_seq({"id": arch_out.get("event_revision")})
+        archived_outcomes_by_key_rev[(ev_key, rev_num)] = dict(arch_out)
+        if str(arch_out.get("label_kind") or "") == "explicit_feedback":
+            prev_arch = archived_explicit_by_event_key.get(ev_key)
+            if prev_arch is None or (
+                _outcome_seq({"id": arch_out.get("event_revision")}),
+                _outcome_seq(arch_out),
+            ) >= (
+                _outcome_seq({"id": prev_arch.get("event_revision")}),
+                _outcome_seq(prev_arch),
+            ):
+                archived_explicit_by_event_key[ev_key] = dict(arch_out)
+
+    undo_by_decision: dict[int, dict[str, Any]] = {}
+    feedback_rows_by_id: dict[int, dict[str, Any]] = {}
+    for fb in raw_feedback or ():
+        try:
+            fb_id = int(fb["id"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        fb_dict = dict(fb)
+        feedback_rows_by_id[fb_id] = fb_dict
+        undone_raw = str(fb_dict.get("undone_at") or "").strip()
+        if undone_raw:
+            undo_by_decision[fb_id] = {"undone": True, "undo_at": undone_raw}
+
+    seen_feedback_ids: set[int] = set()
+    event_dicts = [dict(item) for item in (raw_events or ())]
+    for ev in event_dicts:
+        fb_id = _feedback_decision_id(ev.get("event_key"))
+        if fb_id is not None:
+            seen_feedback_ids.add(fb_id)
+        undo_target = _undo_target_decision_id(ev.get("event_key"))
+        if undo_target is not None:
+            undo_at = ev.get("occurred_at") or undo_by_decision.get(undo_target, {}).get("undo_at")
+            undo_by_decision[undo_target] = {"undone": True, "undo_at": undo_at}
+
+    for fb_id, fb_dict in feedback_rows_by_id.items():
+        action = str(fb_dict.get("action") or "")
+        if fb_id not in seen_feedback_ids and action in {"save", "reject", "maybe_later", "restore"}:
+            event_dicts.append(
+                {
+                    "id": 1_000_000_000 + fb_id,
+                    "event_key": f"feedback:{fb_id}",
+                    "run_id": None,
+                    "candidate_id": fb_dict.get("candidate_id"),
+                    "event_type": action,
+                    "value": None,
+                    "source": "feedback_table",
+                    "occurred_at": fb_dict.get("created_at"),
+                    "metadata": None,
+                }
+            )
 
     ordered_events = sorted(
-        (dict(item) for item in raw_events),
-        key=lambda ev: (_time_sort_key(ev.get("occurred_at"))[0], _outcome_seq(ev)),
+        event_dicts,
+        key=lambda ev: (
+            _time_sort_key(ev.get("occurred_at"))[0],
+            abs(_outcome_seq(ev)),
+        ),
     )
 
     inspection_and_import_by_imp: dict[Any, list[dict[str, Any]]] = defaultdict(list)
+    primary_import_times_by_cand: dict[Any, list[Any]] = defaultdict(list)
     shortlist_events_by_cand: dict[Any, list[dict[str, Any]]] = defaultdict(list)
     read_events_by_id: dict[Any, dict[str, Any]] = {}
     read_events_by_read_id: dict[int, list[dict[str, Any]]] = defaultdict(list)
     rating_edits_raw: list[dict[str, Any]] = []
     handled_event_ids: set[Any] = set()
+    handled_read_ids: set[int] = set()
 
     for ev in ordered_events:
         ev_id = ev.get("id")
@@ -1267,6 +1935,8 @@ def load_rows(source: str | Path | Mapping[str, Any]) -> list[dict[str, Any]]:
         if ev_type in {"detail_open", "source_open", "librarr_search", "librarr_import"}:
             if ev_id is not None:
                 handled_event_ids.add(ev_id)
+            if ev_type == "librarr_import" and not _is_undo_compensation_event(ev):
+                primary_import_times_by_cand[cand_id].append(ev.get("occurred_at"))
             if linked_outcomes:
                 for stored in linked_outcomes:
                     inspection_and_import_by_imp[stored.get("impression_id")].append(
@@ -1286,26 +1956,19 @@ def load_rows(source: str | Path | Mapping[str, Any]) -> list[dict[str, Any]]:
             if ev_id is not None:
                 handled_event_ids.add(ev_id)
             stored = dict(linked_outcomes[-1]) if linked_outcomes else None
-            shortlist_events_by_cand[cand_id].append({"event": ev, "outcome": stored})
+            ev_key = str(ev.get("event_key") or "")
+            shortlist_events_by_cand[cand_id].append(
+                {
+                    "event": ev,
+                    "outcome": stored,
+                    "archived_outcome": archived_explicit_by_event_key.get(ev_key),
+                    "decision_id": _feedback_decision_id(ev_key),
+                }
+            )
         elif ev_type == "read":
             if ev_id is not None:
                 handled_event_ids.add(ev_id)
             stored = dict(linked_outcomes[-1]) if linked_outcomes else None
-            target_imp_id = None
-            if stored is not None and stored.get("impression_id") is not None:
-                target_imp_id = stored.get("impression_id")
-            elif ev.get("run_id") is not None:
-                matched_imp = impression_by_run_candidate.get((str(ev.get("run_id")), cand_id))
-                if matched_imp is not None:
-                    target_imp_id = matched_imp.get("id")
-            record = {
-                "event": ev,
-                "outcome": stored,
-                "impression_id": target_imp_id,
-                "edits": [],
-            }
-            if ev_id is not None:
-                read_events_by_id[ev_id] = record
             parts = str(ev.get("event_key") or "").split(":")
             parsed_read_id: int | None = None
             if len(parts) in {2, 3} and parts[0] == "read" and parts[1].isdigit():
@@ -1317,6 +1980,105 @@ def load_rows(source: str | Path | Mapping[str, Any]) -> list[dict[str, Any]]:
                     parsed_read_id = int(stored["read_id"])
                 except (TypeError, ValueError):
                     parsed_read_id = None
+            if parsed_read_id is not None:
+                handled_read_ids.add(parsed_read_id)
+            read_row = reads_by_id.get(parsed_read_id) if parsed_read_id is not None else None
+            read_time, day_precision, completion_raw, source_name = _effective_read_timing(
+                read_row=read_row,
+                event=ev,
+            )
+
+            target_imp_id = None
+            if read_time is not None:
+                allow_equal_ts = (
+                    read_row is None
+                    and stored is not None
+                    and not day_precision
+                    and source_name not in HISTORICAL_READ_SOURCES
+                )
+                linked_imp: dict[str, Any] | None = None
+                if stored is not None and stored.get("impression_id") is not None:
+                    linked_imp = impressions_by_id.get(stored.get("impression_id"))
+                elif ev.get("run_id") is not None:
+                    linked_imp = impression_by_run_candidate.get((str(ev.get("run_id")), cand_id))
+                if linked_imp is not None and _impression_precedes_read(
+                    linked_imp,
+                    read_time,
+                    day_precision,
+                    allow_equal_timestamp=allow_equal_ts,
+                ):
+                    target_imp_id = linked_imp.get("id")
+                else:
+                    matched_cands: list[Mapping[str, Any]] = []
+                    seen_cids: set[Any] = set()
+                    if parsed_read_id is not None:
+                        for mc in matches_by_read_id.get(parsed_read_id, ()):
+                            seen_cids.add(mc.get("id"))
+                            matched_cands.append(mc)
+                    if cand_id is not None and cand_id not in seen_cids:
+                        matched_cands.append(candidates_by_id.get(cand_id, {"id": cand_id}))
+                    target_imp_id = _select_preceding_read_impression_id(
+                        matched_cands,
+                        candidate_impressions_map,
+                        read_row=read_row,
+                        read_time=read_time,
+                        day_precision=day_precision,
+                        preferred_candidate_id=cand_id,
+                    )
+
+            ev_key = str(ev.get("event_key") or "")
+            evidence_revs = archived_read_events_by_key.get(ev_key, [])
+            derived_edits: list[dict[str, Any]] = []
+            if len(evidence_revs) >= 2:
+                prev_val = evidence_revs[0].get("value")
+                for rev in evidence_revs[1:]:
+                    cur_val = rev.get("value")
+                    if _as_float(prev_val) != _as_float(cur_val):
+                        rev_num = _outcome_seq({"id": rev.get("revision")})
+                        out_rev = archived_outcomes_by_key_rev.get((ev_key, rev_num))
+                        edit_ts = (
+                            (out_rev.get("attributed_at") if out_rev is not None else None)
+                            or rev.get("archived_at")
+                            or rev.get("occurred_at")
+                        )
+                        derived_edits.append(
+                            {
+                                "value": cur_val,
+                                "occurred_at": edit_ts,
+                                "metadata": {"previous_value": prev_val},
+                            }
+                        )
+                        prev_val = cur_val
+            elif not evidence_revs:
+                meta = _parse_event_metadata(ev.get("metadata"))
+                rated_at = str(meta.get("rated_at") or "").strip()
+                if (
+                    rated_at
+                    and ev.get("value") is not None
+                    and completion_raw is not None
+                    and (_time(rated_at) or datetime.min.replace(tzinfo=UTC))
+                    > (_time(completion_raw) or datetime.min.replace(tzinfo=UTC))
+                ):
+                    derived_edits.append(
+                        {
+                            "value": ev.get("value"),
+                            "occurred_at": rated_at,
+                            "metadata": {"previous_value": meta.get("previous_value")},
+                        }
+                    )
+
+            record = {
+                "event": ev,
+                "outcome": stored if stored is not None and stored.get("impression_id") == target_imp_id else None,
+                "impression_id": target_imp_id,
+                "read_id": parsed_read_id,
+                "completion_at": completion_raw,
+                "value": ev.get("value") if ev.get("value") is not None or read_row is None else read_row.get("rating"),
+                "edits": derived_edits,
+                "_has_explicit_edits": False,
+            }
+            if ev_id is not None:
+                read_events_by_id[ev_id] = record
             if parsed_read_id is not None:
                 read_events_by_read_id[parsed_read_id].append(record)
         elif ev_type == "read_rating_edit":
@@ -1336,6 +2098,9 @@ def load_rows(source: str | Path | Mapping[str, Any]) -> list[dict[str, Any]]:
             if candidates_for_read:
                 parent_record = candidates_for_read[-1]
         if parent_record is not None:
+            if not parent_record["_has_explicit_edits"]:
+                parent_record["edits"] = []
+                parent_record["_has_explicit_edits"] = True
             parent_record["edits"].append(edit)
 
     read_histories_by_imp: dict[Any, list[dict[str, Any]]] = defaultdict(list)
@@ -1343,16 +2108,63 @@ def load_rows(source: str | Path | Mapping[str, Any]) -> list[dict[str, Any]]:
         if record["impression_id"] is not None:
             read_histories_by_imp[record["impression_id"]].append(record)
 
+    for read_id, read_row in reads_by_id.items():
+        if read_id in handled_read_ids:
+            continue
+        handled_read_ids.add(read_id)
+        read_time, day_precision, completion_raw, _source_name = _effective_read_timing(
+            read_row=read_row,
+            event=None,
+        )
+        if read_time is None:
+            continue
+        matched_cands = matches_by_read_id.get(read_id, ())
+        if not matched_cands:
+            continue
+        target_imp_id = _select_preceding_read_impression_id(
+            matched_cands,
+            candidate_impressions_map,
+            read_row=read_row,
+            read_time=read_time,
+            day_precision=day_precision,
+        )
+        if target_imp_id is not None:
+            read_histories_by_imp[target_imp_id].append(
+                {
+                    "event": None,
+                    "outcome": None,
+                    "impression_id": target_imp_id,
+                    "read_id": read_id,
+                    "completion_at": completion_raw,
+                    "value": read_row.get("rating"),
+                    "edits": [],
+                }
+            )
+
     values = []
     for impression in impressions:
         imp_id = impression.get("id")
         cand_id = impression.get("candidate_id")
         run = runs.get(str(impression.get("run_id")), {})
+        run_or_presented = run.get("created_at") or impression.get("presented_at")
+        if cutoff_dt is not None and run_or_presented is not None and _is_at_or_after(run_or_presented, cutoff_dt):
+            continue
         has_shortlist_events = bool(shortlist_events_by_cand.get(cand_id))
+
+        def _is_handled_read_outcome(item: Mapping[str, Any]) -> bool:
+            raw_rid = item.get("read_id")
+            if raw_rid is None or isinstance(raw_rid, bool):
+                return False
+            try:
+                return int(raw_rid) in handled_read_ids
+            except (TypeError, ValueError, OverflowError):
+                return False
+
         standalone_outcomes = [
             dict(item)
             for item in outcomes_by_impression.get(imp_id, ())
             if (item.get("event_id") is None or item.get("event_id") not in handled_event_ids)
+            and not _is_handled_read_outcome(item)
             and not (
                 has_shortlist_events
                 and str(item.get("label_kind") or "") in {"explicit_feedback", "save", "reject"}
@@ -1362,18 +2174,23 @@ def load_rows(source: str | Path | Mapping[str, Any]) -> list[dict[str, Any]]:
             "impression_id": imp_id,
             "candidate_impressions": candidate_impressions_map.get(cand_id, []),
             "inspection_and_import_events": inspection_and_import_by_imp.get(imp_id, []),
+            "candidate_primary_import_times": primary_import_times_by_cand.get(cand_id, []),
             "candidate_shortlist_events": shortlist_events_by_cand.get(cand_id, []),
+            "undo_by_decision": undo_by_decision,
             "read_histories": [
                 {
                     "event": item["event"],
                     "outcome": item["outcome"],
+                    "read_id": item["read_id"],
+                    "completion_at": item["completion_at"],
+                    "value": item["value"],
                     "edits": list(item["edits"]),
                 }
                 for item in read_histories_by_imp.get(imp_id, ())
             ],
             "standalone_outcomes": standalone_outcomes,
         }
-        reconstructed = _reconstruct_impression_outcomes(event_context, cutoff=None)
+        reconstructed = _reconstruct_impression_outcomes(event_context, cutoff=cutoff_dt)
         outcome = _select_primary_outcome(reconstructed)
         raw_confidence = outcome.get("confidence") if outcome is not None else None
         values.append({

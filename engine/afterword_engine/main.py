@@ -2612,7 +2612,7 @@ class TelemetryEventIn(BaseModel):
     @classmethod
     def valid_event_type(cls, value: str) -> str:
         if value not in EVENT_TYPES - {
-            "save", "reject", "maybe_later", "restore", "read", "read_rating_edit"
+            "save", "reject", "maybe_later", "restore", "read"
         }:
             raise ValueError("Unsupported recommendation event type")
         return value
@@ -4789,7 +4789,7 @@ def feedback(candidate_id: int, payload: FeedbackIn):
             "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
             (candidate_id, payload.action, previous_status),
         ).lastrowid
-        if payload.action in {"save", "reject", "restore", "maybe_later"}:
+        if payload.action in {"restore", "maybe_later"}:
             _clear_explicit_feedback_outcomes(
                 con,
                 candidate_id,
@@ -4884,46 +4884,20 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
         source="ui_undo",
         event_key=f"feedback:{decision_id}",
     )
-    if compensation in {"save", "reject", "restore", "maybe_later"}:
+    if compensation in {"restore", "maybe_later"}:
         _clear_explicit_feedback_outcomes(
             con,
             candidate_id,
             event_type=compensation,
             source="ui_undo",
         )
-    prior_run_id: str | None = None
-    undo_label: float | None = None
-    undo_label_kind: str | None = None
-    undo_confidence: float | None = None
-    if compensation in {"save", "reject"}:
-        undo_label = 1.0 if compensation == "save" else 0.0
-        undo_label_kind = "explicit_feedback"
-        prior_event = con.execute(
-            "SELECT e.run_id FROM feedback f "
-            "JOIN recommendation_events e ON e.event_key=('feedback:' || f.id) "
-            "WHERE f.candidate_id=? AND f.id<? AND f.undone_at IS NULL "
-            "AND f.action=? ORDER BY f.id DESC LIMIT 1",
-            (candidate_id, decision_id, compensation),
-        ).fetchone()
-        if prior_event and prior_event["run_id"] is not None:
-            has_impression = con.execute(
-                "SELECT 1 FROM recommendation_impressions WHERE run_id=? AND candidate_id=? LIMIT 1",
-                (prior_event["run_id"], candidate_id),
-            ).fetchone()
-            if has_impression is not None:
-                prior_run_id = str(prior_event["run_id"])
-        undo_confidence = 0.8 if prior_run_id else 0.5
     try:
         record_event_in_connection(
             con,
             event_key=f"undo-feedback:{decision_id}",
             candidate_id=candidate_id,
             event_type=compensation,
-            run_id=prior_run_id,
             source="ui_undo",
-            label=undo_label,
-            label_kind=undo_label_kind,
-            confidence=undo_confidence,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -5045,11 +5019,11 @@ def bulk_feedback(payload: BulkFeedbackIn):
                 "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
                 (candidate_id, payload.action, previous_status),
             ).lastrowid
-            if payload.action in {"save", "reject", "restore"}:
+            if payload.action == "restore":
                 _clear_explicit_feedback_outcomes(
                     con,
                     candidate_id,
-                    event_type=payload.action,
+                    event_type="restore",
                     source="ui",
                 )
             candidate_run_id = (
@@ -5095,22 +5069,6 @@ def bulk_undo_feedback(payload: BulkUndoFeedbackIn):
     return {"undone": len(restored), "items": restored}
 
 
-def _telemetry_event_outcome(event: TelemetryEventIn) -> dict[str, Any]:
-    if event.event_type in {"detail_open", "source_open", "librarr_search"}:
-        return {
-            "label": 1.0,
-            "label_kind": event.event_type,
-            "confidence": 0.5 if event.run_id else 0.35,
-        }
-    if event.event_type == "librarr_import":
-        return {
-            "label": 1.0,
-            "label_kind": "librarr_import",
-            "confidence": 0.7 if event.run_id else 0.5,
-        }
-    return {}
-
-
 def telemetry_events(payload: TelemetryBatchIn):
     try:
         return record_events(
@@ -5122,7 +5080,6 @@ def telemetry_events(payload: TelemetryBatchIn):
                 "value": event.value,
                 "source": event.source,
                 "metadata": event.metadata,
-                **_telemetry_event_outcome(event),
             }
             for event in payload.events
         )
