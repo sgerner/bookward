@@ -288,7 +288,7 @@ def _normalize_subjects_uncached(value: object, limit: int = 8) -> list[str]:
     return subjects
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=4096)
 def _cached_normalize_subjects(
     value: str | tuple[str, ...], limit: int
 ) -> tuple[str, ...]:
