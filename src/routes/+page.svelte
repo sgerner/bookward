@@ -1642,14 +1642,22 @@
     });
   }
 
-  const submitLogout: SubmitFunction = createLogoutSubmit({
-    isPending: () => isPending("logout"),
-    setPending: (pending) => withPending("logout", pending),
-    closeMenu: () => {
-      profileMenuOpen = false;
-    },
-    announceError: announceActionError,
-  });
+  function submitLogout(
+    closePopover?: (restoreFocus?: boolean) => void,
+  ): SubmitFunction {
+    return createLogoutSubmit({
+      isPending: () => isPending("logout"),
+      setPending: (pending) => withPending("logout", pending),
+      closeMenu: (options) => {
+        if (closePopover) {
+          closePopover(options?.restoreFocus ?? false);
+        } else {
+          profileMenuOpen = false;
+        }
+      },
+      announceError: announceActionError,
+    });
+  }
 
   function setPending(
     key: string,
@@ -3043,7 +3051,7 @@
           {#snippet trigger()}
             <CircleUserRound size={19} strokeWidth={1.8} aria-hidden="true" />
           {/snippet}
-          {#snippet children()}
+          {#snippet children({ close })}
             <div class="border-b border-surface-300-700/40 px-2 pb-3">
               <p class="text-reflow text-sm font-semibold text-surface-950-50">{data.user?.display_name || data.user?.username || "Account"}</p>
               {#if data.user?.role}<p class="mt-0.5 text-xs capitalize text-surface-700-300">{data.user.role}</p>{/if}
@@ -3056,7 +3064,7 @@
             <LogoutMenuForm
               profileId={data.user?.profile_id}
               pending={isPending("logout")}
-              onSubmit={submitLogout}
+              onSubmit={submitLogout(close)}
             />
           {/snippet}
         </PopoverDialog>
