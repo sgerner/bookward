@@ -208,6 +208,8 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
               },
               api_tokens: [],
             },
+            initialSourcesView: null,
+            initialSettingsView: null,
           });
 
           const props = $state({
@@ -612,6 +614,9 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
         );
         sourcesBtn.click();
         h.flush();
+        for (let i = 0; i < 30 && !document.querySelector('form[action*="?/toggleDefault"]'); i++) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
         const defaultToggleForm = document.querySelector('form[action*="?/toggleDefault"]');
         defaultToggleForm.requestSubmit();
         await new Promise((r) => setTimeout(r, 30));
@@ -688,6 +693,9 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
         const markReadTrigger = document.querySelector('article button[data-card-action="mark-read"]');
         markReadTrigger.click();
         h.flush();
+        for (let i = 0; i < 30 && !document.querySelector('dialog form[action*="?/markRead"]'); i++) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
         const markReadForm = document.querySelector('dialog form[action*="?/markRead"]');
         markReadForm.requestSubmit();
         await new Promise((r) => setTimeout(r, 30));
@@ -816,11 +824,17 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
       refreshAllCount: number;
       discoverFetchesDuringReloads: number;
       rehydratedDiscoverAfterReload: number;
+      settingsHistoryLoadingText: string;
+      settingsHydratedReadTitle: string;
     }>(`
       (async () => {
         const h = window.__harness;
         h.gotoLog.length = 0;
         const fetchCountBefore = h.fetchLog.length;
+
+        for (let i = 0; i < 30 && !document.querySelector('form[action*="?/runSync"]'); i++) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
 
         // On Sources (?view=sources after shallow nav): trigger runSync and importOpml
         for (const selector of [
@@ -833,13 +847,22 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
           h.flush();
         }
 
-        // Shallow-switch to Settings (?view=settings) and trigger importCsv, connectGoodreads, rebuildEmbeddings, auditCatalog, retryCatalogAudit, restoreBackup
+        // Shallow-switch to Settings (?view=settings): verify lazy history loading state inside SettingsView, then release and trigger reload actions
+        h.holdOverview(["settings"]);
         const settingsBtn = Array.from(document.querySelectorAll("header nav button")).find((b) =>
           b.textContent?.includes("Settings")
         );
         settingsBtn.click();
-        await new Promise((r) => setTimeout(r, 30));
         h.flush();
+        for (let i = 0; i < 30 && !document.getElementById("csv-import-settings"); i++) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        const settingsHistoryLoadingText = document.querySelector("main")?.textContent ?? "";
+        h.holdOverview([]);
+        h.releaseOverview("settings");
+        await new Promise((r) => setTimeout(r, 40));
+        h.flush();
+        const settingsHydratedReadTitle = document.querySelector("main")?.textContent ?? "";
 
         for (const selector of [
           'form[action*="?/importCsv"]',
@@ -882,9 +905,13 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
           refreshAllCount,
           discoverFetchesDuringReloads,
           rehydratedDiscoverAfterReload,
+          settingsHistoryLoadingText,
+          settingsHydratedReadTitle,
         };
       })()
     `);
+    expect(reloadResults.settingsHistoryLoadingText).toContain("Loading recent reads…");
+    expect(reloadResults.settingsHydratedReadTitle).toContain("Read Dune");
     expect(reloadResults.discoverFetchesDuringReloads).toBe(0);
     expect(
       reloadResults.reloadGotos.every(
