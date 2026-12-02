@@ -196,8 +196,6 @@ def create_recommendation_run(
             raise ValueError(
                 "Recommendation exposure runs may not log shortlist, imported, or archived items"
             )
-    if not items:
-        return ""
     resolved_run_id = run_id or str(uuid.uuid4())
     page_offset = int(offset)
     metadata: dict[str, Any] = {"status": "recommended", "offset": page_offset}
