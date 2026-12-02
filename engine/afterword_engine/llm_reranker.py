@@ -308,6 +308,10 @@ def _build_rerank_prompt_data(
     liked: list[dict[str, Any]] = []
     disliked: list[dict[str, Any]] = []
     for _recency, r in ordered_reads:
+        # Once both buckets are full, more read identities cannot affect the
+        # prompt, including rated-read evidence from later interaction events.
+        if len(liked) == cap_items and len(disliked) == disliked_cap:
+            break
         title = " ".join(str(r.get("title") or "").split())[:140].strip()
         if not title:
             continue
@@ -333,13 +337,15 @@ def _build_rerank_prompt_data(
     rejected_discovery: list[dict[str, Any]] = []
 
     for decision in active_decisions:
+        event_type = decision["event_type"]
+        if event_type == "read" and len(liked) == cap_items and len(disliked) == disliked_cap:
+            continue
         if _is_on_slate(decision["raw_event"], cid=decision["cid"]):
             continue
         title = decision["title"]
         if not title:
             continue
         author = decision["author"]
-        event_type = decision["event_type"]
         if event_type in {"restore", "maybe_later", "undo"}:
             continue
         if event_type == "read":
