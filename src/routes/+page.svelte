@@ -6,6 +6,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { flip } from "svelte/animate";
   import { fade, fly, scale, slide } from "svelte/transition";
+  import { onceVisible } from "#lib/actions/once-visible.js";
   import {
     ArrowRight,
     Bell,
@@ -1507,6 +1508,9 @@
     else next.add(id);
     expandedSynopses = next;
   }
+  const synopsisChecks = new Map<Element, () => void>();
+  let synopsisObserver: ResizeObserver | null = null;
+
   function measureSynopsisOverflow(node: HTMLElement, id: number) {
     let currentId = id;
     const check = () => {
@@ -1526,16 +1530,29 @@
         }
       });
     };
-    check();
-    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(check) : null;
-    observer?.observe(node);
+    if (typeof ResizeObserver === "undefined") {
+      check();
+    } else {
+      synopsisObserver ??= new ResizeObserver((entries) => {
+        for (const entry of entries) synopsisChecks.get(entry.target)?.();
+      });
+      synopsisChecks.set(node, check);
+      // The observer's initial notification measures after layout.
+      synopsisObserver.observe(node);
+    }
     return {
       update(nextId: number) {
+        if (currentId === nextId) return;
         currentId = nextId;
         check();
       },
       destroy() {
-        observer?.disconnect();
+        if (!synopsisChecks.delete(node)) return;
+        synopsisObserver?.unobserve(node);
+        if (synopsisChecks.size === 0) {
+          synopsisObserver?.disconnect();
+          synopsisObserver = null;
+        }
       },
     };
   }
@@ -3154,29 +3171,9 @@
     node: HTMLElement,
     detail: { candidateId: number },
   ) {
-    let sent = false;
-    const markVisible = () => {
-      if (sent) return;
-      sent = true;
+    return onceVisible(node, () => {
       recordBookEvent(detail.candidateId, "visible");
-      observer?.disconnect();
-    };
-    const observer =
-      typeof IntersectionObserver === "undefined"
-        ? undefined
-        : new IntersectionObserver(
-            (entries) => {
-              if (entries.some((entry) => entry.isIntersecting)) markVisible();
-            },
-            { threshold: 0.25 },
-          );
-    if (observer) observer.observe(node);
-    else markVisible();
-    return {
-      destroy() {
-        observer?.disconnect();
-      },
-    };
+    });
   }
 
   async function copyApiToken() {
