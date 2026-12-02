@@ -2840,27 +2840,17 @@ def _format_recommendation_item(
     return formatted
 
 
-def _load_llm_rerank_inputs(connection, interaction_events: list[dict[str, Any]]):
+def _load_llm_rerank_inputs(
+    connection, interaction_events: list[dict[str, Any]], *, projected_reads=None
+):
     fetch = (
         (lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()])
         if connection is not None
         else rows
     )
-    raw_reads = fetch(
-        "SELECT * FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC"
-    )
-    try:
-        read_metadata_rows = fetch(
-            "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
-            "FROM read_metadata WHERE verified_work_id!=''"
-        )
-    except sqlite3.OperationalError as exc:
-        if "no such table: read_metadata" not in str(exc).casefold():
-            raise
-        read_metadata_rows = []
-    read_rows = read_identity_rows_with_current_verified_work_ids(
-        raw_reads, read_metadata_rows
-    )
+    if projected_reads is None:
+        _, projected_reads = _load_recommendation_read_context(connection)
+    read_rows = [dict(item) for item in projected_reads]
 
     event_cids = sorted(
         {
@@ -2934,6 +2924,7 @@ def _prepare_tracked_recommendations(
     identity_context=None,
     include_imported: bool = False,
     private: dict | None = None,
+    projected_reads=None,
     pool_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     ranking_at = datetime.now(UTC)
@@ -3046,7 +3037,7 @@ def _prepare_tracked_recommendations(
                     llm_active = bool(llm_cfg["enabled"] and str(llm_cfg["api_key"]).strip())
                     if llm_active:
                         read_rows, llm_events = _load_llm_rerank_inputs(
-                            connection, interaction_events
+                            connection, interaction_events, projected_reads=projected_reads
                         )
                 except Exception as exc:
                     LOGGER.warning(
@@ -3180,6 +3171,7 @@ def _complete_tracked_recommendations(
     discovery_metadata = prepared["discovery_metadata"]
     llm_cfg = prepared["llm_cfg"]
     llm_rerank_output: dict[str, Any] | None = None
+    performance_logger = logging.getLogger("uvicorn.error.bookward.performance")
     final_pool = None
 
     if can_personalize and not prepared["fallback_triggered"] and ranked is not None:
@@ -3196,6 +3188,7 @@ def _complete_tracked_recommendations(
                         if rerank_with_llm_sync is not _default_rerank_with_llm_sync
                         else llm_reranker.rerank_with_llm_sync
                     )
+                    rerank_started = time.perf_counter()
                     try:
                         recommended, llm_diag = rerank_fn(
                             prepared["read_rows"],
@@ -3214,6 +3207,12 @@ def _complete_tracked_recommendations(
                         recommended = unreranked_recommended
                         llm_diag = {"applied": False, "reason": "fallback"}
                     llm_rerank_output = llm_diag
+                    cached = llm_diag.get("cached")
+                    performance_logger.info(
+                        "bookward_llm_rerank elapsed_ms=%.1f cache=%s",
+                        (time.perf_counter() - rerank_started) * 1000,
+                        "hit" if cached is True else "miss" if cached is False else "unavailable",
+                    )
                     learning_metadata["llm_rerank"] = {
                         key: value
                         for key, value in llm_diag.items()
@@ -3359,6 +3358,7 @@ def _complete_tracked_recommendations(
             "reason": "base_ranker_fallback" if can_personalize else "non_ranking_request",
             "captured_at": ranking_at.isoformat(),
         }
+    persist_started = time.perf_counter()
     run_id = create_recommendation_run(
         recommendations,
         decision_evidence=decision_evidence,
@@ -3366,6 +3366,10 @@ def _complete_tracked_recommendations(
         limit=limit,
         ranking_metadata=learning_metadata,
         discovery_slate_metadata=discovery_metadata,
+    )
+    performance_logger.info(
+        "bookward_recommendation_persist elapsed_ms=%.1f",
+        (time.perf_counter() - persist_started) * 1000,
     )
     return recommendations, run_id
 
@@ -3527,7 +3531,8 @@ def overview_payload(
             "scanning": scanning_active,
             "scoring": scoring_active,
         }
-        identity_context = _recommendation_identity_context(connection)
+        read_index, projected_reads = _load_recommendation_read_context(connection)
+        identity_context = _recommendation_identity_context(connection, read_index=read_index)
         private = private_settings(connection)
         prepared = _prepare_tracked_recommendations(
             connection=connection,
@@ -3536,6 +3541,7 @@ def overview_payload(
             identity_context=identity_context,
             include_imported=True,
             private=private,
+            projected_reads=projected_reads,
             pool_summary=pool_summary,
         )
         if prepared["llm_active"]:
@@ -4067,11 +4073,13 @@ def _candidate_quality_identity_projection(connection=None) -> str:
 
 
 _READ_IDENTITY_CACHE_MAX_ENTRIES = 8
-_READ_IDENTITY_CACHE: OrderedDict[str, tuple[bytes, ReadIdentityIndex]] = OrderedDict()
+_READ_IDENTITY_CACHE: OrderedDict[
+    str, tuple[bytes, ReadIdentityIndex, list[dict[str, Any]]]
+] = OrderedDict()
 _READ_IDENTITY_CACHE_LOCK = threading.Lock()
 
 
-def _cached_read_identity_index(read_rows, read_metadata_rows):
+def _cached_recommendation_read_context(read_rows, read_metadata_rows):
     # Fingerprint the actual inputs so external edits, restores, and uncommitted
     # changes on the caller's connection all produce the correct index.
     fingerprint = hashlib.sha256(
@@ -4082,26 +4090,25 @@ def _cached_read_identity_index(read_rows, read_metadata_rows):
         cached = _READ_IDENTITY_CACHE.get(database_path)
         if cached is not None and cached[0] == fingerprint:
             _READ_IDENTITY_CACHE.move_to_end(database_path)
-            return cached[1]
+            return cached[1], cached[2]
 
-    index = ReadIdentityIndex.from_reads(
-        read_identity_rows_with_current_verified_work_ids(read_rows, read_metadata_rows)
-    )
+    projected = read_identity_rows_with_current_verified_work_ids(read_rows, read_metadata_rows)
+    index = ReadIdentityIndex.from_reads(projected)
     with _READ_IDENTITY_CACHE_LOCK:
-        _READ_IDENTITY_CACHE[database_path] = (fingerprint, index)
+        _READ_IDENTITY_CACHE[database_path] = (fingerprint, index, projected)
         _READ_IDENTITY_CACHE.move_to_end(database_path)
         if len(_READ_IDENTITY_CACHE) > _READ_IDENTITY_CACHE_MAX_ENTRIES:
             _READ_IDENTITY_CACHE.popitem(last=False)
-    return index
+    return index, projected
 
 
-def _recommendation_identity_context(connection=None):
+def _load_recommendation_read_context(connection=None):
     fetch = (
         lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()]
         if connection is not None
         else rows(sql, values)
     )
-    read_rows = fetch("SELECT * FROM reads ORDER BY id")
+    read_rows = fetch("SELECT * FROM reads ORDER BY COALESCE(read_at, created_at) DESC, id DESC")
     try:
         read_metadata_rows = fetch(
             "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
@@ -4111,7 +4118,17 @@ def _recommendation_identity_context(connection=None):
         if "no such table: read_metadata" not in str(exc).casefold():
             raise
         read_metadata_rows = []
-    read_identity_index = _cached_read_identity_index(read_rows, read_metadata_rows)
+    return _cached_recommendation_read_context(read_rows, read_metadata_rows)
+
+
+def _recommendation_identity_context(connection=None, *, read_index=None):
+    if read_index is None:
+        read_index, _ = _load_recommendation_read_context(connection)
+    fetch = (
+        lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()]
+        if connection is not None
+        else rows(sql, values)
+    )
     projection = _candidate_quality_identity_projection(connection)
     shortlist_rows = fetch(
         f"SELECT c.*,{projection} "
@@ -4119,7 +4136,7 @@ def _recommendation_identity_context(connection=None):
         "WHERE c.status IN ('saved','imported')"
     )
     shortlisted_keys = book_identity_match_index(shortlist_rows)
-    return read_identity_index, shortlisted_keys
+    return read_index, shortlisted_keys
 
 
 def _recommendation_rows(

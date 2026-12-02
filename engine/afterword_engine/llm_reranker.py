@@ -24,6 +24,7 @@ from .security import safe_error_message, validate_public_url
 from .tenancy import current_profile_id, profile_database_path
 
 LOGGER = logging.getLogger(__name__)
+PERFORMANCE_LOGGER = logging.getLogger("uvicorn.error.bookward.performance")
 
 MAX_LLM_TIMEOUT_SECONDS = 25.0
 MIN_LLM_TIMEOUT_SECONDS = 0.001
@@ -873,6 +874,7 @@ def rerank_with_llm_sync(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Call the configured OpenAI-compatible LLM endpoint synchronously and rerank top-K candidates."""
     safe_candidates = [dict(c) for c in candidates]
+    provider_started = None
     try:
         if api_key is None:
             resolved_url, key = resolve_llm_rerank_credentials(api_url, None)
@@ -943,6 +945,7 @@ def rerank_with_llm_sync(
 
         validate_public_url(url)
         current_url = url
+        provider_started = time.perf_counter()
         with httpx.Client(timeout=timeout, follow_redirects=False) as client:
             payload: Any = None
             for _hop in range(MAX_SAME_ORIGIN_REDIRECTS + 1):
@@ -992,3 +995,9 @@ def rerank_with_llm_sync(
             safe_error_message(exc),
         )
         return [dict(c) for c in safe_candidates], {"applied": False, "reason": "fallback"}
+    finally:
+        if provider_started is not None:
+            PERFORMANCE_LOGGER.info(
+                "bookward_llm_provider elapsed_ms=%.1f",
+                (time.perf_counter() - provider_started) * 1000,
+            )
