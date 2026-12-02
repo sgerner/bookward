@@ -2520,13 +2520,14 @@ describe("page actions", () => {
 
   it("hydrates full Digest Review picks beyond the initial 24 Discover page and exposes full-pool genres", async () => {
     const overview = {
-      recommendation_run_id: "run-9999",
+      recommendation_run_id: "",
       recommendations_has_more: true,
       recommendation_genres: ["Fantasy", "Xenolinguistics"],
       decision_genres: ["Historical Fiction", "Solarpunk"],
       recommendations: [
         {
           id: 1,
+          recommendation_run_id: "",
           title: "Top Ranked Pick",
           author: "Writer One",
           description: "In page one",
@@ -2535,8 +2536,8 @@ describe("page actions", () => {
           release_date: "2026-09-01",
           date_kind: "day",
           genres: ["Fantasy"],
-          score: 95,
-          explanation: ["Strong match"],
+          score: 91,
+          explanation: ["Base match"],
           status: "recommended",
           source_name: "Feed A",
         },
@@ -2560,10 +2561,17 @@ describe("page actions", () => {
       period: "2026-W39",
       ids: [1, 30],
       found: true,
+      recommendation_run_id: "run-digest-2026w39",
       items: [
-        overview.recommendations[0],
+        {
+          ...overview.recommendations[0],
+          score: 95,
+          explanation: ["Strong match"],
+          recommendation_run_id: "run-digest-2026w39",
+        },
         {
           id: 30,
+          recommendation_run_id: "run-digest-2026w39",
           title: "Rank Thirty Digest Gem",
           author: "Writer Thirty",
           description: "Ranked below page one",
@@ -2572,7 +2580,7 @@ describe("page actions", () => {
           release_date: "2026-09-15",
           date_kind: "day",
           genres: ["Xenolinguistics"],
-          score: 83,
+          score: 88,
           explanation: ["Digest standout"],
           status: "recommended",
           source_name: "Feed B",
@@ -2619,14 +2627,30 @@ describe("page actions", () => {
       expect.objectContaining({
         id: 1,
         title: "Top Ranked Pick",
-        recommendation_run_id: "run-9999",
+        score: 95,
+        recommendation_run_id: "run-digest-2026w39",
       }),
       expect.objectContaining({
         id: 30,
         title: "Rank Thirty Digest Gem",
-        recommendation_run_id: "",
+        score: 88,
+        recommendation_run_id: "run-digest-2026w39",
       }),
     ]);
+    const overviewCall = fetchMock.mock.calls.find(([input]) =>
+      String(input).includes("/api/overview"),
+    );
+    expect(String(overviewCall?.[0])).toContain(
+      "/api/overview?recommendation_limit=24&decision_limit=24&track_recommendations=false",
+    );
+    expect(
+      fetchMock.mock.calls.some(([input]) => String(input).endsWith("/api/backups")),
+    ).toBe(false);
+    expect(
+      fetchMock.mock.calls.some(([input]) =>
+        String(input).endsWith("/api/candidates/quality"),
+      ),
+    ).toBe(false);
   });
 
   it("marks unknown digest periods unrequested and returns an empty digestReview.books slice", async () => {
@@ -2675,6 +2699,12 @@ describe("page actions", () => {
       ids: [],
       books: [],
     });
+    const overviewCall = fetchMock.mock.calls.find(([input]) =>
+      String(input).includes("/api/overview"),
+    );
+    expect(String(overviewCall?.[0])).toBe(
+      "http://127.0.0.1:8000/api/overview?recommendation_limit=24&decision_limit=24",
+    );
   });
 
   it("exposes database storage and evidence quota metrics and compacts storage online", async () => {
@@ -2960,6 +2990,59 @@ describe("page actions", () => {
       ids: [7, 8],
       action: "save",
       run_id: "run-digest-1",
+    });
+  });
+
+  it("forwards per-item run_ids for mixed shortlistBulk selections without dropping valid run attribution", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          updated: 3,
+          decisions: [
+            { id: 7, decision_id: 31 },
+            { id: 30, decision_id: 32 },
+            { id: 42, decision_id: 33 },
+          ],
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.append("ids", "7");
+    body.append("run_ids", "7:run-digest-a");
+    body.append("ids", "30");
+    body.append("run_ids", "30:run-digest-b");
+    body.append("ids", "42");
+    const result = await actions.shortlistBulk!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(result).toEqual({
+      message: "3 books added to your shortlist.",
+      undo_decisions: [
+        { id: 7, decision_id: 31 },
+        { id: 30, decision_id: 32 },
+        { id: 42, decision_id: 33 },
+      ],
+      undo_label: "shortlisting 3 books",
+      delta: {
+        books: [
+          { id: 7, status: "saved" },
+          { id: 30, status: "saved" },
+          { id: 42, status: "saved" },
+        ],
+      },
+    });
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      ids: [7, 30, 42],
+      action: "save",
+      run_ids: {
+        "7": "run-digest-a",
+        "30": "run-digest-b",
+      },
     });
   });
 

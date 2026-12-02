@@ -22,6 +22,7 @@ import {
   runReadingHistoryScoreBatches,
   runReadingHistoryScoreIdBatches,
   shouldReloadForSourceToggle,
+  shouldResetReadingHistoryAfterAction,
   sortReadingHistory,
   type DecisionFilter,
   type ReadingHistoryScoreControllerState,
@@ -762,6 +763,63 @@ describe("batched reading-history score buffering and sorting", () => {
     expect(
       sortReadingHistory(items, "score_high", true).map((item) => item.id),
     ).toEqual([12, 11, 10, 13]);
+  });
+
+  it("resets cached reading history after embedding configuration and rebuild actions", () => {
+    expect(shouldResetReadingHistoryAfterAction("embeddings", false)).toBe(true);
+    expect(shouldResetReadingHistoryAfterAction("rebuild-embeddings")).toBe(true);
+    expect(shouldResetReadingHistoryAfterAction("read-42", false)).toBe(true);
+    expect(shouldResetReadingHistoryAfterAction("shortlist-read-7", false)).toBe(true);
+    expect(shouldResetReadingHistoryAfterAction("goodreads-rss", true)).toBe(true);
+    expect(shouldResetReadingHistoryAfterAction("goodreads-rss", false)).toBe(false);
+    expect(shouldResetReadingHistoryAfterAction("csv-import")).toBe(true);
+    expect(shouldResetReadingHistoryAfterAction("goodreads-csv")).toBe(true);
+    expect(shouldResetReadingHistoryAfterAction("restore-backup")).toBe(true);
+
+    expect(shouldResetReadingHistoryAfterAction("sync")).toBe(false);
+    expect(shouldResetReadingHistoryAfterAction("source")).toBe(false);
+    expect(shouldResetReadingHistoryAfterAction("save-42")).toBe(false);
+  });
+
+  it("cancels in-flight score batches via readingHistoryGeneration when embedding actions submit", async () => {
+    let readingHistoryGeneration = 1;
+    let readingHistoryScoreOffset = 0;
+    let bufferedReadingHistoryScores = new Map<number, ReadingHistoryScorePatch>();
+    const requestedRanges: Array<[number, number]> = [];
+
+    const activeGeneration = readingHistoryGeneration;
+    const outcome = await runReadingHistoryScoreBatches({
+      total: 400,
+      startOffset: readingHistoryScoreOffset,
+      initialBuffer: bufferedReadingHistoryScores,
+      isCurrent: () => activeGeneration === readingHistoryGeneration,
+      fetchBatch: async (offset, limit) => {
+        requestedRanges.push([offset, limit]);
+        // Simulate embedding form submit bumping readingHistoryGeneration while batch 0 is in flight.
+        readingHistoryGeneration += 1;
+        return {
+          ok: true,
+          status: 200,
+          scores: [
+            {
+              id: 1,
+              algorithm_score: 91.5,
+              algorithm_explanation: ["Stale model score"],
+              metadata_confidence: 1,
+            },
+          ],
+        };
+      },
+      onBatch: ({ nextOffset, buffered }) => {
+        readingHistoryScoreOffset = nextOffset;
+        bufferedReadingHistoryScores = buffered;
+      },
+    });
+
+    expect(outcome).toEqual({ status: "stale" });
+    expect(requestedRanges).toEqual([[0, 200]]);
+    expect(readingHistoryScoreOffset).toBe(0);
+    expect(bufferedReadingHistoryScores.size).toBe(0);
   });
 });
 
@@ -1908,5 +1966,93 @@ describe("on-demand reading-history score controller and ID batching", () => {
     expect(scoreState.scoredCount).toBe(450);
     expect(requestedBatches.map((b) => b.length)).toEqual([200, 200, 200, 50]);
     expect(items.every((item) => item.algorithm_score !== null)).toBe(true);
+  });
+
+  it("cancels in-flight ID score batches when embedding actions submit, resumes on rollback, and resets on success", async () => {
+    let items = makeReadItems(260);
+    const sort: ReadingHistorySort = "score_high";
+    const requestedBatches: number[][] = [];
+    let holdSecondBatch = true;
+    let resolveSecondBatch:
+      | ((res: {
+          ok: boolean;
+          status: number;
+          scores: ReadingHistoryScorePatch[];
+        }) => void)
+      | null = null;
+    let scoreState: ReadingHistoryScoreControllerState = {
+      state: "idle",
+      error: "",
+      scoredCount: 0,
+      bufferedCount: 0,
+      attemptedIds: new Set(),
+    };
+
+    const controller = createReadingHistoryScoreController<MockReadItem>({
+      getItems: () => items,
+      setItems: (next) => {
+        items = next;
+      },
+      getContext: () => ({
+        isOpen: true,
+        ready: true,
+        sort,
+        visibleItems: items.slice(0, 30),
+        matchingItems: items,
+      }),
+      fetchBatch: async (ids) => {
+        requestedBatches.push([...ids]);
+        if (requestedBatches.length === 2 && holdSecondBatch) {
+          holdSecondBatch = false;
+          return await new Promise((resolve) => {
+            resolveSecondBatch = resolve;
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          scores: ids.map((id) => makeScorePatch(id)),
+        };
+      },
+      onStateChange: (next) => {
+        scoreState = next;
+      },
+    });
+
+    const loadTask = controller.onHistoryLoaded(items);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(resolveSecondBatch).not.toBeNull();
+    expect(scoreState.state).toBe("loading");
+    expect(scoreState.scoredCount).toBe(200);
+
+    // Submitting embeddings / rebuild-embeddings cancels the in-flight batch immediately.
+    expect(controller.cancelInFlight()).toBe(true);
+    expect(scoreState.state).toBe("idle");
+    resolveSecondBatch!({
+      ok: true,
+      status: 200,
+      scores: items.slice(200).map((item) => ({
+        id: item.id,
+        algorithm_score: 2.2,
+        algorithm_explanation: ["Stale model batch"],
+        metadata_confidence: 1,
+      })),
+    });
+    await loadTask;
+    expect(items.some((item) => item.algorithm_score === 2.2)).toBe(false);
+    expect(scoreState.scoredCount).toBe(200);
+
+    // Rollback resumes only the remaining 60 unscored IDs without re-fetching the first 200.
+    await controller.sync();
+    expect(requestedBatches.map((b) => b.length)).toEqual([200, 60, 60]);
+    expect(scoreState.state).toBe("ready");
+    expect(items.every((item) => item.algorithm_score !== null)).toBe(true);
+
+    // No-op when nothing is in flight, and reset() clears controller state on action success.
+    expect(controller.cancelInFlight()).toBe(false);
+    controller.reset();
+    expect(scoreState.state).toBe("idle");
+    expect(scoreState.scoredCount).toBe(0);
   });
 });

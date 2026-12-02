@@ -222,6 +222,22 @@ export async function runReadingHistoryScoreIdBatches(params: {
   };
 }
 
+export function shouldResetReadingHistoryAfterAction(
+  key: string,
+  reloadedWorkspace = true,
+): boolean {
+  return (
+    key.startsWith("read-") ||
+    key.startsWith("shortlist-read-") ||
+    (key === "goodreads-rss" && reloadedWorkspace) ||
+    key === "csv-import" ||
+    key === "goodreads-csv" ||
+    key === "restore-backup" ||
+    key === "embeddings" ||
+    key === "rebuild-embeddings"
+  );
+}
+
 export async function runReadingHistoryScoreBatches(params: {
   total: number;
   startOffset: number;
@@ -242,6 +258,9 @@ export async function runReadingHistoryScoreBatches(params: {
   let buffered = new Map(params.initialBuffer);
 
   while (currentOffset < params.total) {
+    if (params.isCurrent && !params.isCurrent()) {
+      return { status: "stale" };
+    }
     let response: ReadingHistoryScoreBatchResponse;
     try {
       response = await params.fetchBatch(currentOffset, activeBatchSize);
@@ -289,6 +308,9 @@ export async function runReadingHistoryScoreBatches(params: {
     }
     buffered = nextBuffer;
     currentOffset += activeBatchSize;
+    if (params.isCurrent && !params.isCurrent()) {
+      return { status: "stale" };
+    }
     params.onBatch?.({ nextOffset: currentOffset, buffered });
   }
 
@@ -1047,6 +1069,18 @@ export function createReadingHistoryScoreController<
     nextGeneration();
   }
 
+  function cancelInFlight(): boolean {
+    if (!activeTask && state !== "loading") {
+      return false;
+    }
+    generation += 1;
+    activeTask = null;
+    state = "idle";
+    error = "";
+    emit();
+    return true;
+  }
+
   function getGeneration(): number {
     return generation;
   }
@@ -1271,6 +1305,7 @@ export function createReadingHistoryScoreController<
     getState,
     nextGeneration,
     reset,
+    cancelInFlight,
     onHistoryLoaded,
     sync,
     invalidate,

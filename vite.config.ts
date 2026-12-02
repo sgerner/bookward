@@ -88,6 +88,7 @@ const CHROMIUM_SPEC_FILES = [
 	'src/lib/motion.spec.ts',
 	'src/lib/form-accessibility.spec.ts',
 	'src/lib/text-resize-spacing.spec.ts',
+	'src/routes/page-ssr.spec.ts',
 ];
 
 export default defineConfig({

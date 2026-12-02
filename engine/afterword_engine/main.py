@@ -11,7 +11,7 @@ import sqlite3
 import time
 import uuid
 import weakref
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
@@ -129,6 +129,7 @@ from .digest import (
     validate_digest_config,
 )
 from .decision_evidence import retract_recommendation_outcome_evidence
+from .evaluation import SHORTLIST_INTENT_KINDS
 from .learning import (
     EVENT_TYPES,
     HISTORICAL_READ_SOURCES,
@@ -183,11 +184,16 @@ from .llm_reranker import (
 rerank_with_llm_sync = _default_rerank_with_llm_sync
 from .identity import (
     ReadIdentityIndex,
+    _is_unknown_author_row,
+    _split_title_match_keys,
     book_identity,
     book_identity_match_index,
     book_openlibrary_work_id,
+    book_row_author_identity_keys,
+    book_row_exact_and_prefix_match_keys,
     book_row_identity_match_keys,
     derive_series_label,
+    read_metadata_identity_hash,
 )
 from .isbn import isbn_parts
 from .subjects import normalize_subjects
@@ -2632,6 +2638,28 @@ class BulkFeedbackIn(BaseModel):
     ids: list[int] = Field(min_length=1, max_length=100)
     action: Literal["save", "reject", "restore"]
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
+    run_ids: dict[int, str] | None = None
+
+    @field_validator("run_ids")
+    @classmethod
+    def valid_run_ids(cls, value: dict[int, str] | None) -> dict[int, str] | None:
+        if value is None:
+            return None
+        if len(value) > 100:
+            raise ValueError("Bulk feedback run_ids must have at most 100 entries")
+        normalized: dict[int, str] = {}
+        for raw_id, raw_run_id in value.items():
+            if isinstance(raw_id, bool) or int(raw_id) <= 0:
+                raise ValueError("Candidate IDs in run_ids must be positive integers")
+            if raw_run_id is None:
+                continue
+            cleaned = str(raw_run_id).strip()
+            if not cleaned:
+                continue
+            if len(cleaned) < 8 or len(cleaned) > 128:
+                raise ValueError("Recommendation run ID must be between 8 and 128 characters")
+            normalized[int(raw_id)] = cleaned
+        return normalized
 
 
 class BulkUndoItemIn(BaseModel):
@@ -2934,6 +2962,9 @@ def _prepare_tracked_recommendations(
     include_imported: bool = False,
     private: dict | None = None,
     pool_summary: dict[str, Any] | None = None,
+    candidate_ids: Sequence[int] | None = None,
+    surface: str | None = None,
+    track: bool = True,
 ) -> dict[str, Any]:
     ranking_at = datetime.now(UTC)
     is_filtered = bool((search and search.strip()) or (genre and genre.strip()))
@@ -2985,6 +3016,7 @@ def _prepare_tracked_recommendations(
                 offset=0,
                 identity_context=identity_context,
                 include_imported=include_imported,
+                candidate_ids=candidate_ids,
                 format_urls=False,
             )
             if not is_filtered:
@@ -3035,7 +3067,7 @@ def _prepare_tracked_recommendations(
                 personalized_pool = _project_stage_pool(ranked)
             learning_metadata.update(diagnostics)
             has_recommended = any(item.get("status") == "recommended" for item in ranked)
-            if not is_filtered and has_recommended:
+            if track and not is_filtered and has_recommended:
                 try:
                     llm_cfg = {
                         **effective_llm_rerank_settings(connection, private),
@@ -3074,6 +3106,7 @@ def _prepare_tracked_recommendations(
                     statuses=("recommended",),
                     limit=None,
                     identity_context=identity_context,
+                    candidate_ids=candidate_ids,
                 )
                 pool_summary["recommended_total"] = len(fallback_recommended)
                 pool_summary["recommendation_genres"] = _distinct_genres(fallback_recommended)
@@ -3087,6 +3120,7 @@ def _prepare_tracked_recommendations(
                 recommended_limit=recommended_limit,
                 identity_context=identity_context,
                 include_imported=include_imported,
+                candidate_ids=candidate_ids,
             )
             learning_metadata = {
                 "mode": "base_ranker_fallback",
@@ -3113,6 +3147,7 @@ def _prepare_tracked_recommendations(
             recommended_limit=recommended_limit,
             identity_context=identity_context,
             include_imported=include_imported,
+            candidate_ids=candidate_ids,
         )
 
     return {
@@ -3126,6 +3161,8 @@ def _prepare_tracked_recommendations(
         "recommended_limit": recommended_limit,
         "identity_context": identity_context,
         "include_imported": include_imported,
+        "candidate_ids": candidate_ids,
+        "surface": surface,
         "ranking_at": ranking_at,
         "can_personalize": can_personalize,
         "fallback_triggered": fallback_triggered,
@@ -3156,6 +3193,7 @@ def _complete_tracked_recommendations(
     prepared: dict[str, Any],
     *,
     connection=None,
+    track: bool = True,
 ):
     status = prepared["status"]
     limit = prepared["limit"]
@@ -3165,6 +3203,8 @@ def _complete_tracked_recommendations(
     is_filtered = prepared["is_filtered"]
     pool_summary = prepared["pool_summary"]
     recommended_limit = prepared["recommended_limit"]
+    candidate_ids = prepared.get("candidate_ids")
+    surface = prepared.get("surface")
     ranking_at = prepared["ranking_at"]
     can_personalize = prepared["can_personalize"]
     base_pool = prepared["base_pool"]
@@ -3272,6 +3312,7 @@ def _complete_tracked_recommendations(
                     statuses=("recommended",),
                     limit=None,
                     identity_context=prepared["identity_context"],
+                    candidate_ids=candidate_ids,
                 )
                 pool_summary["recommended_total"] = len(fallback_recommended)
                 pool_summary["recommendation_genres"] = _distinct_genres(fallback_recommended)
@@ -3285,6 +3326,7 @@ def _complete_tracked_recommendations(
                 recommended_limit=recommended_limit,
                 identity_context=prepared["identity_context"],
                 include_imported=prepared["include_imported"],
+                candidate_ids=candidate_ids,
             )
             learning_metadata = {
                 "mode": "base_ranker_fallback",
@@ -3301,8 +3343,8 @@ def _complete_tracked_recommendations(
                 "base_ranker_fallback"
             )
 
-    if not can_personalize:
-        # Non-ranking requests (shortlist, history, decisions) never create a
+    if not can_personalize or not track:
+        # Non-ranking or explicitly untracked requests never create a
         # recommendation run or explore the tail.
         return recommendations, ""
     # Keep exploration outside the scorer and behind an environment flag.  A
@@ -3340,6 +3382,7 @@ def _complete_tracked_recommendations(
                 "exploration_enabled": settings.exploration_enabled,
                 "exploration_epsilon": settings.exploration_epsilon,
                 "exploration_stable_top_k": settings.exploration_stable_top_k,
+                **({"surface": surface} if surface else {}),
             },
             visible_day_counts=visible_day_counts,
             impression_fatigue_settings=fatigue_settings,
@@ -3363,6 +3406,7 @@ def _complete_tracked_recommendations(
         decision_evidence=decision_evidence,
         status=status,
         limit=limit,
+        surface=surface,
         ranking_metadata=learning_metadata,
         discovery_slate_metadata=discovery_metadata,
     )
@@ -3412,6 +3456,9 @@ def tracked_recommendations(
     include_imported: bool = False,
     private: dict | None = None,
     pool_summary: dict[str, Any] | None = None,
+    candidate_ids: Sequence[int] | None = None,
+    surface: str | None = None,
+    track: bool = True,
 ):
     if connection is not None:
         prepared = _prepare_tracked_recommendations(
@@ -3426,8 +3473,13 @@ def tracked_recommendations(
             include_imported=include_imported,
             private=private,
             pool_summary=pool_summary,
+            candidate_ids=candidate_ids,
+            surface=surface,
+            track=track,
         )
-        return _complete_tracked_recommendations(prepared, connection=connection)
+        return _complete_tracked_recommendations(
+            prepared, connection=connection, track=track
+        )
 
     with connect() as read_con:
         prepared = _prepare_tracked_recommendations(
@@ -3442,11 +3494,18 @@ def tracked_recommendations(
             include_imported=include_imported,
             private=private,
             pool_summary=pool_summary,
+            candidate_ids=candidate_ids,
+            surface=surface,
+            track=track,
         )
         if not prepared["llm_active"]:
-            return _complete_tracked_recommendations(prepared, connection=read_con)
+            return _complete_tracked_recommendations(
+                prepared, connection=read_con, track=track
+            )
     # Release _LockedConnection before executing outbound LLM network I/O.
-    return _complete_tracked_recommendations(prepared, connection=None)
+    return _complete_tracked_recommendations(
+        prepared, connection=None, track=track
+    )
 
 
 def overview_payload(
@@ -3454,6 +3513,7 @@ def overview_payload(
     include_api_tokens: bool = True,
     recommendation_limit: int | None = None,
     decision_limit: int = 24,
+    track_recommendations: bool = True,
 ):
     deferred_prepared = None
     recommendations = None
@@ -3536,12 +3596,13 @@ def overview_payload(
             include_imported=True,
             private=private,
             pool_summary=pool_summary,
+            track=track_recommendations,
         )
         if prepared["llm_active"]:
             deferred_prepared = prepared
         else:
             recommendations, run_id = _complete_tracked_recommendations(
-                prepared, connection=connection
+                prepared, connection=connection, track=track_recommendations
             )
         all_decision_rows = _recommendation_rows(
             connection,
@@ -3575,8 +3636,10 @@ def overview_payload(
 
     if deferred_prepared is not None:
         recommendations, run_id = _complete_tracked_recommendations(
-            deferred_prepared, connection=None
+            deferred_prepared, connection=None, track=track_recommendations
         )
+    for item in recommendations:
+        item["recommendation_run_id"] = run_id
     served_recommended = sum(
         1 for item in recommendations if item.get("status") == "recommended"
     )
@@ -3610,10 +3673,170 @@ async def health():
 def overview(
     recommendation_limit: int | None = Query(default=None, ge=1, le=100),
     decision_limit: int = Query(default=24, ge=1, le=24),
+    track_recommendations: bool = Query(default=True),
 ):
     return overview_payload(
         recommendation_limit=recommendation_limit,
         decision_limit=decision_limit,
+        track_recommendations=track_recommendations,
+    )
+
+
+_OVERLAP_REJECTION_FLAGS = frozenset(
+    {"read_overlap", "shortlisted_overlap", "duplicate_identity"}
+)
+
+
+def _load_read_metadata_work_id_rows(
+    connection: sqlite3.Connection,
+) -> list[dict[str, Any]]:
+    try:
+        return [
+            dict(item)
+            for item in connection.execute(
+                "SELECT read_id,verified_work_id,identity_provider,"
+                "identity_provider_id,identity_hash "
+                "FROM read_metadata WHERE verified_work_id!=''"
+            ).fetchall()
+        ]
+    except sqlite3.OperationalError as exc:
+        if "no such table: read_metadata" not in str(exc).casefold():
+            raise
+        return []
+
+
+def _match_candidates_by_read_id(
+    projected_reads: Sequence[dict[str, Any]],
+    candidates: Sequence[dict[str, Any]],
+) -> dict[int, list[dict[str, Any]]]:
+    if not projected_reads or not candidates:
+        return {}
+    slice_index = ReadIdentityIndex.from_reads(projected_reads)
+    indexed_candidates = [
+        (order_idx, candidate)
+        for order_idx, candidate in enumerate(candidates)
+        if slice_index.matches(candidate)
+    ]
+    if not indexed_candidates:
+        return {}
+
+    by_exact_match_key: dict[tuple[str, ...], list[tuple[int, dict[str, Any]]]] = (
+        defaultdict(list)
+    )
+    by_any_match_key: dict[tuple[str, ...], list[tuple[int, dict[str, Any]]]] = (
+        defaultdict(list)
+    )
+    unknown_cand_by_exact_title: dict[str, list[tuple[int, dict[str, Any]]]] = (
+        defaultdict(list)
+    )
+    unknown_cand_by_any_title: dict[str, list[tuple[int, dict[str, Any]]]] = (
+        defaultdict(list)
+    )
+    known_cand_by_exact_title: dict[str, list[tuple[int, dict[str, Any]]]] = (
+        defaultdict(list)
+    )
+    known_cand_by_any_title: dict[str, list[tuple[int, dict[str, Any]]]] = (
+        defaultdict(list)
+    )
+
+    for order_idx, candidate in indexed_candidates:
+        entry = (order_idx, candidate)
+        cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(candidate)
+        for key in cand_exact:
+            by_exact_match_key[key].append(entry)
+            by_any_match_key[key].append(entry)
+        for key in cand_prefix:
+            by_any_match_key[key].append(entry)
+
+        cand_exact_titles, cand_prefix_titles = _split_title_match_keys(
+            candidate.get("title")
+        )
+        if _is_unknown_author_row(candidate):
+            for title_key in cand_exact_titles:
+                unknown_cand_by_exact_title[title_key].append(entry)
+                unknown_cand_by_any_title[title_key].append(entry)
+            for title_key in cand_prefix_titles:
+                unknown_cand_by_any_title[title_key].append(entry)
+        elif book_row_author_identity_keys(candidate):
+            for title_key in cand_exact_titles:
+                known_cand_by_exact_title[title_key].append(entry)
+                known_cand_by_any_title[title_key].append(entry)
+            for title_key in cand_prefix_titles:
+                known_cand_by_any_title[title_key].append(entry)
+
+    matches_by_read_id: dict[int, list[dict[str, Any]]] = {}
+    for read in projected_reads:
+        matched_by_order: dict[int, dict[str, Any]] = {}
+        read_exact, read_prefix = book_row_exact_and_prefix_match_keys(read)
+        for key in read_exact:
+            for order_idx, candidate in by_any_match_key.get(key, ()):
+                matched_by_order[order_idx] = candidate
+        for key in read_prefix:
+            for order_idx, candidate in by_exact_match_key.get(key, ()):
+                matched_by_order[order_idx] = candidate
+
+        read_exact_titles, read_prefix_titles = _split_title_match_keys(
+            read.get("title")
+        )
+        for title_key in read_exact_titles:
+            for order_idx, candidate in unknown_cand_by_any_title.get(title_key, ()):
+                matched_by_order[order_idx] = candidate
+        for title_key in read_prefix_titles:
+            for order_idx, candidate in unknown_cand_by_exact_title.get(title_key, ()):
+                matched_by_order[order_idx] = candidate
+
+        if _is_unknown_author_row(read):
+            for title_key in read_exact_titles:
+                for order_idx, candidate in known_cand_by_any_title.get(title_key, ()):
+                    matched_by_order[order_idx] = candidate
+            for title_key in read_prefix_titles:
+                for order_idx, candidate in known_cand_by_exact_title.get(
+                    title_key, ()
+                ):
+                    matched_by_order[order_idx] = candidate
+
+        if matched_by_order:
+            matches_by_read_id[int(read["id"])] = [
+                matched_by_order[idx] for idx in sorted(matched_by_order)
+            ]
+    return matches_by_read_id
+
+
+def _non_quarantine_quality_identity_projection(connection) -> str:
+    available = {
+        str(col[1])
+        for col in connection.execute("PRAGMA table_info(candidate_quality)").fetchall()
+    }
+    ol_expr = (
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN COALESCE(q.openlibrary_work_id,'') ELSE '' END"
+        if "openlibrary_work_id" in available
+        else "''"
+    )
+    provider_id_expr = (
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN COALESCE(q.provider_id,'') ELSE '' END"
+        if "provider_id" in available
+        else "''"
+    )
+    verified_expr = (
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN COALESCE(q.isbn_verified,0) ELSE 0 END"
+        if "isbn_verified" in available
+        else "0"
+    )
+    version_expr = (
+        "COALESCE(q.audit_version,'')"
+        if "audit_version" in available
+        else "''"
+    )
+    return (
+        f"{ol_expr} AS quality_openlibrary_work_id,"
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,"
+        f"{provider_id_expr} AS quality_provider_id,"
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,"
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10,"
+        f"{verified_expr} AS quality_isbn_verified,"
+        "COALESCE(q.quality_status,'') AS quality_status,"
+        f"{version_expr} AS quality_audit_version"
     )
 
 
@@ -3621,33 +3844,88 @@ def overview(
 def reading_history():
     """Return the read list without waiting for current-profile scoring."""
     with connect() as connection:
-        items = [dict(item) for item in connection.execute(
-            "SELECT id,title,author,rating,read_at,source,created_at FROM reads "
-            f"ORDER BY {READS_RECENT_ORDER_SQL}"
-        ).fetchall()]
-        existing_scores = []
-        candidate_keys = list(dict.fromkeys(
-            normalize_key(item["title"], item["author"]) for item in items
-        ))
-        for start in range(0, len(candidate_keys), 500):
-            key_batch = candidate_keys[start:start + 500]
-            placeholders = ",".join("?" for _ in key_batch)
-            existing_scores.extend(connection.execute(
-                "SELECT title,author,score FROM candidates "
-                f"WHERE status!='new' AND normalized_key IN ({placeholders}) "
-                "ORDER BY updated_at DESC,id DESC",
-                key_batch,
-            ).fetchall())
-    scores = {}
-    for candidate in existing_scores:
-        key = (str(candidate["title"]).strip().casefold(), str(candidate["author"]).strip().casefold())
-        scores.setdefault(key, candidate["score"])
-    for item in items:
-        key = (str(item["title"]).strip().casefold(), str(item["author"]).strip().casefold())
-        item["rank_score"] = scores.get(key)
-        item["algorithm_score"] = None
-        item["algorithm_explanation"] = []
-        item["metadata_confidence"] = None
+        raw_reads = [
+            dict(item)
+            for item in connection.execute(
+                "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
+                "openlibrary_work_id,additional_authors FROM reads "
+                f"ORDER BY {READS_RECENT_ORDER_SQL}"
+            ).fetchall()
+        ]
+        projected_reads = read_identity_rows_with_current_verified_work_ids(
+            raw_reads, _load_read_metadata_work_id_rows(connection)
+        )
+        quality_projection = _non_quarantine_quality_identity_projection(connection)
+        served_candidates = (
+            [
+                dict(item)
+                for item in connection.execute(
+                    "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,"
+                    f"{quality_projection} "
+                    "FROM candidates c "
+                    "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+                    "WHERE EXISTS ("
+                    "SELECT 1 FROM recommendation_impressions i WHERE i.candidate_id=c.id"
+                    ") "
+                    "ORDER BY c.updated_at DESC,c.id DESC"
+                ).fetchall()
+            ]
+            if projected_reads
+            else []
+        )
+        matches_by_read_id = _match_candidates_by_read_id(
+            projected_reads, served_candidates
+        )
+        matched_candidate_ids = sorted(
+            {
+                int(candidate["id"])
+                for matched in matches_by_read_id.values()
+                for candidate in matched
+            }
+        )
+        latest_impression_by_candidate: dict[int, dict[str, Any]] = {}
+        for candidate_id in matched_candidate_ids:
+            latest = connection.execute(
+                "SELECT id,score,COALESCE(visible_at,presented_at) AS served_at "
+                "FROM recommendation_impressions "
+                "WHERE candidate_id=? "
+                "ORDER BY COALESCE(visible_at,presented_at) DESC,id DESC LIMIT 1",
+                (candidate_id,),
+            ).fetchone()
+            if latest is not None:
+                latest_impression_by_candidate[candidate_id] = dict(latest)
+
+    items = []
+    for raw in raw_reads:
+        read_id = int(raw["id"])
+        best_score = None
+        best_exposure_key: tuple[str, int] | None = None
+        for candidate in matches_by_read_id.get(read_id, ()):
+            impression = latest_impression_by_candidate.get(int(candidate["id"]))
+            if impression is None or impression.get("score") is None:
+                continue
+            exposure_key = (
+                str(impression.get("served_at") or ""),
+                int(impression["id"]),
+            )
+            if best_exposure_key is None or exposure_key > best_exposure_key:
+                best_exposure_key = exposure_key
+                best_score = float(impression["score"])
+        items.append(
+            {
+                "id": raw["id"],
+                "title": raw["title"],
+                "author": raw["author"],
+                "rating": raw["rating"],
+                "read_at": raw["read_at"],
+                "source": raw["source"],
+                "created_at": raw["created_at"],
+                "rank_score": best_score,
+                "algorithm_score": None,
+                "algorithm_explanation": [],
+                "metadata_confidence": None,
+            }
+        )
     return items
 
 
@@ -3829,6 +4107,85 @@ def _load_reading_history_rater_inputs(
     return config, rated_reads, read_embedding_rows
 
 
+def _verified_candidate_confidence(candidate: dict[str, Any]) -> float | None:
+    status = str(candidate.get("quality_status") or "").strip().casefold()
+    try:
+        quality_score = float(candidate.get("quality_score") or 0.0)
+    except (TypeError, ValueError):
+        quality_score = 0.0
+    if status == "accepted":
+        return quality_score if quality_score > 0.0 else 0.85
+    if status != "rejected":
+        return None
+    try:
+        parsed_flags = json.loads(candidate.get("quality_flags_json") or "[]")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        parsed_flags = []
+    flags = (
+        {str(flag) for flag in parsed_flags if isinstance(flag, str)}
+        if isinstance(parsed_flags, list)
+        else set()
+    )
+    if not (flags & _OVERLAP_REJECTION_FLAGS):
+        return None
+    has_verified_identity = bool(
+        str(candidate.get("quality_openlibrary_work_id") or "").strip()
+        or str(candidate.get("quality_work_id") or "").strip()
+        or str(candidate.get("quality_provider") or "").strip()
+        or str(candidate.get("quality_audit_version") or "").strip()
+        == "builtin-curated-v1"
+    )
+    if has_verified_identity:
+        return quality_score if quality_score > 0.0 else 0.85
+    if quality_score >= 0.82:
+        audited_at = str(candidate.get("quality_audited_at") or "").strip()
+        try:
+            title_match = float(candidate.get("quality_title_match") or 0.0)
+            author_match = float(candidate.get("quality_author_match") or 0.0)
+        except (TypeError, ValueError):
+            title_match = 0.0
+            author_match = 0.0
+        if audited_at and (title_match < 0.82 or author_match < 0.65):
+            return None
+        return quality_score
+    return None
+
+
+def _verified_read_metadata_for_scoring(
+    read: dict[str, Any],
+) -> dict[str, Any] | None:
+    if read.get("rm_read_id") is None:
+        return None
+    if str(read.get("rm_identity_hash") or "") != read_metadata_identity_hash(read):
+        return None
+    raw_verified_work_id = str(read.get("rm_verified_work_id") or "").strip()
+    provider = str(read.get("rm_identity_provider") or "").strip()
+    provider_id = str(read.get("rm_identity_provider_id") or "").strip()
+    if not raw_verified_work_id and not (provider and provider_id):
+        return None
+    canonical_meta_work_id = book_openlibrary_work_id(
+        {"openlibrary_work_id": raw_verified_work_id}
+    )
+    current_work_id = book_openlibrary_work_id(read)
+    if (
+        current_work_id
+        and canonical_meta_work_id
+        and current_work_id != canonical_meta_work_id
+    ):
+        return None
+    if provider.casefold() == "openlibrary" and raw_verified_work_id:
+        canonical_provider_work_id = book_openlibrary_work_id(
+            {"openlibrary_work_id": provider_id}
+        )
+        if provider_id and canonical_meta_work_id != canonical_provider_work_id:
+            return None
+    return {
+        "description": str(read.get("rm_description") or ""),
+        "genres": read.get("rm_genres") or "[]",
+        "catalog_confidence": 1.0,
+    }
+
+
 _SQLITE_MAX_INTEGER = (1 << 63) - 1
 _POSITIVE_SCORE_ID_RE = re.compile(r"[1-9]\d*")
 
@@ -3873,50 +4230,102 @@ def _load_reading_history_score_inputs(
     list[dict[str, Any]],
     list[dict[str, Any]],
 ]:
+    reads_recent_order_prefixed = READS_RECENT_ORDER_SQL.replace(
+        "read_at", "r.read_at"
+    ).replace("created_at", "r.created_at").replace("id DESC", "r.id DESC")
+    read_with_meta_select = (
+        "SELECT r.id,r.title,r.author,r.rating,r.read_at,r.isbn,"
+        "r.source,r.created_at,r.openlibrary_work_id,r.additional_authors,"
+        "m.read_id AS rm_read_id,m.verified_work_id AS rm_verified_work_id,"
+        "m.identity_provider AS rm_identity_provider,"
+        "m.identity_provider_id AS rm_identity_provider_id,"
+        "m.identity_hash AS rm_identity_hash,"
+        "m.description AS rm_description,m.genres AS rm_genres "
+        "FROM reads r "
+        "LEFT JOIN read_metadata m ON m.read_id=r.id "
+    )
+    read_only_select = (
+        "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
+        "openlibrary_work_id,additional_authors FROM reads "
+    )
     with connect() as connection:
         if requested_ids is not None:
             unique_ids = list(dict.fromkeys(requested_ids))
             if not unique_ids:
                 return [], [], {}, [], []
             id_placeholders = ",".join("?" for _ in unique_ids)
-            rows_by_id = {
-                int(item["id"]): dict(item)
-                for item in connection.execute(
-                    "SELECT id,title,author,rating,read_at,source,created_at FROM reads "
-                    f"WHERE id IN ({id_placeholders})",
-                    unique_ids,
-                ).fetchall()
-            }
+            try:
+                rows_by_id = {
+                    int(item["id"]): dict(item)
+                    for item in connection.execute(
+                        f"{read_with_meta_select}WHERE r.id IN ({id_placeholders})",
+                        unique_ids,
+                    ).fetchall()
+                }
+            except sqlite3.OperationalError as exc:
+                if "no such table: read_metadata" not in str(exc).casefold():
+                    raise
+                rows_by_id = {
+                    int(item["id"]): dict(item)
+                    for item in connection.execute(
+                        f"{read_only_select}WHERE id IN ({id_placeholders})",
+                        unique_ids,
+                    ).fetchall()
+                }
             items = [
                 rows_by_id[read_id]
                 for read_id in unique_ids
                 if read_id in rows_by_id
             ]
         else:
-            items = [dict(item) for item in connection.execute(
-                "SELECT id,title,author,rating,read_at,source,created_at FROM reads "
-                f"ORDER BY {READS_RECENT_ORDER_SQL} LIMIT ? OFFSET ?",
-                (limit, offset),
-            ).fetchall()]
+            try:
+                items = [
+                    dict(item)
+                    for item in connection.execute(
+                        f"{read_with_meta_select}"
+                        f"ORDER BY {reads_recent_order_prefixed} LIMIT ? OFFSET ?",
+                        (limit, offset),
+                    ).fetchall()
+                ]
+            except sqlite3.OperationalError as exc:
+                if "no such table: read_metadata" not in str(exc).casefold():
+                    raise
+                items = [
+                    dict(item)
+                    for item in connection.execute(
+                        f"{read_only_select}"
+                        f"ORDER BY {READS_RECENT_ORDER_SQL} LIMIT ? OFFSET ?",
+                        (limit, offset),
+                    ).fetchall()
+                ]
         if not items:
             return [], [], {}, [], []
-        candidate_keys = list(dict.fromkeys(
-            normalize_key(item["title"], item["author"]) for item in items
-        ))
-        placeholders = ",".join("?" for _ in candidate_keys)
-        existing_candidates = (
-            [dict(item) for item in connection.execute(
-                "SELECT c.title,c.author,c.description,c.genres,c.status,"
-                "q.quality_score,q.quality_status,s.weight source_weight,s.name source_name "
+        quality_projection = _non_quarantine_quality_identity_projection(connection)
+        existing_candidates = [
+            dict(item)
+            for item in connection.execute(
+                "SELECT c.id,c.title,c.author,c.description,c.genres,c.status,"
+                "c.source_url,c.isbn13,c.isbn10,"
+                "q.quality_score,q.flags_json AS quality_flags_json,"
+                "q.audited_at AS quality_audited_at,"
+                "q.title_match AS quality_title_match,"
+                "q.author_match AS quality_author_match,"
+                f"{quality_projection},"
+                "s.weight source_weight,s.name source_name "
                 "FROM candidates c "
-                "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+                "JOIN candidate_quality q ON q.candidate_id=c.id "
                 "LEFT JOIN sources s ON s.id=c.source_id "
-                f"WHERE c.status!='new' AND c.normalized_key IN ({placeholders}) "
-                "ORDER BY c.updated_at DESC,c.id DESC",
-                candidate_keys,
-            ).fetchall()]
-            if candidate_keys else []
-        )
+                "WHERE q.quality_status='accepted' OR ("
+                "q.quality_status='rejected' AND ("
+                "q.flags_json LIKE '%\"read_overlap\"%' OR "
+                "q.flags_json LIKE '%\"shortlisted_overlap\"%' OR "
+                "q.flags_json LIKE '%\"duplicate_identity\"%'"
+                ")) "
+                "ORDER BY CASE WHEN q.quality_status='accepted' THEN 0 ELSE 1 END,"
+                "CASE WHEN c.status!='new' THEN 0 ELSE 1 END,"
+                "c.updated_at DESC,c.id DESC"
+            ).fetchall()
+        ]
         config, rated_reads, read_embedding_rows = _load_reading_history_rater_inputs(
             connection
         )
@@ -3947,29 +4356,64 @@ async def reading_history_scores(
     )
     if not items:
         return []
-    candidates_by_identity = {}
+
+    slice_metadata_rows = [
+        {
+            "read_id": item["id"],
+            "verified_work_id": item.get("rm_verified_work_id") or "",
+            "identity_provider": item.get("rm_identity_provider") or "",
+            "identity_provider_id": item.get("rm_identity_provider_id") or "",
+            "identity_hash": item.get("rm_identity_hash") or "",
+        }
+        for item in items
+        if item.get("rm_read_id") is not None
+        and str(item.get("rm_verified_work_id") or "").strip()
+    ]
+    projected_items = read_identity_rows_with_current_verified_work_ids(
+        items, slice_metadata_rows
+    )
+    verified_candidates: list[dict[str, Any]] = []
     for candidate in existing_candidates:
-        key = (str(candidate["title"]).strip().casefold(), str(candidate["author"]).strip().casefold())
-        candidates_by_identity.setdefault(key, candidate)
+        confidence = _verified_candidate_confidence(candidate)
+        if confidence is None:
+            continue
+        enriched = dict(candidate)
+        enriched["_verified_confidence"] = confidence
+        verified_candidates.append(enriched)
+
+    matches_by_read_id = _match_candidates_by_read_id(
+        projected_items, verified_candidates
+    )
     virtual_candidates = []
     for item in items:
-        key = (str(item["title"]).strip().casefold(), str(item["author"]).strip().casefold())
-        matched = candidates_by_identity.get(key)
+        matched_list = matches_by_read_id.get(int(item["id"]), ())
+        matched = matched_list[0] if matched_list else None
+        verified_meta = _verified_read_metadata_for_scoring(item)
+
+        cand_description = str(matched.get("description") or "") if matched else ""
+        meta_description = verified_meta["description"] if verified_meta else ""
+        description = cand_description if cand_description.strip() else meta_description
+
+        cand_genres = matched.get("genres", "[]") if matched else "[]"
+        meta_genres = verified_meta["genres"] if verified_meta else "[]"
+        genres = cand_genres if normalize_subjects(cand_genres) else meta_genres
+
+        cand_conf = float(matched["_verified_confidence"]) if matched else 0.0
+        meta_conf = float(verified_meta["catalog_confidence"]) if verified_meta else 0.0
+        catalog_confidence = (
+            max(cand_conf, meta_conf) if (matched or verified_meta) else 0.0
+        )
+
         virtual = {
             "id": -int(item["id"]),
             "title": item["title"],
             "author": item["author"],
-            "description": matched.get("description", "") if matched else "",
-            "genres": matched.get("genres", "[]") if matched else "[]",
+            "description": description,
+            "genres": genres,
             "source_weight": (matched.get("source_weight") or 1) if matched else 1,
+            "catalog_confidence": catalog_confidence,
         }
         if matched:
-            quality_score = float(matched.get("quality_score") or 0)
-            virtual["catalog_confidence"] = (
-                quality_score
-                if quality_score > 0
-                else 0.85 if matched.get("quality_status") == "accepted" else 0
-            )
             virtual["source_name"] = matched.get("source_name") or ""
         virtual_candidates.append(virtual)
 
@@ -4105,7 +4549,14 @@ def _recommendation_rows(
     genre: str | None = None,
     identity_context=None,
     include_imported: bool = False,
+    candidate_ids: Sequence[int] | None = None,
 ):
+    if candidate_ids is not None:
+        clean_candidate_ids = list(dict.fromkeys(int(cid) for cid in candidate_ids))
+        if not clean_candidate_ids:
+            return []
+    else:
+        clean_candidate_ids = None
     decision_statuses = {"rejected", "maybe_later"}
     is_decision_archive = bool(statuses) and set(statuses).issubset(decision_statuses)
     if is_decision_archive:
@@ -4129,6 +4580,10 @@ def _recommendation_rows(
             ")",
         ]
     params: list[object] = []
+    if clean_candidate_ids is not None:
+        id_placeholders = ",".join("?" for _ in clean_candidate_ids)
+        clauses.append(f"c.id IN ({id_placeholders})")
+        params.extend(clean_candidate_ids)
     if statuses:
         if is_decision_archive:
             archive_terms = []
@@ -4259,6 +4714,7 @@ def recommendation_list(
     recommended_limit: int | None = None,
     identity_context=None,
     include_imported: bool = False,
+    candidate_ids: Sequence[int] | None = None,
     format_urls: bool = True,
 ):
     effective_include_imported = include_imported or status in {"saved", "imported", "all"}
@@ -4272,6 +4728,7 @@ def recommendation_list(
             search=search,
             genre=genre,
             identity_context=identity_context,
+            candidate_ids=candidate_ids,
         )
         result.extend(
             _recommendation_rows(
@@ -4282,6 +4739,7 @@ def recommendation_list(
                 genre=genre,
                 identity_context=identity_context,
                 include_imported=effective_include_imported,
+                candidate_ids=candidate_ids,
             )
         )
     else:
@@ -4301,6 +4759,7 @@ def recommendation_list(
             genre=genre,
             identity_context=identity_context,
             include_imported=effective_include_imported,
+            candidate_ids=candidate_ids,
         )
     provenance_series_map = _load_candidate_provenance_series_tags(
         [int(item["id"]) for item in result if item.get("id") is not None],
@@ -4581,12 +5040,14 @@ def _clear_explicit_feedback_outcomes(
     event_key: str | None = None,
 ) -> None:
     now = datetime.now(UTC).isoformat()
+    ordered_kinds = tuple(sorted(SHORTLIST_INTENT_KINDS))
+    kind_placeholders = ",".join("?" for _ in ordered_kinds)
     if event_key is not None:
         con.execute(
-            "DELETE FROM recommendation_outcomes "
-            "WHERE label_kind='explicit_feedback' AND event_id=("
+            f"DELETE FROM recommendation_outcomes "
+            f"WHERE label_kind IN ({kind_placeholders}) AND event_id=("
             "SELECT id FROM recommendation_events WHERE event_key=?)",
-            (event_key,),
+            (*ordered_kinds, event_key),
         )
         retract_recommendation_outcome_evidence(
             con,
@@ -4595,14 +5056,15 @@ def _clear_explicit_feedback_outcomes(
             source=source,
             occurred_at=now,
             event_key=event_key,
+            label_kinds=ordered_kinds,
         )
         return
     con.execute(
-        "DELETE FROM recommendation_outcomes "
-        "WHERE label_kind='explicit_feedback' AND ("
+        f"DELETE FROM recommendation_outcomes "
+        f"WHERE label_kind IN ({kind_placeholders}) AND ("
         "event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?) "
         "OR impression_id IN (SELECT id FROM recommendation_impressions WHERE candidate_id=?))",
-        (candidate_id, candidate_id),
+        (*ordered_kinds, candidate_id, candidate_id),
     )
     retract_recommendation_outcome_evidence(
         con,
@@ -4610,11 +5072,16 @@ def _clear_explicit_feedback_outcomes(
         event_type=event_type,
         source=source,
         occurred_at=now,
+        label_kinds=ordered_kinds,
     )
 
 
-@app.post("/api/recommendations/{candidate_id}/feedback")
-def feedback(candidate_id: int, payload: FeedbackIn):
+def _apply_feedback(
+    candidate_id: int,
+    payload: FeedbackIn,
+    *,
+    source: str = "ui",
+) -> dict[str, Any]:
     status = {
         "save": "saved",
         "reject": "rejected",
@@ -4646,7 +5113,7 @@ def feedback(candidate_id: int, payload: FeedbackIn):
                 con,
                 candidate_id,
                 event_type=payload.action,
-                source="ui",
+                source=source,
             )
         label = 1.0 if payload.action == "save" else 0.0 if payload.action == "reject" else None
         try:
@@ -4656,7 +5123,7 @@ def feedback(candidate_id: int, payload: FeedbackIn):
                 candidate_id=candidate_id,
                 event_type=payload.action,
                 run_id=payload.run_id,
-                source="ui",
+                source=source,
                 label=label,
                 label_kind="explicit_feedback" if label is not None else None,
                 confidence=0.8 if payload.run_id and label is not None else 0.5,
@@ -4676,7 +5143,18 @@ def feedback(candidate_id: int, payload: FeedbackIn):
     return result
 
 
-def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
+@app.post("/api/recommendations/{candidate_id}/feedback")
+def feedback(candidate_id: int, payload: FeedbackIn):
+    return _apply_feedback(candidate_id, payload, source="ui")
+
+
+def _undo_feedback_in_connection(
+    con,
+    candidate_id: int,
+    decision_id: int,
+    *,
+    source: str = "ui_undo",
+):
     decision = con.execute(
         "SELECT id,action,previous_status,undone_at FROM feedback "
         "WHERE id=? AND candidate_id=?",
@@ -4733,7 +5211,7 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
         con,
         candidate_id,
         event_type=compensation,
-        source="ui_undo",
+        source=source,
         event_key=f"feedback:{decision_id}",
     )
     if compensation in {"restore", "maybe_later"}:
@@ -4741,25 +5219,65 @@ def _undo_feedback_in_connection(con, candidate_id: int, decision_id: int):
             con,
             candidate_id,
             event_type=compensation,
-            source="ui_undo",
+            source=source,
         )
+    restored_run_id: str | None = None
+    restored_label: float | None = None
+    restored_label_kind: str | None = None
+    restored_confidence: float | None = None
+    if compensation == "librarr_import":
+        restored_label = 1.0
+        restored_label_kind = "librarr_import"
+        restored_confidence = 0.7
+        prior_import = con.execute(
+            "SELECT e.run_id FROM recommendation_events e "
+            "JOIN recommendation_impressions i ON i.run_id=e.run_id AND i.candidate_id=e.candidate_id "
+            "WHERE e.candidate_id=? AND e.event_type='librarr_import' AND e.run_id IS NOT NULL "
+            "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
+            (candidate_id,),
+        ).fetchone()
+        if prior_import is None:
+            prior_import = con.execute(
+                "SELECT o.run_id FROM recommendation_evidence_outcomes o "
+                "JOIN recommendation_impressions i ON i.run_id=o.run_id AND i.candidate_id=o.candidate_id "
+                "WHERE o.candidate_id=? AND o.label_kind='librarr_import' "
+                "ORDER BY datetime(o.attributed_at) DESC, o.id DESC LIMIT 1",
+                (candidate_id,),
+            ).fetchone()
+        if prior_import is not None:
+            restored_run_id = str(prior_import["run_id"])
     try:
         record_event_in_connection(
             con,
             event_key=f"undo-feedback:{decision_id}",
             candidate_id=candidate_id,
             event_type=compensation,
-            source="ui_undo",
+            run_id=restored_run_id,
+            source=source,
+            label=restored_label,
+            label_kind=restored_label_kind,
+            confidence=restored_confidence,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"id": candidate_id, "status": previous_status}
 
 
+def _apply_undo_feedback(
+    candidate_id: int,
+    payload: UndoFeedbackIn,
+    *,
+    source: str = "ui_undo",
+) -> dict[str, Any]:
+    with transaction() as con:
+        return _undo_feedback_in_connection(
+            con, candidate_id, payload.decision_id, source=source
+        )
+
+
 @app.post("/api/recommendations/{candidate_id}/undo")
 def undo_feedback(candidate_id: int, payload: UndoFeedbackIn):
-    with transaction() as con:
-        return _undo_feedback_in_connection(con, candidate_id, payload.decision_id)
+    return _apply_undo_feedback(candidate_id, payload, source="ui_undo")
 
 
 @app.post("/api/recommendations/{candidate_id}/read")
@@ -4821,15 +5339,24 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
     }
 
 
-@app.post("/api/recommendations/bulk-feedback")
-def bulk_feedback(payload: BulkFeedbackIn):
+def _apply_bulk_feedback(
+    payload: BulkFeedbackIn,
+    *,
+    source: str = "ui",
+) -> dict[str, Any]:
     status = {"save": "saved", "reject": "rejected", "restore": "recommended"}[payload.action]
     ids = list(dict.fromkeys(payload.ids))
     decisions = []
+    per_item_run_ids = dict(payload.run_ids or {})
     with transaction() as con:
         if payload.run_id is not None:
             try:
                 _validate_identifier(payload.run_id, "recommendation run")
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        for candidate_run in per_item_run_ids.values():
+            try:
+                _validate_identifier(candidate_run, "recommendation run")
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
         placeholders = ",".join("?" for _ in ids)
@@ -4850,15 +5377,22 @@ def bulk_feedback(payload: BulkFeedbackIn):
             for item in rows_found
         }
         found = [candidate_id for candidate_id in ids if candidate_id in candidate_rows]
-        run_candidate_ids: set[int] = set()
-        if payload.run_id is not None and found:
-            run_placeholders = ",".join("?" for _ in found)
-            run_candidate_ids = {
-                int(item["candidate_id"])
+        requested_runs: dict[int, str] = {}
+        for candidate_id in found:
+            req_run = per_item_run_ids.get(candidate_id) or payload.run_id
+            if req_run is not None:
+                requested_runs[candidate_id] = req_run
+        valid_impressions: set[tuple[str, int]] = set()
+        if requested_runs and found:
+            unique_runs = list(dict.fromkeys(requested_runs.values()))
+            run_marks = ",".join("?" for _ in unique_runs)
+            cand_marks = ",".join("?" for _ in found)
+            valid_impressions = {
+                (str(item["run_id"]), int(item["candidate_id"]))
                 for item in con.execute(
-                    f"SELECT candidate_id FROM recommendation_impressions "
-                    f"WHERE run_id=? AND candidate_id IN ({run_placeholders})",
-                    (payload.run_id, *found),
+                    f"SELECT run_id, candidate_id FROM recommendation_impressions "
+                    f"WHERE run_id IN ({run_marks}) AND candidate_id IN ({cand_marks})",
+                    (*unique_runs, *found),
                 ).fetchall()
             }
         for candidate_id in found:
@@ -4876,10 +5410,11 @@ def bulk_feedback(payload: BulkFeedbackIn):
                     con,
                     candidate_id,
                     event_type="restore",
-                    source="ui",
+                    source=source,
                 )
+            req_run = requested_runs.get(candidate_id)
             candidate_run_id = (
-                payload.run_id if candidate_id in run_candidate_ids else None
+                req_run if req_run and (req_run, candidate_id) in valid_impressions else None
             )
             label = 1.0 if payload.action == "save" else 0.0 if payload.action == "reject" else None
             try:
@@ -4889,7 +5424,7 @@ def bulk_feedback(payload: BulkFeedbackIn):
                     candidate_id=candidate_id,
                     event_type=payload.action,
                     run_id=candidate_run_id,
-                    source="ui",
+                    source=source,
                     label=label,
                     label_kind="explicit_feedback" if label is not None else None,
                     confidence=0.8 if candidate_run_id and label is not None else 0.5,
@@ -4911,14 +5446,31 @@ def bulk_feedback(payload: BulkFeedbackIn):
     }
 
 
-@app.post("/api/recommendations/bulk-undo")
-def bulk_undo_feedback(payload: BulkUndoFeedbackIn):
+@app.post("/api/recommendations/bulk-feedback")
+def bulk_feedback(payload: BulkFeedbackIn):
+    return _apply_bulk_feedback(payload, source="ui")
+
+
+def _apply_bulk_undo_feedback(
+    payload: BulkUndoFeedbackIn,
+    *,
+    source: str = "ui_undo",
+) -> dict[str, Any]:
     items = list(dict.fromkeys((item.id, item.decision_id) for item in payload.decisions))
     restored = []
     with transaction() as con:
         for candidate_id, decision_id in items:
-            restored.append(_undo_feedback_in_connection(con, candidate_id, decision_id))
+            restored.append(
+                _undo_feedback_in_connection(
+                    con, candidate_id, decision_id, source=source
+                )
+            )
     return {"undone": len(restored), "items": restored}
+
+
+@app.post("/api/recommendations/bulk-undo")
+def bulk_undo_feedback(payload: BulkUndoFeedbackIn):
+    return _apply_bulk_undo_feedback(payload, source="ui_undo")
 
 
 def telemetry_events(payload: TelemetryBatchIn):
@@ -6212,60 +6764,21 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
             # books from a stale link whose delivery history has been pruned or
             # never existed.
             return {"period": period, "ids": [], "found": False}
-        items: list[dict[str, Any]] = []
-        if ids:
-            placeholders = ",".join("?" for _ in ids)
-            cs_delivery_clause = (
-                "    OR EXISTS ("
-                "        SELECT 1 FROM candidate_sources cs "
-                "        JOIN sources s2 ON s2.id=cs.source_id "
-                "        WHERE cs.candidate_id=c.id AND s2.enabled=1"
-                "    )"
-                if has_candidate_sources_table(connection)
-                else ""
-            )
-            projection = _candidate_quality_identity_projection(connection)
-            raw_delivery_rows = [
-                dict(item)
-                for item in connection.execute(
-                    f"SELECT c.*,s.name source_name,COALESCE(s.enabled,0) source_enabled,"
-                    f"q.metadata_confidence,{projection} "
-                    "FROM candidates c "
-                    "LEFT JOIN sources s ON s.id=c.source_id "
-                    "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-                    f"WHERE c.id IN ({placeholders}) "
-                    "AND c.status='recommended' "
-                    "AND q.quality_status='accepted' "
-                    "AND ("
-                    f"    COALESCE(s.enabled, 0)=1 {cs_delivery_clause}"
-                    ")",
-                    ids,
-                ).fetchall()
-            ]
-            eligible_delivery_sources = resolve_eligible_candidate_sources(
-                raw_delivery_rows, con=connection
-            )
-            candidate_rows = {
-                int(item["id"]): apply_eligible_source_attribution(
-                    item, eligible_delivery_sources[int(item["id"])]
-                )
-                for item in raw_delivery_rows
-                if int(item["id"]) in eligible_delivery_sources
-            }
-            read_identity_index, shortlisted_keys = _recommendation_identity_context(
-                connection
-            )
-            seen_keys = set()
-            for candidate_id in ids:
-                candidate = candidate_rows.get(candidate_id)
-                if not candidate:
-                    continue
-                keys = book_row_identity_match_keys(candidate)
-                if read_identity_index.matches(candidate) or keys & shortlisted_keys or keys & seen_keys:
-                    continue
-                seen_keys.update(keys)
-                items.append(_format_recommendation_item(candidate))
-    return {"period": period, "ids": ids, "found": True, "items": items}
+    items, run_id = tracked_recommendations(
+        status="recommended",
+        limit=max(1, len(ids)),
+        candidate_ids=ids,
+        surface="digest_review",
+    )
+    for item in items:
+        item["recommendation_run_id"] = run_id
+    return {
+        "period": period,
+        "ids": ids,
+        "found": True,
+        "recommendation_run_id": run_id,
+        "items": items,
+    }
 
 
 @app.get("/api/digest/deliveries")
@@ -6922,22 +7435,22 @@ def api_recommendations(
 
 @api_v1.post("/recommendations/bulk-feedback")
 def api_bulk_feedback(payload: BulkFeedbackIn):
-    return bulk_feedback(payload)
+    return _apply_bulk_feedback(payload, source="api_v1")
 
 
 @api_v1.post("/recommendations/bulk-undo")
 def api_bulk_undo_feedback(payload: BulkUndoFeedbackIn):
-    return bulk_undo_feedback(payload)
+    return _apply_bulk_undo_feedback(payload, source="api_v1_undo")
 
 
 @api_v1.post("/recommendations/{candidate_id}/feedback")
 def api_feedback(candidate_id: int, payload: FeedbackIn):
-    return feedback(candidate_id, payload)
+    return _apply_feedback(candidate_id, payload, source="api_v1")
 
 
 @api_v1.post("/recommendations/{candidate_id}/undo")
 def api_undo_feedback(candidate_id: int, payload: UndoFeedbackIn):
-    return undo_feedback(candidate_id, payload)
+    return _apply_undo_feedback(candidate_id, payload, source="api_v1_undo")
 
 
 @api_v1.post("/recommendations/{candidate_id}/read")
