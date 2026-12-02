@@ -3,6 +3,13 @@ import pytest
 
 from afterword_engine.ranking import _read_day, normalized_vector_matrix, rank_candidates
 from afterword_engine.embeddings import cosine
+from identity_fixtures import (
+    ALTERNATE_EDITION_FIXTURES,
+    COAUTHOR_FIXTURES,
+    NEIGHBORING_SERIES_INSTALLMENT_FIXTURES,
+    clone_fixture,
+    make_verified_and_stale_work_id_rows,
+)
 
 
 def book(book_id, title, author, rating=None):
@@ -453,21 +460,13 @@ def test_format_recommendation_item_normalizes_legacy_explanations():
 
 
 def test_duplicate_and_variant_reads_keep_most_recent_rated_entry_and_keep_sequels_distinct():
-    older_paperback = {
-        "id": 1,
-        "title": "This Is How You Lose the Time War",
-        "author": "Amal El-Mohtar",
-        "additional_authors": "Max Gladstone",
-        "rating": 1,
-        "read_at": "2020-05-01",
-    }
-    newer_subtitled = {
-        "id": 2,
-        "title": "This Is How You Lose the Time War: The Letters of Red and Blue",
-        "author": "Max Gladstone & Amal El-Mohtar",
-        "rating": 5,
-        "read_at": "2026-04-10",
-    }
+    time_war = COAUTHOR_FIXTURES["time_war"]
+    piranesi = ALTERNATE_EDITION_FIXTURES["piranesi"]
+    dune_family = NEIGHBORING_SERIES_INSTALLMENT_FIXTURES["prefix_sequels_and_omnibuses"]
+    dark_tower = NEIGHBORING_SERIES_INSTALLMENT_FIXTURES["article_subtitled"]
+
+    older_paperback = clone_fixture(time_war["structured_read"], id=1)
+    newer_subtitled = clone_fixture(time_war["subtitled_ampersand_edition"], id=2)
     candidate = book(10, "Near Time War", "Another Author")
     with_variants = rank_candidates(
         [older_paperback, newer_subtitled],
@@ -486,22 +485,8 @@ def test_duplicate_and_variant_reads_keep_most_recent_rated_entry_and_keep_seque
 
     # Even if the newer read has a lower row ID than a later archival import,
     # explicit read_at recency wins.
-    newer_lower_id = {
-        "id": 5,
-        "title": "Piranesi",
-        "author": "Susanna Clarke",
-        "rating": 1,
-        "read_at": "2026-06-01",
-        "isbn": "9781635575637",
-    }
-    older_higher_id = {
-        "id": 9,
-        "title": "Piranesi (Unabridged)",
-        "author": "Susanna Clarke",
-        "rating": 5,
-        "read_at": "2021-01-15",
-        "isbn": "9781526622426",
-    }
+    newer_lower_id = clone_fixture(piranesi["base"], id=5)
+    older_higher_id = clone_fixture(piranesi["unabridged_audio"], id=9)
     chronological = rank_candidates(
         [newer_lower_id, older_higher_id],
         [[1.0, 0.0], [1.0, 0.0]],
@@ -524,51 +509,36 @@ def test_duplicate_and_variant_reads_keep_most_recent_rated_entry_and_keep_seque
         "rating": 3,
         "read_at": "2025-01-01",
     }
+    comma_variant_candidate = clone_fixture(
+        time_war["comma_unabridged_edition"],
+        id=-1,
+        title=time_war["structured_read"]["title"],
+    )
     loo_variant = rank_candidates(
         [newer_subtitled, neighbor],
         [[1.0, 0.0], [0.0, 1.0]],
-        [
-            {
-                "id": -1,
-                "title": "This Is How You Lose the Time War",
-                "author": "Amal El-Mohtar, Max Gladstone",
-            }
-        ],
+        [comma_variant_candidate],
         [[1.0, 0.0]],
         exclude_candidate_identity=True,
     )
     loo_explicit = rank_candidates(
         [neighbor],
         [[0.0, 1.0]],
-        [
-            {
-                "id": -1,
-                "title": "This Is How You Lose the Time War",
-                "author": "Amal El-Mohtar, Max Gladstone",
-            }
-        ],
+        [comma_variant_candidate],
         [[1.0, 0.0]],
     )
     assert loo_variant[0]["score"] == loo_explicit[0]["score"]
 
-    # Sequels, omnibuses, and solo-authored subtitled adaptations remain distinct works.
+    # Sequels, article-led subtitled installments, omnibuses, and solo-authored
+    # subtitled adaptations remain distinct works.
     distinct_reads = [
-        {"id": 1, "title": "Dune", "author": "Frank Herbert", "rating": 5},
-        {"id": 2, "title": "Dune Messiah", "author": "Frank Herbert", "rating": 1},
-        {"id": 3, "title": "Dune / Dune Messiah", "author": "Frank Herbert", "rating": 1},
-        {
-            "id": 4,
-            "title": "This Is How You Lose the Time War",
-            "author": "Amal El-Mohtar",
-            "additional_authors": "Max Gladstone",
-            "rating": 5,
-        },
-        {
-            "id": 5,
-            "title": "This Is How You Lose the Time War: The Stage Adaptation",
-            "author": "Amal El-Mohtar",
-            "rating": 1,
-        },
+        clone_fixture(dune_family["dune"], id=1),
+        clone_fixture(dune_family["dune_messiah"], id=2),
+        clone_fixture(dune_family["dune_omnibus"], id=3),
+        clone_fixture(dark_tower["book_one"], id=4),
+        clone_fixture(dark_tower["book_two"], id=5),
+        clone_fixture(time_war["structured_read"], id=6, rating=5),
+        clone_fixture(time_war["solo_stage_adaptation"], id=7, rating=1),
     ]
     ranked_distinct = rank_candidates(
         distinct_reads,
@@ -580,10 +550,11 @@ def test_duplicate_and_variant_reads_keep_most_recent_rated_entry_and_keep_seque
 
 
 def test_rank_candidates_retains_separate_ratings_for_numbered_series_volumes():
+    numbered = NEIGHBORING_SERIES_INSTALLMENT_FIXTURES["numbered_volumes"]
     reads = [
-        book(1, "Heartstopper (Heartstopper, #1)", "Alice Oseman", 2),
-        book(2, "Heartstopper (Heartstopper, #2)", "Alice Oseman", 5),
-        book(3, "The Expanse: Books, Book 3", "James S. A. Corey", 5),
+        clone_fixture(numbered["heartstopper_v1_candidate"], id=1),
+        clone_fixture(numbered["heartstopper_v2"], id=2),
+        clone_fixture(numbered["expanse_v3"], id=3),
     ]
     read_vectors = [
         [1.0, 0.0, 0.0],
@@ -596,6 +567,73 @@ def test_rank_candidates_retains_separate_ratings_for_numbered_series_volumes():
     ranked = rank_candidates(reads, read_vectors, candidates, [[0.0, 1.0, 0.0]])[0]
     assert ranked["score"] > 50.0
     assert any("Heartstopper (Heartstopper, #2)" in line for line in ranked["explanation"])
+
+
+def test_verified_vs_stale_work_id_projection_deduplicates_ranking_without_collapsing_stale_ids():
+    from afterword_engine.ingestion import read_identity_rows_with_current_verified_work_ids
+
+    work_fixtures = make_verified_and_stale_work_id_rows()
+    dispossessed_distinct_read = {
+        "id": 104,
+        "title": "The Dispossessed",
+        "author": "Ursula K. Le Guin",
+        "openlibrary_work_id": work_fixtures["read_metadata_rows"][1]["verified_work_id"],
+        "rating": 5.0,
+        "read_at": "2024-01-10",
+    }
+    projected_reads = read_identity_rows_with_current_verified_work_ids(
+        [
+            work_fixtures["verified_read"],
+            work_fixtures["verified_read_newer_edition"],
+            work_fixtures["stale_read_current"],
+            dispossessed_distinct_read,
+        ],
+        work_fixtures["read_metadata_rows"],
+    )
+
+    # Current verified read_metadata collapses the two Solenoid editions to the newer 5★ entry,
+    # while stale read_metadata on 'The Left Hand of Darkness' (1★) does NOT collapse 'The Dispossessed' (5★).
+    solenoid_neighbor = book(10, "Maximalist European Fiction", "Another Author")
+    with_both_solenoid = rank_candidates(
+        projected_reads[:2],
+        [[1.0, 0.0], [1.0, 0.0]],
+        [solenoid_neighbor],
+        [[1.0, 0.0]],
+    )[0]
+    only_newer_solenoid = rank_candidates(
+        [projected_reads[1]],
+        [[1.0, 0.0]],
+        [solenoid_neighbor],
+        [[1.0, 0.0]],
+    )[0]
+    assert with_both_solenoid["score"] == only_newer_solenoid["score"]
+    assert with_both_solenoid["score"] > 90.0
+
+    leguin_candidate = book(11, "Hainish Novel", "Ursula K. Le Guin")
+    ranked_leguin = rank_candidates(
+        projected_reads[2:],
+        [[1.0, 0.0], [1.0, 0.0]],
+        [leguin_candidate],
+        [[1.0, 0.0]],
+    )[0]
+    assert any("mixed ratings" in line for line in ranked_leguin["explanation"])
+
+    # Leave-one-out excludes a decoupled candidate sharing the current verified work ID,
+    # but retains the stale-metadata read when ranking the unrelated Dispossessed candidate.
+    loo_verified = rank_candidates(
+        [projected_reads[0], dispossessed_distinct_read],
+        [[1.0, 0.0], [0.0, 1.0]],
+        [work_fixtures["matching_decoupled_candidate"]],
+        [[1.0, 0.0]],
+        exclude_candidate_identity=True,
+    )[0]
+    loo_verified_explicit = rank_candidates(
+        [dispossessed_distinct_read],
+        [[0.0, 1.0]],
+        [work_fixtures["matching_decoupled_candidate"]],
+        [[1.0, 0.0]],
+    )[0]
+    assert loo_verified["score"] == loo_verified_explicit["score"]
 
 
 def test_format_recommendation_item_emits_series_label_and_strips_raw_series_tags():

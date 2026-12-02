@@ -5,6 +5,7 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 from urllib.parse import urlparse
 
 from .isbn import isbn_parts
@@ -407,7 +408,19 @@ class SeriesTitleInfo:
 def extract_series_info(title: object) -> SeriesTitleInfo:
     """Parse explicit series name and volume markers without guessing unnumbered order."""
 
-    cleaned = unicodedata.normalize("NFKC", str(title or "")).strip()
+    text = str(title or "")
+    if len(text) <= 512:
+        return _cached_series_info(text)
+    return _extract_series_info(text)
+
+
+@lru_cache(maxsize=4096)
+def _cached_series_info(title: str) -> SeriesTitleInfo:
+    return _extract_series_info(title)
+
+
+def _extract_series_info(title: str) -> SeriesTitleInfo:
+    cleaned = unicodedata.normalize("NFKC", title).strip()
     while cleaned:
         next_cleaned = _UNABRIDGED.sub("", cleaned).strip()
         if next_cleaned == cleaned:
@@ -534,7 +547,19 @@ def derive_series_label(title: object, raw_subjects: object = None) -> str | Non
 def canonical_part(value: object) -> str:
     """Canonicalize text into stable lowercase alphanumeric word tokens."""
 
-    value = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    text = str(value or "")
+    if len(text) <= 512:
+        return _cached_canonical_part(text)
+    return _canonical_part(text)
+
+
+@lru_cache(maxsize=8192)
+def _cached_canonical_part(value: str) -> str:
+    return _canonical_part(value)
+
+
+def _canonical_part(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value).casefold()
     # Treat punctuation as spacing. This makes initials such as "N. K." and
     # "N K" equivalent without merging adjacent substantive words.
     chars = [char if (char.isalnum() or char.isspace()) else " " for char in value]
@@ -669,7 +694,7 @@ def _expand_title_aliases(keys: set[str]) -> set[str]:
     return expanded
 
 
-def _split_title_match_keys(value: object) -> tuple[set[str], set[str]]:
+def _split_title_match_keys_uncached(value: object) -> tuple[set[str], set[str]]:
     """Return ``(exact_keys, prefix_keys)`` for a book title.
 
     ``exact_keys`` cover the full title after format/series normalization plus
@@ -750,6 +775,21 @@ def _split_title_match_keys(value: object) -> tuple[set[str], set[str]]:
     exact_keys = _expand_title_aliases(exact_raw)
     prefix_keys = _expand_title_aliases(prefix_raw) - exact_keys
     return exact_keys, prefix_keys
+
+
+@lru_cache(maxsize=2048)
+def _cached_split_title_match_keys(value: str) -> tuple[frozenset[str], frozenset[str]]:
+    exact_keys, prefix_keys = _split_title_match_keys_uncached(value)
+    return frozenset(exact_keys), frozenset(prefix_keys)
+
+
+def _split_title_match_keys(value: object) -> tuple[set[str], set[str]]:
+    """Return fresh exact/prefix sets, reusing work for common short strings."""
+
+    if type(value) is str and len(value) <= 512:
+        exact_keys, prefix_keys = _cached_split_title_match_keys(value)
+        return set(exact_keys), set(prefix_keys)
+    return _split_title_match_keys_uncached(value)
 
 
 def _title_match_keys(value: object) -> set[str]:
@@ -1000,111 +1040,6 @@ def book_row_identity_match_keys(item) -> set[tuple[str, ...]]:
     return exact_keys | prefix_keys
 
 
-class BookRowIdentityMatcher:
-    """Indexed exact/prefix work-identity matcher over a sequence of book rows."""
-
-    __slots__ = ("_items", "_by_any_key", "_by_exact_key")
-
-    def __init__(self, items=()):
-        self._items: list[object] = []
-        self._by_any_key: dict[tuple[str, ...], list[int]] = {}
-        self._by_exact_key: dict[tuple[str, ...], list[int]] = {}
-        for item in items:
-            self.add(item)
-
-    def add(self, item) -> int:
-        index = len(self._items)
-        self._items.append(item)
-        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
-        for key in exact_keys:
-            self._by_exact_key.setdefault(key, []).append(index)
-            self._by_any_key.setdefault(key, []).append(index)
-        for key in prefix_keys:
-            self._by_any_key.setdefault(key, []).append(index)
-        return index
-
-    def update(self, index: int, item) -> None:
-        self._items[index] = item
-        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
-        for key in exact_keys:
-            exact_bucket = self._by_exact_key.setdefault(key, [])
-            if index not in exact_bucket:
-                exact_bucket.append(index)
-            any_bucket = self._by_any_key.setdefault(key, [])
-            if index not in any_bucket:
-                any_bucket.append(index)
-        for key in prefix_keys:
-            any_bucket = self._by_any_key.setdefault(key, [])
-            if index not in any_bucket:
-                any_bucket.append(index)
-
-    def matching_indices(self, query) -> list[int]:
-        query_exact, query_prefix = book_row_exact_and_prefix_match_keys(query)
-        matched: set[int] = set()
-        for key in query_exact:
-            matched.update(self._by_any_key.get(key, ()))
-        for key in query_prefix:
-            matched.update(self._by_exact_key.get(key, ()))
-        return sorted(matched)
-
-    def matching_rows(self, query) -> list[object]:
-        return [self._items[index] for index in self.matching_indices(query)]
-
-    def matches(self, query) -> bool:
-        query_exact, query_prefix = book_row_exact_and_prefix_match_keys(query)
-        for key in query_exact:
-            if key in self._by_any_key:
-                return True
-        for key in query_prefix:
-            if key in self._by_exact_key:
-                return True
-        return False
-
-
-def candidate_quality_identity_projection(
-    connection=None,
-    *,
-    exclude_quarantined: bool = False,
-) -> str:
-    """Return SQL SELECT expressions projecting ``candidate_quality`` identity fields."""
-
-    if connection is None:
-        ol_expr = "q.openlibrary_work_id"
-        provider_id_expr = "q.provider_id"
-        verified_expr = "COALESCE(q.isbn_verified,0)"
-        version_expr = "q.audit_version"
-    else:
-        available = {
-            str(col[1])
-            for col in connection.execute("PRAGMA table_info(candidate_quality)").fetchall()
-        }
-        ol_expr = "q.openlibrary_work_id" if "openlibrary_work_id" in available else "''"
-        provider_id_expr = "q.provider_id" if "provider_id" in available else "''"
-        verified_expr = "COALESCE(q.isbn_verified,0)" if "isbn_verified" in available else "0"
-        version_expr = "q.audit_version" if "audit_version" in available else "''"
-
-    if exclude_quarantined:
-        return (
-            f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {ol_expr} ELSE '' END AS quality_openlibrary_work_id,"
-            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
-            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,"
-            f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {provider_id_expr} ELSE '' END AS quality_provider_id,"
-            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,"
-            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10,"
-            f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {verified_expr} ELSE 0 END AS quality_isbn_verified,"
-            f"q.quality_status quality_status,{version_expr} quality_audit_version"
-        )
-
-    return (
-        f"{ol_expr} quality_openlibrary_work_id,"
-        "q.work_id quality_work_id,q.provider quality_provider,"
-        f"{provider_id_expr} AS quality_provider_id,"
-        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
-        f"{verified_expr} quality_isbn_verified,"
-        f"q.quality_status quality_status,{version_expr} quality_audit_version"
-    )
-
-
 def book_openlibrary_work_id(item) -> str:
     """Return a normalized Open Library work URL when the row has one."""
 
@@ -1334,10 +1269,19 @@ class ReadIdentityIndex:
             unknown_author_exact_title_keys=frozenset(unknown_exact_titles),
         )
 
-    def matches(self, candidate) -> bool:
+    def matches(
+        self,
+        candidate,
+        *,
+        candidate_keys: tuple[set[tuple[str, ...]], set[tuple[str, ...]]] | None = None,
+    ) -> bool:
         """Return whether a provider result identifies a known read."""
 
-        cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(candidate)
+        cand_exact, cand_prefix = (
+            book_row_exact_and_prefix_match_keys(candidate)
+            if candidate_keys is None
+            else candidate_keys
+        )
         if (cand_exact & self.match_keys) or (cand_prefix & self.exact_match_keys):
             return True
         cand_exact_titles, cand_prefix_titles = _split_title_match_keys(
@@ -1391,3 +1335,126 @@ def book_identity_matches(
     if left_authors == right_authors:
         return bool((left_exact & right_prefix) or (left_prefix & right_exact))
     return False
+
+
+def _unpack_candidate_keys(
+    query,
+    candidate_keys=None,
+) -> tuple[set[tuple[str, ...]] | frozenset[tuple[str, ...]], set[tuple[str, ...]] | frozenset[tuple[str, ...]]]:
+    if candidate_keys is None:
+        return book_row_exact_and_prefix_match_keys(query)
+    if hasattr(candidate_keys, "exact_keys") and hasattr(candidate_keys, "prefix_keys"):
+        return candidate_keys.exact_keys, candidate_keys.prefix_keys
+    return candidate_keys
+
+
+class BookRowIdentityMatcher:
+    """Mutable two-tier exact/prefix work-identity matcher over a sequence of book rows."""
+
+    __slots__ = ("_items", "_by_any_key", "_by_exact_key")
+
+    def __init__(self, items=()):
+        self._items: list[object] = []
+        self._by_any_key: dict[tuple[str, ...], list[int]] = {}
+        self._by_exact_key: dict[tuple[str, ...], list[int]] = {}
+        for item in items:
+            self.add(item)
+
+    @classmethod
+    def from_rows(cls, items=()) -> "BookRowIdentityMatcher":
+        return cls(items)
+
+    def add(self, item) -> int:
+        index = len(self._items)
+        self._items.append(item)
+        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
+        for key in exact_keys:
+            self._by_exact_key.setdefault(key, []).append(index)
+            self._by_any_key.setdefault(key, []).append(index)
+        for key in prefix_keys:
+            self._by_any_key.setdefault(key, []).append(index)
+        return index
+
+    def update(self, index: int, item) -> None:
+        self._items[index] = item
+        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
+        for key in exact_keys:
+            exact_bucket = self._by_exact_key.setdefault(key, [])
+            if index not in exact_bucket:
+                exact_bucket.append(index)
+            any_bucket = self._by_any_key.setdefault(key, [])
+            if index not in any_bucket:
+                any_bucket.append(index)
+        for key in prefix_keys:
+            any_bucket = self._by_any_key.setdefault(key, [])
+            if index not in any_bucket:
+                any_bucket.append(index)
+
+    def matching_indices(self, query, *, candidate_keys=None) -> list[int]:
+        query_exact, query_prefix = _unpack_candidate_keys(query, candidate_keys)
+        matched: set[int] = set()
+        for key in query_exact:
+            matched.update(self._by_any_key.get(key, ()))
+        for key in query_prefix:
+            matched.update(self._by_exact_key.get(key, ()))
+        return sorted(matched)
+
+    def matching_rows(self, query, *, candidate_keys=None) -> list[object]:
+        return [
+            self._items[index]
+            for index in self.matching_indices(query, candidate_keys=candidate_keys)
+        ]
+
+    def matches(self, query, *, candidate_keys=None) -> bool:
+        query_exact, query_prefix = _unpack_candidate_keys(query, candidate_keys)
+        for key in query_exact:
+            if key in self._by_any_key:
+                return True
+        for key in query_prefix:
+            if key in self._by_exact_key:
+                return True
+        return False
+
+
+def candidate_quality_identity_projection(
+    connection=None,
+    *,
+    exclude_quarantined: bool = False,
+) -> str:
+    """Return SQL SELECT expressions projecting ``candidate_quality`` identity fields."""
+
+    if connection is None:
+        ol_expr = "q.openlibrary_work_id"
+        provider_id_expr = "q.provider_id"
+        verified_expr = "COALESCE(q.isbn_verified,0)"
+        version_expr = "q.audit_version"
+    else:
+        available = {
+            str(col[1])
+            for col in connection.execute("PRAGMA table_info(candidate_quality)").fetchall()
+        }
+        ol_expr = "q.openlibrary_work_id" if "openlibrary_work_id" in available else "''"
+        provider_id_expr = "q.provider_id" if "provider_id" in available else "''"
+        verified_expr = "COALESCE(q.isbn_verified,0)" if "isbn_verified" in available else "0"
+        version_expr = "q.audit_version" if "audit_version" in available else "''"
+
+    if exclude_quarantined:
+        return (
+            f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {ol_expr} ELSE '' END AS quality_openlibrary_work_id,"
+            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
+            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,"
+            f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {provider_id_expr} ELSE '' END AS quality_provider_id,"
+            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,"
+            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10,"
+            f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {verified_expr} ELSE 0 END AS quality_isbn_verified,"
+            f"q.quality_status quality_status,{version_expr} quality_audit_version"
+        )
+
+    return (
+        f"{ol_expr} quality_openlibrary_work_id,"
+        "q.work_id quality_work_id,q.provider quality_provider,"
+        f"{provider_id_expr} AS quality_provider_id,"
+        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
+        f"{verified_expr} quality_isbn_verified,"
+        f"q.quality_status quality_status,{version_expr} quality_audit_version"
+    )

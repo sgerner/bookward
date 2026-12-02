@@ -36,6 +36,7 @@ from .identity import (
     book_identity,
     book_row_identity_match_keys,
     book_rows_match_asymmetrically,
+    candidate_quality_identity_projection,
 )
 
 
@@ -627,24 +628,81 @@ def _impression_sort_key(impression) -> tuple[datetime, int]:
 
 
 def _candidate_quality_attribution_projection(con) -> str:
-    available_quality_cols = {
-        str(col[1])
-        for col in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
-    }
-    ol_expr = "q.openlibrary_work_id" if "openlibrary_work_id" in available_quality_cols else "''"
-    provider_id_expr = "q.provider_id" if "provider_id" in available_quality_cols else "''"
-    verified_expr = "COALESCE(q.isbn_verified,0)" if "isbn_verified" in available_quality_cols else "0"
-    version_expr = "q.audit_version" if "audit_version" in available_quality_cols else "''"
-    return (
-        f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {ol_expr} ELSE '' END AS quality_openlibrary_work_id,"
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,"
-        f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {provider_id_expr} ELSE '' END AS quality_provider_id,"
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,"
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10,"
-        f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {verified_expr} ELSE 0 END AS quality_isbn_verified,"
-        f"q.quality_status quality_status,{version_expr} quality_audit_version"
+    return candidate_quality_identity_projection(con, exclude_quarantined=True)
+
+
+def find_best_preceding_candidate_exposure(
+    con,
+    read_row: Mapping[str, Any],
+    read_time: datetime | None,
+    day_precision: bool,
+    *,
+    skip_attribution: bool = False,
+    extra_match_rows: Iterable[Mapping[str, Any]] = (),
+) -> tuple[dict[str, Any] | None, Any]:
+    """Return ``(best_candidate, preceding_impression)`` for ``read_row``."""
+
+    from .ingestion import (
+        load_verified_read_metadata_rows_in_connection,
+        read_identity_rows_with_current_verified_work_ids,
     )
+
+    projected_read = read_identity_rows_with_current_verified_work_ids(
+        [dict(read_row)], load_verified_read_metadata_rows_in_connection(con)
+    )[0]
+    lookup = AsymmetricIdentityLookup.from_rows(
+        [projected_read, *(dict(item) for item in extra_match_rows if item)]
+    )
+    quality_projection = _candidate_quality_attribution_projection(con)
+    matched: list[dict[str, Any]] = [
+        row_dict
+        for item in con.execute(
+            "SELECT c.id,c.title,c.author,c.source_url,c.status,c.score,c.isbn13,c.isbn10,"
+            f"{quality_projection} "
+            "FROM candidates c "
+            "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+            "ORDER BY c.id"
+        ).fetchall()
+        if lookup.matches(row_dict := dict(item))
+    ]
+    if not matched:
+        return None, None
+
+    impressions_by_candidate: dict[int, Any] = {
+        int(item["id"]): (
+            _latest_preceding_impression(
+                con, int(item["id"]), read_time, day_precision
+            )
+            if (read_time is not None and not skip_attribution)
+            else None
+        )
+        for item in matched
+    }
+    exact_identity = book_identity(
+        projected_read.get("title", ""), projected_read.get("author", "")
+    )
+    read_isbn_keys = _isbn_match_keys(projected_read)
+
+    def _candidate_rank_key(item: dict[str, Any]):
+        cand_id = int(item["id"])
+        imp = impressions_by_candidate[cand_id]
+        imp_sort = (
+            _impression_sort_key(imp)
+            if imp is not None
+            else (datetime.min.replace(tzinfo=UTC), 0)
+        )
+        return (
+            1 if book_identity(item["title"], item["author"]) == exact_identity else 0,
+            1 if bool(read_isbn_keys and (_isbn_match_keys(item) & read_isbn_keys)) else 0,
+            1 if imp is not None else 0,
+            1 if str(item.get("status") or "") not in INACTIVE_CANDIDATE_STATUSES else 0,
+            float(item.get("score") or 0.0),
+            imp_sort,
+            -cand_id,
+        )
+
+    best_candidate = max(matched, key=_candidate_rank_key)
+    return best_candidate, impressions_by_candidate[int(best_candidate["id"])]
 
 
 def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
@@ -1057,25 +1115,6 @@ def sync_read_rating_in_connection(con, read: dict[str, Any]) -> dict[str, int]:
             "outcomes_updated": outcomes_updated,
         }
 
-    target_identity = book_identity(read["title"], read["author"])
-    candidates = [
-        dict(item) for item in con.execute("SELECT id,title,author FROM candidates").fetchall()
-    ]
-    candidate = next(
-        (
-            item
-            for item in candidates
-            if book_identity(item["title"], item["author"]) == target_identity
-        ),
-        None,
-    )
-    if not candidate:
-        return {
-            "events_updated": 0,
-            "outcomes_created": 0,
-            "outcomes_updated": 0,
-        }
-
     read_time, day_precision = _read_time(read.get("read_at"))
     source = str(read.get("source") or "").strip().casefold()
     if read_time is None and source not in HISTORICAL_READ_SOURCES:
@@ -1087,8 +1126,10 @@ def sync_read_rating_in_connection(con, read: dict[str, Any]) -> dict[str, int]:
             "outcomes_updated": 0,
         }
 
-    impression = _latest_preceding_impression(con, int(candidate["id"]), read_time, day_precision)
-    if impression is None:
+    candidate, impression = find_best_preceding_candidate_exposure(
+        con, read, read_time, day_precision
+    )
+    if not candidate or impression is None:
         return {
             "events_updated": 0,
             "outcomes_created": 0,
@@ -1195,23 +1236,21 @@ def reconcile_read_outcomes_in_connection(
             candidate_id = None
             chosen = None
     if candidate_id is None:
-        target_identity = book_identity(read_row.get("title", ""), read_row.get("author", ""))
-        quality_projection = _candidate_quality_attribution_projection(con)
-        for item in con.execute(
-            "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,"
-            f"{quality_projection} "
-            "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-            "ORDER BY c.id ASC"
-        ).fetchall():
-            row_dict = dict(item)
-            if (
-                book_identity(row_dict["title"], row_dict["author"]) == target_identity
-                or book_rows_match_asymmetrically(read_row, row_dict)
-            ):
-                candidate_id = int(row_dict["id"])
-                event_key = f"read:{read_id:08d}"
-                event_source = "read_import"
-                break
+        prelim_time, prelim_day = _read_time(read_row.get("read_at"))
+        prelim_source = str(read_row.get("source") or "").strip().casefold()
+        if prelim_time is None and prelim_source not in HISTORICAL_READ_SOURCES:
+            prelim_time, prelim_day = _read_time(read_row.get("created_at"))
+        matched_cand, _ = find_best_preceding_candidate_exposure(
+            con,
+            read_row,
+            prelim_time,
+            prelim_day,
+            skip_attribution=force_historical,
+        )
+        if matched_cand is not None:
+            candidate_id = int(matched_cand["id"])
+            event_key = f"read:{read_id:08d}"
+            event_source = "read_import"
     if candidate_id is None or event_key is None:
         removed = con.execute(
             f"DELETE FROM recommendation_outcomes WHERE read_id=? AND label_kind IN ({label_placeholders})",

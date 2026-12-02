@@ -306,7 +306,12 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     currently_reading_lookup = AsymmetricIdentityLookup.from_rows(currently_reading_rows)
     to_read_lookup = AsymmetricIdentityLookup.from_rows(to_read_rows)
 
-    ranked = rank_candidates(reads, read_vectors, candidates, candidate_vectors)
+    reads_for_ranking = read_identity_rows_with_current_verified_work_ids(
+        reads, read_metadata_rows
+    )
+    ranked = rank_candidates(
+        reads_for_ranking, read_vectors, candidates, candidate_vectors
+    )
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
     batch_id = uuid.uuid4().hex
     captured_at = datetime.now(UTC).isoformat()

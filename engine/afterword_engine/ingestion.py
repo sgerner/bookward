@@ -45,7 +45,9 @@ from .database import (
     upsert_candidate_source,
 )
 from .identity import (
+    AsymmetricIdentityLookup,
     BookRowIdentityMatcher,
+    ReadIdentityIndex,
     _isbn_match_keys,
     book_author_identity_key,
     book_author_identity_keys,
@@ -1861,8 +1863,11 @@ def import_csv(content: bytes) -> dict[str, int | str]:
             delete_matching_goodreads_shelf_items_in_connection(
                 con,
                 [
-                    {"title": title, "author": author}
-                    for title, author in dict.fromkeys([*raw_read_keys, *matched_pairs])
+                    *read_reconciler.touched_rows(),
+                    *(
+                        {"title": title, "author": author}
+                        for title, author in dict.fromkeys([*raw_read_keys, *matched_pairs])
+                    ),
                 ],
             )
             read_reconciler.reconcile_shortlist()
@@ -2332,7 +2337,7 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
     rows_list = [dict(item) for item in items if item]
     if not rows_list:
         return []
-    matcher = BookRowIdentityMatcher(rows_list)
+    read_index = ReadIdentityIndex.from_reads(rows_list)
     quality_projection = candidate_quality_identity_projection(
         con, exclude_quarantined=True
     )
@@ -2348,7 +2353,7 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
     matched_ids = [
         int(candidate["id"])
         for candidate in shortlisted
-        if matcher.matches(candidate)
+        if read_index.matches(candidate)
     ]
     for start in range(0, len(matched_ids), 400):
         chunk = matched_ids[start : start + 400]
@@ -2363,12 +2368,18 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
 def delete_matching_goodreads_shelf_items_in_connection(con, items) -> None:
     """Remove Goodreads/StoryGraph shelf rows promoted to completed reads."""
 
-    rows_list = [dict(item) for item in items if item]
-    if not rows_list:
+    pairs = list(
+        dict.fromkeys(
+            (str(item.get("title") or ""), str(item.get("author") or ""))
+            for item in items
+            if item
+        )
+    )
+    if not pairs:
         return
     con.executemany(
         "DELETE FROM goodreads_shelf_items WHERE title=? AND author=?",
-        ((str(item.get("title") or ""), str(item.get("author") or "")) for item in rows_list),
+        pairs,
     )
 
 
@@ -2567,14 +2578,17 @@ class ExistingReadReconciler:
                 self._batch_recency_by_read_id[read_id] = read_recency_key(updated)
         return matched_pairs
 
-    def reconcile_shortlist(self) -> list[int]:
+    def touched_rows(self) -> list[dict]:
         touched_reads = [
             item
             for item in self.items
             if int(item["id"]) in self._batch_recency_by_read_id
         ]
+        return [*touched_reads, *self._touched_items]
+
+    def reconcile_shortlist(self) -> list[int]:
         return transition_matching_shortlist_candidates_to_read(
-            self.con, [*touched_reads, *self._touched_items]
+            self.con, self.touched_rows()
         )
 
 
@@ -3825,13 +3839,16 @@ async def import_goodreads_rss(url: str, client: httpx.AsyncClient | None = None
             delete_matching_goodreads_shelf_items_in_connection(
                 con,
                 [
-                    {"title": title, "author": author}
-                    for title, author in dict.fromkeys(
-                        [
-                            *((item[0], item[1]) for item in read_rows),
-                            *matched_rss_pairs,
-                        ]
-                    )
+                    *rss_reconciler.touched_rows(),
+                    *(
+                        {"title": title, "author": author}
+                        for title, author in dict.fromkeys(
+                            [
+                                *((item[0], item[1]) for item in read_rows),
+                                *matched_rss_pairs,
+                            ]
+                        )
+                    ),
                 ],
             )
             rss_reconciler.reconcile_shortlist()
