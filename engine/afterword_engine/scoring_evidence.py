@@ -11,39 +11,91 @@ import platform
 import re
 import zlib
 from collections.abc import Iterable, Mapping
-from datetime import UTC, datetime
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
 
-from .decision_evidence import (
-    MAX_STORED_EVIDENCE_BYTES,
-    _RawJsonState,
-    _TrackedDict,
-    _TrackedList,
-    _canonical_json,
-    _identity_hash,
-    _json_value,
-    _runtime_source_lineage,
-    _safe_identifier,
-    _vector_spec_bytes,
-    _wrap_tracked,
-    rotate_recommendation_evidence_if_needed,
-)
+from . import decision_evidence as _decision_evidence
 from .embeddings import content_hash
 from .scoring import document
+
+try:
+    from . import evidence_archive as _evidence_archive
+except ImportError:  # pragma: no cover - active once #340 lands
+    _evidence_archive = None
 
 
 LOGGER = logging.getLogger(__name__)
 SCORING_BATCH_SCHEMA_VERSION = 2
-SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS = frozenset({1, 2})
+SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS = (
+    _evidence_archive.SUPPORTED_ARCHIVE_SCHEMA_VERSIONS
+    if _evidence_archive is not None
+    else frozenset({1, 2})
+)
 MAX_SCORING_READS = 10_000
 MAX_SCORING_CANDIDATES = 5_000
 MAX_SCORING_VECTORS = 15_000
-MAX_SCORING_VECTOR_DIMENSIONS = 8_192
+MAX_SCORING_VECTOR_DIMENSIONS = (
+    _evidence_archive.MAX_VECTOR_DIMENSIONS
+    if _evidence_archive is not None
+    else 8_192
+)
 MAX_SCORING_VECTOR_BYTES = 64 * 1024 * 1024
 MAX_SCORING_JSON_BYTES = 16 * 1024 * 1024
-MAX_SCORING_FIELD_BYTES = 24 * 1024
+
+_RawJsonState = (
+    _evidence_archive.RawJsonState
+    if _evidence_archive is not None
+    else _decision_evidence._RawJsonState
+)
+_TrackedDict = (
+    _evidence_archive.TrackedDict
+    if _evidence_archive is not None
+    else _decision_evidence._TrackedDict
+)
+_TrackedList = (
+    _evidence_archive.TrackedList
+    if _evidence_archive is not None
+    else _decision_evidence._TrackedList
+)
+_wrap_tracked = (
+    _evidence_archive.wrap_tracked
+    if _evidence_archive is not None
+    else _decision_evidence._wrap_tracked
+)
+_canonical_json = (
+    _evidence_archive.canonical_json
+    if _evidence_archive is not None
+    else _decision_evidence._canonical_json
+)
+_json_value = (
+    _evidence_archive.json_value
+    if _evidence_archive is not None
+    else _decision_evidence._json_value
+)
+_identity_hash = (
+    _evidence_archive.identity_hash
+    if _evidence_archive is not None
+    else _decision_evidence._identity_hash
+)
+_safe_identifier = (
+    _evidence_archive.safe_identifier
+    if _evidence_archive is not None
+    else _decision_evidence._safe_identifier
+)
+_utc_now = (
+    _evidence_archive.utc_now
+    if _evidence_archive is not None
+    else _decision_evidence._utc_now
+)
+_EvidenceLimitError = (
+    _evidence_archive.EvidenceLimitError
+    if _evidence_archive is not None
+    else _decision_evidence._EvidenceLimitError
+)
+
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
 
 READ_FIELDS = (
     "id", "title", "author", "additional_authors", "rating", "read_at", "isbn",
@@ -70,30 +122,98 @@ class _LimitError(ValueError):
         self.reason = reason
 
 
-def _utc_now() -> str:
-    return datetime.now(UTC).isoformat()
+def _is_hex64(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and bool(_HEX64_RE.fullmatch(value))
+
+
+@lru_cache(maxsize=64)
+def _vector_artifact_spec_bytes(
+    backend: str,
+    model: str,
+    dimensions: int,
+    encoding: str = "float32-le",
+) -> bytes:
+    if _evidence_archive is not None:
+        return _evidence_archive.vector_artifact_spec_bytes(
+            backend=backend,
+            model=model,
+            dimensions=dimensions,
+            encoding=encoding,
+        )
+    return json.dumps(
+        {
+            "backend": backend,
+            "model": model,
+            "dimensions": dimensions,
+            "encoding": encoding,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def _compute_vector_digests(
+    backend: str,
+    model: str,
+    dimensions: int,
+    raw: bytes,
+    *,
+    encoding: str = "float32-le",
+) -> tuple[str, str]:
+    if _evidence_archive is not None:
+        return _evidence_archive.compute_vector_digests(
+            backend=backend,
+            model=model,
+            dimensions=dimensions,
+            raw=raw,
+            encoding=encoding,
+        )
+    spec = _vector_artifact_spec_bytes(backend, model, dimensions, encoding)
+    return (
+        hashlib.sha256(spec + b"\0" + raw).hexdigest(),
+        hashlib.sha256(raw).hexdigest(),
+    )
+
+
+def _archive_used_bytes(connection) -> int:
+    if _evidence_archive is not None:
+        return _evidence_archive.archive_used_bytes(connection)
+    return _decision_evidence._evidence_used_bytes(connection)
 
 
 def _snapshot(
     item: Mapping[str, Any],
     fields: Iterable[str],
     *,
-    state: _RawJsonState | None = None,
+    state: Any = None,
 ) -> dict[str, Any]:
+    if _evidence_archive is not None:
+        return _evidence_archive.snapshot_record(
+            item,
+            fields,
+            error_cls=_LimitError,
+            invalid_reason="invalid_input_row",
+            state=state,
+        )
     if not isinstance(item, Mapping):
         raise _LimitError("invalid_input_row")
-    pairs: list[tuple[str, Any]] = []
-    for field in fields:
-        if field not in item:
-            continue
-        value = _json_value(item[field], state=state)
-        if isinstance(value, str) and len(value.encode("utf-8")) > MAX_SCORING_FIELD_BYTES:
-            raise _LimitError("field_limit_exceeded")
-        pairs.append((field, value))
+    pairs = [
+        (field, _json_value(item[field], state=state))
+        for field in fields
+        if field in item
+    ]
     return _TrackedDict(pairs, state=state) if state is not None else dict(pairs)
 
 
 def _vector_values(vector: Any) -> tuple[bytes, int]:
+    if _evidence_archive is not None:
+        return _evidence_archive.encode_float32_vector(
+            vector,
+            max_dimensions=MAX_SCORING_VECTOR_DIMENSIONS,
+            error_cls=_LimitError,
+        )
     try:
         values = np.asarray(vector, dtype=np.float32)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -112,6 +232,14 @@ def _vector_values(vector: Any) -> tuple[bytes, int]:
 def _vector_cache_rows(
     connection, *, backend: str, model: str, entities: list[tuple[str, int]]
 ):
+    if _evidence_archive is not None:
+        return _evidence_archive.query_embedding_cache_rows(
+            connection,
+            backend=backend,
+            model=model,
+            entities=entities,
+            batch_size=400,
+        )
     found = {}
     for entity_type in ("read", "candidate"):
         entity_ids = [entity_id for kind, entity_id in entities if kind == entity_type]
@@ -129,7 +257,8 @@ def _vector_cache_rows(
             found.update(
                 {
                     (entity_type, int(row["entity_id"])): (
-                        str(row["content_hash"] or ""), int(row["dimensions"] or 0)
+                        str(row["content_hash"] or ""),
+                        0 if isinstance(row["dimensions"], bool) else int(row["dimensions"] or 0),
                     )
                     for row in rows
                 }
@@ -214,14 +343,24 @@ def build_scoring_batch_evidence(
             raise _LimitError("candidate_vector_missing")
 
         raw_state = _RawJsonState()
-        read_snapshots = _TrackedList(
-            (_snapshot(item, READ_FIELDS, state=raw_state) for item in all_reads),
-            state=raw_state,
-        )
-        read_identity = _TrackedList(
-            (_snapshot(item, IDENTITY_READ_FIELDS, state=raw_state) for item in all_reads),
-            state=raw_state,
-        )
+        read_snapshots_list: list[dict[str, Any]] = []
+        read_identity_list: list[dict[str, Any]] = []
+        for item in all_reads:
+            snap = _snapshot(item, READ_FIELDS, state=raw_state)
+            read_snapshots_list.append(snap)
+            id_pairs: list[tuple[str, Any]] = []
+            for field in IDENTITY_READ_FIELDS:
+                if field not in item:
+                    continue
+                if field in snap and (
+                    snap[field] is None or isinstance(snap[field], (str, int, float, bool))
+                ):
+                    id_pairs.append((field, snap[field]))
+                else:
+                    id_pairs.append((field, _json_value(item[field], state=raw_state)))
+            read_identity_list.append(_TrackedDict(id_pairs, state=raw_state))
+        read_snapshots = _TrackedList(read_snapshots_list, state=raw_state)
+        read_identity = _TrackedList(read_identity_list, state=raw_state)
         rated_read_ids = [int(item["id"]) for item in reads]
         rated_read_snapshots = _TrackedList(
             (_snapshot(item, READ_FIELDS, state=raw_state) for item in reads),
@@ -297,7 +436,7 @@ def build_scoring_batch_evidence(
                 if isinstance(precomputed_candidate_hashes, Mapping)
                 else None
             )
-            if isinstance(precomputed_cand_hash, str) and precomputed_cand_hash:
+            if _is_hex64(precomputed_cand_hash):
                 input_text_hash = precomputed_cand_hash
             else:
                 input_text_hash = content_hash(document(dict(candidate_input)))
@@ -337,7 +476,7 @@ def build_scoring_batch_evidence(
                 if isinstance(precomputed_read_hashes, Mapping)
                 else None
             )
-            if isinstance(precomputed_r_hash, str) and precomputed_r_hash:
+            if _is_hex64(precomputed_r_hash):
                 source_hashes[read_key] = precomputed_r_hash
             else:
                 source_hashes[read_key] = content_hash(document(dict(read)))
@@ -382,7 +521,10 @@ def build_scoring_batch_evidence(
             for read_id in rated_read_ids:
                 if read_id in resolved_read_rows:
                     stored_h, stored_d = resolved_read_rows[read_id]
-                    vector_rows[("read", read_id)] = (str(stored_h or ""), int(stored_d or 0))
+                    vector_rows[("read", read_id)] = (
+                        str(stored_h or ""),
+                        0 if isinstance(stored_d, bool) else int(stored_d or 0),
+                    )
                 elif resolved_queried_reads is None or read_id not in resolved_queried_reads:
                     missing_entities.append(("read", read_id))
         else:
@@ -394,7 +536,7 @@ def build_scoring_batch_evidence(
                     stored_h, stored_d = resolved_cand_rows[candidate_id]
                     vector_rows[("candidate", candidate_id)] = (
                         str(stored_h or ""),
-                        int(stored_d or 0),
+                        0 if isinstance(stored_d, bool) else int(stored_d or 0),
                     )
                 elif (
                     resolved_queried_cands is None
@@ -436,11 +578,9 @@ def build_scoring_batch_evidence(
                 raise _LimitError("vector_bytes_exceeded")
             source_hash = source_hashes[key]
             stored_hash, stored_dimensions = vector_rows.get(key, ("", 0))
-            artifact_spec = _vector_spec_bytes(
-                configured_backend, configured_model, dimensions
+            artifact_hash, vector_sha256 = _compute_vector_digests(
+                configured_backend, configured_model, dimensions, raw
             )
-            artifact_hash = hashlib.sha256(artifact_spec + b"\0" + raw).hexdigest()
-            vector_sha256 = hashlib.sha256(raw).hexdigest()
             manifest_pairs = [
                 ("entity_type", entity_type),
                 ("entity_id", int(entity_id)),
@@ -471,7 +611,7 @@ def build_scoring_batch_evidence(
                 _TrackedDict([*manifest_pairs, ("vector_bytes", raw)], state=raw_state)
             )
 
-        lineage = _runtime_source_lineage()
+        lineage = _decision_evidence._runtime_source_lineage()
         try:
             import sklearn
             sklearn_version = str(sklearn.__version__)
@@ -574,6 +714,13 @@ def build_scoring_batch_evidence(
 
 
 def _bounded_list(values, limit: int, reason: str) -> list[Any]:
+    if _evidence_archive is not None:
+        return _evidence_archive.bounded_materialize(
+            values,
+            limit=limit,
+            error_cls=_LimitError,
+            reason=reason,
+        )
     result = []
     for value in values:
         if len(result) >= limit:
@@ -582,15 +729,268 @@ def _bounded_list(values, limit: int, reason: str) -> list[Any]:
     return result
 
 
+def _validate_json_value_for_persist(value: Any, *, depth: int = 0) -> Any:
+    try:
+        return _json_value(value, depth=depth)
+    except _EvidenceLimitError as exc:
+        raise _LimitError(exc.reason) from exc
+
+
+def _positive_int(value: Any, reason: str) -> int:
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise _LimitError(reason)
+    return int(value)
+
+
+def _finite_number(value: Any, reason: str) -> float:
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _LimitError(reason)
+    result = float(value)
+    if not math.isfinite(result):
+        raise _LimitError(reason)
+    return result
+
+
+def _revalidate_projected_row(
+    row: Mapping[str, Any], fields: tuple[str, ...]
+) -> dict[str, Any]:
+    if not isinstance(row, Mapping):
+        raise _LimitError("invalid_input_row")
+    if len(row) > 128:
+        raise _LimitError("field_item_limit_exceeded")
+    validated_all: dict[str, Any] = {}
+    for key, val in row.items():
+        if not isinstance(key, str) or len(key) > 128:
+            raise _LimitError("invalid_json_key")
+        validated_all[key] = _validate_json_value_for_persist(val, depth=1)
+    return {field: validated_all[field] for field in fields if field in validated_all}
+
+
+def _revalidate_scoring_snapshot(
+    evidence: Mapping[str, Any],
+    *,
+    schema_version: int,
+    captured_at: str,
+    history_ids: list[int],
+    rated_input_ids: list[int],
+    candidate_records: list[tuple[int, float, str, str]],
+    vector_records: list[tuple[str, int, str, str, int, bytes, str, str]],
+) -> dict[str, Any]:
+    """Re-validate and project a mutated or caller-provided scoring batch snapshot."""
+
+    raw_read_history = evidence["read_history"]
+    raw_read_identity = evidence["read_identity_projection"]
+    raw_rated_reads = evidence["rated_read_inputs"]
+    raw_cand_inputs = evidence["candidate_inputs"]
+    raw_cand_outputs = evidence["candidate_outputs"]
+    raw_vectors = evidence["vectors"]
+    raw_policy = evidence["policy"]
+    raw_input_selection = evidence["input_selection"]
+
+    if len(raw_cand_inputs) > MAX_SCORING_CANDIDATES or len(raw_cand_outputs) > MAX_SCORING_CANDIDATES:
+        raise _LimitError("candidate_limit_exceeded")
+    if len(raw_vectors) > MAX_SCORING_VECTORS:
+        raise _LimitError("vector_count_exceeded")
+
+    validated_read_history = [
+        _revalidate_projected_row(row, READ_FIELDS) for row in raw_read_history
+    ]
+    validated_read_identity = [
+        _revalidate_projected_row(row, IDENTITY_READ_FIELDS) for row in raw_read_identity
+    ]
+    validated_rated_reads = [
+        _revalidate_projected_row(row, READ_FIELDS) for row in raw_rated_reads
+    ]
+    rated_by_id = {int(row["id"]): row for row in validated_rated_reads}
+
+    validated_cand_inputs: list[dict[str, Any]] = []
+    cand_in_by_id: dict[int, dict[str, Any]] = {}
+    for row in raw_cand_inputs:
+        proj = _revalidate_projected_row(row, CANDIDATE_FIELDS)
+        cid = _positive_int(proj.get("id"), "invalid_candidate_manifest")
+        if cid in cand_in_by_id:
+            raise _LimitError("invalid_candidate_manifest")
+        cand_in_by_id[cid] = proj
+        validated_cand_inputs.append(proj)
+
+    validated_cand_outputs: list[dict[str, Any]] = []
+    cand_out_by_id: dict[int, dict[str, Any]] = {}
+    for row in raw_cand_outputs:
+        if not isinstance(row, Mapping):
+            raise _LimitError("invalid_candidate_output")
+        validated_out = _validate_json_value_for_persist(row, depth=1)
+        cid = _positive_int(validated_out.get("candidate_id"), "invalid_candidate_output")
+        if cid in cand_out_by_id:
+            raise _LimitError("invalid_candidate_manifest")
+        _finite_number(validated_out.get("score"), "invalid_candidate_output")
+        _finite_number(validated_out.get("metadata_confidence"), "invalid_candidate_output")
+        if not isinstance(validated_out.get("explanation"), list):
+            raise _LimitError("invalid_candidate_output")
+        if schema_version >= 2:
+            _finite_number(validated_out.get("base_score"), "invalid_candidate_output")
+            _finite_number(validated_out.get("shelf_boost"), "invalid_candidate_output")
+            if "on_goodreads_to_read" in validated_out and not isinstance(
+                validated_out["on_goodreads_to_read"], bool
+            ):
+                raise _LimitError("invalid_candidate_output")
+        cand_out_by_id[cid] = validated_out
+        validated_cand_outputs.append(validated_out)
+
+    link_by_id = {
+        cid: (score, id_hash, in_hash)
+        for cid, score, id_hash, in_hash in candidate_records
+    }
+    if (
+        len(link_by_id) != len(candidate_records)
+        or set(cand_in_by_id) != set(link_by_id)
+        or set(cand_out_by_id) != set(link_by_id)
+    ):
+        raise _LimitError("invalid_candidate_manifest")
+    for cid, (link_score, link_id_hash, link_in_hash) in link_by_id.items():
+        cand_in = cand_in_by_id[cid]
+        cand_out = cand_out_by_id[cid]
+        if float(cand_out["score"]) != link_score:
+            raise _LimitError("invalid_candidate_manifest")
+        if _identity_hash(cand_in.get("title"), cand_in.get("author")) != link_id_hash:
+            raise _LimitError("invalid_candidate_manifest")
+        if content_hash(document(dict(cand_in))) != link_in_hash:
+            raise _LimitError("invalid_candidate_manifest")
+
+    artifact_by_key = {
+        (etype, eid): (backend, model, dims, artifact_hash, vec_sha256)
+        for etype, eid, backend, model, dims, _raw, artifact_hash, vec_sha256 in vector_records
+    }
+    read_vec_ids = {eid for (etype, eid) in artifact_by_key if etype == "read"}
+    cand_vec_ids = {eid for (etype, eid) in artifact_by_key if etype == "candidate"}
+    if (
+        read_vec_ids != set(rated_input_ids)
+        or cand_vec_ids != set(link_by_id)
+        or len(raw_vectors) != len(artifact_by_key)
+    ):
+        raise _LimitError("invalid_vector_artifact")
+
+    validated_vectors: list[dict[str, Any]] = []
+    seen_manifest_keys: set[tuple[str, int]] = set()
+    for manifest_item in raw_vectors:
+        if not isinstance(manifest_item, Mapping) or "vector_bytes" in manifest_item:
+            raise _LimitError("invalid_vector_artifact")
+        validated_vec = _validate_json_value_for_persist(manifest_item, depth=1)
+        m_type = str(validated_vec.get("entity_type") or "")
+        m_id = _positive_int(validated_vec.get("entity_id"), "invalid_vector_artifact")
+        m_key = (m_type, m_id)
+        if m_key in seen_manifest_keys or m_key not in artifact_by_key:
+            raise _LimitError("invalid_vector_artifact")
+        seen_manifest_keys.add(m_key)
+        exp_backend, exp_model, exp_dims, exp_artifact_hash, exp_vec_sha = artifact_by_key[m_key]
+        if (
+            validated_vec.get("backend") != exp_backend
+            or validated_vec.get("model") != exp_model
+            or validated_vec.get("dimensions") != exp_dims
+            or validated_vec.get("encoding") != "float32-le"
+        ):
+            raise _LimitError("invalid_vector_artifact")
+        if (
+            validated_vec.get("artifact_hash") != exp_artifact_hash
+            or validated_vec.get("vector_sha256") != exp_vec_sha
+        ):
+            raise _LimitError("invalid_vector_checksum")
+        source_hash = validated_vec.get("source_content_hash")
+        if not _is_hex64(source_hash):
+            raise _LimitError("invalid_vector_artifact")
+        if m_type == "candidate":
+            if source_hash != link_by_id[m_id][2]:
+                raise _LimitError("invalid_candidate_manifest")
+        elif source_hash != content_hash(document(dict(rated_by_id[m_id]))):
+            raise _LimitError("invalid_read_manifest")
+        validated_vectors.append(validated_vec)
+
+    validated_policy = _validate_json_value_for_persist(raw_policy, depth=1)
+
+    if len(raw_input_selection) > 128:
+        raise _LimitError("field_item_limit_exceeded")
+    raw_sel_rated_ids = raw_input_selection.get("rated_read_ids")
+    if not isinstance(raw_sel_rated_ids, list) or len(raw_sel_rated_ids) > MAX_SCORING_READS:
+        raise _LimitError("invalid_read_manifest")
+    sel_rated_ids = [_positive_int(rid, "invalid_read_manifest") for rid in raw_sel_rated_ids]
+    if sel_rated_ids != rated_input_ids:
+        raise _LimitError("invalid_read_manifest")
+    if "candidate_count" in raw_input_selection:
+        raw_cand_count = raw_input_selection["candidate_count"]
+        if isinstance(raw_cand_count, np.generic):
+            raw_cand_count = raw_cand_count.item()
+        if (
+            isinstance(raw_cand_count, bool)
+            or not isinstance(raw_cand_count, int)
+            or int(raw_cand_count) != len(validated_cand_inputs)
+        ):
+            raise _LimitError("invalid_candidate_manifest")
+    validated_input_selection: dict[str, Any] = {}
+    for key, val in raw_input_selection.items():
+        if not isinstance(key, str) or len(key) > 128:
+            raise _LimitError("invalid_json_key")
+        if key == "rated_read_ids":
+            validated_input_selection[key] = sel_rated_ids
+        elif isinstance(val, (list, tuple)):
+            if len(val) > MAX_SCORING_CANDIDATES:
+                raise _LimitError("candidate_limit_exceeded")
+            validated_input_selection[key] = [
+                _validate_json_value_for_persist(elem, depth=2) for elem in val
+            ]
+        else:
+            validated_input_selection[key] = _validate_json_value_for_persist(val, depth=2)
+
+    known_top_keys = {
+        "schema_version",
+        "capture_status",
+        "captured_at",
+        "policy",
+        "input_selection",
+        "read_history",
+        "read_identity_projection",
+        "rated_read_inputs",
+        "candidate_inputs",
+        "candidate_outputs",
+        "vectors",
+    }
+    payload_value: dict[str, Any] = {
+        "schema_version": schema_version,
+        "capture_status": "complete",
+        "captured_at": captured_at,
+        "policy": validated_policy,
+        "input_selection": validated_input_selection,
+        "read_history": validated_read_history,
+        "read_identity_projection": validated_read_identity,
+        "rated_read_inputs": validated_rated_reads,
+        "candidate_inputs": validated_cand_inputs,
+        "candidate_outputs": validated_cand_outputs,
+        "vectors": validated_vectors,
+    }
+    for key, val in evidence.items():
+        if not isinstance(key, str) or len(key) > 128:
+            raise _LimitError("invalid_json_key")
+        if key.startswith("_") or key in known_top_keys:
+            continue
+        if isinstance(val, (list, tuple)):
+            if len(val) > MAX_SCORING_CANDIDATES:
+                raise _LimitError("field_item_limit_exceeded")
+            payload_value[key] = [
+                _validate_json_value_for_persist(elem, depth=2) for elem in val
+            ]
+        else:
+            payload_value[key] = _validate_json_value_for_persist(val, depth=1)
+    return payload_value
+
+
 def _insert_incomplete(connection, *, batch_id: str, evidence: Mapping[str, Any], reason: str) -> str:
     bounded_reason = str(reason)[:80]
-    captured_at = str(evidence.get("captured_at") or _utc_now())
+    captured_at = str(evidence.get("captured_at") or _utc_now())[:128]
     marker_bytes = 192 + len(bounded_reason.encode("utf-8")) + len(captured_at.encode("utf-8"))
-    budget = connection.execute(
-        "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"
-    ).fetchone()
-    used_bytes = int(budget["used_bytes"] if budget else 0)
-    if used_bytes + marker_bytes > MAX_STORED_EVIDENCE_BYTES:
+    used_bytes = _archive_used_bytes(connection)
+    if used_bytes + marker_bytes > int(_decision_evidence.MAX_STORED_EVIDENCE_BYTES):
         LOGGER.warning("Scoring batch evidence marker skipped because the shared evidence budget is full")
         return "unavailable"
     connection.execute(
@@ -603,9 +1003,18 @@ def _insert_incomplete(connection, *, batch_id: str, evidence: Mapping[str, Any]
             "incomplete",
             bounded_reason,
             captured_at,
-            max(0, int(evidence.get("read_count") or 0)),
-            max(0, int(evidence.get("candidate_count") or 0)),
-            max(0, int(evidence.get("vector_count") or 0)),
+            max(0, int(evidence.get("read_count") or 0))
+            if not isinstance(evidence.get("read_count"), bool)
+            and isinstance(evidence.get("read_count"), int)
+            else 0,
+            max(0, int(evidence.get("candidate_count") or 0))
+            if not isinstance(evidence.get("candidate_count"), bool)
+            and isinstance(evidence.get("candidate_count"), int)
+            else 0,
+            max(0, int(evidence.get("vector_count") or 0))
+            if not isinstance(evidence.get("vector_count"), bool)
+            and isinstance(evidence.get("vector_count"), int)
+            else 0,
         ),
     )
     return "incomplete"
@@ -621,8 +1030,9 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
             evidence=evidence,
             reason=str(evidence.get("reason") or "capture_unavailable"),
         )
+    raw_schema_version = evidence.get("schema_version")
     try:
-        schema_version = int(evidence.get("schema_version") or 0)
+        schema_version = 0 if isinstance(raw_schema_version, bool) else int(raw_schema_version or 0)
     except (TypeError, ValueError, OverflowError):
         schema_version = 0
     if schema_version not in SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS:
@@ -633,8 +1043,13 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
         not isinstance(artifacts, list)
         or not isinstance(candidates, list)
         or not isinstance(evidence.get("read_history"), list)
+        or not isinstance(evidence.get("read_identity_projection"), list)
+        or not isinstance(evidence.get("rated_read_inputs"), list)
+        or not isinstance(evidence.get("candidate_inputs"), list)
         or not isinstance(evidence.get("candidate_outputs"), list)
         or not isinstance(evidence.get("vectors"), list)
+        or not isinstance(evidence.get("policy"), Mapping)
+        or not isinstance(evidence.get("input_selection"), Mapping)
         or ("_raw_json" in evidence and not isinstance(evidence.get("_raw_json"), bytes))
     ):
         return _insert_incomplete(connection, batch_id=batch_id, evidence=evidence, reason="invalid_batch_manifest")
@@ -647,13 +1062,18 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
         and isinstance(raw_state.raw_json, bytes)
         and evidence.get("_raw_json") is raw_state.raw_json
     )
-    vector_records = []
+    vector_records: list[tuple[str, int, str, str, int, bytes, str, str]] = []
     try:
+        if len(artifacts) > MAX_SCORING_VECTORS:
+            raise _LimitError("vector_count_exceeded")
+        vector_bytes_total = 0
+        seen_vector_keys: set[tuple[str, int]] = set()
         for descriptor in artifacts:
             if not isinstance(descriptor, Mapping):
-                raise _LimitError("invalid_vector_artifact")
+                raise TypeError("Vector artifact must be a mapping")
             raw = descriptor.get("vector_bytes")
-            dimensions = int(descriptor.get("dimensions") or 0)
+            raw_dims = descriptor.get("dimensions")
+            dimensions = 0 if isinstance(raw_dims, bool) else int(raw_dims or 0)
             if (
                 not isinstance(raw, bytes)
                 or not raw
@@ -663,74 +1083,125 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
                 or descriptor.get("encoding") != "float32-le"
             ):
                 raise _LimitError("invalid_vector_artifact")
+            vector_bytes_total += len(raw)
+            if vector_bytes_total > MAX_SCORING_VECTOR_BYTES:
+                raise _LimitError("vector_bytes_exceeded")
             backend = _safe_identifier(descriptor.get("backend"))
             model = _safe_identifier(descriptor.get("model"))
             entity_type = str(descriptor.get("entity_type") or "")
-            entity_id = int(descriptor.get("entity_id") or 0)
+            raw_eid = descriptor.get("entity_id")
+            entity_id = 0 if isinstance(raw_eid, bool) else int(raw_eid or 0)
             if entity_type not in {"read", "candidate"} or entity_id <= 0:
                 raise _LimitError("invalid_vector_artifact")
+            vec_key = (entity_type, entity_id)
+            if vec_key in seen_vector_keys:
+                raise _LimitError("duplicate_vector_identity")
+            seen_vector_keys.add(vec_key)
             if (
                 unmodified_raw_json
-                and isinstance(descriptor.get("artifact_hash"), str)
-                and re.fullmatch(r"[0-9a-f]{64}", descriptor["artifact_hash"])
-                and isinstance(descriptor.get("vector_sha256"), str)
-                and re.fullmatch(r"[0-9a-f]{64}", descriptor["vector_sha256"])
+                and _is_hex64(descriptor.get("artifact_hash"))
+                and _is_hex64(descriptor.get("vector_sha256"))
             ):
                 artifact_hash = descriptor["artifact_hash"]
+                vector_sha256 = descriptor["vector_sha256"]
             else:
-                spec = _vector_spec_bytes(backend, model, dimensions)
-                artifact_hash = hashlib.sha256(spec + b"\0" + raw).hexdigest()
+                if not np.isfinite(np.frombuffer(raw, dtype="<f4")).all():
+                    raise _LimitError("invalid_vector_artifact")
+                artifact_hash, vector_sha256 = _compute_vector_digests(
+                    backend, model, dimensions, raw
+                )
                 if (
                     descriptor.get("artifact_hash") != artifact_hash
-                    or descriptor.get("vector_sha256") != hashlib.sha256(raw).hexdigest()
+                    or descriptor.get("vector_sha256") != vector_sha256
                 ):
                     raise _LimitError("invalid_vector_checksum")
-            vector_records.append((entity_type, entity_id, backend, model, dimensions, raw, artifact_hash))
+            vector_records.append(
+                (entity_type, entity_id, backend, model, dimensions, raw, artifact_hash, vector_sha256)
+            )
 
-        candidate_records = []
+        if len(candidates) > MAX_SCORING_CANDIDATES:
+            raise _LimitError("candidate_limit_exceeded")
+        candidate_records: list[tuple[int, float, str, str]] = []
+        seen_candidate_ids: set[int] = set()
         for item in candidates:
             if not isinstance(item, Mapping):
                 raise _LimitError("invalid_candidate_manifest")
-            candidate_id = int(item.get("candidate_id") or 0)
-            score = float(item.get("score"))
+            candidate_id = _positive_int(item.get("candidate_id"), "invalid_candidate_manifest")
+            if candidate_id in seen_candidate_ids:
+                raise _LimitError("invalid_candidate_manifest")
+            seen_candidate_ids.add(candidate_id)
+            score = _finite_number(item.get("score"), "invalid_candidate_manifest")
             identity_hash = str(item.get("identity_hash") or "")
             input_hash = str(item.get("input_content_hash") or "")
-            if (
-                candidate_id <= 0
-                or not math.isfinite(score)
-                or not re.fullmatch(r"[0-9a-f]{64}", identity_hash)
-                or not re.fullmatch(r"[0-9a-f]{64}", input_hash)
-            ):
+            if not _is_hex64(identity_hash) or not _is_hex64(input_hash):
                 raise _LimitError("invalid_candidate_manifest")
             candidate_records.append((candidate_id, score, identity_hash, input_hash))
         reference_bytes = 96 * len(vector_records) + sum(
             96 + len(identity_hash) + len(input_hash)
             for _, _, identity_hash, input_hash in candidate_records
         )
-        history_ids = [int(item["id"]) for item in evidence.get("read_history", [])]
+
+        raw_read_history = evidence["read_history"]
+        raw_read_identity = evidence["read_identity_projection"]
+        raw_rated_reads = evidence["rated_read_inputs"]
+        if (
+            len(raw_read_history) > MAX_SCORING_READS
+            or len(raw_read_identity) > MAX_SCORING_READS
+            or len(raw_rated_reads) > MAX_SCORING_READS
+        ):
+            raise _LimitError("read_limit_exceeded")
+        for read_seq in (raw_read_history, raw_read_identity, raw_rated_reads):
+            if any(not isinstance(row, Mapping) for row in read_seq):
+                raise _LimitError("invalid_input_row")
+        history_ids = [
+            _positive_int(item.get("id"), "invalid_read_manifest")
+            for item in raw_read_history
+        ]
+        identity_ids = [
+            _positive_int(item.get("id"), "invalid_read_manifest")
+            for item in raw_read_identity
+        ]
         rated_input_ids = [
-            int(item["id"]) for item in evidence.get("rated_read_inputs", [])
+            _positive_int(item.get("id"), "invalid_read_manifest")
+            for item in raw_rated_reads
         ]
         read_ids = sorted(set(history_ids) | set(rated_input_ids))
         history_count = len(history_ids)
+        raw_read_count = evidence.get("read_count", history_count)
+        if isinstance(raw_read_count, np.generic):
+            raw_read_count = raw_read_count.item()
         if (
-            history_count != int(evidence.get("read_count", history_count))
+            isinstance(raw_read_count, bool)
+            or not isinstance(raw_read_count, int)
+            or history_count != int(raw_read_count)
+            or identity_ids != history_ids
             or len(set(history_ids)) != len(history_ids)
             or len(set(rated_input_ids)) != len(rated_input_ids)
-            or any(read_id <= 0 for read_id in read_ids)
         ):
             raise _LimitError("invalid_read_manifest")
         read_reference_bytes = 64 * len(read_ids)
-        captured_at = str(evidence.get("captured_at") or _utc_now())
+
+        raw_captured_at = evidence.get("captured_at")
+        if raw_captured_at is None or raw_captured_at == "":
+            captured_at = _utc_now()
+        elif isinstance(raw_captured_at, str) and len(raw_captured_at) <= 128:
+            captured_at = raw_captured_at
+        else:
+            raise _LimitError("invalid_batch_manifest")
         header_bytes = 192 + len(captured_at.encode("utf-8"))
+
         if unmodified_raw_json and isinstance(raw_state.raw_json, bytes):
             raw_json = raw_state.raw_json
         else:
-            payload_value = {
-                key: value
-                for key, value in evidence.items()
-                if not key.startswith("_")
-            }
+            payload_value = _revalidate_scoring_snapshot(
+                evidence,
+                schema_version=schema_version,
+                captured_at=captured_at,
+                history_ids=history_ids,
+                rated_input_ids=rated_input_ids,
+                candidate_records=candidate_records,
+                vector_records=vector_records,
+            )
             raw_json = _canonical_json(payload_value)
         if len(raw_json) > MAX_SCORING_JSON_BYTES:
             raise _LimitError("storage_quota_exceeded")
@@ -738,9 +1209,10 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
         if len(packed) > MAX_SCORING_JSON_BYTES:
             raise _LimitError("storage_quota_exceeded")
         unique_vector_bytes: dict[str, int] = {}
-        for _etype, _eid, _backend, _model, _dims, raw, artifact_hash in vector_records:
+        for _etype, _eid, _backend, _model, _dims, raw, artifact_hash, _vec_sha in vector_records:
             unique_vector_bytes.setdefault(artifact_hash, len(raw))
-        rotate_recommendation_evidence_if_needed(
+        quota_bytes = int(_decision_evidence.MAX_STORED_EVIDENCE_BYTES)
+        rotation = _decision_evidence.rotate_recommendation_evidence_if_needed(
             connection,
             incoming_bytes=(
                 header_bytes
@@ -749,7 +1221,7 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
                 + reference_bytes
                 + read_reference_bytes
             ),
-            max_bytes=MAX_STORED_EVIDENCE_BYTES,
+            max_bytes=quota_bytes,
         )
         existing_hashes: set[str] = set()
         ordered_hashes = list(unique_vector_bytes)
@@ -768,10 +1240,11 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
             for artifact_hash, byte_len in unique_vector_bytes.items()
             if artifact_hash not in existing_hashes
         )
-        budget_row = connection.execute(
-            "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"
-        ).fetchone()
-        used_bytes = int(budget_row["used_bytes"] if budget_row else 0)
+        used_bytes = (
+            int(rotation["used_bytes_after"])
+            if isinstance(rotation, Mapping) and "used_bytes_after" in rotation
+            else _archive_used_bytes(connection)
+        )
         if (
             used_bytes
             + header_bytes
@@ -779,7 +1252,7 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
             + new_vector_bytes
             + reference_bytes
             + read_reference_bytes
-            > MAX_STORED_EVIDENCE_BYTES
+            > quota_bytes
         ):
             raise _LimitError("storage_quota_exceeded")
     except _LimitError as exc:
@@ -804,12 +1277,12 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
             packed,
             payload_sha256,
             len(raw_json),
-            len(evidence["read_history"]),
-            len(evidence["candidate_outputs"]),
+            history_count,
+            len(candidate_records),
             len(vector_records),
         ),
     )
-    for entity_type, entity_id, backend, model, dimensions, raw, artifact_hash in vector_records:
+    for entity_type, entity_id, backend, model, dimensions, raw, artifact_hash, _vec_sha in vector_records:
         connection.execute(
             "INSERT OR IGNORE INTO recommendation_evidence_vectors(" 
             "artifact_hash,backend,model,dimensions,encoding,vector) VALUES(?,?,?,?,?,?)",
@@ -913,16 +1386,18 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
             raise ValueError("Scoring batch vector artifact is missing")
         raw = bytes(linked["vector"])
         dimensions = int(linked["dimensions"])
-        spec = _vector_spec_bytes(
+        expected_artifact_hash, expected_vector_sha256 = _compute_vector_digests(
             str(linked["backend"]),
             str(linked["model"]),
             dimensions,
+            raw,
+            encoding=str(linked["encoding"]),
         )
         if (
             linked["encoding"] != "float32-le"
             or len(raw) != dimensions * 4
-            or hashlib.sha256(spec + b"\0" + raw).hexdigest() != descriptor.get("artifact_hash")
-            or hashlib.sha256(raw).hexdigest() != descriptor.get("vector_sha256")
+            or expected_artifact_hash != descriptor.get("artifact_hash")
+            or expected_vector_sha256 != descriptor.get("vector_sha256")
         ):
             raise ValueError("Scoring batch vector checksum does not match")
         vectors.append({**descriptor, "vector_bytes": raw})

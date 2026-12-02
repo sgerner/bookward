@@ -243,8 +243,14 @@ def _provider_vector_values(vectors):
 
 @fenced_async
 async def score_all(backend=None, model=None, url=None, api_key=None, embedder=None):
-    reads = rows("SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id")
     read_history = rows("SELECT * FROM reads ORDER BY id")
+    reads = [
+        dict(row)
+        for row in read_history
+        if isinstance(row.get("rating"), (int, float))
+        and not isinstance(row.get("rating"), bool)
+        and 1 <= row["rating"] <= 5
+    ]
     read_metadata_rows = rows(
         "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
         "FROM read_metadata WHERE verified_work_id!=''"
