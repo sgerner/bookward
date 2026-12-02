@@ -1,0 +1,822 @@
+<script module lang="ts">
+  import { payloadErrorMessage } from "#lib/client-errors.js";
+  import {
+    createReadingHistoryScoreController,
+    READING_HISTORY_SCORE_BATCH_SIZE,
+    type ReadingHistoryScoreControllerState,
+    type ReadingHistoryScorePatch,
+    type ReadingHistorySort,
+  } from "#lib/page-state.js";
+  import type { CachedReadingHistoryEntry } from "./shared-rating-session.js";
+  import type { ReadingHistoryItem } from "./types.js";
+
+  type MountedScoreHost = {
+    getItems: () => readonly ReadingHistoryItem[];
+    setItems: (next: ReadingHistoryItem[]) => void;
+    getContext: () => {
+      isOpen: boolean;
+      ready: boolean;
+      sort: ReadingHistorySort;
+      visibleItems: readonly ReadingHistoryItem[];
+      matchingItems: readonly ReadingHistoryItem[];
+    };
+    getProfileHeaders: () => Record<string, string>;
+    onStateChange: (snapshot: ReadingHistoryScoreControllerState) => void;
+  };
+
+  type ScoreBundle = {
+    controller: ReturnType<
+      typeof createReadingHistoryScoreController<ReadingHistoryItem>
+    >;
+    attach: (host: MountedScoreHost) => () => void;
+  };
+
+  const scoreBundles = new WeakMap<CachedReadingHistoryEntry, ScoreBundle>();
+
+  function getOrCreateScoreBundle(
+    entry: CachedReadingHistoryEntry,
+  ): ScoreBundle {
+    const existing = scoreBundles.get(entry);
+    if (existing) return existing;
+
+    let currentHost: MountedScoreHost | null = null;
+    let lastProfileHeaders: Record<string, string> = {};
+
+    const controller = createReadingHistoryScoreController<ReadingHistoryItem>({
+      getItems: () => (currentHost ? currentHost.getItems() : entry.items),
+      setItems: (next) => {
+        entry.items = next;
+        currentHost?.setItems(next);
+      },
+      getContext: () => {
+        if (!currentHost) {
+          return {
+            isOpen: false,
+            ready: entry.state === "ready",
+            sort: "recent",
+            visibleItems: [],
+            matchingItems: [],
+          };
+        }
+        return currentHost.getContext();
+      },
+      batchSize: READING_HISTORY_SCORE_BATCH_SIZE,
+      fetchBatch: async (ids) => {
+        if (currentHost) {
+          lastProfileHeaders = currentHost.getProfileHeaders();
+        }
+        const response = await fetch(
+          `/api/reading-history/scores?ids=${ids.join(",")}`,
+          { headers: lastProfileHeaders },
+        );
+        const payload = (await response.json().catch(() => ({}))) as {
+          scores?: ReadingHistoryScorePatch[];
+          message?: string;
+          detail?: string;
+        };
+        return {
+          ok: response.ok,
+          status: response.status,
+          scores: payload.scores,
+          message: response.ok
+            ? payload.message
+            : payloadErrorMessage(
+                payload,
+                "Reading history scores could not be loaded.",
+              ),
+        };
+      },
+      onStateChange: (snapshot) => {
+        currentHost?.onStateChange(snapshot);
+      },
+    });
+
+    const bundle: ScoreBundle = {
+      controller,
+      attach: (host) => {
+        currentHost = host;
+        lastProfileHeaders = host.getProfileHeaders();
+        entry.isPanelMounted = true;
+        host.onStateChange(controller.getState());
+        return () => {
+          if (currentHost === host) {
+            currentHost = null;
+            entry.isPanelMounted = false;
+          }
+        };
+      },
+    };
+
+    scoreBundles.set(entry, bundle);
+    return bundle;
+  }
+</script>
+
+<script lang="ts">
+  import { onDestroy, tick, untrack } from "svelte";
+  import { ArrowRight, BookOpen, ChevronDown, RefreshCw } from "@lucide/svelte";
+  import InlineAlert from "#lib/components/InlineAlert.svelte";
+  import LabeledSelect from "#lib/components/LabeledSelect.svelte";
+  import StarRating from "#lib/components/StarRating.svelte";
+  import StarRatingBadge from "#lib/components/StarRatingBadge.svelte";
+  import { formatReadingHistoryStatus } from "#lib/live-status.js";
+  import {
+    captureReadHistoryDateFocus,
+    reconcileReadHistoryDateFocus,
+  } from "#lib/pending-focus.js";
+  import {
+    isScoreReadingHistorySort,
+    sortReadingHistory,
+  } from "#lib/page-state.js";
+  import { applyRatingOverrides } from "#lib/reading-history-ratings.js";
+  import { formatReadingSourceLabel } from "#lib/reading-sources.js";
+  import {
+    getOrCreateReadingHistoryCacheEntry,
+    getSharedRatingSession,
+    markCachedReadingHistoryRating,
+  } from "./shared-rating-session.js";
+
+  let {
+    cacheKey,
+    sessionKey,
+    isOpen = true,
+    serverHistory,
+    decisionsSearch,
+    visibleCount = $bindable(30),
+    statusMessage = $bindable(""),
+    immediate = $bindable(false),
+    todayIsoDate,
+    profileHeaders,
+    announceActionSuccess,
+    announceActionError,
+    onHistoryItemRated,
+  }: {
+    cacheKey: object;
+    sessionKey: object;
+    isOpen?: boolean;
+    serverHistory: unknown;
+    decisionsSearch: string;
+    visibleCount?: number;
+    statusMessage?: string;
+    immediate?: boolean;
+    todayIsoDate: string;
+    profileHeaders: Record<string, string>;
+    announceActionSuccess: (message: string) => void;
+    announceActionError: (message: string) => void;
+    onHistoryItemRated?: (id: number, rating: number | null) => void;
+  } = $props();
+
+  const initialCache = untrack(() =>
+    getOrCreateReadingHistoryCacheEntry(cacheKey),
+  );
+  let activeCacheKey: object = untrack(() => cacheKey);
+  let activeScoreBundle = getOrCreateScoreBundle(initialCache);
+  const initialScoreSnapshot = activeScoreBundle.controller.getState();
+
+  let readingHistory = $state<ReadingHistoryItem[]>(initialCache.items);
+  let readingHistoryState = $state<"idle" | "loading" | "ready" | "error">(
+    initialCache.state === "loading" ? "idle" : initialCache.state,
+  );
+  let readingHistoryError = $state(initialCache.error);
+  let readingHistoryScoreState = $state<"idle" | "loading" | "ready" | "error">(
+    initialScoreSnapshot.state,
+  );
+  let readingHistoryScoreError = $state(initialScoreSnapshot.error);
+  let readingHistoryGeneration = 0;
+  let scoredReadingHistoryCount = $state(initialScoreSnapshot.scoredCount);
+  let bufferedReadingHistoryScoreCount = $state(
+    initialScoreSnapshot.bufferedCount,
+  );
+  let attemptedReadingHistoryScoreIds = $state<ReadonlySet<number>>(
+    initialScoreSnapshot.attemptedIds,
+  );
+  let readingHistoryRatingFilter = $state<"all" | "rated" | "unrated">("all");
+  let readingHistorySourceFilter = $state("all");
+  let readingHistorySort = $state<ReadingHistorySort>("recent");
+  let expandedReadingDetails = $state<number[]>([]);
+  let readDateDrafts = $state<Record<number, string>>({});
+  let pendingReadDateIds = $state(new Set<number>());
+
+  const ratingSession = untrack(() => getSharedRatingSession(sessionKey));
+  let historyRatingOverrides = $state<Record<number, number | null>>(
+    ratingSession.getOverrides(),
+  );
+  let pendingRatingIds = $state(ratingSession.getPendingIds());
+
+  function syncCacheSnapshot() {
+    const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
+    entry.items = readingHistory;
+    entry.state = readingHistoryState === "loading" ? "idle" : readingHistoryState;
+    entry.error = readingHistoryError;
+  }
+
+  $effect(() => {
+    ratingSession.setHandlers({
+      getProfileHeaders: () => profileHeaders,
+      announceSuccess: announceActionSuccess,
+      announceError: announceActionError,
+      onItemRated: onHistoryItemRated,
+    });
+  });
+
+  $effect(() => {
+    ratingSession.reconcileHistoryIfChanged(serverHistory);
+  });
+
+  const unsubscribeState = ratingSession.subscribeState(
+    ({ overrides, pendingIds }) => {
+      historyRatingOverrides = overrides;
+      pendingRatingIds = pendingIds;
+    },
+  );
+  const unsubscribeItem = ratingSession.subscribeItemRating((id, rating) => {
+    readingHistory = readingHistory.map((entry) =>
+      entry.id === id ? { ...entry, rating } : entry,
+    );
+    markCachedReadingHistoryRating(activeCacheKey, id, rating);
+  });
+  const unsubscribeScoreRefresh = ratingSession.subscribeScoreRefresh(() => {
+    invalidateReadingHistoryScores();
+  });
+
+  function readingSourceLabel(source: string) {
+    return formatReadingSourceLabel(source);
+  }
+
+  function toDateInputValue(value: string | null): string {
+    if (!value) return "";
+    const match = value.trim().replace(/\//g, "-").match(/^(\d{4}-\d{2}-\d{2})/);
+    return match ? match[1] : "";
+  }
+
+  function formatHistoryDate(value: string | null) {
+    if (!value) return "Not provided";
+    const date = new Date(value);
+    return Number.isNaN(date.valueOf())
+      ? value
+      : date.toLocaleDateString(undefined, {
+          year: "numeric",
+          month: "short",
+          day: "numeric",
+        });
+  }
+
+  function toggleReadingDetails(id: number) {
+    expandedReadingDetails = expandedReadingDetails.includes(id)
+      ? expandedReadingDetails.filter((itemId) => itemId !== id)
+      : [...expandedReadingDetails, id];
+  }
+
+  const synchronizedReadingHistory = $derived(
+    applyRatingOverrides(readingHistory, historyRatingOverrides),
+  );
+
+  const matchingReadingHistory = $derived.by(() => {
+    const query = decisionsSearch.trim().toLowerCase();
+    const matchesRating = (item: ReadingHistoryItem) => {
+      if (readingHistoryRatingFilter === "rated")
+        return item.rating !== null && item.rating > 0;
+      if (readingHistoryRatingFilter === "unrated")
+        return item.rating === null || item.rating <= 0;
+      return true;
+    };
+    const matchesSearch = (item: ReadingHistoryItem) =>
+      !query ||
+      `${item.title} ${item.author} ${item.source}`.toLowerCase().includes(query);
+    return synchronizedReadingHistory.filter(
+      (item) =>
+        matchesSearch(item) &&
+        matchesRating(item) &&
+        (readingHistorySourceFilter === "all" ||
+          item.source === readingHistorySourceFilter),
+    );
+  });
+
+  const readingHistoryScoresPending = $derived.by(() => {
+    if (!isScoreReadingHistorySort(readingHistorySort)) return false;
+    if (
+      readingHistoryScoreState === "loading" ||
+      bufferedReadingHistoryScoreCount > 0
+    ) {
+      return true;
+    }
+    return matchingReadingHistory.some(
+      (item) =>
+        item.algorithm_score === null &&
+        !attemptedReadingHistoryScoreIds.has(item.id),
+    );
+  });
+
+  const filteredReadingHistory = $derived(
+    sortReadingHistory(
+      matchingReadingHistory,
+      readingHistorySort,
+      readingHistoryScoresPending,
+    ),
+  );
+
+  const readingHistorySources = $derived(
+    [...new Set(readingHistory.map((item) => item.source).filter(Boolean))].sort(
+      (left, right) =>
+        readingSourceLabel(left).localeCompare(readingSourceLabel(right)),
+    ),
+  );
+
+  const visibleReadingHistory = $derived(
+    filteredReadingHistory.slice(0, visibleCount),
+  );
+
+  function isReadingHistoryItemScorePending(item: ReadingHistoryItem) {
+    if (item.algorithm_score !== null) return false;
+    if (readingHistoryScoreState === "loading") return true;
+    if (readingHistoryScoreState === "error") return false;
+    return !attemptedReadingHistoryScoreIds.has(item.id);
+  }
+
+  const mountedScoreHost: MountedScoreHost = {
+    getItems: () => readingHistory,
+    setItems: (next) => {
+      readingHistory = next;
+    },
+    getContext: () => ({
+      isOpen,
+      ready: readingHistoryState === "ready",
+      sort: readingHistorySort,
+      visibleItems: visibleReadingHistory,
+      matchingItems: matchingReadingHistory,
+    }),
+    getProfileHeaders: () => profileHeaders,
+    onStateChange: (snapshot) => {
+      readingHistoryScoreState = snapshot.state;
+      readingHistoryScoreError = snapshot.error;
+      scoredReadingHistoryCount = snapshot.scoredCount;
+      bufferedReadingHistoryScoreCount = snapshot.bufferedCount;
+      attemptedReadingHistoryScoreIds = snapshot.attemptedIds;
+    },
+  };
+
+  let detachScoreHost = untrack(() =>
+    activeScoreBundle.attach(mountedScoreHost),
+  );
+
+  onDestroy(() => {
+    readingHistoryGeneration += 1;
+    syncCacheSnapshot();
+    detachScoreHost();
+    unsubscribeState();
+    unsubscribeItem();
+    unsubscribeScoreRefresh();
+  });
+
+  const computedStatusMessage = $derived(
+    formatReadingHistoryStatus({
+      state: readingHistoryState,
+      visibleCount: visibleReadingHistory.length,
+      matchedCount: filteredReadingHistory.length,
+      hasActiveFilter: Boolean(
+        decisionsSearch.trim() ||
+          readingHistoryRatingFilter !== "all" ||
+          readingHistorySourceFilter !== "all",
+      ),
+    }),
+  );
+
+  $effect(() => {
+    statusMessage = computedStatusMessage;
+  });
+
+  async function loadReadingHistory() {
+    if (readingHistoryState === "loading" || readingHistoryState === "ready")
+      return;
+    const generation = ++readingHistoryGeneration;
+    const controller = activeScoreBundle.controller;
+    const scoreGeneration = controller.nextGeneration();
+    readingHistoryState = "loading";
+    immediate = true;
+    readingHistoryError = "";
+    try {
+      const response = await fetch("/api/reading-history", {
+        headers: profileHeaders,
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        items?: ReadingHistoryItem[];
+        message?: string;
+        detail?: string;
+      };
+      if (generation !== readingHistoryGeneration) return;
+      if (!response.ok || !Array.isArray(payload.items)) {
+        throw new Error(
+          payloadErrorMessage(payload, "Reading history could not be loaded."),
+        );
+      }
+      const syncedItems = applyRatingOverrides(
+        payload.items,
+        untrack(() => historyRatingOverrides),
+      );
+      readingHistory = syncedItems;
+      immediate = true;
+      readingHistoryState = "ready";
+      syncCacheSnapshot();
+      if (scoreGeneration === controller.getGeneration()) {
+        void controller.onHistoryLoaded(syncedItems, scoreGeneration);
+      } else {
+        void controller.onHistoryLoaded(
+          syncedItems,
+          controller.getGeneration(),
+        );
+      }
+    } catch (error) {
+      if (generation !== readingHistoryGeneration) return;
+      readingHistoryError =
+        error instanceof Error
+          ? error.message
+          : "Reading history could not be loaded.";
+      readingHistoryState = "error";
+      syncCacheSnapshot();
+    }
+  }
+
+  function invalidateReadingHistoryScores() {
+    const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
+    entry.needsScoreRefresh = false;
+    void activeScoreBundle.controller.invalidate();
+  }
+
+  function ensureReadHistoryItemVisible(itemId: number) {
+    const sortedIndex = filteredReadingHistory.findIndex(
+      (entry) => entry.id === itemId,
+    );
+    if (sortedIndex >= visibleCount) {
+      visibleCount = sortedIndex + 1;
+    }
+  }
+
+  async function saveReadHistoryDate(
+    item: ReadingHistoryItem,
+    explicitReadAt?: string | null,
+  ) {
+    if (pendingReadDateIds.has(item.id)) return;
+    const rawDraft =
+      explicitReadAt !== undefined
+        ? explicitReadAt
+        : (readDateDrafts[item.id] ?? toDateInputValue(item.read_at)).trim();
+    const nextReadAt = rawDraft === null || rawDraft === "" ? null : rawDraft;
+    if (nextReadAt !== null) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(nextReadAt)) {
+        announceActionError("Enter a valid completion date (YYYY-MM-DD).");
+        return;
+      }
+      if (nextReadAt > todayIsoDate) {
+        announceActionError("Completion date cannot be in the future.");
+        return;
+      }
+    }
+    const doc = typeof document !== "undefined" ? document : null;
+    const focusTargetKind = captureReadHistoryDateFocus(doc, item.id);
+    const snapshot = { ...item };
+    const nextPending = new Set(pendingReadDateIds);
+    nextPending.add(item.id);
+    pendingReadDateIds = nextPending;
+    readingHistory = readingHistory.map((entry) =>
+      entry.id === item.id ? { ...entry, read_at: nextReadAt } : entry,
+    );
+    syncCacheSnapshot();
+    if (focusTargetKind) {
+      ensureReadHistoryItemVisible(item.id);
+      void tick().then(() => {
+        reconcileReadHistoryDateFocus({
+          doc,
+          itemId: item.id,
+          targetKind: focusTargetKind,
+        });
+      });
+    }
+    try {
+      const response = await fetch(`/api/reading-history/${item.id}`, {
+        method: "PUT",
+        headers: { "content-type": "application/json", ...profileHeaders },
+        body: JSON.stringify({ read_at: nextReadAt }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        item?: Partial<ReadingHistoryItem> & { id: number };
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Completion date could not be saved."),
+        );
+      }
+      const committed = payload.item;
+      readingHistory = readingHistory.map((entry) =>
+        entry.id === item.id
+          ? {
+              ...entry,
+              read_at:
+                committed && "read_at" in committed
+                  ? (committed.read_at ?? null)
+                  : nextReadAt,
+              ...(committed?.source ? { source: committed.source } : {}),
+            }
+          : entry,
+      );
+      syncCacheSnapshot();
+      const nextDrafts = { ...readDateDrafts };
+      delete nextDrafts[item.id];
+      readDateDrafts = nextDrafts;
+      announceActionSuccess(
+        nextReadAt === null
+          ? `Cleared completion date for "${item.title}".`
+          : `Updated completion date for "${item.title}" to ${nextReadAt}.`,
+      );
+      invalidateReadingHistoryScores();
+    } catch (error) {
+      readingHistory = readingHistory.map((entry) =>
+        entry.id === item.id ? snapshot : entry,
+      );
+      syncCacheSnapshot();
+      announceActionError(
+        error instanceof Error
+          ? error.message
+          : "Completion date could not be saved. Your change was reverted.",
+      );
+    } finally {
+      const donePending = new Set(pendingReadDateIds);
+      donePending.delete(item.id);
+      pendingReadDateIds = donePending;
+      if (focusTargetKind) {
+        ensureReadHistoryItemVisible(item.id);
+        await tick();
+        reconcileReadHistoryDateFocus({
+          doc,
+          itemId: item.id,
+          targetKind: focusTargetKind,
+        });
+      }
+    }
+  }
+
+  $effect(() => {
+    const nextCacheKey = cacheKey;
+    if (nextCacheKey !== activeCacheKey) {
+      detachScoreHost();
+      activeScoreBundle.controller.reset();
+      activeCacheKey = nextCacheKey;
+      readingHistoryGeneration += 1;
+      const entry = getOrCreateReadingHistoryCacheEntry(nextCacheKey);
+      activeScoreBundle = getOrCreateScoreBundle(entry);
+      readingHistory = entry.items;
+      readingHistoryState = entry.state === "loading" ? "idle" : entry.state;
+      readingHistoryError = entry.error;
+      detachScoreHost = activeScoreBundle.attach(mountedScoreHost);
+    }
+
+    if (readingHistoryState === "idle") {
+      void loadReadingHistory();
+      return;
+    }
+
+    if (readingHistoryState === "ready") {
+      const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
+      if (entry.needsScoreRefresh) {
+        entry.needsScoreRefresh = false;
+        void activeScoreBundle.controller.invalidate();
+      }
+    }
+  });
+
+  $effect(() => {
+    const open = isOpen;
+    const ready = readingHistoryState === "ready";
+    const sort = readingHistorySort;
+    const visible = visibleReadingHistory;
+    const matching = matchingReadingHistory;
+    void sort;
+    void visible;
+    void matching;
+    if (!ready) return;
+    untrack(() => {
+      if (open || bufferedReadingHistoryScoreCount > 0) {
+        void activeScoreBundle.controller.sync();
+      }
+    });
+  });
+</script>
+
+<section
+  aria-label="Read books"
+  aria-busy={readingHistoryState === "idle" || readingHistoryState === "loading"}
+  class="min-w-0"
+>
+  {#if readingHistoryState === "ready"}
+    <div class="mb-5 grid gap-3 sm:grid-cols-3" role="group" aria-label="Filter and sort read books">
+      <LabeledSelect
+        id="reading-history-rating-filter"
+        class="block text-sm font-medium text-surface-800-200"
+        selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
+        label="Rating"
+        srLabel="for read books"
+        bind:value={readingHistoryRatingFilter}
+        onchange={() => (immediate = false)}
+      >
+        <option value="all">Any rating</option>
+        <option value="rated">Rated</option>
+        <option value="unrated">Unrated</option>
+      </LabeledSelect>
+      <LabeledSelect
+        class="block text-sm font-medium text-surface-800-200"
+        selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
+        label="Source"
+        srLabel="for read books"
+        bind:value={readingHistorySourceFilter}
+        onchange={() => (immediate = false)}
+      >
+        <option value="all">All sources</option>
+        {#each readingHistorySources as source (source)}
+          <option value={source}>{readingSourceLabel(source)}</option>
+        {/each}
+      </LabeledSelect>
+      <LabeledSelect
+        class="block text-sm font-medium text-surface-800-200"
+        selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
+        label="Sort by"
+        srLabel="for read books"
+        bind:value={readingHistorySort}
+      >
+        <option value="recent">Most recently read</option>
+        <option value="oldest">Oldest read</option>
+        <option value="score_high">Highest Bookward score</option>
+        <option value="score_low">Lowest Bookward score</option>
+        <option value="rating_high">Highest rating</option>
+        <option value="title">Title A–Z</option>
+      </LabeledSelect>
+    </div>
+  {/if}
+  {#if readingHistoryScoreState === "loading"}
+    <p class="mb-4 text-sm text-surface-700-300">
+      Calculating Bookward scores for {scoredReadingHistoryCount} of {readingHistory.length} read books…
+    </p>
+  {:else if readingHistoryScoreState === "error"}
+    <div class="mb-4 flex flex-wrap items-center gap-3">
+      <InlineAlert
+        tone="warning"
+        size="sm"
+        message={`${readingHistoryScoreError} Scores loaded for ${scoredReadingHistoryCount} of ${readingHistory.length} books.`}
+      />
+      <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => void activeScoreBundle.controller.retry()}>Retry scoring</button>
+    </div>
+  {/if}
+  {#if readingHistoryState === "idle" || readingHistoryState === "loading"}
+    <div class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300" aria-busy="true"><RefreshCw size={17} class="animate-spin" />Loading your read books…</div>
+  {:else if readingHistoryState === "error"}
+    <div class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center">
+      <InlineAlert message={readingHistoryError} />
+      <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => void loadReadingHistory()}><RefreshCw size={14} /> Try again</button>
+    </div>
+  {:else if readingHistoryState === "ready" && filteredReadingHistory.length > 0}
+    <p class="mb-3 text-xs text-surface-700-300">Showing {visibleReadingHistory.length} of {filteredReadingHistory.length} books</p>
+    <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      {#each visibleReadingHistory as item (item.id)}
+        <article class="card min-w-0 preset-tonal-success p-4">
+          <div class="flex flex-wrap items-start gap-3">
+            <span class="grid size-9 shrink-0 place-items-center preset-tonal-primary"><BookOpen size={16} /></span>
+            <div class="min-w-0 flex-1 basis-[8rem]">
+              <h2 class="text-reflow font-semibold leading-5 text-surface-950-50">{item.title}</h2>
+              <p class="text-reflow mt-1 text-sm text-surface-700-300">{item.author}</p>
+              <p class="mt-2 text-xs text-surface-700-300">Bookward score <span class="font-semibold text-surface-950-50">{item.algorithm_score === null ? isReadingHistoryItemScorePending(item) ? "Calculating…" : "Unavailable" : `${item.algorithm_score.toFixed(1)} / 100`}</span></p>
+            </div>
+            <div class="ml-auto flex shrink-0 flex-col items-end gap-2">
+              <span class="badge badge-sm preset-tonal-success">Read</span>
+              {#if item.rating !== null && item.rating > 0}
+                <StarRatingBadge rating={item.rating} />
+              {:else}
+                <span class="badge preset-tonal-surface">Unrated</span>
+              {/if}
+            </div>
+          </div>
+          <div class="mt-3 flex flex-col gap-2 border-t border-surface-300-700/40 pt-3">
+            <StarRating
+              value={item.rating}
+              label={`Rating for ${item.title}`}
+              busy={pendingRatingIds.has(item.id)}
+              groupKey={`history-${item.id}`}
+              onchange={(nextRating, trigger, clearedViaButton) =>
+                void ratingSession.controller.update(item, nextRating, "history", trigger, clearedViaButton)}
+            />
+            <div class="flex flex-wrap items-center gap-1.5">
+              <label class="sr-only" for={`read-date-${item.id}`}>Completion date for {item.title}</label>
+              <input
+                id={`read-date-${item.id}`}
+                class="input min-h-9 w-auto min-w-[9.5rem] flex-1 px-2.5 py-1 text-xs preset-tonal-surface"
+                type="date"
+                max={todayIsoDate}
+                value={readDateDrafts[item.id] ?? toDateInputValue(item.read_at)}
+                readonly={pendingReadDateIds.has(item.id)}
+                aria-busy={pendingReadDateIds.has(item.id)}
+                oninput={(event) => {
+                  if (pendingReadDateIds.has(item.id)) return;
+                  readDateDrafts = {
+                    ...readDateDrafts,
+                    [item.id]: (event.currentTarget as HTMLInputElement).value,
+                  };
+                }}
+              />
+              <button
+                type="button"
+                class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
+                data-save-read-date={item.id}
+                aria-label={`Save completion date for ${item.title}`}
+                aria-disabled={pendingReadDateIds.has(item.id)}
+                aria-busy={pendingReadDateIds.has(item.id)}
+                onclick={(event) => {
+                  if (pendingReadDateIds.has(item.id)) {
+                    event.preventDefault();
+                    return;
+                  }
+                  void saveReadHistoryDate(item);
+                }}
+              >Save date</button>
+              {#if item.read_at}
+                <button
+                  type="button"
+                  class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                  data-clear-read-date={item.id}
+                  aria-label={`Clear completion date for ${item.title}`}
+                  aria-disabled={pendingReadDateIds.has(item.id)}
+                  aria-busy={pendingReadDateIds.has(item.id)}
+                  onclick={(event) => {
+                    if (pendingReadDateIds.has(item.id)) {
+                      event.preventDefault();
+                      return;
+                    }
+                    void saveReadHistoryDate(item, null);
+                  }}
+                >Clear date</button>
+              {/if}
+            </div>
+            {#if item.source === "goodreads_rss"}
+              <p class="text-[11px] leading-4 text-surface-600-400">
+                Synced from Goodreads RSS — future feed syncs may overwrite changes if Goodreads differs.
+              </p>
+            {/if}
+          </div>
+          <details
+            class="group/details mt-3 border-t border-surface-300-700/40 pt-2"
+            open={expandedReadingDetails.includes(item.id)}
+            ontoggle={(event) => {
+              const open = (event.currentTarget as HTMLDetailsElement).open;
+              const isExpanded = expandedReadingDetails.includes(item.id);
+              if (open !== isExpanded) toggleReadingDetails(item.id);
+            }}
+          >
+            <summary
+              class="flex min-h-9 cursor-pointer list-none items-center gap-2 text-left text-sm font-medium text-primary-600-400 [&::-webkit-details-marker]:hidden"
+              aria-label={`Reading details for ${item.title} by ${item.author}`}
+            >
+              <span>Reading details</span>
+              <ChevronDown size={15} aria-hidden="true" class="ml-auto transition group-open/details:rotate-180" />
+            </summary>
+            <div class="pt-2">
+              <dl class="grid gap-2 text-xs">
+                <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Imported from</dt><dd class="text-right text-surface-800-200">{readingSourceLabel(item.source)}</dd></div>
+                <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Read date</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.read_at)}</dd></div>
+                <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Added to Bookward</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.created_at)}</dd></div>
+              </dl>
+              <div class="mt-3 border-t border-surface-300-700/40 pt-3 text-xs leading-5">
+                {#if item.algorithm_score !== null}
+                  <p class="font-semibold text-surface-950-50">Current profile score: {item.algorithm_score.toFixed(1)} / 100</p>
+                  <p class="mt-1 text-surface-700-300">This relative score compares the book with your other rated reads, excluding this title to avoid a self-match. It is not a probability or star rating.</p>
+                  {#if item.algorithm_explanation.length}
+                    <ul class="mt-2 list-disc space-y-1 pl-4 text-surface-700-300">
+                      {#each item.algorithm_explanation as reason (reason)}<li>{reason}</li>{/each}
+                    </ul>
+                  {:else}
+                    <p class="mt-2 text-surface-700-300">There are not yet other rated reads to compare with this title.</p>
+                  {/if}
+                {:else}
+                  <p class="text-surface-700-300">Bookward could not calculate a current profile score. Try again later.</p>
+                {/if}
+                {#if item.rank_score !== null}
+                  <p class="mt-3 border-t border-surface-300-700/40 pt-3 font-semibold text-surface-950-50">Score when Bookward last recommended it: {item.rank_score.toFixed(1)} / 100</p>
+                {:else}
+                  <p class="mt-3 border-t border-surface-300-700/40 pt-3 text-surface-700-300">Bookward had not previously recommended this title.</p>
+                {/if}
+              </div>
+            </div>
+          </details>
+        </article>
+      {/each}
+    </div>
+    {#if visibleReadingHistory.length < filteredReadingHistory.length}
+      <div class="mt-5 flex justify-center"><button type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => { immediate = true; visibleCount += 30; }}><ArrowRight size={14} /> Load more books</button></div>
+    {/if}
+  {:else}
+    <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
+      <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
+      <div>
+        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || readingHistoryRatingFilter !== "all" || readingHistorySourceFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || readingHistoryRatingFilter !== "all" || readingHistorySourceFilter !== "all" ? "Change the search, rating, or source filter to see more books." : "Import a Goodreads or StoryGraph CSV, or a Goodreads read-shelf feed, in Settings to see your reading history here."}</p>
+      </div>
+    </div>
+  {/if}
+</section>

@@ -1100,12 +1100,19 @@ describe('Pending focus, repeated keyboard activation, and failure recovery acro
 	});
 });
 
-describe('+page.svelte and layout.css narrowed pending-focus guardrails', () => {
+describe('+page.svelte, extracted reader components, and layout.css narrowed pending-focus guardrails', () => {
 	it('avoids transient native disabled bindings on pending controls, preserves static disabled attributes, and avoids global .btn focus-ring overrides', () => {
-		const pageSource = readFileSync(
-			fileURLToPath(new URL('../routes/+page.svelte', import.meta.url)),
-			'utf8'
-		);
+		const readerSurfaceFiles = [
+			'../routes/+page.svelte',
+			'./components/reader/MarkReadModal.svelte',
+			'./components/reader/LibrarrModal.svelte',
+			'./components/reader/ReadingHistoryPanel.svelte',
+			'./components/reader/SourcesView.svelte',
+			'./components/reader/SettingsView.svelte'
+		];
+		const pageSource = readerSurfaceFiles
+			.map((relPath) => readFileSync(fileURLToPath(new URL(relPath, import.meta.url)), 'utf8'))
+			.join('\n');
 		const layoutCss = readFileSync(
 			fileURLToPath(new URL('../routes/layout.css', import.meta.url)),
 			'utf8'
@@ -1124,6 +1131,7 @@ describe('+page.svelte and layout.css narrowed pending-focus guardrails', () => 
 			'isPending(`import-${book.id}`)',
 			'isPending(`save-${book.id}`)',
 			'isPending(`pass-${book.id}`)',
+			'isPending(`shortlist-read-${book.id}`)',
 			'isPending(`shortlist-read-${markReadBook.id}`)',
 			'isPending("sync")',
 			'isPending("toggle-default")',

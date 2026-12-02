@@ -1,11 +1,11 @@
 <script lang="ts">
   import { applyAction, deserialize, enhance, type SubmitFunction } from "$app/forms";
-  import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
+  import { fallbackBackupStatus } from "#lib/backup-status.js";
   import { goto, refreshAll } from "$app/navigation";
   import { page } from "$app/state";
   import { onMount, tick, untrack } from "svelte";
   import { flip } from "svelte/animate";
-  import { fade, fly, scale, slide } from "svelte/transition";
+  import { fade, fly, scale } from "svelte/transition";
   import {
     ArrowRight,
     Bell,
@@ -17,25 +17,17 @@
     CircleUserRound,
     Clock,
     Compass,
-    Copy,
-    Database,
-    Download,
     EllipsisVertical,
     ExternalLink,
     KeyRound,
     Library,
     Link2,
-    Mail,
-    MessageCircle,
     RefreshCw,
     RotateCcwClock,
     Search,
-    Send,
     Settings2,
     Sparkles,
     ThumbsDown,
-    Trash,
-    TriangleAlert,
     Upload,
     X,
   } from "@lucide/svelte";
@@ -43,52 +35,31 @@
   import ChipToggle from "#lib/components/ChipToggle.svelte";
   import DiscoverLoadMoreFooter from "#lib/components/DiscoverLoadMoreFooter.svelte";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
-  import ModalDialog from "#lib/components/ModalDialog.svelte";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
   import LogoutMenuForm from "#lib/components/LogoutMenuForm.svelte";
-  import MarkReadErrorAlert from "#lib/components/MarkReadErrorAlert.svelte";
   import PopoverDialog from "#lib/components/PopoverDialog.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
-  import StarRating from "#lib/components/StarRating.svelte";
-  import StarRatingBadge from "#lib/components/StarRatingBadge.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
-  import SwitchControl from "#lib/components/SwitchControl.svelte";
   import ThemePicker from "#lib/components/ThemePicker.svelte";
-  import {
-    copyApiTokenText,
-    type ApiTokenCopyStatus,
-  } from "#lib/api-token-clipboard.js";
+  import type { ApiTokenCopyStatus } from "#lib/api-token-clipboard.js";
   import { actionResultMessage } from "#lib/action-result-message.js";
   import {
-    captureReadHistoryDateFocus,
     isDocumentFocusLost,
     reconcilePendingFocusAfterUpdate,
-    reconcileReadHistoryDateFocus,
     resolvePendingActionFallback,
   } from "#lib/pending-focus.js";
   import {
-    createCatalogQualityPoller,
     EMPTY_CATALOG_QUALITY,
-    normalizeCatalogQuality,
-    shouldPollCatalogAudit,
-    type CatalogAuditStatus,
     type CatalogQuality,
   } from "#lib/catalog-quality.js";
   import {
     createLogoutSubmit,
     createMarkReadSubmit,
     createPendingActionSubmit,
-    createSourceEditSubmit,
     createUndoDecisionSubmit,
   } from "#lib/reader-form-actions.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import { payloadErrorMessage } from "#lib/client-errors.js";
-  import {
-    canRunDigestNow,
-    canTestDigestChannel,
-    hasUnsavedDigestChanges,
-    shouldShowDigestTestButton,
-  } from "#lib/digest-ui.js";
   import {
     createNotificationChannels,
     type TransientNotice,
@@ -100,59 +71,51 @@
     type FocusTarget,
   } from "#lib/actions/modal-focus.js";
   import {
-    formatLibrarrSearchStatus,
-    formatLlmCatalogStatus,
-    formatReadingHistoryStatus,
     formatRecommendationStatus,
     formatUndoBannerStatus,
     type EmptyDiscoverState,
   } from "#lib/live-status.js";
   import {
-    applyRatingOverrides,
-    createReadingHistoryRatingController,
-    formatRatingConfirmation,
-  } from "#lib/reading-history-ratings.js";
-  import { formatReadingSourceLabel } from "#lib/reading-sources.js";
+    motionDelay,
+    motionDuration,
+    motionScrollBehavior,
+  } from "#lib/motion.js";
   import { createTelemetryClient } from "#lib/telemetry.js";
-  import {
-    buildLibrarrDownloadPayload,
-    canRetryLibrarrSearch,
-    finalizeLibrarrStreamState,
-    librarrFormatChangeAction,
-    readLibrarrSearchStream,
-    resolveLibrarrResultFormat,
-    shouldShowLibrarrEmptyBanner,
-  } from "#lib/librarr-stream.js";
   import {
     appendPagedBooks,
     applyBookStatusDeltas,
     applyReadHistoryDelta,
     applySourceEnabledToBookSlices,
-    createReadingHistoryScoreController,
     createUrlNavigationController,
-    isScoreReadingHistorySort,
-    READING_HISTORY_SCORE_BATCH_SIZE,
     readUrlViewState,
     reconcilePagedBooks,
     runPagedRecommendationsRequest,
     shouldReloadForSourceToggle,
-    sortReadingHistory,
     type BookStatusDelta,
     type DecisionFilter,
     type ReadHistoryDelta,
-    type ReadingHistoryScorePatch,
-    type ReadingHistorySort,
     type RecommendationsStatus,
-    type SourceToggleDelta,
     type View,
   } from "#lib/page-state.js";
-  import { formatSourceScanStatus, sourceScanTone } from "#lib/source-health.js";
-  import {
-    motionDelay,
-    motionDuration,
-    motionScrollBehavior,
-  } from "#lib/motion.js";
   import bookwardMark from "#lib/assets/bookward-mark.svg";
+  import type {
+    ActionDeltaPayload,
+    ActionResponseData,
+    FormState,
+    MediaType,
+    OptimisticChange,
+    OptimisticContext,
+    OptimisticFactory,
+    PageBackupStatus,
+    PageHistoryItem,
+    PageProfile,
+    PageSource,
+  } from "#lib/components/reader/types.js";
+  import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
+  import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
+  import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
+  import type SettingsViewType from "#lib/components/reader/SettingsView.svelte";
+  import type SourcesViewType from "#lib/components/reader/SourcesView.svelte";
 
   type FilterableView = "discover" | "saved" | "decisions";
   type NavItem = {
@@ -161,96 +124,6 @@
     icon: typeof Compass;
     shortLabel: string;
   };
-  type FormState = {
-    message?: string;
-    error?: boolean;
-    token?: string;
-    id?: number;
-    undo_id?: number;
-    undo_decisions?: Array<{ id: number; decision_id: number }>;
-    undo_label?: string;
-    editSource?: {
-      id: number;
-      label: string;
-      url: string;
-    };
-    sourcePreview?: {
-      id: number;
-      url: string;
-      count: number;
-      rawCount: number;
-      untaggedCount?: number;
-      includeGenres: string;
-      excludeGenres: string;
-    };
-    zeroMatchConfirm?: {
-      id: number;
-      url: string;
-      rawCount: number;
-      includeGenres: string;
-      excludeGenres: string;
-    };
-    sourceZeroMatchConfirm?: {
-      label: string;
-      url: string;
-      lifecycle: "permanent" | "one_time";
-      includeGenres: string;
-      excludeGenres: string;
-      rawCount: number;
-    };
-    editZeroMatchConfirm?: {
-      id: number;
-      rawCount: number;
-    };
-    opmlImport?: {
-      imported: number;
-      duplicates: number;
-      skipped: number;
-      skipReasons: Array<{ url: string; reason: string }>;
-    };
-  } | null | undefined;
-  function formatSourcePreviewSummary(
-    preview: NonNullable<NonNullable<FormState>["sourcePreview"]>,
-  ): string {
-    const untaggedCount = preview.untaggedCount ?? 0;
-    const hasInclude = preview.includeGenres.trim().length > 0;
-    if (hasInclude && untaggedCount > 0 && preview.rawCount > 0) {
-      return preview.count === 0
-        ? `Preview matched 0 of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"} directly; ${untaggedCount} untagged book${untaggedCount === 1 ? "" : "s"} will be verified in catalog audits.`
-        : `Preview matched ${preview.count} of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"} (${untaggedCount} untagged queued for catalog verification).`;
-    }
-    return preview.count === 0
-      ? `Preview matched 0 of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"}. Saving zero-match filters will keep existing candidates.`
-      : `Preview matched ${preview.count} of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"}.`;
-  }
-  type MediaType = "ebook" | "audiobook";
-  type SourceFilter = "all" | "permanent" | "one_time";
-  type ReadingHistoryItem = {
-    id: number;
-    title: string;
-    author: string;
-    rating: number | null;
-    read_at: string | null;
-    source: string;
-    created_at: string;
-    rank_score: number | null;
-    algorithm_score: number | null;
-    algorithm_explanation: string[];
-    metadata_confidence: number | null;
-  };
-  type LibrarrResult = Record<string, unknown>;
-  type OptimisticChange = {
-    commit?: () => void;
-    rollback?: () => void;
-  };
-  type OptimisticContext = {
-    action: URL;
-    submitter: HTMLElement | null;
-  };
-  type OptimisticFactory = (
-    formData: FormData,
-    context?: OptimisticContext,
-  ) => OptimisticChange | void;
 
   let { data, form } = $props();
   type PageBook = (typeof data.books)[number];
@@ -258,29 +131,6 @@
   const restoreFenceDetail = $derived(
     typeof data.restoreFenceDetail === "string" ? data.restoreFenceDetail : "",
   );
-  type PageSource = (typeof data.sources)[number];
-  type PageHistoryItem = (typeof data.history)[number];
-  type PageProfile = typeof data.profile;
-  type PageBackupStatus = BackupStatus;
-  type ApiTokenEntry = PageProfile["api_tokens"][number];
-  type ActionDeltaPayload = {
-    books?: BookStatusDelta[];
-    read?: ReadHistoryDelta;
-    sourceUpsert?: PageSource;
-    sourcePatch?: Partial<PageSource> & { id: number };
-    sourceToggle?: SourceToggleDelta;
-    apiTokenAdded?: ApiTokenEntry;
-    apiTokenRevokedId?: number;
-    profile?: Partial<PageProfile>;
-    backupStatus?: Partial<PageBackupStatus>;
-    catalogQuality?: CatalogQuality;
-    catalogAuditPatch?: Partial<CatalogAuditStatus>;
-  };
-  type ActionResponseData = {
-    message?: string;
-    delta?: ActionDeltaPayload;
-    reloadWorkspace?: boolean;
-  };
   let workspaceBooks = $state<PageBook[]>(untrack(() => data.books));
   let workspaceDecisions = $state<PageBook[]>(untrack(() => data.decisions));
   let workspaceDigestBooks = $state<PageBook[] | undefined>(
@@ -309,14 +159,142 @@
   );
   let backupRecoverySection = $state<HTMLElement | null>(null);
   let wasRestoreFenced = untrack(() => Boolean(data.restoreFenced));
+  let catalogPollerControls: {
+    reset: () => void;
+    abortInFlight: () => void;
+  } | null = null;
+  let SourcesViewComponent = $state<typeof SourcesViewType | null>(
+    untrack(() => data.initialSourcesView ?? null),
+  );
+  let SettingsViewComponent = $state<typeof SettingsViewType | null>(
+    untrack(() => data.initialSettingsView ?? null),
+  );
+  let ReadingHistoryPanelComponent = $state<
+    typeof ReadingHistoryPanelType | null
+  >(null);
+  let MarkReadModalComponent = $state<typeof MarkReadModalType | null>(null);
+  let LibrarrModalComponent = $state<typeof LibrarrModalType | null>(null);
+
+  let sourcesViewPromise: Promise<typeof SourcesViewType> | null = null;
+  let settingsViewPromise: Promise<typeof SettingsViewType> | null = null;
+  let readingHistoryPanelPromise: Promise<typeof ReadingHistoryPanelType> | null =
+    null;
+  let markReadModalPromise: Promise<typeof MarkReadModalType> | null = null;
+  let librarrModalPromise: Promise<typeof LibrarrModalType> | null = null;
+
+  function loadSourcesView() {
+    if (SourcesViewComponent) return Promise.resolve(SourcesViewComponent);
+    sourcesViewPromise ??= import("#lib/components/reader/SourcesView.svelte")
+      .then((mod) => {
+        SourcesViewComponent = mod.default;
+        return mod.default;
+      })
+      .catch((error) => {
+        sourcesViewPromise = null;
+        throw error;
+      });
+    return sourcesViewPromise;
+  }
+
+  function loadSettingsView() {
+    if (SettingsViewComponent) return Promise.resolve(SettingsViewComponent);
+    settingsViewPromise ??= import("#lib/components/reader/SettingsView.svelte")
+      .then((mod) => {
+        SettingsViewComponent = mod.default;
+        return mod.default;
+      })
+      .catch((error) => {
+        settingsViewPromise = null;
+        throw error;
+      });
+    return settingsViewPromise;
+  }
+
+  function loadReadingHistoryPanel() {
+    if (ReadingHistoryPanelComponent) {
+      return Promise.resolve(ReadingHistoryPanelComponent);
+    }
+    readingHistoryPanelPromise ??= import(
+      "#lib/components/reader/ReadingHistoryPanel.svelte"
+    )
+      .then((mod) => {
+        ReadingHistoryPanelComponent = mod.default;
+        return mod.default;
+      })
+      .catch((error) => {
+        readingHistoryPanelPromise = null;
+        throw error;
+      });
+    return readingHistoryPanelPromise;
+  }
+
+  function loadMarkReadModal() {
+    if (MarkReadModalComponent) return Promise.resolve(MarkReadModalComponent);
+    markReadModalPromise ??= import(
+      "#lib/components/reader/MarkReadModal.svelte"
+    )
+      .then((mod) => {
+        MarkReadModalComponent = mod.default;
+        return mod.default;
+      })
+      .catch((error) => {
+        markReadModalPromise = null;
+        throw error;
+      });
+    return markReadModalPromise;
+  }
+
+  function loadLibrarrModal() {
+    if (LibrarrModalComponent) return Promise.resolve(LibrarrModalComponent);
+    librarrModalPromise ??= import("#lib/components/reader/LibrarrModal.svelte")
+      .then((mod) => {
+        LibrarrModalComponent = mod.default;
+        return mod.default;
+      })
+      .catch((error) => {
+        librarrModalPromise = null;
+        throw error;
+      });
+    return librarrModalPromise;
+  }
+
+  const ResolvedSourcesView = $derived(
+    SourcesViewComponent ?? data.initialSourcesView ?? null,
+  );
+  const ResolvedSettingsView = $derived(
+    SettingsViewComponent ?? data.initialSettingsView ?? null,
+  );
+
+  let sourcesChunkLoading = $state(false);
+  let sourcesChunkError = $state("");
+  let settingsChunkLoading = $state(false);
+  let settingsChunkError = $state("");
+  let pendingSettingsSectionId = $state<string | null>(null);
+  let readingHistoryChunkLoading = $state(false);
+  let readingHistoryChunkError = $state("");
+
+  let librarrChunkLoadingBookId = $state<number | null>(null);
+  let librarrChunkError = $state("");
+  let librarrChunkErrorBook = $state<{
+    id: number;
+    title: string;
+    author: string;
+  } | null>(null);
+  let librarrOpenRequestId = 0;
+
+  let markReadChunkLoadingBookId = $state<number | null>(null);
+  let markReadChunkError = $state("");
+  let markReadChunkErrorRequest = $state<{
+    book: PageBook;
+    historical: boolean;
+  } | null>(null);
+  let markReadOpenRequestId = 0;
+
   let markReadBook = $state<PageBook | null>(null);
-  let markReadRating = $state<number | null>(0);
-  let markReadHistorical = $state(false);
-  let markReadDate = $state("");
+  let markReadInitialHistorical = $state(false);
   let markReadError = $state("");
+  let markReadOpener = $state<Element | null>(null);
   const todayIsoDate = new Date().toISOString().slice(0, 10);
-  let readDateDrafts = $state<Record<number, string>>({});
-  let pendingReadDateIds = $state(new Set<number>());
   let discoverSearch = $state("");
   let savedSearch = $state("");
   let decisionsSearch = $state("");
@@ -365,23 +343,11 @@
   let decisionsLoading = $state(false);
   let decisionsLoadError = $state("");
   let decisionFilter = $state<DecisionFilter>(initialUrlState.decisionFilter);
-  let readingHistory = $state<ReadingHistoryItem[]>([]);
-  let readingHistoryState = $state<"idle" | "loading" | "ready" | "error">("idle");
+  const sessionKey = {};
+  let readingHistoryCacheKey = $state.raw<{}>({});
   let readingHistoryImmediate = $state(false);
-  let readingHistoryScoreState = $state<"idle" | "loading" | "ready" | "error">("idle");
-  let readingHistoryError = $state("");
-  let readingHistoryScoreError = $state("");
-  let readingHistoryGeneration = 0;
-  let scoredReadingHistoryCount = $state(0);
-  let bufferedReadingHistoryScoreCount = $state(0);
-  let attemptedReadingHistoryScoreIds = $state<ReadonlySet<number>>(new Set());
   let readingHistoryVisibleCount = $state(30);
-  let readingHistoryRatingFilter = $state<"all" | "rated" | "unrated">("all");
-  let readingHistorySourceFilter = $state("all");
-  let readingHistorySort = $state<ReadingHistorySort>("recent");
-  let expandedReadingDetails = $state<number[]>([]);
-  let historyRatingOverrides = $state<Record<number, number | null>>({});
-  let pendingRatingIds = $state(new Set<number>());
+  let readingHistoryStatusMessage = $state("");
   // Keep identity sentinels outside `$state` to avoid proxying server arrays
   // and retriggering synchronization effects unnecessarily.
   let previousDataBooks: PageBook[] | null = untrack(() => data.books);
@@ -395,7 +361,9 @@
   let previousDataDigestBooks: PageBook[] | undefined = untrack(
     () => data.digestReview.books,
   );
-  let previousDataHistory: (typeof data.history) | null = null;
+  let previousDataHistory: PageHistoryItem[] | null = untrack(
+    () => data.history,
+  );
   let previousDataReadCount: number | null = untrack(() => data.readCount);
   let previousDataSources: PageSource[] | null = untrack(() => data.sources);
   let previousDataProfile: PageProfile | null = untrack(() => data.profile);
@@ -421,48 +389,16 @@
     }
   >();
   let pendingActions = $state(new Set<string>());
-  let sourceFilter = $state<SourceFilter>("all");
   let librarrSearchOpen = $state(false);
   let librarrSearchBook = $state<{
     id: number;
     title: string;
     author: string;
   } | null>(null);
-  let librarrQuery = $state("");
-  let librarrMediaType = $state<MediaType>("audiobook");
-  let librarrSearchedMediaType = $state<MediaType>("audiobook");
-  let librarrResults = $state<LibrarrResult[]>([]);
-  let librarrSearchState = $state<"idle" | "searching" | "ready" | "error">(
-    "idle",
-  );
-  let librarrSearchError = $state("");
-  let librarrSearchMessage = $state("");
-  let librarrAddingKey = $state<string | null>(null);
-  let librarrBulkAdding = $state(false);
-  let librarrAdded = $state<Set<string>>(new Set());
-  let librarrSearchAbortController: AbortController | null = null;
+  let librarrSearchTrigger = $state(0);
+  let librarrOpener = $state<Element | null>(null);
   let digestMode = $state(initialUrlState.digestMode);
   let selectedDigestIds = $state<Set<number>>(new Set());
-  let digestEnabledOverride = $state<boolean | null>(null);
-  let digestOnlyNewOverride = $state<boolean | null>(null);
-  let digestDiscordOverride = $state<boolean | null>(null);
-  let digestEmailOverride = $state<boolean | null>(null);
-  let digestDayOverride = $state<number | null>(null);
-  let digestTimeOverride = $state<string | null>(null);
-  let digestTimezoneOverride = $state<string | null>(null);
-  let digestMinimumScoreOverride = $state<string | null>(null);
-  let digestMaximumBooksOverride = $state<string | null>(null);
-  let digestAppUrlOverride = $state<string | null>(null);
-  let digestEmailToOverride = $state<string | null>(null);
-  let digestEmailFromOverride = $state<string | null>(null);
-  let digestSmtpHostOverride = $state<string | null>(null);
-  let digestSmtpPortOverride = $state<string | null>(null);
-  let digestSmtpSecurityOverride = $state<"none" | "starttls" | "ssl" | null>(null);
-  let digestDiscordWebhook = $state("");
-  let digestClearDiscord = $state(false);
-  let digestSmtpUsername = $state("");
-  let digestSmtpPassword = $state("");
-  let digestClearSmtpCredentials = $state(false);
   let apiTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
   let revealedApiToken = $state<string | null>(null);
   let transientNotice = $state<TransientNotice | null>(null);
@@ -473,37 +409,9 @@
   });
   let defaultSourceEnabledOverride = $state<boolean | null>(null);
   let sourceEnabledOverrides = $state<Record<number, boolean>>({});
-  let openSourceEditIds = $state(new Set<number>());
-  let sourceEditDrafts = $state<Record<number, { label: string; url: string }>>({});
-  let sourceScheduleOverride = $state<number | null>(null);
   let librarrUrlOverride = $state<string | null>(null);
   let librarrConnectedOverride = $state<boolean | null>(null);
   let librarrMediaTypeOverride = $state<MediaType | null>(null);
-  let embeddingBackendOverride = $state<string | null>(null);
-  let embeddingModelOverride = $state<string | null>(null);
-  let embeddingUrlOverride = $state<string | null>(null);
-  type LlmCatalogProvider = {
-    id: string;
-    name: string;
-    api: string;
-    npm: string;
-    models: Array<{ id: string; name: string }>;
-  };
-  let llmCatalogProviders = $state<LlmCatalogProvider[]>([]);
-  let llmCatalogLoaded = $state(false);
-  let llmCatalogLoading = $state(false);
-  let llmCatalogError = $state("");
-  let llmCatalogImmediate = $state(false);
-  let llmActiveFilter = $state<"none" | "provider" | "model">("none");
-  let llmProviderSearch = $state("");
-  let llmModelSearch = $state("");
-  let llmEnabledOverride = $state<boolean | null>(null);
-  let llmProviderOverride = $state<string | null>(null);
-  let llmApiUrlOverride = $state<string | null>(null);
-  let llmModelOverride = $state<string | null>(null);
-  let catalogQualityPollStopped = $state(false);
-  let initialCatalogQualityAbortController: AbortController | null = null;
-  let revokedApiTokenIds = $state(new Set<number>());
   let bookStatusOverrides = $state<Record<number, string>>({});
   let profileHeaders = $derived({ "x-bookward-profile": data.user?.profile_id ?? "" });
   const telemetry = createTelemetryClient();
@@ -604,11 +512,6 @@
       isBookSourceEnabled(book) &&
       (!book.quality_status || book.quality_status === "accepted")
     );
-  }
-  function toDateInputValue(value: string | null): string {
-    if (!value) return "";
-    const match = value.trim().replace(/\//g, "-").match(/^(\d{4}-\d{2}-\d{2})/);
-    return match ? match[1] : "";
   }
   const digestSettings = $derived(workspaceProfile.digest);
   const digestVisible = $derived(
@@ -783,6 +686,24 @@
         ? "caught_up"
         : "cold_start",
   );
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    if (
+      activeView !== "discover" ||
+      discoverViewVisibleBooks.length > 0 ||
+      !discoverPreparation.active
+    ) {
+      return;
+    }
+    if (untrack(() => localScanningQueued)) {
+      localScanningQueued = false;
+      void refreshAll();
+    }
+    const timer = window.setInterval(() => {
+      void refreshAll();
+    }, 4000);
+    return () => window.clearInterval(timer);
+  });
   const decisionBooks = $derived.by(() => {
     if (!isQueriedDecisionMode) return unfilteredDecisionBooks;
     const matchesDecisionTab = (book: PageBook) =>
@@ -843,62 +764,6 @@
       rawGenre.trim()
     );
   }
-  const synchronizedReadingHistory = $derived(
-    applyRatingOverrides(readingHistory, historyRatingOverrides),
-  );
-  const recentReads = $derived(
-    applyRatingOverrides(workspaceHistory, historyRatingOverrides),
-  );
-  const matchingReadingHistory = $derived.by(() => {
-    const query = decisionsSearch.trim().toLowerCase();
-    const matchesRating = (item: ReadingHistoryItem) => {
-      if (readingHistoryRatingFilter === "rated") return item.rating !== null && item.rating > 0;
-      if (readingHistoryRatingFilter === "unrated") return item.rating === null || item.rating <= 0;
-      return true;
-    };
-    const matchesSearch = (item: ReadingHistoryItem) =>
-      !query || `${item.title} ${item.author} ${item.source}`.toLowerCase().includes(query);
-    return synchronizedReadingHistory.filter(
-      (item) =>
-        matchesSearch(item) &&
-        matchesRating(item) &&
-        (readingHistorySourceFilter === "all" || item.source === readingHistorySourceFilter),
-    );
-  });
-  const readingHistoryScoresPending = $derived.by(() => {
-    if (!isScoreReadingHistorySort(readingHistorySort)) return false;
-    if (
-      readingHistoryScoreState === "loading" ||
-      bufferedReadingHistoryScoreCount > 0
-    ) {
-      return true;
-    }
-    return matchingReadingHistory.some(
-      (item) =>
-        item.algorithm_score === null &&
-        !attemptedReadingHistoryScoreIds.has(item.id),
-    );
-  });
-  const filteredReadingHistory = $derived(
-    sortReadingHistory(
-      matchingReadingHistory,
-      readingHistorySort,
-      readingHistoryScoresPending,
-    ),
-  );
-  const readingHistorySources = $derived(
-    [...new Set(readingHistory.map((item) => item.source).filter(Boolean))]
-      .sort((left, right) => readingSourceLabel(left).localeCompare(readingSourceLabel(right))),
-  );
-  const visibleReadingHistory = $derived(
-    filteredReadingHistory.slice(0, readingHistoryVisibleCount),
-  );
-  function isReadingHistoryItemScorePending(item: ReadingHistoryItem) {
-    if (item.algorithm_score !== null) return false;
-    if (readingHistoryScoreState === "loading") return true;
-    if (readingHistoryScoreState === "error") return false;
-    return !attemptedReadingHistoryScoreIds.has(item.id);
-  }
   const selectedDigestCount = $derived(selectedDigestIds.size);
   const selectedDigestRunId = $derived.by(() => {
     if (!selectedDigestIds.size) return "";
@@ -915,9 +780,6 @@
   const defaultSourceEnabled = $derived(
     defaultSourceEnabledOverride ?? Boolean(workspaceProfile.default_source_enabled),
   );
-  const sourceSyncIntervalHours = $derived(
-    sourceScheduleOverride ?? workspaceProfile.source_sync_interval_hours,
-  );
   const librarrUrl = $derived(librarrUrlOverride ?? workspaceProfile.librar_url);
   const librarrConnected = $derived(
     librarrConnectedOverride ?? Boolean(workspaceProfile.librar_connected),
@@ -925,282 +787,6 @@
   const configuredLibrarrMediaType = $derived(
     librarrMediaTypeOverride ?? workspaceProfile.librarr_media_type,
   );
-  const embeddingBackend = $derived(
-    embeddingBackendOverride ?? workspaceProfile.embedding_backend,
-  );
-  const embeddingModel = $derived(
-    embeddingModelOverride ?? workspaceProfile.embedding_model,
-  );
-  const embeddingUrl = $derived(
-    embeddingUrlOverride ?? workspaceProfile.embedding_url,
-  );
-  const llmRerank = $derived(
-    workspaceProfile.llm_rerank ?? {
-      enabled: false,
-      provider: "",
-      api_url: "https://api.openai.com/v1/chat/completions",
-      model: "gpt-4o-mini",
-      api_key_set: false,
-    },
-  );
-  const llmEnabled = $derived(llmEnabledOverride ?? llmRerank.enabled);
-  const llmProvider = $derived(llmProviderOverride ?? llmRerank.provider);
-  const llmApiUrl = $derived(llmApiUrlOverride ?? llmRerank.api_url);
-  const llmModel = $derived(llmModelOverride ?? llmRerank.model);
-  $effect(() => {
-    if (activeView !== "settings" || data.backupStatus) return;
-    workspaceBackupStatus = null;
-    const controller = new AbortController();
-    void fetch("/api/backups", { headers: profileHeaders, signal: controller.signal })
-      .then(async (response) => {
-        if (!response.ok) throw new Error("Backup status unavailable");
-        const status: BackupStatus = await response.json();
-        if (!controller.signal.aborted) workspaceBackupStatus = status;
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) workspaceBackupStatus = fallbackBackupStatus;
-      });
-    return () => controller.abort();
-  });
-  $effect(() => {
-    if (activeView !== "settings" || data.catalogQuality || restoreFenced) return;
-    const headers = profileHeaders;
-    const controller = new AbortController();
-    initialCatalogQualityAbortController = controller;
-    void fetch("/api/candidates/quality", { headers, signal: controller.signal })
-      .then(async (response) => {
-        if (!response.ok) return;
-        const quality = normalizeCatalogQuality(await response.json());
-        if (!controller.signal.aborted) workspaceCatalogQuality = quality;
-      })
-      .catch(() => {
-        // Settings remains usable if catalog status is temporarily unavailable.
-      })
-      .finally(() => {
-        if (initialCatalogQualityAbortController === controller) {
-          initialCatalogQualityAbortController = null;
-        }
-      });
-    return () => {
-      controller.abort();
-      if (initialCatalogQualityAbortController === controller) {
-        initialCatalogQualityAbortController = null;
-      }
-    };
-  });
-  const catalogQuality = $derived(workspaceCatalogQuality);
-  const catalogAudit = $derived(catalogQuality.audit);
-  const isCatalogAuditActive = $derived(catalogAudit.active);
-  const catalogStatusCounts = $derived.by(() => {
-    const counts: Record<string, number> = {};
-    for (const item of catalogQuality.statuses) {
-      counts[item.quality_status] = item.count;
-    }
-    return {
-      accepted: counts.accepted ?? 0,
-      quarantine: counts.quarantine ?? 0,
-      pending: counts.pending ?? 0,
-    };
-  });
-  const catalogAuditPercent = $derived(
-    Math.round(Math.max(0, Math.min(1, catalogAudit.progress)) * 100),
-  );
-  // State changes only: the remaining count changes on every poll and would be
-  // re-announced every few seconds.
-  const catalogAuditStatusMessage = $derived(
-    catalogAudit.status === "failed"
-      ? "Catalog audit needs retry."
-      : catalogAudit.active
-        ? `${catalogAudit.mode === "full" ? "Full" : "Incremental"} catalog audit ${
-            catalogAudit.status === "queued" ? "queued" : "running"
-          }.`
-        : catalogAudit.status === "paused"
-          ? "Catalog audit paused."
-          : catalogAudit.remaining > 0
-            ? "Catalog audit has books due."
-            : "Catalog audit up to date.",
-  );
-  const catalogQualityPoller = createCatalogQualityPoller({
-    getProfileHeaders: () => profileHeaders,
-    onUpdate: (next) => {
-      workspaceCatalogQuality = next;
-    },
-    onResetOverride: () => {
-      catalogQualityPollStopped = false;
-    },
-    onStop: () => {
-      catalogQualityPollStopped = true;
-    },
-    onInvalidate: async () => {
-      await refreshAll();
-      if (hasActiveDiscoverFilter) reloadFilteredDiscover();
-      if (isQueriedDecisionMode) reloadQueriedDecisions();
-    },
-  });
-  $effect(() => {
-    if (typeof window === "undefined") return;
-    if (
-      restoreFenced ||
-      !shouldPollCatalogAudit(activeView, { active: isCatalogAuditActive }) ||
-      catalogQualityPollStopped
-    ) {
-      return;
-    }
-    return catalogQualityPoller.start();
-  });
-  $effect(() => {
-    if (typeof window === "undefined") return;
-    if (
-      activeView !== "discover" ||
-      discoverViewVisibleBooks.length > 0 ||
-      !discoverPreparation.active
-    ) {
-      return;
-    }
-    if (untrack(() => localScanningQueued)) {
-      localScanningQueued = false;
-      void refreshAll();
-    }
-    const timer = window.setInterval(() => {
-      void refreshAll();
-    }, 4000);
-    return () => window.clearInterval(timer);
-  });
-  const filteredLlmProviders = $derived.by(() => {
-    const q = llmProviderSearch.trim().toLowerCase();
-    if (!q) return llmCatalogProviders;
-    return llmCatalogProviders.filter(
-      (p) =>
-        p.name.toLowerCase().includes(q) ||
-        p.id.toLowerCase().includes(q),
-    );
-  });
-  const selectedCatalogProvider = $derived(
-    llmCatalogProviders.find((p) => p.id === llmProvider) ?? null,
-  );
-  const filteredLlmModels = $derived.by(() => {
-    const models = selectedCatalogProvider?.models ?? [];
-    const q = llmModelSearch.trim().toLowerCase();
-    if (!q) return models;
-    return models.filter(
-      (m) =>
-        m.name.toLowerCase().includes(q) ||
-        m.id.toLowerCase().includes(q),
-    );
-  });
-
-  const llmCatalogStatusMessage = $derived(
-    formatLlmCatalogStatus({
-      loaded: llmCatalogLoaded,
-      loading: llmCatalogLoading,
-      hasError: Boolean(llmCatalogError),
-      totalProviders: llmCatalogProviders.length,
-      matchedProviders: filteredLlmProviders.length,
-      providerQuery: llmProviderSearch,
-      selectedProviderName: selectedCatalogProvider?.name ?? null,
-      totalModels: selectedCatalogProvider?.models.length ?? 0,
-      matchedModels: filteredLlmModels.length,
-      modelQuery: llmModelSearch,
-      activeFilter: llmActiveFilter,
-    }),
-  );
-
-  async function loadLlmCatalog() {
-    if (llmCatalogLoading) return;
-    llmCatalogLoading = true;
-    llmCatalogError = "";
-    try {
-      const response = await fetch("/api/llm/models");
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        llmCatalogError = payloadErrorMessage(body, "Could not load models.dev catalog.");
-        return;
-      }
-      llmCatalogProviders = Array.isArray(body?.providers) ? body.providers : [];
-      llmCatalogLoaded = true;
-      llmActiveFilter = "none";
-      llmCatalogImmediate = true;
-    } catch (error) {
-      llmCatalogError =
-        error instanceof Error
-          ? error.message
-          : "Could not load models.dev catalog.";
-    } finally {
-      llmCatalogLoading = false;
-    }
-  }
-
-  function handleLlmProviderChange(providerId: string) {
-    llmProviderOverride = providerId;
-    llmModelSearch = "";
-    llmActiveFilter = "none";
-    llmCatalogImmediate = true;
-    const match = llmCatalogProviders.find((p) => p.id === providerId);
-    if (!match) return;
-    if (match.api) {
-      llmApiUrlOverride = match.api;
-    }
-    if (match.models.length > 0) {
-      llmModelOverride = match.models[0].id;
-    }
-  }
-  const apiTokens = $derived(
-    workspaceProfile.api_tokens.filter((token) => !revokedApiTokenIds.has(token.id)),
-  );
-  const digestEnabled = $derived(
-    digestEnabledOverride ?? digestSettings.enabled,
-  );
-  const digestOnlyNew = $derived(
-    digestOnlyNewOverride ?? digestSettings.only_new,
-  );
-  const digestDiscord = $derived(
-    digestDiscordOverride ?? digestSettings.channels.includes("discord"),
-  );
-  const digestEmail = $derived(
-    digestEmailOverride ?? digestSettings.channels.includes("email"),
-  );
-  const digestDay = $derived(digestDayOverride ?? digestSettings.day);
-  const digestTime = $derived(digestTimeOverride ?? digestSettings.time);
-  const digestTimezone = $derived(digestTimezoneOverride ?? digestSettings.timezone);
-  const digestMinimumScore = $derived(
-    digestMinimumScoreOverride ?? String(digestSettings.minimum_score),
-  );
-  const digestMaximumBooks = $derived(
-    digestMaximumBooksOverride ?? String(digestSettings.maximum_books),
-  );
-  const digestAppUrl = $derived(digestAppUrlOverride ?? digestSettings.app_url);
-  const digestEmailTo = $derived(digestEmailToOverride ?? digestSettings.email_to);
-  const digestEmailFrom = $derived(digestEmailFromOverride ?? digestSettings.email_from);
-  const digestSmtpHost = $derived(digestSmtpHostOverride ?? digestSettings.smtp_host);
-  const digestSmtpPort = $derived(
-    digestSmtpPortOverride ?? String(digestSettings.smtp_port),
-  );
-  const digestSmtpSecurity = $derived(
-    digestSmtpSecurityOverride ?? digestSettings.smtp_security,
-  );
-  const digestDraft = $derived({
-    enabled: digestEnabled,
-    discord: digestDiscord,
-    email: digestEmail,
-    day: digestDay,
-    time: digestTime,
-    timezone: digestTimezone,
-    minimumScore: digestMinimumScore,
-    maximumBooks: digestMaximumBooks,
-    onlyNew: digestOnlyNew,
-    appUrl: digestAppUrl,
-    discordWebhook: digestDiscordWebhook,
-    clearDiscord: digestClearDiscord,
-    emailTo: digestEmailTo,
-    emailFrom: digestEmailFrom,
-    smtpHost: digestSmtpHost,
-    smtpPort: digestSmtpPort,
-    smtpSecurity: digestSmtpSecurity,
-    smtpUsername: digestSmtpUsername,
-    smtpPassword: digestSmtpPassword,
-    clearSmtpCredentials: digestClearSmtpCredentials,
-  });
-  const digestDirty = $derived(hasUnsavedDigestChanges(digestSettings, digestDraft));
   const hasMoreDiscoverBooks = $derived(
     activeView === "discover" &&
       (discoverViewVisibleBooks.length < discoverViewBooks.length ||
@@ -1209,56 +795,6 @@
   const activeSourceCount = $derived(
     workspaceSources.filter(sourceEnabled).length + (defaultSourceEnabled ? 1 : 0),
   );
-  const permanentSources = $derived(
-    workspaceSources.filter((source) => source.lifecycle !== "one_time"),
-  );
-  const oneTimeSources = $derived(
-    workspaceSources.filter((source) => source.lifecycle === "one_time"),
-  );
-  const activePermanentSourceCount = $derived(
-    permanentSources.filter(sourceEnabled).length,
-  );
-  const activeOneTimeSourceCount = $derived(
-    oneTimeSources.filter(sourceEnabled).length,
-  );
-  const sourceGroups = $derived([
-    {
-      key: "permanent" as const,
-      label: "Permanent feeds",
-      description: "Reviewed automatically on your cadence.",
-      active: activePermanentSourceCount,
-      sources: permanentSources,
-    },
-    {
-      key: "one_time" as const,
-      label: "One-time imports",
-      description: "Scanned once, then kept for discovery.",
-      active: activeOneTimeSourceCount,
-      sources: oneTimeSources,
-    },
-  ]);
-  const visibleSourceGroups = $derived(
-    sourceFilter === "all"
-      ? sourceGroups
-      : sourceGroups.filter((group) => group.key === sourceFilter),
-  );
-  const sourceFilterOptions = $derived([
-    {
-      value: "all" as const,
-      label: "All",
-      count: permanentSources.length + oneTimeSources.length,
-    },
-    {
-      value: "permanent" as const,
-      label: "Permanent",
-      count: permanentSources.length,
-    },
-    {
-      value: "one_time" as const,
-      label: "One-time",
-      count: oneTimeSources.length,
-    },
-  ]);
   const formState = $derived((form ?? null) as FormState);
   const formIsError = $derived(Boolean(transientNotice?.error));
 
@@ -1303,148 +839,145 @@
     decisionsLoadError = "";
     undoBookSnapshots.clear();
   }
-  const readingHistoryScoreController =
-    createReadingHistoryScoreController<ReadingHistoryItem>({
-      getItems: () => readingHistory,
-      setItems: (next) => {
-        readingHistory = next;
-      },
-      getContext: () => ({
-        isOpen: activeView === "decisions" && decisionFilter === "read",
-        ready: readingHistoryState === "ready",
-        sort: readingHistorySort,
-        visibleItems: visibleReadingHistory,
-        matchingItems: matchingReadingHistory,
-      }),
-      batchSize: READING_HISTORY_SCORE_BATCH_SIZE,
-      fetchBatch: async (ids) => {
-        const response = await fetch(
-          `/api/reading-history/scores?ids=${ids.join(",")}`,
-          { headers: profileHeaders },
-        );
-        const payload = (await response.json().catch(() => ({}))) as {
-          scores?: ReadingHistoryScorePatch[];
-          message?: string;
-          detail?: string;
-        };
-        return {
-          ok: response.ok,
-          status: response.status,
-          scores: payload.scores,
-          message: response.ok
-            ? payload.message
-            : payloadErrorMessage(payload, "Reading history scores could not be loaded."),
-        };
-      },
-      onStateChange: (snapshot) => {
-        readingHistoryScoreState = snapshot.state;
-        readingHistoryScoreError = snapshot.error;
-        scoredReadingHistoryCount = snapshot.scoredCount;
-        bufferedReadingHistoryScoreCount = snapshot.bufferedCount;
-        attemptedReadingHistoryScoreIds = snapshot.attemptedIds;
-      },
-    });
-
   function resetReadingHistory() {
-    readingHistoryGeneration += 1;
-    readingHistoryScoreController.reset();
-    readingHistory = [];
-    readingHistoryState = "idle";
-    readingHistoryError = "";
+    readingHistoryCacheKey = {};
+    readingHistoryStatusMessage = "";
+    readingHistoryChunkError = "";
   }
 
-  async function loadReadingHistory() {
-    if (readingHistoryState === "loading" || readingHistoryState === "ready") return;
-    const generation = ++readingHistoryGeneration;
-    const scoreGeneration = readingHistoryScoreController.nextGeneration();
-    readingHistoryState = "loading";
-    readingHistoryImmediate = true;
-    readingHistoryError = "";
-    try {
-      const response = await fetch("/api/reading-history", { headers: profileHeaders });
-      const payload = (await response.json().catch(() => ({}))) as {
-        items?: ReadingHistoryItem[];
-        message?: string;
-        detail?: string;
-      };
-      if (generation !== readingHistoryGeneration) return;
-      if (!response.ok || !Array.isArray(payload.items)) {
-        throw new Error(payloadErrorMessage(payload, "Reading history could not be loaded."));
+  function requestSourcesView(options: { clearError?: boolean } = {}) {
+    if (typeof window === "undefined") return Promise.resolve(null);
+    if (options.clearError) {
+      sourcesChunkError = "";
+    }
+    if (ResolvedSourcesView) {
+      sourcesChunkError = "";
+      return Promise.resolve(ResolvedSourcesView);
+    }
+    if (sourcesChunkError && !options.clearError) {
+      return Promise.resolve(null);
+    }
+    sourcesChunkLoading = true;
+    return loadSourcesView()
+      .then((component) => {
+        sourcesChunkError = "";
+        return component;
+      })
+      .catch(async () => {
+        sourcesChunkError = "Sources could not be loaded.";
+        await tick();
+        if (activeView === "sources" && isFocusLost()) {
+          resolveFocusTarget(["[data-view-heading]"])?.focus({
+            preventScroll: true,
+          });
+        }
+        return null;
+      })
+      .finally(() => {
+        sourcesChunkLoading = false;
+      });
+  }
+
+  function retrySourcesView() {
+    void requestSourcesView({ clearError: true });
+  }
+
+  async function completePendingSettingsFocus() {
+    await tick();
+    if (typeof document === "undefined" || activeView !== "settings") return;
+    const sectionId = pendingSettingsSectionId;
+    if (sectionId) {
+      const section = document.getElementById(sectionId);
+      if (section) {
+        pendingSettingsSectionId = null;
+        section.scrollIntoView({
+          behavior: motionScrollBehavior(),
+          block: "start",
+        });
+        section.focus({ preventScroll: true });
+        return;
       }
-      const syncedItems = applyRatingOverrides(
-        payload.items,
-        untrack(() => historyRatingOverrides),
-      );
-      readingHistory = syncedItems;
-      readingHistoryImmediate = true;
-      readingHistoryState = "ready";
-      if (scoreGeneration === readingHistoryScoreController.getGeneration()) {
-        void readingHistoryScoreController.onHistoryLoaded(syncedItems, scoreGeneration);
-      } else {
-        void readingHistoryScoreController.onHistoryLoaded(
-          syncedItems,
-          readingHistoryScoreController.getGeneration(),
-        );
-      }
-    } catch (error) {
-      if (generation !== readingHistoryGeneration) return;
-      readingHistoryError = error instanceof Error
-        ? error.message
-        : "Reading history could not be loaded.";
-      readingHistoryState = "error";
+    }
+    if (restoreFenced) {
+      backupRecoverySection?.focus();
     }
   }
 
-  function invalidateReadingHistoryScores() {
-    void readingHistoryScoreController.invalidate();
-  }
-  const ratingController = createReadingHistoryRatingController({
-    saveRating: async (id, nextRating) => {
-      const response = await fetch(`/api/reading-history/${id}`, {
-        method: "PUT",
-        headers: { "content-type": "application/json", ...profileHeaders },
-        body: JSON.stringify({ rating: nextRating }),
+  function requestSettingsView(
+    options: { clearError?: boolean; focusSectionId?: string } = {},
+  ) {
+    if (options.focusSectionId) {
+      pendingSettingsSectionId = options.focusSectionId;
+    }
+    if (typeof window === "undefined") return Promise.resolve(null);
+    if (options.clearError) {
+      settingsChunkError = "";
+    }
+    if (ResolvedSettingsView) {
+      settingsChunkError = "";
+      return completePendingSettingsFocus().then(() => ResolvedSettingsView);
+    }
+    if (settingsChunkError && !options.clearError) {
+      return Promise.resolve(null);
+    }
+    settingsChunkLoading = true;
+    return loadSettingsView()
+      .then(async (component) => {
+        settingsChunkError = "";
+        await completePendingSettingsFocus();
+        return component;
+      })
+      .catch(async () => {
+        settingsChunkError = "Settings could not be loaded.";
+        await tick();
+        if (activeView === "settings" && isFocusLost()) {
+          resolveFocusTarget(["[data-view-heading]"])?.focus({
+            preventScroll: true,
+          });
+        }
+        return null;
+      })
+      .finally(() => {
+        settingsChunkLoading = false;
       });
-      const payload = (await response.json().catch(() => ({}))) as {
-        item?: { rating?: number | null };
-        message?: string;
-        detail?: string;
-      };
-      if (!response.ok) {
-        throw new Error(
-          payloadErrorMessage(payload, "Rating could not be saved. Your change was reverted."),
-        );
-      }
-      return payload.item && "rating" in payload.item ? (payload.item.rating ?? null) : nextRating;
-    },
-    onStateChange: ({ overrides, pendingIds }) => {
-      historyRatingOverrides = overrides;
-      pendingRatingIds = pendingIds;
-    },
-    onItemRatingChange: (id, rating) => {
-      readingHistory = readingHistory.map((entry) =>
-        entry.id === id ? { ...entry, rating } : entry,
-      );
-      workspaceHistory = workspaceHistory.map((entry) =>
-        entry.id === id ? { ...entry, rating } : entry,
-      );
-    },
-    onCommittedSuccess: ({ title, rating }) => {
-      announceActionSuccess(formatRatingConfirmation(title, rating));
-      invalidateReadingHistoryScores();
-    },
-    onRollbackError: ({ serverMutatedBeforeFailure, error }) => {
-      if (serverMutatedBeforeFailure) {
-        invalidateReadingHistoryScores();
-      }
-      announceActionError(
-        error instanceof Error
-          ? error.message
-          : "Rating could not be saved. Your change was reverted.",
-      );
-    },
-    afterDomUpdate: () => tick(),
-  });
+  }
+
+  function retrySettingsView() {
+    void requestSettingsView({ clearError: true });
+  }
+
+  function requestReadingHistoryPanel(options: { clearError?: boolean } = {}) {
+    if (typeof window === "undefined") return;
+    if (options.clearError) {
+      readingHistoryChunkError = "";
+    }
+    if (ReadingHistoryPanelComponent) {
+      readingHistoryChunkError = "";
+      return;
+    }
+    if (readingHistoryChunkError && !options.clearError) {
+      return;
+    }
+    readingHistoryChunkLoading = true;
+    readingHistoryStatusMessage = "Loading your read books…";
+    readingHistoryImmediate = true;
+    void loadReadingHistoryPanel()
+      .then(() => {
+        readingHistoryChunkError = "";
+      })
+      .catch(() => {
+        readingHistoryStatusMessage = "";
+        readingHistoryChunkError = "Reading history could not be loaded.";
+      })
+      .finally(() => {
+        readingHistoryChunkLoading = false;
+      });
+  }
+
+  function retryReadingHistoryPanel() {
+    requestReadingHistoryPanel({ clearError: true });
+  }
+
   const urlNavigation = createUrlNavigationController({
     getState: () =>
       untrack(() => ({
@@ -1470,6 +1003,23 @@
       const nextToken = tokenForView(view, untrack(() => revealedApiToken));
       if (!nextToken) apiTokenCopyStatus = null;
       revealedApiToken = nextToken;
+      if (view !== "settings") {
+        pendingSettingsSectionId = null;
+      }
+      librarrChunkError = "";
+      librarrChunkErrorBook = null;
+      markReadChunkError = "";
+      markReadChunkErrorRequest = null;
+      if (typeof window !== "undefined") {
+        if (view === "sources" && !untrack(() => ResolvedSourcesView)) {
+          void requestSourcesView({ clearError: true });
+        } else if (
+          view === "settings" &&
+          !untrack(() => ResolvedSettingsView)
+        ) {
+          void requestSettingsView({ clearError: true });
+        }
+      }
     },
     onResetDecisionPagination: () => {
       readingHistoryVisibleCount = 30;
@@ -1481,12 +1031,15 @@
       clearDigestSelection();
     },
     onRequestReadingHistoryLoad: () => {
-      void loadReadingHistory();
+      requestReadingHistoryPanel({ clearError: true });
     },
   });
   function syncFromUrl(url: Parameters<typeof readUrlViewState>[0]) {
     if (restoreFenced) {
       activeView = "settings";
+      if (typeof window !== "undefined" && !ResolvedSettingsView) {
+        void requestSettingsView();
+      }
       return;
     }
     urlNavigation.syncFromUrl(url);
@@ -1496,11 +1049,6 @@
     recommendationsImmediate = inDecisionsView;
     readingHistoryImmediate = inDecisionsView;
     urlNavigation.selectDecisionFilter(nextFilter);
-  }
-  function toggleReadingDetails(id: number) {
-    expandedReadingDetails = expandedReadingDetails.includes(id)
-      ? expandedReadingDetails.filter((itemId) => itemId !== id)
-      : [...expandedReadingDetails, id];
   }
   function toggleRecommendationDetails(id: number) {
     const next = new Set(expandedRecommendationDetails);
@@ -1546,19 +1094,12 @@
       },
     };
   }
-  function readingSourceLabel(source: string) {
-    return formatReadingSourceLabel(source);
-  }
-  function formatHistoryDate(value: string | null) {
-    if (!value) return "Not provided";
-    const date = new Date(value);
-    return Number.isNaN(date.valueOf())
-      ? value
-      : date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
-  }
   function go(view: View, nextDecisionFilter?: DecisionFilter) {
     if (restoreFenced && view !== "settings") {
       activeView = "settings";
+      if (typeof window !== "undefined" && !ResolvedSettingsView) {
+        void requestSettingsView({ clearError: true });
+      }
       return;
     }
     urlNavigation.go(view, nextDecisionFilter);
@@ -1577,32 +1118,28 @@
     event.preventDefault();
     if (restoreFenced) {
       activeView = "settings";
-      backupRecoverySection?.focus();
+      if (!ResolvedSettingsView) {
+        void requestSettingsView({ clearError: true });
+      } else {
+        backupRecoverySection?.focus();
+      }
       return;
     }
     urlNavigation.goHome();
   }
   async function goToLibrarrSettings() {
     go("settings");
-    await tick();
-    const section = document.getElementById("librarr-settings");
-    if (!section) return;
-    section.scrollIntoView({
-      behavior: motionScrollBehavior(),
-      block: "start",
+    await requestSettingsView({
+      clearError: true,
+      focusSectionId: "librarr-settings",
     });
-    section.focus({ preventScroll: true });
   }
   async function goToCsvImportSettings() {
     go("settings");
-    await tick();
-    const section = document.getElementById("csv-import-settings");
-    if (!section) return;
-    section.scrollIntoView({
-      behavior: motionScrollBehavior(),
-      block: "start",
+    await requestSettingsView({
+      clearError: true,
+      focusSectionId: "csv-import-settings",
     });
-    section.focus({ preventScroll: true });
   }
   function announceActionError(message: string) {
     notifications.announceError(message);
@@ -1626,9 +1163,7 @@
     action: string | null;
   };
   let markReadFocusSnapshot: CardFocusSnapshot | null = null;
-  let markReadOpener = $state<Element | null>(null);
   let librarrFocusSnapshot: CardFocusSnapshot | null = null;
-  let librarrOpener = $state<Element | null>(null);
 
   function isFocusLost(): boolean {
     return typeof document !== "undefined" && isDocumentFocusLost(document);
@@ -1746,7 +1281,30 @@
   }
 
   function resolveLibrarrFallback(): FocusTarget[] {
-    return resolveCardHandoffTargets(librarrFocusSnapshot);
+    const targets: FocusTarget[] = [];
+    if (typeof document !== "undefined" && librarrFocusSnapshot?.bookId != null) {
+      targets.push(
+        `[data-book-card="${librarrFocusSnapshot.bookId}"] [data-card-action="librarr"]`,
+      );
+    }
+    targets.push(...resolveCardHandoffTargets(librarrFocusSnapshot));
+    return targets;
+  }
+
+  function restoreLibrarrTriggerFocus(bookId: number) {
+    if (typeof document === "undefined") return;
+    resolveFocusTarget([
+      librarrOpener,
+      `[data-book-card="${bookId}"] [data-card-action="librarr"]`,
+      ...resolveLibrarrFallback(),
+    ])?.focus({ preventScroll: true });
+  }
+
+  function restoreMarkReadTriggerFocus() {
+    if (typeof document === "undefined") return;
+    resolveFocusTarget([markReadOpener, ...resolveMarkReadFallback()])?.focus({
+      preventScroll: true,
+    });
   }
 
   function resolveUndoFocusTargets(
@@ -1959,7 +1517,7 @@
     }
     if (delta.catalogQuality) {
       workspaceCatalogQuality = delta.catalogQuality;
-      catalogQualityPoller.reset();
+      catalogPollerControls?.reset();
     } else if (delta.catalogAuditPatch) {
       workspaceCatalogQuality = {
         ...workspaceCatalogQuality,
@@ -1968,7 +1526,7 @@
           ...delta.catalogAuditPatch,
         },
       };
-      catalogQualityPoller.reset();
+      catalogPollerControls?.reset();
     }
   }
 
@@ -2086,11 +1644,11 @@
 
   function isBlockedByPendingAction(key: string): boolean {
     if (isPending(key)) return true;
-    if (
-      (key === "catalog-audit-incremental" || key === "catalog-audit-full") &&
-      (isPending("catalog-audit-incremental") || isPending("catalog-audit-full"))
-    ) {
-      return true;
+    if (key === "catalog-audit-incremental") {
+      return isPending("catalog-audit-full");
+    }
+    if (key === "catalog-audit-full") {
+      return isPending("catalog-audit-incremental");
     }
     return false;
   }
@@ -2114,12 +1672,13 @@
       setPending: withPending,
       startOptimistic: optimistic,
       announceError: announceActionError,
-      onBeforeOptimistic: ({ submitter, formElement }) => {
+      onBeforeOptimistic: ({ formElement, submitter }) => {
         if (key.startsWith("catalog-audit-")) {
-          initialCatalogQualityAbortController?.abort();
-          catalogQualityPoller.abortInFlight();
+          catalogPollerControls?.abortInFlight();
         }
-        const doc = formElement?.ownerDocument;
+        const doc =
+          formElement?.ownerDocument ??
+          (typeof document !== "undefined" ? document : undefined);
         const hadFocus = Boolean(submitter && doc?.activeElement === submitter);
         const triageKeyMatch = TRIAGE_KEY_PATTERN.exec(key);
         const isBulkTriage = key === "shortlist-bulk";
@@ -2147,16 +1706,15 @@
       },
       onAfterOptimistic: (state) => {
         const snapshot = state.cardSnapshot;
-        if (snapshot) {
-          void tick().then(() => {
-            if (!isFocusLost()) return;
-            const target = resolveFocusTarget(resolveCardHandoffTargets(snapshot));
-            if (target) {
-              state.optimisticFocusTarget = target;
-              target.focus({ preventScroll: true });
-            }
-          });
-        }
+        if (!snapshot) return;
+        void tick().then(() => {
+          if (!isFocusLost()) return;
+          const target = resolveFocusTarget(resolveCardHandoffTargets(snapshot));
+          if (target) {
+            state.optimisticFocusTarget = target;
+            target.focus({ preventScroll: true });
+          }
+        });
       },
       shouldReloadSourceToggle: (resultData) => {
         const typed = resultData as ActionResponseData | undefined;
@@ -2185,14 +1743,8 @@
           localScanningQueued = false;
           if (responseData?.delta?.catalogQuality) {
             workspaceCatalogQuality = responseData.delta.catalogQuality;
-            catalogQualityPoller.reset();
+            catalogPollerControls?.reset();
           }
-        }
-        if (actionKey === "llm-rerank") {
-          llmEnabledOverride = null;
-          llmProviderOverride = null;
-          llmApiUrlOverride = null;
-          llmModelOverride = null;
         }
         if (actionKey === "sync") {
           resetClientPagination();
@@ -2257,67 +1809,46 @@
     return pendingActions.has(key);
   }
 
-  function setSourceEditOpen(id: number, isOpen: boolean) {
-    if (openSourceEditIds.has(id) === isOpen) return;
-    const next = new Set(openSourceEditIds);
-    if (isOpen) next.add(id);
-    else next.delete(id);
-    openSourceEditIds = next;
+  function handleSourceEditSuccess(responseData?: ActionResponseData) {
+    applyActionDelta(responseData?.delta);
+    if (
+      typeof responseData?.message === "string" &&
+      /\bscan\b.*\bqueued\b/i.test(responseData.message)
+    ) {
+      localScanningQueued = true;
+    }
   }
 
-  function sourceEditDraftValue(
-    source: { id: number; label: string; url: string },
-    field: "label" | "url",
-  ) {
-    const draft = sourceEditDrafts[source.id];
-    if (draft) return draft[field];
-    if (formState?.editSource?.id === source.id) return formState.editSource[field];
-    return source[field];
+  function handleHistoryItemRated(id: number, rating: number | null) {
+    workspaceHistory = workspaceHistory.map((entry) =>
+      entry.id === id ? { ...entry, rating } : entry,
+    );
   }
 
-  function updateSourceEditDraft(
-    source: { id: number; label: string; url: string },
-    field: "label" | "url",
-    value: string,
-  ) {
-    const existing = sourceEditDrafts[source.id] ?? {
-      label: sourceEditDraftValue(source, "label"),
-      url: sourceEditDraftValue(source, "url"),
-    };
-    sourceEditDrafts = {
-      ...sourceEditDrafts,
-      [source.id]: { ...existing, [field]: value },
-    };
+  async function handleCatalogAuditCompleted() {
+    await refreshAll();
+    if (hasActiveDiscoverFilter) reloadFilteredDiscover();
+    if (isQueriedDecisionMode) reloadQueriedDecisions();
   }
 
-  function enhanceSourceEdit(sourceId: number): SubmitFunction {
-    return createSourceEditSubmit<ActionResponseData>({
-      sourceId,
-      isPending,
-      setPending: withPending,
-      saveDraft: (id, draft) => {
-        sourceEditDrafts = {
-          ...sourceEditDrafts,
-          [id]: draft,
-        };
-      },
-      clearDraft: (id) => {
-        const nextDrafts = { ...sourceEditDrafts };
-        delete nextDrafts[id];
-        sourceEditDrafts = nextDrafts;
-      },
-      setOpen: setSourceEditOpen,
-      announceError: announceActionError,
-      onSuccess: (responseData) => {
-        applyActionDelta(responseData?.delta);
-        if (
-          typeof responseData?.message === "string" &&
-          /\bscan\b.*\bqueued\b/i.test(responseData.message)
-        ) {
-          localScanningQueued = true;
-        }
-      },
-    });
+  function handleLibrarrBookImported(candidate?: {
+    id?: unknown;
+    status?: unknown;
+  }) {
+    const candidateId =
+      typeof candidate?.id === "number" && Number.isInteger(candidate.id)
+        ? candidate.id
+        : librarrSearchBook?.id;
+    const candidateStatus =
+      typeof candidate?.status === "string" && candidate.status
+        ? candidate.status
+        : candidateId !== undefined &&
+            allBooks.find((book) => book.id === candidateId)?.status !== "read"
+          ? "imported"
+          : undefined;
+    if (candidateId !== undefined && candidateStatus) {
+      commitBookStatusDeltas([{ id: candidateId, status: candidateStatus }]);
+    }
   }
 
   function optimisticBookStatus(
@@ -2436,107 +1967,6 @@
     };
   }
 
-  function ensureReadHistoryItemVisible(itemId: number) {
-    const sortedIndex = filteredReadingHistory.findIndex((entry) => entry.id === itemId);
-    if (sortedIndex >= readingHistoryVisibleCount) {
-      readingHistoryVisibleCount = sortedIndex + 1;
-    }
-  }
-
-  async function saveReadHistoryDate(item: ReadingHistoryItem, explicitReadAt?: string | null) {
-    if (pendingReadDateIds.has(item.id)) return;
-    const rawDraft =
-      explicitReadAt !== undefined
-        ? explicitReadAt
-        : (readDateDrafts[item.id] ?? toDateInputValue(item.read_at)).trim();
-    const nextReadAt = rawDraft === null || rawDraft === "" ? null : rawDraft;
-    if (nextReadAt !== null) {
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(nextReadAt)) {
-        announceActionError("Enter a valid completion date (YYYY-MM-DD).");
-        return;
-      }
-      if (nextReadAt > todayIsoDate) {
-        announceActionError("Completion date cannot be in the future.");
-        return;
-      }
-    }
-    const doc = typeof document !== "undefined" ? document : null;
-    const focusTargetKind = captureReadHistoryDateFocus(doc, item.id);
-    const snapshot = { ...item };
-    const nextPending = new Set(pendingReadDateIds);
-    nextPending.add(item.id);
-    pendingReadDateIds = nextPending;
-    readingHistory = readingHistory.map((entry) =>
-      entry.id === item.id ? { ...entry, read_at: nextReadAt } : entry,
-    );
-    if (focusTargetKind) {
-      ensureReadHistoryItemVisible(item.id);
-      void tick().then(() => {
-        reconcileReadHistoryDateFocus({
-          doc,
-          itemId: item.id,
-          targetKind: focusTargetKind,
-        });
-      });
-    }
-    try {
-      const response = await fetch(`/api/reading-history/${item.id}`, {
-        method: "PUT",
-        headers: { "content-type": "application/json", ...profileHeaders },
-        body: JSON.stringify({ read_at: nextReadAt }),
-      });
-      const payload = (await response.json().catch(() => ({}))) as {
-        item?: Partial<ReadingHistoryItem> & { id: number };
-        message?: string;
-        detail?: string;
-      };
-      if (!response.ok) {
-        throw new Error(payloadErrorMessage(payload, "Completion date could not be saved."));
-      }
-      const committed = payload.item;
-      readingHistory = readingHistory.map((entry) =>
-        entry.id === item.id
-          ? {
-              ...entry,
-              read_at: committed && "read_at" in committed ? (committed.read_at ?? null) : nextReadAt,
-              ...(committed?.source ? { source: committed.source } : {}),
-            }
-          : entry,
-      );
-      const nextDrafts = { ...readDateDrafts };
-      delete nextDrafts[item.id];
-      readDateDrafts = nextDrafts;
-      announceActionSuccess(
-        nextReadAt === null
-          ? `Cleared completion date for "${item.title}".`
-          : `Updated completion date for "${item.title}" to ${nextReadAt}.`,
-      );
-      invalidateReadingHistoryScores();
-    } catch (error) {
-      readingHistory = readingHistory.map((entry) =>
-        entry.id === item.id ? snapshot : entry,
-      );
-      announceActionError(
-        error instanceof Error
-          ? error.message
-          : "Completion date could not be saved. Your change was reverted.",
-      );
-    } finally {
-      const donePending = new Set(pendingReadDateIds);
-      donePending.delete(item.id);
-      pendingReadDateIds = donePending;
-      if (focusTargetKind) {
-        ensureReadHistoryItemVisible(item.id);
-        await tick();
-        reconcileReadHistoryDateFocus({
-          doc,
-          itemId: item.id,
-          targetKind: focusTargetKind,
-        });
-      }
-    }
-  }
-
   function optimisticImport(formData: FormData) {
     const id = Number(formData.get("id"));
     return Number.isInteger(id) ? optimisticBookStatus(id, "imported") : undefined;
@@ -2597,38 +2027,6 @@
     };
   }
 
-  function optimisticSourceSchedule(formData: FormData) {
-    const nextValue = Number(formData.get("intervalHours"));
-    if (!Number.isInteger(nextValue)) return;
-    sourceScheduleOverride = nextValue;
-    return {
-      commit: () => {
-        if (sourceScheduleOverride === nextValue) sourceScheduleOverride = null;
-      },
-      rollback: () => {
-        if (sourceScheduleOverride === nextValue) sourceScheduleOverride = null;
-      },
-    };
-  }
-
-  const DEFAULT_EMBEDDING_MODELS: Record<string, string> = {
-    local: "hashing-768",
-    fastembed: "BAAI/bge-small-en-v1.5",
-    ollama: "qwen3-embedding:0.6b",
-    "openai-compatible": "",
-  };
-
-  function handleEmbeddingBackendChange(event: Event) {
-    const nextBackend = (event.currentTarget as HTMLSelectElement).value;
-    if (nextBackend === workspaceProfile.embedding_backend) {
-      embeddingBackendOverride = null;
-      embeddingModelOverride = null;
-      return;
-    }
-    embeddingBackendOverride = nextBackend;
-    embeddingModelOverride = DEFAULT_EMBEDDING_MODELS[nextBackend] ?? "";
-  }
-
   function optimisticLibrarr(formData: FormData, context?: OptimisticContext) {
     const isDisconnect =
       context?.action.search.includes("/disconnectLibrar") ||
@@ -2667,116 +2065,6 @@
     };
   }
 
-  function optimisticEmbeddings(formData: FormData) {
-    const nextBackend = String(formData.get("backend") ?? "");
-    const nextModel = String(formData.get("model") ?? "");
-    const nextUrl = String(formData.get("url") ?? "");
-    embeddingBackendOverride = nextBackend;
-    embeddingModelOverride = nextModel;
-    embeddingUrlOverride = nextUrl;
-    return {
-      commit: () => {
-        embeddingBackendOverride = null;
-        embeddingModelOverride = null;
-        embeddingUrlOverride = null;
-      },
-      rollback: () => {
-        embeddingBackendOverride = null;
-        embeddingModelOverride = null;
-        embeddingUrlOverride = null;
-      },
-    };
-  }
-
-  function optimisticRevokeToken(formData: FormData) {
-    const id = Number(formData.get("id"));
-    if (!Number.isInteger(id)) return;
-    const previous = revokedApiTokenIds.has(id);
-    revokedApiTokenIds = new Set([...revokedApiTokenIds, id]);
-    return {
-      commit: () => {
-        const next = new Set(revokedApiTokenIds);
-        next.delete(id);
-        revokedApiTokenIds = next;
-      },
-      rollback: () => {
-        if (previous) return;
-        const next = new Set(revokedApiTokenIds);
-        next.delete(id);
-        revokedApiTokenIds = next;
-      },
-    };
-  }
-
-  function optimisticDigestSettings(formData: FormData) {
-    const previousOverrides = {
-      enabled: digestEnabledOverride,
-      onlyNew: digestOnlyNewOverride,
-      discord: digestDiscordOverride,
-      email: digestEmailOverride,
-      day: digestDayOverride,
-      time: digestTimeOverride,
-      timezone: digestTimezoneOverride,
-      minimumScore: digestMinimumScoreOverride,
-      maximumBooks: digestMaximumBooksOverride,
-      appUrl: digestAppUrlOverride,
-      emailTo: digestEmailToOverride,
-      emailFrom: digestEmailFromOverride,
-      smtpHost: digestSmtpHostOverride,
-      smtpPort: digestSmtpPortOverride,
-      smtpSecurity: digestSmtpSecurityOverride,
-    };
-    const nextEnabled = formData.get("enabled") === "on";
-    const nextOnlyNew = formData.get("onlyNew") === "on";
-    const channels = formData.getAll("channels");
-    const nextDiscord = channels.includes("discord");
-    const nextEmail = channels.includes("email");
-    digestEnabledOverride = nextEnabled;
-    digestOnlyNewOverride = nextOnlyNew;
-    digestDiscordOverride = nextDiscord;
-    digestEmailOverride = nextEmail;
-    return {
-      commit: () => {
-        digestEnabledOverride = null;
-        digestOnlyNewOverride = null;
-        digestDiscordOverride = null;
-        digestEmailOverride = null;
-        digestDayOverride = null;
-        digestTimeOverride = null;
-        digestTimezoneOverride = null;
-        digestMinimumScoreOverride = null;
-        digestMaximumBooksOverride = null;
-        digestAppUrlOverride = null;
-        digestEmailToOverride = null;
-        digestEmailFromOverride = null;
-        digestSmtpHostOverride = null;
-        digestSmtpPortOverride = null;
-        digestSmtpSecurityOverride = null;
-        digestDiscordWebhook = "";
-        digestClearDiscord = false;
-        digestSmtpUsername = "";
-        digestSmtpPassword = "";
-        digestClearSmtpCredentials = false;
-      },
-      rollback: () => {
-        digestEnabledOverride = previousOverrides.enabled;
-        digestOnlyNewOverride = previousOverrides.onlyNew;
-        digestDiscordOverride = previousOverrides.discord;
-        digestEmailOverride = previousOverrides.email;
-        digestDayOverride = previousOverrides.day;
-        digestTimeOverride = previousOverrides.time;
-        digestTimezoneOverride = previousOverrides.timezone;
-        digestMinimumScoreOverride = previousOverrides.minimumScore;
-        digestMaximumBooksOverride = previousOverrides.maximumBooks;
-        digestAppUrlOverride = previousOverrides.appUrl;
-        digestEmailToOverride = previousOverrides.emailTo;
-        digestEmailFromOverride = previousOverrides.emailFrom;
-        digestSmtpHostOverride = previousOverrides.smtpHost;
-        digestSmtpPortOverride = previousOverrides.smtpPort;
-        digestSmtpSecurityOverride = previousOverrides.smtpSecurity;
-      },
-    };
-  }
   function formatRelease(value: string | null, kind: string | null = null) {
     if (!value) return "";
     const date = new Date(`${value}T00:00:00`);
@@ -2792,31 +2080,6 @@
           : { month: "short", day: "numeric", year: "numeric" },
     );
     return `${date < today ? "Published" : "Publishes"} ${label}`;
-  }
-
-  function formatBackupTime(value: string | null) {
-    if (!value) return "No successful backup yet";
-    const date = new Date(value);
-    return Number.isNaN(date.valueOf()) ? "Unknown" : date.toLocaleString();
-  }
-
-  function formatBackupSize(bytes: number) {
-    if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-
-  function formatStorageSize(bytes: number | undefined) {
-    const safe = Math.max(0, Number(bytes ?? 0));
-    if (safe === 0) return "0 KB";
-    if (safe < 1024 * 1024) return `${Math.max(1, Math.round(safe / 1024))} KB`;
-    if (safe < 1024 * 1024 * 1024) return `${(safe / (1024 * 1024)).toFixed(1)} MB`;
-    return `${(safe / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-  }
-
-  function evidencePercent(usedBytes: number | undefined, quotaBytes: number | undefined) {
-    const quota = Math.max(1, Number(quotaBytes ?? 512 * 1024 * 1024));
-    const used = Math.max(0, Number(usedBytes ?? 0));
-    return Math.min(100, Math.round((used / quota) * 100));
   }
 
   async function fetchInitialFilteredDiscover(
@@ -3082,143 +2345,140 @@
     }
   }
 
-  function formatSourceScan(value: string | null, status: string | null) {
-    return formatSourceScanStatus(value, status);
+  function getBookRunId(bookId: number) {
+    return String(
+      allBooks.find((book) => book.id === bookId)?.recommendation_run_id || "",
+    ).trim();
   }
 
-  function formatDeliveryDate(value: string | null | undefined) {
-    if (!value) return "";
-    const date = new Date(value.includes("T") ? value : `${value.replace(" ", "T")}Z`);
-    return Number.isNaN(date.valueOf()) ? "" : date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
-  }
-
-  function resultText(result: LibrarrResult, keys: string[], fallback: string) {
-    for (const key of keys) {
-      const value = result[key];
-      if (typeof value === "string" && value.trim()) return value.trim();
-      if (typeof value === "number") return String(value);
-      if (Array.isArray(value)) {
-        const values = value
-          .filter(
-            (item) => typeof item === "string" || typeof item === "number",
-          )
-          .map(String)
-          .filter(Boolean);
-        if (values.length) return values.join(", ");
-      }
-      if (value && typeof value === "object") {
-        for (const nestedKey of ["url", "href", "name", "title"]) {
-          const nested = (value as Record<string, unknown>)[nestedKey];
-          if (typeof nested === "string" && nested.trim()) return nested.trim();
-        }
-      }
-    }
-    return fallback;
-  }
-  function resultCover(result: LibrarrResult) {
-    const value = resultText(
-      result,
-      ["cover_url", "coverUrl", "cover", "image", "thumbnail", "poster"],
-      "",
-    );
-    try {
-      const parsed = new URL(value);
-      return ["http:", "https:"].includes(parsed.protocol) ? parsed.href : "";
-    } catch {
-      return "";
-    }
-  }
-  function resultTitle(result: LibrarrResult) {
-    return resultText(result, ["title", "name"], "Untitled result");
-  }
-  function resultAuthor(result: LibrarrResult) {
-    return resultText(
-      result,
-      ["author", "authors", "artist"],
-      "Author unavailable",
-    );
-  }
-  function resultFormat(result: LibrarrResult) {
-    return resolveLibrarrResultFormat(result, librarrSearchedMediaType);
-  }
-  function resultScore(result: LibrarrResult) {
-    const value = result.score;
-    return typeof value === "number" && Number.isFinite(value)
-      ? Math.max(0, Math.min(100, value))
-      : null;
-  }
-  const highConfidenceLibrarrResults = $derived(
-    librarrResults
-      .map((result, index) => ({ result, index, score: resultScore(result) }))
-      .filter((item): item is { result: LibrarrResult; index: number; score: number } => item.score !== null && item.score >= 90),
-  );
-  const librarrStatusMessage = $derived(
-    formatLibrarrSearchStatus({
-      state: librarrSearchState,
-      resultCount: librarrResults.length,
-      mediaType: librarrSearchedMediaType,
-    }),
-  );
-  const librarrSearchImmediate = $derived(
-    librarrSearchState === "ready" ||
-      (librarrSearchState === "searching" && librarrResults.length === 0),
-  );
-  function resultKey(result: LibrarrResult, index: number) {
-    return `${resultIdentity(result)}-${index}`;
-  }
-  function resultIdentity(result: LibrarrResult) {
-    return resultText(
-      result,
-      ["id", "guid", "isbn", "asin"],
-      `${resultTitle(result)}-${resultAuthor(result)}-${resultFormat(result)}`,
-    ).trim().toLocaleLowerCase();
-  }
-  function openLibrarrSearch(book: {
-    id: number;
-    title: string;
-    author: string;
-  }) {
+  function openLibrarrSearch(
+    book: {
+      id: number;
+      title: string;
+      author: string;
+    },
+    options: { preserveOpener?: boolean } = {},
+  ) {
     if (!librarrConnected) return;
-    librarrOpener = typeof document !== "undefined" ? document.activeElement : null;
-    librarrFocusSnapshot = captureCardFocusSnapshot(librarrOpener, book.id);
+    if (!options.preserveOpener) {
+      const activeBeforeOpen =
+        typeof document !== "undefined" ? document.activeElement : null;
+      librarrOpener = activeBeforeOpen;
+      const snapshot = captureCardFocusSnapshot(activeBeforeOpen, book.id);
+      librarrFocusSnapshot = {
+        bookId: book.id,
+        cardIndex: snapshot?.cardIndex ?? 0,
+        action: snapshot?.action ?? "librarr",
+      };
+    } else if (!isFocusableTarget(librarrOpener)) {
+      librarrOpener =
+        typeof document !== "undefined"
+          ? document.querySelector<HTMLElement>(
+              `[data-book-card="${book.id}"] [data-card-action="librarr"]`,
+            )
+          : null;
+    }
+    librarrChunkError = "";
+    librarrChunkErrorBook = null;
     librarrSearchBook = book;
-    librarrQuery = `${book.title} ${book.author}`.trim().slice(0, 200);
-    librarrMediaType = configuredLibrarrMediaType;
-    librarrSearchedMediaType = configuredLibrarrMediaType;
-    librarrResults = [];
-    librarrSearchState = "idle";
-    librarrSearchError = "";
-    librarrSearchMessage = "";
-    librarrAdded = new Set();
-    librarrSearchOpen = true;
-    void searchLibrarr();
+    librarrSearchTrigger += 1;
+    const requestId = ++librarrOpenRequestId;
+    if (LibrarrModalComponent) {
+      librarrChunkLoadingBookId = null;
+      librarrSearchOpen = true;
+      return;
+    }
+    librarrSearchOpen = false;
+    librarrChunkLoadingBookId = book.id;
+    void loadLibrarrModal()
+      .then(() => {
+        if (requestId !== librarrOpenRequestId) return;
+        librarrChunkLoadingBookId = null;
+        librarrChunkError = "";
+        librarrChunkErrorBook = null;
+        if (!librarrConnected) return;
+        librarrSearchOpen = true;
+      })
+      .catch(async () => {
+        if (requestId !== librarrOpenRequestId) return;
+        librarrChunkLoadingBookId = null;
+        librarrSearchOpen = false;
+        librarrChunkErrorBook = book;
+        librarrChunkError = "Librarr search could not be loaded.";
+        await tick();
+        restoreLibrarrTriggerFocus(book.id);
+      });
   }
-  function openMarkRead(book: PageBook, options: { historical?: boolean } = {}) {
-    const activeOpener = typeof document !== "undefined" ? document.activeElement : null;
-    markReadOpener = activeOpener;
-    const snapshot = captureCardFocusSnapshot(activeOpener, book.id);
-    markReadFocusSnapshot = {
-      bookId: book.id,
-      cardIndex: snapshot?.cardIndex ?? 0,
-      action: options.historical ? "read-menu" : (snapshot?.action ?? "mark-read"),
-    };
+  function retryLibrarrSearch() {
+    if (!librarrChunkErrorBook) return;
+    openLibrarrSearch(librarrChunkErrorBook, { preserveOpener: true });
+  }
+  function openMarkRead(
+    book: PageBook,
+    options: { historical?: boolean; preserveOpener?: boolean } = {},
+  ) {
+    if (!options.preserveOpener) {
+      const activeBeforeOpen =
+        typeof document !== "undefined" ? document.activeElement : null;
+      markReadOpener = activeBeforeOpen;
+      const snapshot = captureCardFocusSnapshot(activeBeforeOpen, book.id);
+      markReadFocusSnapshot = {
+        bookId: book.id,
+        cardIndex: snapshot?.cardIndex ?? 0,
+        action: options.historical ? "read-menu" : (snapshot?.action ?? "mark-read"),
+      };
+    }
     openReadMenuId = null;
-    markReadBook = book;
-    markReadRating = 0;
-    markReadHistorical = Boolean(options.historical);
-    markReadDate = "";
+    markReadChunkError = "";
+    markReadChunkErrorRequest = null;
+    markReadInitialHistorical = Boolean(options.historical);
     markReadError = "";
+    const requestId = ++markReadOpenRequestId;
+    if (MarkReadModalComponent) {
+      markReadChunkLoadingBookId = null;
+      markReadBook = book;
+      return;
+    }
+    markReadBook = null;
+    markReadChunkLoadingBookId = book.id;
+    void loadMarkReadModal()
+      .then(() => {
+        if (requestId !== markReadOpenRequestId) return;
+        markReadChunkLoadingBookId = null;
+        markReadChunkError = "";
+        markReadChunkErrorRequest = null;
+        markReadBook = book;
+      })
+      .catch(async () => {
+        if (requestId !== markReadOpenRequestId) return;
+        markReadChunkLoadingBookId = null;
+        markReadBook = null;
+        markReadChunkErrorRequest = {
+          book,
+          historical: Boolean(options.historical),
+        };
+        markReadChunkError = "Mark Read dialog could not be loaded.";
+        await tick();
+        restoreMarkReadTriggerFocus();
+      });
+  }
+  function retryMarkRead() {
+    if (!markReadChunkErrorRequest) return;
+    openMarkRead(markReadChunkErrorRequest.book, {
+      historical: markReadChunkErrorRequest.historical,
+      preserveOpener: true,
+    });
   }
   function closeMarkRead() {
+    markReadOpenRequestId += 1;
+    markReadChunkLoadingBookId = null;
     markReadBook = null;
-    markReadRating = 0;
-    markReadHistorical = false;
-    markReadDate = "";
+    markReadInitialHistorical = false;
     markReadError = "";
   }
   function closeLibrarrSearch() {
-    librarrSearchAbortController?.abort();
-    librarrSearchAbortController = null;
+    librarrOpenRequestId += 1;
+    librarrChunkLoadingBookId = null;
     librarrSearchOpen = false;
   }
 
@@ -3265,15 +2525,6 @@
     };
   }
 
-  async function copyApiToken() {
-    apiTokenCopyStatus = null;
-    await tick();
-    apiTokenCopyStatus = await copyApiTokenText(
-      revealedApiToken ?? "",
-      navigator.clipboard,
-    );
-  }
-
   $effect(() => {
     if (formState?.token) {
       revealedApiToken = formState.token;
@@ -3289,7 +2540,7 @@
     if (previousProfileId === nextProfileId) return;
     previousProfileId = nextProfileId;
     workspaceCatalogQuality = data.catalogQuality ?? EMPTY_CATALOG_QUALITY;
-    catalogQualityPoller.reset();
+    catalogPollerControls?.reset();
     localScanningQueued = false;
     resetClientPagination();
     resetReadingHistory();
@@ -3301,30 +2552,37 @@
   });
 
   $effect(() => {
+    if (typeof window === "undefined") return;
     if (
+      activeView === "sources" &&
+      !ResolvedSourcesView &&
+      !sourcesChunkError &&
+      !sourcesChunkLoading
+    ) {
+      void requestSourcesView();
+    } else if (
+      activeView === "settings" &&
+      !ResolvedSettingsView &&
+      !settingsChunkError &&
+      !settingsChunkLoading
+    ) {
+      void requestSettingsView();
+    } else if (
       activeView === "decisions" &&
       decisionFilter === "read" &&
-      readingHistoryState === "idle"
+      !ReadingHistoryPanelComponent &&
+      !readingHistoryChunkError &&
+      !readingHistoryChunkLoading
     ) {
-      void loadReadingHistory();
+      requestReadingHistoryPanel();
     }
   });
 
   $effect(() => {
-    const isOpen = activeView === "decisions" && decisionFilter === "read";
-    const ready = readingHistoryState === "ready";
-    const sort = readingHistorySort;
-    const visible = visibleReadingHistory;
-    const matching = matchingReadingHistory;
-    void sort;
-    void visible;
-    void matching;
-    if (!ready) return;
-    untrack(() => {
-      if (isOpen || bufferedReadingHistoryScoreCount > 0) {
-        void readingHistoryScoreController.sync();
-      }
-    });
+    if (!librarrConnected && (librarrChunkError || librarrChunkErrorBook)) {
+      librarrChunkError = "";
+      librarrChunkErrorBook = null;
+    }
   });
 
   $effect(() => {
@@ -3386,17 +2644,16 @@
   $effect(() => {
     const nextHistory = data.history;
     const nextReadCount = data.readCount;
-    if (previousDataHistory === nextHistory && previousDataReadCount === nextReadCount) {
+    if (
+      previousDataHistory === nextHistory &&
+      previousDataReadCount === nextReadCount
+    ) {
       return;
     }
-    const historyChanged = previousDataHistory !== nextHistory;
     previousDataHistory = nextHistory;
     previousDataReadCount = nextReadCount;
     workspaceHistory = nextHistory;
     workspaceReadCount = nextReadCount;
-    if (historyChanged) {
-      untrack(() => ratingController.reconcileServerHistory());
-    }
   });
 
   $effect(() => {
@@ -3425,7 +2682,7 @@
     if (previousDataCatalogQuality === nextCatalogQuality) return;
     previousDataCatalogQuality = nextCatalogQuality;
     workspaceCatalogQuality = nextCatalogQuality ?? EMPTY_CATALOG_QUALITY;
-    catalogQualityPoller.reset();
+    catalogPollerControls?.reset();
   });
 
   $effect(() => {
@@ -3555,211 +2812,6 @@
       decisionsGenre = "";
     }
   });
-  function handleLibrarrMediaTypeChange(event: Event) {
-    const nextMediaType: MediaType =
-      (event.currentTarget as HTMLSelectElement).value === "ebook"
-        ? "ebook"
-        : "audiobook";
-    librarrMediaType = nextMediaType;
-    librarrSearchAbortController?.abort();
-    librarrSearchAbortController = null;
-    const action = librarrFormatChangeAction(librarrQuery, nextMediaType);
-    if (action.shouldSearch) {
-      void searchLibrarr();
-      return;
-    }
-    librarrSearchedMediaType = action.searchedMediaType;
-    librarrResults = [];
-    librarrAdded = new Set();
-    librarrSearchState = action.state;
-    librarrSearchError = "";
-    librarrSearchMessage = "";
-  }
-  async function searchLibrarr() {
-    const query = librarrQuery.trim();
-    librarrSearchAbortController?.abort();
-    librarrSearchAbortController = null;
-    if (query.length < 2) {
-      librarrSearchState = "error";
-      librarrSearchError = "Enter at least two characters.";
-      return;
-    }
-    const searchedMediaType = librarrMediaType;
-    librarrSearchedMediaType = searchedMediaType;
-    const controller = new AbortController();
-    librarrSearchAbortController = controller;
-    librarrResults = [];
-    librarrAdded = new Set();
-    librarrSearchState = "searching";
-    librarrSearchError = "";
-    librarrSearchMessage = "";
-    try {
-      const params = new URLSearchParams({
-        q: query,
-        media_type: searchedMediaType,
-      });
-      if (librarrSearchBook) recordBookEvent(librarrSearchBook.id, "librarr_search", { query });
-      let response = await fetch(`/api/librarr/search/stream?${params.toString()}`, {
-        headers: { accept: "text/event-stream", ...profileHeaders },
-        signal: controller.signal,
-      });
-      if (librarrSearchAbortController !== controller) return;
-      const isEventStream = response.headers
-        .get("content-type")
-        ?.toLowerCase()
-        .startsWith("text/event-stream");
-      const streamUnsupported = [404, 405, 501].includes(response.status) ||
-        (response.ok && !isEventStream);
-      if (streamUnsupported) {
-        await response.body?.cancel().catch(() => {});
-        response = await fetch(`/api/librarr/search?${params.toString()}`, {
-          headers: profileHeaders,
-          signal: controller.signal,
-        });
-        if (librarrSearchAbortController !== controller) return;
-        const payload = (await response.json().catch(() => ({}))) as {
-          results?: unknown[];
-          message?: string;
-          detail?: string;
-        };
-        if (!response.ok)
-          throw new Error(payloadErrorMessage(payload, "Librarr search failed."));
-        librarrResults = Array.isArray(payload.results)
-          ? payload.results.filter((item): item is LibrarrResult =>
-              Boolean(item && typeof item === "object" && !Array.isArray(item)),
-            )
-          : [];
-        if (librarrSearchAbortController === controller) {
-          librarrSearchState = "ready";
-        }
-      } else {
-        if (!response.ok) {
-          const payload = (await response.json().catch(() => ({}))) as {
-            message?: string;
-            detail?: string;
-          };
-          throw new Error(payloadErrorMessage(payload, "Librarr search failed."));
-        }
-        if (!isEventStream) throw new Error("Librarr did not return a search stream.");
-        const progress = await readLibrarrSearchStream(response, (results) => {
-          if (librarrSearchAbortController === controller) librarrResults = results;
-        });
-        if (librarrSearchAbortController !== controller) return;
-        const outcome = finalizeLibrarrStreamState(
-          progress.completed,
-          librarrResults.length,
-        );
-        librarrSearchState = outcome.state;
-        librarrSearchError = outcome.error;
-      }
-    } catch (error) {
-      if (controller.signal.aborted || librarrSearchAbortController !== controller) return;
-      librarrSearchState = "error";
-      librarrSearchError =
-        error instanceof Error ? error.message : "Librarr search failed.";
-    } finally {
-      if (librarrSearchAbortController === controller) {
-        librarrSearchAbortController = null;
-      }
-    }
-  }
-  async function addLibrarrResult(result: LibrarrResult, index: number, closeAfter = true) {
-    const identity = resultIdentity(result);
-    if (
-      librarrAddingKey !== null ||
-      (closeAfter && librarrBulkAdding) ||
-      librarrAdded.has(identity)
-    ) {
-      return false;
-    }
-    librarrAddingKey = identity;
-    librarrAdded = new Set([...librarrAdded, identity]);
-    librarrSearchError = "";
-    librarrSearchMessage = "";
-    try {
-      const runId = librarrSearchBook
-        ? String(allBooks.find((book) => book.id === librarrSearchBook?.id)?.recommendation_run_id || "").trim()
-        : "";
-      const response = await fetch("/api/librarr/download", {
-        method: "POST",
-        headers: { "content-type": "application/json", ...profileHeaders },
-        body: JSON.stringify(
-          buildLibrarrDownloadPayload(
-            librarrSearchedMediaType,
-            result,
-            librarrSearchBook?.id,
-            runId,
-          ),
-        ),
-      });
-      const payload = (await response.json().catch(() => ({}))) as {
-        candidate?: { id?: unknown; status?: unknown };
-        message?: string;
-        detail?: string;
-      };
-      if (!response.ok)
-        throw new Error(payloadErrorMessage(payload, "Librarr could not add that book."));
-      const candidateId =
-        typeof payload.candidate?.id === "number" && Number.isInteger(payload.candidate.id)
-          ? payload.candidate.id
-          : librarrSearchBook?.id;
-      const candidateStatus =
-        typeof payload.candidate?.status === "string" && payload.candidate.status
-          ? payload.candidate.status
-          : candidateId !== undefined &&
-              allBooks.find((book) => book.id === candidateId)?.status !== "read"
-            ? "imported"
-            : undefined;
-      if (candidateId !== undefined && candidateStatus) {
-        commitBookStatusDeltas([{ id: candidateId, status: candidateStatus }]);
-      }
-      if (librarrSearchBook) recordBookEvent(librarrSearchBook.id, "librarr_import", { result_index: index });
-      librarrSearchMessage = `${resultTitle(result)} added to Librarr.`;
-      if (closeAfter) {
-        announceActionSuccess(`${resultTitle(result)} added to Librarr.`);
-        closeLibrarrSearch();
-      }
-      return true;
-    } catch (error) {
-      const nextAdded = new Set(librarrAdded);
-      nextAdded.delete(identity);
-      librarrAdded = nextAdded;
-      librarrSearchError =
-        error instanceof Error
-          ? error.message
-          : "Librarr could not add that book.";
-      return false;
-    } finally {
-      if (librarrAddingKey === identity) librarrAddingKey = null;
-    }
-  }
-  async function addHighConfidenceLibrarrResults() {
-    const pendingMatches = highConfidenceLibrarrResults.filter(
-      (item) => !librarrAdded.has(resultIdentity(item.result)),
-    );
-    if (!pendingMatches.length || librarrAddingKey !== null || librarrBulkAdding) return;
-    librarrBulkAdding = true;
-    librarrSearchError = "";
-    librarrSearchMessage = "";
-    let added = 0;
-    let failed = 0;
-    try {
-      for (const item of pendingMatches) {
-        const success = await addLibrarrResult(item.result, item.index, false);
-        if (success) added += 1;
-        else failed += 1;
-      }
-    } finally {
-      librarrBulkAdding = false;
-    }
-    if (failed) {
-      librarrSearchMessage = added ? `${added} high-confidence match${added === 1 ? "" : "es"} added.` : "No high-confidence matches were added.";
-      librarrSearchError = `${failed} match${failed === 1 ? "" : "es"} could not be added. Review the remaining results and try again.`;
-    } else if (added) {
-      announceActionSuccess(`${added} high-confidence match${added === 1 ? "" : "es"} added to Librarr.`);
-      closeLibrarrSearch();
-    }
-  }
 
   $effect(() => {
     if (restoreFenced) {
@@ -3768,15 +2820,21 @@
       }
       const entering = !wasRestoreFenced;
       wasRestoreFenced = true;
-      void tick().then(() => {
-        if (
-          entering ||
-          (typeof document !== "undefined" &&
-            document.activeElement === document.body)
-        ) {
-          backupRecoverySection?.focus();
+      if (typeof window !== "undefined" && !ResolvedSettingsView) {
+        if (!settingsChunkError && !settingsChunkLoading) {
+          void requestSettingsView();
         }
-      });
+      } else {
+        void tick().then(() => {
+          if (
+            entering ||
+            (typeof document !== "undefined" &&
+              document.activeElement === document.body)
+          ) {
+            backupRecoverySection?.focus();
+          }
+        });
+      }
     } else if (wasRestoreFenced) {
       wasRestoreFenced = false;
       urlNavigation.syncFromUrl(page.shallow?.url ?? page.url);
@@ -3785,7 +2843,11 @@
 
   onMount(() => {
     if (restoreFenced) {
-      backupRecoverySection?.focus();
+      if (!ResolvedSettingsView) {
+        void requestSettingsView();
+      } else {
+        backupRecoverySection?.focus();
+      }
     }
     const onPopState = () => {
       syncFromUrl(new URL(window.location.href));
@@ -3910,8 +2972,7 @@
       if (decisionQueryDebounceTimer) clearTimeout(decisionQueryDebounceTimer);
       discoverFilterAbortController?.abort();
       decisionQueryAbortController?.abort();
-      initialCatalogQualityAbortController?.abort();
-      catalogQualityPoller.stop();
+      catalogPollerControls?.abortInFlight();
       void telemetry.flush({ beacon: true });
       telemetry.destroy();
       window.removeEventListener("popstate", onPopState);
@@ -4041,7 +3102,10 @@
       />
       {#if undoBanner || transientNotice}
         <div
-          inert={Boolean(markReadBook || librarrSearchOpen)}
+          inert={Boolean(
+            (markReadBook && MarkReadModalComponent) ||
+              (librarrSearchOpen && LibrarrModalComponent),
+          )}
           class="pointer-events-none fixed inset-x-0 top-[calc(env(safe-area-inset-top)+4.75rem)] z-50 flex flex-col items-end gap-3 px-4 sm:inset-x-auto sm:right-5 sm:w-[min(26rem,calc(100vw-2.5rem))] sm:px-0"
         >
           {#if undoBanner}
@@ -4188,13 +3252,6 @@
           hasError: Boolean(viewFilterError),
           emptyDiscoverState,
         })}
-        {@const hasActiveReadingFilter = Boolean(decisionsSearch.trim() || readingHistoryRatingFilter !== "all" || readingHistorySourceFilter !== "all")}
-        {@const readingHistoryStatusMessage = formatReadingHistoryStatus({
-          state: readingHistoryState,
-          visibleCount: visibleReadingHistory.length,
-          matchedCount: filteredReadingHistory.length,
-          hasActiveFilter: hasActiveReadingFilter,
-        })}
         <section class="mb-8 flex min-w-0 flex-col gap-5 px-1 sm:px-0 xl:flex-row xl:items-end xl:justify-between">
           <h1
             tabindex="-1"
@@ -4300,6 +3357,30 @@
             </div>
           </section>
         {/if}
+        {#if librarrChunkError && librarrChunkErrorBook && librarrConnected && !viewVisibleBooks.some((candidate) => candidate.id === librarrChunkErrorBook?.id)}
+          <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <InlineAlert message={librarrChunkError} />
+            <button
+              type="button"
+              class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+              onclick={retryLibrarrSearch}
+            >
+              <RefreshCw size={14} /> Try again
+            </button>
+          </div>
+        {/if}
+        {#if markReadChunkError && markReadChunkErrorRequest && !viewVisibleBooks.some((candidate) => candidate.id === markReadChunkErrorRequest?.book.id)}
+          <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <InlineAlert message={markReadChunkError} />
+            <button
+              type="button"
+              class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+              onclick={retryMarkRead}
+            >
+              <RefreshCw size={14} /> Try again
+            </button>
+          </div>
+        {/if}
         <section
           class="grid min-w-0 gap-3 sm:gap-4 lg:grid-cols-2 lg:items-start"
         >
@@ -4315,7 +3396,6 @@
             <article
               data-book-card={book.id}
               use:trackRecommendation={{ candidateId: book.id }}
-              in:fly={{ y: 18, duration: motionDuration(380), delay: motionDelay(index) }}
               out:fade={{ duration: motionDuration(160) }}
               animate:flip={{ duration: motionDuration(360) }}
               class={`relative isolate card group grid min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 ${openReadMenuId === book.id ? "z-30 overflow-visible" : "overflow-hidden"} sm:grid-cols-[10rem_minmax(0,1fr)] ${index === 0 && view === "discover" ? "lg:col-span-2 lg:grid-cols-[12rem_minmax(0,1fr)]" : ""}`}
@@ -4329,13 +3409,14 @@
                 onclick={() => toggleRecommendationDetails(book.id)}
               >
                 {#if book.cover_url}<img
-                    in:fade={{ duration: motionDuration(340) }}
                     class="absolute inset-0 h-full w-full scale-105 object-cover opacity-75 blur-[2px] sm:scale-100 sm:opacity-100 sm:blur-none sm:transition sm:duration-500 sm:group-hover:scale-[1.05]"
                     src={book.cover_url}
                     alt=""
                     width="160"
                     height="240"
-                    loading={index > 2 ? "lazy" : "eager"}
+                    loading={index === 0 ? "eager" : "lazy"}
+                    fetchpriority={index === 0 && view === "discover" ? "high" : "auto"}
+                    decoding={index === 0 ? "auto" : "async"}
                     onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)}
                   />{/if}
               </BookCoverTrigger>
@@ -4420,7 +3501,7 @@
                 </details>
                 <div class="mt-auto flex flex-wrap items-center gap-2 pt-0.5">
                   {#if book.status === "recommended"}
-                    {#if librarrConnected}<button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} onclick={() => openLibrarrSearch(book)}><Search size={15} /> Find in Librarr</button>{/if}
+                    {#if librarrConnected}<button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find in Librarr</button>{/if}
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`save-${book.id}`)} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
@@ -4460,7 +3541,7 @@
                     </div>
                   {:else if book.status === "saved" || book.status === "imported"}
                     {#if librarrConnected}
-                      <button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} onclick={() => openLibrarrSearch(book)}><Search size={15} /> Find in Librarr</button>
+                      <button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find in Librarr</button>
                       {#if book.status === "saved"}
                         <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/importLibrar" use:enhance={setPending(`import-${book.id}`, optimisticImport)}>
                           <ProfileField profileId={data.user?.profile_id} />
@@ -4476,8 +3557,9 @@
                       data-card-action="mark-read"
                       class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
                       aria-label={`Mark Read: ${book.title} by ${book.author}`}
+                      aria-busy={markReadChunkLoadingBookId === book.id || undefined}
                       onclick={() => openMarkRead(book)}
-                    ><Check size={15} /> Mark Read</button>
+                    >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="restore" class="btn btn-sm min-h-10 preset-tonal-surface" aria-label={`Remove ${book.title} from your shortlist`} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>Remove</button>
@@ -4493,8 +3575,9 @@
                       data-card-action="mark-read"
                       class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
                       aria-label={`Mark Read: ${book.title} by ${book.author}`}
+                      aria-busy={markReadChunkLoadingBookId === book.id || undefined}
                       onclick={() => openMarkRead(book)}
-                    ><Check size={15} /> Mark Read</button>
+                    >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`pass-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="pass" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} aria-disabled={isPending(`pass-${book.id}`)} aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={15} />{/if} Pass</button>
@@ -4522,8 +3605,9 @@
                         data-card-action="mark-read"
                         class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
                         aria-label={`Mark Read: ${book.title} by ${book.author}`}
+                        aria-busy={markReadChunkLoadingBookId === book.id || undefined}
                         onclick={() => openMarkRead(book)}
-                      ><Check size={15} /> Mark Read</button>
+                      >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
                     {/if}
                     <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} />
@@ -4538,6 +3622,30 @@
                     {/if}
                   {/if}
                 </div>
+                {#if librarrChunkError && librarrChunkErrorBook?.id === book.id && librarrConnected}
+                  <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <InlineAlert size="sm" message={librarrChunkError} />
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
+                      onclick={retryLibrarrSearch}
+                    >
+                      <RefreshCw size={14} /> Try again
+                    </button>
+                  </div>
+                {/if}
+                {#if markReadChunkError && markReadChunkErrorRequest?.book.id === book.id}
+                  <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <InlineAlert size="sm" message={markReadChunkError} />
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
+                      onclick={retryMarkRead}
+                    >
+                      <RefreshCw size={14} /> Try again
+                    </button>
+                  </div>
+                {/if}
               </div>
             </article>
           {:else}
@@ -4604,226 +3712,65 @@
           {/if}
           {#if view === "decisions" && decisionFilter !== "read" && decisionsHasMore}<div class="col-span-full flex flex-col items-center gap-2 pt-1">
               <InlineAlert message={decisionsLoadError} />
-              <button type="button" class="btn btn-sm btn-reflow preset-tonal-secondary" onclick={(event) => { if (decisionsLoading) { event.preventDefault(); return; } void loadMoreDecisions(); }} aria-disabled={decisionsLoading} aria-busy={decisionsLoading}>
+              <button
+                type="button"
+                class="btn btn-sm btn-reflow preset-tonal-secondary"
+                onclick={(event) => {
+                  if (decisionsLoading) {
+                    event.preventDefault();
+                    return;
+                  }
+                  void loadMoreDecisions();
+                }}
+                aria-disabled={decisionsLoading}
+                aria-busy={decisionsLoading}
+              >
                 {#if decisionsLoading}<RefreshCw size={14} class="animate-spin" />{:else if decisionsLoadError}<RefreshCw size={14} />{:else}<ArrowRight size={14} />{/if} {decisionsLoadError ? "Try again" : "Load more decisions"}
               </button>
             </div>{/if}
         </section>
+        {:else if ReadingHistoryPanelComponent}
+          {@const ReadingHistoryPanel = ReadingHistoryPanelComponent}
+          <ReadingHistoryPanel
+            cacheKey={readingHistoryCacheKey}
+            {sessionKey}
+            isOpen={activeView === "decisions" && decisionFilter === "read"}
+            serverHistory={data.history}
+            {decisionsSearch}
+            bind:visibleCount={readingHistoryVisibleCount}
+            bind:statusMessage={readingHistoryStatusMessage}
+            bind:immediate={readingHistoryImmediate}
+            {todayIsoDate}
+            {profileHeaders}
+            {announceActionSuccess}
+            {announceActionError}
+            onHistoryItemRated={handleHistoryItemRated}
+          />
         {:else}
           <section
             aria-label="Read books"
-            aria-busy={readingHistoryState === "idle" || readingHistoryState === "loading"}
+            aria-busy={readingHistoryChunkError ? undefined : "true"}
             class="min-w-0"
           >
-            {#if readingHistoryState === "ready"}
-              <div class="mb-5 grid gap-3 sm:grid-cols-3" role="group" aria-label="Filter and sort read books">
-                <LabeledSelect
-                  id="reading-history-rating-filter"
-                  class="block text-sm font-medium text-surface-800-200"
-                  selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
-                  label="Rating"
-                  srLabel="for read books"
-                  bind:value={readingHistoryRatingFilter}
-                  onchange={() => (readingHistoryImmediate = false)}
+            {#if readingHistoryChunkError}
+              <div
+                class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center"
+              >
+                <InlineAlert message={readingHistoryChunkError} />
+                <button
+                  type="button"
+                  class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+                  onclick={retryReadingHistoryPanel}
                 >
-                  <option value="all">Any rating</option>
-                  <option value="rated">Rated</option>
-                  <option value="unrated">Unrated</option>
-                </LabeledSelect>
-                <LabeledSelect
-                  class="block text-sm font-medium text-surface-800-200"
-                  selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
-                  label="Source"
-                  srLabel="for read books"
-                  bind:value={readingHistorySourceFilter}
-                  onchange={() => (readingHistoryImmediate = false)}
-                >
-                  <option value="all">All sources</option>
-                  {#each readingHistorySources as source (source)}
-                    <option value={source}>{readingSourceLabel(source)}</option>
-                  {/each}
-                </LabeledSelect>
-                <LabeledSelect
-                  class="block text-sm font-medium text-surface-800-200"
-                  selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
-                  label="Sort by"
-                  srLabel="for read books"
-                  bind:value={readingHistorySort}
-                >
-                  <option value="recent">Most recently read</option>
-                  <option value="oldest">Oldest read</option>
-                  <option value="score_high">Highest Bookward score</option>
-                  <option value="score_low">Lowest Bookward score</option>
-                  <option value="rating_high">Highest rating</option>
-                  <option value="title">Title A–Z</option>
-                </LabeledSelect>
+                  <RefreshCw size={14} /> Try again
+                </button>
               </div>
-            {/if}
-            {#if readingHistoryScoreState === "loading"}
-              <p class="mb-4 text-sm text-surface-700-300">
-                Calculating Bookward scores for {scoredReadingHistoryCount} of {readingHistory.length} read books…
-              </p>
-            {:else if readingHistoryScoreState === "error"}
-              <div class="mb-4 flex flex-wrap items-center gap-3">
-                <InlineAlert
-                  tone="warning"
-                  size="sm"
-                  message={`${readingHistoryScoreError} Scores loaded for ${scoredReadingHistoryCount} of ${readingHistory.length} books.`}
-                />
-                <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => void readingHistoryScoreController.retry()}>Retry scoring</button>
-              </div>
-            {/if}
-            {#if readingHistoryState === "idle" || readingHistoryState === "loading"}
-              <div class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300" aria-busy="true"><RefreshCw size={17} class="animate-spin" />Loading your read books…</div>
-            {:else if readingHistoryState === "error"}
-              <div class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center">
-                <InlineAlert message={readingHistoryError} />
-                <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => void loadReadingHistory()}><RefreshCw size={14} /> Try again</button>
-              </div>
-            {:else if readingHistoryState === "ready" && filteredReadingHistory.length > 0}
-              <p class="mb-3 text-xs text-surface-700-300">Showing {visibleReadingHistory.length} of {filteredReadingHistory.length} books</p>
-              <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {#each visibleReadingHistory as item (item.id)}
-                  <article class="card min-w-0 preset-tonal-success p-4">
-                    <div class="flex flex-wrap items-start gap-3">
-                      <span class="grid size-9 shrink-0 place-items-center preset-tonal-primary"><BookOpen size={16} /></span>
-                      <div class="min-w-0 flex-1 basis-[8rem]">
-                        <h2 class="text-reflow font-semibold leading-5 text-surface-950-50">{item.title}</h2>
-                        <p class="text-reflow mt-1 text-sm text-surface-700-300">{item.author}</p>
-                        <p class="mt-2 text-xs text-surface-700-300">Bookward score <span class="font-semibold text-surface-950-50">{item.algorithm_score === null ? isReadingHistoryItemScorePending(item) ? "Calculating…" : "Unavailable" : `${item.algorithm_score.toFixed(1)} / 100`}</span></p>
-                      </div>
-                      <div class="ml-auto flex shrink-0 flex-col items-end gap-2">
-                        <span class="badge badge-sm preset-tonal-success">Read</span>
-                        {#if item.rating !== null && item.rating > 0}
-                          <StarRatingBadge rating={item.rating} />
-                        {:else}
-                          <span class="badge preset-tonal-surface">Unrated</span>
-                        {/if}
-                      </div>
-                    </div>
-                    <div class="mt-3 flex flex-col gap-2 border-t border-surface-300-700/40 pt-3">
-                      <StarRating
-                        value={item.rating}
-                        label={`Rating for ${item.title}`}
-                        busy={pendingRatingIds.has(item.id)}
-                        groupKey={`history-${item.id}`}
-                        onchange={(nextRating, trigger, clearedViaButton) =>
-                          void ratingController.update(item, nextRating, "history", trigger, clearedViaButton)}
-                      />
-                      <div class="flex flex-wrap items-center gap-1.5">
-                        <label class="sr-only" for={`read-date-${item.id}`}>Completion date for {item.title}</label>
-                        <input
-                          id={`read-date-${item.id}`}
-                          class="input min-h-9 w-auto min-w-[9.5rem] flex-1 px-2.5 py-1 text-xs preset-tonal-surface"
-                          type="date"
-                          max={todayIsoDate}
-                          value={readDateDrafts[item.id] ?? toDateInputValue(item.read_at)}
-                          readonly={pendingReadDateIds.has(item.id)}
-                          aria-busy={pendingReadDateIds.has(item.id)}
-                          oninput={(event) => {
-                            if (pendingReadDateIds.has(item.id)) return;
-                            readDateDrafts = {
-                              ...readDateDrafts,
-                              [item.id]: (event.currentTarget as HTMLInputElement).value,
-                            };
-                          }}
-                        />
-                        <button
-                          type="button"
-                          class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
-                          data-save-read-date={item.id}
-                          aria-label={`Save completion date for ${item.title}`}
-                          aria-disabled={pendingReadDateIds.has(item.id)}
-                          aria-busy={pendingReadDateIds.has(item.id)}
-                          onclick={(event) => {
-                            if (pendingReadDateIds.has(item.id)) {
-                              event.preventDefault();
-                              return;
-                            }
-                            void saveReadHistoryDate(item);
-                          }}
-                        >Save date</button>
-                        {#if item.read_at}
-                          <button
-                            type="button"
-                            class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
-                            data-clear-read-date={item.id}
-                            aria-label={`Clear completion date for ${item.title}`}
-                            aria-disabled={pendingReadDateIds.has(item.id)}
-                            aria-busy={pendingReadDateIds.has(item.id)}
-                            onclick={(event) => {
-                              if (pendingReadDateIds.has(item.id)) {
-                                event.preventDefault();
-                                return;
-                              }
-                              void saveReadHistoryDate(item, null);
-                            }}
-                          >Clear date</button>
-                        {/if}
-                      </div>
-                      {#if item.source === "goodreads_rss"}
-                        <p class="text-[11px] leading-4 text-surface-600-400">
-                          Synced from Goodreads RSS — future feed syncs may overwrite changes if Goodreads differs.
-                        </p>
-                      {/if}
-                    </div>
-                    <details
-                      class="group/details mt-3 border-t border-surface-300-700/40 pt-2"
-                      open={expandedReadingDetails.includes(item.id)}
-                      ontoggle={(event) => {
-                        const open = (event.currentTarget as HTMLDetailsElement).open;
-                        const isExpanded = expandedReadingDetails.includes(item.id);
-                        if (open !== isExpanded) toggleReadingDetails(item.id);
-                      }}
-                    >
-                      <summary
-                        class="flex min-h-9 cursor-pointer list-none items-center gap-2 text-left text-sm font-medium text-primary-600-400 [&::-webkit-details-marker]:hidden"
-                        aria-label={`Reading details for ${item.title} by ${item.author}`}
-                      >
-                        <span>Reading details</span>
-                        <ChevronDown size={15} aria-hidden="true" class="ml-auto transition group-open/details:rotate-180" />
-                      </summary>
-                      <div class="pt-2">
-                        <dl class="grid gap-2 text-xs">
-                          <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Imported from</dt><dd class="text-right text-surface-800-200">{readingSourceLabel(item.source)}</dd></div>
-                          <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Read date</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.read_at)}</dd></div>
-                          <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Added to Bookward</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.created_at)}</dd></div>
-                        </dl>
-                        <div class="mt-3 border-t border-surface-300-700/40 pt-3 text-xs leading-5">
-                          {#if item.algorithm_score !== null}
-                            <p class="font-semibold text-surface-950-50">Current profile score: {item.algorithm_score.toFixed(1)} / 100</p>
-                            <p class="mt-1 text-surface-700-300">This relative score compares the book with your other rated reads, excluding this title to avoid a self-match. It is not a probability or star rating.</p>
-                            {#if item.algorithm_explanation.length}
-                              <ul class="mt-2 list-disc space-y-1 pl-4 text-surface-700-300">
-                                {#each item.algorithm_explanation as reason (reason)}<li>{reason}</li>{/each}
-                              </ul>
-                            {:else}
-                              <p class="mt-2 text-surface-700-300">There are not yet other rated reads to compare with this title.</p>
-                            {/if}
-                          {:else}
-                            <p class="text-surface-700-300">Bookward could not calculate a current profile score. Try again later.</p>
-                          {/if}
-                          {#if item.rank_score !== null}
-                            <p class="mt-3 border-t border-surface-300-700/40 pt-3 font-semibold text-surface-950-50">Score when Bookward last recommended it: {item.rank_score.toFixed(1)} / 100</p>
-                          {:else}
-                            <p class="mt-3 border-t border-surface-300-700/40 pt-3 text-surface-700-300">Bookward had not previously recommended this title.</p>
-                          {/if}
-                        </div>
-                      </div>
-                    </details>
-                  </article>
-                {/each}
-              </div>
-              {#if visibleReadingHistory.length < filteredReadingHistory.length}
-                <div class="mt-5 flex justify-center"><button type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => { readingHistoryImmediate = true; readingHistoryVisibleCount += 30; }}><ArrowRight size={14} /> Load more books</button></div>
-              {/if}
             {:else}
-              <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
-                <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
-                <div>
-                  <h2 class="font-semibold text-surface-950-50">{decisionsSearch || readingHistoryRatingFilter !== "all" || readingHistorySourceFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || readingHistoryRatingFilter !== "all" || readingHistorySourceFilter !== "all" ? "Change the search, rating, or source filter to see more books." : "Import a Goodreads or StoryGraph CSV, or a Goodreads read-shelf feed, in Settings to see your reading history here."}</p>
-                </div>
+              <div
+                class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300"
+                aria-busy="true"
+              >
+                <RefreshCw size={17} class="animate-spin" />Loading your read books…
               </div>
             {/if}
           </section>
@@ -4867,724 +3814,59 @@
             in:fade={{ duration: motionDuration(420) }}
             out:fade={{ duration: motionDuration(420) }}
           >
-            <section class="mb-6 min-w-0 max-w-2xl">
-              <h1
-                tabindex="-1"
-                data-view-heading
-                class="text-reflow text-4xl font-semibold tracking-tight text-surface-950-50 sm:text-5xl"
-              >
-                Choose your sources.
-              </h1>
-            </section>
-            <section
-              class="grid min-w-0 gap-5 lg:grid-cols-[minmax(0,1.5fr)_minmax(18rem,1fr)]"
-            >
-              <div
-                in:fly={{
-                  y: 12,
-                  duration: motionDuration(300),
-                  delay: motionDelay(0),
-                }}
-                class="card min-w-0 preset-tonal-surface p-4 sm:p-6"
-              >
-                <div class="mb-4 flex min-w-0 flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-                  <div>
-                    <h2 class="font-semibold text-surface-950-50">
-                      Available sources
-                    </h2>
-                    <p class="mt-1 text-sm text-surface-700-300">
-                      {activeSourceCount} active source{activeSourceCount === 1
-                        ? ""
-                        : "s"}
-                    </p>
-                  </div>
-                  <div
-                    class="flex min-w-0 w-full flex-wrap items-center gap-1 preset-tonal-surface p-1 sm:w-auto"
-                    role="tablist"
-                    aria-label="Filter sources by lifecycle"
-                  >
-                    {#each sourceFilterOptions as option}
-                      <button
-                        type="button"
-                        role="tab"
-                        id={`source-tab-${option.value}`}
-                        aria-controls="source-filter-panel"
-                        aria-selected={sourceFilter === option.value}
-                        tabindex={sourceFilter === option.value ? 0 : -1}
-                        class={`text-reflow min-h-9 min-w-0 flex-1 px-2 py-1.5 text-center text-xs font-medium leading-tight transition sm:flex-none sm:px-3 ${sourceFilter === option.value ? "preset-filled-secondary-500" : "text-surface-700-300 hover:preset-tonal-secondary"}`}
-                        onclick={() => (sourceFilter = option.value)}
-                        onkeydown={(event) => {
-                          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-                          event.preventDefault();
-                          const current = sourceFilterOptions.findIndex((item) => item.value === option.value);
-                          const next = event.key === "Home" ? 0 : event.key === "End" ? sourceFilterOptions.length - 1 : (current + (event.key === "ArrowRight" ? 1 : -1) + sourceFilterOptions.length) % sourceFilterOptions.length;
-                          sourceFilter = sourceFilterOptions[next].value;
-                          document.getElementById(`source-tab-${sourceFilterOptions[next].value}`)?.focus();
-                        }}
-                      >
-                        {option.label}
-                        <span class="ml-1 opacity-70">{option.count}</span>
-                      </button>
-                    {/each}
-                  </div>
-                </div>
-                <div id="source-filter-panel" role="tabpanel" aria-labelledby={`source-tab-${sourceFilter}`} tabindex="0" class="min-w-0 divide-y divide-surface-200-800">
-                  <StatusRegion
-                    message={formState?.sourcePreview
-                      ? formatSourcePreviewSummary(formState.sourcePreview)
-                      : ""}
-                    immediate
-                    paused={activeView !== "sources"}
-                  />
-                  {#if sourceFilter === "all"}
-                    <div
-                      in:fly={{ x: -10, duration: motionDuration(240) }}
-                      class="flex min-h-24 flex-wrap items-center gap-4 py-4"
-                    >
-                    <span
-                      class="grid size-10 shrink-0 place-items-center preset-tonal-tertiary"
-                      ><Sparkles size={18} /></span
-                      >
-                      <div class="min-w-0 flex-1 basis-[8rem]">
-                        <h3 class="text-reflow font-medium text-surface-950-50">
-                          Bookward demo books
-                        </h3>
-                        <p class="text-reflow mt-1 text-sm text-surface-700-300">
-                          A small offline sample to test a fresh installation.
-                        </p>
-                        <span class="mt-1 block text-xs text-surface-600-400"
-                          >Bundled sample</span
-                        >
-                      </div>
-                      <form
-                        class="ml-auto shrink-0"
-                        method="POST"
-                        action="?/toggleDefault"
-                        use:enhance={setPending("toggle-default", () => optimisticDefaultToggle())}
-                      >
-                        <ProfileField profileId={data.user?.profile_id} />
-                        <SwitchControl
-                          type="submit"
-                          tone="primary"
-                          checked={defaultSourceEnabled}
-                          ariaLabel="Toggle Bookward demo books"
-                          busy={isPending("toggle-default")}
-                        />
-                      </form>
-                    </div>
-                  {/if}
-                  {#key sourceFilter}
-                    <div in:fade={{ duration: motionDuration(160) }} out:fade={{ duration: motionDuration(100) }}>
-                  {#each visibleSourceGroups as group}
-                    <div
-                      class="flex min-w-0 flex-wrap items-start justify-between gap-3 border-b border-surface-200-800 px-1 py-4 sm:items-end sm:gap-4"
-                    >
-                      <div class="min-w-0 flex-1 basis-[8rem]">
-                        <h3 class="text-reflow font-semibold text-surface-950-50">
-                          {group.label}
-                        </h3>
-                        <p class="text-reflow mt-1 text-sm text-surface-700-300">
-                          {group.description}
-                        </p>
-                      </div>
-                      <span class="badge h-auto max-w-[45%] shrink-0 whitespace-normal text-right leading-tight preset-tonal-surface"
-                        >{group.active} active · {group.sources.length} total</span
-                      >
-                    </div>
-                    {#if group.sources.length}
-                      {#each group.sources as source (source.id)}<div
-                          in:fly={{
-                            x: -10,
-                            duration: motionDuration(240),
-                            delay: motionDelay(source.id % 5, 24),
-                          }}
-                          out:fade={{ duration: motionDuration(120) }}
-                          class="flex min-h-24 min-w-0 flex-wrap items-start gap-3 border-b border-surface-200-800 py-4 last:border-b-0 sm:items-center sm:gap-4"
-                        >
-                          <span
-                            class={`grid size-10 shrink-0 place-items-center ${source.lifecycle === "one_time" ? "preset-tonal-tertiary" : "preset-tonal-secondary"}`}
-                            ><Link2 size={18} /></span
-                          >
-                          <div class="min-w-0 flex-1 basis-[8rem]">
-                            <h3 class="text-reflow font-medium text-surface-950-50">
-                              {source.label}
-                            </h3>
-                            <p class="url-reflow mt-1 text-sm text-surface-700-300">
-                              {source.url}
-                            </p>
-                            <span class="mt-1 block break-words text-xs text-surface-600-400">
-                              {#if source.lifecycle === "one_time"}
-                                One-time import
-                                {#if source.kind !== "association" && source.kind !== "builtin"}
-                                  <span aria-hidden="true"> · </span>
-                                  <form
-                                    class="inline-flex"
-                                    method="POST"
-                                    action="?/switchSourceLifecycle"
-                                    use:enhance={setPending(`source-lifecycle-${source.id}`)}
-                                  >
-                                    <ProfileField profileId={data.user?.profile_id} />
-                                    <input type="hidden" name="id" value={source.id} />
-                                    <input type="hidden" name="lifecycle" value="permanent" />
-                                    <button
-                                      class="focus-ring inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-500-300"
-                                      type="submit"
-                                      data-pending-trigger
-                                      data-source-lifecycle={source.id}
-                                      aria-disabled={isPending(`source-lifecycle-${source.id}`)}
-                                      aria-busy={isPending(`source-lifecycle-${source.id}`)}
-                                    >Switch to Permanent Feed</button>
-                                  </form>
-                                {/if}
-                                <span aria-hidden="true"> · </span>
-                                <span
-                                  class={sourceScanTone(source.last_scanned_at, source.last_status) === "error"
-                                    ? "font-medium text-error-600-400"
-                                    : sourceScanTone(source.last_scanned_at, source.last_status) === "warning"
-                                      ? "font-medium text-warning-700-300"
-                                      : ""}
-                                >{formatSourceScan(source.last_scanned_at, source.last_status)}</span>
-                              {:else}
-                                Permanent feed
-                                {#if source.kind !== "association" && source.kind !== "builtin"}
-                                  <span aria-hidden="true"> · </span>
-                                  <form
-                                    class="inline-flex"
-                                    method="POST"
-                                    action="?/switchSourceLifecycle"
-                                    use:enhance={setPending(`source-lifecycle-${source.id}`)}
-                                  >
-                                    <ProfileField profileId={data.user?.profile_id} />
-                                    <input type="hidden" name="id" value={source.id} />
-                                    <input type="hidden" name="lifecycle" value="one_time" />
-                                    <button
-                                      class="focus-ring inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-500-300"
-                                      type="submit"
-                                      data-pending-trigger
-                                      data-source-lifecycle={source.id}
-                                      aria-disabled={isPending(`source-lifecycle-${source.id}`)}
-                                      aria-busy={isPending(`source-lifecycle-${source.id}`)}
-                                    >Switch to One-Time Import</button>
-                                  </form>
-                                {/if}
-                                <span aria-hidden="true"> · </span>
-                                <span
-                                  class={sourceScanTone(source.last_scanned_at, source.last_status) === "error"
-                                    ? "font-medium text-error-600-400"
-                                    : sourceScanTone(source.last_scanned_at, source.last_status) === "warning"
-                                      ? "font-medium text-warning-700-300"
-                                      : ""}
-                                >{formatSourceScan(source.last_scanned_at, source.last_status)}</span>
-                              {/if}
-                            </span>
-                            <div class="mt-2 flex flex-col gap-1">
-                              {#if source.is_custom}
-                                <details
-                                  class="w-full max-w-full"
-                                  open={openSourceEditIds.has(source.id) || formState?.editSource?.id === source.id}
-                                  ontoggle={(event) => {
-                                    const isOpen = (event.currentTarget as HTMLDetailsElement).open;
-                                    setSourceEditOpen(source.id, isOpen);
-                                  }}
-                                >
-                                  <summary class="min-h-8 cursor-pointer py-2 text-xs font-medium text-secondary-600-400 hover:text-secondary-500-300">
-                                    Edit source
-                                  </summary>
-                                  <form
-                                    class="mt-2 w-full min-w-0 space-y-3 border-l-2 border-secondary-500/30 pl-3"
-                                    method="POST"
-                                    action="?/editSource"
-                                    use:enhance={enhanceSourceEdit(source.id)}
-                                  >
-                                    <ProfileField profileId={data.user?.profile_id} />
-                                    <input type="hidden" name="id" value={source.id} />
-                                    <label class="block text-xs font-medium text-surface-800-200">
-                                      Name
-                                      <input
-                                        class="input mt-1 w-full min-w-0 max-w-full text-sm"
-                                        name="label"
-                                        value={sourceEditDraftValue(source, "label")}
-                                        oninput={(event) => updateSourceEditDraft(source, "label", (event.currentTarget as HTMLInputElement).value)}
-                                        minlength={2}
-                                        maxlength={100}
-                                        required
-                                      />
-                                    </label>
-                                    <label class="block text-xs font-medium text-surface-800-200">
-                                      Public URL
-                                      <input
-                                        class="input mt-1 w-full min-w-0 max-w-full text-sm"
-                                        name="url"
-                                        type="url"
-                                        value={sourceEditDraftValue(source, "url")}
-                                        oninput={(event) => updateSourceEditDraft(source, "url", (event.currentTarget as HTMLInputElement).value)}
-                                        placeholder="https://…"
-                                        required
-                                      />
-                                    </label>
-                                    <p class="text-xs leading-5 text-surface-600-400">
-                                      Previously discovered books kept from earlier scans stay attributed to this source after a URL change.
-                                    </p>
-                                    <InlineAlert
-                                      size="sm"
-                                      message={formState?.error && formState?.editSource?.id === source.id && formState?.editZeroMatchConfirm?.id !== source.id ? formState.message : ""}
-                                    />
-                                    {#if formState?.editZeroMatchConfirm?.id === source.id}
-                                      <div
-                                        class="space-y-2 border-l-2 border-warning-500 preset-tonal-warning p-3 text-xs leading-5"
-                                        role="alert"
-                                      >
-                                        <p class="font-medium">
-                                          0 of {formState.editZeroMatchConfirm.rawCount} book{formState.editZeroMatchConfirm.rawCount === 1 ? "" : "s"} in this feed matched the active genre filters. Existing candidates will be retained, and no new books will import until a title matches.
-                                        </p>
-                                        <button
-                                          class="btn btn-sm btn-reflow min-h-9 preset-filled-warning-500"
-                                          type="submit"
-                                          name="confirmZeroMatch"
-                                          value="1"
-                                          aria-disabled={isPending(`edit-source-${source.id}`)}
-                                          aria-busy={isPending(`edit-source-${source.id}`)}
-                                        ><TriangleAlert size={14} /> Confirm &amp; save zero-match source</button>
-                                      </div>
-                                    {/if}
-                                    <button
-                                      class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
-                                      type="submit"
-                                      aria-disabled={isPending(`edit-source-${source.id}`)}
-                                      aria-busy={isPending(`edit-source-${source.id}`)}
-                                    >{#if isPending(`edit-source-${source.id}`)}<RefreshCw size={14} class="animate-spin" />{:else}<Check size={14} />{/if} Save source</button>
-                                  </form>
-                                </details>
-                              {/if}
-                              {#if source.kind !== "association" && source.kind !== "builtin"}
-                                <details
-                                  class="w-full max-w-full"
-                                  open={formState?.sourcePreview?.id === source.id || formState?.zeroMatchConfirm?.id === source.id || undefined}
-                                >
-                                  <summary class="min-h-8 cursor-pointer py-2 text-xs font-medium text-secondary-600-400 hover:text-secondary-500-300">
-                                    Filters{source.filters.include_genres.length || source.filters.exclude_genres.length
-                                      ? ` · ${source.filters.include_genres.length + source.filters.exclude_genres.length} set`
-                                      : ""}
-                                  </summary>
-                                  <form
-                                    class="mt-2 w-full min-w-0 space-y-3 border-l-2 border-secondary-500/30 pl-3"
-                                    method="POST"
-                                    action="?/configureSourceFilters"
-                                    use:enhance={setPending(`source-filters-${source.id}`)}
-                                  >
-                                    <ProfileField profileId={data.user?.profile_id} />
-                                    <input type="hidden" name="id" value={source.id} />
-                                    <input type="hidden" name="url" value={source.url} />
-                                    <input type="hidden" name="currentUrl" value={source.url} />
-                                    <label class="block text-xs font-medium text-surface-800-200">
-                                      Include genres
-                                      <input
-                                        class="input mt-1 w-full min-w-0 max-w-full text-sm"
-                                        name="includeGenres"
-                                        value={formState?.sourcePreview?.id === source.id
-                                          ? formState.sourcePreview.includeGenres
-                                          : formState?.zeroMatchConfirm?.id === source.id
-                                            ? formState.zeroMatchConfirm.includeGenres
-                                            : source.filters.include_genres.join(", ")}
-                                        placeholder="science fiction, fantasy"
-                                      />
-                                    </label>
-                                    <label class="block text-xs font-medium text-surface-800-200">
-                                      Exclude genres
-                                      <input
-                                        class="input mt-1 w-full min-w-0 max-w-full text-sm"
-                                        name="excludeGenres"
-                                        value={formState?.sourcePreview?.id === source.id
-                                          ? formState.sourcePreview.excludeGenres
-                                          : formState?.zeroMatchConfirm?.id === source.id
-                                            ? formState.zeroMatchConfirm.excludeGenres
-                                            : source.filters.exclude_genres.join(", ")}
-                                        placeholder="romance, cookbook"
-                                      />
-                                    </label>
-                                    <p class="text-xs leading-5 text-surface-600-400">
-                                      Separate genres with commas. Include filters verify untagged books in the background before recommending them; exclusions allow untagged books until catalog tags arrive.
-                                    </p>
-                                    {#if formState?.sourcePreview?.id === source.id}
-                                      <div
-                                        class={`border-l-2 p-2.5 text-xs leading-5 ${formState.sourcePreview.count === 0 && !(formState.sourcePreview.includeGenres.trim().length > 0 && (formState.sourcePreview.untaggedCount ?? 0) > 0) ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
-                                      >
-                                        {formatSourcePreviewSummary(formState.sourcePreview)}
-                                      </div>
-                                    {/if}
-                                    {#if formState?.zeroMatchConfirm?.id === source.id}
-                                      <div
-                                        class="space-y-2 border-l-2 border-warning-500 preset-tonal-warning p-3 text-xs leading-5"
-                                        role="alert"
-                                      >
-                                        <p class="font-medium">
-                                          0 of {formState.zeroMatchConfirm.rawCount} book{formState.zeroMatchConfirm.rawCount === 1 ? "" : "s"} matched these filters. Existing candidates will be retained, and no new books will import until a title matches.
-                                        </p>
-                                        <button
-                                          class="btn btn-sm btn-reflow min-h-9 preset-filled-warning-500"
-                                          type="submit"
-                                          name="confirmZeroMatch"
-                                          value="1"
-                                          aria-disabled={isPending(`source-filters-${source.id}`)}
-                                          aria-busy={isPending(`source-filters-${source.id}`)}
-                                        ><TriangleAlert size={14} /> Confirm & save zero-match filters</button>
-                                      </div>
-                                    {/if}
-                                    <div class="flex flex-wrap items-center gap-2">
-                                      <button
-                                        class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
-                                        type="submit"
-                                        name="intent"
-                                        value="preview"
-                                        aria-disabled={isPending(`source-filters-${source.id}`)}
-                                        aria-busy={isPending(`source-filters-${source.id}`)}
-                                      ><Search size={14} /> Preview matches</button>
-                                      <button
-                                        class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
-                                        type="submit"
-                                        name="intent"
-                                        value="save"
-                                        aria-disabled={isPending(`source-filters-${source.id}`)}
-                                        aria-busy={isPending(`source-filters-${source.id}`)}
-                                      >{#if isPending(`source-filters-${source.id}`)}<RefreshCw size={14} class="animate-spin" />{:else}<Check size={14} />{/if} Save filters</button>
-                                    </div>
-                                  </form>
-                                </details>
-                              {/if}
-                            </div>
-                          </div>
-                          <div class="ml-auto flex shrink-0 items-center gap-2">
-                            {#if source.kind === "web" && sourceEnabled(source)}
-                              <form
-                                method="POST"
-                                action="?/refreshSource"
-                                use:enhance={setPending(`refresh-source-${source.id}`)}
-                              >
-                                <ProfileField profileId={data.user?.profile_id} />
-                                <input type="hidden" name="id" value={source.id} />
-                                <button
-                                  type="submit"
-                                  class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-secondary"
-                                  aria-label={`Refresh ${source.label}`}
-                                  title={`Refresh ${source.label}`}
-                                  aria-disabled={isPending(`refresh-source-${source.id}`)}
-                                  aria-busy={isPending(`refresh-source-${source.id}`)}
-                                >
-                                  <RefreshCw
-                                    size={15}
-                                    class={isPending(`refresh-source-${source.id}`) ? "animate-spin" : ""}
-                                  />
-                                </button>
-                              </form>
-                            {/if}
-                            <form
-                              class="shrink-0"
-                              method="POST"
-                              action="?/toggleSource"
-                              use:enhance={setPending(`toggle-source-${source.id}`, optimisticSourceToggle)}
-                            >
-                              <ProfileField profileId={data.user?.profile_id} />
-                              <input
-                                type="hidden"
-                                name="id"
-                                value={source.id}
-                              /><SwitchControl
-                                type="submit"
-                                tone="primary"
-                                checked={sourceEnabled(source)}
-                                ariaLabel={`Toggle ${source.label}`}
-                                busy={isPending(`toggle-source-${source.id}`)}
-                              />
-                            </form>
-                          </div>
-                        </div>{/each}
-                    {:else}
-                      <div class="border-b border-surface-200-800 px-1 py-5 text-sm text-surface-600-400">
-                        {group.key === "permanent"
-                          ? "No permanent feeds yet. Add a source to scan it on your cadence."
-                          : "No one-time imports yet. Add a source when you want a single snapshot."}
-                      </div>
-                    {/if}
-                  {/each}
-                    </div>
-                  {/key}
-                </div>
-              </div>
-              <div class="min-w-0 space-y-5">
-                <form
-                  in:fly={{
-                    y: 12,
-                    duration: motionDuration(300),
-                    delay: motionDelay(1),
-                  }}
-                  class="card min-w-0 preset-tonal-surface p-4 sm:p-6"
-                  method="POST"
-                  action="?/configureSourceSchedule"
-                  use:enhance={setPending("source-schedule", optimisticSourceSchedule)}
+            {#if ResolvedSourcesView}
+              {@const SourcesView = ResolvedSourcesView}
+              <SourcesView
+                {data}
+                sources={workspaceSources}
+                profile={workspaceProfile}
+                {formState}
+                {activeView}
+                {defaultSourceEnabled}
+                {activeSourceCount}
+                {sourceEnabled}
+                {optimisticDefaultToggle}
+                {optimisticSourceToggle}
+                {setPending}
+                {withPending}
+                {isPending}
+                {announceActionError}
+                onSourceEditSuccess={handleSourceEditSuccess}
+                {motionDuration}
+                {motionDelay}
+              />
+            {:else}
+              <section class="mb-6 min-w-0 max-w-2xl">
+                <h1
+                  tabindex="-1"
+                  data-view-heading
+                  class="text-reflow text-4xl font-semibold tracking-tight text-surface-950-50 sm:text-5xl"
                 >
-                  <ProfileField profileId={data.user?.profile_id} />
-                  <div class="mb-4 flex items-center gap-3">
-                    <span
-                      class="grid size-10 shrink-0 place-items-center preset-tonal-secondary"
-                      ><RefreshCw size={18} /></span
-                    >
-                    <div>
-                      <h2 class="font-semibold text-surface-950-50">
-                        Refresh cadence
-                      </h2>
-                      <p class="text-sm text-surface-700-300">
-                        Permanent feeds only
-                      </p>
-                    </div>
-                  </div>
-                  <label class="block text-sm font-medium text-surface-800-200"
-                    >Scan permanent sources<select
-                      class="select mt-2 w-full min-w-0 max-w-full"
-                      name="intervalHours"
-                    >
-                      <option value="0" selected={sourceSyncIntervalHours === 0}>Manual only</option>
-                      <option value="6" selected={sourceSyncIntervalHours === 6}>Every 6 hours</option>
-                      <option value="24" selected={sourceSyncIntervalHours === 24}>Daily (UTC)</option>
-                      <option value="168" selected={sourceSyncIntervalHours === 168}>Weekly</option>
-                    </select></label
-                  >
-                  <p class="mt-3 text-sm leading-6 text-surface-700-300">
-                    One-time imports never enter this loop. A scheduled pass
-                    keeps scanning even when the browser is closed.
-                  </p>
+                  Sources.
+                </h1>
+              </section>
+              {#if sourcesChunkError}
+                <div
+                  class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center"
+                >
+                  <InlineAlert message={sourcesChunkError} />
                   <button
-                    class="btn btn-reflow mt-4 min-h-11 w-full preset-filled-secondary-500"
-                    type="submit"
-                    aria-disabled={isPending("source-schedule")}
-                    aria-busy={isPending("source-schedule")}
-                    >{#if isPending("source-schedule")}<RefreshCw
-                        size={16}
-                        class="animate-spin"
-                      />{:else}<Check size={16} />{/if} Save cadence</button
+                    type="button"
+                    class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+                    onclick={retrySourcesView}
                   >
-                </form>
-                <form
-                  in:fly={{
-                    y: 12,
-                    duration: motionDuration(300),
-                    delay: motionDelay(2),
-                  }}
-                  class="card h-fit min-w-0 preset-tonal-surface p-4 sm:p-6"
-                  method="POST"
-                  action="?/source"
-                  use:enhance={setPending("source")}
+                    <RefreshCw size={14} /> Try again
+                  </button>
+                </div>
+              {:else}
+                <div
+                  class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300"
+                  aria-busy="true"
                 >
-                  <ProfileField profileId={data.user?.profile_id} />
-                  <div class="flex items-center gap-3">
-                    <span
-                      class="grid size-10 shrink-0 place-items-center preset-tonal-tertiary"
-                      ><Link2 size={18} /></span
-                    >
-                    <h2 class="text-lg font-semibold text-surface-950-50">
-                      Add a source
-                    </h2>
-                  </div>
-                  <label
-                    class="mt-5 block text-sm font-medium text-surface-800-200"
-                    >Name (optional)<input
-                      class="input mt-2 w-full min-w-0 max-w-full"
-                      name="label"
-                      value={formState?.sourceZeroMatchConfirm?.label ?? ""}
-                      placeholder="Defaults to the website name"
-                    /></label
-                  ><label
-                    class="mt-4 block text-sm font-medium text-surface-800-200"
-                    >Public URL<input
-                      class="input mt-2 w-full min-w-0 max-w-full"
-                      name="url"
-                      type="url"
-                      value={formState?.sourceZeroMatchConfirm?.url ?? ""}
-                      placeholder="https://…"
-                      required
-                    /></label
-                  ><label
-                    class="mt-4 block text-sm font-medium text-surface-800-200"
-                    >Source type<select class="select mt-2 w-full min-w-0 max-w-full" name="lifecycle">
-                      <option value="permanent" selected={(formState?.sourceZeroMatchConfirm?.lifecycle ?? "permanent") === "permanent"}>Permanent feed · keep it fresh</option>
-                      <option value="one_time" selected={formState?.sourceZeroMatchConfirm?.lifecycle === "one_time"}>One-time import · scan once</option>
-                    </select></label
-                  ><details
-                    class="mt-4 border-l-2 border-tertiary-500/30 pl-3"
-                    open={Boolean(formState?.sourceZeroMatchConfirm) || undefined}
-                  >
-                    <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-tertiary-600-400 hover:text-tertiary-500-300">
-                      Optional filters
-                    </summary>
-                    <div class="mt-3 space-y-3">
-                      <label class="block text-xs font-medium text-surface-800-200">
-                        Include genres
-                        <input
-                          class="input mt-1 w-full min-w-0 max-w-full text-sm"
-                          name="includeGenres"
-                          value={formState?.sourceZeroMatchConfirm?.includeGenres ?? ""}
-                          placeholder="science fiction, fantasy"
-                        />
-                      </label>
-                      <label class="block text-xs font-medium text-surface-800-200">
-                        Exclude genres
-                        <input
-                          class="input mt-1 w-full min-w-0 max-w-full text-sm"
-                          name="excludeGenres"
-                          value={formState?.sourceZeroMatchConfirm?.excludeGenres ?? ""}
-                          placeholder="romance, cookbook"
-                        />
-                      </label>
-                      <p class="text-xs leading-5 text-surface-600-400">
-                        Comma-separated. Include filters verify untagged books in the background before recommending them; exclusions allow untagged books until catalog tags arrive.
-                      </p>
-                    </div>
-                  </details
-                  >{#if formState?.sourceZeroMatchConfirm}<div
-                      class="mt-4 space-y-2.5 border-l-2 border-warning-500 preset-tonal-warning p-3 text-xs leading-5"
-                      role="alert"
-                    >
-                      <p class="font-medium">
-                        0 of {formState.sourceZeroMatchConfirm.rawCount} book{formState.sourceZeroMatchConfirm.rawCount === 1 ? "" : "s"} in this feed matched these filters. Confirm to add the source anyway.
-                      </p>
-                      <button
-                        class="btn btn-reflow min-h-11 w-full preset-filled-warning-500"
-                        type="submit"
-                        name="confirmZeroMatch"
-                        value="1"
-                        aria-disabled={isPending("source")}
-                        aria-busy={isPending("source")}
-                      ><TriangleAlert size={16} /> Confirm &amp; add zero-match source</button>
-                    </div>{/if}<button
-                    class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-tertiary-500"
-                    type="submit"
-                    aria-disabled={isPending("source")}
-                    aria-busy={isPending("source")}
-                    >{#if isPending("source")}<RefreshCw
-                        size={16}
-                        class="animate-spin"
-                      />{:else}<Link2 size={16} />{/if} Add source</button
-                  >
-                </form>
-                <section
-                  in:fly={{
-                    y: 12,
-                    duration: motionDuration(300),
-                    delay: motionDelay(3),
-                  }}
-                  class="card h-fit min-w-0 preset-tonal-surface p-4 sm:p-6"
-                >
-                  <div class="flex items-center gap-3">
-                    <span
-                      class="grid size-10 shrink-0 place-items-center preset-tonal-secondary"
-                      ><Upload size={18} /></span
-                    >
-                    <h2 class="text-reflow text-lg font-semibold text-surface-950-50">
-                      OPML import &amp; export
-                    </h2>
-                  </div>
-                  <p class="mt-3 text-sm leading-6 text-surface-700-300">
-                    Upload an OPML or XML subscription file (up to 2 MB or 250
-                    feeds), or export your enabled custom sources.
-                  </p>
-                  <form
-                    class="mt-4"
-                    method="POST"
-                    action="?/importOpml"
-                    enctype="multipart/form-data"
-                    use:enhance={setPending("opml-import")}
-                  >
-                    <ProfileField profileId={data.user?.profile_id} />
-                    <label
-                      class="block min-w-0 text-sm font-medium text-surface-800-200"
-                      >OPML or XML file<input
-                        class="input mt-2 w-full min-w-0 max-w-full"
-                        name="file"
-                        type="file"
-                        accept=".opml,.xml,text/x-opml,application/xml,text/xml"
-                        required
-                      /></label
-                    ><label
-                      class="mt-4 block text-sm font-medium text-surface-800-200"
-                      >Source type<select
-                        class="select mt-2 w-full min-w-0 max-w-full"
-                        name="lifecycle"
-                      >
-                        <option value="permanent">Permanent feed · keep it fresh</option>
-                        <option value="one_time">One-time import · scan once</option>
-                      </select></label
-                    ><details class="mt-4 border-l-2 border-secondary-500/30 pl-3">
-                      <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-secondary-600-400 hover:text-secondary-500-300">
-                        Optional filters
-                      </summary>
-                      <div class="mt-3 space-y-3">
-                        <label class="block text-xs font-medium text-surface-800-200">
-                          Include genres
-                          <input
-                            class="input mt-1 w-full min-w-0 max-w-full text-sm"
-                            name="includeGenres"
-                            placeholder="science fiction, fantasy"
-                          />
-                        </label>
-                        <label class="block text-xs font-medium text-surface-800-200">
-                          Exclude genres
-                          <input
-                            class="input mt-1 w-full min-w-0 max-w-full text-sm"
-                            name="excludeGenres"
-                            placeholder="romance, cookbook"
-                          />
-                        </label>
-                        <p class="text-xs leading-5 text-surface-600-400">
-                          Applied to every newly added source in this OPML upload.
-                        </p>
-                      </div>
-                    </details><button
-                      class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-secondary-500"
-                      type="submit"
-                      aria-disabled={isPending("opml-import")}
-                      aria-busy={isPending("opml-import")}
-                      >{#if isPending("opml-import")}<RefreshCw
-                          size={16}
-                          class="animate-spin"
-                        />{:else}<Upload size={16} />{/if} Import OPML</button
-                    >
-                  </form>
-                  <StatusRegion
-                    message={formState?.opmlImport
-                      ? `${formState.opmlImport.imported} added, ${formState.opmlImport.duplicates} duplicate${formState.opmlImport.duplicates === 1 ? "" : "s"}, ${formState.opmlImport.skipped} skipped.`
-                      : ""}
-                    immediate
-                    paused={activeView !== "sources"}
-                  />
-                  {#if formState?.opmlImport}
-                    <div
-                      class={`mt-4 border-l-2 p-3 text-xs leading-5 ${formState.opmlImport.skipped > 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
-                    >
-                      <p class="text-reflow font-medium">
-                        {formState.opmlImport.imported} added · {formState.opmlImport.duplicates} duplicate{formState.opmlImport.duplicates === 1 ? "" : "s"} · {formState.opmlImport.skipped} skipped
-                      </p>
-                      {#if formState.opmlImport.skipReasons.length > 0}
-                        <ul class="mt-2 space-y-1.5">
-                          {#each formState.opmlImport.skipReasons as item, idx (idx)}
-                            <li class="text-reflow">
-                              {#if item.url}<span class="url-reflow font-medium">{item.url}</span>{" — "}{/if}{item.reason}
-                            </li>
-                          {/each}
-                        </ul>
-                      {/if}
-                    </div>
-                  {/if}
-                  <div class="mt-5 border-t border-surface-200-800 pt-4">
-                    <a
-                      class="btn btn-reflow min-h-11 w-full preset-tonal-surface"
-                      href="/api/sources/opml"
-                      download="bookward-sources.opml"
-                      data-sveltekit-reload
-                      ><Download size={16} /> Export custom sources (.opml)</a
-                    >
-                  </div>
-                </section>
-              </div>
-            </section>
+                  <RefreshCw size={17} class="animate-spin" />Loading sources…
+                </div>
+              {/if}
+            {/if}
           </div>
         {:else}
           <div
@@ -5593,1395 +3875,72 @@
             in:fade={{ duration: motionDuration(420) }}
             out:fade={{ duration: motionDuration(420) }}
           >
-            <section class="mb-6 min-w-0 max-w-2xl">
-              <h1
-                tabindex="-1"
-                data-view-heading
-                class="text-reflow text-4xl font-semibold tracking-tight text-surface-950-50 sm:text-5xl"
-              >
-                Settings.
-              </h1>
-            </section>
-            <section class="grid min-w-0 gap-5 lg:grid-cols-2">
-              <section
-                id="backup-recovery"
-                bind:this={backupRecoverySection}
-                tabindex="-1"
-                class={`card preset-tonal-surface p-5 sm:p-6 lg:col-span-2 ${restoreFenced ? "border border-warning-500/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-warning-500" : ""}`}
-              >
-                {#if workspaceBackupStatus}
-                <div class="mb-5 flex items-start gap-3">
-                  <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"><Database size={19} /></span>
-                  <div class="min-w-0 flex-1">
-                    <div class="flex flex-wrap items-center gap-3">
-                      <h2 class="text-lg font-semibold text-surface-950-50">Backup &amp; recovery</h2>
-                      {#if restoreFenced}
-                        <span class="badge preset-tonal-warning">Recovery mode</span>
-                      {/if}
-                      <span class={`badge ${workspaceBackupStatus.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
-                        {workspaceBackupStatus.enabled ? `Every ${workspaceBackupStatus.interval_hours} hours` : "Scheduled backups off"}
-                      </span>
-                    </div>
-                    <p class="mt-1 text-sm leading-6 text-surface-700-300">
-                      Last successful backup: <strong class="font-medium text-surface-950-50">{formatBackupTime(workspaceBackupStatus.last_success_at)}</strong>.
-                      {#if workspaceBackupStatus.enabled} Bookward keeps the latest {workspaceBackupStatus.retention_count} snapshots in its private backup volume.{/if}
-                    </p>
-                  </div>
-                </div>
-
-                {#if restoreFenced && restoreFenceDetail}
-                  <div class="mb-4 flex items-start gap-3 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm" role="alert">
-                    <TriangleAlert size={18} class="mt-0.5 shrink-0" />
-                    <div class="min-w-0 flex-1">
-                      <p class="font-semibold">Database recovery mode</p>
-                      <p class="mt-1 leading-6">{restoreFenceDetail}</p>
-                    </div>
-                  </div>
-                {/if}
-
-                <StatusRegion
-                  message={workspaceBackupStatus.last_error ?? ""}
-                  immediate
-                  paused={activeView !== "settings"}
-                />
-                {#if workspaceBackupStatus.last_error && (!restoreFenced || workspaceBackupStatus.last_error !== restoreFenceDetail)}
-                  <p class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm">{workspaceBackupStatus.last_error}</p>
-                {/if}
-
-                <p class="mb-4 border-l-2 border-warning-500/50 preset-tonal-warning p-3 text-sm leading-6 text-surface-800-200">
-                  Backups contain private reading data, encrypted integration credentials, and a matching generated-key recovery file. Both files stay in the engine's private backup directory and are restored together. A configured <code class="break-words wrap-anywhere">AFTERWORD_SECRET_KEY</code> remains external and must stay the same.
-                </p>
-
-                <div class="mb-5 grid min-w-0 gap-4 border border-surface-300-700/50 p-4 sm:grid-cols-3">
-                  <div class="min-w-0">
-                    <div class="flex flex-wrap items-center gap-2">
-                      <span class="text-xs font-medium uppercase tracking-wider text-surface-600-400">Live database</span>
-                      <span class={`badge text-xs ${workspaceBackupStatus.auto_vacuum_mode === "incremental" ? "preset-tonal-success" : "preset-tonal-surface"}`}>
-                        {workspaceBackupStatus.auto_vacuum_mode === "incremental" ? "Incremental vacuum" : "Legacy layout"}
-                      </span>
-                    </div>
-                    <p class="mt-1 text-xl font-semibold text-surface-950-50">
-                      {formatStorageSize(workspaceBackupStatus.live_size_bytes ?? workspaceBackupStatus.database_size_bytes)}
-                    </p>
-                    <p class="mt-1 text-xs leading-5 text-surface-600-400">
-                      {#if (workspaceBackupStatus.reclaimable_bytes ?? 0) > 0}
-                        {formatStorageSize(workspaceBackupStatus.reclaimable_bytes)} reclaimable free pages
-                      {:else}
-                        No uncompacted free pages
-                      {/if}
-                      {#if workspaceBackupStatus.backups.length}
-                        · {formatStorageSize(workspaceBackupStatus.backup_total_size_bytes)} across {workspaceBackupStatus.backups.length} {workspaceBackupStatus.backups.length === 1 ? "snapshot" : "snapshots"}
-                      {/if}
-                    </p>
-                  </div>
-
-                  <div class="flex min-w-0 flex-col justify-between gap-3">
-                    <div>
-                      <div class="flex flex-wrap items-center justify-between gap-2">
-                        <span class="text-xs font-medium uppercase tracking-wider text-surface-600-400">Evidence quota</span>
-                        <span class={`badge text-xs ${workspaceBackupStatus.evidence_status === "exceeded" ? "preset-tonal-error" : workspaceBackupStatus.evidence_status === "warning" ? "preset-tonal-warning" : "preset-tonal-success"}`}>
-                          {workspaceBackupStatus.evidence_status === "exceeded"
-                            ? "Quota reached"
-                            : workspaceBackupStatus.evidence_status === "warning"
-                              ? workspaceBackupStatus.evidence_rotation_enabled
-                                ? "Rotating soon"
-                                : "Near quota"
-                              : "Healthy"}
-                        </span>
-                      </div>
-                      <p class="mt-1 text-sm font-medium text-surface-950-50">
-                        {formatStorageSize(workspaceBackupStatus.evidence_used_bytes)} <span class="font-normal text-surface-600-400">of {formatStorageSize(workspaceBackupStatus.evidence_quota_bytes ?? 512 * 1024 * 1024)}</span>
-                      </p>
-                      <div
-                        class="mt-2 h-2 w-full overflow-hidden bg-surface-200-800"
-                        role="progressbar"
-                        aria-label="Replay evidence quota usage"
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={evidencePercent(workspaceBackupStatus.evidence_used_bytes, workspaceBackupStatus.evidence_quota_bytes)}
-                      >
-                        <div
-                          class={`h-full transition-all ${workspaceBackupStatus.evidence_status === "exceeded" ? "bg-error-500" : workspaceBackupStatus.evidence_status === "warning" ? "bg-warning-500" : "bg-primary-500"}`}
-                          style={`width: ${evidencePercent(workspaceBackupStatus.evidence_used_bytes, workspaceBackupStatus.evidence_quota_bytes)}%`}
-                        ></div>
-                      </div>
-                      <p class="mt-1 text-xs leading-5 text-surface-600-400">
-                        {#if workspaceBackupStatus.evidence_rotation_enabled}
-                          Auto-rotates oldest unattributed snapshots above 80% down to 65%.
-                        {:else}
-                          Opt-in rotation is off; new captures degrade cleanly at 100%.
-                        {/if}
-                      </p>
-                    </div>
-                    <form method="POST" action="?/setEvidenceRotation" use:enhance={setPending("toggle-evidence-rotation")}>
-                      <ProfileField profileId={data.user?.profile_id} />
-                      <input type="hidden" name="enabled" value={workspaceBackupStatus.evidence_rotation_enabled ? "0" : "1"} />
-                      <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={restoreFenced} aria-disabled={restoreFenced || isPending("toggle-evidence-rotation")} aria-busy={isPending("toggle-evidence-rotation")}>
-                        {workspaceBackupStatus.evidence_rotation_enabled ? "Pause evidence rotation" : "Enable evidence rotation"}
-                      </button>
-                    </form>
-                  </div>
-
-                  <div class="flex min-w-0 flex-col justify-between gap-3">
-                    <div>
-                      <div class="flex flex-wrap items-center justify-between gap-2">
-                        <span class="text-xs font-medium uppercase tracking-wider text-surface-600-400">Storage hygiene</span>
-                        <span class={`badge text-xs ${workspaceBackupStatus.retention_enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
-                          {workspaceBackupStatus.retention_enabled ? "Retention active" : "Retention off"}
-                        </span>
-                      </div>
-                      <p class="mt-1 text-xs leading-5 text-surface-700-300">
-                        Compact storage reclaims unused SQLite pages and truncates the write-ahead log without deleting stored history.{#if workspaceBackupStatus.auto_vacuum_mode && workspaceBackupStatus.auto_vacuum_mode !== "incremental"} Compacting once upgrades this database to incremental vacuum.{/if}
-                      </p>
-                    </div>
-                    <div class="grid min-w-0 gap-2">
-                      <form method="POST" action="?/compactStorage" use:enhance={setPending("compact-storage")}>
-                        <ProfileField profileId={data.user?.profile_id} />
-                        <button class="btn btn-reflow min-h-11 w-full preset-tonal-primary" type="submit" disabled={restoreFenced} aria-disabled={restoreFenced || isPending("compact-storage")} aria-busy={isPending("compact-storage")}>
-                          <RefreshCw size={16} class={isPending("compact-storage") ? "animate-spin" : ""} /> Compact storage
-                        </button>
-                      </form>
-                      <form method="POST" action="?/setStorageRetention" use:enhance={setPending("toggle-retention")}>
-                        <ProfileField profileId={data.user?.profile_id} />
-                        <input type="hidden" name="enabled" value={workspaceBackupStatus.retention_enabled ? "0" : "1"} />
-                        <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={restoreFenced} aria-disabled={restoreFenced || isPending("toggle-retention")} aria-busy={isPending("toggle-retention")}>
-                          {workspaceBackupStatus.retention_enabled ? "Pause automatic retention" : "Enable automatic retention"}
-                        </button>
-                      </form>
-                    </div>
-                  </div>
-                </div>
-
-                <div class="grid min-w-0 gap-5 lg:grid-cols-2">
-                  <div class="min-w-0">
-                    <form method="POST" action="?/createBackup" use:enhance={setPending("create-backup")}>
-                      <ProfileField profileId={data.user?.profile_id} />
-                      <button class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500" type="submit" disabled={restoreFenced} aria-disabled={restoreFenced || isPending("create-backup")} aria-busy={isPending("create-backup")}>
-                        {#if isPending("create-backup")}<RefreshCw size={16} class="animate-spin" />{:else}<Check size={16} />{/if} Create backup now
-                      </button>
-                    </form>
-                    <p class="mt-3 text-xs leading-5 text-surface-600-400">The snapshots and key recovery files are stored on the server and can be restored here.</p>
-                    <div class="mt-4 space-y-2">
-                      {#if workspaceBackupStatus.backups.length}
-                        {#each workspaceBackupStatus.backups as backup (backup.id)}
-                          <div class="flex flex-wrap items-center justify-between gap-3 border-b border-surface-200-800 py-2 text-sm last:border-0">
-                            <span class="min-w-0 text-surface-800-200">{formatBackupTime(backup.created_at)} <span class="text-surface-600-400">· {formatBackupSize(backup.size_bytes)}</span></span>
-                          </div>
-                        {/each}
-                      {:else}
-                        <p class="py-2 text-sm text-surface-600-400">No backup files are available yet.</p>
-                      {/if}
-                    </div>
-                  </div>
-
-                  <div class="min-w-0 border border-surface-300-700/50 p-4">
-                    <h3 class="font-semibold text-surface-950-50">Restore a backup</h3>
-                    <p class="mt-1 text-sm leading-6 text-surface-700-300">{restoreFenced ? "Choose a valid snapshot below to replace the interrupted database and restore full library access." : "Restoring replaces the current database. Bookward first creates a safety backup of the current state."}</p>
-                    {#if workspaceBackupStatus.backups.length}
-                      <form class="mt-4 space-y-3" method="POST" action="?/restoreBackup" use:enhance={setPending("restore-backup")}>
-                        <ProfileField profileId={data.user?.profile_id} />
-                        <label class="block min-w-0 text-sm font-medium text-surface-800-200">Backup<select class="select mt-2 w-full" name="backupId" required>
-                          {#each workspaceBackupStatus.backups as backup (backup.id)}
-                            <option value={backup.id}>{formatBackupTime(backup.created_at)} · {formatBackupSize(backup.size_bytes)}</option>
-                          {/each}
-                        </select></label>
-                        <label class="block min-w-0 text-sm font-medium text-surface-800-200">Type RESTORE to confirm<input class="input mt-2 w-full" name="confirm" autocomplete="off" required pattern="RESTORE" /></label>
-                        <button class="btn btn-reflow min-h-11 w-full preset-filled-warning-500" type="submit" aria-disabled={isPending("restore-backup")} aria-busy={isPending("restore-backup")}>
-                          {#if isPending("restore-backup")}<RefreshCw size={16} class="animate-spin" />{:else}<RefreshCw size={16} />{/if} Restore selected backup
-                        </button>
-                      </form>
-                    {:else if restoreFenced}
-                      <p class="mt-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">No valid backup snapshots are available after the interrupted restore. Ask the host operator to clear the restore journal using the recovery CLI.</p>
-                    {:else}
-                      <p class="mt-4 text-sm text-surface-600-400">Create a backup before using restore.</p>
-                    {/if}
-                  </div>
-                </div>
-                {:else}
-                  <h2 class="text-lg font-semibold text-surface-950-50">Backup &amp; recovery</h2>
-                  <StatusRegion message="Loading backup status…" immediate />
-                  <p class="mt-2 text-sm text-surface-700-300">Loading backup status…</p>
-                {/if}
+            {#if ResolvedSettingsView}
+              {@const SettingsView = ResolvedSettingsView}
+              <SettingsView
+                {data}
+                profile={workspaceProfile}
+                history={workspaceHistory}
+                bind:backupStatus={workspaceBackupStatus}
+                bind:catalogQuality={workspaceCatalogQuality}
+                {activeView}
+                {sessionKey}
+                {readingHistoryCacheKey}
+                {profileHeaders}
+                {librarrUrl}
+                {librarrConnected}
+                {configuredLibrarrMediaType}
+                {optimisticLibrarr}
+                {revealedApiToken}
+                bind:apiTokenCopyStatus
+                {setPending}
+                {isPending}
+                {go}
+                {announceActionSuccess}
+                {announceActionError}
+                onHistoryItemRated={handleHistoryItemRated}
+                onCatalogAuditCompleted={handleCatalogAuditCompleted}
+                {restoreFenced}
+                {restoreFenceDetail}
+                bind:backupRecoverySection
+                onRegisterCatalogPoller={(controls) => {
+                  catalogPollerControls = controls;
+                }}
+                {motionDuration}
+                {motionDelay}
+              />
+            {:else}
+              <section class="mb-6 min-w-0 max-w-2xl">
+                <h1
+                  tabindex="-1"
+                  data-view-heading
+                  class="text-reflow text-4xl font-semibold tracking-tight text-surface-950-50 sm:text-5xl"
+                >
+                  Settings.
+                </h1>
               </section>
-              <div
-                class={`grid min-w-0 gap-5 lg:col-span-2 lg:grid-cols-2 ${restoreFenced ? "pointer-events-none opacity-50 select-none" : ""}`}
-                inert={restoreFenced || undefined}
-                aria-disabled={restoreFenced ? "true" : undefined}
-                data-recovery-locked={restoreFenced ? "true" : undefined}
-              >
-              <form
-                in:fly={{
-                  y: 12,
-                  duration: motionDuration(300),
-                  delay: motionDelay(0),
-                }}
-                class="card preset-tonal-surface p-5 sm:p-6"
-                method="POST"
-                action="?/connectGoodreads"
-                use:enhance={setPending("goodreads-rss")}
-              >
-                <ProfileField profileId={data.user?.profile_id} />
-                <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
-                  <div class="flex min-w-0 flex-wrap items-center gap-3">
-                    <span
-                      class="grid size-10 shrink-0 place-items-center preset-tonal-secondary"
-                      ><BookOpen size={19} /></span
-                    >
-                    <h2
-                      class="text-reflow text-lg font-semibold text-surface-950-50"
-                    >
-                      Goodreads RSS
-                    </h2>
-                  </div>
-                  <span class="badge shrink-0 preset-tonal-success"
-                    >Incremental</span
-                  >
-                </div>
-                <p class="mt-1 text-sm leading-6 text-surface-700-300">
-                  Pull recent reads from a public read-shelf feed. The saved
-                  link syncs automatically each night at 02:00 UTC.
-                </p>
-                {#if workspaceProfile.goodreads_rss_last_sync_at}
-                  <p class="mt-2 text-xs text-surface-600-400">
-                    Last successful sync (UTC): {workspaceProfile.goodreads_rss_last_sync_at}
-                  </p>
-                {/if}
-                {#if workspaceProfile.goodreads_rss_last_status === "failed"}
-                  <p class="mt-3 border-l-2 border-error-500 preset-tonal-error p-3 text-sm leading-6" role="alert">
-                    Goodreads RSS sync failed{#if workspaceProfile.goodreads_rss_last_attempt_at} on <time datetime={workspaceProfile.goodreads_rss_last_attempt_at}>{workspaceProfile.goodreads_rss_last_attempt_at}</time> UTC{/if}.
-                    {workspaceProfile.goodreads_rss_last_error || "Try syncing the feed again."}
-                  </p>
-                {/if}
-                <label
-                  class="mt-5 block text-sm font-medium text-surface-800-200"
-                  >Public shelf RSS URL<input
-                    class="input mt-2"
-                    name="url"
-                    type="url"
-                    value={workspaceProfile.goodreads_url}
-                    placeholder="https://www.goodreads.com/review/list_rss/…"
-                    required
-                  /></label
-                ><button
-                  class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-secondary-500"
-                  type="submit"
-                  aria-disabled={isPending("goodreads-rss")}
-                  aria-busy={isPending("goodreads-rss")}
-                  >{#if isPending("goodreads-rss")}<RefreshCw
-                      size={16}
-                      class="animate-spin"
-                    />{:else}<RefreshCw size={16} />{/if} Save &amp; sync now</button
-                >
-                {#if workspaceProfile.goodreads_url}
-                  <button
-                    class="btn btn-reflow mt-2 min-h-10 w-full preset-tonal-surface"
-                    type="submit"
-                    formaction="?/disconnectGoodreads"
-                    formnovalidate
-                    aria-disabled={isPending("goodreads-rss")}
-                    aria-busy={isPending("goodreads-rss")}
-                  >Remove saved feed</button>
-                {/if}
-              </form>
-              <form
-                id="csv-import-settings"
-                tabindex="-1"
-                in:fly={{
-                  y: 12,
-                  duration: motionDuration(300),
-                  delay: motionDelay(1),
-                }}
-                class="card scroll-mt-4 preset-tonal-surface p-5 sm:p-6"
-                method="POST"
-                action="?/importCsv"
-                enctype="multipart/form-data"
-                use:enhance={setPending("csv-import")}
-              >
-                <ProfileField profileId={data.user?.profile_id} />
-                <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
-                  <div class="flex min-w-0 flex-wrap items-center gap-3">
-                    <span
-                      class="grid size-10 shrink-0 place-items-center preset-tonal-tertiary"
-                      ><Upload size={19} /></span
-                    >
-                    <h2
-                      class="text-reflow text-lg font-semibold text-surface-950-50"
-                    >
-                      CSV library export
-                    </h2>
-                  </div>
-                  <span class="badge shrink-0 preset-tonal-surface"
-                    >Read-shelf history</span
-                  >
-                </div>
-                <p class="mt-1 text-sm leading-6 text-surface-700-300">
-                  Import completed books, ratings, and read dates from a Goodreads or The StoryGraph CSV export. Bookward detects the format automatically.
-                </p>
-                <label
-                  class="mt-5 block min-w-0 text-sm font-medium text-surface-800-200"
-                  >Goodreads or StoryGraph CSV<input
-                    class="input mt-2"
-                    name="file"
-                    type="file"
-                    accept=".csv,text/csv"
-                    required
-                  /></label
-                ><button
-                  class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-tertiary-500"
-                  type="submit"
-                  aria-disabled={isPending("csv-import")}
-                  aria-busy={isPending("csv-import")}
-                  >{#if isPending("csv-import")}<RefreshCw
-                      size={16}
-                      class="animate-spin"
-                    />{:else}<Upload size={16} />{/if} Import CSV</button
-                >
-              </form>
-              <form
-                id="librarr-settings"
-                tabindex="-1"
-                in:fly={{
-                  y: 12,
-                  duration: motionDuration(300),
-                  delay: motionDelay(2),
-                }}
-                class="card scroll-mt-4 preset-tonal-surface p-5 sm:p-6"
-                method="POST"
-                action="?/configureLibrar"
-                use:enhance={setPending("librarr", optimisticLibrarr)}
-              >
-                <ProfileField profileId={data.user?.profile_id} />
-                <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
-                  <div class="flex min-w-0 flex-wrap items-center gap-3">
-                    <span
-                      class="grid size-10 shrink-0 place-items-center preset-tonal-secondary"
-                      ><Library size={19} /></span
-                    >
-                    <h2
-                      class="text-reflow text-lg font-semibold text-surface-950-50"
-                    >
-                      Librarr
-                    </h2>
-                  </div>
-                  <span
-                    class={`badge shrink-0 ${librarrConnected ? "preset-tonal-success" : "preset-tonal-surface"}`}
-                    >{librarrConnected
-                      ? "Configured"
-                      : "Not configured"}</span
-                  >
-                </div>
-                <p class="mt-1 text-sm leading-6 text-surface-700-300">
-                  Choose a default format for the waitlist, or search Librarr
-                  and add a result immediately.
-                </p>
-                <label
-                  class="mt-5 block text-sm font-medium text-surface-800-200"
-                  >Server URL<input
-                    class="input mt-2"
-                    name="url"
-                    type="url"
-                    value={librarrUrl}
-                    placeholder="http://librarr:5050"
-                    required
-                  /></label
-                ><label
-                  class="mt-4 block text-sm font-medium text-surface-800-200"
-                  >API key<input
-                    class="input mt-2"
-                    name="apiKey"
-                    type="password"
-                    placeholder={librarrConnected
-                      ? "Leave blank to keep current key"
-                      : "Your Librarr API key"}
-                  /></label
-                ><label
-                  class="mt-4 block text-sm font-medium text-surface-800-200"
-                  >Default waitlist format<select
-                    class="select mt-2"
-                    name="mediaType"
-                    ><option
-                      value="audiobook"
-                      selected={configuredLibrarrMediaType === "audiobook"}
-                      >Audiobook</option
-                    ><option
-                      value="ebook"
-                      selected={configuredLibrarrMediaType === "ebook"}
-                      >Ebook</option
-                    ></select
-                  ></label
-                ><button
-                  class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-secondary-500"
-                  type="submit"
-                  aria-disabled={isPending("librarr")}
-                  aria-busy={isPending("librarr")}
-                  >{#if isPending("librarr")}<RefreshCw
-                      size={16}
-                      class="animate-spin"
-                    />{:else}<Library size={16} />{/if} Save Librarr connection</button
-                >
-                {#if librarrConnected}
-                  <button
-                    class="btn btn-reflow mt-2 min-h-10 w-full preset-tonal-surface"
-                    type="submit"
-                    formaction="?/disconnectLibrar"
-                    formnovalidate
-                    aria-disabled={isPending("librarr")}
-                    aria-busy={isPending("librarr")}
-                  >Disconnect Librarr</button>
-                {/if}
-              </form>
-              <section
-                in:fly={{
-                  y: 12,
-                  duration: motionDuration(300),
-                  delay: motionDelay(3),
-                }}
-                class="card preset-tonal-surface p-5 sm:p-6"
-              >
-                <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
-                  <div class="flex min-w-0 flex-wrap items-center gap-3">
-                    <span
-                      class="grid size-10 shrink-0 place-items-center preset-tonal-tertiary"
-                      ><Settings2 size={19} /></span
-                    >
-                    <h2
-                      class="text-reflow text-lg font-semibold text-surface-950-50"
-                    >
-                      Embedding provider
-                    </h2>
-                  </div>
-                  <span class="badge shrink-0 preset-tonal-surface"
-                    >{embeddingBackend}</span
-                  >
-                </div>
-                <form
-                  id="embedding-settings"
-                  class="space-y-4"
-                  method="POST"
-                  action="?/configureEmbeddings"
-                  use:enhance={setPending("embeddings", optimisticEmbeddings)}
-                >
-                  <ProfileField profileId={data.user?.profile_id} />
-                  <label class="block text-sm font-medium text-surface-800-200"
-                    >Provider<select
-                      class="select mt-2"
-                      name="backend"
-                      onchange={handleEmbeddingBackendChange}
-                      ><option
-                        value="local"
-                        selected={embeddingBackend === "local"}
-                        >Local CPU · zero download</option
-                      ><option
-                        value="fastembed"
-                        selected={embeddingBackend ===
-                          "fastembed"}>Local BGE · FastEmbed</option
-                      ><option
-                        value="ollama"
-                        selected={embeddingBackend === "ollama"}
-                        >Ollama / Qwen</option
-                      ><option
-                        value="openai-compatible"
-                        selected={embeddingBackend ===
-                          "openai-compatible"}>OpenAI-compatible API</option
-                      ></select
-                    ></label
-                  ><label class="block text-sm font-medium text-surface-800-200"
-                    >Model<input
-                      class="input mt-2"
-                      name="model"
-                      value={embeddingModel}
-                      oninput={(event) =>
-                        (embeddingModelOverride = (
-                          event.currentTarget as HTMLInputElement
-                        ).value)}
-                      placeholder="qwen3-embedding:0.6b"
-                      required
-                    /></label
-                  ><label class="block text-sm font-medium text-surface-800-200"
-                    >Endpoint<input
-                      class="input mt-2"
-                      name="url"
-                      type="url"
-                      value={embeddingUrl}
-                      placeholder="http://ollama:11434"
-                    /></label
-                  ><label class="block text-sm font-medium text-surface-800-200"
-                    >API key<input
-                      class="input mt-2"
-                      name="apiKey"
-                      type="password"
-                      placeholder={workspaceProfile.embedding_api_key_set
-                        ? "Already configured · leave blank to keep"
-                        : "Optional"}
-                    /></label
-                  >{#if workspaceProfile.embedding_api_key_set}
-                    <label
-                      class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"
-                      ><input class="checkbox size-6 shrink-0" type="checkbox" name="clearApiKey" />
-                      Clear saved embedding API key</label
-                    >
-                  {/if}<button
-                    class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
-                    type="submit"
-                    aria-disabled={isPending("embeddings")}
-                    aria-busy={isPending("embeddings")}
-                    >{#if isPending("embeddings")}<RefreshCw
-                        size={16}
-                        class="animate-spin"
-                      />{:else}<Check size={16} />{/if} Save and test provider</button
-                  >
-                </form>
+              {#if settingsChunkError}
                 <div
-                  in:fly={{ y: 8, duration: motionDuration(220) }}
-                  class="mt-6 flex flex-col gap-3 border border-warning-500/30 preset-tonal-warning p-4"
-                  role="note"
+                  class="card flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center"
                 >
-                  <div class="flex w-full items-start gap-3">
-                    <TriangleAlert
-                      size={22}
-                      class="mt-0.5 shrink-0 text-warning-600-400"
-                    />
-                    <div class="min-w-0 flex-1">
-                      <p class="text-base font-semibold text-surface-950-50">
-                        Changing providers usually requires a full rebuild
-                      </p>
-                      <p class="mt-1 text-sm leading-6 text-surface-800-200">
-                        Embeddings are not compatible between models. Rebuild
-                        the entire database after changing providers or models
-                        before scoring new books.
-                      </p>
-                    </div>
-                  </div>
-                  <form
-                    method="POST"
-                    action="?/rebuildEmbeddings"
-                    use:enhance={setPending("rebuild-embeddings")}
-                    class="w-full"
-                  >
-                    <ProfileField profileId={data.user?.profile_id} />
-                    <button
-                      class="btn btn-reflow min-h-11 w-full preset-filled-warning-500"
-                      type="submit"
-                      aria-disabled={isPending("rebuild-embeddings")}
-                      aria-busy={isPending("rebuild-embeddings")}
-                      >{#if isPending("rebuild-embeddings")}<RefreshCw
-                          size={16}
-                          class="animate-spin"
-                        />{:else}<RefreshCw size={16} />{/if} Rebuild embeddings</button
-                    >
-                  </form>
-                </div>
-              </section>
-              <section
-                in:fly={{
-                  y: 12,
-                  duration: motionDuration(300),
-                  delay: motionDelay(4),
-                }}
-                class="card preset-tonal-surface p-5 sm:p-6"
-              >
-                <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
-                  <div class="flex min-w-0 flex-wrap items-center gap-3">
-                    <span
-                      class="grid size-10 shrink-0 place-items-center preset-tonal-secondary"
-                      ><BookOpen size={19} /></span
-                    >
-                    <h2
-                      class="text-reflow text-lg font-semibold text-surface-950-50"
-                    >
-                      Google Books API
-                    </h2>
-                  </div>
-                  <span
-                    class={`badge shrink-0 ${workspaceProfile.google_books_api_key_set ? "preset-tonal-success" : "preset-tonal-surface"}`}
-                    >{workspaceProfile.google_books_api_key_set
-                      ? "Configured"
-                      : "Optional"}</span
-                  >
-                </div>
-                <p class="text-sm leading-6 text-surface-700-300">
-                  Add a Google Books API key to prevent rate-limit throttling when verifying and enriching new book candidates.
-                  <a
-                    class="inline-flex min-h-6 items-center gap-1 font-medium text-primary-600-400 underline underline-offset-2"
-                    href="https://developers.google.com/books/docs/v1/using"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    >How to create a key <ExternalLink size={13} /></a
-                  >
-                </p>
-                <form
-                  class="mt-4 space-y-4"
-                  method="POST"
-                  action="?/configureGoogleBooks"
-                  use:enhance={setPending("google-books")}
-                >
-                  <ProfileField profileId={data.user?.profile_id} />
-                  <label class="block text-sm font-medium text-surface-800-200"
-                    >API key<input
-                      class="input mt-2"
-                      name="apiKey"
-                      type="password"
-                      placeholder={workspaceProfile.google_books_api_key_set
-                        ? "Already configured · leave blank to keep"
-                        : "AIza…"}
-                    /></label
-                  >
-                  {#if workspaceProfile.google_books_api_key_set}
-                    <label
-                      class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"
-                      ><input class="checkbox size-6 shrink-0" type="checkbox" name="clear" />
-                      Clear saved API key</label
-                    >
-                  {/if}
+                  <InlineAlert message={settingsChunkError} />
                   <button
-                    class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
-                    type="submit"
-                    aria-disabled={isPending("google-books")}
-                    aria-busy={isPending("google-books")}
-                    >{#if isPending("google-books")}<RefreshCw
-                        size={16}
-                        class="animate-spin"
-                      />{:else}<Check size={16} />{/if} Save Google Books key</button
+                    type="button"
+                    class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+                    onclick={retrySettingsView}
                   >
-                </form>
-              </section>
-              <section
-                id="catalog-audit-settings"
-                tabindex="-1"
-                in:fly={{
-                  y: 12,
-                  duration: motionDuration(300),
-                  delay: motionDelay(4),
-                }}
-                class="card preset-tonal-surface p-5 sm:p-6"
-              >
-                <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
-                  <div class="flex min-w-0 flex-wrap items-center gap-3">
-                    <span
-                      class="grid size-10 shrink-0 place-items-center preset-tonal-secondary"
-                      ><Database size={19} /></span
-                    >
-                    <h2
-                      class="text-reflow text-lg font-semibold text-surface-950-50"
-                    >
-                      Catalog audit
-                    </h2>
-                  </div>
-                  <span
-                    class={`badge shrink-0 ${
-                      catalogAudit.status === "failed"
-                        ? "preset-tonal-error"
-                        : catalogAudit.active
-                          ? "preset-tonal-secondary"
-                          : catalogAudit.remaining > 0
-                            ? "preset-tonal-warning"
-                            : "preset-tonal-success"
-                    }`}
-                  >
-                    {#if catalogAudit.status === "failed"}
-                      Needs retry
-                    {:else if catalogAudit.active}
-                      {catalogAudit.mode === "full" ? "Full sweep" : "Incremental"} · {catalogAudit.status === "queued" ? "Queued" : "Running"}
-                    {:else if catalogAudit.status === "paused"}
-                      Paused · {catalogAudit.remaining} left
-                    {:else if catalogAudit.remaining > 0}
-                      {catalogAudit.remaining} due
-                    {:else}
-                      Up to date
-                    {/if}
-                  </span>
-                </div>
-                <p class="text-sm leading-6 text-surface-700-300">
-                  Check pending or retry-eligible quarantined books in bounded {catalogAudit.batch_size}-book batches, or run an explicit full sweep to re-verify accepted books without blocking other profiles.
-                </p>
-
-                <div class="mt-4 space-y-2 border border-surface-300-700/50 p-3 text-sm">
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <span class="text-xs font-semibold uppercase tracking-wide text-surface-600-400">
-                      {catalogAudit.active || catalogAudit.status === "failed" || catalogAudit.status === "paused"
-                        ? "Active sweep mode"
-                        : "Default mode"}
-                    </span>
-                    <span class="font-medium text-surface-950-50">
-                      {catalogAudit.mode === "full"
-                        ? "Full catalog sweep"
-                        : "Incremental"}
-                    </span>
-                  </div>
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <span class="text-surface-700-300">Remaining to check</span>
-                    <strong class="text-surface-950-50">
-                      {catalogAudit.remaining} {catalogAudit.remaining === 1 ? "book" : "books"}
-                    </strong>
-                  </div>
-                  <p class="text-xs text-surface-600-400">
-                    {catalogStatusCounts.accepted} accepted · {catalogStatusCounts.quarantine} quarantined{#if catalogStatusCounts.pending > 0} · {catalogStatusCounts.pending} pending{/if}
-                  </p>
-                  {#if catalogAudit.active}
-                    <div class="pt-1">
-                      <div class="mb-1 flex items-center justify-between text-xs text-surface-700-300">
-                        <span>Current {catalogAudit.batch_size}-book batch</span>
-                        <span>{catalogAuditPercent}%</span>
-                      </div>
-                      <div
-                        class="h-2 w-full overflow-hidden rounded-full bg-surface-300-700/50"
-                        role="progressbar"
-                        aria-label="Current catalog audit batch progress"
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={catalogAuditPercent}
-                      >
-                        <div
-                          class="h-full rounded-full preset-filled-secondary-500 transition-all"
-                          style={`width: ${catalogAuditPercent}%`}
-                        ></div>
-                      </div>
-                    </div>
-                  {/if}
-                </div>
-                <StatusRegion
-                  message={catalogAuditStatusMessage}
-                  paused={activeView !== "settings"}
-                />
-
-                {#if catalogAudit.status === "failed" || catalogAudit.can_retry}
-                  <div
-                    class="mt-4 flex flex-wrap items-center gap-3 border-l-2 border-error-500 preset-tonal-error p-3 text-sm"
-                    role="alert"
-                  >
-                    <TriangleAlert size={16} class="shrink-0" />
-                    <span class="min-w-0 flex-1">
-                      <strong>
-                        {catalogAudit.mode === "full" ? "Full" : "Incremental"} audit {catalogAudit.status === "paused" ? "paused" : "failed"}
-                      </strong>
-                      {#if catalogAudit.remaining > 0}
-                        · {catalogAudit.remaining} {catalogAudit.remaining === 1 ? "book" : "books"} remaining
-                      {/if}
-                      {#if catalogAudit.last_error}
-                        <span class="mt-1 block text-xs">{catalogAudit.last_error}</span>
-                      {/if}
-                    </span>
-                    <form
-                      method="POST"
-                      action="?/retryCatalogAudit"
-                      use:enhance={setPending("catalog-audit-retry")}
-                    >
-                      <ProfileField profileId={data.user?.profile_id} />
-                      <button
-                        class="btn btn-sm min-h-9 preset-tonal-secondary"
-                        type="submit"
-                        disabled={catalogAudit.active}
-                        aria-disabled={catalogAudit.active || isPending("catalog-audit-retry")}
-                        aria-busy={isPending("catalog-audit-retry")}
-                      >
-                        {#if isPending("catalog-audit-retry")}<RefreshCw
-                            size={14}
-                            class="animate-spin"
-                          />{:else}<RefreshCw size={14} />{/if} Retry
-                      </button>
-                    </form>
-                  </div>
-                {/if}
-
-                <div class="mt-4 grid gap-2 sm:grid-cols-2">
-                  <form
-                    method="POST"
-                    action="?/auditCatalog"
-                    use:enhance={setPending("catalog-audit-incremental")}
-                  >
-                    <ProfileField profileId={data.user?.profile_id} />
-                    <input type="hidden" name="mode" value="incremental" />
-                    <button
-                      class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
-                      type="submit"
-                      disabled={catalogAudit.active}
-                      aria-disabled={catalogAudit.active || isPending("catalog-audit-incremental") || isPending("catalog-audit-full")}
-                      aria-busy={isPending("catalog-audit-incremental")}
-                    >
-                      {#if isPending("catalog-audit-incremental") || (catalogAudit.active && catalogAudit.mode === "incremental")}<RefreshCw
-                          size={16}
-                          class="animate-spin"
-                        />{:else}<Search size={16} />{/if} Audit due books
-                    </button>
-                  </form>
-                  <form
-                    method="POST"
-                    action="?/auditCatalog"
-                    use:enhance={setPending("catalog-audit-full")}
-                  >
-                    <ProfileField profileId={data.user?.profile_id} />
-                    <input type="hidden" name="mode" value="full" />
-                    <button
-                      class="btn btn-reflow min-h-11 w-full preset-tonal-secondary"
-                      type="submit"
-                      disabled={catalogAudit.active && catalogAudit.mode === "full"}
-                      aria-disabled={(catalogAudit.active && catalogAudit.mode === "full") || isPending("catalog-audit-full") || isPending("catalog-audit-incremental")}
-                      aria-busy={isPending("catalog-audit-full")}
-                    >
-                      {#if isPending("catalog-audit-full") || (catalogAudit.active && catalogAudit.mode === "full")}<RefreshCw
-                          size={16}
-                          class="animate-spin"
-                        />{:else}<RefreshCw size={16} />{/if} Re-check full catalog
-                    </button>
-                  </form>
-                </div>
-              </section>
-              <section
-                in:fly={{
-                  y: 12,
-                  duration: motionDuration(300),
-                  delay: motionDelay(4),
-                }}
-                class="card preset-tonal-surface p-5 sm:p-6"
-              >
-                <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
-                  <div class="flex min-w-0 flex-wrap items-center gap-3">
-                    <span
-                      class="grid size-10 shrink-0 place-items-center preset-tonal-primary"
-                      ><Sparkles size={19} /></span
-                    >
-                    <h2
-                      class="text-reflow text-lg font-semibold text-surface-950-50"
-                    >
-                      LLM reranker
-                    </h2>
-                  </div>
-                  <span
-                    class={`badge shrink-0 ${llmEnabled ? "preset-tonal-success" : "preset-tonal-surface"}`}
-                    >{llmEnabled ? "Enabled" : "Disabled"}</span
-                  >
-                </div>
-                <p class="text-sm leading-6 text-surface-700-300">
-                  Optionally rerank top recommendations with an OpenAI-compatible LLM. Pick a provider and model from
-                  <a
-                    class="inline-flex min-h-6 items-center font-medium text-primary-600-400 underline underline-offset-2"
-                    href="https://models.dev"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    >models.dev</a
-                  >
-                  or enter an endpoint directly.
-                </p>
-                <div class="mt-4 min-w-0 space-y-3 border border-surface-300-700/50 p-3">
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <span class="text-xs font-semibold uppercase tracking-wide text-surface-600-400"
-                      >models.dev selector</span
-                    >
-                    <button
-                      type="button"
-                      class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
-                      onclick={(event) => {
-                        if (llmCatalogLoading) {
-                          event.preventDefault();
-                          return;
-                        }
-                        void loadLlmCatalog();
-                      }}
-                      aria-disabled={llmCatalogLoading}
-                      aria-busy={llmCatalogLoading}
-                    >
-                      {#if llmCatalogLoading}<RefreshCw
-                          size={14}
-                          class="animate-spin"
-                        />{:else}<Search size={14} />{/if}
-                      {llmCatalogProviders.length ? "Refresh catalog" : "Load models.dev catalog"}
-                    </button>
-                  </div>
-                  <StatusRegion
-                    message={llmCatalogStatusMessage}
-                    immediate={llmCatalogImmediate}
-                    paused={activeView !== "settings"}
-                  />
-                  <InlineAlert message={llmCatalogError} size="sm" />
-                  {#if llmCatalogProviders.length > 0}
-                    <div class="grid min-w-0 gap-3 sm:grid-cols-2">
-                      <div class="min-w-0">
-                        <label class="block min-w-0 text-xs font-medium text-surface-700-300"
-                          >Filter provider<input
-                            class="input mt-1"
-                            type="search"
-                            bind:value={llmProviderSearch}
-                            oninput={() => {
-                              llmActiveFilter = "provider";
-                              llmCatalogImmediate = false;
-                            }}
-                            placeholder="Search OpenAI, Google, Groq…"
-                          /></label
-                        >
-                        <label class="mt-2 block min-w-0 text-xs font-medium text-surface-700-300"
-                          >Provider<select
-                            class="select mt-1"
-                            value={llmProvider}
-                            onchange={(event) =>
-                              handleLlmProviderChange(
-                                (event.currentTarget as HTMLSelectElement).value,
-                              )}
-                          >
-                            <option value="">Choose provider…</option>
-                            {#each filteredLlmProviders as provider (provider.id)}
-                              <option value={provider.id}
-                                >{provider.name} ({provider.models.length})</option
-                              >
-                            {/each}
-                          </select></label
-                        >
-                      </div>
-                      <div class="min-w-0">
-                        <label class="block min-w-0 text-xs font-medium text-surface-700-300"
-                          >Filter model<input
-                            class="input mt-1"
-                            type="search"
-                            bind:value={llmModelSearch}
-                            oninput={() => {
-                              llmActiveFilter = "model";
-                              llmCatalogImmediate = false;
-                            }}
-                            placeholder="Search model ID or name…"
-                            disabled={!selectedCatalogProvider}
-                          /></label
-                        >
-                        <label class="mt-2 block min-w-0 text-xs font-medium text-surface-700-300"
-                          >Model<select
-                            class="select mt-1"
-                            value={llmModel}
-                            disabled={!selectedCatalogProvider}
-                            onchange={(event) => {
-                              llmModelOverride = (
-                                event.currentTarget as HTMLSelectElement
-                              ).value;
-                            }}
-                          >
-                            <option value="">Choose model…</option>
-                            {#each filteredLlmModels as model (model.id)}
-                              <option value={model.id}
-                                >{model.name} ({model.id})</option
-                              >
-                            {/each}
-                          </select></label
-                        >
-                      </div>
-                    </div>
-                  {/if}
-                </div>
-                <form
-                  class="mt-4 space-y-4"
-                  method="POST"
-                  action="?/configureLlmRerank"
-                  use:enhance={setPending("llm-rerank")}
-                >
-                  <ProfileField profileId={data.user?.profile_id} />
-                  <input type="hidden" name="provider" value={llmProvider} />
-                  <label
-                    class="flex min-h-11 cursor-pointer items-center gap-3 text-sm font-medium text-surface-800-200"
-                    ><input
-                      class="checkbox size-6 shrink-0"
-                      type="checkbox"
-                      name="enabled"
-                      checked={llmEnabled}
-                      onchange={(event) =>
-                        (llmEnabledOverride = (
-                          event.currentTarget as HTMLInputElement
-                        ).checked)}
-                    />
-                    Enable LLM reranking</label
-                  >
-                  <label class="block text-sm font-medium text-surface-800-200"
-                    >API URL<input
-                      class="input mt-2"
-                      name="apiUrl"
-                      type="url"
-                      value={llmApiUrl}
-                      oninput={(event) =>
-                        (llmApiUrlOverride = (
-                          event.currentTarget as HTMLInputElement
-                        ).value)}
-                      placeholder="https://api.openai.com/v1/chat/completions"
-                    /></label
-                  >
-                  <label class="block text-sm font-medium text-surface-800-200"
-                    >Model<input
-                      class="input mt-2"
-                      name="model"
-                      value={llmModel}
-                      oninput={(event) =>
-                        (llmModelOverride = (
-                          event.currentTarget as HTMLInputElement
-                        ).value)}
-                      placeholder="gpt-4o-mini"
-                    /></label
-                  >
-                  <label class="block text-sm font-medium text-surface-800-200"
-                    >API key<input
-                      class="input mt-2"
-                      name="apiKey"
-                      type="password"
-                      placeholder={llmRerank.api_key_set
-                        ? "Already configured · leave blank to keep"
-                        : "sk-…"}
-                    /></label
-                  >
-                  {#if llmRerank.api_key_set}
-                    <label
-                      class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"
-                      ><input class="checkbox size-6 shrink-0" type="checkbox" name="clearApiKey" />
-                      Clear saved LLM API key</label
-                    >
-                  {/if}
-                  <button
-                    class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
-                    type="submit"
-                    aria-disabled={isPending("llm-rerank")}
-                    aria-busy={isPending("llm-rerank")}
-                    >{#if isPending("llm-rerank")}<RefreshCw
-                        size={16}
-                        class="animate-spin"
-                      />{:else}<Check size={16} />{/if} Save LLM reranker</button
-                  >
-                </form>
-              </section>
-              <section
-                in:fly={{
-                  y: 12,
-                  duration: motionDuration(300),
-                  delay: motionDelay(4),
-                }}
-                class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
-              >
-                <div class="mb-5 flex items-start gap-3">
-                  <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"
-                    ><KeyRound size={19} /></span
-                  >
-                  <div class="min-w-0 flex-1">
-                    <h2 class="text-reflow text-lg font-semibold text-surface-950-50">API access</h2>
-                    <p class="mt-1 text-sm leading-6 text-surface-700-300">
-                      Connect automations and other apps to Bookward with a token. Tokens are shown only once when created.
-                    </p>
-                  </div>
-                </div>
-
-                <div class="mb-5 min-w-0 border border-surface-300-700/50 p-3 text-sm">
-                  <span class="block text-xs font-semibold uppercase tracking-wide text-surface-600-400">API base URL</span>
-                  <code class="url-reflow mt-1 block text-surface-950-50">{page.url.origin}/api/v1</code>
-                  <span class="mt-2 block text-xs leading-5 text-surface-700-300">Send the token as <code class="break-words wrap-anywhere">Authorization: Bearer &lt;token&gt;</code>.</span>
-                </div>
-
-                {#if revealedApiToken}
-                  <div class="mb-5 border-l-2 border-success-500 preset-tonal-success p-4">
-                    <div class="flex flex-wrap items-start gap-3">
-                      <Check size={18} class="mt-0.5 shrink-0" aria-hidden="true" />
-                      <div class="min-w-0 flex-1 basis-[8rem]">
-                        <div role="alert">
-                          <p class="font-semibold">Copy this token now</p>
-                          <p class="mt-1 text-xs leading-5">For your security, Bookward will not display it again.</p>
-                        </div>
-                        <code class="url-reflow mt-3 block rounded bg-surface-950-50/10 p-2 text-xs">{revealedApiToken}</code>
-                      </div>
-                      <button
-                        class="btn btn-sm min-h-9 shrink-0 preset-tonal-success"
-                        type="button"
-                        title="Copy API token"
-                        aria-label="Copy API token"
-                        onclick={() => void copyApiToken()}
-                      ><Copy size={14} /> Copy</button>
-                    </div>
-                  </div>
-                {/if}
-                <StatusRegion
-                  message={apiTokenCopyStatus && !apiTokenCopyStatus.error ? apiTokenCopyStatus.message : ""}
-                  immediate
-                  paused={activeView !== "settings"}
-                  class={apiTokenCopyStatus && !apiTokenCopyStatus.error ? "mb-3 text-xs text-surface-700-300" : "sr-only"}
-                />
-                {#if apiTokenCopyStatus?.error}
-                  <InlineAlert message={apiTokenCopyStatus.message} size="sm" class="mb-3" />
-                {/if}
-
-                <form method="POST" action="?/createApiToken" use:enhance={setPending("create-api-token")} class="flex flex-col gap-3 sm:flex-row sm:items-end">
-                  <ProfileField profileId={data.user?.profile_id} />
-                  <label class="block min-w-0 flex-1 text-sm font-medium text-surface-800-200">
-                    Token name
-                    <input class="input mt-2" name="name" maxlength="100" placeholder="Home Assistant" required />
-                  </label>
-                  <button class="btn btn-reflow min-h-11 preset-filled-primary-500" type="submit" aria-disabled={isPending("create-api-token")} aria-busy={isPending("create-api-token")}>
-                    {#if isPending("create-api-token")}<RefreshCw size={16} class="animate-spin" />{:else}<KeyRound size={16} />{/if} Generate token
+                    <RefreshCw size={14} /> Try again
                   </button>
-                </form>
-
-                {#if apiTokens.length}
-                  <div class="mt-6 border-t border-surface-300-700/40 pt-5">
-                    <h3 class="text-sm font-semibold text-surface-950-50">Existing tokens</h3>
-                    <ul class="mt-3 divide-y divide-surface-300-700/40 border border-surface-300-700/40">
-                      {#each apiTokens as token (token.id)}
-                        <li class="flex flex-wrap items-center gap-3 p-3">
-                          <div class="min-w-0 flex-1 basis-[8rem]">
-                            <p class="text-reflow text-sm font-medium text-surface-950-50">{token.name}</p>
-                            <p class="mt-1 text-xs text-surface-700-300"><code class="break-words wrap-anywhere">{token.token_prefix}…</code> · Created {token.created_at}</p>
-                            {#if token.last_used_at}<p class="mt-1 text-xs text-surface-700-300">Last used {token.last_used_at}</p>{/if}
-                          </div>
-                          {#if token.revoked_at}
-                            <span class="badge preset-tonal-error">Revoked</span>
-                          {:else}
-                            <details>
-                              <summary class="btn btn-sm btn-reflow min-h-9 cursor-pointer preset-tonal-error" aria-label={`Revoke API token ${token.name}`}><Trash size={14} /> Revoke</summary>
-                              <form method="POST" action="?/revokeApiToken" use:enhance={setPending(`revoke-api-token-${token.id}`, optimisticRevokeToken)} class="mt-2 grid max-w-xs justify-items-start gap-2">
-                                <ProfileField profileId={data.user?.profile_id} />
-                                <input type="hidden" name="id" value={token.id} />
-                                <p class="text-xs text-surface-700-300">Apps using this token will lose access to Bookward.</p>
-                                <button class="btn btn-sm btn-reflow min-h-9 preset-filled-error-500" type="submit" aria-label={`Confirm revoke: ${token.name}`} aria-disabled={isPending(`revoke-api-token-${token.id}`)} aria-busy={isPending(`revoke-api-token-${token.id}`)}>Confirm revoke</button>
-                              </form>
-                            </details>
-                          {/if}
-                        </li>
-                      {/each}
-                    </ul>
-                  </div>
-                {/if}
-              </section>
-              <section
-                in:fly={{
-                  y: 12,
-                  duration: motionDuration(300),
-                  delay: motionDelay(4),
-                }}
-                class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
-              >
-                <form method="POST" action="?/configureDigest" use:enhance={setPending("digest-settings", optimisticDigestSettings)}>
-                  <ProfileField profileId={data.user?.profile_id} />
-                  <div class="relative flex min-w-0 flex-wrap items-center gap-4">
-                    <span class="grid size-11 shrink-0 place-items-center preset-tonal-secondary" aria-hidden="true"><Bell size={20} /></span>
-                    <div class="min-w-0 flex-1">
-                      <div class="flex flex-wrap items-center gap-3">
-                        <h2 class="text-lg font-semibold text-surface-950-50">
-                          <label id="digest-enabled-label" for="digest-enabled" class="cursor-pointer after:absolute after:inset-0 after:z-10 after:content-['']">Weekly digest</label>
-                        </h2>
-                        <span class="badge preset-tonal-surface">{digestEnabled ? "On" : "Off"}</span>
-                      </div>
-                      <p id="digest-enabled-description" class="mt-1 text-sm text-surface-700-300">A short list of your strongest new matches, on your schedule.</p>
-                    </div>
-                    <SwitchControl
-                      id="digest-enabled"
-                      name="enabled"
-                      ariaLabelledBy="digest-enabled-label"
-                      ariaDescribedBy="digest-enabled-description"
-                      class="z-20"
-                      bind:checked={() => digestEnabled, (next) => (digestEnabledOverride = next)}
-                    />
-                  </div>
-
-                  <div class="mt-6 min-w-0">
-                    <div class="grid min-w-0 gap-5 lg:grid-cols-[0.95fr_1.05fr]">
-                      <section class="min-w-0 preset-tonal-surface p-4 sm:p-5">
-                        <div class="mb-4 flex min-w-0 flex-wrap items-center justify-between gap-3">
-                          <div class="min-w-0">
-                            <h3 class="font-semibold text-surface-950-50">Schedule</h3>
-                            <p class="mt-1 text-sm text-surface-700-300">When should Bookward check in?</p>
-                          </div>
-                          <span class="badge shrink-0 preset-tonal-secondary">{digestEnabled ? "Automatic" : "Paused"}</span>
-                        </div>
-                        <div class="grid min-w-0 gap-4 sm:grid-cols-2">
-                          <label class="block min-w-0 text-sm font-medium text-surface-800-200">Day<select class="select mt-2" name="day" value={String(digestDay)} onchange={(event) => (digestDayOverride = Number((event.currentTarget as HTMLSelectElement).value))}>
-                            <option value="1" selected={digestDay === 1}>Monday</option>
-                            <option value="2" selected={digestDay === 2}>Tuesday</option>
-                            <option value="3" selected={digestDay === 3}>Wednesday</option>
-                            <option value="4" selected={digestDay === 4}>Thursday</option>
-                            <option value="5" selected={digestDay === 5}>Friday</option>
-                            <option value="6" selected={digestDay === 6}>Saturday</option>
-                            <option value="7" selected={digestDay === 7}>Sunday</option>
-                          </select></label>
-                          <label class="block min-w-0 text-sm font-medium text-surface-800-200">Time<input class="input mt-2" name="time" type="time" value={digestTime} oninput={(event) => (digestTimeOverride = (event.currentTarget as HTMLInputElement).value)} required /></label>
-                          <label class="block min-w-0 text-sm font-medium text-surface-800-200 sm:col-span-2">Timezone<input class="input mt-2" name="timezone" value={digestTimezone} oninput={(event) => (digestTimezoneOverride = (event.currentTarget as HTMLInputElement).value)} placeholder="America/Phoenix" required /></label>
-                          <label class="block min-w-0 text-sm font-medium text-surface-800-200">Minimum match<input class="input mt-2" name="minimumScore" type="number" min="0" max="100" step="1" value={digestMinimumScore} oninput={(event) => (digestMinimumScoreOverride = (event.currentTarget as HTMLInputElement).value)} required /></label>
-                          <label class="block min-w-0 text-sm font-medium text-surface-800-200">Books per digest<input class="input mt-2" name="maximumBooks" type="number" min="1" max="20" step="1" value={digestMaximumBooks} oninput={(event) => (digestMaximumBooksOverride = (event.currentTarget as HTMLInputElement).value)} required /></label>
-                        </div>
-                        <div class="relative mt-4 flex min-w-0 items-center justify-between gap-4 border-t border-surface-300-700/40 pt-4 text-sm font-medium text-surface-800-200">
-                          <div class="min-w-0 flex-1">
-                            <label id="digest-only-new-label" for="digest-only-new" class="block cursor-pointer text-surface-950-50 after:absolute after:inset-0 after:z-10 after:content-['']">Only send new books</label>
-                            <p id="digest-only-new-description" class="mt-1 text-xs font-normal text-surface-700-300">Skip recommendations already included in a digest.</p>
-                          </div>
-                          <SwitchControl
-                            id="digest-only-new"
-                            name="onlyNew"
-                            ariaLabelledBy="digest-only-new-label"
-                            ariaDescribedBy="digest-only-new-description"
-                            class="z-20"
-                            bind:checked={() => digestOnlyNew, (next) => (digestOnlyNewOverride = next)}
-                          />
-                        </div>
-                      </section>
-
-                      <section class="min-w-0 preset-tonal-surface p-4 sm:p-5">
-                        <div class="mb-4 min-w-0">
-                          <h3 class="font-semibold text-surface-950-50">Delivery</h3>
-                          <p class="mt-1 text-sm text-surface-700-300">Configure and test one or both channels before turning on the schedule.</p>
-                        </div>
-                        <div class="grid min-w-0 gap-3">
-                          <div class="relative min-w-0 border border-surface-300-700/50 p-4">
-                            <div class="relative flex min-w-0 items-center gap-3">
-                              <span class="grid size-9 shrink-0 place-items-center preset-tonal-secondary" aria-hidden="true"><MessageCircle size={17} /></span>
-                              <div class="min-w-0 flex-1">
-                                <label id="digest-discord-label" for="digest-discord" class="block cursor-pointer font-medium text-surface-950-50 after:absolute after:inset-0 after:z-10 after:content-['']">Discord</label>
-                                <p id="digest-discord-description" class="mt-0.5 text-xs text-surface-700-300">Post to a webhook</p>
-                              </div>
-                              <SwitchControl
-                                id="digest-discord"
-                                name="channels"
-                                value="discord"
-                                ariaLabelledBy="digest-discord-label"
-                                ariaDescribedBy="digest-discord-description"
-                                class="z-20"
-                                bind:checked={() => digestDiscord, (next) => (digestDiscordOverride = next)}
-                              />
-                            </div>
-                            {#if digestDiscord}<div in:slide={{ duration: motionDuration(200) }} out:fade={{ duration: motionDuration(140) }} class="mt-4 min-w-0 space-y-3">
-                              <label class="block min-w-0 text-sm font-medium text-surface-800-200">Webhook URL<input class="input mt-2" name="discordWebhook" type="url" value={digestDiscordWebhook} oninput={(event) => (digestDiscordWebhook = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.discord_webhook_set ? "Already configured · leave blank to keep" : "https://discord.com/api/webhooks/…"} /></label>
-                              {#if digestSettings.discord_webhook_set}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearDiscord" checked={digestClearDiscord} onchange={(event) => (digestClearDiscord = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved webhook</label>{/if}
-                            </div>{:else}<input type="hidden" name="discordWebhook" value="" />{/if}
-                          </div>
-
-                          <div class="relative min-w-0 border border-surface-300-700/50 p-4">
-                            <div class="relative flex min-w-0 items-center gap-3">
-                              <span class="grid size-9 shrink-0 place-items-center preset-tonal-tertiary" aria-hidden="true"><Mail size={17} /></span>
-                              <div class="min-w-0 flex-1">
-                                <label id="digest-email-label" for="digest-email" class="block cursor-pointer font-medium text-surface-950-50 after:absolute after:inset-0 after:z-10 after:content-['']">Email</label>
-                                <p id="digest-email-description" class="mt-0.5 text-xs text-surface-700-300">Send through your SMTP server</p>
-                              </div>
-                              <SwitchControl
-                                id="digest-email"
-                                name="channels"
-                                value="email"
-                                ariaLabelledBy="digest-email-label"
-                                ariaDescribedBy="digest-email-description"
-                                activeClass="preset-filled-tertiary-500"
-                                class="z-20"
-                                bind:checked={() => digestEmail, (next) => (digestEmailOverride = next)}
-                              />
-                            </div>
-                            {#if digestEmail}<div in:slide={{ duration: motionDuration(200) }} out:fade={{ duration: motionDuration(140) }} class="mt-4 min-w-0 space-y-4">
-                              <div class="grid min-w-0 gap-4 sm:grid-cols-2">
-                                <label class="block min-w-0 text-sm font-medium text-surface-800-200">Recipient<input class="input mt-2" name="emailTo" type="email" value={digestEmailTo} oninput={(event) => (digestEmailToOverride = (event.currentTarget as HTMLInputElement).value)} placeholder="you@example.com" /></label>
-                                <label class="block min-w-0 text-sm font-medium text-surface-800-200">From address<input class="input mt-2" name="emailFrom" type="email" value={digestEmailFrom} oninput={(event) => (digestEmailFromOverride = (event.currentTarget as HTMLInputElement).value)} placeholder="bookward@example.com" /></label>
-                                <label class="block min-w-0 text-sm font-medium text-surface-800-200 sm:col-span-2">SMTP host<input class="input mt-2" name="smtpHost" value={digestSmtpHost} oninput={(event) => (digestSmtpHostOverride = (event.currentTarget as HTMLInputElement).value)} placeholder="smtp.example.com" /></label>
-                                <label class="block min-w-0 text-sm font-medium text-surface-800-200">Port<input class="input mt-2" name="smtpPort" type="number" min="1" max="65535" value={digestSmtpPort} oninput={(event) => (digestSmtpPortOverride = (event.currentTarget as HTMLInputElement).value)} /></label>
-                                <label class="block min-w-0 text-sm font-medium text-surface-800-200">Security<select class="select mt-2" name="smtpSecurity" value={digestSmtpSecurity} onchange={(event) => (digestSmtpSecurityOverride = (event.currentTarget as HTMLSelectElement).value as "none" | "starttls" | "ssl")}><option value="starttls" selected={digestSmtpSecurity === "starttls"}>STARTTLS</option><option value="ssl" selected={digestSmtpSecurity === "ssl"}>SSL / TLS</option><option value="none" selected={digestSmtpSecurity === "none"}>None</option></select></label>
-                                <label class="block min-w-0 text-sm font-medium text-surface-800-200">Username<input class="input mt-2" name="smtpUsername" value={digestSmtpUsername} oninput={(event) => (digestSmtpUsername = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.smtp_username_set ? "Already configured · leave blank" : "Optional"} /></label>
-                                <label class="block min-w-0 text-sm font-medium text-surface-800-200">Password<input class="input mt-2" name="smtpPassword" type="password" value={digestSmtpPassword} oninput={(event) => (digestSmtpPassword = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.smtp_password_set ? "Already configured · leave blank" : "Optional"} /></label>
-                              </div>
-                              {#if digestSettings.smtp_username_set || digestSettings.smtp_password_set}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearSmtpCredentials" checked={digestClearSmtpCredentials} onchange={(event) => (digestClearSmtpCredentials = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved credentials</label>{/if}
-                            </div>{:else}<input type="hidden" name="emailTo" value={digestEmailTo} /><input type="hidden" name="emailFrom" value={digestEmailFrom} /><input type="hidden" name="smtpHost" value={digestSmtpHost} /><input type="hidden" name="smtpPort" value={digestSmtpPort} /><input type="hidden" name="smtpSecurity" value={digestSmtpSecurity} />{/if}
-                          </div>
-                        </div>
-                      </section>
-                    </div>
-                    <label class="mt-5 block min-w-0 text-sm font-medium text-surface-800-200">Bookward public URL<input class="input mt-2" name="appUrl" type="url" value={digestAppUrl} oninput={(event) => (digestAppUrlOverride = (event.currentTarget as HTMLInputElement).value)} placeholder="https://bookward.example.com" required /></label>
-                  </div>
-                  <StatusRegion
-                    message={digestDirty ? "Save digest settings to apply your edits before sending a test or running the digest." : ""}
-                    paused={activeView !== "settings"}
-                  />
-                  <div class="mt-6 flex flex-col gap-3 border-t border-surface-300-700/40 pt-5 sm:flex-row sm:items-center sm:justify-between">
-                    {#if digestDirty}
-                      <p class="text-sm font-medium text-warning-700-300">Save digest settings to apply your edits before sending a test or running the digest.</p>
-                    {:else if digestEnabled}
-                      <p class="text-sm text-surface-700-300">Bookward checks this schedule even while the browser is closed.</p>
-                    {:else}
-                      <p in:fade={{ duration: motionDuration(180) }} class="text-sm text-surface-700-300">Weekly schedule is off. Save a channel below to test delivery before turning on automatic digests.</p>
-                    {/if}
-                    <button class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500 sm:w-auto" type="submit" aria-disabled={isPending("digest-settings")} aria-busy={isPending("digest-settings")}>{#if isPending("digest-settings")}<RefreshCw size={16} class="animate-spin" />{:else}<Check size={16} />{/if} Save digest settings</button>
-                  </div>
-                </form>
-                <div class="mt-5 flex flex-wrap items-center gap-2 border-t border-surface-300-700/40 pt-5">
-                  {#each ["discord", "email"] as const as channel}
-                    {#if shouldShowDigestTestButton(digestSettings, digestDraft, channel)}<form method="POST" action="?/sendDigestTest" use:enhance={setPending(`digest-test-${channel}`)}>
-                      <ProfileField profileId={data.user?.profile_id} />
-                      <input type="hidden" name="channel" value={channel} />
-                      <button class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" type="submit" disabled={!canTestDigestChannel(digestSettings, digestDraft, channel)} aria-disabled={!canTestDigestChannel(digestSettings, digestDraft, channel) || isPending(`digest-test-${channel}`)} aria-busy={isPending(`digest-test-${channel}`)}>{#if channel === "discord"}<MessageCircle size={15} />{:else}<Mail size={15} />{/if}{#if isPending(`digest-test-${channel}`)}<RefreshCw size={15} class="animate-spin" />{:else}Send {channel} test{/if}</button>
-                    </form>{/if}
-                  {/each}
-                  <form method="POST" action="?/runDigest" use:enhance={setPending("digest-run")} class="ml-auto">
-                    <ProfileField profileId={data.user?.profile_id} />
-                    <button class="btn btn-sm btn-reflow min-h-10 preset-filled-tertiary-500" type="submit" disabled={!canRunDigestNow(digestSettings, digestDraft)} aria-disabled={!canRunDigestNow(digestSettings, digestDraft) || isPending("digest-run")} aria-busy={isPending("digest-run")}><Send size={15} /> Run digest now</button>
-                  </form>
                 </div>
-                <StatusRegion
-                  message={digestSettings.last_delivery
-                    ? `Last ${digestSettings.last_delivery.channel} delivery: ${digestSettings.last_delivery.status}${digestSettings.last_delivery.error ? `. ${digestSettings.last_delivery.error}` : ""}`
-                    : ""}
-                  immediate
-                  paused={activeView !== "settings"}
-                />
-                {#if digestSettings.last_delivery}
-                  {@const delivery = digestSettings.last_delivery}
-                  <div class={`mt-4 flex flex-wrap items-center gap-3 border-l-2 p-3 text-sm ${delivery.status === "failed" ? "border-error-500 preset-tonal-error" : delivery.status === "sent" ? "border-success-500 preset-tonal-success" : "border-secondary-500 preset-tonal-secondary"}`}>
-                    {#if delivery.status === "sent"}<Check size={16} class="shrink-0" />{:else if delivery.status === "failed"}<TriangleAlert size={16} class="shrink-0" />{:else}<Clock size={16} class="shrink-0" aria-hidden="true" />{/if}
-                    <span class="min-w-0 flex-1">Last {delivery.channel} delivery: <strong>{delivery.status}</strong>{#if delivery.sent_at} · {formatDeliveryDate(delivery.sent_at)}{:else if delivery.updated_at} · {formatDeliveryDate(delivery.updated_at)}{/if}{#if delivery.error}<span class="mt-1 block text-xs">{delivery.error}</span>{/if}</span>
-                    {#if delivery.status === "failed"}<form method="POST" action="?/retryDigest" use:enhance={setPending("digest-retry")}>
-                      <ProfileField profileId={data.user?.profile_id} /><input type="hidden" name="id" value={delivery.id} /><button class="btn btn-sm min-h-9 preset-tonal-secondary" type="submit" aria-disabled={isPending("digest-retry")} aria-busy={isPending("digest-retry")}><RefreshCw size={14} /> Retry</button></form>{/if}
-                  </div>
-                {/if}
-              </section>
-              <section
-                in:fly={{
-                  y: 12,
-                  duration: motionDuration(300),
-                  delay: motionDelay(5),
-                }}
-                class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
-              >
-                <div class="mb-5 flex flex-wrap items-center gap-3">
-                  <span
-                    class="grid size-10 shrink-0 place-items-center preset-tonal-primary"
-                    ><BookOpen size={19} /></span
-                  >
-                  <h2 class="text-reflow flex-1 text-lg font-semibold text-surface-950-50">Recent reads</h2>
-                  <button id="recent-reads-view-history" type="button" class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary" onclick={() => go("decisions", "read")}>View full history <ArrowRight size={14} /></button>
+              {:else}
+                <div
+                  class="card flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300"
+                  aria-busy="true"
+                >
+                  <RefreshCw size={17} class="animate-spin" />Loading settings…
                 </div>
-                {#if recentReads.length}<div
-                    class="grid min-w-0 gap-2 sm:grid-cols-2 lg:grid-cols-3"
-                  >
-                    {#each recentReads as item (item.id)}<div
-                        in:fly={{
-                          y: 8,
-                          duration: motionDuration(220),
-                          delay: motionDelay(item.id % 6, 20),
-                        }}
-                        out:fade={{ duration: motionDuration(100) }}
-                        class="flex min-h-16 min-w-0 flex-wrap items-center gap-3 preset-tonal-surface p-3"
-                      >
-                        <BookOpen size={15} class="shrink-0 text-primary-500" />
-                        <div class="min-w-0 flex-1 basis-[8rem]">
-                          <span
-                            class="text-reflow block text-sm font-medium text-surface-950-50"
-                            >{item.title}</span
-                          ><small
-                            class="text-reflow mt-0.5 block text-xs text-surface-700-300"
-                            >{item.author}</small
-                          >
-                        </div>
-                        {#if item.rating}<StarRatingBadge
-                            rating={item.rating}
-                            class="shrink-0 text-xs font-semibold text-primary-600-400"
-                          />{/if}
-                        <div class="min-w-0 basis-full">
-                          <StarRating
-                            value={item.rating}
-                            label={`Rating for ${item.title}`}
-                            busy={pendingRatingIds.has(item.id)}
-                            groupKey={`recent-${item.id}`}
-                            onchange={(nextRating, trigger, clearedViaButton) =>
-                              void ratingController.update(item, nextRating, "recent", trigger, clearedViaButton)}
-                          />
-                        </div>
-                      </div>{/each}
-                  </div>{:else}<p
-                    in:fade={{ duration: motionDuration(220) }}
-                    class="text-sm text-surface-700-300"
-                  >
-                    Import a Goodreads history to start tuning your
-                    recommendations.
-                  </p>{/if}
-              </section>
-              </div>
-            </section>
+              {/if}
+            {/if}
           </div>
         {/if}
       </div>
@@ -7009,362 +3968,39 @@
           ></span>{/if}</button
       >{/each}
   </nav>
-  {#if markReadBook}
-    <ModalDialog
-      open={Boolean(markReadBook)}
-      ariaLabelledby="mark-read-title"
-      ariaDescribedby="mark-read-description"
+  {#if markReadBook && MarkReadModalComponent}
+    {@const MarkReadModal = MarkReadModalComponent}
+    <MarkReadModal
+      book={markReadBook}
+      initialHistorical={markReadInitialHistorical}
+      bind:error={markReadError}
       opener={markReadOpener}
-      fallback={resolveMarkReadFallback}
+      {resolveMarkReadFallback}
+      profileId={data.user?.profile_id}
+      {todayIsoDate}
+      {isPending}
+      {submitMarkRead}
+      {motionDuration}
       onClose={closeMarkRead}
-      class="relative isolate max-h-[min(42rem,calc(100dvh-2rem))] w-[min(36rem,calc(100vw-2rem))] overflow-y-auto rounded-[2rem] border border-primary-500/25 preset-filled-surface-50-950 shadow-2xl shadow-surface-950/60"
-    >
-        <div class="pointer-events-none absolute inset-0 -z-10 overflow-hidden" aria-hidden="true">
-          <div class="absolute -right-20 -top-28 size-72 rounded-full bg-primary-500/15 blur-3xl"></div>
-          <div class="absolute -bottom-28 -left-20 size-72 rounded-full bg-secondary-500/10 blur-3xl"></div>
-        </div>
-        <div class="flex items-start justify-between gap-4 border-b border-surface-200-800/70 p-4 sm:gap-5 sm:p-7">
-          <div class="flex min-w-0 flex-1 flex-wrap items-center gap-3 sm:gap-4">
-            <span class="grid size-12 shrink-0 place-items-center rounded-2xl border border-primary-500/25 bg-primary-500/10 text-primary-600-400 shadow-inner shadow-primary-500/10">
-              <BookOpen size={22} />
-            </span>
-            <div class="min-w-0 flex-1 basis-[4.5rem]">
-              <p class="text-[0.68rem] font-semibold uppercase tracking-[0.22em] text-primary-600-400">Keep the story</p>
-              <h2 id="mark-read-title" class="text-reflow mt-1 text-2xl font-semibold tracking-tight text-surface-950-50 sm:text-3xl">Mark Read: {markReadBook.title}</h2>
-            </div>
-          </div>
-          <button
-            type="button"
-            class="btn btn-icon btn-sm min-h-9 min-w-9 shrink-0 rounded-full preset-tonal-surface"
-            aria-label="Close Mark Read dialog"
-            data-modal-initial-focus
-            onclick={closeMarkRead}
-          ><X size={17} /></button>
-        </div>
-
-        <form method="POST" action="?/markRead" use:enhance={submitMarkRead(markReadBook.id)}>
-          <div class="min-w-0 p-4 sm:p-7">
-            <ProfileField profileId={data.user?.profile_id} />
-            <input type="hidden" name="id" value={markReadBook.id} />
-            <input type="hidden" name="rating" value={markReadRating || ""} />
-            <input type="hidden" name="historical" value={markReadHistorical ? "1" : ""} />
-
-            <div class="flex flex-wrap items-center gap-4 rounded-2xl border border-surface-200-800/80 bg-surface-950/5 p-3 sm:p-4">
-              <div class="relative grid h-18 w-12 aspect-[2/3] shrink-0 place-items-center overflow-hidden rounded-xl border border-surface-200-800/80 bg-surface-900/40">
-                <BookOpen size={22} class="text-surface-600-400" aria-hidden="true" />
-                {#if markReadBook.cover_url}
-                  <img
-                    src={markReadBook.cover_url}
-                    alt=""
-                    width="48"
-                    height="72"
-                    class="absolute inset-0 h-full w-full object-cover"
-                    onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)}
-                  />
-                {/if}
-              </div>
-              <div class="min-w-0 flex-1 basis-[8rem]">
-                <p class="text-reflow text-lg font-semibold leading-snug text-surface-950-50">{markReadBook.title}</p>
-                <p class="text-reflow mt-1 text-sm text-surface-700-300">{markReadBook.author}</p>
-              </div>
-              <span class="ml-auto hidden size-9 shrink-0 place-items-center rounded-full bg-secondary-500/10 text-secondary-600-400 sm:grid" aria-hidden="true"><Check size={17} /></span>
-            </div>
-
-            <p id="mark-read-description" class="mt-5 max-w-md text-sm leading-6 text-surface-700-300">
-              {markReadHistorical
-                ? "Log a book you read in the past so your taste profile learns from it without attributing it as a fresh Bookward recommendation conversion."
-                : "Add this book to your read history. You can leave a rating now, or keep the moment unrated."}
-            </p>
-
-            <div class="mt-5">
-              <p class="text-sm font-semibold text-surface-950-50">When did you read this book?</p>
-              <div class="mt-2 grid grid-cols-2 gap-2" role="group" aria-label="When did you read this book?">
-                <button
-                  type="button"
-                  class={`btn btn-sm btn-reflow min-h-10 ${!markReadHistorical ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
-                  aria-pressed={!markReadHistorical}
-                  onclick={() => (markReadHistorical = false)}
-                >Finished recently</button>
-                <button
-                  type="button"
-                  class={`btn btn-sm btn-reflow min-h-10 ${markReadHistorical ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
-                  aria-pressed={markReadHistorical}
-                  onclick={() => (markReadHistorical = true)}
-                >Read in the past</button>
-              </div>
-            </div>
-
-            <div class="mt-5">
-              <div class="flex items-baseline justify-between gap-3">
-                <label for="mark-read-date" class="text-sm font-semibold text-surface-950-50">Completion date</label>
-                <span class="text-xs text-surface-600-400">Optional</span>
-              </div>
-              <div class="mt-2 flex flex-wrap items-center gap-2">
-                <input
-                  id="mark-read-date"
-                  type="date"
-                  name="read_at"
-                  max={todayIsoDate}
-                  bind:value={markReadDate}
-                  class="input min-h-10 w-auto min-w-[11rem] preset-tonal-surface"
-                />
-                {#if markReadDate}
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
-                    onclick={() => {
-                      markReadDate = "";
-                      document.getElementById("mark-read-date")?.focus({ preventScroll: true });
-                    }}
-                  >Clear date</button>
-                {/if}
-              </div>
-            </div>
-
-            <MarkReadErrorAlert
-              message={markReadError}
-              transitionDuration={motionDuration(180)}
-            />
-
-            <div class="mt-6">
-              <div class="flex items-baseline justify-between gap-3">
-                <p id="mark-read-rating-label" class="text-sm font-semibold text-surface-950-50">How did it stay with you?</p>
-                <span class="text-xs text-surface-600-400">Optional</span>
-              </div>
-              <StarRating bind:value={markReadRating} labelledBy="mark-read-rating-label" />
-            </div>
-          </div>
-
-          <div class="flex flex-col-reverse gap-2 border-t border-surface-200-800/70 bg-surface-950/5 p-5 sm:flex-row sm:justify-end sm:p-6">
-            <button type="button" class="btn btn-reflow min-h-11 preset-tonal-surface" onclick={closeMarkRead}>Not yet</button>
-            <button
-              type="submit"
-              class="btn btn-reflow min-h-11 preset-filled-primary-500"
-              aria-disabled={isPending(`shortlist-read-${markReadBook.id}`)}
-              aria-busy={isPending(`shortlist-read-${markReadBook.id}`)}
-            >
-              {#if isPending(`shortlist-read-${markReadBook.id}`)}<RefreshCw size={16} class="animate-spin" /> Saving…{:else}<Check size={16} /> Mark Read{/if}
-            </button>
-          </div>
-        </form>
-    </ModalDialog>
+    />
   {/if}
-  {#if librarrSearchOpen}
-    <ModalDialog
+  {#if librarrSearchOpen && LibrarrModalComponent}
+    {@const LibrarrModal = LibrarrModalComponent}
+    <LibrarrModal
       open={librarrSearchOpen}
-      ariaLabelledby="librarr-search-title"
+      book={librarrSearchBook}
+      searchTrigger={librarrSearchTrigger}
+      configuredMediaType={configuredLibrarrMediaType}
       opener={librarrOpener}
-      fallback={resolveLibrarrFallback}
+      {resolveLibrarrFallback}
+      {profileHeaders}
+      getRunId={getBookRunId}
+      {recordBookEvent}
+      {announceActionSuccess}
+      onBookImported={handleLibrarrBookImported}
+      {motionDuration}
+      {motionDelay}
       onClose={closeLibrarrSearch}
-      class="card max-h-[min(44rem,calc(100dvh-2rem))] w-[min(42rem,calc(100vw-2rem))] preset-filled-surface-50-950 shadow-2xl shadow-surface-950/30 [@media(min-height:28rem)]:flex [@media(min-height:28rem)]:flex-col [@media(min-height:28rem)]:overflow-y-hidden"
-    >
-        <div
-          class="flex shrink-0 items-start justify-between gap-4 border-b border-surface-200-800 p-4 sm:p-6"
-        >
-          <div class="min-w-0">
-            <p class="text-sm font-medium text-primary-600-400">
-              Librarr search
-            </p>
-            <h2
-              id="librarr-search-title"
-              class="text-reflow mt-1 text-2xl font-semibold tracking-tight text-surface-950-50"
-            >
-              Find a book to add
-            </h2>
-            <p class="text-reflow mt-1 text-sm text-surface-700-300">
-              {librarrSearchBook?.title} · {librarrSearchBook?.author}
-            </p>
-          </div>
-          <button
-            type="button"
-            class="btn btn-icon btn-sm min-h-9 min-w-9 shrink-0 preset-tonal-surface"
-            aria-label="Close Librarr search"
-            onclick={closeLibrarrSearch}><X size={17} /></button
-          >
-        </div>
-        <div class="min-w-0 p-4 sm:p-6 [@media(min-height:28rem)]:max-h-[calc(100dvh-11rem)] [@media(min-height:28rem)]:min-h-0 [@media(min-height:28rem)]:flex-1 [@media(min-height:28rem)]:overflow-y-auto">
-          <form
-            class="flex flex-col gap-3 sm:flex-row sm:items-center"
-            onsubmit={(event) => {
-              event.preventDefault();
-              void searchLibrarr();
-            }}
-          >
-            <label
-              class="input flex min-h-12 min-w-0 flex-1 cursor-text items-center gap-2 py-0!"
-              ><Search size={17} class="shrink-0 text-surface-600-400" /><input
-                class="input-ghost min-h-12 min-w-0 flex-1 self-stretch"
-                data-modal-initial-focus
-                bind:value={librarrQuery}
-                aria-label="Search Librarr by title or author"
-                placeholder="Search title or author"
-              /></label
-            >
-            <label class="sr-only" for="librarr-media-type">Format</label
-            ><select
-              id="librarr-media-type"
-              class="select min-h-12 sm:mx-1 sm:w-40"
-              bind:value={librarrMediaType}
-              onchange={handleLibrarrMediaTypeChange}
-              ><option value="audiobook">Audiobook</option><option value="ebook"
-                >Ebook</option
-              ></select
-            >
-            <button
-              type="submit"
-              class="btn btn-reflow min-h-12 preset-filled-primary-500"
-              aria-busy={librarrSearchState === "searching"}
-              >{#if librarrSearchState === "searching"}<RefreshCw
-                  size={16}
-                  class="animate-spin"
-                />{:else}<Search size={16} />{/if} Search</button
-            >
-          </form>
-          <StatusRegion
-            message={librarrStatusMessage}
-            immediate={librarrSearchImmediate}
-            announceOnMount
-          />
-          <StatusRegion
-            message={librarrSearchMessage}
-            immediate
-          />
-          {#if librarrSearchMessage}<div
-              in:fly={{ y: -8, duration: motionDuration(180) }}
-              class="mt-4 flex items-center gap-2 preset-tonal-success p-3 text-sm"
-            >
-              <Check size={16} aria-hidden="true" />
-              {librarrSearchMessage}
-            </div>{/if}
-          {#if librarrSearchError}<div
-              in:fly={{ y: -8, duration: motionDuration(180) }}
-              class="mt-4 flex flex-wrap items-center justify-between gap-3 preset-tonal-error p-3 text-sm"
-              role="alert"
-            >
-              <div class="flex min-w-0 flex-1 items-start gap-2">
-                <CircleQuestionMark size={16} class="mt-0.5 shrink-0" />
-                <span>{librarrSearchError}</span>
-              </div>
-              {#if canRetryLibrarrSearch(librarrSearchState, librarrQuery)}
-                <button
-                  type="button"
-                  class="btn btn-sm min-h-9 shrink-0 preset-tonal-surface"
-                  onclick={() => void searchLibrarr()}
-                >
-                  <RefreshCw size={14} /> Retry
-                </button>
-              {/if}
-            </div>{/if}
-          {#if librarrSearchState === "searching" && librarrResults.length === 0}
-            <div
-              in:fade={{ duration: motionDuration(160) }}
-              class="grid min-h-48 place-items-center text-sm text-surface-700-300"
-            >
-              <RefreshCw size={22} class="animate-spin text-primary-500" /> Searching
-              Librarr…
-            </div>
-          {:else if librarrSearchState === "searching"}
-            <div
-              class="mt-4 flex items-center gap-2 text-sm text-surface-700-300"
-            >
-              <RefreshCw size={15} class="animate-spin text-primary-500" />
-              Searching Librarr… {librarrResults.length} matches so far
-            </div>
-          {/if}
-          {#if shouldShowLibrarrEmptyBanner(librarrSearchState, librarrResults.length, librarrSearchError)}
-            <div
-              in:fade={{ duration: motionDuration(160) }}
-              class="grid min-h-48 place-items-center text-center text-sm text-surface-700-300"
-            >
-              <div>
-                <BookOpen size={24} class="mx-auto mb-3 text-primary-500" />
-                <p>No {librarrSearchedMediaType} results found.</p>
-                <p class="mt-1">Try a title, author, or a shorter search.</p>
-              </div>
-            </div>
-          {/if}
-          {#if librarrResults.length}
-            {#if highConfidenceLibrarrResults.length > 1}<div class="mt-5 flex flex-wrap items-center justify-between gap-3 border border-primary-500/30 preset-tonal-primary p-3 text-sm"><span><strong>{highConfidenceLibrarrResults.length} high-confidence matches</strong><span class="ml-1 text-surface-700-300">(Librarr score ≥ 90)</span></span><button type="button" class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500" onclick={(event) => { if (librarrAddingKey !== null || librarrBulkAdding || highConfidenceLibrarrResults.every((item) => librarrAdded.has(resultIdentity(item.result)))) { event.preventDefault(); return; } void addHighConfidenceLibrarrResults(); }} aria-disabled={librarrAddingKey !== null || librarrBulkAdding || highConfidenceLibrarrResults.every((item) => librarrAdded.has(resultIdentity(item.result)))} aria-busy={librarrBulkAdding}>{#if librarrBulkAdding}<RefreshCw size={14} class="animate-spin" /> Adding…{:else}<Library size={14} /> Add high-confidence matches{/if}</button></div>{/if}
-            <div class="mt-5 space-y-3">
-              {#each librarrResults as result, index (resultKey(result, index))}
-                {@const cover = resultCover(result)}
-                <article
-                  in:fly={{
-                    y: 10,
-                    duration: motionDuration(220),
-                    delay: motionDelay(index, 24),
-                  }}
-                  class="flex min-w-0 flex-wrap items-center gap-3 preset-tonal-surface p-3 sm:gap-4 sm:p-4"
-                >
-                  <div
-                    class="relative grid h-18 w-12 aspect-[2/3] shrink-0 place-items-center overflow-hidden rounded-lg preset-filled-surface-500"
-                  >
-                    <BookOpen
-                      size={22}
-                      class="text-surface-600-400"
-                      aria-hidden="true"
-                    />
-                    {#if cover}<img
-                        in:fade={{ duration: motionDuration(180) }}
-                        class="absolute inset-0 h-full w-full object-cover"
-                        src={cover}
-                        alt={`Cover of ${resultTitle(result)}`}
-                        width="48"
-                        height="72"
-                        loading="lazy"
-                        onerror={(event) =>
-                          ((event.currentTarget as HTMLImageElement).hidden =
-                            true)}
-                      />{/if}
-                  </div>
-                  <div class="min-w-0 flex-1 basis-[8rem]">
-                    <h3
-                      class="text-reflow text-base font-semibold text-surface-950-50 sm:text-lg"
-                    >
-                      {resultTitle(result)}
-                    </h3>
-                    <p class="text-reflow mt-1 text-sm text-surface-700-300">
-                      {resultAuthor(result)}
-                    </p>
-                    <span
-                      class="mt-1 block text-xs capitalize text-surface-600-400"
-                      >{resultFormat(result)}</span
-                    >
-                    {#if resultScore(result) !== null}<span class="mt-1 block text-xs text-primary-600-400">Librarr match {resultScore(result)}/100</span>{/if}
-                  </div>
-                  <button
-                    type="button"
-                    class="btn btn-sm ml-auto min-h-11 min-w-11 shrink-0 preset-tonal-secondary"
-                    aria-label={`${librarrAdded.has(resultIdentity(result)) ? "Added" : "Add"} ${resultTitle(result)} to Librarr`}
-                    aria-disabled={librarrAddingKey !== null || librarrBulkAdding ||
-                      librarrAdded.has(resultIdentity(result))}
-                    aria-busy={librarrAddingKey === resultIdentity(result)}
-                    onclick={(event) => {
-                      if (
-                        librarrAddingKey !== null ||
-                        librarrBulkAdding ||
-                        librarrAdded.has(resultIdentity(result))
-                      ) {
-                        event.preventDefault();
-                        return;
-                      }
-                      void addLibrarrResult(result, index);
-                    }}
-                    >{#if librarrAddingKey === resultIdentity(result)}<RefreshCw
-                        size={15}
-                        class="animate-spin"
-                      />{:else if librarrAdded.has(resultIdentity(result))}<Check
-                        size={15}
-                      />{:else}<Library size={15} />{/if}<span
-                      class="hidden sm:inline"
-                      >{librarrAdded.has(resultIdentity(result)) ? "Added" : "Add"}</span
-                    ></button
-                  >
-                </article>
-              {/each}
-            </div>
-          {/if}
-        </div>
-    </ModalDialog>
+    />
   {/if}
 </div>
