@@ -1,5 +1,9 @@
 from afterword_engine.scoring import document
-from afterword_engine.subjects import normalize_subjects, resolve_subject_label
+from afterword_engine.subjects import (
+    _cached_normalize_subjects,
+    normalize_subjects,
+    resolve_subject_label,
+)
 
 
 def test_repeated_normalization_returns_an_independent_list():
@@ -9,6 +13,26 @@ def test_repeated_normalization_returns_an_independent_list():
     assert normalize_subjects(subjects) == ["Science fiction", "Fantasy"]
     subjects[0] = "Mystery"
     assert normalize_subjects(subjects) == ["Mystery", "Fantasy"]
+
+
+def test_normalization_cache_retains_a_full_recommendation_pool_for_reuse():
+    # Recommendation preparation normalizes the catalog once, then normalizes
+    # those same genres again while applying learned features. Keep a pool-sized
+    # set of distinct values resident between those passes.
+    values = [f"Unique subject {index}" for index in range(1600)]
+    _cached_normalize_subjects.cache_clear()
+    try:
+        first_pass = [normalize_subjects(value) for value in values]
+        first_info = _cached_normalize_subjects.cache_info()
+        second_pass = [normalize_subjects(value) for value in values]
+        second_info = _cached_normalize_subjects.cache_info()
+
+        assert second_pass == first_pass
+        assert first_info.misses == len(values)
+        assert second_info.hits - first_info.hits == len(values)
+        assert second_info.currsize == len(values)
+    finally:
+        _cached_normalize_subjects.cache_clear()
 
 
 def test_subjects_drop_catalog_artifacts_and_deduplicate_normalized_labels():
