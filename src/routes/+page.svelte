@@ -60,7 +60,7 @@
   } from "#lib/api-token-clipboard.js";
   import { actionResultMessage } from "#lib/action-result-message.js";
   import {
-    didCatalogAuditComplete,
+    createCatalogQualityPoller,
     EMPTY_CATALOG_QUALITY,
     normalizeCatalogQuality,
     shouldPollCatalogAudit,
@@ -172,6 +172,7 @@
       url: string;
       count: number;
       rawCount: number;
+      untaggedCount?: number;
       includeGenres: string;
       excludeGenres: string;
     };
@@ -182,6 +183,18 @@
       includeGenres: string;
       excludeGenres: string;
     };
+    sourceZeroMatchConfirm?: {
+      label: string;
+      url: string;
+      lifecycle: "permanent" | "one_time";
+      includeGenres: string;
+      excludeGenres: string;
+      rawCount: number;
+    };
+    editZeroMatchConfirm?: {
+      id: number;
+      rawCount: number;
+    };
     opmlImport?: {
       imported: number;
       duplicates: number;
@@ -189,6 +202,20 @@
       skipReasons: Array<{ url: string; reason: string }>;
     };
   } | null | undefined;
+  function formatSourcePreviewSummary(
+    preview: NonNullable<NonNullable<FormState>["sourcePreview"]>,
+  ): string {
+    const untaggedCount = preview.untaggedCount ?? 0;
+    const hasInclude = preview.includeGenres.trim().length > 0;
+    if (hasInclude && untaggedCount > 0 && preview.rawCount > 0) {
+      return preview.count === 0
+        ? `Preview matched 0 of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"} directly; ${untaggedCount} untagged book${untaggedCount === 1 ? "" : "s"} will be verified in catalog audits.`
+        : `Preview matched ${preview.count} of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"} (${untaggedCount} untagged queued for catalog verification).`;
+    }
+    return preview.count === 0
+      ? `Preview matched 0 of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"}. Saving zero-match filters will keep existing candidates.`
+      : `Preview matched ${preview.count} of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"}.`;
+  }
   type MediaType = "ebook" | "audiobook";
   type SourceFilter = "all" | "permanent" | "one_time";
   type ReadingHistoryItem = {
@@ -467,6 +494,8 @@
   let llmProviderOverride = $state<string | null>(null);
   let llmApiUrlOverride = $state<string | null>(null);
   let llmModelOverride = $state<string | null>(null);
+  let catalogQualityPollStopped = $state(false);
+  let initialCatalogQualityAbortController: AbortController | null = null;
   let revokedApiTokenIds = $state(new Set<number>());
   let bookStatusOverrides = $state<Record<number, string>>({});
   let profileHeaders = $derived({ "x-bookward-profile": data.user?.profile_id ?? "" });
@@ -928,8 +957,10 @@
   });
   $effect(() => {
     if (activeView !== "settings" || data.catalogQuality || restoreFenced) return;
+    const headers = profileHeaders;
     const controller = new AbortController();
-    void fetch("/api/candidates/quality", { headers: profileHeaders, signal: controller.signal })
+    initialCatalogQualityAbortController = controller;
+    void fetch("/api/candidates/quality", { headers, signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) return;
         const quality = normalizeCatalogQuality(await response.json());
@@ -937,11 +968,22 @@
       })
       .catch(() => {
         // Settings remains usable if catalog status is temporarily unavailable.
+      })
+      .finally(() => {
+        if (initialCatalogQualityAbortController === controller) {
+          initialCatalogQualityAbortController = null;
+        }
       });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      if (initialCatalogQualityAbortController === controller) {
+        initialCatalogQualityAbortController = null;
+      }
+    };
   });
   const catalogQuality = $derived(workspaceCatalogQuality);
   const catalogAudit = $derived(catalogQuality.audit);
+  const isCatalogAuditActive = $derived(catalogAudit.active);
   const catalogStatusCounts = $derived.by(() => {
     const counts: Record<string, number> = {};
     for (const item of catalogQuality.statuses) {
@@ -971,45 +1013,33 @@
             ? "Catalog audit has books due."
             : "Catalog audit up to date.",
   );
+  const catalogQualityPoller = createCatalogQualityPoller({
+    getProfileHeaders: () => profileHeaders,
+    onUpdate: (next) => {
+      workspaceCatalogQuality = next;
+    },
+    onResetOverride: () => {
+      catalogQualityPollStopped = false;
+    },
+    onStop: () => {
+      catalogQualityPollStopped = true;
+    },
+    onInvalidate: async () => {
+      await refreshAll();
+      if (hasActiveDiscoverFilter) reloadFilteredDiscover();
+      if (isQueriedDecisionMode) reloadQueriedDecisions();
+    },
+  });
   $effect(() => {
     if (typeof window === "undefined") return;
-    if (restoreFenced || !shouldPollCatalogAudit(activeView, catalogAudit)) return;
-    const expectedProfileId = data.user?.profile_id ?? "";
-    let cancelled = false;
-    let pollInFlight = false;
-    const controller = new AbortController();
-    const timer = window.setInterval(async () => {
-      if (cancelled || pollInFlight) return;
-      pollInFlight = true;
-      try {
-        const response = await fetch("/api/candidates/quality", {
-          headers: { "x-bookward-profile": expectedProfileId },
-          signal: controller.signal,
-        });
-        if (!response.ok || cancelled) return;
-        const payload = await response.json().catch(() => null);
-        if (cancelled || (data.user?.profile_id ?? "") !== expectedProfileId) {
-          return;
-        }
-        const nextQuality = normalizeCatalogQuality(payload);
-        const completed = didCatalogAuditComplete(true, nextQuality.audit);
-        workspaceCatalogQuality = nextQuality;
-        if (completed) {
-          await refreshAll();
-          if (hasActiveDiscoverFilter) reloadFilteredDiscover();
-          if (isQueriedDecisionMode) reloadQueriedDecisions();
-        }
-      } catch {
-        // Ignore transient poll errors; the next interval tick or manual retry can recover.
-      } finally {
-        pollInFlight = false;
-      }
-    }, 4000);
-    return () => {
-      cancelled = true;
-      controller.abort();
-      window.clearInterval(timer);
-    };
+    if (
+      restoreFenced ||
+      !shouldPollCatalogAudit(activeView, { active: isCatalogAuditActive }) ||
+      catalogQualityPollStopped
+    ) {
+      return;
+    }
+    return catalogQualityPoller.start();
   });
   $effect(() => {
     if (typeof window === "undefined") return;
@@ -1920,6 +1950,7 @@
     }
     if (delta.catalogQuality) {
       workspaceCatalogQuality = delta.catalogQuality;
+      catalogQualityPoller.reset();
     } else if (delta.catalogAuditPatch) {
       workspaceCatalogQuality = {
         ...workspaceCatalogQuality,
@@ -1928,6 +1959,7 @@
           ...delta.catalogAuditPatch,
         },
       };
+      catalogQualityPoller.reset();
     }
   }
 
@@ -2046,6 +2078,10 @@
       startOptimistic: optimistic,
       announceError: announceActionError,
       onBeforeOptimistic: ({ submitter }) => {
+        if (key.startsWith("catalog-audit-")) {
+          initialCatalogQualityAbortController?.abort();
+          catalogQualityPoller.abortInFlight();
+        }
         const triageKeyMatch = TRIAGE_KEY_PATTERN.exec(key);
         const isBulkTriage = key === "shortlist-bulk";
         const keyAction = triageKeyMatch?.[1] ?? (isBulkTriage ? "save" : null);
@@ -2105,6 +2141,7 @@
           localScanningQueued = false;
           if (responseData?.delta?.catalogQuality) {
             workspaceCatalogQuality = responseData.delta.catalogQuality;
+            catalogQualityPoller.reset();
           }
         }
         if (actionKey === "llm-rerank") {
@@ -3165,6 +3202,8 @@
     const nextProfileId = data.user?.profile_id;
     if (previousProfileId === nextProfileId) return;
     previousProfileId = nextProfileId;
+    workspaceCatalogQuality = data.catalogQuality ?? EMPTY_CATALOG_QUALITY;
+    catalogQualityPoller.reset();
     localScanningQueued = false;
     resetClientPagination();
     resetReadingHistory();
@@ -3300,6 +3339,7 @@
     if (previousDataCatalogQuality === nextCatalogQuality) return;
     previousDataCatalogQuality = nextCatalogQuality;
     workspaceCatalogQuality = nextCatalogQuality ?? EMPTY_CATALOG_QUALITY;
+    catalogQualityPoller.reset();
   });
 
   $effect(() => {
@@ -3772,6 +3812,8 @@
       if (decisionQueryDebounceTimer) clearTimeout(decisionQueryDebounceTimer);
       discoverFilterAbortController?.abort();
       decisionQueryAbortController?.abort();
+      initialCatalogQualityAbortController?.abort();
+      catalogQualityPoller.stop();
       void telemetry.flush({ beacon: true });
       telemetry.destroy();
       window.removeEventListener("popstate", onPopState);
@@ -4771,9 +4813,7 @@
                 <div id="source-filter-panel" role="tabpanel" aria-labelledby={`source-tab-${sourceFilter}`} tabindex="0" class="min-w-0 divide-y divide-surface-200-800">
                   <StatusRegion
                     message={formState?.sourcePreview
-                      ? formState.sourcePreview.count === 0
-                        ? `Preview matched 0 of ${formState.sourcePreview.rawCount} book${formState.sourcePreview.rawCount === 1 ? "" : "s"}. Saving zero-match filters will keep existing candidates.`
-                        : `Preview matched ${formState.sourcePreview.count} of ${formState.sourcePreview.rawCount} book${formState.sourcePreview.rawCount === 1 ? "" : "s"}.`
+                      ? formatSourcePreviewSummary(formState.sourcePreview)
                       : ""}
                     immediate
                     paused={activeView !== "sources"}
@@ -4966,8 +5006,26 @@
                                     </p>
                                     <InlineAlert
                                       size="sm"
-                                      message={formState?.error && formState?.editSource?.id === source.id ? formState.message : ""}
+                                      message={formState?.error && formState?.editSource?.id === source.id && formState?.editZeroMatchConfirm?.id !== source.id ? formState.message : ""}
                                     />
+                                    {#if formState?.editZeroMatchConfirm?.id === source.id}
+                                      <div
+                                        class="space-y-2 border-l-2 border-warning-500 preset-tonal-warning p-3 text-xs leading-5"
+                                        role="alert"
+                                      >
+                                        <p class="font-medium">
+                                          0 of {formState.editZeroMatchConfirm.rawCount} book{formState.editZeroMatchConfirm.rawCount === 1 ? "" : "s"} in this feed matched the active genre filters. Existing candidates will be retained, and no new books will import until a title matches.
+                                        </p>
+                                        <button
+                                          class="btn btn-sm btn-reflow min-h-9 preset-filled-warning-500"
+                                          type="submit"
+                                          name="confirmZeroMatch"
+                                          value="1"
+                                          disabled={isPending(`edit-source-${source.id}`)}
+                                          aria-busy={isPending(`edit-source-${source.id}`)}
+                                        ><TriangleAlert size={14} /> Confirm &amp; save zero-match source</button>
+                                      </div>
+                                    {/if}
                                     <button
                                       class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
                                       type="submit"
@@ -5024,17 +5082,13 @@
                                       />
                                     </label>
                                     <p class="text-xs leading-5 text-surface-600-400">
-                                      Separate genres with commas. An include filter requires a matching genre tag; untagged books remain eligible with exclusions alone.
+                                      Separate genres with commas. Include filters verify untagged books in the background before recommending them; exclusions allow untagged books until catalog tags arrive.
                                     </p>
                                     {#if formState?.sourcePreview?.id === source.id}
                                       <div
-                                        class={`border-l-2 p-2.5 text-xs leading-5 ${formState.sourcePreview.count === 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+                                        class={`border-l-2 p-2.5 text-xs leading-5 ${formState.sourcePreview.count === 0 && !(formState.sourcePreview.includeGenres.trim().length > 0 && (formState.sourcePreview.untaggedCount ?? 0) > 0) ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
                                       >
-                                        {#if formState.sourcePreview.count === 0}
-                                          Preview matched 0 of {formState.sourcePreview.rawCount} book{formState.sourcePreview.rawCount === 1 ? "" : "s"}. Saving zero-match filters will keep existing candidates.
-                                        {:else}
-                                          Preview matched {formState.sourcePreview.count} of {formState.sourcePreview.rawCount} book{formState.sourcePreview.rawCount === 1 ? "" : "s"}.
-                                        {/if}
+                                        {formatSourcePreviewSummary(formState.sourcePreview)}
                                       </div>
                                     {/if}
                                     {#if formState?.zeroMatchConfirm?.id === source.id}
@@ -5215,6 +5269,7 @@
                     >Name (optional)<input
                       class="input mt-2 w-full min-w-0 max-w-full"
                       name="label"
+                      value={formState?.sourceZeroMatchConfirm?.label ?? ""}
                       placeholder="Defaults to the website name"
                     /></label
                   ><label
@@ -5223,16 +5278,20 @@
                       class="input mt-2 w-full min-w-0 max-w-full"
                       name="url"
                       type="url"
+                      value={formState?.sourceZeroMatchConfirm?.url ?? ""}
                       placeholder="https://…"
                       required
                     /></label
                   ><label
                     class="mt-4 block text-sm font-medium text-surface-800-200"
                     >Source type<select class="select mt-2 w-full min-w-0 max-w-full" name="lifecycle">
-                      <option value="permanent">Permanent feed · keep it fresh</option>
-                      <option value="one_time">One-time import · scan once</option>
+                      <option value="permanent" selected={(formState?.sourceZeroMatchConfirm?.lifecycle ?? "permanent") === "permanent"}>Permanent feed · keep it fresh</option>
+                      <option value="one_time" selected={formState?.sourceZeroMatchConfirm?.lifecycle === "one_time"}>One-time import · scan once</option>
                     </select></label
-                  ><details class="mt-4 border-l-2 border-tertiary-500/30 pl-3">
+                  ><details
+                    class="mt-4 border-l-2 border-tertiary-500/30 pl-3"
+                    open={Boolean(formState?.sourceZeroMatchConfirm) || undefined}
+                  >
                     <summary class="min-h-8 cursor-pointer py-2 text-sm font-medium text-tertiary-600-400 hover:text-tertiary-500-300">
                       Optional filters
                     </summary>
@@ -5242,6 +5301,7 @@
                         <input
                           class="input mt-1 w-full min-w-0 max-w-full text-sm"
                           name="includeGenres"
+                          value={formState?.sourceZeroMatchConfirm?.includeGenres ?? ""}
                           placeholder="science fiction, fantasy"
                         />
                       </label>
@@ -5250,15 +5310,31 @@
                         <input
                           class="input mt-1 w-full min-w-0 max-w-full text-sm"
                           name="excludeGenres"
+                          value={formState?.sourceZeroMatchConfirm?.excludeGenres ?? ""}
                           placeholder="romance, cookbook"
                         />
                       </label>
                       <p class="text-xs leading-5 text-surface-600-400">
-                        Comma-separated. An include filter requires a matching genre tag; untagged books remain eligible with exclusions alone.
+                        Comma-separated. Include filters verify untagged books in the background before recommending them; exclusions allow untagged books until catalog tags arrive.
                       </p>
                     </div>
                   </details
-                  ><button
+                  >{#if formState?.sourceZeroMatchConfirm}<div
+                      class="mt-4 space-y-2.5 border-l-2 border-warning-500 preset-tonal-warning p-3 text-xs leading-5"
+                      role="alert"
+                    >
+                      <p class="font-medium">
+                        0 of {formState.sourceZeroMatchConfirm.rawCount} book{formState.sourceZeroMatchConfirm.rawCount === 1 ? "" : "s"} in this feed matched these filters. Confirm to add the source anyway.
+                      </p>
+                      <button
+                        class="btn btn-reflow min-h-11 w-full preset-filled-warning-500"
+                        type="submit"
+                        name="confirmZeroMatch"
+                        value="1"
+                        disabled={isPending("source")}
+                        aria-busy={isPending("source")}
+                      ><TriangleAlert size={16} /> Confirm &amp; add zero-match source</button>
+                    </div>{/if}<button
                     class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-tertiary-500"
                     type="submit"
                     disabled={isPending("source")}
