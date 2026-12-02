@@ -451,6 +451,27 @@ def test_capture_caps_and_storage_quota_fail_open_with_explicit_incomplete_marke
         assert loaded["reason"] == "storage_quota_exceeded"
 
 
+def test_capture_checks_quota_before_building_snapshots(database, monkeypatch):
+    with transaction() as con:
+        candidate = _candidate(con, "Quota Book", "C. Author")
+        con.execute(
+            "UPDATE recommendation_evidence_budget SET used_bytes=? WHERE id=1",
+            (decision_evidence_module.MAX_STORED_EVIDENCE_BYTES - 99,),
+        )
+        decision_evidence_module.set_evidence_rotation_enabled(False, con)
+        with monkeypatch.context() as patch:
+            def unexpected_snapshot(*args, **kwargs):
+                pytest.fail("Replay capture attempted to build a snapshot at quota")
+
+            patch.setattr(decision_evidence_module, "_snapshot", unexpected_snapshot)
+            evidence = _build(con, [candidate], [], {})
+        assert evidence["capture_status"] == "incomplete"
+        assert evidence["reason"] == "storage_quota_exceeded"
+
+        decision_evidence_module.set_evidence_rotation_enabled(True, con)
+        assert _build(con, [candidate], [], {})["capture_status"] == "complete"
+
+
 @pytest.mark.parametrize(
     "status,limit,offset",
     [(None, 2, 1), ("recommended", 2, 1)],
@@ -1197,10 +1218,16 @@ def test_impression_fatigue_and_llm_reranker_replay_without_network_or_secret_le
 ):
     import httpx
     import socket
-    from afterword_engine.llm_reranker import clear_llm_rerank_cache
+    from types import SimpleNamespace
+
+    from afterword_engine import llm_reranker
     from afterword_engine.secrets import seal
 
-    clear_llm_rerank_cache()
+    llm_reranker.clear_llm_rerank_cache()
+    monkeypatch.setattr(
+        llm_reranker, "_BACKGROUND_RERANK_EXECUTOR",
+        SimpleNamespace(submit=lambda refresh: refresh()),
+    )
     monkeypatch.setattr(settings, "exploration_enabled", False)
     monkeypatch.setattr(settings, "impression_fatigue_enabled", True)
     monkeypatch.setattr(settings, "impression_fatigue_window_days", 21)
@@ -1327,6 +1354,9 @@ def test_impression_fatigue_and_llm_reranker_replay_without_network_or_secret_le
 
     monkeypatch.setattr(httpx, "Client", _ServingClient)
     with connect() as con:
+        cold_served, cold_run_id = tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
         served, run_id = tracked_recommendations(
             status="recommended", limit=10, offset=0, connection=con
         )
@@ -1341,12 +1371,22 @@ def test_impression_fatigue_and_llm_reranker_replay_without_network_or_secret_le
     monkeypatch.setattr(httpx, "AsyncClient", _BlockedClient)
 
     with connect() as con:
+        cold_evidence = load_decision_evidence(con, cold_run_id)
         raw_blob = con.execute(
             "SELECT payload FROM recommendation_run_evidence WHERE run_id=?",
             (run_id,),
         ).fetchone()["payload"]
         raw_decompressed = zlib.decompress(raw_blob).decode("utf-8")
         record = load_decision_evidence(con, run_id)
+
+    cold_decision = cold_evidence["decision"]
+    assert cold_decision["stage_inputs"]["llm_rerank"]["mode"] == "none"
+    assert cold_decision["policy"]["ranking"]["llm_rerank"]["reason"] == "cache_miss"
+    cold_replay = replay_decision_evidence(cold_evidence)
+    assert cold_replay["verification"]["matches_archived"]
+    assert [row["id"] for row in cold_replay["pools"]["served"]] == [
+        row["id"] for row in cold_served
+    ]
 
     assert record["capture_status"] == "complete"
     decision = record["decision"]
@@ -1435,7 +1475,7 @@ def test_impression_fatigue_and_llm_reranker_replay_without_network_or_secret_le
         )
 
 
-def test_runtime_source_lineage_covers_all_twenty_modules_and_tracks_stage_edits(
+def test_runtime_source_lineage_covers_all_twenty_one_modules_and_tracks_stage_edits(
     tmp_path: Path, monkeypatch
 ):
     import shutil
@@ -1443,12 +1483,13 @@ def test_runtime_source_lineage_covers_all_twenty_modules_and_tracks_stage_edits
     decision_evidence_module._runtime_source_lineage.cache_clear()
     try:
         lineage = decision_evidence_module._runtime_source_lineage()
-        assert len(lineage["source_hashes"]) == 21
+        assert len(lineage["source_hashes"]) == 22
         assert {
             "impression_fatigue.py",
             "llm_reranker.py",
             "read_profile.py",
             "read_dates.py",
+            "evidence_archive.py",
             "decision_evidence.py",
             "scoring_evidence.py",
         }.issubset(lineage["source_hashes"])
@@ -1489,6 +1530,19 @@ def test_runtime_source_lineage_covers_all_twenty_modules_and_tracks_stage_edits
             != after_fatigue["source_hashes"]["llm_reranker.py"]
         )
         assert after_reranker["runtime_code_id"] != after_fatigue["runtime_code_id"]
+
+        (pkg_copy / "evidence_archive.py").write_text(
+            (pkg_copy / "evidence_archive.py").read_text(encoding="utf-8")
+            + "\n# archive version bump\n",
+            encoding="utf-8",
+        )
+        decision_evidence_module._runtime_source_lineage.cache_clear()
+        after_archive = decision_evidence_module._runtime_source_lineage()
+        assert (
+            after_archive["source_hashes"]["evidence_archive.py"]
+            != after_reranker["source_hashes"]["evidence_archive.py"]
+        )
+        assert after_archive["runtime_code_id"] != after_reranker["runtime_code_id"]
     finally:
         decision_evidence_module._runtime_source_lineage.cache_clear()
 
@@ -1669,10 +1723,16 @@ def test_llm_rerank_precedes_discovery_slate_diversification_in_replay(
 
     import httpx
 
-    from afterword_engine.llm_reranker import clear_llm_rerank_cache
+    from types import SimpleNamespace
+
+    from afterword_engine import llm_reranker
     from afterword_engine.secrets import seal
 
-    clear_llm_rerank_cache()
+    llm_reranker.clear_llm_rerank_cache()
+    monkeypatch.setattr(
+        llm_reranker, "_BACKGROUND_RERANK_EXECUTOR",
+        SimpleNamespace(submit=lambda refresh: refresh()),
+    )
     monkeypatch.setattr(
         socket,
         "getaddrinfo",
@@ -1750,6 +1810,9 @@ def test_llm_rerank_precedes_discovery_slate_diversification_in_replay(
 
     monkeypatch.setattr(httpx, "Client", _ServingClient)
     with connect() as con:
+        tracked_recommendations(
+            status="recommended", limit=10, offset=0, connection=con
+        )
         served, run_id = tracked_recommendations(
             status="recommended", limit=10, offset=0, connection=con
         )
