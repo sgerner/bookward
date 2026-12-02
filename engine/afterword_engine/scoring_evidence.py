@@ -2,35 +2,42 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import math
 import os
 import platform
 import re
-import zlib
 from collections.abc import Iterable, Mapping
-from datetime import UTC, datetime
 from typing import Any
 
 import numpy as np
 
+from . import decision_evidence as _decision_evidence
 from .database import (
     JobClaimError,
     RestoreEpochError,
     SupersededEmbeddingTargetError,
 )
-from .decision_evidence import (
-    MAX_STORED_EVIDENCE_BYTES,
-    _canonical_json,
-    _identity_hash,
-    _json_value,
-    _runtime_source_lineage,
-    _safe_identifier,
-    rotate_recommendation_evidence_if_needed,
-)
 from .embeddings import content_hash
+from .evidence_archive import (
+    MAX_VECTOR_DIMENSIONS as MAX_SCORING_VECTOR_DIMENSIONS,
+    SUPPORTED_ARCHIVE_SCHEMA_VERSIONS as SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS,
+    bounded_materialize,
+    build_vector_artifacts,
+    canonical_json as _canonical_json,
+    enforce_archive_quota,
+    identity_hash as _identity_hash,
+    json_value as _json_value,
+    load_verified_vectors,
+    pack_zlib_payload,
+    persist_vector_artifacts,
+    safe_identifier as _safe_identifier,
+    snapshot_record,
+    unpack_verified_zlib_json,
+    unwrap_replay_decision,
+    utc_now as _utc_now,
+    validate_vector_artifacts,
+)
 from .scoring import document
 from .scoring_batch_lineage import (
     batch_embedding_lineage_columns,
@@ -42,14 +49,11 @@ from .tenancy import ProfileDeletedError
 
 LOGGER = logging.getLogger(__name__)
 SCORING_BATCH_SCHEMA_VERSION = 2
-SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS = frozenset({1, 2})
 MAX_SCORING_READS = 10_000
 MAX_SCORING_CANDIDATES = 5_000
 MAX_SCORING_VECTORS = 15_000
-MAX_SCORING_VECTOR_DIMENSIONS = 8_192
 MAX_SCORING_VECTOR_BYTES = 64 * 1024 * 1024
 MAX_SCORING_JSON_BYTES = 16 * 1024 * 1024
-MAX_SCORING_FIELD_BYTES = 24 * 1024
 
 READ_FIELDS = (
     "id", "title", "author", "additional_authors", "rating", "read_at", "isbn",
@@ -76,66 +80,28 @@ class _LimitError(ValueError):
         self.reason = reason
 
 
-def _utc_now() -> str:
-    return datetime.now(UTC).isoformat()
-
-
 def _snapshot(item: Mapping[str, Any], fields: Iterable[str]) -> dict[str, Any]:
-    if not isinstance(item, Mapping):
-        raise _LimitError("invalid_input_row")
-    result = {}
-    for field in fields:
-        if field not in item:
-            continue
-        value = _json_value(item[field])
-        if isinstance(value, str) and len(value.encode("utf-8")) > MAX_SCORING_FIELD_BYTES:
-            raise _LimitError("field_limit_exceeded")
-        result[field] = value
-    return result
+    return snapshot_record(
+        item,
+        fields,
+        error_cls=_LimitError,
+        invalid_reason="invalid_input_row",
+    )
 
 
-def _vector_values(vector: Any) -> tuple[bytes, int]:
-    try:
-        values = np.asarray(vector, dtype=np.float32)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise _LimitError("invalid_vector") from exc
-    if (
-        values.ndim != 1
-        or not values.size
-        or values.size > MAX_SCORING_VECTOR_DIMENSIONS
-        or not np.isfinite(values).all()
-    ):
-        raise _LimitError("invalid_vector")
-    raw = values.astype(np.dtype("<f4"), copy=False).tobytes(order="C")
-    return raw, int(values.size)
+class _IncompleteBatchEvidence(dict[str, Any]):
+    __slots__ = ("_embedding_backend", "_embedding_model")
 
-
-def _vector_cache_rows(
-    connection, *, backend: str, model: str, entities: list[tuple[str, int]]
-):
-    found = {}
-    for entity_type in ("read", "candidate"):
-        entity_ids = [entity_id for kind, entity_id in entities if kind == entity_type]
-        for start in range(0, len(entity_ids), 400):
-            batch = entity_ids[start : start + 400]
-            if not batch:
-                continue
-            marks = ",".join("?" for _ in batch)
-            rows = connection.execute(
-                "SELECT entity_id,content_hash,dimensions FROM embeddings "
-                "WHERE entity_type=? AND backend=? AND model=? "
-                f"AND entity_id IN ({marks})",
-                (entity_type, backend, model, *batch),
-            ).fetchall()
-            found.update(
-                {
-                    (entity_type, int(row["entity_id"])): (
-                        str(row["content_hash"] or ""), int(row["dimensions"] or 0)
-                    )
-                    for row in rows
-                }
-            )
-    return found
+    def __init__(
+        self,
+        data: Mapping[str, Any],
+        *,
+        embedding_backend: str = "",
+        embedding_model: str = "",
+    ) -> None:
+        super().__init__(data)
+        self._embedding_backend = embedding_backend
+        self._embedding_model = embedding_model
 
 
 def _incomplete(
@@ -148,21 +114,23 @@ def _incomplete(
     embedding_backend: str = "",
     embedding_model: str = "",
 ) -> dict[str, Any]:
-    return {
-        "schema_version": SCORING_BATCH_SCHEMA_VERSION,
-        "capture_status": "incomplete",
-        "reason": reason,
-        "captured_at": captured_at,
-        "read_count": max(0, int(read_count)),
-        "candidate_count": max(0, int(candidate_count)),
-        "vector_count": max(0, int(vector_count)),
-        "embedding_backend": (
+    return _IncompleteBatchEvidence(
+        {
+            "schema_version": SCORING_BATCH_SCHEMA_VERSION,
+            "capture_status": "incomplete",
+            "reason": reason,
+            "captured_at": captured_at,
+            "read_count": max(0, int(read_count)),
+            "candidate_count": max(0, int(candidate_count)),
+            "vector_count": max(0, int(vector_count)),
+        },
+        embedding_backend=(
             safe_lineage_identifier(embedding_backend, fallback="") if embedding_backend else ""
         ),
-        "embedding_model": (
+        embedding_model=(
             safe_lineage_identifier(embedding_model, fallback="") if embedding_model else ""
         ),
-    }
+    )
 
 
 def _batch_embedding_columns(evidence: Mapping[str, Any]) -> tuple[str, str]:
@@ -195,7 +163,7 @@ def build_scoring_batch_evidence(
 
     read_count = len(read_history) if hasattr(read_history, "__len__") else 0
     candidate_count = len(candidates) if hasattr(candidates, "__len__") else 0
-    vector_count = 0
+    vector_progress = {"vector_count": 0}
     configured_backend = _safe_identifier(backend)
     configured_model = _safe_identifier(model)
     try:
@@ -297,82 +265,49 @@ def build_scoring_batch_evidence(
                 }
             )
 
-        vector_artifacts = []
-        vector_bytes_total = 0
-        source_documents: dict[tuple[str, int], tuple[str, Mapping[str, Any]]] = {}
+        source_hashes: dict[tuple[str, int], str] = {}
         for read in reads:
             read_id = int(read["id"])
-            source_documents[("read", read_id)] = (content_hash(document(dict(read))), read)
+            source_hashes[("read", read_id)] = content_hash(document(dict(read)))
         for candidate_id in candidate_ids:
-            source_documents[("candidate", candidate_id)] = (
-                content_hash(document(dict(by_candidate[candidate_id]))),
-                by_candidate[candidate_id],
+            source_hashes[("candidate", candidate_id)] = content_hash(
+                document(dict(by_candidate[candidate_id]))
             )
-        vector_entities = [
-            *(('read', read_id) for read_id in rated_read_ids),
-            *(("candidate", candidate_id) for candidate_id in candidate_ids),
+        vector_specs = [
+            *(
+                (
+                    "read",
+                    read_id,
+                    read_vectors[position],
+                    source_hashes[("read", read_id)],
+                )
+                for position, read_id in enumerate(rated_read_ids)
+            ),
+            *(
+                (
+                    "candidate",
+                    candidate_id,
+                    candidate_vectors[candidate_id],
+                    source_hashes[("candidate", candidate_id)],
+                )
+                for candidate_id in candidate_ids
+            ),
         ]
-        vector_rows = _vector_cache_rows(
+        vector_artifacts, vector_bytes_total = build_vector_artifacts(
             connection,
             backend=configured_backend,
             model=configured_model,
-            entities=vector_entities,
+            specs=vector_specs,
+            max_vectors=MAX_SCORING_VECTORS,
+            max_vector_bytes=MAX_SCORING_VECTOR_BYTES,
+            max_dimensions=MAX_SCORING_VECTOR_DIMENSIONS,
+            batch_size=400,
+            include_digests=True,
+            error_cls=_LimitError,
+            progress=vector_progress,
         )
-        vector_specs = [
-            *(('read', read_id, read_vectors[position]) for position, read_id in enumerate(rated_read_ids)),
-            *(("candidate", candidate_id, candidate_vectors[candidate_id]) for candidate_id in candidate_ids),
-        ]
-        if len(vector_specs) > MAX_SCORING_VECTORS:
-            raise _LimitError("vector_count_exceeded")
-        seen_vector_keys: set[tuple[str, int]] = set()
-        for entity_type, entity_id, vector in vector_specs:
-            key = (entity_type, int(entity_id))
-            if key in seen_vector_keys:
-                raise _LimitError("duplicate_vector_identity")
-            seen_vector_keys.add(key)
-            raw, dimensions = _vector_values(vector)
-            vector_bytes_total += len(raw)
-            vector_count += 1
-            if vector_bytes_total > MAX_SCORING_VECTOR_BYTES:
-                raise _LimitError("vector_bytes_exceeded")
-            source_hash, _source_item = source_documents[key]
-            stored_hash, stored_dimensions = vector_rows.get(key, ("", 0))
-            artifact_spec = _canonical_json(
-                {
-                    "backend": configured_backend,
-                    "model": configured_model,
-                    "dimensions": dimensions,
-                    "encoding": "float32-le",
-                }
-            )
-            vector_artifacts.append(
-                {
-                    "entity_type": entity_type,
-                    "entity_id": int(entity_id),
-                    "backend": configured_backend,
-                    "model": configured_model,
-                    "dimensions": dimensions,
-                    "encoding": "float32-le",
-                    "source_content_hash": source_hash,
-                    "stored_cache_content_hash": stored_hash,
-                    "source_hash_status": (
-                        "cache_match" if stored_hash and stored_hash == source_hash
-                        else "cache_mismatch" if stored_hash
-                        else "cache_row_missing"
-                    ),
-                    "stored_cache_dimensions": stored_dimensions,
-                    "artifact_hash": hashlib.sha256(artifact_spec + b"\0" + raw).hexdigest(),
-                    "vector_sha256": hashlib.sha256(raw).hexdigest(),
-                    "dimension_status": (
-                        "cache_match" if stored_dimensions == dimensions
-                        else "cache_mismatch" if stored_dimensions
-                        else "cache_row_missing"
-                    ),
-                    "vector_bytes": raw,
-                }
-            )
 
-        lineage = _runtime_source_lineage()
+        lineage = _decision_evidence._runtime_source_lineage()
         try:
             import sklearn
             sklearn_version = str(sklearn.__version__)
@@ -445,7 +380,7 @@ def build_scoring_batch_evidence(
             captured_at=captured_at,
             read_count=read_count,
             candidate_count=candidate_count,
-            vector_count=vector_count,
+            vector_count=vector_progress["vector_count"],
             embedding_backend=configured_backend,
             embedding_model=configured_model,
         )
@@ -456,30 +391,27 @@ def build_scoring_batch_evidence(
             captured_at=captured_at,
             read_count=read_count,
             candidate_count=candidate_count,
-            vector_count=vector_count,
+            vector_count=vector_progress["vector_count"],
             embedding_backend=configured_backend,
             embedding_model=configured_model,
         )
 
 
 def _bounded_list(values, limit: int, reason: str) -> list[Any]:
-    result = []
-    for value in values:
-        if len(result) >= limit:
-            raise _LimitError(reason)
-        result.append(value)
-    return result
+    return bounded_materialize(
+        values,
+        limit=limit,
+        reason=reason,
+        error_cls=_LimitError,
+    )
 
 
 def _insert_incomplete(connection, *, batch_id: str, evidence: Mapping[str, Any], reason: str) -> str:
     bounded_reason = str(reason)[:80]
     captured_at = str(evidence.get("captured_at") or _utc_now())
     marker_bytes = 192 + len(bounded_reason.encode("utf-8")) + len(captured_at.encode("utf-8"))
-    budget = connection.execute(
-        "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"
-    ).fetchone()
-    used_bytes = int(budget["used_bytes"] if budget else 0)
-    if used_bytes + marker_bytes > MAX_STORED_EVIDENCE_BYTES:
+    used_bytes = _decision_evidence._evidence_used_bytes(connection)
+    if used_bytes + marker_bytes > _decision_evidence.MAX_STORED_EVIDENCE_BYTES:
         LOGGER.warning("Scoring batch evidence marker skipped because the shared evidence budget is full")
         return "unavailable"
     embedding_backend, embedding_model = _batch_embedding_columns(evidence)
@@ -526,46 +458,16 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
     if not isinstance(artifacts, list) or not isinstance(candidates, list) or not isinstance(raw_json, bytes):
         return _insert_incomplete(connection, batch_id=batch_id, evidence=evidence, reason="invalid_batch_manifest")
 
-    packed = zlib.compress(raw_json, level=1)
-    new_vector_bytes = 0
-    counted_new_hashes: set[str] = set()
-    vector_records = []
+    packed, payload_sha256 = pack_zlib_payload(raw_json)
     try:
-        for descriptor in artifacts:
-            raw = descriptor.get("vector_bytes")
-            dimensions = int(descriptor.get("dimensions") or 0)
-            if (
-                not isinstance(raw, bytes)
-                or not raw
-                or dimensions <= 0
-                or dimensions > MAX_SCORING_VECTOR_DIMENSIONS
-                or len(raw) != dimensions * 4
-                or descriptor.get("encoding") != "float32-le"
-            ):
-                raise _LimitError("invalid_vector_artifact")
-            backend = _safe_identifier(descriptor.get("backend"))
-            model = _safe_identifier(descriptor.get("model"))
-            entity_type = str(descriptor.get("entity_type") or "")
-            entity_id = int(descriptor.get("entity_id") or 0)
-            if entity_type not in {"read", "candidate"} or entity_id <= 0:
-                raise _LimitError("invalid_vector_artifact")
-            spec = _canonical_json(
-                {"backend": backend, "model": model, "dimensions": dimensions, "encoding": "float32-le"}
-            )
-            artifact_hash = hashlib.sha256(spec + b"\0" + raw).hexdigest()
-            if (
-                descriptor.get("artifact_hash") != artifact_hash
-                or descriptor.get("vector_sha256") != hashlib.sha256(raw).hexdigest()
-            ):
-                raise _LimitError("invalid_vector_checksum")
-            exists = connection.execute(
-                "SELECT 1 FROM recommendation_evidence_vectors WHERE artifact_hash=?",
-                (artifact_hash,),
-            ).fetchone()
-            if exists is None and artifact_hash not in counted_new_hashes:
-                new_vector_bytes += len(raw)
-                counted_new_hashes.add(artifact_hash)
-            vector_records.append((entity_type, entity_id, backend, model, dimensions, raw, artifact_hash))
+        vector_records, _manifest, unique_vector_bytes = validate_vector_artifacts(
+            artifacts,
+            allowed_entity_types=("read", "candidate"),
+            max_dimensions=MAX_SCORING_VECTOR_DIMENSIONS,
+            verify_checksums=True,
+            non_mapping_reason=None,
+            error_cls=_LimitError,
+        )
 
         candidate_records = []
         for item in candidates:
@@ -608,42 +510,15 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
             or len(packed) > MAX_SCORING_JSON_BYTES
         ):
             raise _LimitError("storage_quota_exceeded")
-        unique_vector_bytes: dict[str, int] = {}
-        for _etype, _eid, _backend, _model, _dims, raw, artifact_hash in vector_records:
-            unique_vector_bytes.setdefault(artifact_hash, len(raw))
-        rotate_recommendation_evidence_if_needed(
+        enforce_archive_quota(
             connection,
-            incoming_bytes=(
-                header_bytes
-                + len(packed)
-                + sum(unique_vector_bytes.values())
-                + reference_bytes
-                + read_reference_bytes
-            ),
-            max_bytes=MAX_STORED_EVIDENCE_BYTES,
+            unique_vector_bytes=unique_vector_bytes,
+            non_vector_bytes=header_bytes + len(packed) + reference_bytes + read_reference_bytes,
+            max_bytes=_decision_evidence.MAX_STORED_EVIDENCE_BYTES,
+            rotate_fn=_decision_evidence.rotate_recommendation_evidence_if_needed,
+            used_bytes_fn=_decision_evidence._evidence_used_bytes,
+            error_cls=_LimitError,
         )
-        new_vector_bytes = 0
-        for artifact_hash, byte_len in unique_vector_bytes.items():
-            exists = connection.execute(
-                "SELECT 1 FROM recommendation_evidence_vectors WHERE artifact_hash=?",
-                (artifact_hash,),
-            ).fetchone()
-            if exists is None:
-                new_vector_bytes += byte_len
-        budget_row = connection.execute(
-            "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"
-        ).fetchone()
-        used_bytes = int(budget_row["used_bytes"] if budget_row else 0)
-        if (
-            used_bytes
-            + header_bytes
-            + len(packed)
-            + new_vector_bytes
-            + reference_bytes
-            + read_reference_bytes
-            > MAX_STORED_EVIDENCE_BYTES
-        ):
-            raise _LimitError("storage_quota_exceeded")
     except (
         RestoreEpochError,
         ProfileDeletedError,
@@ -657,7 +532,6 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
         LOGGER.warning("Scoring batch evidence validation failed")
         return _insert_incomplete(connection, batch_id=batch_id, evidence=evidence, reason="validation_failed")
 
-    payload_sha256 = hashlib.sha256(raw_json).hexdigest()
     embedding_backend, embedding_model = _batch_embedding_columns(evidence)
     connection.execute(
         "INSERT INTO scoring_batches("
@@ -681,23 +555,14 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
             embedding_model,
         ),
     )
-    for entity_type, entity_id, backend, model, dimensions, raw, artifact_hash in vector_records:
-        connection.execute(
-            "INSERT OR IGNORE INTO recommendation_evidence_vectors(" 
-            "artifact_hash,backend,model,dimensions,encoding,vector) VALUES(?,?,?,?,?,?)",
-            (artifact_hash, backend, model, dimensions, "float32-le", raw),
-        )
-        stored = connection.execute(
-            "SELECT vector FROM recommendation_evidence_vectors WHERE artifact_hash=?",
-            (artifact_hash,),
-        ).fetchone()
-        if stored is None or bytes(stored["vector"]) != raw:
-            raise ValueError("Scoring vector artifact hash collision")
-        connection.execute(
-            "INSERT INTO scoring_batch_vectors(batch_id,entity_type,entity_id,artifact_hash) "
-            "VALUES(?,?,?,?)",
-            (batch_id, entity_type, entity_id, artifact_hash),
-        )
+    persist_vector_artifacts(
+        connection,
+        owner_id=batch_id,
+        vector_records=vector_records,
+        link_table="scoring_batch_vectors",
+        owner_column="batch_id",
+        collision_label="Scoring",
+    )
     for candidate_id, score, identity_hash, input_hash in candidate_records:
         connection.execute(
             "INSERT INTO scoring_batch_candidates(batch_id,candidate_id,score,identity_hash,input_content_hash) "
@@ -736,24 +601,11 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
     }
     if row["capture_status"] != "complete":
         return result
-    if row["payload_encoding"] != "zlib-json" or row["payload"] is None:
-        raise ValueError("Unsupported scoring batch encoding")
-    try:
-        raw_json = zlib.decompress(bytes(row["payload"]))
-        if len(raw_json) != int(row["payload_bytes"]):
-            raise ValueError("Scoring batch size does not match")
-        if hashlib.sha256(raw_json).hexdigest() != str(row["payload_sha256"]):
-            raise ValueError("Scoring batch checksum does not match")
-        payload = json.loads(raw_json)
-    except (zlib.error, UnicodeError, json.JSONDecodeError) as exc:
-        raise ValueError("Scoring batch payload is unreadable") from exc
-    schema_version = int(row["schema_version"])
-    if (
-        not isinstance(payload, dict)
-        or schema_version not in SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS
-        or int(payload.get("schema_version", 0)) != schema_version
-    ):
-        raise ValueError("Unsupported scoring batch schema")
+    schema_version, payload = unpack_verified_zlib_json(
+        row,
+        supported_schemas=SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS,
+        artifact_label="scoring batch",
+    )
     if schema_version >= 2:
         if "goodreads_shelf_items" in payload:
             raise ValueError("Scoring batch must not persist raw Goodreads shelf items")
@@ -774,44 +626,15 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
         resolved_backend, resolved_model = resolve_stored_batch_embedding_lineage(row)
         result["embedding_backend"] = result["embedding_backend"] or resolved_backend
         result["embedding_model"] = result["embedding_model"] or resolved_model
-    vectors = []
-    for descriptor in payload.get("vectors", []):
-        if not isinstance(descriptor, dict):
-            raise ValueError("Scoring batch vector manifest is invalid")
-        linked = connection.execute(
-            "SELECT v.backend,v.model,v.dimensions,v.encoding,v.vector "
-            "FROM scoring_batch_vectors r JOIN recommendation_evidence_vectors v "
-            "ON v.artifact_hash=r.artifact_hash WHERE r.batch_id=? AND r.entity_type=? "
-            "AND r.entity_id=? AND r.artifact_hash=?",
-            (
-                batch_id,
-                str(descriptor.get("entity_type") or ""),
-                int(descriptor.get("entity_id") or 0),
-                str(descriptor.get("artifact_hash") or ""),
-            ),
-        ).fetchone()
-        if linked is None:
-            raise ValueError("Scoring batch vector artifact is missing")
-        raw = bytes(linked["vector"])
-        dimensions = int(linked["dimensions"])
-        spec = _canonical_json(
-            {
-                "backend": str(linked["backend"]),
-                "model": str(linked["model"]),
-                "dimensions": dimensions,
-                "encoding": str(linked["encoding"]),
-            }
-        )
-        if (
-            linked["encoding"] != "float32-le"
-            or len(raw) != dimensions * 4
-            or hashlib.sha256(spec + b"\0" + raw).hexdigest() != descriptor.get("artifact_hash")
-            or hashlib.sha256(raw).hexdigest() != descriptor.get("vector_sha256")
-        ):
-            raise ValueError("Scoring batch vector checksum does not match")
-        vectors.append({**descriptor, "vector_bytes": raw})
-    if len(vectors) != int(row["vector_count"]):
-        raise ValueError("Scoring batch vector count does not match")
+    vectors = load_verified_vectors(
+        connection,
+        owner_id=batch_id,
+        descriptors=payload.get("vectors", []),
+        expected_count=int(row["vector_count"]),
+        link_table="scoring_batch_vectors",
+        owner_column="batch_id",
+        artifact_label="scoring batch",
+    )
     candidates = [
         dict(item)
         for item in connection.execute(
@@ -904,28 +727,12 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
 
     from .ranking import rank_candidates
 
-    if not isinstance(record_or_decision, Mapping):
-        raise ValueError("Scoring batch record must be a mapping")
-    if "decision" in record_or_decision and isinstance(record_or_decision.get("decision"), Mapping):
-        if record_or_decision.get("capture_status") != "complete":
-            raise ValueError("Incomplete scoring batch cannot be replayed")
-        decision = record_or_decision["decision"]
-    else:
-        if record_or_decision.get("capture_status") not in (None, "complete"):
-            raise ValueError("Incomplete scoring batch cannot be replayed")
-        decision = record_or_decision
-
-    schema_version = int(decision.get("schema_version") or 0)
-    if schema_version not in SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS:
-        raise ValueError("Unsupported scoring batch schema")
-
-    vector_sources = decision.get("_vector_artifacts") or decision.get("vectors") or []
-    vector_map: dict[tuple[str, int], np.ndarray] = {}
-    for item in vector_sources:
-        if not isinstance(item, Mapping) or "vector_bytes" not in item:
-            continue
-        key = (str(item["entity_type"]), int(item["entity_id"]))
-        vector_map[key] = np.frombuffer(bytes(item["vector_bytes"]), dtype="<f4").copy()
+    decision, schema_version, vector_map = unwrap_replay_decision(
+        record_or_decision,
+        supported_schemas=SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS,
+        artifact_label="scoring batch",
+        key_by_entity_type=True,
+    )
 
     rated_reads = [dict(item) for item in decision.get("rated_read_inputs") or []]
     candidate_inputs = [dict(item) for item in decision.get("candidate_inputs") or []]

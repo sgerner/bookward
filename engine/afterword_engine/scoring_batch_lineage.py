@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import zlib
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
@@ -12,7 +11,10 @@ from typing import Any
 from .config import settings
 from .database import SCORING_BATCH_LINEAGE_MIGRATION_VERSION
 from .embeddings import resolve_embedding_target
-from .identity import book_identity
+from .evidence_archive import (
+    identity_hash as _lineage_identity_hash,
+    safe_identifier as safe_lineage_identifier,
+)
 
 __all__ = [
     "SCORING_BATCH_LINEAGE_MIGRATION_VERSION",
@@ -25,27 +27,6 @@ __all__ = [
     "resolve_stored_batch_embedding_lineage",
     "safe_lineage_identifier",
 ]
-
-_SAFE_LINEAGE_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]*")
-
-
-def safe_lineage_identifier(value: Any, *, fallback: str = "unknown") -> str:
-    if not isinstance(value, str):
-        return fallback
-    candidate = value.strip()
-    if (
-        not candidate
-        or len(candidate) > 128
-        or not _SAFE_LINEAGE_IDENTIFIER_RE.fullmatch(candidate)
-        or "://" in candidate
-    ):
-        return fallback
-    return candidate
-
-
-def _lineage_identity_hash(title: Any, author: Any) -> str:
-    identity = book_identity(str(title or ""), str(author or ""))
-    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
 def active_scoring_embedding_lineage(connection) -> tuple[str, str]:
@@ -71,11 +52,15 @@ def batch_embedding_lineage_columns(evidence: Mapping[str, Any]) -> tuple[str, s
     """Extract ``(embedding_backend, embedding_model)`` columns for ``scoring_batches``."""
 
     policy = evidence.get("policy")
-    raw_backend = evidence.get("embedding_backend") or (
-        policy.get("embedding_backend") if isinstance(policy, Mapping) else ""
+    raw_backend = (
+        evidence.get("embedding_backend")
+        or getattr(evidence, "_embedding_backend", "")
+        or (policy.get("embedding_backend") if isinstance(policy, Mapping) else "")
     )
-    raw_model = evidence.get("embedding_model") or (
-        policy.get("embedding_model") if isinstance(policy, Mapping) else ""
+    raw_model = (
+        evidence.get("embedding_model")
+        or getattr(evidence, "_embedding_model", "")
+        or (policy.get("embedding_model") if isinstance(policy, Mapping) else "")
     )
     return (
         safe_lineage_identifier(raw_backend, fallback="") if raw_backend else "",
