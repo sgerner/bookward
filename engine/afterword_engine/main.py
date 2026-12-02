@@ -176,6 +176,7 @@ from .quality import (
     quality_summary,
     reconcile_hidden_candidates,
     _projected_verified_identity_row,
+    active_decision_identity_lookup,
 )
 from . import llm_reranker
 from .llm_reranker import (
@@ -2932,12 +2933,15 @@ def _prepare_tracked_recommendations(
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
+    decision_lookup: AsymmetricIdentityLookup | None = None,
     include_imported: bool = False,
     private: dict | None = None,
     projected_reads=None,
     pool_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     ranking_at = datetime.now(UTC)
+    if decision_lookup is None and status not in {"decisions", "rejected", "maybe_later", "saved", "imported"}:
+        decision_lookup = active_decision_identity_lookup(connection)
     is_filtered = bool((search and search.strip()) or (genre and genre.strip()))
     base_pool = personalized_pool = None
     ranked = None
@@ -2986,6 +2990,7 @@ def _prepare_tracked_recommendations(
                 limit=None,
                 offset=0,
                 identity_context=identity_context,
+                decision_lookup=decision_lookup,
                 include_imported=include_imported,
                 format_urls=False,
             )
@@ -3076,6 +3081,7 @@ def _prepare_tracked_recommendations(
                     statuses=("recommended",),
                     limit=None,
                     identity_context=identity_context,
+                    decision_lookup=decision_lookup,
                 )
                 pool_summary["recommended_total"] = len(fallback_recommended)
                 pool_summary["recommendation_genres"] = _distinct_genres(fallback_recommended)
@@ -3088,6 +3094,7 @@ def _prepare_tracked_recommendations(
                 genre=genre,
                 recommended_limit=recommended_limit,
                 identity_context=identity_context,
+                decision_lookup=decision_lookup,
                 include_imported=include_imported,
             )
             learning_metadata = {
@@ -3114,6 +3121,7 @@ def _prepare_tracked_recommendations(
             genre=genre,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
+            decision_lookup=decision_lookup,
             include_imported=include_imported,
         )
 
@@ -3127,6 +3135,7 @@ def _prepare_tracked_recommendations(
         "pool_summary": pool_summary,
         "recommended_limit": recommended_limit,
         "identity_context": identity_context,
+        "decision_lookup": decision_lookup,
         "include_imported": include_imported,
         "ranking_at": ranking_at,
         "can_personalize": can_personalize,
@@ -3283,6 +3292,7 @@ def _complete_tracked_recommendations(
                     statuses=("recommended",),
                     limit=None,
                     identity_context=prepared["identity_context"],
+                    decision_lookup=prepared.get("decision_lookup"),
                 )
                 pool_summary["recommended_total"] = len(fallback_recommended)
                 pool_summary["recommendation_genres"] = _distinct_genres(fallback_recommended)
@@ -3295,6 +3305,7 @@ def _complete_tracked_recommendations(
                 genre=genre,
                 recommended_limit=recommended_limit,
                 identity_context=prepared["identity_context"],
+                decision_lookup=prepared.get("decision_lookup"),
                 include_imported=prepared["include_imported"],
             )
             learning_metadata = {
@@ -3513,12 +3524,23 @@ def _decision_archive_query(
     return query, params
 
 
-def _overview_decision_archive(connection, *, limit: int, identity_context):
+def _overview_decision_archive(
+    connection,
+    *,
+    limit: int,
+    identity_context,
+    accepted_decision_keys: (
+        dict[int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None
+    ) = None,
+):
     """Read the archive summary and page from one SQLite snapshot."""
     connection.execute("SAVEPOINT overview_decision_archive")
     try:
         return _overview_decision_archive_in_snapshot(
-            connection, limit=limit, identity_context=identity_context
+            connection,
+            limit=limit,
+            identity_context=identity_context,
+            accepted_decision_keys=accepted_decision_keys,
         )
     except Exception:
         connection.execute("ROLLBACK TO overview_decision_archive")
@@ -3528,7 +3550,13 @@ def _overview_decision_archive(connection, *, limit: int, identity_context):
 
 
 def _overview_decision_archive_in_snapshot(
-    connection, *, limit: int, identity_context
+    connection,
+    *,
+    limit: int,
+    identity_context,
+    accepted_decision_keys: (
+        dict[int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None
+    ) = None,
 ):
     """Summarize the full archive while materializing full rows only for its page."""
     read_identity_index, shortlisted_keys = identity_context
@@ -3551,6 +3579,11 @@ def _overview_decision_archive_in_snapshot(
         for item in batch:
             projected_item = _projected_verified_identity_row(item)
             exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected_item)
+            if (
+                accepted_decision_keys is not None
+                and str(item["quality_status"] or "").strip().casefold() == "accepted"
+            ):
+                accepted_decision_keys[int(item["id"])] = (exact_keys, prefix_keys)
             if read_identity_index.matches(
                 projected_item, candidate_keys=(exact_keys, prefix_keys)
             ) or _shortlist_matches_keys(shortlisted_keys, exact_keys, prefix_keys):
@@ -3673,12 +3706,25 @@ def overview_payload(
         }
         read_index, projected_reads = _load_recommendation_read_context(connection)
         identity_context = _recommendation_identity_context(connection, read_index=read_index)
+        accepted_decision_keys: dict[
+            int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+        ] = {}
+        decisions, decisions_has_more, decision_genres = _overview_decision_archive(
+            connection,
+            limit=decision_limit,
+            identity_context=identity_context,
+            accepted_decision_keys=accepted_decision_keys,
+        )
+        decision_lookup = active_decision_identity_lookup(
+            connection, precomputed_keys=accepted_decision_keys
+        )
         private = private_settings(connection)
         prepared = _prepare_tracked_recommendations(
             connection=connection,
             limit=recommendation_limit or 100,
             recommended_limit=recommendation_limit,
             identity_context=identity_context,
+            decision_lookup=decision_lookup,
             include_imported=True,
             private=private,
             projected_reads=projected_reads,
@@ -3690,9 +3736,6 @@ def overview_payload(
             recommendations, run_id = _complete_tracked_recommendations(
                 prepared, connection=connection
             )
-        decisions, decisions_has_more, decision_genres = _overview_decision_archive(
-            connection, limit=decision_limit, identity_context=identity_context
-        )
         sources_list = [
             _serialize_source(item)
             for item in connection.execute(
@@ -4271,16 +4314,19 @@ def _recommendation_identity_context(connection=None, *, read_index=None):
         else rows(sql, values)
     )
     projection = _candidate_quality_identity_projection(connection)
-    shortlist_rows = [
-        projected
-        for item in fetch(
-            f"SELECT c.*,{projection} "
-            "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-            "WHERE c.status IN ('saved','imported')"
-        )
-        if not read_index.matches(projected := _projected_verified_identity_row(item))
-    ]
-    shortlisted_lookup = AsymmetricIdentityLookup.from_rows(shortlist_rows)
+    shortlist_key_pairs: list[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] = []
+    for item in fetch(
+        f"SELECT c.*,{projection} "
+        "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+        "WHERE c.status IN ('saved','imported')"
+    ):
+        projected = _projected_verified_identity_row(item)
+        s_keys = book_row_exact_and_prefix_match_keys(projected)
+        if not read_index.matches(projected, candidate_keys=s_keys):
+            shortlist_key_pairs.append(s_keys)
+    shortlisted_lookup = AsymmetricIdentityLookup.from_precomputed_keys(
+        shortlist_key_pairs
+    )
     return read_index, shortlisted_lookup
 
 
@@ -4293,6 +4339,7 @@ def _recommendation_rows(
     search: str | None = None,
     genre: str | None = None,
     identity_context=None,
+    decision_lookup: AsymmetricIdentityLookup | None = None,
     include_imported: bool = False,
 ):
     if statuses is not None:
@@ -4368,6 +4415,9 @@ def _recommendation_rows(
     if identity_context is None:
         identity_context = _recommendation_identity_context(connection)
     read_identity_index, shortlisted_keys = identity_context
+    is_shortlist_only = bool(statuses) and set(statuses).issubset({"saved", "imported"})
+    if not is_decision_archive and not is_shortlist_only and decision_lookup is None:
+        decision_lookup = active_decision_identity_lookup(connection)
     has_filters = bool((search and search.strip()) or (genre and genre.strip()))
     visible = []
     seen_recommendation_exact_keys: set[tuple[str, ...]] = set()
@@ -4395,6 +4445,12 @@ def _recommendation_rows(
         ):
             continue
         if _shortlist_matches_keys(shortlisted_keys, exact_keys, prefix_keys):
+            continue
+        if (
+            not is_decision_archive
+            and decision_lookup is not None
+            and decision_lookup.matches_keys(exact_keys, prefix_keys)
+        ):
             continue
         if item["status"] == "recommended" and (
             (exact_keys & seen_recommendation_any_keys)
@@ -4444,6 +4500,7 @@ def recommendation_list(
     genre: str | None = None,
     recommended_limit: int | None = None,
     identity_context=None,
+    decision_lookup: AsymmetricIdentityLookup | None = None,
     include_imported: bool = False,
     format_urls: bool = True,
 ):
@@ -4451,6 +4508,8 @@ def recommendation_list(
     if identity_context is None:
         identity_context = _recommendation_identity_context(connection)
     if recommended_limit is not None and status is None and offset == 0:
+        if decision_lookup is None:
+            decision_lookup = active_decision_identity_lookup(connection)
         result = _recommendation_rows(
             connection,
             statuses=("recommended",),
@@ -4458,6 +4517,7 @@ def recommendation_list(
             search=search,
             genre=genre,
             identity_context=identity_context,
+            decision_lookup=decision_lookup,
         )
         result.extend(
             _recommendation_rows(
@@ -4467,6 +4527,7 @@ def recommendation_list(
                 search=search,
                 genre=genre,
                 identity_context=identity_context,
+                decision_lookup=decision_lookup,
                 include_imported=effective_include_imported,
             )
         )
@@ -4486,6 +4547,7 @@ def recommendation_list(
             search=search,
             genre=genre,
             identity_context=identity_context,
+            decision_lookup=decision_lookup,
             include_imported=effective_include_imported,
         )
     provenance_series_map = _load_candidate_provenance_series_tags(
@@ -6500,6 +6562,7 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
             read_identity_index, shortlisted_keys = _recommendation_identity_context(
                 connection
             )
+            decision_lookup = active_decision_identity_lookup(connection)
             seen_exact_keys: set[tuple[str, ...]] = set()
             seen_any_keys: set[tuple[str, ...]] = set()
             for candidate_id in ids:
@@ -6514,6 +6577,7 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
                     continue
                 if (
                     _shortlist_matches_keys(shortlisted_keys, exact_keys, prefix_keys)
+                    or decision_lookup.matches_keys(exact_keys, prefix_keys)
                     or (exact_keys & seen_any_keys)
                     or (prefix_keys & seen_exact_keys)
                 ):

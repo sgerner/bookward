@@ -13,7 +13,9 @@ failure and leaves the row in quarantine for a later retry.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from difflib import SequenceMatcher
+import hashlib
 import json
 import logging
 import re
@@ -81,6 +83,7 @@ import sqlite3
 from .isbn import canonical_isbn, isbn_parts, isbn_parts_from_source
 from .jobs import current_job_stop_requested, update_job_progress
 from .subjects import extract_series_subjects
+from .tenancy import profile_database_path
 
 
 LOGGER = logging.getLogger(__name__)
@@ -3701,7 +3704,20 @@ def is_eligible_decision_row(item: Mapping[str, Any]) -> bool:
     return True
 
 
-def active_decision_identity_lookup(connection=None) -> AsymmetricIdentityLookup:
+_DECISION_IDENTITY_CACHE_MAX_ENTRIES = 8
+_DECISION_IDENTITY_CACHE: OrderedDict[
+    tuple[str, bytes], AsymmetricIdentityLookup
+] = OrderedDict()
+_DECISION_IDENTITY_CACHE_LOCK = threading.Lock()
+
+
+def active_decision_identity_lookup(
+    connection=None,
+    *,
+    precomputed_keys: (
+        Mapping[int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None
+    ) = None,
+) -> AsymmetricIdentityLookup:
     """Build a two-tier asymmetric work lookup of active passed and deferred reader decisions."""
 
     fetch = (
@@ -3743,7 +3759,7 @@ def active_decision_identity_lookup(connection=None) -> AsymmetricIdentityLookup
         "))"
     )
     if not decision_rows:
-        return AsymmetricIdentityLookup.from_rows(())
+        return AsymmetricIdentityLookup.from_precomputed_keys(())
 
     restored_rows = fetch(
         "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.status,"
@@ -3756,26 +3772,62 @@ def active_decision_identity_lookup(connection=None) -> AsymmetricIdentityLookup
         "ORDER BY f.id DESC LIMIT 1"
         ")='restore'"
     )
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            (decision_rows, restored_rows),
+            separators=(",", ":"),
+            sort_keys=True,
+            default=str,
+        ).encode()
+    ).digest()
+    cache_key = (str(profile_database_path().resolve()), fingerprint)
+    with _DECISION_IDENTITY_CACHE_LOCK:
+        cached = _DECISION_IDENTITY_CACHE.get(cache_key)
+        if cached is not None:
+            _DECISION_IDENTITY_CACHE.move_to_end(cache_key)
+            return cached
+
     projected_restores = [
-        (int(rrow.get("latest_feedback_id") or 0), _projected_verified_identity_row(rrow))
+        (
+            restore_fid,
+            book_row_exact_and_prefix_match_keys(_projected_verified_identity_row(rrow)),
+        )
         for rrow in restored_rows
-        if int(rrow.get("latest_feedback_id") or 0) > 0
+        if (restore_fid := int(rrow.get("latest_feedback_id") or 0)) > 0
     ]
 
-    eligible_decisions: list[dict[str, Any]] = []
+    eligible_key_pairs: list[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] = []
     for drow in decision_rows:
         if not is_eligible_decision_row(drow):
             continue
-        projected = _projected_verified_identity_row(drow)
+        cid = int(drow["id"])
+        quality_status = str(drow.get("quality_status") or "").strip().casefold()
+        if (
+            precomputed_keys is not None
+            and quality_status == "accepted"
+            and cid in precomputed_keys
+        ):
+            d_exact, d_prefix = precomputed_keys[cid]
+        else:
+            d_exact, d_prefix = book_row_exact_and_prefix_match_keys(
+                _projected_verified_identity_row(drow)
+            )
         decision_feedback_id = int(drow.get("latest_feedback_id") or 0)
         if projected_restores and any(
             restore_fid > decision_feedback_id
-            and book_rows_match_asymmetrically(projected, restore_item)
-            for restore_fid, restore_item in projected_restores
+            and bool((d_exact & (r_exact | r_prefix)) or (d_prefix & r_exact))
+            for restore_fid, (r_exact, r_prefix) in projected_restores
         ):
             continue
-        eligible_decisions.append(projected)
-    return AsymmetricIdentityLookup.from_rows(eligible_decisions)
+        eligible_key_pairs.append((d_exact, d_prefix))
+
+    lookup = AsymmetricIdentityLookup.from_precomputed_keys(eligible_key_pairs)
+    with _DECISION_IDENTITY_CACHE_LOCK:
+        _DECISION_IDENTITY_CACHE[cache_key] = lookup
+        _DECISION_IDENTITY_CACHE.move_to_end(cache_key)
+        while len(_DECISION_IDENTITY_CACHE) > _DECISION_IDENTITY_CACHE_MAX_ENTRIES:
+            _DECISION_IDENTITY_CACHE.popitem(last=False)
+    return lookup
 
 
 def _dedupe_and_hide(con) -> int:
@@ -3944,31 +3996,41 @@ def _dedupe_and_hide(con) -> int:
                 quality_flag_updates.append((next_flags, cid))
 
     shortlist_projection = _quality_identity_projection(con, include_flags=False)
-    shortlisted_rows = [
-        projected
-        for srow in con.execute(
-            f"""SELECT c.title,c.author,c.isbn13,c.isbn10,c.source_url,
-            {shortlist_projection}
-            FROM candidates c
-            LEFT JOIN candidate_quality q ON q.candidate_id=c.id
-            WHERE c.status IN ('saved','imported')"""
-        ).fetchall()
-        if not read_index.matches(projected := _projected_verified_identity_row(srow))
-    ]
-    shortlisted_lookup = AsymmetricIdentityLookup.from_rows(shortlisted_rows)
+    shortlisted_key_pairs: list[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] = []
+    for srow in con.execute(
+        f"""SELECT c.title,c.author,c.isbn13,c.isbn10,c.source_url,
+        {shortlist_projection}
+        FROM candidates c
+        LEFT JOIN candidate_quality q ON q.candidate_id=c.id
+        WHERE c.status IN ('saved','imported')"""
+    ).fetchall():
+        projected_srow = _projected_verified_identity_row(srow)
+        s_keys = book_row_exact_and_prefix_match_keys(projected_srow)
+        if not read_index.matches(projected_srow, candidate_keys=s_keys):
+            shortlisted_key_pairs.append(s_keys)
+    shortlisted_lookup = AsymmetricIdentityLookup.from_precomputed_keys(
+        shortlisted_key_pairs
+    )
 
-    currently_reading_rows: list[dict[str, Any]] = []
-    try:
-        for shelf_row in con.execute(
-            "SELECT title, author, additional_authors, isbn, openlibrary_work_id "
-            "FROM goodreads_shelf_items WHERE shelf='currently-reading'"
-        ).fetchall():
-            currently_reading_rows.append(dict(shelf_row))
-    except sqlite3.OperationalError as exc:
-        if "no such table: goodreads_shelf_items" not in str(exc).casefold():
-            raise
-    currently_reading_lookup = AsymmetricIdentityLookup.from_rows(currently_reading_rows)
-    dismissed_work_lookup = active_decision_identity_lookup(con)
+    any_hidden = any(str(item["status"]) == "hidden" for item in pool)
+    if any_hidden:
+        currently_reading_rows: list[dict[str, Any]] = []
+        try:
+            for shelf_row in con.execute(
+                "SELECT title, author, additional_authors, isbn, openlibrary_work_id "
+                "FROM goodreads_shelf_items WHERE shelf='currently-reading'"
+            ).fetchall():
+                currently_reading_rows.append(dict(shelf_row))
+        except sqlite3.OperationalError as exc:
+            if "no such table: goodreads_shelf_items" not in str(exc).casefold():
+                raise
+        currently_reading_lookup = AsymmetricIdentityLookup.from_rows(
+            currently_reading_rows
+        )
+        dismissed_work_lookup = active_decision_identity_lookup(con)
+    else:
+        currently_reading_lookup = AsymmetricIdentityLookup.from_precomputed_keys(())
+        dismissed_work_lookup = AsymmetricIdentityLookup.from_precomputed_keys(())
 
     eligible: list[tuple[Any, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]]] = []
     for item in pool:
@@ -3990,10 +4052,10 @@ def _dedupe_and_hide(con) -> int:
         if shortlisted_lookup.matches_keys(exact_keys, prefix_keys):
             hide_candidate(item, "shortlisted_overlap")
             continue
-        if dismissed_work_lookup.matches_keys(exact_keys, prefix_keys):
-            hide_candidate(item, None)
-            continue
-        if is_hidden and currently_reading_lookup.matches_keys(exact_keys, prefix_keys):
+        if is_hidden and (
+            dismissed_work_lookup.matches_keys(exact_keys, prefix_keys)
+            or currently_reading_lookup.matches_keys(exact_keys, prefix_keys)
+        ):
             hide_candidate(item, None)
             continue
         eligible.append((item, cand_keys))

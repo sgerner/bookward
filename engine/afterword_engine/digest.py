@@ -36,7 +36,7 @@ from .ingestion import (
     read_identity_rows_with_current_verified_work_ids,
     resolve_eligible_candidate_sources,
 )
-from .quality import _projected_verified_identity_row
+from .quality import _projected_verified_identity_row, active_decision_identity_lookup
 from .security import BLOCKED_HOSTS, safe_error_message, validate_public_url
 
 
@@ -395,21 +395,23 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
     read_index = ReadIdentityIndex.from_reads(
         read_identity_rows_with_current_verified_work_ids(read_rows, read_metadata)
     )
-    shortlist_rows = [
-        projected
-        for srow in rows(
-            "SELECT c.*,q.openlibrary_work_id quality_openlibrary_work_id,"
-            "q.work_id quality_work_id,q.provider quality_provider,"
-            "q.provider_id AS quality_provider_id,"
-            "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
-            "COALESCE(q.isbn_verified,0) quality_isbn_verified,"
-            "q.quality_status quality_status,q.audit_version quality_audit_version "
-            "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-            "WHERE c.status IN ('saved','imported')"
-        )
-        if not read_index.matches(projected := _projected_verified_identity_row(srow))
-    ]
-    shortlist_lookup = AsymmetricIdentityLookup.from_rows(shortlist_rows)
+    shortlist_key_pairs: list[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] = []
+    for srow in rows(
+        "SELECT c.*,q.openlibrary_work_id quality_openlibrary_work_id,"
+        "q.work_id quality_work_id,q.provider quality_provider,"
+        "q.provider_id AS quality_provider_id,"
+        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
+        "COALESCE(q.isbn_verified,0) quality_isbn_verified,"
+        "q.quality_status quality_status,q.audit_version quality_audit_version "
+        "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+        "WHERE c.status IN ('saved','imported')"
+    ):
+        projected_srow = _projected_verified_identity_row(srow)
+        s_keys = book_row_exact_and_prefix_match_keys(projected_srow)
+        if not read_index.matches(projected_srow, candidate_keys=s_keys):
+            shortlist_key_pairs.append(s_keys)
+    shortlist_lookup = AsymmetricIdentityLookup.from_precomputed_keys(shortlist_key_pairs)
+    decision_lookup = active_decision_identity_lookup()
     selected = []
     seen_exact_keys: set[tuple[str, ...]] = set()
     seen_any_keys: set[tuple[str, ...]] = set()
@@ -419,6 +421,7 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
         if (
             read_index.matches(projected_item, candidate_keys=(exact_keys, prefix_keys))
             or shortlist_lookup.matches_keys(exact_keys, prefix_keys)
+            or decision_lookup.matches_keys(exact_keys, prefix_keys)
             or (exact_keys & seen_any_keys)
             or (prefix_keys & seen_exact_keys)
         ):

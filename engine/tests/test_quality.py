@@ -4867,11 +4867,12 @@ def test_dedupe_and_serving_coordinate_two_tier_asymmetric_identity_and_eligible
     feedback(dt_vol2, FeedbackIn(action="reject"))
     assert row("SELECT status FROM candidates WHERE id=?", (dt_vol3,))["status"] == "recommended"
 
-    # Rejecting valid English Dune hides a newly added alternate edition, and explicit restore lifts suppression.
+    # Rejecting valid English Dune suppresses an alternate edition in Discover (and keeps hidden editions hidden),
+    # while explicit restore lifts suppression.
     with transaction() as con:
         dune_deluxe = con.execute(
             "INSERT INTO candidates(title,author,description,source_id,status,score,normalized_key) "
-            "VALUES('Dune: Deluxe Edition','Frank Herbert','Deluxe synopsis.',?,'new',80.0,'dune-deluxe') RETURNING id",
+            "VALUES('Dune: Deluxe Edition','Frank Herbert','Deluxe synopsis.',?,'recommended',80.0,'dune-deluxe') RETURNING id",
             (src_id,),
         ).fetchone()[0]
         con.execute(
@@ -4884,7 +4885,9 @@ def test_dedupe_and_serving_coordinate_two_tier_asymmetric_identity_and_eligible
             (QUALITY_VERSION, dune_deluxe),
         )
     feedback(english_dune, FeedbackIn(action="reject"))
-    assert row("SELECT status FROM candidates WHERE id=?", (dune_deluxe,))["status"] == "hidden"
+    assert int(dune_deluxe) not in {
+        item["id"] for item in recommendation_list(status="recommended", limit=None)
+    }
 
     feedback(int(dune_deluxe), FeedbackIn(action="restore"))
     with transaction() as con:
