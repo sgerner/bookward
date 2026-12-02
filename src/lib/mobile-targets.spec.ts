@@ -18,6 +18,43 @@ type AstNode = {
   [key: string]: unknown;
 };
 
+const readerSubcomponents = [
+  "./components/reader/SourcesView.svelte",
+  "./components/reader/SettingsView.svelte",
+  "./components/reader/ReadingHistoryPanel.svelte",
+  "./components/reader/MarkReadModal.svelte",
+  "./components/reader/LibrarrModal.svelte",
+];
+
+function extractTemplateMarkup(svelteSource: string): string {
+  const ast = parse(svelteSource, { modern: true });
+  const blocks = [ast.module, ast.instance, ast.css]
+    .filter((block): block is NonNullable<typeof block> => Boolean(block))
+    .sort((a, b) => b.start - a.start);
+  let markup = svelteSource;
+  for (const block of blocks) {
+    markup = `${markup.slice(0, block.start)}${markup.slice(block.end)}`;
+  }
+  return markup.trim();
+}
+
+function readReaderSurface() {
+  const pageSource = readFileSync(
+    fileURLToPath(new URL("../routes/+page.svelte", import.meta.url)),
+    "utf8",
+  );
+  const subMarkup = readerSubcomponents
+    .map((rel) =>
+      extractTemplateMarkup(
+        readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8"),
+      ),
+    )
+    .join("\n");
+  const source = `${pageSource}\n${subMarkup}`;
+  const ast = parse(source, { modern: true });
+  return { source, fragment: ast.fragment as unknown as AstNode };
+}
+
 function readTemplate(relativePath: string) {
   const source = readFileSync(
     fileURLToPath(new URL(relativePath, import.meta.url)),
@@ -76,6 +113,7 @@ function getRawAttrSlice(source: string, element: AstNode, attrName: string): st
 describe("mobile target sizes and modal bounds", () => {
   const pages = [
     "../routes/+page.svelte",
+    ...readerSubcomponents,
     "../routes/account/+page.svelte",
     "../routes/admin/+page.svelte",
     "./components/ThemePicker.svelte",
@@ -102,7 +140,7 @@ describe("mobile target sizes and modal bounds", () => {
   });
 
   it("wraps search input-ghost controls inside full-height labels", () => {
-    const { source, fragment } = readTemplate("../routes/+page.svelte");
+    const { source, fragment } = readReaderSurface();
     const ghostInputs = collectElements(fragment, "input").filter(({ element }) =>
       getRawAttrSlice(source, element, "class").includes("input-ghost"),
     );
@@ -123,7 +161,7 @@ describe("mobile target sizes and modal bounds", () => {
   });
 
   it("enforces >=32px touch targets on genre chips, source links, source lifecycle actions, and filter summaries", () => {
-    const { source, fragment } = readTemplate("../routes/+page.svelte");
+    const { source, fragment } = readReaderSurface();
 
     expect(source).toContain("<ChipToggle");
     const chipHtml = render(ChipToggle, {
@@ -161,7 +199,7 @@ describe("mobile target sizes and modal bounds", () => {
   });
 
   it("sizes visible checkboxes to 24x24px inside touch-friendly labels and external Settings links to >=24px", () => {
-    const { source, fragment } = readTemplate("../routes/+page.svelte");
+    const { source, fragment } = readReaderSurface();
 
     const checkboxes = collectElements(fragment, "input").filter(
       ({ element }) => getStaticAttr(element, "type") === "checkbox",
@@ -222,7 +260,7 @@ describe("mobile target sizes and modal bounds", () => {
   });
 
   it("bounds Librarr Search dialog with flex layout and sizes modal close and acquisition buttons", () => {
-    const { source, fragment } = readTemplate("../routes/+page.svelte");
+    const { source, fragment } = readReaderSurface();
     const collectComponents = (node: unknown, name: string): AstNode[] => {
       if (!node || typeof node !== "object") return [];
       const record = node as AstNode;
