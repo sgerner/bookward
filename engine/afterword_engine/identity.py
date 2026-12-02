@@ -6,6 +6,7 @@ import re
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from urllib.parse import urlparse
 
 from .isbn import isbn_parts
@@ -408,7 +409,19 @@ class SeriesTitleInfo:
 def extract_series_info(title: object) -> SeriesTitleInfo:
     """Parse explicit series name and volume markers without guessing unnumbered order."""
 
-    cleaned = unicodedata.normalize("NFKC", str(title or "")).strip()
+    text = str(title or "")
+    if len(text) <= 512:
+        return _cached_series_info(text)
+    return _extract_series_info(text)
+
+
+@lru_cache(maxsize=4096)
+def _cached_series_info(title: str) -> SeriesTitleInfo:
+    return _extract_series_info(title)
+
+
+def _extract_series_info(title: str) -> SeriesTitleInfo:
+    cleaned = unicodedata.normalize("NFKC", title).strip()
     while cleaned:
         next_cleaned = _UNABRIDGED.sub("", cleaned).strip()
         if next_cleaned == cleaned:
@@ -535,7 +548,19 @@ def derive_series_label(title: object, raw_subjects: object = None) -> str | Non
 def canonical_part(value: object) -> str:
     """Canonicalize text into stable lowercase alphanumeric word tokens."""
 
-    value = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    text = str(value or "")
+    if len(text) <= 512:
+        return _cached_canonical_part(text)
+    return _canonical_part(text)
+
+
+@lru_cache(maxsize=8192)
+def _cached_canonical_part(value: str) -> str:
+    return _canonical_part(value)
+
+
+def _canonical_part(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value).casefold()
     # Treat punctuation as spacing. This makes initials such as "N. K." and
     # "N K" equivalent without merging adjacent substantive words.
     chars = [char if (char.isalnum() or char.isspace()) else " " for char in value]
@@ -670,7 +695,7 @@ def _expand_title_aliases(keys: set[str]) -> set[str]:
     return expanded
 
 
-def _split_title_match_keys(value: object) -> tuple[set[str], set[str]]:
+def _split_title_match_keys_uncached(value: object) -> tuple[set[str], set[str]]:
     """Return ``(exact_keys, prefix_keys)`` for a book title.
 
     ``exact_keys`` cover the full title after format/series normalization plus
@@ -751,6 +776,21 @@ def _split_title_match_keys(value: object) -> tuple[set[str], set[str]]:
     exact_keys = _expand_title_aliases(exact_raw)
     prefix_keys = _expand_title_aliases(prefix_raw) - exact_keys
     return exact_keys, prefix_keys
+
+
+@lru_cache(maxsize=2048)
+def _cached_split_title_match_keys(value: str) -> tuple[frozenset[str], frozenset[str]]:
+    exact_keys, prefix_keys = _split_title_match_keys_uncached(value)
+    return frozenset(exact_keys), frozenset(prefix_keys)
+
+
+def _split_title_match_keys(value: object) -> tuple[set[str], set[str]]:
+    """Return fresh exact/prefix sets, reusing work for common short strings."""
+
+    if type(value) is str and len(value) <= 512:
+        exact_keys, prefix_keys = _cached_split_title_match_keys(value)
+        return set(exact_keys), set(prefix_keys)
+    return _split_title_match_keys_uncached(value)
 
 
 def _title_match_keys(value: object) -> set[str]:
@@ -1112,17 +1152,6 @@ class WorkIdentityIndex:
         return key in self.exact_keys or key in self.prefix_keys
 
 
-def book_rows_match_asymmetrically(left, right) -> bool:
-    """Return whether two rows match without prefix-to-prefix sequel collisions."""
-
-    left_exact, left_prefix = book_row_exact_and_prefix_match_keys(left)
-    right_exact, right_prefix = book_row_exact_and_prefix_match_keys(right)
-    return bool(
-        (left_exact & (right_exact | right_prefix))
-        or (left_prefix & right_exact)
-    )
-
-
 def book_rows_match_identity(left, right) -> bool:
     """Return whether two rows describe the same work under two-tier matching."""
 
@@ -1206,6 +1235,17 @@ def book_identity_match_keys(
         author,
         additional_authors,
         include_individual_contributors=False,
+    )
+
+
+def book_rows_match_asymmetrically(left, right) -> bool:
+    """Return whether two rows match without prefix-to-prefix sequel collisions."""
+
+    left_exact, left_prefix = book_row_exact_and_prefix_match_keys(left)
+    right_exact, right_prefix = book_row_exact_and_prefix_match_keys(right)
+    return bool(
+        (left_exact & (right_exact | right_prefix))
+        or (left_prefix & right_exact)
     )
 
 
@@ -1347,10 +1387,27 @@ class ReadIdentityIndex:
             unknown_author_exact_title_keys=frozenset(unknown_exact_titles),
         )
 
-    def matches(self, candidate) -> bool:
+    def matches(
+        self,
+        candidate,
+        *,
+        candidate_keys: (
+            tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+            | WorkIdentityIndex
+            | None
+        ) = None,
+    ) -> bool:
         """Return whether a provider result identifies a known read."""
 
-        cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(candidate)
+        if candidate_keys is None:
+            cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(candidate)
+        elif isinstance(candidate_keys, WorkIdentityIndex):
+            cand_exact, cand_prefix = (
+                candidate_keys.exact_keys,
+                candidate_keys.prefix_keys,
+            )
+        else:
+            cand_exact, cand_prefix = candidate_keys
         if (cand_exact & self.match_keys) or (cand_prefix & self.exact_match_keys):
             return True
         cand_exact_titles, cand_prefix_titles = _split_title_match_keys(

@@ -30,7 +30,7 @@ from .identity import (
     ReadIdentityIndex,
     WorkIdentityIndex,
     book_identity_match_index,
-    book_row_identity_match_keys,
+    book_row_exact_and_prefix_match_keys,
 )
 from .ingestion import (
     apply_eligible_source_attribution,
@@ -412,16 +412,16 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
     selected = []
     seen_candidates = WorkIdentityIndex()
     for item in result:
-        keys = book_row_identity_match_keys(item)
+        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
         if (
-            read_index.matches(item)
-            or shortlist_index.matches_index(keys)
-            or decision_index.matches_index(keys)
-            or seen_candidates.matches_index(keys)
+            read_index.matches(item, candidate_keys=(exact_keys, prefix_keys))
+            or shortlist_index.matches_keys(exact_keys, prefix_keys)
+            or decision_index.matches_keys(exact_keys, prefix_keys)
+            or seen_candidates.matches_keys(exact_keys, prefix_keys)
         ):
             continue
         selected.append(item)
-        seen_candidates.update(keys)
+        seen_candidates.add_keys(exact_keys, prefix_keys)
         if len(selected) >= config["maximum_books"]:
             break
     result = selected

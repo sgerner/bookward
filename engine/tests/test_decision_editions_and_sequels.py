@@ -1060,3 +1060,135 @@ def test_decoupled_openlibrary_work_id_and_unverified_v6_isbns_in_decisions_and_
     )
 
 
+def test_passed_subtitled_series_installment_suppresses_editions_while_keeping_sequels_distinct_and_reusing_indexes(
+    database,
+):
+    from afterword_engine import main as main_module
+
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,5,'manual')",
+            ("The Stand", "Stephen King"),
+        )
+        # _recommendation_identity_context keeps its 2-tuple (ReadIdentityIndex, WorkIdentityIndex)
+        # structure and reuses the cached ReadIdentityIndex across calls.
+        read_idx_1, shortlist_idx_1 = main_module._recommendation_identity_context(con)
+        read_idx_2, shortlist_idx_2 = main_module._recommendation_identity_context(con)
+        assert read_idx_1 is read_idx_2
+        assert isinstance(shortlist_idx_1, WorkIdentityIndex)
+        assert isinstance(shortlist_idx_2, WorkIdentityIndex)
+
+        gunslinger_id = _insert_candidate(
+            con,
+            title="The Dark Tower: The Gunslinger",
+            author="Stephen King",
+            score=96.0,
+            work_id="/works/OL10001W",
+            provider="openlibrary",
+        )
+        gunslinger_audio_id = _insert_candidate(
+            con,
+            title="The Dark Tower: The Gunslinger (Unabridged)",
+            author="Stephen King",
+            score=95.0,
+        )
+        bare_dark_tower_id = _insert_candidate(
+            con,
+            title="The Dark Tower",
+            author="Stephen King",
+            score=94.5,
+        )
+        gunslinger_new_id = _insert_candidate(
+            con,
+            title="The Dark Tower: The Gunslinger (Deluxe Edition)",
+            author="Stephen King",
+            status="new",
+            score=0.0,
+        )
+        drawing_id = _insert_candidate(
+            con,
+            title="The Dark Tower: The Drawing of the Three",
+            author="Stephen King",
+            score=93.0,
+            work_id="/works/OL10002W",
+            provider="openlibrary",
+        )
+        waste_lands_id = _insert_candidate(
+            con,
+            title="The Dark Tower: The Waste Lands",
+            author="Stephen King",
+            score=91.0,
+            work_id="/works/OL10003W",
+            provider="openlibrary",
+        )
+        con.execute(
+            "INSERT INTO notification_deliveries(period_key,channel,status,recipient,candidate_ids) "
+            "VALUES('2026-W50','email','sent','reader@example.com',?)",
+            (
+                json.dumps(
+                    [
+                        gunslinger_audio_id,
+                        bare_dark_tower_id,
+                        drawing_id,
+                        waste_lands_id,
+                    ]
+                ),
+            ),
+        )
+
+    # Pass Book 1 ("The Dark Tower: The Gunslinger").
+    pass_resp = client.post(
+        f"/api/recommendations/{gunslinger_id}/feedback",
+        json={"action": "reject"},
+    )
+    assert pass_resp.status_code == 200
+    decision_id = pass_resp.json()["decision_id"]
+
+    # Alternate editions of the passed work (Unabridged, bare title, Deluxe new) stay suppressed,
+    # while subtitled series sequels (Drawing of the Three, Waste Lands) remain distinct and visible.
+    assert [item["id"] for item in client.get("/api/recommendations").json()] == [
+        drawing_id,
+        waste_lands_id,
+    ]
+    overview = client.get("/api/overview").json()
+    assert [item["id"] for item in overview["recommendations"]] == [
+        drawing_id,
+        waste_lands_id,
+    ]
+    assert [item["id"] for item in overview["decisions"]] == [gunslinger_id]
+
+    assert [
+        item["id"]
+        for item in _candidate_rows({"minimum_score": 0, "maximum_books": 20, "only_new": False})
+    ] == [drawing_id, waste_lands_id]
+
+    review = client.get("/api/digest/review?period=2026-W50").json()
+    assert [item["id"] for item in review["items"]] == [drawing_id, waste_lands_id]
+
+    asyncio.run(score_all(embedder=_ConstantEmbedder()))
+    assert row("SELECT status FROM candidates WHERE id=?", (gunslinger_new_id,))["status"] == "new"
+    assert row("SELECT status FROM candidates WHERE id=?", (drawing_id,))["status"] == "recommended"
+    assert (
+        row("SELECT status FROM candidates WHERE id=?", (waste_lands_id,))["status"]
+        == "recommended"
+    )
+
+    # Undoing the pass restores Book 1 eligibility while keeping sequels distinct.
+    assert (
+        client.post(
+            f"/api/recommendations/{gunslinger_id}/undo",
+            json={"decision_id": decision_id},
+        ).status_code
+        == 200
+    )
+    visible_after_undo = {
+        item["id"]
+        for item in client.get("/api/recommendations?status=recommended").json()
+    }
+    assert visible_after_undo == {gunslinger_id, drawing_id, waste_lands_id}
+
+
+
