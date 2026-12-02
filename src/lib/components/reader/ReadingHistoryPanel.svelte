@@ -113,7 +113,7 @@
 </script>
 
 <script lang="ts">
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { ArrowRight, BookOpen, ChevronDown, RefreshCw } from "@lucide/svelte";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
@@ -124,6 +124,10 @@
     isScoreReadingHistorySort,
     sortReadingHistory,
   } from "#lib/page-state.js";
+  import {
+    captureReadHistoryDateFocus,
+    reconcileReadHistoryDateFocus,
+  } from "#lib/pending-focus.js";
   import { applyRatingOverrides } from "#lib/reading-history-ratings.js";
   import { formatReadingSourceLabel } from "#lib/reading-sources.js";
   import {
@@ -438,6 +442,11 @@
     void activeScoreBundle.controller.invalidate();
   }
 
+  function ensureReadHistoryItemVisible(itemId: number) {
+    const sortedIndex = filteredReadingHistory.findIndex((entry) => entry.id === itemId);
+    if (sortedIndex >= visibleCount) visibleCount = sortedIndex + 1;
+  }
+
   async function saveReadHistoryDate(
     item: ReadingHistoryItem,
     explicitReadAt?: string | null,
@@ -458,6 +467,8 @@
         return;
       }
     }
+    const doc = typeof document !== "undefined" ? document : null;
+    const focusTargetKind = captureReadHistoryDateFocus(doc, item.id);
     const snapshot = { ...item };
     const nextPending = new Set(pendingReadDateIds);
     nextPending.add(item.id);
@@ -466,6 +477,16 @@
       entry.id === item.id ? { ...entry, read_at: nextReadAt } : entry,
     );
     syncCacheSnapshot();
+    if (focusTargetKind) {
+      ensureReadHistoryItemVisible(item.id);
+      void tick().then(() => {
+        reconcileReadHistoryDateFocus({
+          doc,
+          itemId: item.id,
+          targetKind: focusTargetKind,
+        });
+      });
+    }
     try {
       const response = await fetch(`/api/reading-history/${item.id}`, {
         method: "PUT",
@@ -519,6 +540,15 @@
       const donePending = new Set(pendingReadDateIds);
       donePending.delete(item.id);
       pendingReadDateIds = donePending;
+      if (focusTargetKind) {
+        ensureReadHistoryItemVisible(item.id);
+        await tick();
+        reconcileReadHistoryDateFocus({
+          doc,
+          itemId: item.id,
+          targetKind: focusTargetKind,
+        });
+      }
     }
   }
 
@@ -677,8 +707,10 @@
                 type="date"
                 max={todayIsoDate}
                 value={readDateDrafts[item.id] ?? toDateInputValue(item.read_at)}
-                disabled={pendingReadDateIds.has(item.id)}
-                oninput={(event) =>
+                readonly={pendingReadDateIds.has(item.id)}
+                aria-disabled={pendingReadDateIds.has(item.id)}
+                aria-busy={pendingReadDateIds.has(item.id)}
+                oninput={(event) => !pendingReadDateIds.has(item.id) &&
                   (readDateDrafts = {
                     ...readDateDrafts,
                     [item.id]: (event.currentTarget as HTMLInputElement).value,
@@ -688,7 +720,8 @@
                 type="button"
                 class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
                 aria-label={`Save completion date for ${item.title}`}
-                disabled={pendingReadDateIds.has(item.id)}
+                data-save-read-date={item.id}
+                aria-disabled={pendingReadDateIds.has(item.id)}
                 onclick={() => void saveReadHistoryDate(item)}
               >Save date</button>
               {#if item.read_at}
@@ -696,7 +729,8 @@
                   type="button"
                   class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
                   aria-label={`Clear completion date for ${item.title}`}
-                  disabled={pendingReadDateIds.has(item.id)}
+                  data-clear-read-date={item.id}
+                  aria-disabled={pendingReadDateIds.has(item.id)}
                   onclick={() => void saveReadHistoryDate(item, null)}
                 >Clear date</button>
               {/if}
