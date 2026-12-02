@@ -16,6 +16,7 @@ from afterword_engine.covers import GOOGLE_BOOKS_SEARCH, OPEN_LIBRARY_SEARCH
 from afterword_engine.database import initialize, normalize_key, row, transaction
 from afterword_engine.ingestion import parse_book_items
 from afterword_engine.main import app, handle_job
+from afterword_engine.quality import APPLE_BOOKS_SEARCH
 
 
 @pytest.fixture()
@@ -243,22 +244,34 @@ def test_completed_one_time_snapshot_reenable_preserves_scan_timestamp_and_resto
         )
     )
     respx.get(OPEN_LIBRARY_SEARCH).mock(
-        return_value=httpx.Response(200, json={"docs": []})
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL900001W",
+                        "title": "Starlight Archive",
+                        "author_name": ["Elena Rostova"],
+                    },
+                    {
+                        "key": "/works/OL900002W",
+                        "title": "Orbital Choir",
+                        "author_name": ["Marcus Sterling"],
+                    },
+                ]
+            },
+        )
     )
     respx.get(GOOGLE_BOOKS_SEARCH).mock(
         return_value=httpx.Response(200, json={"items": []})
+    )
+    respx.get(APPLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(200, json={"results": []})
     )
 
     scan_result = asyncio.run(handle_job(f"source:{source_id}"))
     assert scan_result["collected"] == 2
     assert initial_route.call_count == 1
-    with transaction() as con:
-        con.execute(
-            "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.92 "
-            "WHERE candidate_id IN (SELECT id FROM candidates WHERE source_id=?)",
-            (source_id,),
-        )
-    asyncio.run(handle_job("score"))
 
     scanned_source = row("SELECT * FROM sources WHERE id=?", (source_id,))
     assert scanned_source["last_scanned_at"] is not None
