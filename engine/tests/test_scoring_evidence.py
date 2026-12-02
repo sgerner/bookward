@@ -711,8 +711,9 @@ def test_scoring_batch_archives_goodreads_shelves_and_replays_zero_drift(databas
             "impression_fatigue.py",
             "llm_reranker.py",
             "read_dates.py",
+            "evidence_archive.py",
         }.issubset(decision["policy"]["source_hashes"])
-        assert len(decision["policy"]["source_hashes"]) == 20
+        assert len(decision["policy"]["source_hashes"]) == 21
 
         outputs_by_id = {
             int(item["candidate_id"]): item for item in decision["candidate_outputs"]
