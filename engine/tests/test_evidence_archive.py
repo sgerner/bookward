@@ -1319,4 +1319,3 @@ def test_vector_checksums_and_exact_quota_accounting_after_watermark_rotation(
             load_scoring_batch(raw_con, "active-linked-batch")
     finally:
         raw_con.close()
-
