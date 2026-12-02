@@ -313,4 +313,36 @@ describe('ModalDialog', () => {
 		action.destroy();
 		expect(docListeners.get('pointerdown')?.size ?? 0).toBe(0);
 	});
+
+	it('restores a pre-captured opener element when document.activeElement changed during async import', () => {
+		class FakeHTMLElement {
+			isConnected = true;
+			focus = vi.fn(() => {
+				fakeDoc.activeElement = this;
+			});
+		}
+		const opener = new FakeHTMLElement();
+		const bodyPlaceholder = new FakeHTMLElement();
+		const fakeDoc = {
+			activeElement: bodyPlaceholder as unknown,
+			addEventListener: vi.fn(),
+			removeEventListener: vi.fn(),
+		};
+		vi.stubGlobal('HTMLElement', FakeHTMLElement);
+		vi.stubGlobal('document', fakeDoc);
+		vi.stubGlobal('getComputedStyle', () => ({ visibility: 'visible' }));
+
+		const { dialog, initialButton, selectControl } = createFakeDialog(true);
+		Object.setPrototypeOf(initialButton, FakeHTMLElement.prototype);
+		Object.setPrototypeOf(selectControl, FakeHTMLElement.prototype);
+
+		const action = attachModalDialog(dialog as unknown as HTMLDialogElement, {
+			opener: opener as unknown as Element,
+		});
+		action.destroy();
+
+		expect(opener.focus).toHaveBeenCalledTimes(1);
+		expect(opener.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(fakeDoc.activeElement).toBe(opener);
+	});
 });
