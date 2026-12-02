@@ -1968,6 +1968,7 @@ async def _audit_one(
         "isbn_verified": int(bool(source_isbn13 or source_isbn10)),
         "openlibrary_work_id": source_work_id,
     }
+    author_defect = "missing_author" in flags or "unknown_author" in flags
     rejection_flags = _LOCAL_REJECTION_FLAGS | {"empty_title_tokens", "invalid_source_url"}
     if source_isbn13 or source_isbn10:
         rejection_flags = rejection_flags - {"missing_author", "unknown_author"}
