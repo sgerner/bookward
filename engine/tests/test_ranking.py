@@ -492,7 +492,7 @@ def test_format_recommendation_item_emits_series_label_and_strips_raw_series_tag
 
 
 def test_read_profile_immutability_and_normalized_vector_matrix_preserves_inputs():
-    from afterword_engine.ranking import ReadProfile, prepare_read_profile
+    from afterword_engine.read_profile import ReadProfile, prepare_read_profile
 
     raw_input = np.array([[3.0, 4.0], [-5.0, 12.0]], dtype=np.float64)
     snapshot = raw_input.copy()
@@ -537,7 +537,7 @@ def test_read_profile_immutability_and_normalized_vector_matrix_preserves_inputs
 
 
 def test_forty_neighbor_cutoff_ties_and_signed_zeros_preserve_read_id_order():
-    from afterword_engine.ranking import prepare_read_profile
+    from afterword_engine.read_profile import prepare_read_profile
 
     # 35 strict top neighbors (similarity ~0.6) + 20 tied neighbors at the 40-neighbor
     # cutoff (similarity ~0.55): keep pos_matrix, neg_matrix, and global_mean identical
@@ -638,7 +638,7 @@ def test_forty_neighbor_cutoff_ties_and_signed_zeros_preserve_read_id_order():
 
 
 def test_read_profile_edge_cases_and_leave_one_out_parity():
-    from afterword_engine.ranking import prepare_read_profile
+    from afterword_engine.read_profile import prepare_read_profile
 
     # 1. Empty history with ReadProfile
     empty_profile = prepare_read_profile([], np.empty((0, 3)))
@@ -732,7 +732,7 @@ def test_read_profile_edge_cases_and_leave_one_out_parity():
 
 def test_shared_read_profile_is_thread_safe_across_concurrent_leave_one_out_calls():
     from concurrent.futures import ThreadPoolExecutor
-    from afterword_engine.ranking import prepare_read_profile
+    from afterword_engine.read_profile import prepare_read_profile
 
     rng = np.random.default_rng(2026)
     reads = [
@@ -780,7 +780,7 @@ def test_publication_era_reuses_read_profile_subsets_and_falls_back_for_external
 ):
     from datetime import date, timedelta
     import afterword_engine.publication_era_signal as era_mod
-    from afterword_engine.ranking import ReadProfile, prepare_read_profile
+    from afterword_engine.read_profile import ReadProfile, prepare_read_profile
 
     rng = np.random.default_rng(4021)
     years = list(range(1920, 2021, 5))

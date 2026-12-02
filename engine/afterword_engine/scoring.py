@@ -385,8 +385,6 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         read_profile,
         candidates,
         candidate_vectors,
-        reads=reads,
-        read_vectors=read_vectors,
     )
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
     batch_id = uuid.uuid4().hex

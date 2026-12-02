@@ -14,6 +14,7 @@ from .read_dates import read_day as _read_day
 __all__ = [
     "ReadProfile",
     "empty_read_profile",
+    "is_usable_embedding_vector",
     "normalized_vector_matrix",
     "prepare_read_profile",
     "rehydrate_read_profile_rows",
@@ -242,6 +243,26 @@ def _duplicate_read_sort_key(read: Mapping[str, Any]) -> tuple[int, int, Any]:
     )
 
 
+def is_usable_embedding_vector(
+    vector: object, expected_dimensions: int | None = None
+) -> tuple[bool, int]:
+    """Check whether ``vector`` is a non-empty, finite 1D numeric vector."""
+    if vector is None:
+        return False, 0
+    try:
+        with np.errstate(over="ignore", invalid="ignore"):
+            arr = np.asarray(vector, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        return False, 0
+    if arr.ndim != 1 or arr.size == 0:
+        return False, 0
+    if expected_dimensions is not None and arr.size != expected_dimensions:
+        return False, 0
+    if not np.isfinite(arr).all():
+        return False, 0
+    return True, int(arr.size)
+
+
 def _resolve_read_inputs(
     reads: Sequence[Mapping[str, Any]],
     read_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
@@ -252,23 +273,40 @@ def _resolve_read_inputs(
         filtered_reads: list[Mapping[str, Any]] = []
         filtered_vectors: list[Sequence[float]] = []
         inferred_dims: int | None = None
-        for vec in read_vectors.values():
-            if vec is not None and len(vec) > 0:
-                inferred_dims = len(vec)
-                break
+        if not skip_missing_vectors:
+            for vec in read_vectors.values():
+                if vec is not None and len(vec) > 0:
+                    inferred_dims = len(vec)
+                    break
+            for read in reads:
+                raw_id = read.get("id")
+                if raw_id is None or isinstance(raw_id, bool):
+                    raise ValueError("missing read embedding vector")
+                vec = read_vectors.get(int(raw_id))
+                if vec is None or len(vec) == 0:
+                    raise ValueError(f"missing read embedding vector for id={int(raw_id)}")
+                filtered_reads.append(read)
+                filtered_vectors.append(vec)
+            return filtered_reads, filtered_vectors, inferred_dims
+
         for read in reads:
             raw_id = read.get("id")
             if raw_id is None or isinstance(raw_id, bool):
-                if skip_missing_vectors:
-                    continue
-                raise ValueError("missing read embedding vector")
+                continue
             vec = read_vectors.get(int(raw_id))
-            if vec is None or len(vec) == 0:
-                if skip_missing_vectors:
-                    continue
-                raise ValueError(f"missing read embedding vector for id={int(raw_id)}")
+            usable, dims = is_usable_embedding_vector(vec, inferred_dims)
+            if not usable:
+                continue
+            if inferred_dims is None:
+                inferred_dims = dims
             filtered_reads.append(read)
-            filtered_vectors.append(vec)
+            filtered_vectors.append(vec)  # type: ignore[arg-type]
+        if inferred_dims is None:
+            for vec in read_vectors.values():
+                usable, dims = is_usable_embedding_vector(vec)
+                if usable:
+                    inferred_dims = dims
+                    break
         return filtered_reads, filtered_vectors, inferred_dims
 
     if len(reads) != len(read_vectors):
@@ -280,12 +318,13 @@ def _resolve_read_inputs(
     filtered_vectors = []
     inferred_dims = None
     for read, vec in zip(reads, read_vectors):
-        if vec is None or len(vec) == 0:
+        usable, dims = is_usable_embedding_vector(vec, inferred_dims)
+        if not usable:
             continue
         if inferred_dims is None:
-            inferred_dims = len(vec)
+            inferred_dims = dims
         filtered_reads.append(read)
-        filtered_vectors.append(vec)
+        filtered_vectors.append(vec)  # type: ignore[arg-type]
     return filtered_reads, filtered_vectors, inferred_dims
 
 

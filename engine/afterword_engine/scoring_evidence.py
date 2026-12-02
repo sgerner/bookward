@@ -1349,8 +1349,6 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
         read_profile,
         candidate_inputs,
         candidate_vectors,
-        reads=rated_reads,
-        read_vectors=read_vectors,
     )
     replayed_outputs: list[dict[str, Any]] = []
     for candidate in ranked:

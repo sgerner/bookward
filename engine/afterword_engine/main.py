@@ -4140,7 +4140,6 @@ async def reading_history_scores(
             virtual_candidates,
             candidate_vectors,
             exclude_candidate_identity=True,
-            reads=rated_reads,
         )
         ranked_by_id = {int(item["id"]): item for item in ranked}
         return [

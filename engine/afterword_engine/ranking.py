@@ -15,6 +15,7 @@ from .read_dates import read_day as _read_day  # noqa: F401 - re-exported for ca
 from .read_profile import (
     ReadProfile,
     empty_read_profile,
+    is_usable_embedding_vector,
     normalized_vector_matrix,
     prepare_read_profile,
     rehydrate_read_profile_rows,
@@ -239,23 +240,36 @@ def _resolve_candidate_inputs(
     candidate_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
     *,
     skip_missing_vectors: bool,
+    expected_dimensions: int | None = None,
 ) -> tuple[Sequence[dict[str, Any]], Sequence[Sequence[float]]]:
     if isinstance(candidate_vectors, Mapping):
         filtered_candidates: list[dict[str, Any]] = []
         filtered_vectors: list[Sequence[float]] = []
+        if not skip_missing_vectors:
+            for candidate in candidates:
+                raw_id = candidate.get("id")
+                if raw_id is None or isinstance(raw_id, bool):
+                    raise ValueError("missing candidate embedding vector")
+                vec = candidate_vectors.get(int(raw_id))
+                if vec is None or len(vec) == 0:
+                    raise ValueError(f"missing candidate embedding vector for id={int(raw_id)}")
+                filtered_candidates.append(candidate)
+                filtered_vectors.append(vec)
+            return filtered_candidates, filtered_vectors
+
+        target_dims = expected_dimensions
         for candidate in candidates:
             raw_id = candidate.get("id")
             if raw_id is None or isinstance(raw_id, bool):
-                if skip_missing_vectors:
-                    continue
-                raise ValueError("missing candidate embedding vector")
+                continue
             vec = candidate_vectors.get(int(raw_id))
-            if vec is None or len(vec) == 0:
-                if skip_missing_vectors:
-                    continue
-                raise ValueError(f"missing candidate embedding vector for id={int(raw_id)}")
+            usable, dims = is_usable_embedding_vector(vec, target_dims)
+            if not usable:
+                continue
+            if target_dims is None:
+                target_dims = dims
             filtered_candidates.append(candidate)
-            filtered_vectors.append(vec)
+            filtered_vectors.append(vec)  # type: ignore[arg-type]
         return filtered_candidates, filtered_vectors
 
     if len(candidates) != len(candidate_vectors):
@@ -265,11 +279,15 @@ def _resolve_candidate_inputs(
 
     filtered_candidates = []
     filtered_vectors = []
+    target_dims = expected_dimensions
     for candidate, vec in zip(candidates, candidate_vectors):
-        if vec is None or len(vec) == 0:
+        usable, dims = is_usable_embedding_vector(vec, target_dims)
+        if not usable:
             continue
+        if target_dims is None:
+            target_dims = dims
         filtered_candidates.append(candidate)
-        filtered_vectors.append(vec)
+        filtered_vectors.append(vec)  # type: ignore[arg-type]
     return filtered_candidates, filtered_vectors
 
 
@@ -281,28 +299,21 @@ def rank_candidates_with_profile(
     exclude_candidate_identity: bool = False,
     publication_era: bool = True,
     skip_missing_vectors: bool = False,
-    reads: Sequence[Mapping[str, Any]] = (),
-    read_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None] = (),
 ) -> list[dict[str, Any]]:
     """Vectorized candidate ranker operating on a precomputed ``ReadProfile``."""
     if not isinstance(read_profile, ReadProfile):
         raise TypeError("read_profile must be a ReadProfile instance")
-    if (
-        len(read_vectors) > 0
-        and not isinstance(read_vectors, Mapping)
-        and len(reads) != len(read_vectors)
-    ):
-        raise ValueError("items and embedding vectors must have equal lengths")
 
+    dimensions = read_profile.dimensions
     resolved_candidates, resolved_vectors = _resolve_candidate_inputs(
         candidates,
         candidate_vectors,
         skip_missing_vectors=skip_missing_vectors,
+        expected_dimensions=dimensions or None,
     )
     if len(resolved_candidates) == 0:
         return []
 
-    dimensions = read_profile.dimensions
     candidate_matrix = normalized_vector_matrix(resolved_vectors, dimensions or None)
 
     era_fit = None
@@ -314,23 +325,11 @@ def rank_candidates_with_profile(
     ):
         from .publication_era_signal import fit_publication_era_signal
 
+        if read_profile.history_rows is None and read_profile.size > 0:
+            raise ValueError(
+                "read_profile must retain full rows when publication_era is enabled"
+            )
         era_profile = read_profile
-        if era_profile.history_rows is None and era_profile.size > 0:
-            if len(reads) == 0:
-                raise ValueError(
-                    "read_profile must retain full rows when publication_era is enabled"
-                )
-            if isinstance(read_vectors, Mapping) or (
-                len(read_vectors) > 0 and len(reads) == len(read_vectors)
-            ):
-                era_profile = prepare_read_profile(
-                    reads,
-                    read_vectors,
-                    retain_full_rows=True,
-                    skip_missing_vectors=skip_missing_vectors,
-                )
-            else:
-                era_profile = rehydrate_read_profile_rows(era_profile, reads)
 
         era_rows = list(era_profile.history_rows or ())
         era_vector_rows = [era_profile.all_matrix[idx] for idx in range(era_profile.size)]
@@ -790,10 +789,41 @@ def rank_candidates(
         profile = prepare_read_profile(
             reads,
             read_vectors,
+            retain_full_rows=publication_era and not exclude_candidate_identity,
             skip_missing_vectors=skip_missing_vectors,
         )
     else:
+        if not isinstance(read_profile, ReadProfile):
+            raise TypeError("read_profile must be a ReadProfile instance")
+        if (
+            len(read_vectors) > 0
+            and not isinstance(read_vectors, Mapping)
+            and len(reads) != len(read_vectors)
+        ):
+            raise ValueError("items and embedding vectors must have equal lengths")
         profile = read_profile
+        if (
+            publication_era
+            and not exclude_candidate_identity
+            and profile.history_rows is None
+            and profile.size > 0
+            and any(item.get("first_publication_year") is not None for item in candidates)
+        ):
+            if len(reads) == 0:
+                raise ValueError(
+                    "read_profile must retain full rows when publication_era is enabled"
+                )
+            if isinstance(read_vectors, Mapping) or (
+                len(read_vectors) > 0 and len(reads) == len(read_vectors)
+            ):
+                profile = prepare_read_profile(
+                    reads,
+                    read_vectors,
+                    retain_full_rows=True,
+                    skip_missing_vectors=skip_missing_vectors,
+                )
+            else:
+                profile = rehydrate_read_profile_rows(profile, reads)
 
     return rank_candidates_with_profile(
         profile,
@@ -802,6 +832,4 @@ def rank_candidates(
         exclude_candidate_identity=exclude_candidate_identity,
         publication_era=publication_era,
         skip_missing_vectors=skip_missing_vectors,
-        reads=reads,
-        read_vectors=read_vectors,
     )

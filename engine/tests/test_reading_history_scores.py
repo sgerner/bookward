@@ -550,7 +550,7 @@ def test_reading_history_scores_rejects_invalid_ids_with_http_400(database):
 def test_rated_read_vector_cache_stores_immutable_read_profile_without_full_rows(
     database, monkeypatch
 ):
-    from afterword_engine.ranking import ReadProfile
+    from afterword_engine.read_profile import ReadProfile
 
     _seed_reads(240)
     prepare_calls = 0

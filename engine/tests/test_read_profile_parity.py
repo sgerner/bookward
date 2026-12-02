@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import inspect
 import json
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta
 from pathlib import Path
-import sys
 from typing import Any
 
 import numpy as np
@@ -434,6 +434,9 @@ def test_read_profile_module_is_separated_from_vectorized_ranker(monkeypatch):
         for alias in node.names
     }
     assert all("ranking" not in mod for mod in imported_modules)
+    ranker_params = inspect.signature(rank_candidates_with_profile).parameters
+    assert "reads" not in ranker_params
+    assert "read_vectors" not in ranker_params
 
     reads = [
         {"id": 1, "title": "Dune", "author": "Frank Herbert", "rating": 5, "read_at": "2024-02-01"},
@@ -448,7 +451,9 @@ def test_read_profile_module_is_separated_from_vectorized_ranker(monkeypatch):
         raise AssertionError("rank_candidates_with_profile should not re-prepare profile")
 
     monkeypatch.setattr(ranking_mod, "prepare_read_profile", fail_if_reprepared)
+    monkeypatch.setattr(ranking_mod, "rehydrate_read_profile_rows", fail_if_reprepared)
     monkeypatch.setattr(read_profile_mod, "prepare_read_profile", fail_if_reprepared)
+    monkeypatch.setattr(read_profile_mod, "rehydrate_read_profile_rows", fail_if_reprepared)
 
     batch_a = [{"id": 10, "title": "Children of Dune", "author": "Frank Herbert"}]
     batch_b = [{"id": 11, "title": "The Dispossessed", "author": "Ursula K. Le Guin"}]
@@ -683,17 +688,58 @@ def test_rank_tie_ordering_and_explanation_parity_against_reference_ranker():
                 exclude_candidate_identity=exclude_identity,
                 publication_era=enable_era,
             )
-            via_slim_profile = rank_candidates_with_profile(
-                slim_profile,
-                candidates,
-                cand_vecs,
-                exclude_candidate_identity=exclude_identity,
-                publication_era=enable_era,
-                reads=reads,
-            )
+            if enable_era and not exclude_identity:
+                with pytest.raises(ValueError, match="retain full rows"):
+                    rank_candidates_with_profile(
+                        slim_profile,
+                        candidates,
+                        cand_vecs,
+                        exclude_candidate_identity=exclude_identity,
+                        publication_era=enable_era,
+                    )
+                via_slim_profile = rank_candidates_with_profile(
+                    rehydrate_read_profile_rows(slim_profile, reads),
+                    candidates,
+                    cand_vecs,
+                    exclude_candidate_identity=exclude_identity,
+                    publication_era=enable_era,
+                )
+                assert (
+                    rank_candidates(
+                        reads,
+                        (),
+                        candidates,
+                        cand_vecs,
+                        exclude_candidate_identity=exclude_identity,
+                        publication_era=enable_era,
+                        read_profile=slim_profile,
+                    )
+                    == expected
+                )
+            else:
+                via_slim_profile = rank_candidates_with_profile(
+                    slim_profile,
+                    candidates,
+                    cand_vecs,
+                    exclude_candidate_identity=exclude_identity,
+                    publication_era=enable_era,
+                )
             assert via_wrapper == expected
             assert via_full_profile == expected
             assert via_slim_profile == expected
+            expected_ranked_order = sorted(
+                expected, key=lambda item: (-float(item["score"]), int(item["id"]))
+            )
+            got_ranked_order = sorted(
+                via_full_profile,
+                key=lambda item: (-float(item["score"]), int(item["id"])),
+            )
+            assert [int(item["id"]) for item in got_ranked_order] == [
+                int(item["id"]) for item in expected_ranked_order
+            ]
+            assert [item["explanation"] for item in got_ranked_order] == [
+                item["explanation"] for item in expected_ranked_order
+            ]
             assert sorted(_rank_key(via_full_profile)) == sorted(_rank_key(expected))
 
     # Verify tied positive and negative explanation neighbors break ties by earliest read id,
@@ -861,23 +907,37 @@ def test_missing_embeddings_and_empty_cohorts_parity():
 
     assert (
         rank_candidates_with_profile(
-            profile_seq,
+            rehydrated,
             cands_with_missing,
             seq_cand_vecs,
             skip_missing_vectors=True,
-            reads=reads_with_missing,
         )
         == expected_filtered
     )
     assert (
         rank_candidates_with_profile(
-            profile_map,
+            rehydrate_read_profile_rows(profile_map, reads_with_missing),
             cands_with_missing,
             map_cand_vecs,
             skip_missing_vectors=True,
-            reads=reads_with_missing,
         )
         == expected_filtered
+    )
+    assert (
+        rank_candidates_with_profile(
+            profile_seq,
+            cands_with_missing,
+            seq_cand_vecs,
+            publication_era=False,
+            skip_missing_vectors=True,
+        )
+        == _reference_rank_candidates(
+            present_reads,
+            present_read_vecs,
+            present_cands,
+            present_cand_vecs,
+            publication_era=False,
+        )
     )
     assert (
         rank_candidates(
@@ -927,13 +987,101 @@ def test_missing_embeddings_and_empty_cohorts_parity():
             profile_seq, cands_with_missing, map_cand_vecs, skip_missing_vectors=False
         )
 
+    # Non-finite (NaN / Inf) and mismatched-dimension vectors are skipped when skip_missing_vectors=True
+    corrupt_reads = [
+        {"id": 10, "title": "Valid Read A", "author": "Author A", "rating": 5, "read_at": "2024-02-01"},
+        {"id": 11, "title": "NaN Read", "author": "Author B", "rating": 1, "read_at": "2024-03-01"},
+        {"id": 12, "title": "Inf Read", "author": "Author C", "rating": 2, "read_at": "2024-04-01"},
+        {"id": 13, "title": "Wrong Dim Read", "author": "Author D", "rating": 5, "read_at": "2024-05-01"},
+        {"id": 14, "title": "Valid Read B", "author": "Author E", "rating": 2, "read_at": "2024-06-01"},
+    ]
+    corrupt_read_vecs_seq: list[list[float] | None] = [
+        [1.0, 0.0, 0.0],
+        [float("nan"), 1.0, 0.0],
+        [float("inf"), 0.0, 1.0],
+        [1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ]
+    corrupt_read_vecs_map: dict[int, list[float] | None] = {
+        10: [1.0, 0.0, 0.0],
+        11: [float("nan"), 1.0, 0.0],
+        12: [float("-inf"), 0.0, 1.0],
+        13: [1.0, 0.0],
+        14: [0.0, 1.0, 0.0],
+    }
+    corrupt_cands = [
+        {"id": 301, "title": "Valid Cand 1", "author": "Author A"},
+        {"id": 302, "title": "NaN Cand", "author": "Author B"},
+        {"id": 303, "title": "Wrong Dim Cand", "author": "Author C"},
+        {"id": 304, "title": "Inf Cand", "author": "Author D"},
+        {"id": 305, "title": "Valid Cand 2", "author": "Author E"},
+    ]
+    corrupt_cand_vecs_seq: list[list[float] | None] = [
+        [0.8, 0.2, 0.0],
+        [0.0, float("nan"), 1.0],
+        [0.5, 0.5],
+        [0.0, 0.0, float("inf")],
+        [0.2, 0.8, 0.0],
+    ]
+    corrupt_cand_vecs_map: dict[int, list[float] | None] = {
+        301: [0.8, 0.2, 0.0],
+        302: [0.0, float("nan"), 1.0],
+        303: [0.5, 0.5],
+        304: [0.0, 0.0, float("inf")],
+        305: [0.2, 0.8, 0.0],
+    }
+    expected_corrupt_filtered = _reference_rank_candidates(
+        [corrupt_reads[0], corrupt_reads[4]],
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        [corrupt_cands[0], corrupt_cands[4]],
+        [[0.8, 0.2, 0.0], [0.2, 0.8, 0.0]],
+    )
+    corrupt_prof_seq = prepare_read_profile(
+        corrupt_reads, corrupt_read_vecs_seq, skip_missing_vectors=True
+    )
+    corrupt_prof_map = prepare_read_profile(
+        corrupt_reads, corrupt_read_vecs_map, skip_missing_vectors=True
+    )
+    assert corrupt_prof_seq.history_read_ids == (10, 14)
+    assert corrupt_prof_map.history_read_ids == (10, 14)
+    assert (
+        rank_candidates_with_profile(
+            corrupt_prof_seq,
+            corrupt_cands,
+            corrupt_cand_vecs_seq,
+            skip_missing_vectors=True,
+        )
+        == expected_corrupt_filtered
+    )
+    assert (
+        rank_candidates_with_profile(
+            corrupt_prof_map,
+            corrupt_cands,
+            corrupt_cand_vecs_map,
+            skip_missing_vectors=True,
+        )
+        == expected_corrupt_filtered
+    )
+    with pytest.raises(ValueError):
+        prepare_read_profile(
+            corrupt_reads[:2], corrupt_read_vecs_seq[:2], skip_missing_vectors=False
+        )
+    with pytest.raises(ValueError):
+        rank_candidates_with_profile(
+            corrupt_prof_seq,
+            corrupt_cands[:2],
+            corrupt_cand_vecs_seq[:2],
+            skip_missing_vectors=False,
+        )
+
 
 def test_scoring_batch_and_historical_replay_parity_including_empty_cohorts_and_missing_embeddings(
     tmp_path,
+    monkeypatch,
 ):
-    settings.db = str(tmp_path / "replay_parity.db")
-    settings.embedding_backend = "local"
-    settings.embedding_model = "hashing-768"
+    monkeypatch.setattr(settings, "db", str(tmp_path / "replay_parity.db"))
+    monkeypatch.setattr(settings, "embedding_backend", "local")
+    monkeypatch.setattr(settings, "embedding_model", "hashing-768")
     initialize()
     embedder = LocalHashingEmbedder()
 
@@ -1101,8 +1249,7 @@ def test_scoring_batch_and_historical_replay_parity_including_empty_cohorts_and_
 
     # Phase 3: Offline expanding replay harness parity check
     scripts_dir = str(Path(__file__).parents[1] / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
+    monkeypatch.syspath_prepend(scripts_dir)
     import evaluate_ranking_experiments as experiments
 
     records = []
@@ -1127,3 +1274,33 @@ def test_scoring_batch_and_historical_replay_parity_including_empty_cohorts_and_
         )
     replay_result = experiments.replay(records)
     assert replay_result[-1]["compared_predictions"] == 4
+    assert replay_result[-1]["mismatches_at_served_precision"] == 0
+    assert replay_result[-1]["max_score_error_points"] == 0.0
+
+    import evaluate_historical_ratings as historical
+
+    # min_history=1 exercises 1-day prior cohort and experiments.replay(min_history=0) exercises empty day-0 cohort
+    day0_replay = experiments.replay(records[:6], min_history=0)
+    assert day0_replay[-1]["compared_predictions"] == 6
+    assert day0_replay[-1]["mismatches_at_served_precision"] == 0
+    assert day0_replay[-1]["max_score_error_points"] == 0.0
+    first_day_items = [r[1] for r in records[:6]]
+    first_day_vecs = [r[2] for r in records[:6]]
+    expected_day0 = _reference_rank_candidates([], [], first_day_items, first_day_vecs)
+    np.testing.assert_array_equal(
+        day0_replay[4]["current"],
+        np.asarray([row["score"] for row in expected_day0], dtype=np.float64),
+    )
+
+    hist_ratings, hist_scores, *_ = historical.replay(records[98:104], min_history=1)
+    assert len(hist_ratings) == 6
+    expected_day1 = _reference_rank_candidates(
+        [r[1] for r in records[98:100]],
+        [r[2] for r in records[98:100]],
+        [r[1] for r in records[100:104]],
+        [r[2] for r in records[100:104]],
+    )
+    np.testing.assert_array_equal(
+        hist_scores[2:],
+        np.asarray([row["score"] for row in expected_day1], dtype=np.float64),
+    )
