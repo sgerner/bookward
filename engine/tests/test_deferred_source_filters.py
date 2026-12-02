@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -385,15 +384,6 @@ def test_preview_source_reuses_stored_genres_bounds_sample_and_reports_untagged(
     assert timed_preview["count"] == 1  # Stored SQLite genre match still succeeds!
     assert timed_preview["untagged_count"] == 12
     assert timed_preview["raw_count"] == 14
-
-    # Calling preview_source before any database exists (or on an uninitialized default path)
-    # returns inline matches cleanly without creating directories or empty SQLite files.
-    uninitialized_db = Path(database).parent / "uninitialized" / "preview.db"
-    monkeypatch.setattr(settings, "db", str(uninitialized_db))
-    uninitialized_preview = asyncio.run(preview_source("https://example.com/untagged.xml"))
-    assert uninitialized_preview["count"] == 14
-    assert not uninitialized_db.exists()
-    assert not uninitialized_db.parent.exists()
 
 
 @pytest.mark.parametrize("provider", ["openlibrary", "google_books", "apple_books"])

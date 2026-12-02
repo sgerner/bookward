@@ -13,7 +13,6 @@ import logging
 import math
 import re
 import sqlite3
-import time
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
@@ -38,11 +37,8 @@ from .decision_evidence import (
 from .identity import (
     AsymmetricIdentityLookup,
     _isbn_match_keys,
-    _work_match_keys,
-    book_author_identity_keys,
     book_identity,
     book_rows_match_asymmetrically,
-    canonical_part,
 )
 
 
@@ -570,17 +566,30 @@ def _read_time(value: Any):
     raw = str(value or "").strip()
     if not raw:
         return None, False
+    if len(raw) >= 10 and raw[4:5] == "/" and raw[7:8] == "/":
+        raw = f"{raw[:4]}-{raw[5:7]}-{raw[8:]}"
     try:
         if len(raw) == 10:
-            try:
-                parsed = datetime.fromisoformat(raw)
-            except ValueError:
-                parsed = datetime.strptime(raw, "%Y/%m/%d")
+            if raw[4:5] != "-" or raw[7:8] != "-":
+                return None, False
+            parsed = datetime.strptime(raw, "%Y-%m-%d")
             return parsed.replace(tzinfo=UTC), True
-        try:
-            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except ValueError:
+        if "/" in raw and " " not in raw and "T" not in raw and "t" not in raw:
             parsed = datetime.strptime(raw, "%Y/%m/%d")
+            return parsed.replace(tzinfo=UTC), False
+        if (
+            len(raw) < 16
+            or raw[4:5] != "-"
+            or raw[7:8] != "-"
+            or raw[10:11] not in ("T", "t", " ")
+            or raw[13:14] != ":"
+        ):
+            return None, False
+        if len(raw) > 19 and raw[19:20] in (".", ",") and not raw[20:21].isdigit():
+            return None, False
+        if raw[-1:] in ("Z", "z"):
+            raw = f"{raw[:-1]}+00:00"
+        parsed = datetime.fromisoformat(raw)
     except (TypeError, ValueError):
         return None, False
     return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC), False
@@ -590,9 +599,9 @@ def _impression_precedes(impression, read_time: datetime, day_precision: bool) -
     impression_time, _ = _read_time(impression["presented_at"])
     if impression_time is None:
         return False
-    # A Goodreads date without a time is deliberately strict: an exposure on
-    # the same date could have happened after the book was finished.
-    return impression_time.date() < read_time.date() if day_precision else impression_time < read_time
+    return _impression_cutoff_us(impression_time, False) < _impression_cutoff_us(
+        read_time, day_precision
+    )
 
 
 def _impression_cutoff_us(read_time: datetime, day_precision: bool) -> int:
@@ -615,11 +624,20 @@ def _latest_preceding_impression_before_cutoff(
     cutoff_us: int,
 ):
     return con.execute(
+        "SELECT id,run_id,rank,score,propensity,presented_at,visible_at FROM ("
+        "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
+        "FROM recommendation_impressions "
+        f"WHERE candidate_id=?1 AND {IMPRESSION_EFFECTIVE_US_SQL} >= ?2 "
+        f"AND {IMPRESSION_PRESENTED_US_SQL} < ?2 "
+        f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1"
+        ") UNION ALL "
+        "SELECT id,run_id,rank,score,propensity,presented_at,visible_at FROM ("
         "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
         "FROM recommendation_impressions "
         f"WHERE candidate_id=?1 AND {IMPRESSION_EFFECTIVE_US_SQL} < ?2 "
         f"AND {IMPRESSION_PRESENTED_US_SQL} < ?2 "
-        f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1",
+        f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1"
+        ") LIMIT 1",
         (candidate_id, cutoff_us),
     ).fetchone()
 
@@ -650,7 +668,8 @@ def _read_label(read: dict[str, Any]):
 
 
 def _impression_sort_key(impression) -> tuple[datetime, int]:
-    raw_time = impression["visible_at"] or impression["presented_at"]
+    visible_raw = str(impression["visible_at"] or "").strip()
+    raw_time = visible_raw or impression["presented_at"]
     parsed, _ = _read_time(raw_time)
     if parsed is None:
         parsed = datetime.min.replace(tzinfo=UTC)
@@ -679,7 +698,7 @@ def _candidate_quality_attribution_projection(con) -> str:
 
 
 def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
-    from .ingestion import iter_read_identity_rows_with_current_verified_work_ids
+    from .ingestion import read_identity_rows_with_current_verified_work_ids
 
     scanned = created = updated = attributed = 0
     quality_projection = _candidate_quality_attribution_projection(con)
@@ -717,85 +736,43 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
             "reads_attributed": 0,
         }
 
-    def _yielding_candidates():
-        for idx, item in enumerate(candidates, start=1):
-            if idx % 64 == 0:
-                time.sleep(0.0005)
-            yield item
-
-    candidate_lookup = AsymmetricIdentityLookup.from_rows(_yielding_candidates())
-    candidate_2tuple_heads = {
-        key[0] for key in candidate_lookup.any_match_keys if len(key) == 2
-    }
-    has_candidate_isbn = "isbn" in candidate_2tuple_heads
-    has_candidate_work = any(
-        len(key) == 3 and key[0] == "work" for key in candidate_lookup.any_match_keys
-    )
-    author_keys_cache: dict[tuple[str, str], frozenset[str]] = {}
-
-    def _read_emitted_author_keys(
-        author_raw: object,
-        additional_raw: object,
-    ) -> frozenset[str]:
-        cache_key = (str(author_raw or ""), str(additional_raw or ""))
-        cached = author_keys_cache.get(cache_key)
-        if cached is not None:
-            return cached
-        parsed_authors = book_author_identity_keys(cache_key[0], cache_key[1])
-        if parsed_authors:
-            full_author_key = f"set:{'&'.join(sorted(parsed_authors))}"
-            result = frozenset(parsed_authors) | {full_author_key}
-        else:
-            raw_primary = canonical_part(cache_key[0])
-            raw_secondary = canonical_part(cache_key[1])
-            if raw_primary in {"", "unknown author"} and not raw_secondary:
-                result = frozenset({raw_primary})
-            else:
-                result = frozenset()
-        if len(author_keys_cache) < 4096:
-            author_keys_cache[cache_key] = result
-        return result
-
+    candidate_lookup = AsymmetricIdentityLookup.from_rows(candidates)
     read_cursor = con.execute("SELECT * FROM reads ORDER BY id")
+    metadata_by_read_id: dict[int, dict[str, Any]] = {}
     try:
-        read_metadata_rows = con.execute(
+        for meta_row in con.execute(
             "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
             "FROM read_metadata WHERE verified_work_id!=''"
-        ).fetchall()
+        ):
+            try:
+                metadata_by_read_id[int(meta_row["read_id"])] = dict(meta_row)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
     except sqlite3.OperationalError as exc:
         if "no such table: read_metadata" not in str(exc).casefold():
             raise
-        read_metadata_rows = []
+
+    def _iter_projected_reads():
+        while batch := read_cursor.fetchmany(500):
+            raw_batch = [dict(row) for row in batch]
+            batch_meta = [
+                meta
+                for row in raw_batch
+                if (meta := metadata_by_read_id.get(int(row["id"]))) is not None
+            ]
+            yield from read_identity_rows_with_current_verified_work_ids(
+                raw_batch, batch_meta
+            )
 
     latest_impression_by_candidate_cutoff: dict[
         tuple[int, int], sqlite3.Row | None
     ] = {}
-    for read in iter_read_identity_rows_with_current_verified_work_ids(
-        read_cursor,
-        read_metadata_rows,
-    ):
+    for read in _iter_projected_reads():
         scanned += 1
-        if scanned % 64 == 0:
-            time.sleep(0.0005)
         read_id = int(read["id"])
-        emitted_authors = _read_emitted_author_keys(
-            read.get("author"),
-            read.get("additional_authors"),
-        )
-        if not emitted_authors.isdisjoint(candidate_2tuple_heads):
-            matched_by_id: dict[int, dict[str, Any]] = {
-                int(item["id"]): item for item in candidate_lookup.matching_rows(read)
-            }
-        else:
-            matched_by_id = {}
-            fallback_keys: set[tuple[str, ...]] = set()
-            if has_candidate_isbn:
-                fallback_keys.update(_isbn_match_keys(read))
-            if has_candidate_work:
-                fallback_keys.update(_work_match_keys(read))
-            for key in fallback_keys:
-                for item in candidate_lookup.rows_by_any_key.get(key, ()):
-                    matched_by_id[int(item["id"])] = item
+        matched_by_id: dict[int, dict[str, Any]] = {
+            int(item["id"]): item for item in candidate_lookup.matching_rows(read)
+        }
 
         read_time, day_precision = _read_time(read.get("read_at"))
         source = str(read.get("source") or "").strip().casefold()

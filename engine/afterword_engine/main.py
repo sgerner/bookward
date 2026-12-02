@@ -21,7 +21,6 @@ from contextlib import asynccontextmanager
 import httpx
 import numpy as np
 from fastapi import APIRouter, Body, Depends, FastAPI, File, Header, HTTPException, Query, Request, Response, UploadFile
-from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -5295,134 +5294,14 @@ async def download_librarr(payload: LibrarrDownloadIn):
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc)) from exc
 
-_CSV_MAX_BYTES = 10_000_000
-_CSV_MULTIPART_OVERHEAD_BYTES = 65_536
-_CSV_IMPORT_OPENAPI_EXTRA: dict[str, Any] = {
-    "requestBody": {
-        "required": True,
-        "content": {
-            "multipart/form-data": {
-                "schema": {
-                    "type": "object",
-                    "required": ["file"],
-                    "properties": {
-                        "file": {"type": "string", "format": "binary"},
-                    },
-                }
-            }
-        },
-    }
-}
-
-
-def _missing_csv_file_error() -> RequestValidationError:
-    return RequestValidationError(
-        [{"type": "missing", "loc": ("body", "file"), "msg": "Field required", "input": None}]
-    )
-
-
-def _extract_csv_multipart_bytes(content_type_header: str, wire_body: bytes) -> bytes:
-    import python_multipart as multipart
-    from python_multipart.multipart import parse_options_header
-
-    _, params = parse_options_header(content_type_header)
-    raw_charset = params.get(b"charset", "utf-8")
-    charset = (
-        raw_charset.decode("latin-1")
-        if isinstance(raw_charset, bytes)
-        else str(raw_charset or "utf-8")
-    )
-    boundary = params.get(b"boundary")
-    if not boundary:
-        raise _missing_csv_file_error()
-
-    header_field = bytearray()
-    header_value = bytearray()
-    content_disposition = b""
-    capturing_file = False
-    found_file = False
-    file_buf = bytearray()
-
-    def _decode_opt(raw: bytes) -> str:
-        try:
-            return raw.decode(charset)
-        except (LookupError, UnicodeDecodeError):
-            return raw.decode("latin-1")
-
-    def on_part_begin() -> None:
-        nonlocal content_disposition, capturing_file
-        content_disposition = b""
-        capturing_file = False
-
-    def on_header_field(data: bytes, start: int, end: int) -> None:
-        header_field.extend(data[start:end])
-
-    def on_header_value(data: bytes, start: int, end: int) -> None:
-        header_value.extend(data[start:end])
-
-    def on_header_end() -> None:
-        nonlocal content_disposition
-        if bytes(header_field).lower() == b"content-disposition":
-            content_disposition = bytes(header_value)
-        header_field.clear()
-        header_value.clear()
-
-    def on_headers_finished() -> None:
-        nonlocal capturing_file, found_file
-        _, options = parse_options_header(content_disposition)
-        name_bytes = options.get(b"name")
-        if (
-            name_bytes is not None
-            and _decode_opt(name_bytes) == "file"
-            and b"filename" in options
-            and not found_file
-        ):
-            capturing_file = True
-            found_file = True
-
-    def on_part_data(data: bytes, start: int, end: int) -> None:
-        if not capturing_file:
-            return
-        if len(file_buf) + (end - start) > _CSV_MAX_BYTES:
-            raise HTTPException(413, "CSV is larger than 10 MB")
-        file_buf.extend(data[start:end])
-
-    def on_part_end() -> None:
-        nonlocal capturing_file
-        capturing_file = False
-
-    parser = multipart.MultipartParser(
-        boundary,
-        {
-            "on_part_begin": on_part_begin,
-            "on_header_field": on_header_field,
-            "on_header_value": on_header_value,
-            "on_header_end": on_header_end,
-            "on_headers_finished": on_headers_finished,
-            "on_part_data": on_part_data,
-            "on_part_end": on_part_end,
-        },
-    )
-    chunk_size = 65_536
-    total = len(wire_body)
-    try:
-        for idx, offset in enumerate(range(0, total, chunk_size), start=1):
-            parser.write(wire_body[offset : offset + chunk_size])
-            if idx % 2 == 0 and offset + chunk_size < total:
-                time.sleep(0.0005)
-        parser.finalize()
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(400, "Invalid multipart CSV upload") from exc
-
-    if not found_file:
-        raise _missing_csv_file_error()
-    return bytes(file_buf)
-
-
-def _run_csv_import_and_enqueue(payload: bytes) -> dict[str, Any]:
-    result = import_csv(payload)
+@fenced_async
+async def _import_csv_upload(file: UploadFile):
+    content = bytearray()
+    while chunk := await file.read(1024 * 1024):
+        content.extend(chunk)
+        if len(content) > 10_000_000: raise HTTPException(413, "CSV is larger than 10 MB")
+    try: result = import_csv(bytes(content))
+    except ValueError as exc: raise HTTPException(400, safe_error_message(exc))
     enqueue_job("read_work_identities", dedupe=True)
     return {
         "imported": result["imported"],
@@ -5431,94 +5310,20 @@ def _run_csv_import_and_enqueue(payload: bytes) -> dict[str, Any]:
     }
 
 
-def _run_multipart_csv_import(content_type_header: str, wire_body: bytes) -> dict[str, Any]:
-    payload = _extract_csv_multipart_bytes(content_type_header, wire_body)
-    del wire_body
-    return _run_csv_import_and_enqueue(payload)
+@app.post("/api/import/csv")
+async def reading_csv(file: UploadFile = File(...)):
+    return await _import_csv_upload(file)
 
 
-@fenced_async
-async def _import_csv_upload(file: UploadFile):
-    content = bytearray()
-    while chunk := await file.read(1024 * 1024):
-        content.extend(chunk)
-        if len(content) > _CSV_MAX_BYTES:
-            raise HTTPException(413, "CSV is larger than 10 MB")
-    try:
-        return await asyncio.to_thread(_run_csv_import_and_enqueue, bytes(content))
-    except ValueError as exc:
-        raise HTTPException(400, safe_error_message(exc)) from exc
-
-
-@fenced_async
-async def _import_csv_request(request: Request) -> dict[str, Any]:
-    content_type = request.headers.get("content-type") or ""
-    if not content_type.lower().startswith("multipart/form-data"):
-        raise _missing_csv_file_error()
-    raw_content_length = request.headers.get("content-length")
-    max_wire_bytes = _CSV_MAX_BYTES + _CSV_MULTIPART_OVERHEAD_BYTES
-    if raw_content_length is not None and raw_content_length.strip():
-        try:
-            declared_length = int(raw_content_length.strip())
-        except ValueError as exc:
-            raise HTTPException(400, "Invalid Content-Length header") from exc
-        if declared_length > max_wire_bytes:
-            raise HTTPException(413, "CSV is larger than 10 MB")
-    wire_buf = bytearray()
-    async for chunk in request.stream():
-        if not chunk:
-            continue
-        wire_buf.extend(chunk)
-        if len(wire_buf) > max_wire_bytes:
-            raise HTTPException(413, "CSV is larger than 10 MB")
-    wire_bytes = bytes(wire_buf)
-    wire_buf.clear()
-    try:
-        return await asyncio.to_thread(
-            _run_multipart_csv_import,
-            content_type,
-            wire_bytes,
-        )
-    except ValueError as exc:
-        raise HTTPException(400, safe_error_message(exc)) from exc
-
-
-@app.post("/api/import/csv", openapi_extra=_CSV_IMPORT_OPENAPI_EXTRA)
-async def reading_csv(request: Request):
-    return await _import_csv_request(request)
-
-
-@app.post("/api/import/goodreads/csv", openapi_extra=_CSV_IMPORT_OPENAPI_EXTRA)
-async def goodreads_csv(request: Request):
-    return await _import_csv_request(request)
-
-
-def _record_goodreads_rss_failure(attempted_at: str, message: str) -> None:
-    upsert_settings(
-        {
-            "goodreads_rss_last_status": "failed",
-            "goodreads_rss_last_attempt_at": attempted_at,
-            "goodreads_rss_last_error": message,
-        }
-    )
-
-
-def _record_goodreads_rss_success(synced_at: str) -> None:
-    upsert_settings(
-        {
-            "goodreads_rss_last_sync_at": synced_at,
-            "goodreads_rss_last_status": "succeeded",
-            "goodreads_rss_last_attempt_at": synced_at,
-            "goodreads_rss_last_error": "",
-        }
-    )
+@app.post("/api/import/goodreads/csv")
+async def goodreads_csv(file: UploadFile = File(...)):
+    return await _import_csv_upload(file)
 
 
 @fenced_async
 async def _sync_goodreads_rss(url: str):
     try:
-        client = await asyncio.to_thread(ingestion._source_client)
-        async with client:
+        async with ingestion._source_client() as client:
             read_result, shelf_results = await asyncio.gather(
                 import_goodreads_rss(url, client=client),
                 ingestion._fetch_goodreads_shelves(url, client=client),
@@ -5529,19 +5334,29 @@ async def _sync_goodreads_rss(url: str):
         if isinstance(shelf_results, BaseException):
             raise shelf_results
         count = read_result
-        shelves = await asyncio.to_thread(
-            ingestion._apply_goodreads_shelves,
-            shelf_results,
-        )
+        shelves = ingestion._apply_goodreads_shelves(shelf_results)
     except RestoreEpochError:
         raise
     except Exception as exc:
         attempted_at = datetime.now(UTC).isoformat(timespec="seconds")
         message = safe_error_message(exc, limit=300)
-        await asyncio.to_thread(_record_goodreads_rss_failure, attempted_at, message)
+        upsert_settings(
+            {
+                "goodreads_rss_last_status": "failed",
+                "goodreads_rss_last_attempt_at": attempted_at,
+                "goodreads_rss_last_error": message,
+            }
+        )
         raise
     synced_at = datetime.now(UTC).isoformat(timespec="seconds")
-    await asyncio.to_thread(_record_goodreads_rss_success, synced_at)
+    upsert_settings(
+        {
+            "goodreads_rss_last_sync_at": synced_at,
+            "goodreads_rss_last_status": "succeeded",
+            "goodreads_rss_last_attempt_at": synced_at,
+            "goodreads_rss_last_error": "",
+        }
+    )
     return {"imported": count, "shelves": shelves, "synced_at": synced_at}
 
 
@@ -5593,12 +5408,9 @@ def update_goodreads_rss_settings(payload: GoodreadsRSSSettingsIn):
 
 @app.post("/api/import/goodreads/rss")
 async def goodreads_rss(payload: UrlIn):
-    try:
-        result = await _sync_goodreads_rss(str(payload.url))
-    except (ValueError, httpx.HTTPError) as exc:
-        raise HTTPException(400, safe_error_message(exc)) from exc
-    job_id = await asyncio.to_thread(lambda: enqueue_job("score", dedupe=True))
-    return {**result, "job_id": job_id}
+    try: result = await _sync_goodreads_rss(str(payload.url))
+    except (ValueError,httpx.HTTPError) as exc: raise HTTPException(400,safe_error_message(exc))
+    return {**result, "job_id": enqueue_job("score", dedupe=True)}
 
 @app.post("/api/sources/preview")
 async def source_preview(payload: SourcePreviewIn):

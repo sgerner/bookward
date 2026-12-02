@@ -2475,35 +2475,46 @@ def test_latest_preceding_impression_uses_composite_expression_index_and_bounds_
             (source_id,),
         ).lastrowid
 
+        captured_preceding_sql: list[str] = []
+        captured_latest_sql: list[str] = []
+        con.set_trace_callback(captured_preceding_sql.append)
+        try:
+            learning_mod._latest_preceding_impression_before_cutoff(
+                con, primary_id, 1_800_000_000_000_000
+            )
+        finally:
+            con.set_trace_callback(None)
+        con.set_trace_callback(captured_latest_sql.append)
+        try:
+            learning_mod._find_latest_impression(con, primary_id)
+        finally:
+            con.set_trace_callback(None)
+
         plan_preceding = [
             " ".join(str(part) for part in item)
             for item in con.execute(
-                "EXPLAIN QUERY PLAN "
-                "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
-                "FROM recommendation_impressions "
-                f"WHERE candidate_id=?1 AND {IMPRESSION_EFFECTIVE_US_SQL} < ?2 "
-                f"AND {IMPRESSION_PRESENTED_US_SQL} < ?2 "
-                f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1",
-                (primary_id, 1_800_000_000_000_000),
+                f"EXPLAIN QUERY PLAN {captured_preceding_sql[0]}"
             ).fetchall()
         ]
         plan_latest = [
             " ".join(str(part) for part in item)
             for item in con.execute(
-                "EXPLAIN QUERY PLAN "
-                "SELECT id,run_id,rank,score,propensity,presented_at,visible_at "
-                "FROM recommendation_impressions WHERE candidate_id=?1 "
-                f"ORDER BY {IMPRESSION_EFFECTIVE_US_SQL} DESC, id DESC LIMIT 1",
-                (primary_id,),
+                f"EXPLAIN QUERY PLAN {captured_latest_sql[0]}"
             ).fetchall()
         ]
-        assert any(
-            "idx_recommendation_impressions_effective_time" in line
-            for line in plan_preceding
+        search_preceding = [
+            line for line in plan_preceding if "recommendation_impressions" in line
+        ]
+        assert len(search_preceding) == 2
+        assert all(
+            "SEARCH recommendation_impressions USING INDEX idx_recommendation_impressions_effective_time"
+            in line
+            for line in search_preceding
         )
         assert not any("TEMP B-TREE" in line for line in plan_preceding)
         assert any(
-            "idx_recommendation_impressions_effective_time" in line
+            "SEARCH recommendation_impressions USING INDEX idx_recommendation_impressions_effective_time"
+            in line
             for line in plan_latest
         )
         assert not any("TEMP B-TREE" in line for line in plan_latest)
@@ -2894,3 +2905,416 @@ def test_zero_ratings_are_guarded_across_learning_personalization_and_llm_rerank
     disliked_titles = {item["title"] for item in payload["rated_reads_disliked"]}
     assert liked_titles == {"Loved Book"}
     assert disliked_titles == {"Quarter Star Disliked", "One Star Event Book"}
+
+
+def test_sql_impression_timestamp_us_matches_python_read_time_across_formats_and_invalid_inputs():
+    import sqlite3
+    from afterword_engine.database import sql_impression_timestamp_us
+    from afterword_engine.learning import _impression_cutoff_us, _read_time
+
+    samples = [
+        None,
+        "",
+        "   ",
+        "2026-03-10",
+        "2026/03/10",
+        "  2026/03/10  ",
+        "2026-03-10 12:34:56",
+        "2026-03-10T12:34:56",
+        "2026-03-10t12:34:56",
+        "2026-03-10t12:34:56z",
+        "2026-03-10T12:34:56Z",
+        "2026-03-10 12:34:56Z",
+        "2026-03-10T12:34:56+00:00",
+        "2026-03-10T12:34:56-05:00",
+        "2026-03-10T12:34:56+05:30",
+        "2026-03-10T12:34:56+0530",
+        "2026-03-10T12:34:56-0500",
+        "2026-03-10T12:34:56+02",
+        "2026-03-10T12:34:56-07",
+        "2026-03-10T12:34:56+05:30:00",
+        "2026-03-10T12:34",
+        "2026-03-10 12:34",
+        "2026-03-10T12:34Z",
+        "2026-03-10t12:34z",
+        "2026-03-10T12:34+02:00",
+        "2026-03-10T12:34+0200",
+        "2026-03-10T12:34+02",
+        "2026-03-10T12:34+05:30:00",
+        "2026-03-10T12:34:56.5Z",
+        "2026-03-10T12:34:56.12Z",
+        "2026-03-10T12:34:56.123Z",
+        "2026-03-10T12:34:56.123456Z",
+        "2026-03-10T12:34:56.123456789Z",
+        "2026-03-10T12:34:56.123456+02:00",
+        "2026-03-10T12:34:56.123456-0400",
+        "2026-03-10T12:34:56.123456+02",
+        "2026-03-10T12:34:56.123456+05:30:00",
+        "2026-03-10T12:34:56,123456Z",
+        "2026-03-10t12:34:56,5z",
+        "2026/03/10 12:34:56.654321Z",
+        "2026/03/10T12:34:56.654321+02:00",
+        "1969-12-31",
+        "1969-12-31T23:59:59.250000Z",
+        "1970-01-01T00:30:00.250000+01:00",
+        "2024-02-29T12:00:00Z",
+        "2026-02-29T12:00:00Z",
+        "2026-04-31T00:00:00Z",
+        "2026-03-10T24:00:00Z",
+        "2026-03-10T12:34:56.Z",
+        "2026-03-10T12:34:56.",
+        "2026-03-10T12:34:56.123xyz",
+        "2026-03-10_12:34:56Z",
+        "2026-03-10T12Z",
+        "20260310",
+        "2026-W11-2",
+        "not-a-date",
+        "2026-13-45T99:99:99Z",
+    ]
+    expr = sql_impression_timestamp_us("?1")
+    with sqlite3.connect(":memory:") as con:
+        for sample in samples:
+            sql_us = con.execute(f"SELECT {expr}", (sample,)).fetchone()[0]
+            parsed_dt, _ = _read_time(sample)
+            expected_us = (
+                None
+                if parsed_dt is None
+                else _impression_cutoff_us(parsed_dt, False)
+            )
+            assert sql_us == expected_us, (
+                f"Mismatch for {sample!r}: sql={sql_us!r}, python={expected_us!r}"
+            )
+
+
+def test_impression_tie_breaking_straddling_visible_at_and_manual_read_endpoints(
+    database,
+):
+    from afterword_engine.learning import (
+        _find_latest_impression,
+        _latest_preceding_impression,
+        _read_time,
+    )
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM reads")
+        tie_cand = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Tie Break Book','Tie Author',90,'recommended',?,'tie-break-book')",
+            (source_id,),
+        ).lastrowid
+        straddle_cand = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Straddle Book','Tie Author',92,'recommended',?,'straddle-book')",
+            (source_id,),
+        ).lastrowid
+        sibling_a = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Sibling Saga: Collector Edition','Tie Author',85,'recommended',?,'sibling-one')",
+            (source_id,),
+        ).lastrowid
+        sibling_b = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Sibling Saga: Annotated Edition','Tie Author',85,'recommended',?,'sibling-two')",
+            (source_id,),
+        ).lastrowid
+
+    # 1. Same-microsecond tie-breaking across distinct ISO/offset formats must pick id DESC.
+    tie_run_1 = create_recommendation_run([{"id": tie_cand, "score": 90}])
+    tie_run_2 = create_recommendation_run([{"id": tie_cand, "score": 90}])
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
+            "WHERE run_id=? AND candidate_id=?",
+            ("2026-03-09T20:00:00.500000+00:00", None, tie_run_1, tie_cand),
+        )
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
+            "WHERE run_id=? AND candidate_id=?",
+            ("2026-03-09 22:00:00.5+0200", "   ", tie_run_2, tie_cand),
+        )
+        latest_any = _find_latest_impression(con, tie_cand)
+        cutoff_dt, day_prec = _read_time("2026-03-10")
+        latest_prior = _latest_preceding_impression(con, tie_cand, cutoff_dt, day_prec)
+        assert latest_any["run_id"] == tie_run_2
+        assert latest_prior["run_id"] == tie_run_2
+
+    # 2. Straddling visible_at: presented_at < cutoff <= visible_at still precedes the read
+    # and outranks earlier exposures, while presented_at >= cutoff with clock-skewed
+    # visible_at < cutoff is strictly excluded.
+    straddle_older = create_recommendation_run([{"id": straddle_cand, "score": 92}])
+    straddle_winner = create_recommendation_run([{"id": straddle_cand, "score": 92}])
+    straddle_future_presented = create_recommendation_run(
+        [{"id": straddle_cand, "score": 92}]
+    )
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
+            "WHERE run_id=? AND candidate_id=?",
+            (
+                "2026-03-08T10:00:00Z",
+                "2026-03-08T10:05:00Z",
+                straddle_older,
+                straddle_cand,
+            ),
+        )
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
+            "WHERE run_id=? AND candidate_id=?",
+            (
+                "2026-03-09T10:00:00Z",
+                "2026-03-12T09:00:00Z",
+                straddle_winner,
+                straddle_cand,
+            ),
+        )
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
+            "WHERE run_id=? AND candidate_id=?",
+            (
+                "2026-03-11T10:00:00Z",
+                "2026-03-09T09:00:00Z",
+                straddle_future_presented,
+                straddle_cand,
+            ),
+        )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        marked = client.post(
+            f"/api/recommendations/{straddle_cand}/read",
+            json={"rating": 5.0, "read_at": "2026-03-10"},
+        )
+        assert marked.status_code == 200
+
+    manual_event = row(
+        "SELECT id,run_id,candidate_id,value FROM recommendation_events "
+        "WHERE candidate_id=? AND event_type='read'",
+        (straddle_cand,),
+    )
+    assert manual_event["run_id"] == straddle_winner
+
+    # 3. Candidate-level _candidate_rank_key tie-breaking: equal tier, status, score,
+    # and effective microsecond timestamp tie-breaks by higher impression id (and whitespace
+    # visible_at falls back to presented_at identically in SQL and Python).
+    sib_run_a = create_recommendation_run([{"id": sibling_a, "score": 85}])
+    sib_run_b = create_recommendation_run([{"id": sibling_b, "score": 85}])
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
+            "WHERE run_id=? AND candidate_id=?",
+            ("2026-03-09T18:00:00.250000Z", "   ", sib_run_a, sibling_a),
+        )
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at=?, visible_at=? "
+            "WHERE run_id=? AND candidate_id=?",
+            ("2026-03-09 19:00:00.25+01:00", None, sib_run_b, sibling_b),
+        )
+        sib_read_id = con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+            ("Sibling Saga", "Tie Author", 4.5, "2026-03-10", "goodreads_csv"),
+        ).lastrowid
+
+    summary = attribute_read_outcomes()
+    assert summary["reads_attributed"] >= 1
+    sib_event = row(
+        "SELECT run_id,candidate_id FROM recommendation_events WHERE event_key=?",
+        (f"read:{sib_read_id:08d}",),
+    )
+    assert (sib_event["run_id"], sib_event["candidate_id"]) == (sib_run_b, sibling_b)
+
+
+@pytest.mark.parametrize(
+    ("base_version", "pre_analyze", "insert_sibling_37"),
+    [
+        (5, False, False),
+        (20, True, False),
+        (36, False, False),
+        (36, True, False),
+        (36, True, True),
+    ],
+)
+def test_existing_profile_migration_upgrades_and_query_plans(
+    tmp_path,
+    monkeypatch,
+    base_version: int,
+    pre_analyze: bool,
+    insert_sibling_37: bool,
+):
+    import sqlite3
+    import afterword_engine.database as db_mod
+    import afterword_engine.learning as learning_mod
+    from afterword_engine.config import settings
+    from afterword_engine.database import (
+        IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION,
+        MIGRATIONS,
+        _execute_migration_script,
+        connect,
+        initialize,
+    )
+
+    profile_db = tmp_path / f"existing_v{base_version}_{int(pre_analyze)}_{int(insert_sibling_37)}.sqlite3"
+    monkeypatch.setattr(settings, "db", str(profile_db))
+
+    raw_con = sqlite3.connect(profile_db)
+    try:
+        raw_con.execute(
+            "CREATE TABLE schema_migrations ("
+            "version INTEGER PRIMARY KEY, "
+            "applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        for version, script in MIGRATIONS:
+            if version > base_version:
+                break
+            _execute_migration_script(raw_con, script)
+            raw_con.execute(
+                "INSERT INTO schema_migrations(version) VALUES(?)", (version,)
+            )
+
+        source_id = raw_con.execute(
+            "INSERT INTO sources(name, url, kind, enabled) "
+            "VALUES('Legacy Feed', 'https://example.com/legacy.xml', 'rss', 1) RETURNING id"
+        ).fetchone()[0]
+        cand_ids: list[int] = []
+        for idx in range(1, 21):
+            cid = raw_con.execute(
+                "INSERT INTO candidates(source_id, title, author, status, score, normalized_key) "
+                "VALUES(?, ?, ?, 'recommended', ?, ?) RETURNING id",
+                (
+                    source_id,
+                    f"Legacy Candidate {idx}",
+                    f"Legacy Author {idx}",
+                    80.0 + idx * 0.5,
+                    f"legacy-candidate-{idx}",
+                ),
+            ).fetchone()[0]
+            cand_ids.append(int(cid))
+
+        for run_idx in range(1, 81):
+            run_id = f"legacy-run-{run_idx:04d}"
+            raw_con.execute(
+                "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+                "VALUES(?, 'ranked_diverse_slate', '1', 3, '2026-02-01T00:00:00Z')",
+                (run_id,),
+            )
+            for offset in range(3):
+                cid = cand_ids[(run_idx + offset) % len(cand_ids)]
+                pres = (
+                    f"2026-02-{(run_idx % 28) + 1:02d}T12:00:00.{run_idx:06d}+00:00"
+                    if run_idx % 2 == 0
+                    else f"2026/02/{(run_idx % 28) + 1:02d} 14:00:00.{run_idx:06d}+0200"
+                )
+                vis = (
+                    f"2026-02-{(run_idx % 28) + 1:02d}t12:10:00,{run_idx:06d}z"
+                    if run_idx % 4 == 0
+                    else None
+                )
+                raw_con.execute(
+                    "INSERT INTO recommendation_impressions("
+                    "run_id, candidate_id, rank, score, propensity, presented_at, visible_at"
+                    ") VALUES(?, ?, ?, 88.0, 1.0, ?, ?)",
+                    (run_id, cid, offset + 1, pres, vis),
+                )
+
+        target_cand = cand_ids[0]
+        raw_con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) VALUES(?, ?, 5.0, '2026-03-01', 'goodreads_csv')",
+            ("Legacy Candidate 1", "Legacy Author 1"),
+        )
+        if pre_analyze:
+            raw_con.execute("ANALYZE")
+        raw_con.commit()
+    finally:
+        raw_con.close()
+
+    expected_index_version = IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION
+    if insert_sibling_37:
+        index_sql = dict(MIGRATIONS)[IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION]
+        prefix = [
+            item
+            for item in MIGRATIONS
+            if item[0] < IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION
+        ]
+        expected_index_version = IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION + 1
+        monkeypatch.setattr(
+            db_mod,
+            "MIGRATIONS",
+            [
+                *prefix,
+                (
+                    IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION,
+                    "CREATE INDEX IF NOT EXISTS idx_sibling_probe_noop ON reads(source);",
+                ),
+                (expected_index_version, index_sql),
+            ],
+        )
+
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        applied_versions = [
+            int(item[0])
+            for item in con.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            ).fetchall()
+        ]
+        assert applied_versions == list(range(1, expected_index_version + 1))
+
+        index_sql_row = con.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type='index' AND name='idx_recommendation_impressions_effective_time'"
+        ).fetchone()
+        assert index_sql_row is not None
+
+        stat_rows = con.execute(
+            "SELECT idx, stat FROM sqlite_stat1 "
+            "WHERE tbl='recommendation_impressions' AND idx='idx_recommendation_impressions_effective_time'"
+        ).fetchall()
+        assert len(stat_rows) == 1
+
+        captured_preceding: list[str] = []
+        captured_latest: list[str] = []
+        con.set_trace_callback(captured_preceding.append)
+        try:
+            learning_mod._latest_preceding_impression_before_cutoff(
+                con, target_cand, 1_800_000_000_000_000
+            )
+        finally:
+            con.set_trace_callback(None)
+        con.set_trace_callback(captured_latest.append)
+        try:
+            learning_mod._find_latest_impression(con, target_cand)
+        finally:
+            con.set_trace_callback(None)
+
+        plan_preceding = [
+            " ".join(str(part) for part in item)
+            for item in con.execute(
+                f"EXPLAIN QUERY PLAN {captured_preceding[0]}"
+            ).fetchall()
+        ]
+        plan_latest = [
+            " ".join(str(part) for part in item)
+            for item in con.execute(
+                f"EXPLAIN QUERY PLAN {captured_latest[0]}"
+            ).fetchall()
+        ]
+        for plan in (plan_preceding, plan_latest):
+            imp_steps = [line for line in plan if "recommendation_impressions" in line]
+            assert imp_steps
+            assert all(
+                "SEARCH recommendation_impressions USING INDEX idx_recommendation_impressions_effective_time"
+                in line
+                for line in imp_steps
+            )
+            assert not any("TEMP B-TREE" in line for line in plan)
+            assert not any(
+                "idx_recommendation_impressions_candidate_time" in line
+                for line in plan
+            )
+
+    summary = attribute_read_outcomes()
+    assert summary["reads_attributed"] == 1
+    assert summary["outcomes_created"] == 1
+
