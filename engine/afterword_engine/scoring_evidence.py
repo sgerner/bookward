@@ -11,89 +11,36 @@ import platform
 import re
 import zlib
 from collections.abc import Iterable, Mapping
-from functools import lru_cache
 from typing import Any
 
 import numpy as np
 
 from . import decision_evidence as _decision_evidence
+from . import evidence_archive as _evidence_archive
 from .embeddings import content_hash
 from .scoring import document
-
-try:
-    from . import evidence_archive as _evidence_archive
-except ImportError:  # pragma: no cover - active once #340 lands
-    _evidence_archive = None
 
 
 LOGGER = logging.getLogger(__name__)
 SCORING_BATCH_SCHEMA_VERSION = 2
-SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS = (
-    _evidence_archive.SUPPORTED_ARCHIVE_SCHEMA_VERSIONS
-    if _evidence_archive is not None
-    else frozenset({1, 2})
-)
+SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS = _evidence_archive.SUPPORTED_ARCHIVE_SCHEMA_VERSIONS
 MAX_SCORING_READS = 10_000
 MAX_SCORING_CANDIDATES = 5_000
 MAX_SCORING_VECTORS = 15_000
-MAX_SCORING_VECTOR_DIMENSIONS = (
-    _evidence_archive.MAX_VECTOR_DIMENSIONS
-    if _evidence_archive is not None
-    else 8_192
-)
+MAX_SCORING_VECTOR_DIMENSIONS = _evidence_archive.MAX_VECTOR_DIMENSIONS
 MAX_SCORING_VECTOR_BYTES = 64 * 1024 * 1024
 MAX_SCORING_JSON_BYTES = 16 * 1024 * 1024
 
-_RawJsonState = (
-    _evidence_archive.RawJsonState
-    if _evidence_archive is not None
-    else _decision_evidence._RawJsonState
-)
-_TrackedDict = (
-    _evidence_archive.TrackedDict
-    if _evidence_archive is not None
-    else _decision_evidence._TrackedDict
-)
-_TrackedList = (
-    _evidence_archive.TrackedList
-    if _evidence_archive is not None
-    else _decision_evidence._TrackedList
-)
-_wrap_tracked = (
-    _evidence_archive.wrap_tracked
-    if _evidence_archive is not None
-    else _decision_evidence._wrap_tracked
-)
-_canonical_json = (
-    _evidence_archive.canonical_json
-    if _evidence_archive is not None
-    else _decision_evidence._canonical_json
-)
-_json_value = (
-    _evidence_archive.json_value
-    if _evidence_archive is not None
-    else _decision_evidence._json_value
-)
-_identity_hash = (
-    _evidence_archive.identity_hash
-    if _evidence_archive is not None
-    else _decision_evidence._identity_hash
-)
-_safe_identifier = (
-    _evidence_archive.safe_identifier
-    if _evidence_archive is not None
-    else _decision_evidence._safe_identifier
-)
-_utc_now = (
-    _evidence_archive.utc_now
-    if _evidence_archive is not None
-    else _decision_evidence._utc_now
-)
-_EvidenceLimitError = (
-    _evidence_archive.EvidenceLimitError
-    if _evidence_archive is not None
-    else _decision_evidence._EvidenceLimitError
-)
+_RawJsonState = _evidence_archive.RawJsonState
+_TrackedDict = _evidence_archive.TrackedDict
+_TrackedList = _evidence_archive.TrackedList
+_wrap_tracked = _evidence_archive.wrap_tracked
+_canonical_json = _evidence_archive.canonical_json
+_json_value = _evidence_archive.json_value
+_identity_hash = _evidence_archive.identity_hash
+_safe_identifier = _evidence_archive.safe_identifier
+_utc_now = _evidence_archive.utc_now
+_EvidenceLimitError = _evidence_archive.EvidenceLimitError
 
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -126,34 +73,6 @@ def _is_hex64(value: Any) -> bool:
     return isinstance(value, str) and len(value) == 64 and bool(_HEX64_RE.fullmatch(value))
 
 
-@lru_cache(maxsize=64)
-def _vector_artifact_spec_bytes(
-    backend: str,
-    model: str,
-    dimensions: int,
-    encoding: str = "float32-le",
-) -> bytes:
-    if _evidence_archive is not None:
-        return _evidence_archive.vector_artifact_spec_bytes(
-            backend=backend,
-            model=model,
-            dimensions=dimensions,
-            encoding=encoding,
-        )
-    return json.dumps(
-        {
-            "backend": backend,
-            "model": model,
-            "dimensions": dimensions,
-            "encoding": encoding,
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
-
-
 def _compute_vector_digests(
     backend: str,
     model: str,
@@ -162,25 +81,16 @@ def _compute_vector_digests(
     *,
     encoding: str = "float32-le",
 ) -> tuple[str, str]:
-    if _evidence_archive is not None:
-        return _evidence_archive.compute_vector_digests(
-            backend=backend,
-            model=model,
-            dimensions=dimensions,
-            raw=raw,
-            encoding=encoding,
-        )
-    spec = _vector_artifact_spec_bytes(backend, model, dimensions, encoding)
-    return (
-        hashlib.sha256(spec + b"\0" + raw).hexdigest(),
-        hashlib.sha256(raw).hexdigest(),
+    return _evidence_archive.compute_vector_digests(
+        backend=backend,
+        model=model,
+        dimensions=dimensions,
+        raw=raw,
+        encoding=encoding,
     )
 
 
-def _archive_used_bytes(connection) -> int:
-    if _evidence_archive is not None:
-        return _evidence_archive.archive_used_bytes(connection)
-    return _decision_evidence._evidence_used_bytes(connection)
+_archive_used_bytes = _evidence_archive.archive_used_bytes
 
 
 def _snapshot(
@@ -189,81 +99,24 @@ def _snapshot(
     *,
     state: Any = None,
 ) -> dict[str, Any]:
-    if _evidence_archive is not None:
-        return _evidence_archive.snapshot_record(
-            item,
-            fields,
-            error_cls=_LimitError,
-            invalid_reason="invalid_input_row",
-            state=state,
-        )
-    if not isinstance(item, Mapping):
-        raise _LimitError("invalid_input_row")
-    pairs = [
-        (field, _json_value(item[field], state=state))
-        for field in fields
-        if field in item
-    ]
-    return _TrackedDict(pairs, state=state) if state is not None else dict(pairs)
+    return _evidence_archive.snapshot_record(
+        item,
+        fields,
+        error_cls=_LimitError,
+        invalid_reason="invalid_input_row",
+        state=state,
+    )
 
 
 def _vector_values(vector: Any) -> tuple[bytes, int]:
-    if _evidence_archive is not None:
-        return _evidence_archive.encode_float32_vector(
-            vector,
-            max_dimensions=MAX_SCORING_VECTOR_DIMENSIONS,
-            error_cls=_LimitError,
-        )
-    try:
-        values = np.asarray(vector, dtype=np.float32)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise _LimitError("invalid_vector") from exc
-    if (
-        values.ndim != 1
-        or not values.size
-        or values.size > MAX_SCORING_VECTOR_DIMENSIONS
-        or not np.isfinite(values).all()
-    ):
-        raise _LimitError("invalid_vector")
-    raw = values.astype(np.dtype("<f4"), copy=False).tobytes(order="C")
-    return raw, int(values.size)
+    return _evidence_archive.encode_float32_vector(
+        vector,
+        max_dimensions=MAX_SCORING_VECTOR_DIMENSIONS,
+        error_cls=_LimitError,
+    )
 
 
-def _vector_cache_rows(
-    connection, *, backend: str, model: str, entities: list[tuple[str, int]]
-):
-    if _evidence_archive is not None:
-        return _evidence_archive.query_embedding_cache_rows(
-            connection,
-            backend=backend,
-            model=model,
-            entities=entities,
-            batch_size=400,
-        )
-    found = {}
-    for entity_type in ("read", "candidate"):
-        entity_ids = [entity_id for kind, entity_id in entities if kind == entity_type]
-        for start in range(0, len(entity_ids), 400):
-            batch = entity_ids[start : start + 400]
-            if not batch:
-                continue
-            marks = ",".join("?" for _ in batch)
-            rows = connection.execute(
-                "SELECT entity_id,content_hash,dimensions FROM embeddings "
-                "WHERE entity_type=? AND backend=? AND model=? "
-                f"AND entity_id IN ({marks})",
-                (entity_type, backend, model, *batch),
-            ).fetchall()
-            found.update(
-                {
-                    (entity_type, int(row["entity_id"])): (
-                        str(row["content_hash"] or ""),
-                        0 if isinstance(row["dimensions"], bool) else int(row["dimensions"] or 0),
-                    )
-                    for row in rows
-                }
-            )
-    return found
+_vector_cache_rows = _evidence_archive.query_embedding_cache_rows
 
 
 def _incomplete(
@@ -714,19 +567,12 @@ def build_scoring_batch_evidence(
 
 
 def _bounded_list(values, limit: int, reason: str) -> list[Any]:
-    if _evidence_archive is not None:
-        return _evidence_archive.bounded_materialize(
-            values,
-            limit=limit,
-            error_cls=_LimitError,
-            reason=reason,
-        )
-    result = []
-    for value in values:
-        if len(result) >= limit:
-            raise _LimitError(reason)
-        result.append(value)
-    return result
+    return _evidence_archive.bounded_materialize(
+        values,
+        limit=limit,
+        error_cls=_LimitError,
+        reason=reason,
+    )
 
 
 def _validate_json_value_for_persist(value: Any, *, depth: int = 0) -> Any:
@@ -1211,50 +1057,14 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
         unique_vector_bytes: dict[str, int] = {}
         for _etype, _eid, _backend, _model, _dims, raw, artifact_hash, _vec_sha in vector_records:
             unique_vector_bytes.setdefault(artifact_hash, len(raw))
-        quota_bytes = int(_decision_evidence.MAX_STORED_EVIDENCE_BYTES)
-        rotation = _decision_evidence.rotate_recommendation_evidence_if_needed(
+        _evidence_archive.enforce_archive_quota(
             connection,
-            incoming_bytes=(
-                header_bytes
-                + len(packed)
-                + sum(unique_vector_bytes.values())
-                + reference_bytes
-                + read_reference_bytes
-            ),
-            max_bytes=quota_bytes,
+            unique_vector_bytes=unique_vector_bytes,
+            non_vector_bytes=header_bytes + len(packed) + reference_bytes + read_reference_bytes,
+            max_bytes=int(_decision_evidence.MAX_STORED_EVIDENCE_BYTES),
+            rotate_fn=_decision_evidence.rotate_recommendation_evidence_if_needed,
+            error_cls=_LimitError,
         )
-        existing_hashes: set[str] = set()
-        ordered_hashes = list(unique_vector_bytes)
-        for start in range(0, len(ordered_hashes), 400):
-            batch_hashes = ordered_hashes[start : start + 400]
-            marks = ",".join("?" for _ in batch_hashes)
-            existing_hashes.update(
-                str(row["artifact_hash"])
-                for row in connection.execute(
-                    f"SELECT artifact_hash FROM recommendation_evidence_vectors WHERE artifact_hash IN ({marks})",
-                    batch_hashes,
-                ).fetchall()
-            )
-        new_vector_bytes = sum(
-            byte_len
-            for artifact_hash, byte_len in unique_vector_bytes.items()
-            if artifact_hash not in existing_hashes
-        )
-        used_bytes = (
-            int(rotation["used_bytes_after"])
-            if isinstance(rotation, Mapping) and "used_bytes_after" in rotation
-            else _archive_used_bytes(connection)
-        )
-        if (
-            used_bytes
-            + header_bytes
-            + len(packed)
-            + new_vector_bytes
-            + reference_bytes
-            + read_reference_bytes
-            > quota_bytes
-        ):
-            raise _LimitError("storage_quota_exceeded")
     except _LimitError as exc:
         return _insert_incomplete(connection, batch_id=batch_id, evidence=evidence, reason=exc.reason)
     except Exception:
@@ -1282,23 +1092,28 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
             len(vector_records),
         ),
     )
-    for entity_type, entity_id, backend, model, dimensions, raw, artifact_hash, _vec_sha in vector_records:
-        connection.execute(
-            "INSERT OR IGNORE INTO recommendation_evidence_vectors("
-            "artifact_hash,backend,model,dimensions,encoding,vector) VALUES(?,?,?,?,?,?)",
-            (artifact_hash, backend, model, dimensions, "float32-le", raw),
-        )
-        stored = connection.execute(
-            "SELECT vector FROM recommendation_evidence_vectors WHERE artifact_hash=?",
-            (artifact_hash,),
-        ).fetchone()
-        if stored is None or bytes(stored["vector"]) != raw:
-            raise ValueError("Scoring vector artifact hash collision")
-        connection.execute(
-            "INSERT INTO scoring_batch_vectors(batch_id,entity_type,entity_id,artifact_hash) "
-            "VALUES(?,?,?,?)",
-            (batch_id, entity_type, entity_id, artifact_hash),
-        )
+    _evidence_archive.persist_vector_artifacts(
+        connection,
+        owner_id=batch_id,
+        vector_records=[
+            (
+                {
+                    "entity_type": entity_type,
+                    "entity_id": entity_id,
+                    "backend": backend,
+                    "model": model,
+                    "dimensions": dimensions,
+                },
+                raw,
+                artifact_hash,
+            )
+            for entity_type, entity_id, backend, model, dimensions, raw, artifact_hash, _vec_sha
+            in vector_records
+        ],
+        link_table="scoring_batch_vectors",
+        owner_column="batch_id",
+        collision_label="Scoring",
+    )
     for candidate_id, score, identity_hash, input_hash in candidate_records:
         connection.execute(
             "INSERT INTO scoring_batch_candidates(batch_id,candidate_id,score,identity_hash,input_content_hash) "
@@ -1366,43 +1181,15 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
             or len(set(to_read_ids)) != len(to_read_ids)
         ):
             raise ValueError("Scoring batch Goodreads shelf match manifest is invalid")
-    vectors = []
-    for descriptor in payload.get("vectors", []):
-        if not isinstance(descriptor, dict):
-            raise ValueError("Scoring batch vector manifest is invalid")
-        linked = connection.execute(
-            "SELECT v.backend,v.model,v.dimensions,v.encoding,v.vector "
-            "FROM scoring_batch_vectors r JOIN recommendation_evidence_vectors v "
-            "ON v.artifact_hash=r.artifact_hash WHERE r.batch_id=? AND r.entity_type=? "
-            "AND r.entity_id=? AND r.artifact_hash=?",
-            (
-                batch_id,
-                str(descriptor.get("entity_type") or ""),
-                int(descriptor.get("entity_id") or 0),
-                str(descriptor.get("artifact_hash") or ""),
-            ),
-        ).fetchone()
-        if linked is None:
-            raise ValueError("Scoring batch vector artifact is missing")
-        raw = bytes(linked["vector"])
-        dimensions = int(linked["dimensions"])
-        expected_artifact_hash, expected_vector_sha256 = _compute_vector_digests(
-            str(linked["backend"]),
-            str(linked["model"]),
-            dimensions,
-            raw,
-            encoding=str(linked["encoding"]),
-        )
-        if (
-            linked["encoding"] != "float32-le"
-            or len(raw) != dimensions * 4
-            or expected_artifact_hash != descriptor.get("artifact_hash")
-            or expected_vector_sha256 != descriptor.get("vector_sha256")
-        ):
-            raise ValueError("Scoring batch vector checksum does not match")
-        vectors.append({**descriptor, "vector_bytes": raw})
-    if len(vectors) != int(row["vector_count"]):
-        raise ValueError("Scoring batch vector count does not match")
+    vectors = _evidence_archive.load_verified_vectors(
+        connection,
+        owner_id=batch_id,
+        descriptors=payload.get("vectors", []),
+        expected_count=int(row["vector_count"]),
+        link_table="scoring_batch_vectors",
+        owner_column="batch_id",
+        artifact_label="scoring batch",
+    )
     candidates = [
         dict(item)
         for item in connection.execute(
