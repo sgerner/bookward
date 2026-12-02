@@ -265,6 +265,7 @@ def _runtime_source_lineage() -> dict[str, Any]:
         "identity.py",
         "ingestion.py",
         "learning.py",
+        "evidence_archive.py",
         "decision_evidence.py",
         "scoring_evidence.py",
     )
