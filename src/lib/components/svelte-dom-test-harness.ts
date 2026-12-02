@@ -14,6 +14,7 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 	'$app/state': `
 		export const page = {
 			url: new URL('http://bookward.test/'),
+			shallow: null,
 			params: {},
 			route: { id: '/' },
 			status: 200,
@@ -24,7 +25,11 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 		};
 	`,
 	'$app/navigation': `
-		export async function refreshAll() {}
+		export async function refreshAll() {
+			if (typeof window !== 'undefined' && typeof window.__mockRefreshAll === 'function') {
+				await window.__mockRefreshAll();
+			}
+		}
 		export async function goto(url, opts = {}) {
 			if (typeof window !== 'undefined' && url) {
 				const state = opts?.state ?? {};
@@ -33,6 +38,9 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 				} else {
 					window.history.pushState(state, '', String(url));
 				}
+			}
+			if (typeof window !== 'undefined' && typeof window.__mockGoto === 'function') {
+				await window.__mockGoto(url, opts);
 			}
 		}
 	`,

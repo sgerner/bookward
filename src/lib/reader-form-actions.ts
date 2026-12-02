@@ -234,6 +234,7 @@ export function createPendingActionSubmit<
 	) => OptimisticChange | void;
 	announceError: (message: string) => void;
 	shouldReloadSourceToggle?: (resultData?: Record<string, unknown>, formData?: FormData) => boolean;
+	reloadWorkspace?: () => Promise<void>;
 	onSuccess?: (params: {
 		key: string;
 		data?: TData;
@@ -311,11 +312,20 @@ export function createPendingActionSubmit<
 						})
 					: false;
 				const resetForm = succeeded && shouldResetPendingForm(options.key);
-				await update({
-					reset: resetForm,
-					navigate: false,
-					invalidateAll: reloadWorkspace
-				});
+				if (reloadWorkspace && options.reloadWorkspace) {
+					await options.reloadWorkspace();
+					await update({
+						reset: resetForm,
+						navigate: false,
+						invalidateAll: false
+					});
+				} else {
+					await update({
+						reset: resetForm,
+						navigate: false,
+						invalidateAll: reloadWorkspace
+					});
+				}
 				if (succeeded) {
 					if (!resetForm) {
 						clearTransientSecretInputs(formElement);

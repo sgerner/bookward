@@ -2,6 +2,13 @@ import { payloadErrorMessage } from "./client-errors.js";
 
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "maybe_later" | "rejected" | "read";
+export type HydratedOverviewSlices = {
+  discover: boolean;
+  saved: boolean;
+  decisions: boolean;
+  history: boolean;
+};
+export type HydrationTarget = "discover" | "saved" | "decisions" | "settings";
 export type ReadingHistorySort =
   | "recent"
   | "oldest"
@@ -386,6 +393,75 @@ export function isSameNavigationUrl(left: UrlLike, right: UrlLike): boolean {
     left.search === right.search &&
     left.hash === right.hash
   );
+}
+
+export function normalizeHydratedSlices(
+  hydrated?: Partial<HydratedOverviewSlices> | null,
+): HydratedOverviewSlices {
+  if (!hydrated || typeof hydrated !== "object") {
+    return {
+      discover: true,
+      saved: true,
+      decisions: true,
+      history: true,
+    };
+  }
+  return {
+    discover: hydrated.discover === true,
+    saved: hydrated.saved === true,
+    decisions: hydrated.decisions === true,
+    history: hydrated.history === true,
+  };
+}
+
+export function resolveNeededHydrationTarget(params: {
+  activeView: View;
+  decisionFilter: DecisionFilter;
+  hydrated: HydratedOverviewSlices;
+  restoreFenced?: boolean;
+}): HydrationTarget | null {
+  if (params.restoreFenced) return null;
+  if (params.activeView === "discover" && !params.hydrated.discover) {
+    return "discover";
+  }
+  if (params.activeView === "saved" && !params.hydrated.saved) {
+    return "saved";
+  }
+  if (
+    params.activeView === "decisions" &&
+    params.decisionFilter !== "read" &&
+    !params.hydrated.decisions
+  ) {
+    return "decisions";
+  }
+  if (params.activeView === "settings" && !params.hydrated.history) {
+    return "settings";
+  }
+  return null;
+}
+
+export function buildActiveWorkspaceReloadUrl(params: {
+  baseUrl: UrlLike;
+  activeView: View;
+  decisionFilter: DecisionFilter;
+  digestMode: boolean;
+  preserveDigestPeriod?: boolean;
+}): URL {
+  return buildViewUrl(params.baseUrl, {
+    view: params.activeView,
+    decisionFilter: params.decisionFilter,
+    digestMode: params.digestMode,
+    clearDigestPeriod: !params.preserveDigestPeriod,
+  });
+}
+
+export function shouldNavigateForWorkspaceReload(params: {
+  routedUrl: UrlLike;
+  shallowUrl?: UrlLike | null;
+  targetUrl: UrlLike;
+}): boolean {
+  if (params.shallowUrl) return true;
+  return !isSameNavigationUrl(params.routedUrl, params.targetUrl);
 }
 
 export type UrlNavigationControllerOptions = {
@@ -1371,6 +1447,7 @@ export type WorkspaceBookSlices<
   T extends { id: number; status: string; score?: number },
 > = {
   serverBooks: readonly T[];
+  serverShortlistBooks?: readonly T[];
   serverDecisions: readonly T[];
   digestReviewBooks: readonly T[];
   additionalDiscoverBooks: readonly T[];
@@ -1384,6 +1461,7 @@ export type AppliedBookStatusDeltas<
   T extends { id: number; status: string; score?: number },
 > = {
   serverBooks: T[];
+  serverShortlistBooks: T[];
   serverDecisions: T[];
   digestReviewBooks: T[];
   additionalDiscoverBooks: T[];
@@ -1399,6 +1477,63 @@ export type AppliedBookStatusDeltas<
 
 const isDecisionStatus = (status: string) =>
   status === "rejected" || status === "maybe_later";
+
+export const isShortlistBookStatus = (status: string) =>
+  status === "saved" || status === "imported";
+
+export function splitOverviewBooks<T extends { status: string }>(
+  books: readonly T[],
+): { discoverBooks: T[]; shortlistBooks: T[] } {
+  const discoverBooks: T[] = [];
+  const shortlistBooks: T[] = [];
+  for (const book of books) {
+    if (isShortlistBookStatus(book.status)) {
+      shortlistBooks.push(book);
+    } else {
+      discoverBooks.push(book);
+    }
+  }
+  return { discoverBooks, shortlistBooks };
+}
+
+export function collectShortlistBookIds<T extends { id: number; status: string }>(
+  lists: ReadonlyArray<readonly T[]>,
+): Set<number> {
+  const seen = new Set<number>();
+  const shortlistIds = new Set<number>();
+  for (const list of lists) {
+    for (const book of list) {
+      if (seen.has(book.id)) continue;
+      seen.add(book.id);
+      if (isShortlistBookStatus(book.status)) {
+        shortlistIds.add(book.id);
+      }
+    }
+  }
+  return shortlistIds;
+}
+
+export function computeShortlistTotalCount<
+  T extends { id: number; status: string },
+>(params: {
+  hydratedSaved: boolean;
+  serverShortlistCount: number;
+  baselineShortlistIds: ReadonlySet<number>;
+  effectiveBooks: readonly T[];
+}): number {
+  const effectiveShortlistCount = countDistinctStatusBooks(
+    [params.effectiveBooks],
+    isShortlistBookStatus,
+  );
+  if (params.hydratedSaved) {
+    return effectiveShortlistCount;
+  }
+  const unhydratedServerShortlistCount = Math.max(
+    0,
+    params.serverShortlistCount - params.baselineShortlistIds.size,
+  );
+  return unhydratedServerShortlistCount + effectiveShortlistCount;
+}
 
 export function countDistinctStatusBooks<
   T extends { id: number; status: string },
@@ -1445,6 +1580,7 @@ export function applyBookStatusDeltas<
     }
   };
   registerKnown(slices.serverBooks);
+  registerKnown(slices.serverShortlistBooks ?? []);
   registerKnown(slices.digestReviewBooks);
   registerKnown(slices.serverDecisions);
   registerKnown(slices.additionalDiscoverBooks);
@@ -1465,6 +1601,7 @@ export function applyBookStatusDeltas<
     });
 
   const nextServerBooks = patchList(slices.serverBooks);
+  const nextServerShortlistBooks = patchList(slices.serverShortlistBooks ?? []);
   const nextServerDecisions = patchList(slices.serverDecisions);
   const nextDigestBooks = patchList(slices.digestReviewBooks);
   const nextAdditionalDiscover = patchList(slices.additionalDiscoverBooks);
@@ -1486,6 +1623,9 @@ export function applyBookStatusDeltas<
   for (const book of nextServerBooks) inDiscoverSlices.add(book.id);
   for (const book of nextAdditionalDiscover) inDiscoverSlices.add(book.id);
 
+  const inShortlistSlice = new Set<number>();
+  for (const book of nextServerShortlistBooks) inShortlistSlice.add(book.id);
+
   const inDecisionSlices = new Set<number>();
   for (const book of nextServerDecisions) inDecisionSlices.add(book.id);
   for (const book of nextAdditionalDecisions) inDecisionSlices.add(book.id);
@@ -1505,7 +1645,13 @@ export function applyBookStatusDeltas<
     }
 
     if (nextStatus === "saved" || nextStatus === "imported") {
-      if (!inDiscoverSlices.has(id) && !inDecisionSlices.has(id)) {
+      if (slices.serverShortlistBooks !== undefined) {
+        if (!inShortlistSlice.has(id)) {
+          nextServerShortlistBooks.unshift(updatedBook);
+          inShortlistSlice.add(id);
+        }
+        nextDetachedBooks.delete(id);
+      } else if (!inDiscoverSlices.has(id) && !inDecisionSlices.has(id)) {
         nextDetachedBooks.set(id, updatedBook);
       }
       continue;
@@ -1550,6 +1696,7 @@ export function applyBookStatusDeltas<
 
   return {
     serverBooks: nextServerBooks,
+    serverShortlistBooks: nextServerShortlistBooks,
     serverDecisions: nextServerDecisions,
     digestReviewBooks: nextDigestBooks,
     additionalDiscoverBooks: nextAdditionalDiscover,
@@ -1589,6 +1736,7 @@ export function applySourceEnabledToBookSlices<
   toggle: { id: number; enabled: boolean; isDefault?: boolean },
 ): {
   serverBooks: T[];
+  serverShortlistBooks: T[];
   serverDecisions: T[];
   digestReviewBooks: T[];
   additionalDiscoverBooks: T[];
@@ -1618,6 +1766,7 @@ export function applySourceEnabledToBookSlices<
   }
   return {
     serverBooks: patchList(slices.serverBooks),
+    serverShortlistBooks: patchList(slices.serverShortlistBooks ?? []),
     serverDecisions: patchList(slices.serverDecisions),
     digestReviewBooks: patchList(slices.digestReviewBooks),
     additionalDiscoverBooks: patchList(slices.additionalDiscoverBooks),

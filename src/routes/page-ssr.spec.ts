@@ -459,4 +459,58 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(settingsRender.body).toContain('id="csv-import-settings"');
     expect(settingsRender.body).toContain('action="?/importCsv"');
   });
+
+  it("renders accessible loading states and exact server shortlist badge counts for unhydrated views without flashing false empty states", () => {
+    const unhydratedBase = () => ({
+      ...createPageData(),
+      books: [],
+      decisions: [],
+      history: [],
+      shortlistCount: 7,
+      hydrated: {
+        discover: false,
+        saved: false,
+        decisions: false,
+        history: false,
+      },
+    });
+
+    mockPage.url = new URL("http://bookward.test/?view=discover");
+    mockPage.shallow = null;
+    const discoverSsr = render(Page, {
+      props: { data: unhydratedBase() as never, form: null },
+    }).body;
+    expect(discoverSsr).toContain("Loading recommendations…");
+    expect(discoverSsr).toContain('aria-busy="true"');
+    expect(discoverSsr).not.toContain("Set up your recommendations");
+    expect(discoverSsr).not.toContain("You are all caught up");
+    expect(discoverSsr).toContain(">7<");
+
+    mockPage.url = new URL("http://bookward.test/?view=saved");
+    mockPage.shallow = null;
+    const savedSsr = render(Page, {
+      props: { data: unhydratedBase() as never, form: null },
+    }).body;
+    expect(savedSsr).toContain("Loading your shortlist…");
+    expect(savedSsr).not.toContain("Your shortlist is empty");
+    expect(savedSsr).toContain(">7<");
+
+    mockPage.url = new URL("http://bookward.test/?view=decisions");
+    mockPage.shallow = null;
+    const decisionsSsr = render(Page, {
+      props: { data: unhydratedBase() as never, form: null },
+    }).body;
+    expect(decisionsSsr).toContain("Loading past decisions…");
+    expect(decisionsSsr).not.toContain("No past decisions");
+    expect(decisionsSsr).toContain(">7<");
+
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+    const settingsSsr = render(Page, {
+      props: { data: unhydratedBase() as never, form: null },
+    }).body;
+    expect(settingsSsr).toContain("Loading recent reads…");
+    expect(settingsSsr).not.toContain("No read books imported yet");
+    expect(settingsSsr).toContain(">7<");
+  });
 });
