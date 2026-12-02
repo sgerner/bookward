@@ -51,6 +51,7 @@ export function parseStarRating(raw: unknown): ParsedValue<number | null> {
 }
 
 export const parseWholeStarRating = parseStarRating;
+export const parseQuarterStarRating = parseStarRating;
 
 export function parseReadingHistoryId(raw: unknown): ParsedValue<number> {
   if (typeof raw === "boolean") {

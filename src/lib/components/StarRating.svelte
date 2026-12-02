@@ -42,10 +42,17 @@
 	const resolvedSelectOnMove = $derived(selectOnMove ?? onchange === undefined);
 	const ratings = $derived(Array.from({ length: max }, (_, index) => index + 1));
 	const quarterRatings = $derived(Array.from({ length: max * 4 }, (_, index) => (index + 1) / 4));
-	const normalizedValue = $derived(isQuarterStarRating(value, max) ? value : null);
+	const normalizedValue = $derived(
+		typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= max
+			? value
+			: null,
+	);
 	const hasRating = $derived(normalizedValue !== null);
 	const isFractional = $derived(
 		normalizedValue !== null && !Number.isInteger(normalizedValue),
+	);
+	const isNonQuarterImported = $derived(
+		normalizedValue !== null && !isQuarterStarRating(normalizedValue, max),
 	);
 	const checkedValue = $derived(
 		normalizedValue !== null
@@ -71,15 +78,11 @@
 		ratingGroup?.focusFirst();
 	}
 
-	function starFillPercent(starRating: number, current: number | null): 0 | 25 | 50 | 75 | 100 {
-		if (current === null) return 0;
-		const fraction = Math.min(1, Math.max(0, current - (starRating - 1)));
-		const pct = Math.round(fraction * 100);
-		if (pct <= 0) return 0;
-		if (pct <= 25) return 25;
-		if (pct <= 50) return 50;
-		if (pct <= 75) return 75;
-		return 100;
+	function starFillPercent(starRating: number, current: number | null): number {
+		if (current === null || current <= starRating - 1) return 0;
+		if (current >= starRating) return 100;
+		const fraction = current - (starRating - 1);
+		return Math.min(99, Math.max(1, Math.round(fraction * 100)));
 	}
 
 	function resolveRadioTrigger(): HTMLElement | null {
@@ -104,16 +107,18 @@
 			lastRadioTrigger = null;
 			return;
 		}
-		value = clearToNull ? null : 0;
+		const cleared = clearToNull ? null : 0;
 		onchange?.(null, trigger, false);
+		value = cleared;
 	}
 
 	function handleFineSelectChange(event: Event & { currentTarget: HTMLSelectElement }) {
 		const raw = event.currentTarget.value;
 		if (!raw) {
 			if (normalizedValue !== null) {
-				value = clearToNull ? null : 0;
+				const cleared = clearToNull ? null : 0;
 				onchange?.(null, event.currentTarget, false);
+				value = cleared;
 			}
 			return;
 		}
@@ -219,9 +224,10 @@
 	<select
 		id={fineSelectId}
 		{disabled}
+		aria-busy={busy}
 		data-rating-select={groupKey}
 		value={fineSelectValue}
-		class={`star-rating-select select w-auto max-w-full preset-tonal-surface disabled:cursor-not-allowed disabled:opacity-60 ${
+		class={`star-rating-select select min-w-0 w-auto max-w-full preset-tonal-surface disabled:cursor-not-allowed disabled:opacity-60 ${
 			resolvedSize === 'sm'
 				? 'min-h-9 rounded-lg py-1 pl-2.5 pr-7 text-xs'
 				: 'min-h-11 rounded-xl py-1.5 pl-3 pr-8 text-sm'
@@ -229,6 +235,11 @@
 		onchange={handleFineSelectChange}
 	>
 		<option value="">Unrated</option>
+		{#if isNonQuarterImported && normalizedValue !== null}
+			<option value={String(normalizedValue)} disabled>
+				{starButtonLabel(normalizedValue)} (imported)
+			</option>
+		{/if}
 		{#each quarterRatings as step (step)}
 			<option value={String(step)}>
 				{starButtonLabel(step)}

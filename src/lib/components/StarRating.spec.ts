@@ -72,6 +72,7 @@ describe('shared StarRating component', () => {
 
 		expect(body).not.toMatch(/<div[^>]*data-rating-group="recent-10"[^>]*aria-busy/);
 		expect(body).toMatch(/<div[^>]*role="radiogroup"[^>]*aria-busy="true"/);
+		expect(body).toMatch(/<select[^>]*aria-busy="true"[^>]*data-rating-select="recent-10"/);
 		expect(body).toMatch(/<button[^>]*aria-busy="true"[^>]*data-rating-clear="recent-10"/);
 		expect(body).not.toContain('aria-describedby=');
 		expect(body.match(/data-active="true"/g)).toHaveLength(4);
@@ -134,13 +135,29 @@ describe('shared StarRating component', () => {
 		expect(threeQuarters).toMatch(/<option value="3\.75" selected(?:="")?>3\.75 stars<\/option>/);
 		expect(threeQuarters).toContain('Clear rating');
 
-		const invalidDecimal = render(StarRating, {
-			props: { value: 3.33, label: 'Malformed Rating', groupKey: 'history-14' },
+		const importedDecimal = render(StarRating, {
+			props: { value: 3.33, label: 'Rating for Imported Decimal', groupKey: 'history-14' },
 		}).body;
-		expect(invalidDecimal.match(/data-fill="0"/g)).toHaveLength(5);
-		expect(invalidDecimal).not.toContain('aria-describedby=');
-		expect(invalidDecimal).not.toContain('Clear rating');
-		expect(invalidDecimal).toMatch(/<option value="" selected(?:="")?>Unrated<\/option>/);
+		expect(importedDecimal).toContain('3.33 out of 5 stars');
+		expect(importedDecimal.match(/data-fill="100"/g)).toHaveLength(3);
+		expect(importedDecimal).toContain(
+			'data-rating-star="history-14-4" data-active="false" data-partial="true" data-fill="33"',
+		);
+		expect(importedDecimal).toContain('aria-label="3 stars" aria-checked="true" tabindex="0"');
+		expect(importedDecimal).toMatch(
+			/<option value="3\.33" disabled(?:="")? selected(?:="")?>3\.33 stars \(imported\)<\/option>/,
+		);
+		expect(importedDecimal).toContain('Clear rating');
+
+		for (const outOfRange of [0, -1, 6, Number.NaN]) {
+			const invalid = render(StarRating, {
+				props: { value: outOfRange, label: 'Out of Range', groupKey: 'history-15' },
+			}).body;
+			expect(invalid.match(/data-fill="0"/g)).toHaveLength(5);
+			expect(invalid).not.toContain('aria-describedby=');
+			expect(invalid).not.toContain('Clear rating');
+			expect(invalid).toMatch(/<option value="" selected(?:="")?>Unrated<\/option>/);
+		}
 	});
 
 	it('maintains >= 36px touch targets, pairs the quarter-star selector with a label, and preserves forced-colors and reduced-motion rules', () => {
@@ -148,7 +165,9 @@ describe('shared StarRating component', () => {
 			props: { value: 1.5, label: 'Rating for Small Card', groupKey: 'history-99' },
 		}).body;
 		expect(sm).toContain('size-9');
-		expect(sm).toContain('star-rating-select select w-auto max-w-full preset-tonal-surface disabled:cursor-not-allowed disabled:opacity-60 min-h-9');
+		expect(sm).toContain(
+			'star-rating-select select min-w-0 w-auto max-w-full preset-tonal-surface disabled:cursor-not-allowed disabled:opacity-60 min-h-9',
+		);
 		expect(sm).toMatch(/<label for="([^"]+)" class="sr-only">Rating for Small Card in 0\.25-star steps<\/label>\s*<select id="\1"/);
 
 		const md = render(StarRating, {

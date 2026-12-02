@@ -1017,3 +1017,91 @@ def test_migration_34_repairs_stored_zero_ratings_updates_outcomes_preserves_met
 
     initialize(seed_demo=False)
     assert rows("SELECT id FROM jobs WHERE kind='score'") == []
+
+
+def test_mark_read_and_history_edit_quarter_star_validation_and_imported_value_preservation(
+    database,
+):
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+
+    csv_payload = (
+        "Title,Authors,Read Status,Last Date Read,Star Rating\n"
+        '"Imported Non-Quarter","Author One",read,2026/04/10,3.33\n'
+        '"Imported Quarter","Author Two",read,2026/04/12,4.25\n'
+    ).encode("utf-8")
+    import_resp = client.post(
+        "/api/import/csv",
+        files={"file": ("storygraph.csv", csv_payload, "text/csv")},
+    )
+    assert import_resp.status_code == 200
+
+    history_items = {item["title"]: item for item in client.get("/api/reading-history").json()}
+    non_quarter_id = int(history_items["Imported Non-Quarter"]["id"])
+    quarter_id = int(history_items["Imported Quarter"]["id"])
+    assert history_items["Imported Non-Quarter"]["rating"] == pytest.approx(3.33)
+    assert history_items["Imported Quarter"]["rating"] == pytest.approx(4.25)
+
+    # Updating read_at on an imported non-quarter row preserves its lossless imported rating
+    date_update = client.put(
+        f"/api/reading-history/{non_quarter_id}",
+        json={"read_at": "2026-05-01"},
+    )
+    assert date_update.status_code == 200
+    assert date_update.json()["rating"] == pytest.approx(3.33)
+    assert row("SELECT rating FROM reads WHERE id=?", (non_quarter_id,))["rating"] == pytest.approx(
+        3.33
+    )
+
+    # Interactive edits reject unsupported steps without mutating the preserved imported rating
+    for unsupported in (0.1, 3.3, 3.33, 4.3, 0, -0.25, 5.25, "3.33", "4.3"):
+        rejected = client.put(
+            f"/api/reading-history/{non_quarter_id}",
+            json={"rating": unsupported},
+        )
+        assert rejected.status_code == 422
+    assert row("SELECT rating FROM reads WHERE id=?", (non_quarter_id,))["rating"] == pytest.approx(
+        3.33
+    )
+
+    # Mark Read accepts quarter-star steps, rejects unsupported steps, and preserves already-imported ratings when rating is omitted
+    with transaction() as con:
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        cand_new = con.execute(
+            "INSERT INTO candidates(title,author,status,score,source_id,normalized_key) "
+            "VALUES('Fresh Recommendation','Author Three','recommended',88,?,?)",
+            (source_id, "fresh recommendation::author three"),
+        ).lastrowid
+        cand_existing = con.execute(
+            "INSERT INTO candidates(title,author,status,score,source_id,normalized_key) "
+            "VALUES('Imported Non-Quarter','Author One','recommended',87,?,?)",
+            (source_id, "imported non-quarter::author one"),
+        ).lastrowid
+
+    for unsupported in (0.1, 3.33, 4.3, 0, -0.25, 5.25, "4.3"):
+        bad_mark = client.post(
+            f"/api/recommendations/{cand_new}/read",
+            json={"rating": unsupported},
+        )
+        assert bad_mark.status_code == 422
+
+    blank_mark = client.post(f"/api/recommendations/{cand_new}/read", json={"rating": ""})
+    assert blank_mark.status_code == 400
+
+    good_mark = client.post(
+        f"/api/recommendations/{cand_new}/read",
+        json={"rating": 3.75},
+    )
+    assert good_mark.status_code == 200
+    assert good_mark.json()["rating"] == pytest.approx(3.75)
+
+    preserve_mark = client.post(
+        f"/api/recommendations/{cand_existing}/read",
+        json={"historical": True},
+    )
+    assert preserve_mark.status_code == 200
+    assert preserve_mark.json()["already_present"] is True
+    assert preserve_mark.json()["rating"] == pytest.approx(3.33)
+    assert row("SELECT rating FROM reads WHERE id=?", (quarter_id,))["rating"] == pytest.approx(
+        4.25
+    )
