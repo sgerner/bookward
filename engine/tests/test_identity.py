@@ -16,12 +16,28 @@ from afterword_engine.identity import (
     book_identity_match_index,
     book_identity_matches,
     book_openlibrary_work_id,
+    book_row_exact_and_prefix_match_keys,
     book_row_identity_match_keys,
     normalize_key,
     read_metadata_identity_hash,
 )
 from afterword_engine.main import recommendation_list
 from afterword_engine.scoring import score_all
+
+
+def test_read_identity_matches_precomputed_keys_with_unknown_author_fallback():
+    index = ReadIdentityIndex.from_reads([
+        {"title": "Dune", "author": "Frank Herbert"},
+        {"title": "A Book Without Attribution", "author": "Unknown author"},
+    ])
+    for candidate, expected in [
+        ({"title": "Dune: A Novel", "author": "Frank Herbert"}, True),
+        ({"title": "Dune: Messiah", "author": "Frank Herbert"}, False),
+        ({"title": "A Book Without Attribution", "author": "Example Author"}, True),
+    ]:
+        keys = book_row_exact_and_prefix_match_keys(candidate)
+        assert index.matches(candidate) is expected
+        assert index.matches(candidate, candidate_keys=keys) is expected
 
 
 @pytest.fixture()
@@ -1287,6 +1303,86 @@ def test_article_led_subtitle_sequels_do_not_match_each_other(database):
         gunslinger_cid: "rejected",
         drawing_cid: "recommended",
     }
+
+
+def test_series_volume_two_plus_guards_preserve_sequels_across_identity_and_serving(database):
+    from afterword_engine.identity import derive_series_label
+
+    # Series-named Volume 2+ titles remain distinct from Volume 1 / bare series title
+    # across parenthetical, audio, colon-book-of, and bare volume notations.
+    assert book_identity("Foundation (Foundation, #1)", "Isaac Asimov") == book_identity(
+        "Foundation", "Isaac Asimov"
+    )
+    assert book_identity("Foundation (Foundation, #2)", "Isaac Asimov") != book_identity(
+        "Foundation", "Isaac Asimov"
+    )
+    assert book_identity("Heartstopper (Heartstopper, Book Two)", "Alice Oseman") != book_identity(
+        "Heartstopper", "Alice Oseman"
+    )
+    assert book_identity("Heartstopper (Vol. 2)", "Alice Oseman") == book_identity(
+        "Heartstopper (Heartstopper, #2)", "Alice Oseman"
+    )
+    assert book_identity(
+        "The Expanse: The Expanse, Book 2 (Unabridged)", "James S. A. Corey"
+    ) != book_identity("The Expanse", "James S. A. Corey")
+    assert book_identity(
+        "The Expanse: Books, Book 2 (Unabridged)", "James S. A. Corey"
+    ) != book_identity("The Expanse: Books, Book 1 (Unabridged)", "James S. A. Corey")
+    assert book_identity("Dune: Book II of the Dune Series", "Frank Herbert") != book_identity(
+        "Dune", "Frank Herbert"
+    )
+
+    # Distinct standalone sequel titles still match their bare title.
+    assert book_identity("Caliban's War (The Expanse, #2)", "James S. A. Corey") == book_identity(
+        "Caliban's War", "James S. A. Corey"
+    )
+
+    # ReadIdentityIndex returns False for unread Volume 2+ when only Volume 1 is read.
+    vol1_reads = ReadIdentityIndex.from_reads(
+        [
+            {"title": "Foundation (Foundation, #1)", "author": "Isaac Asimov"},
+            {"title": "Heartstopper, Volume 1", "author": "Alice Oseman"},
+            {"title": "The Expanse: Books, Book 1", "author": "James S. A. Corey"},
+        ]
+    )
+    assert vol1_reads.matches({"title": "Foundation", "author": "Isaac Asimov"})
+    assert not vol1_reads.matches({"title": "Foundation (Foundation, #2)", "author": "Isaac Asimov"})
+    assert not vol1_reads.matches(
+        {"title": "Heartstopper (Heartstopper, #2)", "author": "Alice Oseman"}
+    )
+    assert not vol1_reads.matches({"title": "Heartstopper (Vol. 2)", "author": "Alice Oseman"})
+    assert not vol1_reads.matches(
+        {"title": "The Expanse: Books, Book 2 (Unabridged)", "author": "James S. A. Corey"}
+    )
+
+    # Stateless series_label extraction formats series & volume without guessing unnumbered order.
+    assert derive_series_label("Caliban's War (The Expanse, #2)") == "The Expanse #2"
+    assert derive_series_label("Heartstopper (Vol. 2)") == "Vol. 2"
+    assert derive_series_label("Heartstopper (Vol. 2)", ["series:heartstopper"]) == "Heartstopper #2"
+    assert derive_series_label("Hell Bent", ["Fantasy", "series:alex_stern"]) == "Alex Stern"
+    assert derive_series_label("Standalone Book", ["Literary Fiction"]) is None
+
+    # Serving layer keeps unread Volume 2+ visible in Discover while hiding read Volume 1.
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,5,'goodreads_csv')",
+            ("Heartstopper, Volume 1", "Alice Oseman"),
+        )
+
+    vol1_cid = add_candidate("Heartstopper (Heartstopper, #1)", "Alice Oseman", score=97)
+    vol2_cid = add_candidate("Heartstopper (Heartstopper, #2)", "Alice Oseman", score=95)
+    vol3_cid = add_candidate("Heartstopper: Heartstopper, Book 3 (Unabridged)", "Alice Oseman", score=93)
+    with transaction() as con:
+        con.executemany(
+            "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+            [(vol1_cid,), (vol2_cid,), (vol3_cid,)],
+        )
+
+    served = recommendation_list(status="recommended", limit=None)
+    assert [item["id"] for item in served] == [vol2_cid, vol3_cid]
+    assert [item["series_label"] for item in served] == ["Heartstopper #2", "Heartstopper #3"]
 
 
 def test_asymmetric_identity_lookup_rejects_sequel_prefix_collisions_and_keeps_bare_matches():

@@ -15,7 +15,7 @@ import hashlib
 import json
 import re
 import weakref
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from urllib.parse import urlencode, urlparse
 
 import httpx
@@ -32,7 +32,7 @@ from .identity import (
 )
 from .isbn import canonical_isbn, isbn_parts
 from .security import safe_error_message
-from .subjects import normalize_subjects
+from .subjects import extract_series_subjects, normalize_subjects
 
 OPEN_LIBRARY_SEARCH = "https://openlibrary.org/search.json"
 GOOGLE_BOOKS_SEARCH = "https://www.googleapis.com/books/v1/volumes"
@@ -107,7 +107,7 @@ def _classify_catalog_http_error(response: httpx.Response) -> str:
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 async def _openlibrary_rate_sleep(delay: float) -> None:
@@ -458,6 +458,17 @@ def _catalog_genres(value: object, limit: int = 8) -> list[str]:
     return [_clean_metadata_text(genre, 80) for genre in values]
 
 
+_UNKNOWN_COVER_AUTHOR_RE = re.compile(
+    r"^(?:unknown(?:\s+author)?|n/?a|none|null|various(?:\s+authors?)?|anonymous|staff)$",
+    re.IGNORECASE,
+)
+
+
+def _is_unknown_cover_author(value: object) -> bool:
+    cleaned = _clean_metadata_text(value, 300)
+    return len(cleaned) < 2 or bool(_UNKNOWN_COVER_AUTHOR_RE.fullmatch(cleaned))
+
+
 def _author_display(value: object) -> str:
     if isinstance(value, str):
         return value
@@ -511,7 +522,7 @@ _MIN_WORK_PUBLICATION_YEAR = 1000
 
 
 def _max_work_publication_year(today: date | None = None) -> int:
-    current_year = (today or datetime.now(timezone.utc).date()).year
+    current_year = (today or datetime.now(UTC).date()).year
     return current_year + 1
 
 
@@ -599,7 +610,13 @@ async def _lookup_open_library_record(
             mismatched_identifiers += 1
             continue
         authors = doc.get("author_name")
-        if not _title_matches(wanted, doc.get("title")) or not _author_matches(author, authors):
+        catalog_author = _author_display(authors)
+        author_ok = (
+            bool(isbn and not _is_unknown_cover_author(catalog_author))
+            if _is_unknown_cover_author(author)
+            else _author_matches(author, authors)
+        )
+        if not _title_matches(wanted, doc.get("title")) or not author_ok:
             continue
         release_date, date_kind, release_date_source_field = _openlibrary_publication_date(doc)
         synopsis = _clean_metadata_text(doc.get("description"))
@@ -608,7 +625,22 @@ async def _lookup_open_library_record(
         description_kind = "synopsis" if synopsis else "opening_sentence" if opening_sentence else ""
         provider_id = str(doc.get("key") or "")
         genres = _catalog_genres(doc.get("subject"), limit=METADATA_GENRE_LIMIT)
+        series_tags = extract_series_subjects(doc.get("subject"))
         identifiers = _isbn_provenance_values(isbn, returned_isbns)
+        raw_payload: dict[str, object] = {
+            "key": provider_id,
+            "title": _clean_metadata_text(doc.get("title"), 500),
+            "authors": [_clean_metadata_text(value, 300) for value in (authors if isinstance(authors, list) else [authors]) if value],
+            "description": synopsis,
+            "opening_sentence": opening_sentence,
+            "genres": genres,
+            "identifiers": identifiers,
+            "publication_date": _clean_metadata_text(doc.get(release_date_source_field), 40) if release_date else "",
+            "publication_date_source_field": release_date_source_field if release_date else "",
+            "cover_id": str(doc.get("cover_i") or "")[:40],
+        }
+        if series_tags:
+            raw_payload["series_tags"] = series_tags
         matched.append({
             "cover_url": cover_url_from_open_library(doc.get("cover_i")),
             "description": description,
@@ -625,18 +657,7 @@ async def _lookup_open_library_record(
             "title_match": 1.0,
             "author_match": 1.0,
             "_fetched_at": trace["fetched_at"],
-            "_source_payload": _bounded_source_payload({
-                "key": provider_id,
-                "title": _clean_metadata_text(doc.get("title"), 500),
-                "authors": [_clean_metadata_text(value, 300) for value in (authors if isinstance(authors, list) else [authors]) if value],
-                "description": synopsis,
-                "opening_sentence": opening_sentence,
-                "genres": genres,
-                "identifiers": identifiers,
-                "publication_date": _clean_metadata_text(doc.get(release_date_source_field), 40) if release_date else "",
-                "publication_date_source_field": release_date_source_field if release_date else "",
-                "cover_id": str(doc.get("cover_i") or "")[:40],
-            }),
+            "_source_payload": _bounded_source_payload(raw_payload),
         })
     trace["matched_count"] = len(matched)
     trace["mismatched_identifier_count"] = mismatched_identifiers
@@ -753,7 +774,13 @@ async def _lookup_google_books_record(
         if isbn and not _query_isbn_matches(isbn, identifiers):
             mismatched_identifiers += 1
             continue
-        if not _title_matches(wanted, info.get("title")) or not _author_matches(author, info.get("authors")):
+        catalog_author = _author_display(info.get("authors"))
+        author_ok = (
+            bool(isbn and not _is_unknown_cover_author(catalog_author))
+            if _is_unknown_cover_author(author)
+            else _author_matches(author, info.get("authors"))
+        )
+        if not _title_matches(wanted, info.get("title")) or not author_ok:
             continue
         release_date, date_kind = _publication_date(info.get("publishedDate"))
         description = _clean_metadata_text(info.get("description"))
@@ -942,6 +969,7 @@ async def resolve_book_metadata(
         "work_id": "",
         "catalog_title": "",
         "catalog_author": "",
+        "resolved_author": "",
         "title_match": 0.0,
         "author_match": 0.0,
         "description_provider": "",
@@ -961,13 +989,19 @@ async def resolve_book_metadata(
     traces: list[dict[str, object]] = []
     records: list[dict[str, object]] = []
     has_source_isbn = bool(source_isbn13 or source_isbn10)
+    author_is_unknown = _is_unknown_cover_author(author)
     if (
-        needs_description
-        or needs_release_date
-        or needs_genres
-        or not supplied_url
-        or (prefer_isbn_cover and has_source_isbn)
-    ) and title and author:
+        (
+            needs_description
+            or needs_release_date
+            or needs_genres
+            or not supplied_url
+            or (prefer_isbn_cover and has_source_isbn)
+            or (author_is_unknown and has_source_isbn)
+        )
+        and title
+        and (not author_is_unknown or has_source_isbn)
+    ):
         async def _lookup_provider_with_fallback(lookup):
             provider_traces: list[dict[str, object]] = []
 
@@ -998,7 +1032,7 @@ async def resolve_book_metadata(
             trace = record.get("_fetch_trace")
             if isinstance(trace, dict):
                 provider_traces.append(trace)
-            if not record.get("provider") and has_source_isbn:
+            if not record.get("provider") and has_source_isbn and not author_is_unknown:
                 # An ISBN miss or contradiction can still be followed by an
                 # identity-verified title/author query. The ISBN result itself
                 # is never accepted when its returned identifier disagrees.
@@ -1013,6 +1047,7 @@ async def resolve_book_metadata(
             elif (
                 prefer_isbn_cover
                 and has_source_isbn
+                and not author_is_unknown
                 and not supplied_url
                 and isinstance(trace, dict)
                 and trace.get("query_kind") == "isbn"
@@ -1180,6 +1215,23 @@ async def resolve_book_metadata(
         result["genres_provider"] = genre_sources[0]["provider"]
         result["genres_provider_id"] = genre_sources[0]["provider_id"]
 
+    if author_is_unknown and has_source_isbn:
+        verified_author_record = next(
+            (
+                record
+                for record in records
+                if not _is_unknown_cover_author(record.get("catalog_author"))
+                and isinstance(record.get("_fetch_trace"), dict)
+                and record["_fetch_trace"].get("query_kind") == "isbn"
+                and record["_fetch_trace"].get("identifier_verified") is True
+            ),
+            None,
+        )
+        if verified_author_record:
+            result["resolved_author"] = _clean_metadata_text(
+                verified_author_record.get("catalog_author"), 300
+            )
+
     primary_record = (
         description_record if result["description_provider"] else None
     ) or next(
@@ -1328,6 +1380,7 @@ async def resolve_openlibrary_work_metadata(
             if isinstance(raw_covers, list):
                 cover_url = next((cover_url_from_open_library(value) for value in raw_covers if cover_url_from_open_library(value)), "")
             genres = _catalog_genres(payload.get("subjects"), limit=METADATA_GENRE_LIMIT)
+            work_series_tags = extract_series_subjects(payload.get("subjects"))
             result.update({
                 "catalog_title": _clean_metadata_text(payload.get("title"), 500),
                 "catalog_author": _clean_metadata_text(author, 300),
@@ -1364,19 +1417,22 @@ async def resolve_openlibrary_work_metadata(
                 )
             trace["status"] = "matched"
             trace["available_fields"] = [field for field in ("description", "genres", "cover_url", "release_date") if result.get(field)]
+            work_payload: dict[str, object] = {
+                "key": returned_id,
+                "title": _clean_metadata_text(payload.get("title"), 500),
+                "description": synopsis,
+                "opening_sentence": opening_sentence,
+                "genres": genres,
+                "publication_date": _clean_metadata_text(payload.get(release_date_source_field), 40) if release_date else "",
+                "publication_date_source_field": release_date_source_field if release_date else "",
+                "cover_ids": [str(value)[:40] for value in raw_covers[:8]] if isinstance(raw_covers, list) else [],
+            }
+            if work_series_tags:
+                work_payload["series_tags"] = work_series_tags
             source_payloads.append({
                 "provider": "openlibrary",
                 "provider_id": work_id,
-                "payload": _bounded_source_payload({
-                    "key": returned_id,
-                    "title": _clean_metadata_text(payload.get("title"), 500),
-                    "description": synopsis,
-                    "opening_sentence": opening_sentence,
-                    "genres": genres,
-                    "publication_date": _clean_metadata_text(payload.get(release_date_source_field), 40) if release_date else "",
-                    "publication_date_source_field": release_date_source_field if release_date else "",
-                    "cover_ids": [str(value)[:40] for value in raw_covers[:8]] if isinstance(raw_covers, list) else [],
-                }),
+                "payload": _bounded_source_payload(work_payload),
             })
     result["metadata_provenance"] = {
         "fetched_at": fetched_at,

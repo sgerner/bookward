@@ -2,6 +2,15 @@ from afterword_engine.scoring import document
 from afterword_engine.subjects import normalize_subjects, resolve_subject_label
 
 
+def test_repeated_normalization_returns_an_independent_list():
+    subjects = ["Science fiction", "Fantasy"]
+    normalized = normalize_subjects(subjects)
+    normalized.clear()
+    assert normalize_subjects(subjects) == ["Science fiction", "Fantasy"]
+    subjects[0] = "Mystery"
+    assert normalize_subjects(subjects) == ["Mystery", "Fantasy"]
+
+
 def test_subjects_drop_catalog_artifacts_and_deduplicate_normalized_labels():
     assert normalize_subjects(
         [
@@ -118,3 +127,29 @@ def test_embedding_document_uses_clean_subject_text_not_raw_catalog_fields():
 
 def test_read_embedding_document_preserves_historical_cache_representation():
     assert document({"title": "A read", "author": "Writer", "rating": 5}) == "A read Writer [] "
+
+
+def test_subjects_exclude_raw_series_tags_and_extract_series_subjects_separately():
+    from afterword_engine.subjects import extract_series_subjects
+
+    raw = [
+        "Fantasy",
+        "series:Alex_Stern",
+        " series:The_Broken_Earth ",
+        "nyt:hardcover-fiction=2023-01-29",
+        "Dark Academia",
+    ]
+    assert normalize_subjects(raw) == ["Fantasy", "Dark Academia"]
+    assert extract_series_subjects(raw) == ["series:Alex Stern", "series:The Broken Earth"]
+
+    text = document(
+        {
+            "title": "Hell Bent",
+            "author": "Leigh Bardugo",
+            "description": "A descent into the underworld.",
+            "genres": raw,
+        }
+    )
+    assert "series:" not in text.lower()
+    assert "alex_stern" not in text.lower()
+    assert "Subjects: Fantasy; Dark Academia" in text

@@ -102,6 +102,15 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
     expect(librarrClasses).toContain("scroll-mt-4");
     expect(librarrClasses).not.toContain("scroll-mt-24");
 
+    const csvImportForm = elements.find(
+      (el) => el.attributes.get("id") === "csv-import-settings",
+    );
+    expect(csvImportForm, "#csv-import-settings form should exist").toBeDefined();
+    expect(csvImportForm!.attributes.get("tabindex")).toBe("-1");
+    const csvImportClasses = (csvImportForm!.attributes.get("class") ?? "").split(/\s+/);
+    expect(csvImportClasses).toContain("scroll-mt-4");
+    expect(csvImportClasses).not.toContain("scroll-mt-24");
+
     const srOnlySwitches = elements.filter((el) => el.name === "SwitchControl");
     expect(srOnlySwitches.length).toBeGreaterThanOrEqual(4);
     for (const control of srOnlySwitches) {

@@ -7,9 +7,12 @@ import html
 import json
 import re
 import unicodedata
+from functools import lru_cache
 
 
 _CLASSIFICATION_PREFIX = re.compile(r"^\s*\d{2,3}\.\d{1,3}\s+")
+_SERIES_PREFIX = re.compile(r"^series\s*:\s*", re.IGNORECASE)
+_NYT_PREFIX = re.compile(r"^nyt\s*:", re.IGNORECASE)
 _WHITESPACE = re.compile(r"\s+")
 _HTML_TAG = re.compile(r"<[^>]*>")
 _SPACED_SLASH = re.compile(r"\s+/\s+")
@@ -35,11 +38,80 @@ _SYSTEM_SUBJECT_PREFIXES = (
 )
 
 
-def _subject_key(value: str) -> str:
+def _iter_raw_subjects(value: object) -> list[str]:
+    if isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except (TypeError, ValueError):
+            values: list[object] = [value]
+        else:
+            values = list(decoded) if isinstance(decoded, (list, tuple)) else [decoded]
+    elif isinstance(value, (list, tuple, set)):
+        values = list(value)
+    else:
+        return []
+
+    cleaned: list[str] = []
+    for raw in values:
+        if isinstance(raw, dict):
+            raw = (
+                raw.get("name")
+                or raw.get("subject")
+                or raw.get("value")
+                or raw.get("@value")
+                or raw.get("term")
+                or raw.get("label")
+                or raw.get("text")
+                or ""
+            )
+        decoded_text = _decode_html_entities(str(raw or ""))
+        subject = unicodedata.normalize("NFKC", decoded_text)
+        subject = _WHITESPACE.sub(" ", _HTML_TAG.sub(" ", subject)).strip(" \t\r\n,;|")
+        if subject:
+            cleaned.append(subject)
+    return cleaned
+
+
+def extract_series_subjects(value: object, limit: int = 4) -> list[str]:
+    """Return cleaned series tag values extracted from raw `series:` subjects."""
+
+    if limit <= 0:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for subject in _iter_raw_subjects(value):
+        if not _SERIES_PREFIX.match(subject):
+            continue
+        series_raw = _SERIES_PREFIX.sub("", subject).strip(" \t\r\n,;|_/-")
+        series_clean = _WHITESPACE.sub(" ", series_raw.replace("_", " ")).strip()
+        if not series_clean or len(series_clean) > 120:
+            continue
+        key = _subject_key(series_clean)
+        if not key or len(key) < 2 or key in seen:
+            continue
+        seen.add(key)
+        found.append(f"series:{series_clean}")
+        if len(found) >= limit:
+            break
+    return found
+
+
+def _subject_key_uncached(value: str) -> str:
     normalized = unicodedata.normalize("NFKD", value).casefold()
     return " ".join(
         "".join(char if char.isalnum() else " " for char in normalized).split()
     )
+
+
+@lru_cache(maxsize=4096)
+def _cached_subject_key(value: str) -> str:
+    return _subject_key_uncached(value)
+
+
+def _subject_key(value: str) -> str:
+    if type(value) is str and len(value) <= 512:
+        return _cached_subject_key(value)
+    return _subject_key_uncached(value)
 
 
 _RAW_NOISE_SUBJECTS = (
@@ -140,7 +212,11 @@ def _decode_html_entities(value: str) -> str:
 
 def _is_system_subject(value: str) -> bool:
     lowered = value.casefold()
-    return lowered.startswith(_SYSTEM_SUBJECT_PREFIXES)
+    return bool(
+        lowered.startswith(_SYSTEM_SUBJECT_PREFIXES)
+        or _NYT_PREFIX.match(value)
+        or _SERIES_PREFIX.match(value)
+    )
 
 
 def _normalize_bisac_segment_case(segment: str) -> str:
@@ -185,42 +261,16 @@ def _split_subject_segments(subject: str) -> list[str]:
     return segments
 
 
-def normalize_subjects(value: object, limit: int = 8) -> list[str]:
+def _normalize_subjects_uncached(value: object, limit: int = 8) -> list[str]:
     """Return concise topical labels, dropping catalog codes and list metadata."""
 
     if limit <= 0:
         return []
 
-    if isinstance(value, str):
-        try:
-            decoded = json.loads(value)
-        except (TypeError, ValueError):
-            values = [value]
-        else:
-            values = decoded if isinstance(decoded, (list, tuple)) else [decoded]
-    elif isinstance(value, (list, tuple)):
-        values = list(value)
-    else:
-        return []
-
     subjects: list[str] = []
     seen: set[str] = set()
-    for raw in values:
-        if isinstance(raw, dict):
-            raw = (
-                raw.get("name")
-                or raw.get("subject")
-                or raw.get("value")
-                or raw.get("@value")
-                or raw.get("term")
-                or raw.get("label")
-                or raw.get("text")
-                or ""
-            )
-        decoded_text = _decode_html_entities(str(raw or ""))
-        cleaned = unicodedata.normalize("NFKC", decoded_text)
-        cleaned = _WHITESPACE.sub(" ", _HTML_TAG.sub(" ", cleaned)).strip(" \t\r\n,;|")
-        if not cleaned or _is_system_subject(cleaned):
+    for cleaned in _iter_raw_subjects(value):
+        if _is_system_subject(cleaned):
             continue
         for segment in _split_subject_segments(cleaned):
             subject = _CLASSIFICATION_PREFIX.sub("", segment[:160].strip()).strip(" \t\r\n,;|")
@@ -236,6 +286,29 @@ def normalize_subjects(value: object, limit: int = 8) -> list[str]:
             if len(subjects) >= max(0, limit):
                 return subjects
     return subjects
+
+
+@lru_cache(maxsize=512)
+def _cached_normalize_subjects(
+    value: str | tuple[str, ...], limit: int
+) -> tuple[str, ...]:
+    return tuple(_normalize_subjects_uncached(value, limit))
+
+
+def normalize_subjects(value: object, limit: int = 8) -> list[str]:
+    """Return concise topical labels, dropping catalog codes and list metadata."""
+
+    if type(limit) is int and 0 < limit <= 64:
+        if type(value) is str and len(value) <= 4096:
+            return list(_cached_normalize_subjects(value, limit))
+        if (
+            type(value) in (list, tuple)
+            and len(value) <= 128
+            and all(type(subject) is str for subject in value)
+            and sum(len(subject) for subject in value) <= 4096
+        ):
+            return list(_cached_normalize_subjects(tuple(value), limit))
+    return _normalize_subjects_uncached(value, limit)
 
 
 def _sentence_case_if_lower(value: str) -> str:

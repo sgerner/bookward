@@ -1,7 +1,7 @@
 import asyncio
 import json
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -240,7 +240,7 @@ def test_bounded_quality_recovery_selects_due_rows_and_skips_curated(database):
     fresh_accepted_outage = add_candidate("Fresh Accepted Outage", "A Writer")
     pending = add_candidate("Pending Without ISBN", "A Writer")
     legacy_pending = add_candidate("Legacy Pending Without ISBN", "A Writer")
-    reference_time = datetime(2026, 10, 2, tzinfo=timezone.utc)
+    reference_time = datetime(2026, 10, 2, tzinfo=UTC)
 
     with transaction() as con:
         for candidate_id, status, version in (
@@ -2477,7 +2477,7 @@ def test_quarantined_false_negative_recovers_after_cooldown_or_manual_retry(data
     early_ids = {
         int(item["id"])
         for item in candidate_quality_audit_candidates(
-            now=datetime(2026, 10, 8, tzinfo=timezone.utc)
+            now=datetime(2026, 10, 8, tzinfo=UTC)
         )
     }
     assert v6_quarantined not in early_ids
@@ -2487,7 +2487,7 @@ def test_quarantined_false_negative_recovers_after_cooldown_or_manual_retry(data
     due_after_cooldown_ids = {
         int(item["id"])
         for item in candidate_quality_audit_candidates(
-            now=datetime(2026, 10, 16, tzinfo=timezone.utc)
+            now=datetime(2026, 10, 16, tzinfo=UTC)
         )
     }
     assert {v6_quarantined, v4_no_isbn_quarantined} <= due_after_cooldown_ids
@@ -3701,3 +3701,257 @@ def test_candidate_quality_audit_remaining_matches_apple_books_retry_and_work_id
         legacy_apple_no_work,
     }
     assert candidate_quality_audit_remaining(mode="incremental") == 3
+
+
+@respx.mock
+def test_audit_resolves_isbn_backed_unknown_author_and_preserves_unescaped_xml_descriptions(
+    database, monkeypatch
+):
+    import socket
+    from afterword_engine.ingestion import scan_source
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("UPDATE candidates SET status='rejected'")
+        source_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle) VALUES(?,?,1,'web','permanent')",
+            ("Bookstore RSS", "https://bookstore.example.test/rss.xml"),
+        ).lastrowid
+
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <channel>
+        <title>Bookstore Picks</title>
+        <item>
+          <title>Dune</title>
+          <isbn>9780441172719</isbn>
+          <description>&amp;lt;p&amp;gt;Paul Atreides arrives on desert planet Arrakis.&amp;lt;/p&amp;gt;</description>
+          <category>Science Fiction</category>
+          <enclosure url="https://bookstore.example.test/covers/dune.jpg" type="image/jpeg" />
+          <link>https://bookstore.example.test/books/9780441172719</link>
+        </item>
+        <item>
+          <title>Book Review: Piranesi by Susanna Clarke</title>
+          <dc:creator>Staff Critic</dc:creator>
+          <description>&amp;lt;p&amp;gt;A labyrinth of halls flooded by oceanic tides.&amp;lt;/p&amp;gt;</description>
+          <category>Fantasy</category>
+          <enclosure url="https://bookstore.example.test/covers/piranesi.jpg" type="image/jpeg" />
+          <link>https://bookstore.example.test/reviews/piranesi</link>
+        </item>
+        <item>
+          <title>Store Holiday Schedule</title>
+          <description>Closed on Tuesday.</description>
+          <link>https://bookstore.example.test/news/schedule</link>
+        </item>
+      </channel>
+    </rss>"""
+
+    respx.get("https://93.184.216.34/rss.xml").mock(
+        return_value=httpx.Response(
+            200, headers={"content-type": "application/rss+xml"}, text=rss_xml
+        )
+    )
+
+    ol_calls: list[dict[str, str]] = []
+
+    def ol_handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        ol_calls.append(params)
+        if params.get("isbn") == "9780441172719":
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL893415W",
+                            "title": "Dune",
+                            "author_name": ["Frank Herbert"],
+                            "isbn": ["9780441172719"],
+                        }
+                    ]
+                },
+            )
+        if "Piranesi" in params.get("title", ""):
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL20856847W",
+                            "title": "Piranesi",
+                            "author_name": ["Susanna Clarke"],
+                            "isbn": ["9781635575637"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"docs": []})
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(side_effect=ol_handler)
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(APPLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"results": []}))
+
+    source_row = row("SELECT * FROM sources WHERE id=?", (source_id,))
+    collected = asyncio.run(scan_source(source_row))
+    assert collected == 3
+
+    audit_summary = asyncio.run(audit_candidates(only_pending=True))
+    assert audit_summary["accepted"] == 2
+    assert audit_summary["rejected"] >= 1
+
+    dune = row("SELECT * FROM candidates WHERE source_id=? AND title='Dune'", (source_id,))
+    dune_q = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (dune["id"],))
+    dune_prov = row(
+        "SELECT provider FROM metadata_field_provenance "
+        "WHERE entity_type='candidate' AND entity_id=? AND field='description'",
+        (dune["id"],),
+    )
+    assert dune["author"] == "Frank Herbert"
+    assert "frank herbert" in dune["normalized_key"]
+    assert dune["description"] == "Paul Atreides arrives on desert planet Arrakis."
+    assert "<p>" not in dune["description"]
+    assert dune_q["quality_status"] == "accepted"
+    assert dune_prov["provider"] == "source"
+    assert "unknown_author" not in json.loads(dune_q["flags_json"])
+
+    piranesi = row("SELECT * FROM candidates WHERE source_id=? AND title='Piranesi'", (source_id,))
+    piranesi_q = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (piranesi["id"],))
+    assert piranesi["author"] == "Susanna Clarke"
+    assert piranesi["cover_url"] == "https://bookstore.example.test/covers/piranesi.jpg"
+    assert json.loads(piranesi["genres"]) == ["Fantasy"]
+    assert "<p>" not in piranesi["description"]
+    assert piranesi_q["quality_status"] == "accepted"
+
+    holiday = row(
+        "SELECT * FROM candidates WHERE source_id=? AND title='Store Holiday Schedule'",
+        (source_id,),
+    )
+    holiday_q = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (holiday["id"],))
+    assert holiday_q["quality_status"] == "rejected"
+    assert "unknown_author" in json.loads(holiday_q["flags_json"])
+    assert not any("Holiday" in call.get("title", "") for call in ol_calls)
+
+
+
+def test_title_similarity_blocks_cross_volume_matches_and_preserves_same_volume_variants():
+    from afterword_engine.quality import _title_similarity
+
+    assert _title_similarity("Heartstopper: Volume 1", "Heartstopper: Volume 2") < 0.82
+    assert _title_similarity("Heartstopper (Heartstopper, #2)", "Heartstopper") < 0.82
+    assert _title_similarity("Heartstopper (Vol. 2)", "Heartstopper, Volume 1") < 0.82
+    assert _title_similarity("Foundation: Book 2", "Foundation: Book 3") < 0.82
+    assert _title_similarity("The Expanse: Books, Book 2 (Unabridged)", "The Expanse") < 0.82
+    assert _title_similarity("Heartstopper (Heartstopper, #2)", "Heartstopper, Volume 2") >= 0.82
+    assert _title_similarity("Caliban's War (The Expanse, #2)", "Caliban's War") >= 0.82
+
+
+def test_catalog_search_queries_preserve_volume_tokens_and_strip_format_noise():
+    ol_queries: list[str] = []
+    gb_queries: list[str] = []
+    apple_queries: list[str] = []
+
+    def ol_handler(request: httpx.Request) -> httpx.Response:
+        ol_queries.append(request.url.params.get("title", ""))
+        return httpx.Response(200, json={"docs": []})
+
+    def gb_handler(request: httpx.Request) -> httpx.Response:
+        gb_queries.append(request.url.params.get("q", ""))
+        return httpx.Response(200, json={"items": []})
+
+    def apple_handler(request: httpx.Request) -> httpx.Response:
+        apple_queries.append(request.url.params.get("term", ""))
+        return httpx.Response(200, json={"results": []})
+
+    async def run():
+        title = "Heartstopper (Heartstopper, #2) (Unabridged)"
+        author = "Alice Oseman"
+        async with httpx.AsyncClient(transport=httpx.MockTransport(ol_handler)) as client:
+            await _open_library_match(title, author, client)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(gb_handler)) as client:
+            await _google_books_match(title, author, client)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(apple_handler)) as client:
+            await _apple_books_match(title, author, client)
+
+    asyncio.run(run())
+    assert ol_queries and "2" in ol_queries[0] and "Unabridged" not in ol_queries[0]
+    assert gb_queries and "2" in gb_queries[0] and "Unabridged" not in gb_queries[0]
+    assert apple_queries and "2" in apple_queries[0] and "Unabridged" not in apple_queries[0]
+
+
+@respx.mock
+def test_local_audit_rejects_bundles_and_derivatives_without_network_and_keeps_shortlist_visible(
+    database,
+):
+    from afterword_engine.main import recommendation_list
+    from afterword_engine.quality import local_flags
+
+    cases = [
+        ("A Court of Thorns and Roses Box Set", "Sarah J. Maas", "box_set"),
+        ("The Poppy War Omnibus", "R. F. Kuang", "omnibus"),
+        ("Summary of Atomic Habits", "QuickRead Press", "summary"),
+        ("Fourth Wing: A Study Guide", "SuperSummary", "study_guide"),
+        ("Atomic Habits Workbook", "Companion Press", "workbook"),
+        ("The Unofficial Companion to Project Hail Mary", "Fan Guide", "unofficial_companion"),
+    ]
+    for title, author, expected_flag in cases:
+        flags = local_flags({"title": title, "author": author})
+        assert expected_flag in flags, f"Expected {expected_flag} in {flags} for {title}"
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='rejected',audit_version=?",
+            (QUALITY_VERSION,),
+        )
+
+    rec_ids = [add_candidate(title, author, status="recommended") for title, author, _ in cases]
+    saved_bundle_id = add_candidate(
+        "The Expanse Collector's Boxed Set", "James S. A. Corey", status="saved"
+    )
+    imported_guide_id = add_candidate(
+        "Workbook for Deep Work", "Study Press", status="imported"
+    )
+    with transaction() as con:
+        con.executemany(
+            "UPDATE candidate_quality SET quality_status='pending',audit_version='candidate-quality-v1' "
+            "WHERE candidate_id=?",
+            [(cid,) for cid in [*rec_ids, saved_bundle_id, imported_guide_id]],
+        )
+
+    ol_route = respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(500, json={"error": "should not be called"})
+    )
+    gb_route = respx.get(GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(500, json={"error": "should not be called"})
+    )
+    apple_route = respx.get(APPLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(500, json={"error": "should not be called"})
+    )
+
+    result = asyncio.run(audit_candidates(only_pending=True, limit=50))
+    assert result["audited"] == len(rec_ids) + 2
+    assert result["rejected"] == len(rec_ids) + 2
+    assert ol_route.call_count == 0
+    assert gb_route.call_count == 0
+    assert apple_route.call_count == 0
+
+    for cid in rec_ids:
+        cand = row("SELECT status FROM candidates WHERE id=?", (cid,))
+        qual = row(
+            "SELECT quality_status,quality_score FROM candidate_quality WHERE candidate_id=?",
+            (cid,),
+        )
+        assert cand["status"] == "rejected"
+        assert qual["quality_status"] == "rejected"
+        assert qual["quality_score"] == 0.0
+
+    assert recommendation_list(status="recommended", limit=None) == []
+    shortlist_ids = {item["id"] for item in recommendation_list(status="saved", limit=None)}
+    assert {saved_bundle_id, imported_guide_id} <= shortlist_ids

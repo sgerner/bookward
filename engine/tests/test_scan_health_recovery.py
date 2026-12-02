@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import json
 import socket
 import sqlite3
@@ -236,7 +236,7 @@ def test_pinned_request_errors_report_hostname_and_preserve_last_scanned_at(data
     assert "nyt-inline-secret" not in str(nyt_exc.value)
 
     # Despite last_scanned_at being days old, scheduling uses last_attempted_at.
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     assert [s["id"] for s in source_sync_due_sources(now)] == []
     after_retry_floor = now + timedelta(seconds=SOURCE_SYNC_ERROR_RETRY_SECONDS + 5)
     assert [s["id"] for s in source_sync_due_sources(after_retry_floor)] == [source_id]
@@ -518,7 +518,7 @@ def test_update_source_edits_url_toggles_lifecycles_both_ways_and_rescans_one_ti
 def test_sparse_candidates_and_reads_hitting_transient_catalog_errors_retry_after_24_hours(
     database, status_code, payload
 ):
-    t0 = datetime(2026, 4, 15, 12, 0, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 4, 15, 12, 0, 0, tzinfo=UTC)
     with transaction() as con:
         con.execute("DELETE FROM candidates")
         con.execute("DELETE FROM reads")
@@ -574,7 +574,7 @@ def test_sparse_candidates_and_reads_hitting_transient_catalog_errors_retry_afte
 
     # Read metadata also treats 429 / quota-403 / 503 as transient (retries after 24h)
     asyncio.run(refresh_read_metadata())
-    now_utc = datetime.now(timezone.utc)
+    now_utc = datetime.now(UTC)
     with transaction() as con:
         con.execute(
             "UPDATE read_metadata SET metadata_checked_at=? WHERE read_id=?",
@@ -644,7 +644,7 @@ def test_sparse_candidates_and_reads_hitting_transient_catalog_errors_retry_afte
 def test_permanent_and_credential_catalog_errors_do_not_retry_every_24_hours(
     database, status_code, payload, expected_retry_status
 ):
-    t0 = datetime(2026, 4, 15, 12, 0, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 4, 15, 12, 0, 0, tzinfo=UTC)
     with transaction() as con:
         con.execute("DELETE FROM candidates")
         con.execute("DELETE FROM reads")
@@ -698,7 +698,7 @@ def test_permanent_and_credential_catalog_errors_do_not_retry_every_24_hours(
     assert candidate_metadata_refresh_remaining(now=t0 + timedelta(days=31)) == 1
 
     asyncio.run(refresh_read_metadata())
-    now_utc = datetime.now(timezone.utc)
+    now_utc = datetime.now(UTC)
     with transaction() as con:
         con.execute(
             "UPDATE read_metadata SET metadata_checked_at=? WHERE read_id=?",
@@ -715,7 +715,7 @@ def test_permanent_and_credential_catalog_errors_do_not_retry_every_24_hours(
 
 @respx.mock
 def test_google_books_key_validation_scopes_lockout_clearing_and_defers_transient_failures(database):
-    locked_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    locked_at = datetime.now(UTC).isoformat(timespec="microseconds")
     with transaction() as con:
         con.execute(
             "INSERT INTO settings(key,value,secret) VALUES('association_google_books_api_key',?,1) "
@@ -1018,3 +1018,154 @@ def test_google_books_key_validation_scopes_lockout_clearing_and_defers_transien
         for job in rows("SELECT kind FROM jobs WHERE status='queued'")
     }
     assert {"metadata", "read_metadata"} <= queued_kinds
+
+
+@respx.mock
+def test_post_audit_marks_all_unverified_sources_and_prevents_one_time_rescan_loops(
+    database, monkeypatch
+):
+    from afterword_engine.quality import APPLE_BOOKS_SEARCH, QUALITY_VERSION, audit_candidates
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        con.execute("DELETE FROM candidates")
+        perm_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle) VALUES(?,?,1,'web','permanent')",
+            ("Blog Bylines RSS", "https://blog.example.test/rss.xml"),
+        ).lastrowid
+        one_time_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle) VALUES(?,?,1,'web','one_time')",
+            ("One-Time Unverified", "https://blog.example.test/one-time.xml"),
+        ).lastrowid
+        kept_source_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_status,last_scanned_at) "
+            "VALUES(?,?,1,'web','permanent','ok:1','2026-04-10T00:00:00+00:00')",
+            ("Partially Verified Feed", "https://blog.example.test/partial.xml"),
+        ).lastrowid
+        kept_cand_id = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,normalized_key) VALUES(?,?,?,?,?)",
+            ("Verified Classic", "Ursula K. Le Guin", kept_source_id, "recommended", "verified classic ursula k le guin"),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version=?,audited_at=CURRENT_TIMESTAMP "
+            "WHERE candidate_id=?",
+            (QUALITY_VERSION, kept_cand_id),
+        )
+
+    unverifiable_rss = """<?xml version="1.0"?>
+    <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <channel><title>General Blog</title>
+        <item>
+          <title>Why We Rearranged Our Front Table</title>
+          <dc:creator>Store Columnist</dc:creator>
+          <link>https://blog.example.test/posts/front-table</link>
+        </item>
+        <item>
+          <title>Monthly Reading Challenge Signup</title>
+          <link>https://blog.example.test/posts/signup</link>
+        </item>
+      </channel>
+    </rss>"""
+
+    partial_rss = """<?xml version="1.0"?>
+    <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <channel><title>Mixed Blog</title>
+        <item>
+          <title>Verified Classic by Ursula K. Le Guin</title>
+          <link>https://blog.example.test/books/verified-classic</link>
+        </item>
+        <item>
+          <title>Why We Rearranged Our Front Table</title>
+          <dc:creator>Store Columnist</dc:creator>
+          <link>https://blog.example.test/posts/front-table</link>
+        </item>
+      </channel>
+    </rss>"""
+
+    def feed_router(request: httpx.Request) -> httpx.Response:
+        body = partial_rss if request.url.path == "/partial.xml" else unverifiable_rss
+        return httpx.Response(
+            200, headers={"content-type": "application/rss+xml"}, text=body
+        )
+
+    respx.get(url__regex=r"^https://93\.184\.216\.34/.*").mock(side_effect=feed_router)
+    respx.get(OPEN_LIBRARY_SEARCH).mock(return_value=httpx.Response(200, json={"docs": []}))
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(APPLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"results": []}))
+
+    perm_scan = asyncio.run(handle_job(f"source:{perm_id}"))
+    assert perm_scan["collected"] == 2
+    perm_scanned_at = row("SELECT last_scanned_at FROM sources WHERE id=?", (perm_id,))[
+        "last_scanned_at"
+    ]
+    assert perm_scanned_at is not None
+
+    one_time_scan = asyncio.run(handle_job(f"source:{one_time_id}"))
+    assert one_time_scan["collected"] == 2
+    one_time_scanned_at = row("SELECT last_scanned_at FROM sources WHERE id=?", (one_time_id,))[
+        "last_scanned_at"
+    ]
+    assert one_time_scanned_at is not None
+
+    partial_scan = asyncio.run(handle_job(f"source:{kept_source_id}"))
+    assert partial_scan["collected"] == 2
+
+    perm_after = row("SELECT last_status,last_scanned_at FROM sources WHERE id=?", (perm_id,))
+    assert perm_after["last_status"] == "unverified:0"
+    assert perm_after["last_scanned_at"] == perm_scanned_at
+
+    one_time_after = row(
+        "SELECT last_status,last_scanned_at FROM sources WHERE id=?", (one_time_id,)
+    )
+    assert one_time_after["last_status"] == "unverified:0"
+    assert one_time_after["last_scanned_at"] == one_time_scanned_at
+
+    # Source that still has a previously accepted candidate stays healthy and keeps its book.
+    partial_after = row("SELECT last_status FROM sources WHERE id=?", (kept_source_id,))
+    assert partial_after["last_status"].startswith("ok:")
+    assert (
+        row("SELECT status FROM candidates WHERE id=?", (kept_cand_id,))["status"]
+        == "recommended"
+    )
+
+    # Completed one_time source with unverified:0 does not re-enter scan loops.
+    assert asyncio.run(handle_job(f"source:{one_time_id}")) == {
+        "source_id": one_time_id,
+        "skipped": "already_scanned",
+    }
+
+    # If catalog recovery later accepts a quarantined candidate, status recovers from unverified:0 to ok:1.
+    respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL999999W",
+                        "title": "Why We Rearranged Our Front Table",
+                        "author_name": ["Store Columnist"],
+                    }
+                ]
+            },
+        )
+    )
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='pending' "
+            "WHERE candidate_id IN (SELECT id FROM candidates WHERE source_id=?)",
+            (perm_id,),
+        )
+    recovery_job = row("SELECT id FROM jobs LIMIT 1")
+    asyncio.run(audit_candidates(only_pending=True))
+    from afterword_engine.main import sync_post_audit_source_health
+
+    sync_post_audit_source_health()
+    assert row("SELECT last_status FROM sources WHERE id=?", (perm_id,))["last_status"] == "ok:1"
+    _ = recovery_job

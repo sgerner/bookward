@@ -6,12 +6,15 @@ import inspect
 import io
 import ipaddress
 import json
-import re
 import math
+import re
+import sqlite3
 import unicodedata
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timedelta, timezone
+from contextvars import ContextVar
+from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from typing import NamedTuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 import xml.etree.ElementTree as ET
 import feedparser
@@ -69,7 +72,7 @@ from .security import (
     sanitize_pinned_error_message,
     validate_public_url,
 )
-from .subjects import normalize_subjects
+from .subjects import extract_series_subjects, normalize_subjects
 
 GOODREADS_TIP_RE = re.compile(
     r'''new\s+Tip\(\$\('(?P<id>bookCover[^']+)'\),\s*"(?P<body>(?:\\.|[^"\\])*)"\s*,''',
@@ -125,6 +128,7 @@ CANDIDATE_METADATA_COVER_RETRY_DAYS = 7
 CANDIDATE_METADATA_TRANSIENT_RETRY_HOURS = 24
 SOURCE_METADATA_ENRICHMENT_BATCH_SIZE = 50
 SOURCE_METADATA_ENRICHMENT_MAX_BATCHES = 3
+SOURCE_PREVIEW_ENRICHMENT_SAMPLE_SIZE = 5
 READ_WORK_IDENTITY_MAX_REDIRECTS = 3
 
 
@@ -190,37 +194,224 @@ def _genre_matches(wanted, available):
     return contains_phrase(wanted_words, available_words)
 
 
-def filter_source_items(items, filters):
-    """Apply optional genre filters without losing untagged source records.
+def genres_match_source_filters(
+    genres,
+    filters,
+    *,
+    allow_untagged: bool = False,
+) -> bool:
+    """Return whether ``genres`` satisfy ``filters``.
 
-    An explicit include filter requires a matching genre. Exclude-only filters
-    keep untagged records because there is no evidence that they match an
-    excluded genre.
+    When ``allow_untagged`` is False (the default used for preview counts,
+    scoring, and recommendation serving), an ``include_genres`` rule requires
+    at least one matching genre. When ``allow_untagged`` is True (used during
+    source scans), untagged items pass ``include_genres`` so background catalog
+    audits and metadata refreshes can verify their subjects.
     """
 
     configured = normalize_source_filters(filters)
     include = configured["include_genres"]
     exclude = configured["exclude_genres"]
     if not include and not exclude:
+        return True
+    raw_genres = genres or []
+    if isinstance(raw_genres, str):
+        try:
+            raw_genres = json.loads(raw_genres)
+        except (TypeError, ValueError):
+            raw_genres = [raw_genres]
+    if not isinstance(raw_genres, (list, tuple)):
+        raw_genres = []
+    cleaned_genres = [str(genre) for genre in raw_genres if str(genre).strip()]
+    if not cleaned_genres:
+        return allow_untagged if include else True
+    if include and not any(
+        _genre_matches(wanted, genre)
+        for wanted in include
+        for genre in cleaned_genres
+    ):
+        return False
+    if exclude and any(
+        _genre_matches(blocked, genre)
+        for blocked in exclude
+        for genre in cleaned_genres
+    ):
+        return False
+    return True
+
+
+def filter_source_items(items, filters, *, allow_untagged: bool = False):
+    """Apply optional per-source genre filters to parsed or candidate items."""
+
+    configured = normalize_source_filters(filters)
+    if not configured["include_genres"] and not configured["exclude_genres"]:
         return list(items)
-    filtered = []
-    for item in items:
-        genres = item.get("genres") or []
-        if isinstance(genres, str):
-            try:
-                genres = json.loads(genres)
-            except (TypeError, ValueError):
-                genres = [genres]
-        genres = [str(genre) for genre in genres if str(genre).strip()]
-        if include and not genres:
+    return [
+        item
+        for item in items
+        if genres_match_source_filters(
+            item.get("genres"),
+            configured,
+            allow_untagged=allow_untagged,
+        )
+    ]
+
+
+def has_candidate_sources_table(con=None) -> bool:
+    """Return True when ``candidate_sources`` exists on ``con`` (or the active DB)."""
+
+    sql = "SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='candidate_sources'"
+    try:
+        if con is not None:
+            return con.execute(sql).fetchone() is not None
+        return row(sql) is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def _sources_table_columns(con=None) -> set[str]:
+    sql = "PRAGMA table_info(sources)"
+    try:
+        if con is not None:
+            return {str(item["name"]) for item in con.execute(sql).fetchall()}
+        return {str(item["name"]) for item in rows(sql)}
+    except sqlite3.OperationalError:
+        return set()
+
+
+def resolve_eligible_candidate_sources(
+    candidates,
+    *,
+    con=None,
+) -> dict[int, dict]:
+    """Return the highest-priority enabled source whose filters accept each candidate.
+
+    Candidate provenance in ``candidate_sources`` and ``candidates.source_id``
+    remains untouched; scoring and serving call this helper to verify active
+    source filter eligibility and attribute shared books to an eligible source.
+    """
+
+    candidate_list = list(candidates)
+    candidate_ids = list(
+        dict.fromkeys(
+            int(item["id"])
+            for item in candidate_list
+            if item.get("id") is not None
+        )
+    )
+    if not candidate_ids:
+        return {}
+
+    has_cs = has_candidate_sources_table(con)
+    source_cols = _sources_table_columns(con)
+    weight_expr = "s.weight" if "weight" in source_cols else "1.0"
+    kind_expr = "s.kind" if "kind" in source_cols else "'web'"
+    enabled_expr = "s.enabled" if "enabled" in source_cols else "1"
+    filters_expr = "s.filters" if "filters" in source_cols else "'{}'"
+
+    def _query_batch(batch_ids: list[int]) -> list[dict]:
+        placeholders = ",".join("?" for _ in batch_ids)
+        if has_cs:
+            union_sql = (
+                "SELECT candidate_id, id, name, weight, kind, enabled, filters FROM ("
+                f"SELECT cs.candidate_id AS candidate_id, s.id, s.name, {weight_expr} AS weight, "
+                f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
+                "FROM candidate_sources cs "
+                "JOIN sources s ON s.id = cs.source_id "
+                f"WHERE cs.candidate_id IN ({placeholders}) AND {enabled_expr} = 1 "
+                "UNION "
+                f"SELECT c.id AS candidate_id, s.id, s.name, {weight_expr} AS weight, "
+                f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
+                "FROM candidates c "
+                "JOIN sources s ON s.id = c.source_id "
+                f"WHERE c.id IN ({placeholders}) AND {enabled_expr} = 1 "
+                "AND NOT EXISTS (SELECT 1 FROM candidate_sources cs2 WHERE cs2.candidate_id = c.id)"
+                ") ORDER BY candidate_id ASC, "
+                "CASE WHEN kind != 'association' THEN 1 ELSE 0 END DESC, "
+                "weight DESC, id ASC"
+            )
+            params = (*batch_ids, *batch_ids)
+            if con is not None:
+                return [dict(row_item) for row_item in con.execute(union_sql, params).fetchall()]
+            return rows(union_sql, params)
+        fallback_sql = (
+            f"SELECT c.id AS candidate_id, s.id, s.name, {weight_expr} AS weight, "
+            f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
+            "FROM candidates c "
+            "JOIN sources s ON s.id = c.source_id "
+            f"WHERE c.id IN ({placeholders}) AND {enabled_expr} = 1 "
+            "ORDER BY c.id ASC, "
+            f"CASE WHEN {kind_expr} != 'association' THEN 1 ELSE 0 END DESC, "
+            f"{weight_expr} DESC, s.id ASC"
+        )
+        if con is not None:
+            return [dict(row_item) for row_item in con.execute(fallback_sql, batch_ids).fetchall()]
+        return rows(fallback_sql, batch_ids)
+
+    sources_by_candidate: dict[int, list[dict]] = {}
+    for start in range(0, len(candidate_ids), 400):
+        batch = candidate_ids[start : start + 400]
+        for source_row in _query_batch(batch):
+            cid = int(source_row["candidate_id"])
+            sources_by_candidate.setdefault(cid, []).append(source_row)
+
+    eligible: dict[int, dict] = {}
+    for item in candidate_list:
+        raw_id = item.get("id")
+        if raw_id is None:
             continue
-        if genres:
-            if include and not any(_genre_matches(wanted, genre) for wanted in include for genre in genres):
-                continue
-            if exclude and any(_genre_matches(blocked, genre) for blocked in exclude for genre in genres):
-                continue
-        filtered.append(item)
-    return filtered
+        cid = int(raw_id)
+        if cid in eligible:
+            continue
+        for source_row in sources_by_candidate.get(cid, ()):
+            if genres_match_source_filters(
+                item.get("genres"),
+                source_row.get("filters"),
+                allow_untagged=False,
+            ):
+                eligible[cid] = source_row
+                break
+    return eligible
+
+
+def apply_eligible_source_attribution(item: dict, eligible_source: dict) -> dict:
+    """Apply an eligible owning source's identity, weight, and explanation label to ``item``."""
+
+    previous_name = str(item.get("source_name") or "").strip()
+    next_name = str(eligible_source.get("name") or "").strip()
+    item["source_id"] = int(eligible_source["id"])
+    item["source_name"] = next_name
+    raw_weight = eligible_source.get("weight")
+    item["source_weight"] = 1.0 if raw_weight is None else float(raw_weight)
+    item["source_enabled"] = 1
+    raw_explanation = item.get("explanation")
+    if next_name and raw_explanation and previous_name != next_name:
+        was_string = isinstance(raw_explanation, str)
+        parsed = raw_explanation
+        if was_string:
+            try:
+                parsed = json.loads(raw_explanation)
+            except (TypeError, ValueError):
+                parsed = None
+        if isinstance(parsed, list):
+            target_label = f"From {next_name}"
+            previous_label = f"From {previous_name}" if previous_name else ""
+            updated: list[object] = []
+            replaced = False
+            for entry in parsed:
+                text = str(entry).strip() if isinstance(entry, str) else None
+                if text is not None and previous_label and text == previous_label:
+                    if target_label not in updated:
+                        updated.append(target_label)
+                    replaced = True
+                else:
+                    if entry not in updated:
+                        updated.append(entry)
+            if replaced:
+                item["explanation"] = (
+                    json.dumps(updated) if was_string else updated
+                )
+    return item
 
 
 def _clean_text(value, limit=4000):
@@ -630,18 +821,22 @@ def _parse_open_library(payload, source_url):
         subjects = work.get("subject") or work.get("subjects") or []
         if isinstance(subjects, str):
             subjects = [subjects]
+        series_tags = extract_series_subjects(subjects)
+        parsed_item = {
+            "title": title[:500],
+            "author": author[:300],
+            "description": _clean_text(description),
+            "cover_url": safe_cover_url(f"https://covers.openlibrary.org/b/id/{int(cover_id)}-L.jpg", source_url) if str(cover_id).isdigit() else "",
+            "source_url": source,
+            "release_date": _date_value(raw_release_date),
+            "date_kind": _date_kind(raw_release_date),
+            "genres": normalize_subjects(subjects, limit=METADATA_GENRE_LIMIT),
+        }
+        if series_tags:
+            parsed_item["_series_tags"] = series_tags
         items.append(
             _with_source_isbn(
-                {
-                    "title": title[:500],
-                    "author": author[:300],
-                    "description": _clean_text(description),
-                    "cover_url": safe_cover_url(f"https://covers.openlibrary.org/b/id/{int(cover_id)}-L.jpg", source_url) if str(cover_id).isdigit() else "",
-                    "source_url": source,
-                    "release_date": _date_value(raw_release_date),
-                    "date_kind": _date_kind(raw_release_date),
-                    "genres": normalize_subjects(subjects, limit=METADATA_GENRE_LIMIT),
-                },
+                parsed_item,
                 [work.get(key) for key in ("isbn13", "isbn10", "isbn")],
             )
         )
@@ -840,26 +1035,214 @@ def _parse_goodreads_blog(content, source_url):
     return items
 
 
-def _editorial_book_link(href):
+_UNKNOWN_SOURCE_AUTHOR_RE = re.compile(
+    r"^(?:unknown(?:\s+author)?|n/?a|none|null|various(?:\s+authors?)?|anonymous|staff)$",
+    re.I,
+)
+_NON_AUTHOR_HEADING_NOUNS = frozenset(
+    {
+        "admin",
+        "age",
+        "all",
+        "article",
+        "articles",
+        "author",
+        "authors",
+        "bestseller",
+        "bestsellers",
+        "book",
+        "books",
+        "category",
+        "categories",
+        "chance",
+        "chocolate",
+        "choice",
+        "color",
+        "colour",
+        "country",
+        "dark",
+        "date",
+        "day",
+        "design",
+        "dozen",
+        "editor",
+        "editorial",
+        "editors",
+        "fire",
+        "force",
+        "format",
+        "genre",
+        "genres",
+        "grace",
+        "grade",
+        "heart",
+        "honor",
+        "imprint",
+        "language",
+        "length",
+        "level",
+        "light",
+        "me",
+        "month",
+        "mood",
+        "nature",
+        "night",
+        "northwest",
+        "number",
+        "numbers",
+        "page",
+        "pages",
+        "piece",
+        "popularity",
+        "price",
+        "proxy",
+        "publisher",
+        "publishers",
+        "rating",
+        "ratings",
+        "region",
+        "relevance",
+        "release",
+        "river",
+        "sea",
+        "season",
+        "series",
+        "side",
+        "size",
+        "staff",
+        "stealth",
+        "step",
+        "subject",
+        "subjects",
+        "sword",
+        "team",
+        "theme",
+        "themes",
+        "time",
+        "title",
+        "titles",
+        "topic",
+        "topics",
+        "us",
+        "voices",
+        "water",
+        "word",
+        "world",
+        "year",
+        "you",
+    }
+)
+_NON_BOOK_HEADING_TITLE_RE = re.compile(
+    r"^(?:(?:recent|latest|more|all|featured|popular|related|new|top|browse|shop|sort|filter|search)\s+)?"
+    r"(?:posts?|articles?|reviews?|columns?|essays?|updates?|dispatches?|newsletters?|comments?|"
+    r"entries|archives?|books?|picks?|recommendations?|lists?|results?|items?|categories|genres?)$"
+    r"|^(?:written|posted|published|reviewed|curated|selected|compiled|hosted|sponsored|presented|"
+    r"sort|sorted|filter|filtered|browse|shop|books\s+inspired|inspired|photographs?|photos?|"
+    r"illustrations?|art|cover\s+art)$",
+    re.I,
+)
+_ATTRIBUTION_REVIEW_PREFIX_RE = re.compile(
+    r"^(?:(?:audio\s*book|book|featured|starred|mini|quick)\s+review|review|new\s+release|"
+    r"book\s+excerpt|excerpt)\s*[:\-–—]\s*",
+    re.I,
+)
+_ATTRIBUTION_SECONDARY_CONTRIBUTOR_RE = re.compile(
+    r"(?:,|\s+and|\s*;)\s*(?:translated|illustrated|narrated|adapted|"
+    r"with\s+(?:an?\s+)?(?:introduction|foreword|afterword))\s+by\s+.+$",
+    re.I,
+)
+_ATTRIBUTION_MARKER_RE = re.compile(r"(?:,\s*|\s+)(?P<marker>edited\s+by|by)\s+", re.I)
+_AFTER_LINK_ATTRIBUTION_RE = re.compile(r"(?:^|,\s*|\s+)(?:edited\s+by|by)\s+", re.I)
+_ATTRIBUTION_NAME_PARTICLES = frozenset(
+    {
+        "a",
+        "al",
+        "and",
+        "ben",
+        "bin",
+        "d",
+        "da",
+        "de",
+        "del",
+        "della",
+        "der",
+        "di",
+        "du",
+        "el",
+        "ibn",
+        "jr",
+        "la",
+        "le",
+        "mac",
+        "mc",
+        "o",
+        "of",
+        "sr",
+        "st",
+        "the",
+        "van",
+        "von",
+        "with",
+        "&",
+        "ii",
+        "iii",
+        "iv",
+    }
+)
+_COLLECTIVE_AUTHOR_ENDINGS = frozenset(
+    {"brothers", "sisters", "collective", "press", "magazine", "society", "project"}
+)
+_NON_BOOK_LINK_SEGMENT_RE = re.compile(
+    r"(?:^|/)(?:authors?|contributors?|tags?|categor(?:y|ies)|topics?|about|contact|"
+    r"login|signin|signup|register|search|subscribe|account|cart|checkout)(?:/|$)",
+    re.I,
+)
+
+
+def _editorial_book_link(href, source_url=""):
+    resolved = urljoin(source_url, str(href or "").strip()) if source_url else str(href or "").strip()
     try:
-        parsed = urlparse(href)
+        parsed = urlparse(resolved)
     except ValueError:
         return False
     host = (parsed.hostname or "").casefold().rstrip(".")
-    return parsed.scheme in {"http", "https"} and host not in EDITORIAL_SOURCE_HOSTS
+    return parsed.scheme in {"http", "https"} and bool(host) and host not in EDITORIAL_SOURCE_HOSTS
+
+
+def _single_heading_book_link(href, source_url):
+    raw = str(href or "").strip()
+    if not raw or raw.startswith(("#", "javascript:", "mailto:", "tel:")):
+        return False
+    if _is_editorial_source(source_url):
+        return _editorial_book_link(raw, source_url)
+    resolved = urljoin(source_url, raw)
+    if not metadata_url(resolved):
+        return False
+    if _comparable_url_key(resolved) == _comparable_url_key(source_url):
+        return False
+    try:
+        parsed = urlparse(resolved)
+    except ValueError:
+        return False
+    if _NON_BOOK_LINK_SEGMENT_RE.search(parsed.path or ""):
+        return False
+    return True
 
 
 def _editorial_date(value, source_url):
     match = re.search(
         r"\b(January|February|March|April|May|June|July|August|September|October|November|December)"
-        r"\s+(\d{1,2})(?:st|nd|rd|th)?\b",
+        r"\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*,\s*(20\d{2}))?\b",
         str(value or ""),
         re.I,
     )
     if not match:
         return None
-    year_match = re.search(r"\b(20\d{2})\b", source_url)
-    year = int(year_match.group(1)) if year_match else datetime.now().year
+    if match.group(3):
+        year = int(match.group(3))
+    else:
+        year_match = re.search(r"\b(20\d{2})\b", source_url)
+        year = int(year_match.group(1)) if year_match else datetime.now().year
     try:
         return datetime.strptime(
             f"{match.group(1)} {int(match.group(2))} {year}", "%B %d %Y"
@@ -870,73 +1253,303 @@ def _editorial_date(value, source_url):
 
 def _text_before(node, child):
     parts = []
-    for part in node.contents:
+    for part in node.descendants:
         if part is child:
             break
-        parts.append(part.get_text(" ", strip=True) if hasattr(part, "get_text") else str(part))
+        if isinstance(part, str) and not part.find_parent("a"):
+            parts.append(part)
+        elif getattr(part, "name", None) == "a" and part is not child and child not in part.descendants:
+            parts.append(part.get_text(" ", strip=True))
     return _clean_text(" ".join(parts), 500)
 
 
-def _parse_editorial_html(content, source_url):
-    """Parse Transfer Orbit/Andrew Liptak Ghost book-list headings."""
+def _text_after(node, child):
+    seen_child = False
+    parts = []
+    for part in node.descendants:
+        if part is child:
+            seen_child = True
+            continue
+        if not seen_child:
+            continue
+        if hasattr(child, "descendants") and part in child.descendants:
+            continue
+        if isinstance(part, str):
+            parts.append(part)
+    return _clean_text(" ".join(parts), 500)
 
-    soup = BeautifulSoup(content, "html.parser")
+
+def _strip_outer_quotes(value: str) -> str:
+    cleaned = str(value or "").strip()
+    quote_pairs = (('"', '"'), ("'", "'"), ("\u201c", "\u201d"), ("\u2018", "\u2019"))
+    for left, right in quote_pairs:
+        if len(cleaned) >= 3 and cleaned.startswith(left) and cleaned.endswith(right):
+            inner = cleaned[len(left) : -len(right)].strip()
+            if inner and left not in inner and right not in inner:
+                return inner
+    return cleaned
+
+
+def _is_plausible_attributed_title(value: str) -> bool:
+    cleaned = _strip_outer_quotes(_clean_text(value, 500))
+    if len(cleaned) < 2 or not any(ch.isalpha() for ch in cleaned):
+        return False
+    if "http://" in cleaned.casefold() or "https://" in cleaned.casefold():
+        return False
+    if _NON_BOOK_HEADING_TITLE_RE.fullmatch(cleaned):
+        return False
+    return True
+
+
+def _is_plausible_attributed_author(value: str, *, allow_single_word: bool = False) -> bool:
+    cleaned = _clean_text(value, 300).strip(" .,:;-–—")
+    if len(cleaned) < 2 or len(cleaned) > 140:
+        return False
+    if not any(ch.isalpha() for ch in cleaned):
+        return False
+    if "http://" in cleaned.casefold() or "https://" in cleaned.casefold() or "@" in cleaned:
+        return False
+    if _UNKNOWN_SOURCE_AUTHOR_RE.fullmatch(cleaned):
+        return False
+    words = [
+        re.sub(r"^[^\w]+|[^\w]+$", "", token, flags=re.UNICODE)
+        for token in cleaned.split()
+    ]
+    words = [word for word in words if word]
+    if not words or len(words) > 12:
+        return False
+    lowered_words = [word.casefold() for word in words]
+    if len(words) == 1:
+        if not allow_single_word:
+            return False
+        return lowered_words[0] not in _NON_AUTHOR_HEADING_NOUNS and words[0][0].isupper()
+    if lowered_words[0] == "the" and lowered_words[-1] not in _COLLECTIVE_AUTHOR_ENDINGS:
+        return False
+    significant = [w for w, lw in zip(words, lowered_words) if lw not in _ATTRIBUTION_NAME_PARTICLES]
+    if not significant:
+        return False
+    if all(w.casefold() in _NON_AUTHOR_HEADING_NOUNS for w in significant):
+        return False
+    if any(w.casefold() in {"color", "colour", "size", "genre", "genres", "category", "categories", "date", "price", "rating", "relevance", "popularity"} for w in significant):
+        return False
+    capitalized_count = sum(
+        1
+        for word in significant
+        if word[0].isupper() or (len(word) >= 2 and any(ch.isupper() for ch in word))
+    )
+    return capitalized_count >= max(1, len(significant) - 1)
+
+
+def _split_attributed_book_title(
+    raw_value: str,
+    source_url: str = "",
+    *,
+    allow_single_word_author: bool = False,
+) -> tuple[str, str, str | None] | None:
+    cleaned = _clean_editorial_title(raw_value)
+    if not cleaned or re.match(r"^(?:edited\s+)?by\b", cleaned, re.I):
+        return None
+    had_review_prefix = False
+    prefix_match = _ATTRIBUTION_REVIEW_PREFIX_RE.match(cleaned)
+    working = cleaned[prefix_match.end() :].strip() if prefix_match else cleaned
+    if prefix_match:
+        had_review_prefix = True
+    date_hint = ""
+    trailing_paren = re.search(r"\s+\((?P<paren>[^()]{2,80})\)\s*$", working)
+    if trailing_paren:
+        before_paren = working[: trailing_paren.start()].strip()
+        if _ATTRIBUTION_MARKER_RE.search(before_paren):
+            date_hint = trailing_paren.group("paren")
+            working = before_paren
+    secondary_match = _ATTRIBUTION_SECONDARY_CONTRIBUTOR_RE.search(working)
+    if secondary_match:
+        before_secondary = working[: secondary_match.start()].strip()
+        if _ATTRIBUTION_MARKER_RE.search(before_secondary):
+            working = before_secondary
+        else:
+            return None
+    markers = list(_ATTRIBUTION_MARKER_RE.finditer(working))
+    if not markers:
+        return None
+    marker = markers[-1]
+    raw_title = _strip_outer_quotes(working[: marker.start()].strip())
+    raw_author = working[marker.end() :].strip(" .,:;-–—")
+    raw_author = re.sub(r"\s*\((?:goodreads\s+)?author\)\s*$", "", raw_author, flags=re.I).strip()
+    is_edited_by = marker.group("marker").casefold().startswith("edited")
+    if not _is_plausible_attributed_title(raw_title):
+        return None
+    # Guard against reduplicative titles like "Day by Day" or "Step by Step".
+    title_last_token = re.sub(r"\W+$", "", raw_title.rsplit(None, 1)[-1]).casefold()
+    author_only_token = re.sub(r"\W+$", "", raw_author).casefold()
+    if title_last_token and title_last_token == author_only_token:
+        return None
+    if not _is_plausible_attributed_author(
+        raw_author,
+        allow_single_word=allow_single_word_author or is_edited_by or had_review_prefix,
+    ):
+        return None
+    release_date = _editorial_date(date_hint, source_url) if date_hint else None
+    return raw_title, _clean_text(raw_author, 300), release_date
+
+
+def _single_heading_blurb_and_cover(heading, source_url):
+    book_container = _generic_card_container(heading)
+    cover_url = _generic_container_cover(book_container, source_url)
+    blurb_parts = []
+    sibling = heading.find_next_sibling()
+    while sibling is not None:
+        if sibling.name in (
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "hr",
+            "article",
+            "section",
+            "table",
+            "ul",
+            "ol",
+            "nav",
+            "footer",
+            "aside",
+            "form",
+        ):
+            break
+        if hasattr(sibling, "select_one") and sibling.select_one("h1, h2, h3, h4"):
+            break
+        if not cover_url and sibling.name in ("figure", "div", "p"):
+            cover_url = _generic_container_cover(sibling, source_url)
+        if sibling.name == "p":
+            paragraph = _generic_heading_pair_description(sibling)
+            if paragraph:
+                blurb_parts.append(paragraph)
+                if len(blurb_parts) >= 3 or sum(len(part) for part in blurb_parts) >= 3600:
+                    break
+        sibling = sibling.find_next_sibling()
+    return _clean_text(" ".join(blurb_parts), 4000), cover_url
+
+
+def _parse_generic_single_headings(soup, source_url):
+    """Parse single-heading ``Title by Author`` / ``edited by Author`` entries across HTML pages."""
+
     items = []
-    seen = set()
     for heading in soup.select("h2, h3, h4"):
-        raw_links = [
-            link
-            for link in heading.select("a[href]")
-            if _editorial_book_link(link.get("href", ""))
-        ]
-        if not raw_links:
+        if heading.find_parent(["nav", "header", "footer", "aside", "form"]) is not None:
+            continue
+        heading_classes = {str(value).casefold() for value in (heading.get("class") or [])}
+        if heading_classes.intersection(
+            {"book-title", "author", "authors", "contributor", "contributors", "isbn-related"}
+        ):
             continue
         heading_text = _clean_text(heading.get_text(" ", strip=True), 1200)
-        marker = re.search(r"\s+(?:edited\s+by|by)\s+", heading_text, re.I)
-        if not marker:
+        if not heading_text or re.match(r"^(?:edited\s+)?by\b", heading_text, re.I):
             continue
-        attribution_text = heading_text[marker.end() :]
-        date_match = re.search(r"\s+\((?P<date>[^()]*)\)\s*$", attribution_text)
-        author_text = attribution_text[: date_match.start()] if date_match else attribution_text
-        author = _clean_text(author_text, 300)
-        # Keep the primary author usable for metadata lookup while retaining
-        # ordinary multi-author and editor attributions.
-        author = re.split(r"(?:,|\s+and)\s+translated\s+by\s+", author, maxsplit=1, flags=re.I)[0].strip()
-        date_value = _editorial_date(date_match.group("date") if date_match else "", source_url)
-        grouped_links = []
-        for link in raw_links:
-            href = link.get("href", "")
-            title_text = link.get_text(" ", strip=True)
-            if grouped_links and grouped_links[-1][0] == href:
-                grouped_links[-1][1] = f"{grouped_links[-1][1]} {title_text}"
-            else:
-                grouped_links.append([href, title_text])
-        prefix = _text_before(heading, raw_links[0]) if len(grouped_links) > 1 else ""
-        for href, title_text in grouped_links:
-            title = _clean_editorial_title(title_text)
-            if prefix:
-                title = _clean_editorial_title(f"{prefix} {title}")
-            if not title or not author:
+        candidate_links = [
+            link
+            for link in heading.select("a[href]")
+            if _single_heading_book_link(link.get("href", ""), source_url)
+        ]
+        title_links = []
+        full_heading_link = None
+        for link in candidate_links:
+            before_text = _text_before(heading, link)
+            after_text = _text_after(heading, link)
+            if re.search(r"\b(?:edited\s+by|by)\s*$", before_text, re.I) and not _AFTER_LINK_ATTRIBUTION_RE.search(after_text):
                 continue
-            key = normalize_key(title, author)
-            if key in seen:
-                continue
-            seen.add(key)
-            book_url = metadata_url(urljoin(source_url, href), source_url)
-            items.append(
+            if _AFTER_LINK_ATTRIBUTION_RE.search(after_text):
+                title_links.append(link)
+            elif not before_text and _ATTRIBUTION_MARKER_RE.search(_clean_text(link.get_text(" ", strip=True), 1200)):
+                full_heading_link = link
+
+        has_explicit_title_link = bool(title_links)
+        split = _split_attributed_book_title(
+            heading_text,
+            source_url,
+            allow_single_word_author=has_explicit_title_link,
+        )
+        if split is None:
+            continue
+        parsed_title, author, date_value = split
+        description, cover_url = _single_heading_blurb_and_cover(heading, source_url)
+        has_book_evidence = bool(
+            title_links
+            or full_heading_link is not None
+            or description
+            or _has_generic_book_semantics(heading)
+        )
+        if not has_book_evidence:
+            continue
+
+        if title_links:
+            grouped_links = []
+            for link in title_links:
+                href = link.get("href", "")
+                title_text = link.get_text(" ", strip=True)
+                if grouped_links and grouped_links[-1][0] == href:
+                    grouped_links[-1][1] = f"{grouped_links[-1][1]} {title_text}"
+                else:
+                    grouped_links.append([href, title_text])
+            prefix = _text_before(heading, title_links[0]) if len(grouped_links) > 1 else ""
+            entry_description = description if len(grouped_links) == 1 else ""
+            for href, link_title_text in grouped_links:
+                title = (
+                    parsed_title
+                    if len(grouped_links) == 1
+                    else (
+                        _clean_editorial_title(f"{prefix} {link_title_text}")
+                        if prefix
+                        else _clean_editorial_title(link_title_text)
+                    )
+                )
+                title = _strip_outer_quotes(title)
+                if not title or not author:
+                    continue
+                book_url = metadata_url(urljoin(source_url, href), source_url)
+                _merge_book_item(
+                    items,
+                    {
+                        "title": title,
+                        "author": author,
+                        "description": entry_description,
+                        "cover_url": cover_url if len(grouped_links) == 1 else "",
+                        "source_url": book_url,
+                        "release_date": date_value,
+                        "date_kind": "day" if date_value else "",
+                        "genres": [],
+                    },
+                    source_url,
+                )
+                if len(items) >= settings.source_max_items:
+                    return items
+        else:
+            href = full_heading_link.get("href", "") if full_heading_link is not None else ""
+            book_url = metadata_url(urljoin(source_url, href), source_url) if href else metadata_url("", source_url)
+            _merge_book_item(
+                items,
                 {
-                    "title": title,
+                    "title": parsed_title,
                     "author": author,
-                    "description": "",
-                    "cover_url": "",
+                    "description": description,
+                    "cover_url": cover_url,
                     "source_url": book_url,
                     "release_date": date_value,
+                    "date_kind": "day" if date_value else "",
                     "genres": [],
-                }
+                },
+                source_url,
             )
             if len(items) >= settings.source_max_items:
                 return items
     return items
+
+
+def _parse_editorial_html(content, source_url):
+    """Parse single-heading editorial book lists."""
+
+    soup = BeautifulSoup(content, "html.parser")
+    return _parse_generic_single_headings(soup, source_url)
 
 def metadata_url(value, fallback=""):
     for candidate in (value, fallback):
@@ -1319,6 +1932,23 @@ def import_csv(content: bytes) -> dict[str, int | str]:
 def import_goodreads_csv(content: bytes):
     return int(import_csv(content)["imported"])
 
+SOURCE_SYNC_CONCURRENCY = 8
+
+
+class _SourceSyncSlot(NamedTuple):
+    client: httpx.AsyncClient
+    fetch_semaphore: asyncio.Semaphore
+    commit_gate: asyncio.Event
+
+
+_ACTIVE_SOURCE_CLIENT: ContextVar[httpx.AsyncClient | None] = ContextVar(
+    "bookward_active_source_client", default=None
+)
+_ACTIVE_SOURCE_SYNC_SLOT: ContextVar[_SourceSyncSlot | None] = ContextVar(
+    "bookward_active_source_sync_slot", default=None
+)
+
+
 def _source_client():
     return httpx.AsyncClient(
         timeout=settings.source_timeout_seconds,
@@ -1329,6 +1959,81 @@ def _source_client():
             "Accept-Encoding": "identity",
         },
     )
+
+
+class _SourceSyncBatch:
+    def __init__(
+        self,
+        client: httpx.AsyncClient | None,
+        fetch_semaphore: asyncio.Semaphore,
+        commit_gates: list[asyncio.Event],
+    ) -> None:
+        self.client = client
+        self.fetch_semaphore = fetch_semaphore
+        self._commit_gates = commit_gates
+
+    @asynccontextmanager
+    async def source_slot(self, index: int):
+        if self.client is None:
+            raise RuntimeError("Source sync batch has no active HTTP client")
+        commit_gate = self._commit_gates[index]
+        next_gate = self._commit_gates[index + 1]
+        slot = _SourceSyncSlot(
+            client=self.client,
+            fetch_semaphore=self.fetch_semaphore,
+            commit_gate=commit_gate,
+        )
+        token = _ACTIVE_SOURCE_SYNC_SLOT.set(slot)
+        try:
+            yield commit_gate
+        finally:
+            _ACTIVE_SOURCE_SYNC_SLOT.reset(token)
+            next_gate.set()
+
+
+@asynccontextmanager
+async def source_sync_context(
+    source_count: int, *, concurrency: int = SOURCE_SYNC_CONCURRENCY
+):
+    max_in_flight = max(1, int(concurrency))
+    semaphore = asyncio.Semaphore(max_in_flight)
+    gates = [asyncio.Event() for _ in range(max(0, int(source_count)) + 1)]
+    gates[0].set()
+    if source_count <= 0:
+        yield _SourceSyncBatch(None, semaphore, gates)
+        return
+    async with _source_client() as client:
+        yield _SourceSyncBatch(client, semaphore, gates)
+
+
+@asynccontextmanager
+async def _shared_or_owned_source_client():
+    shared_client = _ACTIVE_SOURCE_CLIENT.get()
+    if shared_client is not None:
+        yield shared_client
+        return
+    async with _source_client() as owned_client:
+        yield owned_client
+
+
+@asynccontextmanager
+async def _source_sync_fetch_scope():
+    slot = _ACTIVE_SOURCE_SYNC_SLOT.get()
+    if slot is None:
+        yield
+        return
+    async with slot.fetch_semaphore:
+        token = _ACTIVE_SOURCE_CLIENT.set(slot.client)
+        try:
+            yield
+        finally:
+            _ACTIVE_SOURCE_CLIENT.reset(token)
+
+
+async def _wait_for_source_commit_gate() -> None:
+    slot = _ACTIVE_SOURCE_SYNC_SLOT.get()
+    if slot is not None:
+        await slot.commit_gate.wait()
 
 
 @asynccontextmanager
@@ -1476,7 +2181,7 @@ def _select_read_work_identity_batch(
                 (candidate, candidate_keys)
             )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     retry_before = now - timedelta(days=READ_WORK_IDENTITY_RETRY_DAYS)
     targets: dict[int, tuple[float, dict]] = {}
     for read in reads:
@@ -1491,7 +2196,7 @@ def _select_read_work_identity_batch(
             except ValueError:
                 attempted = retry_before - timedelta(seconds=1)
             if attempted.tzinfo is None:
-                attempted = attempted.replace(tzinfo=timezone.utc)
+                attempted = attempted.replace(tzinfo=UTC)
             if attempted > retry_before:
                 continue
 
@@ -1579,7 +2284,7 @@ async def refresh_read_work_identities(
             updates.append(
                 (
                     work_id,
-                    datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                    datetime.now(UTC).isoformat(timespec="microseconds"),
                     int(read["id"]),
                 )
             )
@@ -1708,7 +2413,7 @@ def _read_metadata_attempt_is_due(read, retry_before):
     except ValueError:
         return True
     if attempted.tzinfo is None:
-        attempted = attempted.replace(tzinfo=timezone.utc)
+        attempted = attempted.replace(tzinfo=UTC)
     try:
         provenance = json.loads(read.get("cached_metadata_provenance") or "{}")
     except (TypeError, ValueError, json.JSONDecodeError):
@@ -1730,7 +2435,7 @@ def _read_metadata_attempt_is_due(read, retry_before):
         and any(isinstance(trace, dict) and trace.get("status") in transient_statuses for trace in traces)
     )
     if transient:
-        transient_retry_before = datetime.now(timezone.utc) - timedelta(hours=READ_METADATA_TRANSIENT_RETRY_HOURS)
+        transient_retry_before = datetime.now(UTC) - timedelta(hours=READ_METADATA_TRANSIENT_RETRY_HOURS)
         return attempted <= transient_retry_before
     return attempted <= retry_before
 
@@ -1943,7 +2648,7 @@ def _read_metadata_attempt_provenance(provenance, *, status, error_type=""):
                 safe_traces.append(item)
     fetched_at = provenance.get("fetched_at") if isinstance(provenance, dict) else ""
     result = {
-        "fetched_at": str(fetched_at or datetime.now(timezone.utc).isoformat(timespec="seconds"))[:40],
+        "fetched_at": str(fetched_at or datetime.now(UTC).isoformat(timespec="seconds"))[:40],
         "attempt_status": str(status)[:60],
         "fetch_trace": safe_traces,
         "source_payloads": [],
@@ -1958,7 +2663,7 @@ def read_metadata_refresh_remaining(
 ) -> int:
     """Count ISBN-bearing reads due for bounded metadata enrichment."""
 
-    retry_before = datetime.now(timezone.utc) - timedelta(days=max(1, int(retry_days)))
+    retry_before = datetime.now(UTC) - timedelta(days=max(1, int(retry_days)))
     return sum(
         1 for read in _read_metadata_rows()
         if _read_metadata_attempt_is_due(read, retry_before)
@@ -2093,7 +2798,7 @@ def _read_metadata_provenance_for_storage(existing, attempt, fields_added, verif
 
 
 def _load_due_read_metadata_batch(limit: int) -> tuple[list[dict], str]:
-    retry_before = datetime.now(timezone.utc) - timedelta(days=READ_METADATA_RETRY_DAYS)
+    retry_before = datetime.now(UTC) - timedelta(days=READ_METADATA_RETRY_DAYS)
     due = [
         read for read in _read_metadata_rows()
         if _read_metadata_attempt_is_due(read, retry_before)
@@ -2262,7 +2967,7 @@ async def refresh_read_metadata(
     if not batch:
         return {"checked": 0, "updated": 0, "lookup_failures": 0, "remaining": 0}
 
-    checked_at = lambda: datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    checked_at = lambda: datetime.now(UTC).isoformat(timespec="microseconds")
     updated = 0
     lookup_failures = 0
     async with metadata_client() as client:
@@ -2423,9 +3128,10 @@ async def _fetch_bytes_with_client(
 
 
 async def fetch_bytes(url: str, allow_goodreads_http=False, client=None, *, return_url=False):
-    if client is not None:
+    active_client = client if client is not None else _ACTIVE_SOURCE_CLIENT.get()
+    if active_client is not None:
         return await _fetch_bytes_with_client(
-            client, url, allow_goodreads_http, return_url=return_url
+            active_client, url, allow_goodreads_http, return_url=return_url
         )
     async with _source_client() as owned_client:
         return await _fetch_bytes_with_client(
@@ -2578,6 +3284,28 @@ def _clean_parsed_subjects(items):
     ]
 
 
+def _has_resolvable_book_identity(item, fallback_source_url=""):
+    title = _clean_text(item.get("title") or "", 500)
+    if len(title) < 2:
+        return False
+    author = _clean_text(item.get("author") or "", 300)
+    if len(author) >= 2 and not _UNKNOWN_SOURCE_AUTHOR_RE.fullmatch(author):
+        return True
+    isbn13, isbn10 = isbn_parts_from_source(
+        [item.get("isbn13"), item.get("isbn10"), item.get("isbn")],
+        item.get("source_url", fallback_source_url),
+    )
+    return bool(isbn13 or isbn10)
+
+
+def _filter_resolvable_preview_items(items, fallback_source_url=""):
+    return [
+        item
+        for item in items
+        if _has_resolvable_book_identity(item, fallback_source_url)
+    ]
+
+
 async def _fetch_and_parse_source(url, *, include_resolved_url=False):
     request_url = _nyt_request_url(_apple_artwork_request_url(url))
     if _is_goodreads_blog_source(url):
@@ -2601,7 +3329,7 @@ async def _fetch_and_parse_source(url, *, include_resolved_url=False):
         candidates = discover_feed_urls(content, page_url, original_url=url)
         if candidates:
             fetched_feeds = 0
-            async with _source_client() as client:
+            async with _shared_or_owned_source_client() as client:
                 for candidate_url in candidates[:SOURCE_MAX_DISCOVERED_CANDIDATES]:
                     if fetched_feeds >= SOURCE_MAX_DISCOVERED_FEEDS:
                         break
@@ -2622,7 +3350,7 @@ async def _fetch_and_parse_source(url, *, include_resolved_url=False):
                     feed_items = _clean_parsed_subjects(
                         parse_book_items(feed_content, feed_content_type, resolved_feed_url)
                     )
-                    if feed_items:
+                    if _filter_resolvable_preview_items(feed_items, resolved_feed_url):
                         return (
                             (feed_content_type, feed_items, resolved_feed_url)
                             if include_resolved_url
@@ -3369,6 +4097,10 @@ def _parse_generic_html(soup, source_url):
     for item in _parse_generic_heading_pairs(soup, source_url):
         _merge_book_item(items, item, source_url)
         if len(items) >= settings.source_max_items:
+            return items[: settings.source_max_items]
+    for item in _parse_generic_single_headings(soup, source_url):
+        _merge_book_item(items, item, source_url)
+        if len(items) >= settings.source_max_items:
             break
     return items[: settings.source_max_items]
 
@@ -3552,6 +4284,272 @@ def discover_feed_urls(content: bytes, page_url: str, original_url: str = "") ->
     return ordered
 
 
+_XML_NOISE_TAGS = frozenset(
+    {
+        "uncategorized",
+        "book review",
+        "book reviews",
+        "review",
+        "reviews",
+        "books",
+        "new releases",
+        "featured",
+        "articles",
+        "posts",
+        "blog",
+        "news",
+    }
+)
+_XML_REVIEW_STUB_RE = re.compile(
+    r"^(?:(?:audio\s*book|book)\s+review\s*[:\-–—]|review\s+of\b|rating\s*[:\-]|★+[\s☆½]*$)"
+    r"|\b(?:rated\s+(?:a\s+book|it)\b|shelved\s+as\b|added\s+to\s+[\w-]+\s+shelf\b|"
+    r"average\s+rating\s*:\s*\d|read\s+(?:our|the)\s+(?:full\s+)?review\b)",
+    re.I,
+)
+_XML_TRUNCATED_STUB_RE = re.compile(r"(?:\[\s*(?:\.{3}|…)\s*\]|(?:\.{3}|…))\s*$")
+_RSS_EMAIL_AUTHOR_RE = re.compile(r"^\S+@\S+\s*\((?P<name>[^()]+)\)\s*$")
+
+
+def _clean_xml_text(value, limit=4000):
+    current = str(value or "")
+    for _ in range(3):
+        unescaped = html.unescape(current)
+        if unescaped == current:
+            break
+        current = unescaped
+    return _clean_text(current, limit)
+
+
+def _is_xml_review_stub(text: str) -> bool:
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return True
+    if _is_generic_cta_paragraph(cleaned):
+        return True
+    if len(cleaned) <= 220 and _XML_REVIEW_STUB_RE.search(cleaned):
+        return True
+    return False
+
+
+def _xml_entry_description(entry) -> str:
+    book_description = _clean_xml_text(entry.get("book_description"), 4000)
+    if book_description and not _is_xml_review_stub(book_description):
+        return book_description
+
+    content_blocks = entry.get("content") or []
+    raw_content_parts = [
+        str(block.get("value") or "")
+        for block in content_blocks
+        if isinstance(block, dict) and block.get("value")
+    ]
+    full_content = _clean_xml_text(" ".join(raw_content_parts), 4000) if raw_content_parts else ""
+    summary_text = _clean_xml_text(entry.get("summary") or entry.get("description") or "", 4000)
+
+    content_usable = bool(full_content and not _is_xml_review_stub(full_content))
+    summary_usable = bool(summary_text and not _is_xml_review_stub(summary_text))
+
+    if content_usable and not summary_usable:
+        return full_content
+    if summary_usable and not content_usable:
+        return summary_text
+    if content_usable and summary_usable:
+        if _XML_TRUNCATED_STUB_RE.search(summary_text) or len(full_content) > len(summary_text):
+            return full_content
+        return summary_text
+    return ""
+
+
+def _xml_entry_genres(entry) -> list[str]:
+    raw_tags = []
+    for field in ("tags", "category"):
+        value = entry.get(field)
+        entries = value if isinstance(value, (list, tuple)) else [value]
+        for tag in entries:
+            if isinstance(tag, dict):
+                attributes = tag.get("attributes")
+                attributes = attributes if isinstance(attributes, dict) else {}
+                candidates = [tag.get(key) or attributes.get(key) for key in ("label", "term")]
+            else:
+                candidates = [tag]
+            for candidate in candidates:
+                cleaned = _clean_xml_text(candidate, 80)
+                if cleaned and " ".join(cleaned.casefold().split()) not in _XML_NOISE_TAGS:
+                    raw_tags.append(cleaned)
+    return normalize_subjects(raw_tags, limit=METADATA_GENRE_LIMIT)
+
+
+def _xml_entry_cover_url(entry, source_url: str, entry_source_url: str) -> str:
+    base_url = entry_source_url or source_url
+    raw_candidates: list[str] = []
+    for field in (
+        "book_large_image_url",
+        "book_medium_image_url",
+        "book_image_url",
+        "book_small_image_url",
+    ):
+        if entry.get(field):
+            raw_candidates.append(str(entry.get(field)))
+    entry_image = entry.get("image")
+    if isinstance(entry_image, dict):
+        if entry_image.get("href") or entry_image.get("url"):
+            raw_candidates.append(str(entry_image.get("href") or entry_image.get("url")))
+    elif isinstance(entry_image, str) and entry_image.strip():
+        raw_candidates.append(entry_image)
+
+    for media_list_key in ("media_thumbnail", "media_content"):
+        media_items = entry.get(media_list_key) or []
+        if isinstance(media_items, dict):
+            media_items = [media_items]
+        for media in media_items:
+            if not isinstance(media, dict):
+                continue
+            media_type = str(media.get("type") or "").casefold()
+            medium = str(media.get("medium") or "").casefold()
+            if media_list_key == "media_content" and media_type and not media_type.startswith("image/"):
+                continue
+            if media_list_key == "media_content" and medium and medium != "image":
+                continue
+            if media.get("url"):
+                raw_candidates.append(str(media.get("url")))
+
+    for enclosure in [*(entry.get("enclosures") or []), *(entry.get("links") or [])]:
+        if not isinstance(enclosure, dict):
+            continue
+        rel = str(enclosure.get("rel") or "enclosure").casefold()
+        if rel != "enclosure":
+            continue
+        enc_href = str(enclosure.get("href") or enclosure.get("url") or "").strip()
+        enc_type = str(enclosure.get("type") or "").casefold()
+        if not enc_href:
+            continue
+        if enc_type.startswith("image/") or re.search(
+            r"\.(?:jpe?g|png|webp|avif|gif)(?:[?#]|$)", enc_href, re.I
+        ):
+            raw_candidates.append(enc_href)
+
+    for raw_candidate in raw_candidates:
+        cleaned = raw_candidate.strip()
+        if not cleaned or cleaned.startswith("data:"):
+            continue
+        for scope_url in (source_url, base_url):
+            resolved = urljoin(scope_url, cleaned)
+            cover = safe_cover_url(resolved, scope_url)
+            if cover:
+                return cover
+
+    html_fragments = [
+        *(
+            str(block.get("value") or "")
+            for block in (entry.get("content") or [])
+            if isinstance(block, dict) and block.get("value")
+        ),
+        str(entry.get("summary") or ""),
+        str(entry.get("description") or ""),
+    ]
+    for fragment in html_fragments:
+        if not fragment or ("<img" not in fragment.casefold() and "&lt;img" not in fragment.casefold()):
+            continue
+        unescaped = fragment
+        for _ in range(2):
+            next_val = html.unescape(unescaped)
+            if next_val == unescaped:
+                break
+            unescaped = next_val
+        fragment_soup = BeautifulSoup(unescaped, "html.parser")
+        for scope_url in (source_url, base_url):
+            cover = _generic_container_cover(fragment_soup, scope_url)
+            if cover:
+                return cover
+    return ""
+
+
+def _normalize_xml_byline_author(raw_value: object) -> str:
+    cleaned = _clean_xml_text(raw_value, 300)
+    if not cleaned:
+        return ""
+    email_match = _RSS_EMAIL_AUTHOR_RE.match(cleaned)
+    if email_match:
+        cleaned = _clean_xml_text(email_match.group("name"), 300)
+    cleaned = re.sub(r"^\s*(?:by|written\s+by|reviewed\s+by)\s+", "", cleaned, flags=re.I).strip()
+    if (
+        not cleaned
+        or len(cleaned) < 2
+        or "@" in cleaned
+        or "http://" in cleaned.casefold()
+        or "https://" in cleaned.casefold()
+        or _UNKNOWN_SOURCE_AUTHOR_RE.fullmatch(cleaned)
+    ):
+        return ""
+    return cleaned
+
+
+def _xml_entry_title_and_author(entry, source_url: str) -> tuple[str, str]:
+    raw_book_title = _clean_xml_text(entry.get("book_title"), 500)
+    raw_title = raw_book_title or _clean_xml_text(entry.get("title"), 500)
+    if not raw_title:
+        return "", "Unknown author"
+
+    for book_author_field in ("book_author_name", "author_name", "book_author"):
+        explicit_book_author = _normalize_xml_byline_author(entry.get(book_author_field))
+        if explicit_book_author:
+            split = _split_attributed_book_title(
+                raw_title, source_url, allow_single_word_author=True
+            )
+            if split and normalize_key(split[1], "") == normalize_key(explicit_book_author, ""):
+                return split[0], explicit_book_author
+            return _strip_outer_quotes(raw_title), explicit_book_author
+
+    split = _split_attributed_book_title(raw_title, source_url, allow_single_word_author=False)
+    if split is not None:
+        return split[0], split[1]
+
+    byline = _normalize_xml_byline_author(entry.get("author"))
+    if not byline:
+        authors_list = entry.get("authors") or []
+        if isinstance(authors_list, list):
+            names = [
+                _normalize_xml_byline_author(a.get("name") if isinstance(a, dict) else a)
+                for a in authors_list
+            ]
+            names = [name for name in names if name]
+            if names:
+                byline = ", ".join(dict.fromkeys(names))[:300]
+    return _strip_outer_quotes(raw_title), (byline or "Unknown author")
+
+
+def _parse_xml_feed_items(entries, source_url: str):
+    items = []
+    for entry in entries[: settings.source_max_items]:
+        title, author = _xml_entry_title_and_author(entry, source_url)
+        if not title:
+            continue
+        entry_source_url = metadata_url(
+            urljoin(source_url, str(entry.get("link"))) if entry.get("link") else "",
+            source_url,
+        )
+        book_published_raw = _clean_xml_text(entry.get("book_published"), 40)
+        release_date = _date_value(book_published_raw) if book_published_raw else None
+        date_kind = _date_kind(book_published_raw) if release_date else ""
+        item = _with_source_isbn(
+            {
+                "title": title[:500],
+                "author": author[:300],
+                "description": _xml_entry_description(entry),
+                "cover_url": _xml_entry_cover_url(entry, source_url, entry_source_url),
+                "source_url": entry_source_url,
+                "release_date": release_date,
+                "date_kind": date_kind,
+                "genres": _xml_entry_genres(entry),
+            },
+            [
+                entry.get(key)
+                for key in ("isbn13", "isbn10", "isbn", "book_isbn", "prism_isbn")
+            ],
+        )
+        items.append(item)
+    return items
+
+
 def _json_feed_author(node: object) -> str:
     if not isinstance(node, dict):
         return ""
@@ -3693,22 +4691,7 @@ def parse_book_items(content: bytes, content_type: str, source_url: str):
                 for index, entry in enumerate(feed.entries)
             ]
             return _parse_apple_entries(entries, source_url)
-        return [
-            _with_source_isbn(
-                {
-                    "title": str(e.get("title", ""))[:500],
-                    "author": str(e.get("author", "Unknown author"))[:300],
-                    "description": BeautifulSoup(str(e.get("summary", "")), "html.parser").get_text(" ")[:4000],
-                    "source_url": metadata_url(
-                        urljoin(source_url, str(e.get("link"))) if e.get("link") else "",
-                        source_url,
-                    ),
-                },
-                [e.get(key) for key in ("isbn13", "isbn10", "isbn")],
-            )
-            for e in feed.entries[:settings.source_max_items]
-            if e.get("title")
-        ]
+        return _parse_xml_feed_items(feed.entries, source_url)
     payloads = []
     soup = None
     if "json" in lowered_type or "javascript" in lowered_type:
@@ -3741,8 +4724,6 @@ def parse_book_items(content: bytes, content_type: str, source_url: str):
             return _parse_json_feed_items(json_feed, source_url)
         if _is_goodreads_blog_source(source_url):
             return _parse_goodreads_blog(content, source_url)
-        if _is_editorial_source(source_url):
-            return _parse_editorial_html(content, source_url)
         if _source_matches(source_url, "goodreads.com", "/genres/") or _source_matches(source_url, "www.goodreads.com", "/genres/"):
             return _parse_goodreads_genre(content, source_url)
         soup = BeautifulSoup(content, "html.parser")
@@ -3795,6 +4776,14 @@ async def enrich_book_metadata(items):
                     prefer_catalog_synopsis=bool(item.get("_prefer_catalog_synopsis")),
                 )
                 enriched = {**item, "cover_url": metadata["cover_url"]}
+                resolved_author = _clean_text(metadata.get("resolved_author") or "", 300)
+                if resolved_author and (
+                    not _clean_text(enriched.get("author") or "", 300)
+                    or _UNKNOWN_SOURCE_AUTHOR_RE.fullmatch(
+                        _clean_text(enriched.get("author") or "", 300)
+                    )
+                ):
+                    enriched["author"] = resolved_author
                 if isbn13:
                     enriched["isbn13"] = isbn13
                 if isbn10:
@@ -4161,7 +5150,7 @@ async def enrich_penguin_random_house_items(items):
                 enriched["_description_provider_id"] = provider_id
                 enriched["_metadata_provenance"] = {
                     **provenance,
-                    "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "fetched_at": datetime.now(UTC).isoformat(timespec="seconds"),
                     "fields": fields,
                     "source_payloads": payloads,
                 }
@@ -4448,9 +5437,9 @@ def candidate_metadata_refresh_remaining(
 ) -> int:
     """Count accepted candidates due for a sparse-field or version refresh."""
 
-    reference_time = now or datetime.now(timezone.utc)
+    reference_time = now or datetime.now(UTC)
     if reference_time.tzinfo is None:
-        reference_time = reference_time.replace(tzinfo=timezone.utc)
+        reference_time = reference_time.replace(tzinfo=UTC)
     retry_before = (
         reference_time - timedelta(days=max(1, int(retry_days)))
     ).isoformat(timespec="seconds")
@@ -4705,9 +5694,9 @@ def _persist_missing_candidate_metadata(
 async def refresh_missing_candidate_metadata(*, now: datetime | None = None):
     """Backfill sparse metadata for catalog-accepted candidates only."""
 
-    reference_time = now or datetime.now(timezone.utc)
+    reference_time = now or datetime.now(UTC)
     if reference_time.tzinfo is None:
-        reference_time = reference_time.replace(tzinfo=timezone.utc)
+        reference_time = reference_time.replace(tzinfo=UTC)
     repaired_ids, candidates, inputs = await asyncio.to_thread(
         _prepare_missing_candidate_metadata_inputs, reference_time
     )
@@ -4734,11 +5723,19 @@ def _parse_utc_timestamp(value) -> datetime | None:
     except ValueError:
         return None
     if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def _scan_item_needs_enrichment(item):
+    author = _clean_text(item.get("author") or "", 300)
+    if not author or _UNKNOWN_SOURCE_AUTHOR_RE.fullmatch(author):
+        isbn13, isbn10 = isbn_parts_from_source(
+            [item.get("isbn13"), item.get("isbn10"), item.get("isbn")],
+            item.get("source_url", ""),
+        )
+        if isbn13 or isbn10:
+            return True
     cover_url = str(item.get("cover_url") or "")
     has_cover = bool(cover_url and not is_weak_cover_url(cover_url))
     return not (
@@ -4765,7 +5762,7 @@ def _scan_item_due_for_enrichment(
     checked_at = _parse_utc_timestamp(stored.get("metadata_checked_at"))
     if checked_at is None:
         return True
-    reference_now = now or datetime.now(timezone.utc)
+    reference_now = now or datetime.now(UTC)
     cover_url = str(item.get("cover_url") or "")
     has_cover = bool(cover_url and not is_weak_cover_url(cover_url))
     retry_days = (
@@ -4793,7 +5790,12 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             limit=METADATA_GENRE_LIMIT,
         )
         genres_json = json.dumps(genres, ensure_ascii=False, separators=(",", ":"))
+        source_series_tags = [
+            str(tag) for tag in (item.get("_series_tags") or []) if str(tag).strip()
+        ]
         source_fields = set(item.get("_source_provided_fields", []))
+        if source_series_tags:
+            source_fields.add("genres")
         existing_description = str(existing["description"] or "").strip() if existing else ""
         incoming_description = str(item.get("description") or "").strip()
         existing_description_providers = {
@@ -4929,14 +5931,24 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                         }
                         for field in source_fields
                     },
-                    "source_payloads": [],
+                    "source_payloads": (
+                        [
+                            {
+                                "provider": "source",
+                                "provider_id": str(source["id"]),
+                                "payload": {"series_tags": source_series_tags},
+                            }
+                        ]
+                        if source_series_tags
+                        else []
+                    ),
                 }
             }
             contributed = {
                 "description": description_added,
                 "cover_url": cover_added,
                 "release_date": release_added,
-                "genres": genres_added,
+                "genres": genres_added or bool(source_series_tags),
             }
             for field, applied in contributed.items():
                 if not applied:
@@ -4972,13 +5984,24 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                 (isbn13, isbn10, candidate["id"]),
             )
         if candidate and checked_at:
+            retry_status = (
+                _candidate_metadata_retry_status(item)
+                if _scan_item_needs_enrichment(item)
+                else ""
+            )
             con.execute(
                 """UPDATE candidate_quality SET
                     metadata_checked_at=?,
                     metadata_version=?,
+                    metadata_retry_status=?,
                     updated_at=CURRENT_TIMESTAMP
                 WHERE candidate_id=?""",
-                (checked_at, METADATA_NORMALIZATION_VERSION, candidate["id"]),
+                (
+                    checked_at,
+                    METADATA_NORMALIZATION_VERSION,
+                    retry_status,
+                    candidate["id"],
+                ),
             )
         isbn_added = bool(
             (isbn13 and not (existing["isbn13"] if existing else ""))
@@ -4996,6 +6019,15 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             )
 
 
+def _load_stored_preview_candidates(possible_keys: list[str]) -> dict[str, dict]:
+    if not possible_keys:
+        return {}
+    try:
+        return _load_stored_scan_candidates(possible_keys)
+    except sqlite3.OperationalError:
+        return {}
+
+
 async def preview_source(url, filters=None):
     params = inspect.signature(_fetch_and_parse_source).parameters
     if "include_resolved_url" in params:
@@ -5005,13 +6037,96 @@ async def preview_source(url, filters=None):
     else:
         content_type, items = await _fetch_and_parse_source(url)
         resolved_url = url
-    filtered = filter_source_items(items, filters)
+
+    configured_filters = normalize_source_filters(filters)
+    has_genre_filters = bool(
+        configured_filters["include_genres"] or configured_filters["exclude_genres"]
+    )
+    prepared_items = _clean_parsed_subjects([dict(item) for item in items])
+
+    possible_keys = list(
+        dict.fromkeys(
+            normalize_key(item["title"], item.get("author", "Unknown author"))
+            for item in prepared_items
+            if item.get("title")
+        )
+    )
+    stored_candidates = (
+        await asyncio.to_thread(_load_stored_preview_candidates, possible_keys)
+        if possible_keys
+        else {}
+    )
+    for item in prepared_items:
+        stored = stored_candidates.get(
+            normalize_key(item.get("title", ""), item.get("author", "Unknown author")),
+            {},
+        )
+        if not stored:
+            continue
+        known_isbn13, known_isbn10 = isbn_parts(
+            stored.get("isbn13", ""),
+            stored.get("isbn10", ""),
+        )
+        if known_isbn13 and not item.get("isbn13"):
+            item["isbn13"] = known_isbn13
+        if known_isbn10 and not item.get("isbn10"):
+            item["isbn10"] = known_isbn10
+        stored_genres = _stored_genre_values(stored.get("genres", []))
+        if stored_genres:
+            item["genres"] = normalize_subjects(
+                stored_genres
+                + normalize_subjects(item.get("genres", []), limit=METADATA_GENRE_LIMIT),
+                limit=METADATA_GENRE_LIMIT,
+            )
+
+    prepared_items = _filter_resolvable_preview_items(prepared_items, resolved_url)
+    raw_count = len(prepared_items)
+    if has_genre_filters:
+        sample_indices = [
+            index
+            for index, item in enumerate(prepared_items)
+            if not _stored_genre_values(item.get("genres"))
+        ][:SOURCE_PREVIEW_ENRICHMENT_SAMPLE_SIZE]
+        if sample_indices:
+            sample_inputs = [dict(prepared_items[index]) for index in sample_indices]
+            timeout_budget = min(
+                5.0,
+                max(0.5, float(settings.source_timeout_seconds) * 0.5),
+            )
+            try:
+                enriched_sample = await asyncio.wait_for(
+                    enrich_book_metadata(sample_inputs),
+                    timeout=timeout_budget,
+                )
+            except (asyncio.TimeoutError, httpx.HTTPError, OSError, ValueError):
+                enriched_sample = None
+            if enriched_sample:
+                cleaned_sample = _clean_parsed_subjects(enriched_sample)
+                for index, enriched_item in zip(sample_indices, cleaned_sample):
+                    prepared_items[index] = enriched_item
+
+    filtered = filter_source_items(
+        prepared_items,
+        configured_filters,
+        allow_untagged=False,
+    )
+    untagged_items = [
+        item
+        for item in prepared_items
+        if not _stored_genre_values(item.get("genres"))
+    ]
+    sample_source = (
+        filtered
+        if filtered or not configured_filters["include_genres"]
+        else untagged_items
+    )
     return {
         "url": resolved_url,
         "content_type": content_type,
         "count": len(filtered),
-        "raw_count": len(items),
-        "sample": filtered[:5],
+        "raw_count": raw_count,
+        "untagged_count": len(untagged_items),
+        "sample": sample_source[:5],
     }
 
 def _load_stored_scan_candidates(possible_keys: list[str]) -> dict[str, dict]:
@@ -5117,37 +6232,25 @@ def _finalize_scanned_source_items(
 
 
 async def scan_source(source):
-    _, items = await _fetch_and_parse_source(source["url"])
+    async with _source_sync_fetch_scope():
+        _, items = await _fetch_and_parse_source(source["url"])
     raw_count = len(items)
     configured_filters = normalize_source_filters(source.get("filters"))
     cleaned = _clean_parsed_subjects(items)
-    if configured_filters["include_genres"]:
-        # Keep untagged rows in the candidate pool until the catalog has had a
-        # chance to supply subjects. Known non-matches can still be removed
-        # before the expensive provider pass.
-        possible = [
-            item for item in cleaned
-            if not item.get("genres")
-            or (
-                any(
-                    _genre_matches(wanted, genre)
-                    for wanted in configured_filters["include_genres"]
-                    for genre in item.get("genres", [])
-                )
-                and not any(
-                    _genre_matches(blocked, genre)
-                    for blocked in configured_filters["exclude_genres"]
-                    for genre in item.get("genres", [])
-                )
-            )
-        ]
-    else:
-        possible = filter_source_items(cleaned, configured_filters)
+    # Keep untagged rows in the candidate pool until catalog enrichment and
+    # background quality audits have had a chance to supply subjects. Known
+    # non-matches are removed before the provider pass.
+    possible = filter_source_items(
+        cleaned,
+        configured_filters,
+        allow_untagged=True,
+    )
 
     # A prior scan or quality pass may already know identifiers and catalog
     # fields that the current feed omits. Hydrate stored metadata first and
     # skip recently checked items so warm scans do not repeat sparse lookups.
-    scan_started_at = datetime.now(timezone.utc)
+    await _wait_for_source_commit_gate()
+    scan_started_at = datetime.now(UTC)
     possible_keys = list(
         dict.fromkeys(
             normalize_key(item["title"], item.get("author", "Unknown author"))
@@ -5164,7 +6267,7 @@ async def scan_source(source):
         item["_scan_enrichment_id"] = item_index
         item["_source_provided_fields"] = [
             field for field in ("description", "cover_url", "release_date", "genres")
-            if item.get(field)
+            if item.get(field) or (field == "genres" and item.get("_series_tags"))
         ]
         item["_source_provider_id"] = str(source["id"])
         stored = stored_candidates.get(
@@ -5251,6 +6354,14 @@ async def scan_source(source):
         ):
             due_for_enrichment_ids.add(item_index)
 
+    # Stored catalog genres hydrated from SQLite may already disqualify an item
+    # before spending any scan enrichment budget on it.
+    possible = filter_source_items(
+        possible,
+        configured_filters,
+        allow_untagged=True,
+    )
+
     def enrichment_priority(item):
         isbn13, isbn10 = isbn_parts_from_source(
             [item.get("isbn13"), item.get("isbn10"), item.get("isbn")],
@@ -5287,9 +6398,11 @@ async def scan_source(source):
             if enrichment_id is not None:
                 enriched_by_id[enrichment_id] = enriched_item
                 persisted_enrichment_ids.add(enrichment_id)
-        chunk_accepted = filter_source_items(cleaned_chunk, configured_filters)
+        chunk_accepted = filter_source_items(
+            cleaned_chunk, configured_filters, allow_untagged=True,
+        )
         if chunk_accepted:
-            chunk_checked_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+            chunk_checked_at = datetime.now(UTC).isoformat(timespec="microseconds")
             chunk_to_persist = [
                 {k: v for k, v in item.items() if k != "_scan_enrichment_id"}
                 for item in chunk_accepted
@@ -5312,8 +6425,16 @@ async def scan_source(source):
     ]
     for item in merged_items:
         item.pop("_scan_enrichment_id", None)
-    items = filter_source_items(_clean_parsed_subjects(merged_items), configured_filters)
-    remaining_items = filter_source_items(_clean_parsed_subjects(unpersisted_items), configured_filters)
+    items = filter_source_items(
+        _clean_parsed_subjects(merged_items),
+        configured_filters,
+        allow_untagged=True,
+    )
+    remaining_items = filter_source_items(
+        _clean_parsed_subjects(unpersisted_items),
+        configured_filters,
+        allow_untagged=True,
+    )
     await asyncio.to_thread(
         _finalize_scanned_source_items,
         source,

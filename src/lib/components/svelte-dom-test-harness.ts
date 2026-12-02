@@ -1,4 +1,5 @@
 import type { ChildProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
@@ -23,17 +24,76 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 		};
 	`,
 	'$app/navigation': `
-		export async function invalidateAll() {}
-		export function pushState(url, state) {
+		export async function refreshAll() {}
+		export async function goto(url, opts = {}) {
 			if (typeof window !== 'undefined' && url) {
-				window.history.pushState(state ?? {}, '', String(url));
+				const state = opts?.state ?? {};
+				if (opts?.replace) {
+					window.history.replaceState(state, '', String(url));
+				} else {
+					window.history.pushState(state, '', String(url));
+				}
 			}
 		}
-		export async function goto() {}
 	`,
 	'$app/forms': `
-		export function enhance() {
-			return { destroy() {} };
+		export function enhance(formElement, submit) {
+			if (!formElement || typeof formElement.addEventListener !== 'function') {
+				return { destroy() {} };
+			}
+			const handleSubmit = async (event) => {
+				event.preventDefault();
+				let cancelled = false;
+				const action = new URL(
+					formElement.getAttribute('action') || window.location.href,
+					window.location.href,
+				);
+				const formData = new FormData(formElement);
+				const callback =
+					typeof submit === 'function'
+						? await submit({
+								action,
+								formData,
+								formElement,
+								controller: new AbortController(),
+								submitter: event.submitter ?? null,
+								cancel: () => {
+									cancelled = true;
+								},
+							})
+						: undefined;
+				if (cancelled) return;
+				const mockHandler =
+					typeof window !== 'undefined' ? window.__mockFormAction : undefined;
+				if (typeof mockHandler !== 'function') return;
+				const outcome = await mockHandler({
+					action,
+					formData,
+					formElement,
+					submitter: event.submitter ?? null,
+				});
+				if (!outcome || typeof callback !== 'function') return;
+				await callback({
+					action,
+					formData,
+					formElement,
+					result: outcome.result,
+					update: async (opts) => {
+						if (opts?.reset && typeof formElement.reset === 'function') {
+							formElement.reset();
+						}
+						if (typeof outcome.apply === 'function') {
+							await outcome.apply(opts);
+						}
+					},
+				});
+			};
+			formElement.addEventListener('submit', handleSubmit);
+			return {
+				destroy() {
+					formElement.removeEventListener('submit', handleSubmit);
+				},
+			};
 		}
 		export async function applyAction() {}
 		export function deserialize(text) {
@@ -41,6 +101,9 @@ const SVELTEKIT_SHIMS: Record<string, string> = {
 		}
 	`,
 };
+
+const NON_DEFAULT_SKELETON_THEME_RE =
+	/^@skeletonlabs\/skeleton\/themes\/(?!cerberus(?:$|\?))[a-z0-9-]+$/;
 
 export async function compileSvelteClientBundle(options: {
 	entryFile: string;
@@ -62,10 +125,27 @@ export async function compileSvelteClientBundle(options: {
 			if (source in SVELTEKIT_SHIMS) {
 				return `\0shim:${source}`;
 			}
+			if (source === '#lib') {
+				const tsIdx = join(rootDir, 'src/lib/index.ts');
+				if (existsSync(tsIdx)) return tsIdx;
+				return join(rootDir, 'src/lib/index.js');
+			}
+			if (source.startsWith('#lib/')) {
+				const sub = source.slice('#lib/'.length);
+				const direct = join(rootDir, 'src/lib', sub);
+				if (existsSync(direct)) return direct;
+				if (sub.endsWith('.js')) {
+					const tsPath = join(rootDir, 'src/lib', `${sub.slice(0, -3)}.ts`);
+					if (existsSync(tsPath)) return tsPath;
+				}
+			}
 			if (source.endsWith('.svg')) {
 				return '\0shim:svg';
 			}
-			if (source.endsWith('.css?raw')) {
+			if (
+				source.endsWith('.css?raw') ||
+				(NON_DEFAULT_SKELETON_THEME_RE.test(source) && !importer?.endsWith('.css'))
+			) {
 				return '\0shim:css-raw';
 			}
 			if (virtualMap.has(source)) {
@@ -220,7 +300,10 @@ export class CdpBrowserSession {
 		});
 	}
 
-	static async launch(viewport = { width: 1280, height: 900 }): Promise<CdpBrowserSession> {
+	static async launch(
+		viewport = { width: 1280, height: 900 },
+		options: { forceReducedMotion?: boolean } = {},
+	): Promise<CdpBrowserSession> {
 		const chromeBin = resolveChromeBinary();
 		const { proc, close } = spawnIsolatedChrome({
 			binary: chromeBin,
@@ -228,7 +311,7 @@ export class CdpBrowserSession {
 			args: [
 				'--headless',
 				'--disable-background-networking',
-				'--force-prefers-reduced-motion',
+				...(options.forceReducedMotion === false ? [] : ['--force-prefers-reduced-motion']),
 				'--remote-debugging-pipe',
 				'about:blank',
 			],
