@@ -31,6 +31,7 @@ from afterword_engine.identity import (
     ReadIdentityIndex,
     book_identity,
     book_identity_match_index,
+    book_row_exact_and_prefix_match_keys,
     book_row_identity_match_keys,
 )
 from afterword_engine.ingestion import read_identity_rows_with_current_verified_work_ids
@@ -444,16 +445,18 @@ def _score_eligible_candidates(connection: sqlite3.Connection) -> list[dict[str,
         read_identity_rows_with_current_verified_work_ids(read_history, read_metadata_rows)
     )
     decision_index = active_decision_identity_index(connection)
-    return [
-        row_dict
-        for item in connection.execute(query).fetchall()
-        if (row_dict := dict(item))
-        and not read_identity_index.matches(row_dict)
-        and not (
-            row_dict.get("status") != "maybe_later"
-            and decision_index.matches(row_dict)
-        )
-    ]
+    eligible: list[dict[str, Any]] = []
+    for item in connection.execute(query).fetchall():
+        row_dict = dict(item)
+        candidate_keys = book_row_exact_and_prefix_match_keys(row_dict)
+        if read_identity_index.matches(row_dict, candidate_keys=candidate_keys):
+            continue
+        if row_dict.get("status") != "maybe_later" and decision_index.matches_keys(
+            *candidate_keys
+        ):
+            continue
+        eligible.append(row_dict)
+    return eligible
 
 
 def _vector_record(

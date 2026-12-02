@@ -413,8 +413,9 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
     seen_candidates = WorkIdentityIndex()
     for item in result:
         exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
+        candidate_keys = (exact_keys, prefix_keys)
         if (
-            read_index.matches(item, candidate_keys=(exact_keys, prefix_keys))
+            read_index.matches(item, candidate_keys=candidate_keys)
             or shortlist_index.matches_keys(exact_keys, prefix_keys)
             or decision_index.matches_keys(exact_keys, prefix_keys)
             or seen_candidates.matches_keys(exact_keys, prefix_keys)

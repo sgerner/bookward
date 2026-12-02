@@ -13,7 +13,9 @@ failure and leaves the row in quarantine for a later retry.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from difflib import SequenceMatcher
+import hashlib
 import json
 import logging
 import re
@@ -71,8 +73,7 @@ from .identity import (
     book_identity,
     book_identity_match_index,
     book_openlibrary_work_id,
-    book_row_identity_match_keys,
-    book_rows_match_identity,
+    book_row_exact_and_prefix_match_keys,
     canonical_part,
     normalize_key,
     extract_series_info,
@@ -80,6 +81,7 @@ from .identity import (
 from .isbn import canonical_isbn, isbn_parts, isbn_parts_from_source
 from .jobs import current_job_stop_requested, update_job_progress
 from .subjects import extract_series_subjects
+from .tenancy import profile_database_path
 
 
 LOGGER = logging.getLogger(__name__)
@@ -3625,7 +3627,20 @@ def _projected_verified_identity_row(item: Mapping[str, Any]) -> dict[str, Any]:
     return projected
 
 
-def active_decision_identity_index(connection=None) -> WorkIdentityIndex:
+_DECISION_IDENTITY_CACHE_MAX_ENTRIES = 8
+_DECISION_IDENTITY_CACHE: OrderedDict[
+    tuple[str, bytes], WorkIdentityIndex
+] = OrderedDict()
+_DECISION_IDENTITY_CACHE_LOCK = threading.Lock()
+
+
+def active_decision_identity_index(
+    connection=None,
+    *,
+    precomputed_keys: (
+        Mapping[int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None
+    ) = None,
+) -> WorkIdentityIndex:
     """Build a two-tier work index of active passed and deferred reader decisions."""
 
     fetch = (
@@ -3667,25 +3682,60 @@ def active_decision_identity_index(connection=None) -> WorkIdentityIndex:
         "ORDER BY f.id DESC LIMIT 1"
         ")='restore'"
     )
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            (decision_rows, restored_rows),
+            separators=(",", ":"),
+            sort_keys=True,
+            default=str,
+        ).encode()
+    ).digest()
+    cache_key = (str(profile_database_path().resolve()), fingerprint)
+    with _DECISION_IDENTITY_CACHE_LOCK:
+        cached = _DECISION_IDENTITY_CACHE.get(cache_key)
+        if cached is not None:
+            _DECISION_IDENTITY_CACHE.move_to_end(cache_key)
+            return cached.copy()
+
     projected_restores = [
-        (int(rrow.get("latest_feedback_id") or 0), _projected_verified_identity_row(rrow))
+        (
+            restore_fid,
+            book_row_exact_and_prefix_match_keys(_projected_verified_identity_row(rrow)),
+        )
         for rrow in restored_rows
-        if int(rrow.get("latest_feedback_id") or 0) > 0
+        if (restore_fid := int(rrow.get("latest_feedback_id") or 0)) > 0
     ]
 
     index = WorkIdentityIndex()
     for drow in decision_rows:
         if not is_eligible_decision_row(drow):
             continue
-        projected = _projected_verified_identity_row(drow)
+        cid = int(drow["id"])
+        quality_status = str(drow.get("quality_status") or "").strip().casefold()
+        if (
+            precomputed_keys is not None
+            and quality_status == "accepted"
+            and cid in precomputed_keys
+        ):
+            d_exact, d_prefix = precomputed_keys[cid]
+        else:
+            d_exact, d_prefix = book_row_exact_and_prefix_match_keys(
+                _projected_verified_identity_row(drow)
+            )
         decision_feedback_id = int(drow.get("latest_feedback_id") or 0)
         if projected_restores and any(
             restore_fid > decision_feedback_id
-            and book_rows_match_identity(projected, restore_item)
-            for restore_fid, restore_item in projected_restores
+            and bool((d_exact & (r_exact | r_prefix)) or (d_prefix & r_exact))
+            for restore_fid, (r_exact, r_prefix) in projected_restores
         ):
             continue
-        index.add(projected)
+        index.add_keys(d_exact, d_prefix)
+
+    with _DECISION_IDENTITY_CACHE_LOCK:
+        _DECISION_IDENTITY_CACHE[cache_key] = index.copy()
+        _DECISION_IDENTITY_CACHE.move_to_end(cache_key)
+        while len(_DECISION_IDENTITY_CACHE) > _DECISION_IDENTITY_CACHE_MAX_ENTRIES:
+            _DECISION_IDENTITY_CACHE.popitem(last=False)
     return index
 
 
@@ -3698,17 +3748,11 @@ def recover_stale_hidden_candidates(
 
     if currently_reading_index is None:
         try:
-            shelf_rows = con.execute(
-                "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
-                "FROM goodreads_shelf_items WHERE shelf='currently-reading'"
-            ).fetchall()
+            con.execute("SELECT 1 FROM goodreads_shelf_items LIMIT 1").fetchone()
         except sqlite3.OperationalError as exc:
             if "no such table: goodreads_shelf_items" not in str(exc).casefold():
                 raise
             return 0
-        currently_reading_index = WorkIdentityIndex.from_items(
-            dict(srow) for srow in shelf_rows
-        )
 
     quality_projection = _quality_identity_projection(con)
     hidden_rows = con.execute(
@@ -3738,6 +3782,17 @@ def recover_stale_hidden_candidates(
                 )
           )"""
     ).fetchall()
+    if not hidden_rows:
+        return 0
+
+    if currently_reading_index is None:
+        shelf_rows = con.execute(
+            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
+            "FROM goodreads_shelf_items WHERE shelf='currently-reading'"
+        ).fetchall()
+        currently_reading_index = WorkIdentityIndex.from_items(
+            dict(srow) for srow in shelf_rows
+        )
     recoverable_ids = [
         int(hrow["id"])
         for hrow in hidden_rows
@@ -3803,12 +3858,20 @@ def _dedupe_and_hide(con) -> int:
         if "no such table: read_metadata" not in str(exc).casefold():
             raise
         read_metadata_rows = []
+    active_keys = {
+        int(item["id"]): book_row_exact_and_prefix_match_keys(item)
+        for item in active
+    }
     read_index = ReadIdentityIndex.from_reads(
         read_identity_rows_with_current_verified_work_ids(
             read_rows, read_metadata_rows
         )
     )
-    overlap = [item for item in active if read_index.matches(item)]
+    overlap = [
+        item
+        for item in active
+        if read_index.matches(item, candidate_keys=active_keys[int(item["id"])])
+    ]
     reject_candidates((item["id"] for item in overlap), "read_overlap")
     overlap_ids = {item["id"] for item in overlap}
     if read_rows:
@@ -3868,7 +3931,8 @@ def _dedupe_and_hide(con) -> int:
     shortlisted_overlap = [
         item
         for item in active
-        if item["id"] not in overlap_ids and shortlisted_index.matches(item)
+        if item["id"] not in overlap_ids
+        and shortlisted_index.matches_keys(*active_keys[int(item["id"])])
     ]
     reject_candidates((item["id"] for item in shortlisted_overlap), "shortlisted_overlap")
 
@@ -3923,8 +3987,12 @@ def _dedupe_and_hide(con) -> int:
             item_dict.get("author")
         ):
             continue
-        if read_index.matches(item_dict) or shortlisted_index.matches(item_dict):
+        rec_keys = book_row_exact_and_prefix_match_keys(item_dict)
+        if read_index.matches(
+            item_dict, candidate_keys=rec_keys
+        ) or shortlisted_index.matches_keys(*rec_keys):
             continue
+        active_keys[int(item_dict["id"])] = rec_keys
         eligible_recoverable.append(item_dict)
     recoverable_by_id = {int(item["id"]): item for item in eligible_recoverable}
 
@@ -3965,14 +4033,18 @@ def _dedupe_and_hide(con) -> int:
     relabeled_duplicate_ids: list[int] = []
     for item in ordered:
         cid = int(item["id"])
-        if seen_index.matches(item):
+        candidate_keys = active_keys.get(cid)
+        if candidate_keys is None:
+            candidate_keys = book_row_exact_and_prefix_match_keys(item)
+        exact_keys, prefix_keys = candidate_keys
+        if seen_index.matches_keys(exact_keys, prefix_keys):
             if cid in recoverable_by_id:
                 if str(item.get("flags_json") or "") != '["duplicate_identity"]':
                     relabeled_duplicate_ids.append(cid)
             else:
                 duplicate_ids.append(cid)
             continue
-        seen_index.add(item)
+        seen_index.add_keys(exact_keys, prefix_keys)
         if cid in recoverable_by_id:
             restored_status = (
                 "recommended" if float(item.get("score") or 0) > 0 else "new"

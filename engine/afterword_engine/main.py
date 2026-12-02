@@ -103,6 +103,7 @@ from .opml import (
     OPMLTooLargeError,
     export_sources_opml,
     import_opml_sources,
+    shutdown_opml_resolver,
 )
 from .jobs import enqueue_job, worker_loop
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, _vector_dimensions
@@ -1496,7 +1497,10 @@ async def lifespan(app):
                 # from serving. Its worker retries initialization with backoff.
                 LOGGER.exception("Could not initialize profile %s during startup", profile_id)
     if not settings.enable_background_loops:
-        yield
+        try:
+            yield
+        finally:
+            shutdown_opml_resolver()
         return
     stop = asyncio.Event()
     worker = asyncio.create_task(worker_loop(handle_job, stop))
@@ -1532,6 +1536,7 @@ async def lifespan(app):
     try:
         yield
     finally:
+        shutdown_opml_resolver()
         stop.set()
         try:
             done, pending = await asyncio.wait(
@@ -3208,6 +3213,7 @@ def _complete_tracked_recommendations(
                             api_url=llm_cfg["api_url"],
                             api_key=llm_cfg["api_key"],
                             model=llm_cfg["model"],
+                            background_on_miss=True,
                         )
                     except Exception as exc:
                         LOGGER.warning(
@@ -3514,12 +3520,23 @@ def _decision_archive_query(
     return query, params
 
 
-def _overview_decision_archive(connection, *, limit: int, identity_context):
+def _overview_decision_archive(
+    connection,
+    *,
+    limit: int,
+    identity_context,
+    accepted_decision_keys: (
+        dict[int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None
+    ) = None,
+):
     """Read the archive summary and page from one SQLite snapshot."""
     connection.execute("SAVEPOINT overview_decision_archive")
     try:
         return _overview_decision_archive_in_snapshot(
-            connection, limit=limit, identity_context=identity_context
+            connection,
+            limit=limit,
+            identity_context=identity_context,
+            accepted_decision_keys=accepted_decision_keys,
         )
     except Exception:
         connection.execute("ROLLBACK TO overview_decision_archive")
@@ -3529,7 +3546,13 @@ def _overview_decision_archive(connection, *, limit: int, identity_context):
 
 
 def _overview_decision_archive_in_snapshot(
-    connection, *, limit: int, identity_context
+    connection,
+    *,
+    limit: int,
+    identity_context,
+    accepted_decision_keys: (
+        dict[int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None
+    ) = None,
 ):
     """Summarize the full archive while materializing full rows only for its page."""
     read_identity_index, shortlisted_index = identity_context
@@ -3551,6 +3574,11 @@ def _overview_decision_archive_in_snapshot(
     while batch := cursor.fetchmany(256):
         for item in batch:
             exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
+            if (
+                accepted_decision_keys is not None
+                and str(item["quality_status"] or "").strip().casefold() == "accepted"
+            ):
+                accepted_decision_keys[int(item["id"])] = (exact_keys, prefix_keys)
             if read_identity_index.matches(
                 item, candidate_keys=(exact_keys, prefix_keys)
             ) or shortlisted_index.matches_keys(exact_keys, prefix_keys):
@@ -3673,7 +3701,18 @@ def overview_payload(
         }
         read_index, projected_reads = _load_recommendation_read_context(connection)
         identity_context = _recommendation_identity_context(connection, read_index=read_index)
-        decision_index = active_decision_identity_index(connection)
+        accepted_decision_keys: dict[
+            int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+        ] = {}
+        decisions, decisions_has_more, decision_genres = _overview_decision_archive(
+            connection,
+            limit=decision_limit,
+            identity_context=identity_context,
+            accepted_decision_keys=accepted_decision_keys,
+        )
+        decision_index = active_decision_identity_index(
+            connection, precomputed_keys=accepted_decision_keys
+        )
         private = private_settings(connection)
         prepared = _prepare_tracked_recommendations(
             connection=connection,
@@ -3692,9 +3731,6 @@ def overview_payload(
             recommendations, run_id = _complete_tracked_recommendations(
                 prepared, connection=connection
             )
-        decisions, decisions_has_more, decision_genres = _overview_decision_archive(
-            connection, limit=decision_limit, identity_context=identity_context
-        )
         sources_list = [
             _serialize_source(item)
             for item in connection.execute(
