@@ -1560,13 +1560,6 @@ def _build_candidate_snapshot(item: Mapping[str, Any]) -> tuple[str, str, dict[s
     return _canonical_json(minimal).decode("utf-8"), "minimal", minimal
 
 
-def _candidate_snapshot_json(item: Mapping[str, Any]) -> tuple[str, str]:
-    """Build a compact served-card snapshot, falling back to safe identity fields."""
-
-    payload, status, _snapshot_dict = _build_candidate_snapshot(item)
-    return payload, status
-
-
 def archive_served_exposures(
     connection,
     *,
