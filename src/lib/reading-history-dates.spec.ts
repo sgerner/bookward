@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   FUTURE_READ_DATE_MESSAGE,
-  QUARTER_STAR_RATING_VALIDATION_MESSAGE,
   READ_DATE_INPUT_VALIDATION_MESSAGE,
   READ_DATE_UPDATE_VALIDATION_MESSAGE,
   applyDateOverrides,
@@ -10,65 +9,16 @@ import {
   deriveRecentReads,
   formatHistoryDate,
   formatLocalIsoDate,
-  isQuarterStarRating,
   isReadDateSaveDisabled,
   parseOptionalReadAtInput,
+  parsePartialCalendarDate,
   parseReadAtUpdatePayload,
-  parseStarRating,
   resolveMaxIsoDate,
   toDateInputValue,
 } from "./reading-history-dates";
 
 describe("reading-history-dates", () => {
-  it("validates 0.25-star increments from 0.25 to 5.0 and rejects non-quarter or out-of-range values", () => {
-    for (let step = 1; step <= 20; step += 1) {
-      const rating = step / 4;
-      expect(isQuarterStarRating(rating)).toBe(true);
-      expect(parseStarRating(rating)).toEqual({ ok: true, value: rating });
-      expect(parseStarRating(String(rating))).toEqual({ ok: true, value: rating });
-      expect(parseStarRating(` ${rating.toFixed(2)} `)).toEqual({
-        ok: true,
-        value: rating,
-      });
-    }
-    expect(parseStarRating("4.0")).toEqual({ ok: true, value: 4 });
-    expect(parseStarRating(null)).toEqual({ ok: true, value: null });
-
-    for (const invalid of [
-      undefined,
-      "",
-      "   ",
-      0,
-      -0.25,
-      -1,
-      5.25,
-      6,
-      4.3,
-      3.33,
-      Number.NaN,
-      Number.POSITIVE_INFINITY,
-      true,
-      false,
-      "0",
-      "5.25",
-      "4.3",
-      "3.33",
-      "+4",
-      "1e0",
-      ".5",
-      "4.",
-      "five",
-      {},
-      [],
-    ]) {
-      expect(parseStarRating(invalid)).toEqual({
-        ok: false,
-        message: QUARTER_STAR_RATING_VALIDATION_MESSAGE,
-      });
-    }
-  });
-
-  it("formats bare calendar dates identically across UTC-12 through UTC+14 while keeping timestamps local", () => {
+  it("formats bare calendar dates and partial YYYY / YYYY-MM dates identically across UTC-12 through UTC+14 while keeping timestamps local", () => {
     const timeZones = [
       "Etc/GMT+12",
       "Pacific/Honolulu",
@@ -90,7 +40,36 @@ describe("reading-history-dates", () => {
       ).toBe("Nov 26, 2026");
       expect(toDateInputValue("2026-11-26", { timeZone })).toBe("2026-11-26");
       expect(toDateInputValue("2026/11/26", { timeZone })).toBe("2026-11-26");
+      // Partial dates coordinated with #411 never shift backward west of UTC or pre-populate a fake day in <input type="date">.
+      expect(formatHistoryDate("2024", { locale: "en-US", timeZone })).toBe(
+        "2024",
+      );
+      expect(formatHistoryDate("2024-06", { locale: "en-US", timeZone })).toBe(
+        "Jun 2024",
+      );
+      expect(formatHistoryDate("2024/06", { locale: "en-US", timeZone })).toBe(
+        "Jun 2024",
+      );
+      expect(toDateInputValue("2024", { timeZone })).toBe("");
+      expect(toDateInputValue("2024-06", { timeZone })).toBe("");
+      expect(toDateInputValue("2024/06", { timeZone })).toBe("");
     }
+
+    expect(parsePartialCalendarDate("2024")).toEqual({
+      kind: "year",
+      year: 2024,
+      normalized: "2024",
+      sortIso: "2024-01-01",
+    });
+    expect(parsePartialCalendarDate("2024/06")).toEqual({
+      kind: "month",
+      year: 2024,
+      month: 6,
+      normalized: "2024-06",
+      sortIso: "2024-06-01",
+    });
+    expect(parsePartialCalendarDate("2024-13")).toBeNull();
+    expect(formatHistoryDate("2024-13", { locale: "en-US" })).toBe("2024-13");
 
     // Full ISO timestamps continue to render in the viewer's local timezone.
     expect(
@@ -225,6 +204,24 @@ describe("reading-history-dates", () => {
         pending: true,
       }),
     ).toBe(true);
+    // Partial dates keep Save date disabled while <input type="date"> is untouched/empty,
+    // and enable Save date once a full YYYY-MM-DD replacement is entered.
+    expect(
+      isReadDateSaveDisabled({
+        savedReadAt: "2024-06",
+        draftValue: undefined,
+        badInput: false,
+        pending: false,
+      }),
+    ).toBe(true);
+    expect(
+      isReadDateSaveDisabled({
+        savedReadAt: "2024",
+        draftValue: "2024-06-15",
+        badInput: false,
+        pending: false,
+      }),
+    ).toBe(false);
   });
 
   it("orders recent reads identically to READS_RECENT_ORDER_SQL and merges loaded history overrides", () => {
@@ -291,6 +288,14 @@ describe("reading-history-dates", () => {
         { id: 9, read_at: "2026-10-01", created_at: "2026-10-01 00:00:00" },
       ),
     ).toBeGreaterThan(0);
+
+    // Partial dates order full date > year-month > year-only cleanly.
+    const partialOrdered = [
+      { id: 1, read_at: "2024", created_at: "2026-01-01 00:00:00" },
+      { id: 2, read_at: "2024/05", created_at: "2026-01-01 00:00:00" },
+      { id: 3, read_at: "2024-05-15", created_at: "2026-01-01 00:00:00" },
+    ].sort(compareRecentReadsOrder);
+    expect(partialOrdered.map((item) => item.id)).toEqual([3, 2, 1]);
   });
 
   it("rolls back only read_at and source on failed saves while preserving concurrent score and rating fields", async () => {

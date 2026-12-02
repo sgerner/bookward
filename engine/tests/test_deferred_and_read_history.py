@@ -775,7 +775,6 @@ def test_reconciling_read_in_multi_book_slate_preserves_other_slate_events_outco
 
 
 def test_read_date_validation_honors_caller_timezone_across_utc_day_boundary(database, monkeypatch):
-    import json
     from datetime import datetime as real_datetime
     import afterword_engine.main as engine_main
 
@@ -795,6 +794,12 @@ def test_read_date_validation_honors_caller_timezone_across_utc_day_boundary(dat
         tokyo_cid = _insert_accepted_candidate(con, title="Tokyo Midnight Read", author="Writer East")
         auckland_cid = _insert_accepted_candidate(con, title="Auckland Morning Read", author="Writer South")
         la_cid = _insert_accepted_candidate(con, title="Pacific Evening Read", author="Writer West")
+        imported_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+                ("StoryGraph Quarter-Star Import", "Imported Author", 4.25, "2026-11-20", "storygraph_csv"),
+            ).lastrowid
+        )
         _insert_run_and_impression(
             con,
             auckland_cid,
@@ -811,17 +816,16 @@ def test_read_date_validation_honors_caller_timezone_across_utc_day_boundary(dat
     assert tokyo_res.status_code == 200
     tokyo_read_id = tokyo_res.json()["read_id"]
 
-    # Combined local calendar day across the UTC day boundary + quarter-star rating:
     auckland_res = client.post(
         f"/api/recommendations/{auckland_cid}/read",
-        json={"rating": 4.25, "read_at": "2026-11-27", "timezone": "Pacific/Auckland"},
+        json={"rating": 5, "read_at": "2026-11-27", "timezone": "Pacific/Auckland"},
     )
     assert auckland_res.status_code == 200
-    assert auckland_res.json()["rating"] == pytest.approx(4.25)
+    assert auckland_res.json()["rating"] == 5
     assert auckland_res.json()["read_at"] == "2026-11-27"
     auckland_read_id = auckland_res.json()["read_id"]
     stored_auckland = row("SELECT rating,read_at,source FROM reads WHERE id=?", (auckland_read_id,))
-    assert stored_auckland["rating"] == pytest.approx(4.25)
+    assert stored_auckland["rating"] == 5
     assert stored_auckland["read_at"] == "2026-11-27"
     assert stored_auckland["source"] == "manual"
     auckland_outcome = row(
@@ -832,29 +836,14 @@ def test_read_date_validation_honors_caller_timezone_across_utc_day_boundary(dat
     assert auckland_outcome["label"] == 1.0
     assert auckland_outcome["label_kind"] == "rating_positive"
 
-    # Subsequent date-only edit preserves the stored quarter-star rating without rounding.
-    auckland_date_edit = client.put(
-        f"/api/reading-history/{auckland_read_id}",
-        json={"read_at": "2026-11-26", "timezone": "Pacific/Auckland"},
+    # Date-only edit preserves an imported fractional rating (4.25) without rounding.
+    imported_date_edit = client.put(
+        f"/api/reading-history/{imported_read_id}",
+        json={"read_at": "2026-11-27", "timezone": "Pacific/Auckland"},
     )
-    assert auckland_date_edit.status_code == 200
-    assert auckland_date_edit.json()["rating"] == pytest.approx(4.25)
-    assert auckland_date_edit.json()["read_at"] == "2026-11-26"
-
-    # Reject non-quarter decimals, out-of-range numbers, booleans, and blank strings on Mark Read.
-    assert (
-        client.post(
-            f"/api/recommendations/{la_cid}/read",
-            json={"rating": "", "read_at": "2026-11-26", "timezone": "America/Los_Angeles"},
-        ).status_code
-        == 400
-    )
-    for bad_rating in (4.3, 3.33, 0, -0.25, 5.25, 6, True):
-        bad_res = client.post(
-            f"/api/recommendations/{la_cid}/read",
-            json={"rating": bad_rating, "read_at": "2026-11-26", "timezone": "America/Los_Angeles"},
-        )
-        assert bad_res.status_code == 422, f"Expected 422 for {bad_rating!r}, got {bad_res.status_code}"
+    assert imported_date_edit.status_code == 200
+    assert imported_date_edit.json()["rating"] == pytest.approx(4.25)
+    assert imported_date_edit.json()["read_at"] == "2026-11-27"
 
     # In America/Los_Angeles, 2026-11-26T20:30:00Z is still 2026-11-26 12:30 PST, so 2026-11-27 is future.
     la_future = client.post(
@@ -889,6 +878,191 @@ def test_read_date_validation_honors_caller_timezone_across_utc_day_boundary(dat
         json={"read_at": "2026-11-28", "timezone": "Pacific/Auckland"},
     )
     assert put_tomorrow.status_code == 400
+
+
+def test_same_day_historical_reads_across_timezones_on_both_sides_of_utc_and_partial_dates(
+    database, monkeypatch
+):
+    import json
+    from datetime import datetime as real_datetime
+    import afterword_engine.main as engine_main
+    from afterword_engine.learning import attribute_read_outcomes
+
+    current_utc_holder = {"value": real_datetime(2026, 11, 26, 20, 30, 0, tzinfo=UTC)}
+
+    class FrozenDateTime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            instant = current_utc_holder["value"]
+            if tz is None:
+                return instant.replace(tzinfo=None)
+            return instant.astimezone(tz)
+
+    monkeypatch.setattr(engine_main, "datetime", FrozenDateTime)
+
+    headers = authenticated_headers()
+    with transaction() as con:
+        tokyo_hist_cid = _insert_accepted_candidate(
+            con, title="Tokyo Same-Day Past Read", author="East Author"
+        )
+        auckland_hist_cid = _insert_accepted_candidate(
+            con, title="Auckland Same-Day Past Read", author="South Author"
+        )
+        la_hist_cid = _insert_accepted_candidate(
+            con, title="Los Angeles Same-Day Past Read", author="West Author"
+        )
+        ny_hist_cid = _insert_accepted_candidate(
+            con, title="New York Same-Day Past Read", author="Atlantic Author"
+        )
+        partial_hist_cid = _insert_accepted_candidate(
+            con, title="Partial Month Historical Read", author="Archive Author"
+        )
+        # Served impressions earlier in UTC so non-historical reads on 2026-11-26 / 2026-11-27 WOULD attribute.
+        for cid in (tokyo_hist_cid, auckland_hist_cid):
+            _insert_run_and_impression(
+                con, cid, visible_at="2026-11-26T10:00:00Z", score=92.0
+            )
+        for cid in (la_hist_cid, ny_hist_cid):
+            _insert_run_and_impression(
+                con, cid, visible_at="2026-11-25T18:00:00Z", score=90.0
+            )
+            _insert_run_and_impression(
+                con, cid, visible_at="2026-11-26T18:00:00Z", score=91.0
+            )
+        _insert_run_and_impression(
+            con, partial_hist_cid, visible_at="2023-05-01T12:00:00Z", score=88.0
+        )
+
+    client = TestClient(app, headers=headers)
+
+    def _assert_historical_unattributed(cid: int, read_id: int, expected_read_at: str | None):
+        stored = row("SELECT read_at,source FROM reads WHERE id=?", (read_id,))
+        assert stored["read_at"] == expected_read_at
+        assert stored["source"] == "manual_history"
+        ev = row(
+            "SELECT run_id,metadata FROM recommendation_events WHERE event_key=?",
+            (f"manual-read:{cid}:{read_id:08d}",),
+        )
+        assert ev is not None
+        assert ev["run_id"] is None
+        assert json.loads(ev["metadata"]).get("historical") is True
+        assert (
+            row("SELECT COUNT(*) count FROM recommendation_outcomes WHERE read_id=?", (read_id,))[
+                "count"
+            ]
+            == 0
+        )
+
+    # 1. East of UTC at 2026-11-26T20:30:00Z: local today is 2026-11-27 in Asia/Tokyo and Pacific/Auckland.
+    for cid, tz in ((tokyo_hist_cid, "Asia/Tokyo"), (auckland_hist_cid, "Pacific/Auckland")):
+        res = client.post(
+            f"/api/recommendations/{cid}/read",
+            json={
+                "historical": True,
+                "rating": 5,
+                "read_at": "2026-11-27",
+                "timezone": tz,
+            },
+        )
+        assert res.status_code == 200
+        read_id = res.json()["read_id"]
+        _assert_historical_unattributed(cid, read_id, "2026-11-27")
+
+        # Resaving same-day local date via PUT keeps manual_history and 0 attributed outcomes.
+        resave = client.put(
+            f"/api/reading-history/{read_id}",
+            json={"read_at": "2026-11-27", "timezone": tz},
+        )
+        assert resave.status_code == 200
+        _assert_historical_unattributed(cid, read_id, "2026-11-27")
+
+    # 2. West of UTC at 2026-11-27T03:30:00Z: UTC is 2026-11-27, while local today is still 2026-11-26
+    # in America/Los_Angeles (19:30 PST) and America/New_York (22:30 EST).
+    current_utc_holder["value"] = real_datetime(2026, 11, 27, 3, 30, 0, tzinfo=UTC)
+    for cid, tz in ((la_hist_cid, "America/Los_Angeles"), (ny_hist_cid, "America/New_York")):
+        # UTC today (2026-11-27) is tomorrow in this western timezone and must be rejected.
+        too_new = client.post(
+            f"/api/recommendations/{cid}/read",
+            json={
+                "historical": True,
+                "rating": 4,
+                "read_at": "2026-11-27",
+                "timezone": tz,
+            },
+        )
+        assert too_new.status_code == 400
+
+        # Local same-day historical read (2026-11-26) succeeds without attributing earlier impressions.
+        ok_west = client.post(
+            f"/api/recommendations/{cid}/read",
+            json={
+                "historical": True,
+                "rating": 4,
+                "read_at": "2026-11-26",
+                "timezone": tz,
+            },
+        )
+        assert ok_west.status_code == 200
+        west_read_id = ok_west.json()["read_id"]
+        _assert_historical_unattributed(cid, west_read_id, "2026-11-26")
+
+        resave_west = client.put(
+            f"/api/reading-history/{west_read_id}",
+            json={"read_at": "2026-11-26", "timezone": tz},
+        )
+        assert resave_west.status_code == 200
+        _assert_historical_unattributed(cid, west_read_id, "2026-11-26")
+
+    # 3. Partial dates coordinated with #411 (YYYY and YYYY-MM stored in reads) preserve partial strings
+    # on rating updates, sort identically in recent_reads SQL, preserve YYYY / YYYY-MM in
+    # _normalize_read_at_input once #411's read_day lands, and never trigger causal attribution on historical reads.
+    marked_partial = client.post(
+        f"/api/recommendations/{partial_hist_cid}/read",
+        json={"historical": True, "rating": 3},
+    )
+    assert marked_partial.status_code == 200
+    partial_read_id = marked_partial.json()["read_id"]
+    for partial_value in ("2024", "2024-06"):
+        with transaction() as con:
+            con.execute(
+                "UPDATE reads SET read_at=? WHERE id=?",
+                (partial_value, partial_read_id),
+            )
+        rated_partial = client.put(
+            f"/api/reading-history/{partial_read_id}",
+            json={"rating": 5},
+        )
+        assert rated_partial.status_code == 200
+        assert rated_partial.json()["read_at"] == partial_value
+        attribute_read_outcomes()
+        _assert_historical_unattributed(partial_hist_cid, partial_read_id, partial_value)
+
+    history_res = client.get("/api/reading-history")
+    assert history_res.status_code == 200
+    recent_dates = [item["read_at"] for item in history_res.json()]
+    assert recent_dates[:5] == [
+        "2026-11-27",
+        "2026-11-27",
+        "2026-11-26",
+        "2026-11-26",
+        "2024-06",
+    ]
+
+    orig_read_day = engine_main.read_day
+    monkeypatch.setattr(
+        engine_main,
+        "read_day",
+        lambda raw: (
+            real_datetime(2024, 1, 1, tzinfo=UTC).date()
+            if str(raw).strip() == "2024"
+            else real_datetime(2024, 6, 1, tzinfo=UTC).date()
+            if str(raw).strip() in {"2024-06", "2024/06"}
+            else orig_read_day(raw)
+        ),
+    )
+    assert engine_main._normalize_read_at_input("2024", "America/Los_Angeles") == "2024"
+    assert engine_main._normalize_read_at_input("2024-06", "America/Los_Angeles") == "2024-06"
+    assert engine_main._normalize_read_at_input("2024/06", "America/Los_Angeles") == "2024-06"
 
 
 def test_past_read_triage_preserves_historical_flag_and_manual_history_across_date_edits(database):

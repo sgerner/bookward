@@ -3,7 +3,6 @@ import ipaddress
 import json
 import asyncio
 import logging
-import math
 import base64
 import hmac
 import re
@@ -2543,40 +2542,8 @@ class UndoFeedbackIn(BaseModel):
     decision_id: int = Field(gt=0)
 
 
-QUARTER_STAR_RATING_ERROR = (
-    "Rating must be in 0.25-star increments between 0.25 and 5, or null for unrated"
-)
-
-
-def _validate_quarter_star_rating(
-    value: Any, *, blank_http_400: bool = False
-) -> int | float | None:
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        raise ValueError(QUARTER_STAR_RATING_ERROR)
-    if isinstance(value, (int, float)):
-        numeric = float(value)
-    elif isinstance(value, str):
-        trimmed = value.strip()
-        if trimmed == "":
-            if blank_http_400:
-                raise HTTPException(400, QUARTER_STAR_RATING_ERROR)
-            raise ValueError(QUARTER_STAR_RATING_ERROR)
-        if not re.fullmatch(r"(?:0|[1-5])(?:\.\d+)?", trimmed):
-            raise ValueError(QUARTER_STAR_RATING_ERROR)
-        numeric = float(trimmed)
-    else:
-        raise ValueError(QUARTER_STAR_RATING_ERROR)
-    if not math.isfinite(numeric) or numeric < 0.25 or numeric > 5.0:
-        raise ValueError(QUARTER_STAR_RATING_ERROR)
-    if not (numeric * 4.0).is_integer():
-        raise ValueError(QUARTER_STAR_RATING_ERROR)
-    return int(numeric) if numeric.is_integer() else numeric
-
-
 class MarkReadIn(BaseModel):
-    rating: int | float | None = None
+    rating: int | None = Field(default=None, ge=1, le=5)
     historical: bool = False
     read_at: str | None = Field(default=None, max_length=64)
     timezone: str | None = Field(default=None, max_length=64)
@@ -2586,11 +2553,6 @@ class MarkReadIn(BaseModel):
         max_length=128,
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
     )
-
-    @field_validator("rating", mode="before")
-    @classmethod
-    def validate_quarter_star_rating(cls, value: Any) -> int | float | None:
-        return _validate_quarter_star_rating(value, blank_http_400=True)
 
 
 class ReadingHistoryRatingIn(BaseModel):
@@ -3421,12 +3383,20 @@ def _complete_tracked_recommendations(
     return recommendations, run_id
 
 
+_NORMALIZED_READ_AT_SQL = (
+    "CASE "
+    "WHEN TRIM(read_at) GLOB '[0-9][0-9][0-9][0-9]' THEN TRIM(read_at) || '-01-01' "
+    "WHEN replace(TRIM(read_at), '/', '-') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]' "
+    "THEN replace(TRIM(read_at), '/', '-') || '-01' "
+    "ELSE replace(TRIM(read_at), '/', '-') END"
+)
+
 READS_RECENT_ORDER_SQL = (
     "CASE WHEN read_at IS NULL OR TRIM(read_at)='' THEN 1 ELSE 0 END ASC, "
     "CASE WHEN read_at IS NULL OR TRIM(read_at)='' "
     "THEN COALESCE(julianday(created_at), 0) "
-    "ELSE COALESCE(julianday(replace(read_at, '/', '-')), 0) END DESC, "
-    "COALESCE(NULLIF(TRIM(read_at), ''), created_at) DESC, "
+    f"ELSE COALESCE(julianday({_NORMALIZED_READ_AT_SQL}), 0) END DESC, "
+    f"COALESCE(NULLIF({_NORMALIZED_READ_AT_SQL}, ''), created_at) DESC, "
     "id DESC"
 )
 
@@ -3474,6 +3444,11 @@ def _normalize_read_at_input(
     max_day = _max_allowed_read_day(timezone_name, now_utc=current_utc)
     if parsed_day > max_day:
         raise HTTPException(400, "Completion date cannot be in the future")
+    if re.fullmatch(r"\d{4}", cleaned):
+        return cleaned
+    month_match = re.fullmatch(r"(\d{4})[-/](0[1-9]|1[0-2])", cleaned)
+    if month_match:
+        return f"{month_match.group(1)}-{month_match.group(2)}"
     parsed_dt, day_precision = _read_time(cleaned)
     if parsed_dt is not None and not day_precision:
         if parsed_dt > current_utc + timedelta(minutes=5):
@@ -5070,19 +5045,13 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         enqueue_job("read_metadata", dedupe=True) if read["isbn"] else None
     )
     job_id = enqueue_job("score", dedupe=True)
-    raw_rating = read["rating"]
-    normalized_rating = (
-        int(raw_rating)
-        if raw_rating is not None and float(raw_rating).is_integer()
-        else raw_rating
-    )
     return {
         "id": candidate_id,
         "read_id": int(read["id"]),
         "title": read["title"],
         "author": read["author"],
         "status": "read",
-        "rating": normalized_rating,
+        "rating": read["rating"],
         "read_at": read["read_at"],
         "source": read["source"],
         "created_at": read["created_at"],

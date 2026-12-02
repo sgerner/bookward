@@ -345,6 +345,28 @@ describe("reading-history endpoints", () => {
       } as never);
       expect(tomorrowRes.status).toBe(400);
       expect(engineMock).toHaveBeenCalledTimes(2);
+
+      // West of UTC after UTC midnight: 2026-11-27T03:30:00Z is still 2026-11-26 in America/Los_Angeles.
+      vi.setSystemTime(new Date("2026-11-27T03:30:00Z"));
+      const laSameDayRes = await PUT({
+        params: { id: "15" },
+        request: new Request("http://bookward.test/api/reading-history/15", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            read_at: "2026-11-26",
+            timezone: "America/Los_Angeles",
+          }),
+        }),
+      } as never);
+      expect(laSameDayRes.status).toBe(200);
+      expect(engineMock).toHaveBeenLastCalledWith("/api/reading-history/15", {
+        method: "PUT",
+        body: JSON.stringify({
+          read_at: "2026-11-26",
+          timezone: "America/Los_Angeles",
+        }),
+      });
     } finally {
       vi.useRealTimers();
     }
@@ -431,6 +453,19 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
               algorithm_explanation: ['Atmospheric mystery'],
               metadata_confidence: 0.9,
             },
+            {
+              id: 303,
+              title: 'The Tombs of Atuan',
+              author: 'Ursula K. Le Guin',
+              rating: 5,
+              read_at: '2024-06',
+              source: 'storygraph_csv',
+              created_at: '2026-01-10T12:00:00Z',
+              rank_score: 80,
+              algorithm_score: 82.0,
+              algorithm_explanation: ['Earthsea cycle'],
+              metadata_confidence: 0.9,
+            },
           ];
 
           // @ts-ignore
@@ -465,6 +500,12 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
                       id: 302,
                       algorithm_score: 84.0,
                       algorithm_explanation: ['Atmospheric mystery'],
+                      metadata_confidence: 0.9,
+                    },
+                    {
+                      id: 303,
+                      algorithm_score: 82.0,
+                      algorithm_explanation: ['Earthsea cycle'],
                       metadata_confidence: 0.9,
                     },
                   ],
@@ -666,6 +707,43 @@ describe("+page.svelte reading history dates & recent reads integration (Chromiu
       value: "2026-10-01",
       max: "2026-11-26",
       saveDisabled: true,
+    });
+
+    // Partial-date coordination (#411): imported YYYY-MM renders "Jun 2024" in America/Los_Angeles
+    // without shifting to May 31, 2024 or pre-filling a fake day into <input type="date">.
+    const partialDateState = await session.evaluate<{
+      inputValue: string;
+      saveDisabled: boolean;
+      hasClearBtn: boolean;
+      renderedReadDate: string;
+    }>(`
+      (() => {
+        const input = document.getElementById('read-date-303');
+        const saveBtn = document.querySelector('button[aria-label="Save completion date for The Tombs of Atuan"]');
+        const clearBtn = document.querySelector('button[aria-label="Clear completion date for The Tombs of Atuan"]');
+        const summary = document.querySelector('summary[aria-label="Reading details for The Tombs of Atuan by Ursula K. Le Guin"]');
+        const details = summary.closest('details');
+        if (!details.open) {
+          summary.click();
+          window.__flush();
+        }
+        const rows = [...details.querySelectorAll('dl > div')];
+        const readDateRow = rows.find((row) =>
+          (row.querySelector('dt')?.textContent ?? '').trim() === 'Read date',
+        );
+        return {
+          inputValue: input.value,
+          saveDisabled: saveBtn.disabled,
+          hasClearBtn: Boolean(clearBtn),
+          renderedReadDate: (readDateRow?.querySelector('dd')?.textContent ?? '').trim(),
+        };
+      })()
+    `);
+    expect(partialDateState).toEqual({
+      inputValue: "",
+      saveDisabled: true,
+      hasClearBtn: true,
+      renderedReadDate: "Jun 2024",
     });
 
     // 2. Incomplete date input with validity.badInput === true enables Save date, announces validation error, and sends zero PUT requests.

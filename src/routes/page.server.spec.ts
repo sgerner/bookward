@@ -3045,53 +3045,14 @@ describe("page actions", () => {
     expect(futureResult.status).toBe(400);
     expect(futureResult.data.message).toContain("cannot be in the future");
     expect(fetchMock).toHaveBeenCalledTimes(1);
-
-    const quarterBody = new FormData();
-    quarterBody.set("id", "42");
-    quarterBody.set("rating", "4.25");
-    const quarterResult = await actions.markRead!({
-      request: new Request("http://afterword.test", { method: "POST", body: quarterBody }),
-    } as never);
-    expect(quarterResult).toEqual({
-      message: "Marked Read and added to your history with a 4.25-star rating.",
-      delta: {
-        books: [{ id: 42, status: "read" }],
-        read: {
-          id: 12,
-          candidate_id: 42,
-          title: "",
-          author: "",
-          rating: 4.25,
-          read_at: null,
-          already_present: false,
-        },
-      },
-    });
-    expect(fetchMock).toHaveBeenLastCalledWith(
-      "http://127.0.0.1:8000/api/recommendations/42/read",
-      expect.objectContaining({
-        method: "POST",
-        body: JSON.stringify({ rating: 4.25 }),
-      }),
-    );
-
-    for (const invalidRating of ["4.3", "3.33", "0", "-0.25", "5.25", "6"]) {
-      const invalidBody = new FormData();
-      invalidBody.set("id", "42");
-      invalidBody.set("rating", invalidRating);
-      const invalidResult = (await actions.markRead!({
-        request: new Request("http://afterword.test", { method: "POST", body: invalidBody }),
-      } as never)) as { status: number; data: { message: string } };
-      expect(invalidResult.status).toBe(400);
-      expect(invalidResult.data.message).toContain("0.25-star increments");
-    }
-    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("accepts local today in Asia/Tokyo and Pacific/Auckland across UTC day boundaries in markRead (including with a quarter-star rating) and rejects future dates", async () => {
+  it("accepts local today and same-day historical reads across UTC day boundaries on both sides of UTC and rejects future dates", async () => {
     vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-11-26T20:30:00Z"));
     try {
+      // 1. East of UTC: 2026-11-26T20:30:00Z is already 2026-11-27 in Asia/Tokyo and Pacific/Auckland,
+      // while still 2026-11-26 in America/Los_Angeles.
+      vi.setSystemTime(new Date("2026-11-26T20:30:00Z"));
       const fetchMock = vi.fn().mockImplementation(() =>
         Promise.resolve(
           new Response(JSON.stringify({ status: "read", read_id: 19 }), {
@@ -3134,19 +3095,21 @@ describe("page actions", () => {
         );
       }
 
-      const combinedBody = new FormData();
-      combinedBody.set("id", "42");
-      combinedBody.set("rating", "4.25");
-      combinedBody.set("read_at", "2026-11-27");
-      combinedBody.set("timezone", "Asia/Tokyo");
-      const combinedResult = await actions.markRead!({
+      // Same-day historical read east of UTC (local today 2026-11-27 in Asia/Tokyo while UTC is 2026-11-26):
+      const eastHistoricalBody = new FormData();
+      eastHistoricalBody.set("id", "42");
+      eastHistoricalBody.set("historical", "1");
+      eastHistoricalBody.set("rating", "4");
+      eastHistoricalBody.set("read_at", "2026-11-27");
+      eastHistoricalBody.set("timezone", "Asia/Tokyo");
+      const eastHistoricalResult = await actions.markRead!({
         request: new Request("http://afterword.test", {
           method: "POST",
-          body: combinedBody,
+          body: eastHistoricalBody,
         }),
       } as never);
-      expect(combinedResult).toEqual({
-        message: "Marked Read and added to your history with a 4.25-star rating.",
+      expect(eastHistoricalResult).toEqual({
+        message: "Added past read to your reading history with a 4-star rating.",
         delta: {
           books: [{ id: 42, status: "read" }],
           read: {
@@ -3154,7 +3117,7 @@ describe("page actions", () => {
             candidate_id: 42,
             title: "",
             author: "",
-            rating: 4.25,
+            rating: 4,
             read_at: "2026-11-27",
             already_present: false,
           },
@@ -3165,25 +3128,27 @@ describe("page actions", () => {
         expect.objectContaining({
           method: "POST",
           body: JSON.stringify({
-            rating: 4.25,
+            rating: 4,
+            historical: true,
             read_at: "2026-11-27",
             timezone: "Asia/Tokyo",
           }),
         }),
       );
 
-      const westOfUtcBody = new FormData();
-      westOfUtcBody.set("id", "42");
-      westOfUtcBody.set("read_at", "2026-11-27");
-      westOfUtcBody.set("timezone", "America/Los_Angeles");
-      const westResult = (await actions.markRead!({
+      const westOfUtcFutureBody = new FormData();
+      westOfUtcFutureBody.set("id", "42");
+      westOfUtcFutureBody.set("historical", "1");
+      westOfUtcFutureBody.set("read_at", "2026-11-27");
+      westOfUtcFutureBody.set("timezone", "America/Los_Angeles");
+      const westFutureResult = (await actions.markRead!({
         request: new Request("http://afterword.test", {
           method: "POST",
-          body: westOfUtcBody,
+          body: westOfUtcFutureBody,
         }),
       } as never)) as { status: number; data: { message: string } };
-      expect(westResult.status).toBe(400);
-      expect(westResult.data.message).toContain("cannot be in the future");
+      expect(westFutureResult.status).toBe(400);
+      expect(westFutureResult.data.message).toContain("cannot be in the future");
 
       const tomorrowAucklandBody = new FormData();
       tomorrowAucklandBody.set("id", "42");
@@ -3198,6 +3163,66 @@ describe("page actions", () => {
       expect(tomorrowResult.status).toBe(400);
       expect(tomorrowResult.data.message).toContain("cannot be in the future");
       expect(fetchMock).toHaveBeenCalledTimes(3);
+
+      // 2. West of UTC after UTC midnight: 2026-11-27T03:30:00Z is still 2026-11-26 in America/Los_Angeles
+      // and America/New_York; same-day historical reads for 2026-11-26 succeed while 2026-11-27 fails.
+      vi.setSystemTime(new Date("2026-11-27T03:30:00Z"));
+      for (const tz of ["America/Los_Angeles", "America/New_York"]) {
+        const westHistoricalBody = new FormData();
+        westHistoricalBody.set("id", "42");
+        westHistoricalBody.set("historical", "true");
+        westHistoricalBody.set("rating", "5");
+        westHistoricalBody.set("read_at", "2026-11-26");
+        westHistoricalBody.set("timezone", tz);
+        const westHistoricalResult = await actions.markRead!({
+          request: new Request("http://afterword.test", {
+            method: "POST",
+            body: westHistoricalBody,
+          }),
+        } as never);
+        expect(westHistoricalResult).toEqual({
+          message: "Added past read to your reading history with a 5-star rating.",
+          delta: {
+            books: [{ id: 42, status: "read" }],
+            read: {
+              id: 19,
+              candidate_id: 42,
+              title: "",
+              author: "",
+              rating: 5,
+              read_at: "2026-11-26",
+              already_present: false,
+            },
+          },
+        });
+        expect(fetchMock).toHaveBeenLastCalledWith(
+          "http://127.0.0.1:8000/api/recommendations/42/read",
+          expect.objectContaining({
+            method: "POST",
+            body: JSON.stringify({
+              rating: 5,
+              historical: true,
+              read_at: "2026-11-26",
+              timezone: tz,
+            }),
+          }),
+        );
+
+        const westUtcTodayRejectedBody = new FormData();
+        westUtcTodayRejectedBody.set("id", "42");
+        westUtcTodayRejectedBody.set("historical", "true");
+        westUtcTodayRejectedBody.set("read_at", "2026-11-27");
+        westUtcTodayRejectedBody.set("timezone", tz);
+        const rejectedRes = (await actions.markRead!({
+          request: new Request("http://afterword.test", {
+            method: "POST",
+            body: westUtcTodayRejectedBody,
+          }),
+        } as never)) as { status: number; data: { message: string } };
+        expect(rejectedRes.status).toBe(400);
+        expect(rejectedRes.data.message).toContain("cannot be in the future");
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(5);
     } finally {
       vi.useRealTimers();
     }

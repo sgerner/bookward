@@ -11,44 +11,6 @@ export const READ_DATE_UPDATE_VALIDATION_MESSAGE =
   "Enter a valid completion date (YYYY-MM-DD), or null to clear.";
 export const FUTURE_READ_DATE_MESSAGE =
   "Completion date cannot be in the future.";
-export const QUARTER_STAR_RATING_VALIDATION_MESSAGE =
-  "Rating must be in 0.25-star increments from 0.25 to 5, or null for unrated.";
-
-export function isQuarterStarRating(value: unknown, max = 5): value is number {
-  return (
-    typeof value === "number" &&
-    Number.isFinite(value) &&
-    value >= 0.25 &&
-    value <= max &&
-    Number.isInteger(value * 4)
-  );
-}
-
-export function parseStarRating(raw: unknown): ParsedValue<number | null> {
-  if (raw === null) {
-    return { ok: true, value: null };
-  }
-  if (raw === undefined || typeof raw === "boolean") {
-    return { ok: false, message: QUARTER_STAR_RATING_VALIDATION_MESSAGE };
-  }
-  if (typeof raw === "number") {
-    if (isQuarterStarRating(raw)) {
-      return { ok: true, value: raw };
-    }
-    return { ok: false, message: QUARTER_STAR_RATING_VALIDATION_MESSAGE };
-  }
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (/^(?:0|[1-5])(?:\.\d+)?$/.test(trimmed)) {
-      const parsed = Number(trimmed);
-      if (isQuarterStarRating(parsed)) {
-        return { ok: true, value: parsed };
-      }
-    }
-    return { ok: false, message: QUARTER_STAR_RATING_VALIDATION_MESSAGE };
-  }
-  return { ok: false, message: QUARTER_STAR_RATING_VALIDATION_MESSAGE };
-}
 
 const IANA_TIMEZONE_PATTERN = /^[A-Za-z0-9_+.-]+(?:\/[A-Za-z0-9_+.-]+)*$/;
 const MAX_LOCAL_OFFSET_MS = 14 * 60 * 60 * 1000;
@@ -180,6 +142,49 @@ export function parseReadAtUpdatePayload(
   return { ok: true, value: parts.iso };
 }
 
+export type PartialCalendarDateParts =
+  | { kind: "year"; year: number; normalized: string; sortIso: string }
+  | {
+      kind: "month";
+      year: number;
+      month: number;
+      normalized: string;
+      sortIso: string;
+    };
+
+export function parsePartialCalendarDate(
+  raw: string,
+): PartialCalendarDateParts | null {
+  const trimmed = raw.trim();
+  if (/^\d{4}$/.test(trimmed)) {
+    const year = Number(trimmed);
+    if (year < 1000 || year > 9999) return null;
+    return {
+      kind: "year",
+      year,
+      normalized: trimmed,
+      sortIso: `${trimmed}-01-01`,
+    };
+  }
+  const monthMatch = trimmed.match(/^(\d{4})[-/](\d{2})$/);
+  if (monthMatch) {
+    const year = Number(monthMatch[1]);
+    const month = Number(monthMatch[2]);
+    if (year < 1000 || year > 9999 || month < 1 || month > 12) return null;
+    const normalized = `${monthMatch[1]}-${monthMatch[2]}`;
+    return {
+      kind: "month",
+      year,
+      month,
+      normalized,
+      sortIso: `${normalized}-01`,
+    };
+  }
+  return null;
+}
+
+const BARE_PARTIAL_OR_CALENDAR_RE = /^\d{4}(?:[-/]\d{1,2}(?:[-/]\d{1,2})?)?$/;
+
 export function toDateInputValue(
   value: string | null | undefined,
   options?: { timeZone?: string },
@@ -191,6 +196,9 @@ export function toDateInputValue(
     const normalized = trimmed.replace(/\//g, "-");
     const parts = parseCalendarDateParts(normalized);
     return parts ? parts.iso : "";
+  }
+  if (BARE_PARTIAL_OR_CALENDAR_RE.test(trimmed)) {
+    return "";
   }
   const parsed = new Date(trimmed);
   if (!Number.isNaN(parsed.valueOf())) {
@@ -210,6 +218,18 @@ export function formatHistoryDate(
   if (!value) return "Not provided";
   const trimmed = value.trim();
   if (!trimmed) return "Not provided";
+  const partial = parsePartialCalendarDate(trimmed);
+  if (partial) {
+    if (partial.kind === "year") {
+      return partial.normalized;
+    }
+    const monthDate = new Date(Date.UTC(partial.year, partial.month - 1, 1));
+    return monthDate.toLocaleDateString(options?.locale, {
+      year: "numeric",
+      month: "short",
+      timeZone: "UTC",
+    });
+  }
   if (/^\d{4}[-/]\d{2}[-/]\d{2}$/.test(trimmed)) {
     const parts = parseCalendarDateParts(trimmed.replace(/\//g, "-"));
     if (!parts) return value;
@@ -220,6 +240,9 @@ export function formatHistoryDate(
       day: "numeric",
       timeZone: "UTC",
     });
+  }
+  if (BARE_PARTIAL_OR_CALENDAR_RE.test(trimmed)) {
+    return value;
   }
   const date = new Date(trimmed);
   if (Number.isNaN(date.valueOf())) return value;
@@ -308,11 +331,26 @@ export function applyDateOverrides<
   });
 }
 
+function normalizeRecentReadAtKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const partial = parsePartialCalendarDate(trimmed);
+  if (partial) return partial.sortIso;
+  return trimmed.replace(/\//g, "-");
+}
+
 function sqliteTimestampMs(raw: string | null | undefined): number {
   const trimmed = (raw ?? "").trim();
   if (!trimmed) return 0;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-    const parts = parseCalendarDateParts(trimmed);
+  const partial = parsePartialCalendarDate(trimmed);
+  if (partial) {
+    return partial.kind === "year"
+      ? Date.UTC(partial.year, 0, 1)
+      : Date.UTC(partial.year, partial.month - 1, 1);
+  }
+  const normalizedSlashes = trimmed.replace(/\//g, "-");
+  if (/^\d{4}-\d{2}-\d{2}$/.test(normalizedSlashes)) {
+    const parts = parseCalendarDateParts(normalizedSlashes);
     if (!parts) return 0;
     return Date.UTC(parts.year, parts.month - 1, parts.day);
   }
@@ -341,16 +379,20 @@ export function compareRecentReadsOrder<
 
   const leftTime = leftUndated
     ? sqliteTimestampMs(left.created_at)
-    : sqliteTimestampMs(leftReadAt.replace(/\//g, "-"));
+    : sqliteTimestampMs(leftReadAt);
   const rightTime = rightUndated
     ? sqliteTimestampMs(right.created_at)
-    : sqliteTimestampMs(rightReadAt.replace(/\//g, "-"));
+    : sqliteTimestampMs(rightReadAt);
   if (rightTime !== leftTime) {
     return rightTime - leftTime;
   }
 
-  const leftRaw = leftReadAt || (left.created_at ?? "");
-  const rightRaw = rightReadAt || (right.created_at ?? "");
+  const leftRaw = leftUndated
+    ? (left.created_at ?? "")
+    : normalizeRecentReadAtKey(leftReadAt);
+  const rightRaw = rightUndated
+    ? (right.created_at ?? "")
+    : normalizeRecentReadAtKey(rightReadAt);
   if (rightRaw !== leftRaw) {
     return rightRaw < leftRaw ? -1 : 1;
   }
