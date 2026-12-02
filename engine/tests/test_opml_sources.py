@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 import json
 from pathlib import Path
 import socket
+import threading
+import time
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -14,12 +17,17 @@ import respx
 
 from auth_helpers import authenticated_headers
 
-from afterword_engine import profiles
+from afterword_engine import opml, profiles, security
 from afterword_engine.config import settings
 from afterword_engine.database import initialize, row, rows, transaction
 from afterword_engine.main import app, handle_job
-from afterword_engine.opml import OPML_MAX_BYTES, OPML_MAX_SKIP_REASONS
-from afterword_engine.tenancy import profile_scope
+from afterword_engine.opml import (
+    OPML_DNS_CONCURRENCY,
+    OPML_MAX_BYTES,
+    OPML_MAX_SKIP_REASONS,
+    import_opml_sources,
+)
+from afterword_engine.tenancy import current_profile_id, profile_scope
 
 
 @pytest.fixture()
@@ -199,6 +207,605 @@ def test_opml_skips_http_ssrf_inline_nyt_and_missing_urls_with_bounded_reasons(
         assert "Local addresses" in reasons_text
         assert "NYT credentials" in reasons_text
         assert "Missing feed URL" in reasons_text
+
+
+def test_opml_deduplicates_shared_hosts_isolates_bad_urls_and_parses_each_url_once(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    dns_calls: Counter[tuple[str, int]] = Counter()
+    lock = threading.Lock()
+    mapping = {
+        "shared.example": "93.184.216.34",
+        "dead.example": "",
+    }
+
+    def counting_getaddrinfo(host: str, port: int, *args, **kwargs):
+        normalized_host = host.lower().rstrip(".")
+        with lock:
+            dns_calls[(normalized_host, int(port))] += 1
+        ip = mapping.get(normalized_host)
+        if not ip:
+            raise socket.gaierror("Name or service not known")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", counting_getaddrinfo)
+
+    validated_inputs: list[str] = []
+    real_adapter = opml._HTTP_URL_ADAPTER
+
+    class _SpyAdapter:
+        def validate_python(self, value: str):
+            validated_inputs.append(value)
+            return real_adapter.validate_python(value)
+
+    monkeypatch.setattr(opml, "_HTTP_URL_ADAPTER", _SpyAdapter())
+
+    opml_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Credential Poison" xmlUrl="https://user:pass@shared.example/poison.xml" />
+    <outline text="Bad Port Poison" xmlUrl="https://shared.example:99999/bad-port.xml" />
+    <outline text="Shared One" xmlUrl="https://shared.example/feed-1.xml" />
+    <outline text="Shared Two" xmlUrl="https://SHARED.example.:443/feed-2.xml" />
+    <outline text="SharedExactDupe" xmlUrl="https://shared.example/feed-1.xml" />
+    <outline text="Dead First" xmlUrl="https://dead.example/first.xml?token=alpha" />
+    <outline text="Alt Port One" xmlUrl="https://shared.example:8443/feed-3.xml" />
+    <outline text="Alt Port Two" xmlUrl="https://shared.example:8443/feed-4.xml" />
+    <outline text="Dead Second" xmlUrl="https://dead.example/second.xml?token=beta" />
+  </body>
+</opml>
+"""
+
+    headers = authenticated_headers()
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/sources/opml",
+            headers=headers,
+            files={"file": ("shared.opml", opml_xml, "text/x-opml")},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["imported"] == 4
+        assert body["duplicates"] == 1
+        assert body["skipped"] == 4
+        assert [item["url"] for item in body["skip_reasons"]] == [
+            "https://shared.example/poison.xml",
+            "[redacted URL]",
+            "https://dead.example/first.xml?[redacted]",
+            "https://dead.example/second.xml?[redacted]",
+        ]
+        assert [item["reason"] for item in body["skip_reasons"]] == [
+            "Invalid public URL",
+            "Invalid public URL",
+            "Host could not be resolved",
+            "Host could not be resolved",
+        ]
+
+        inserted = rows(
+            "SELECT name, url FROM sources WHERE id IN (?,?,?,?) ORDER BY id",
+            tuple(body["source_ids"]),
+        )
+        assert [item["name"] for item in inserted] == [
+            "Shared One",
+            "Shared Two",
+            "Alt Port One",
+            "Alt Port Two",
+        ]
+
+    assert dns_calls == Counter(
+        {
+            ("shared.example", 443): 1,
+            ("shared.example", 8443): 1,
+            ("dead.example", 443): 1,
+        }
+    )
+    candidate_urls = {
+        "https://user:pass@shared.example/poison.xml",
+        "https://shared.example:99999/bad-port.xml",
+        "https://shared.example/feed-1.xml",
+        "https://SHARED.example.:443/feed-2.xml",
+        "https://dead.example/first.xml?token=alpha",
+        "https://shared.example:8443/feed-3.xml",
+        "https://shared.example:8443/feed-4.xml",
+        "https://dead.example/second.xml?token=beta",
+    }
+    candidate_parse_counts = Counter(
+        url for url in validated_inputs if url in candidate_urls
+    )
+    assert candidate_parse_counts == {url: 1 for url in candidate_urls}
+
+
+def test_opml_resolves_slow_hosts_concurrently_with_deterministic_order(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    second_account = profiles.create_account(
+        "parallel-reader", "parallel-reader-strong-password", role="user"
+    )
+    target_profile_id = second_account["profile_id"]
+    with profile_scope(target_profile_id):
+        initialize()
+
+    host_count = 6
+    barrier = threading.Barrier(host_count, timeout=5.0)
+    release_events = [threading.Event() for _ in range(host_count)]
+    observed_profiles: list[str | None] = []
+    completion_order: list[str] = []
+    lock = threading.Lock()
+
+    def concurrent_getaddrinfo(host: str, port: int, *args, **kwargs):
+        normalized = host.lower().rstrip(".")
+        idx = int(normalized.split("-")[1].split(".")[0])
+        with lock:
+            observed_profiles.append(current_profile_id())
+        party = barrier.wait(timeout=5.0)
+        if party == 0:
+            # Release hosts in reverse index order so worker futures complete out of document order.
+            for rev_idx in reversed(range(host_count)):
+                release_events[rev_idx].set()
+        assert release_events[idx].wait(timeout=5.0)
+        # Ensure host-5 finishes before host-0.
+        time.sleep((host_count - 1 - idx) * 0.004)
+        with lock:
+            completion_order.append(normalized)
+        if idx in {1, 4}:
+            raise socket.gaierror("Timed out")
+        return [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                6,
+                "",
+                (f"93.184.216.{40 + idx}", port),
+            )
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", concurrent_getaddrinfo)
+
+    outlines = [
+        '<outline type="rss" text="Local Skip Before" xmlUrl="http://plain.example/before.xml" />',
+        *[
+            f'<outline type="rss" text="Host {idx}" xmlUrl="https://slow-{idx}.example/feed.xml" />'
+            for idx in range(host_count)
+        ],
+        '<outline type="rss" text="Local Skip After" xmlUrl="https://localhost/after.xml" />',
+    ]
+    opml_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?><opml version="2.0"><body>'
+        + "".join(outlines)
+        + "</body></opml>"
+    ).encode("utf-8")
+
+    with profile_scope(target_profile_id):
+        result = import_opml_sources(opml_xml)
+        inserted = rows(
+            "SELECT name, url FROM sources WHERE id IN (?,?,?,?) ORDER BY id",
+            tuple(result["source_ids"]),
+        )
+
+    assert observed_profiles == [target_profile_id] * host_count
+    assert completion_order[0] == "slow-5.example"
+    assert result["imported"] == 4
+    assert result["skipped"] == 4
+    assert [item["name"] for item in inserted] == [
+        "Host 0",
+        "Host 2",
+        "Host 3",
+        "Host 5",
+    ]
+    assert [item["url"] for item in result["skip_reasons"]] == [
+        "http://plain.example/before.xml",
+        "https://slow-1.example/feed.xml",
+        "https://slow-4.example/feed.xml",
+        "https://localhost/after.xml",
+    ]
+
+
+def test_opml_caps_dns_worker_concurrency_and_skips_executor_for_zero_or_one_target(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    dns_calls: list[str] = []
+
+    def single_target_dns(host: str, port: int, *args, **kwargs):
+        dns_calls.append(host.lower().rstrip("."))
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", single_target_dns)
+
+    real_executor = opml.ThreadPoolExecutor
+
+    def forbidden_executor(*args, **kwargs):
+        raise AssertionError("ThreadPoolExecutor must not be created for <=1 target")
+
+    monkeypatch.setattr(opml, "ThreadPoolExecutor", forbidden_executor)
+
+    single_host_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="One" xmlUrl="https://single-host.example/one.xml" />
+    <outline text="Two" xmlUrl="https://single-host.example/two.xml" />
+    <outline text="Local" xmlUrl="https://localhost/skip.xml" />
+  </body>
+</opml>
+"""
+    first = import_opml_sources(single_host_xml)
+    assert first["imported"] == 2
+    assert first["skipped"] == 1
+    assert dns_calls == ["single-host.example"]
+
+    # Second upload has 0 lookup targets (2 duplicates + 1 local skip) and also avoids executor creation.
+    second = import_opml_sources(single_host_xml)
+    assert second["imported"] == 0
+    assert second["duplicates"] == 2
+    assert second["skipped"] == 1
+    assert dns_calls == ["single-host.example"]
+
+    # Verify OPML_DNS_CONCURRENCY bounds active worker threads when many unique hosts are uploaded.
+    assert OPML_DNS_CONCURRENCY == 16
+    monkeypatch.setattr(opml, "ThreadPoolExecutor", real_executor)
+    monkeypatch.setattr(opml, "OPML_DNS_CONCURRENCY", 3)
+
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+
+    def bounded_dns(host: str, port: int, *args, **kwargs):
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            time.sleep(0.015)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(socket, "getaddrinfo", bounded_dns)
+    many_hosts_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?><opml version="2.0"><body>'
+        + "".join(
+            f'<outline text="Batch {idx}" xmlUrl="https://batch-{idx}.example/rss.xml" />'
+            for idx in range(10)
+        )
+        + "</body></opml>"
+    ).encode("utf-8")
+    batch = import_opml_sources(many_hosts_xml)
+    assert batch["imported"] == 10
+    assert 2 <= max_active <= 3
+
+
+def test_opml_reresolves_hosts_across_uploads_and_preserves_custom_validate_url(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    mapping = {"rebind.example": "93.184.216.34"}
+    lookup_count = 0
+
+    def dynamic_dns(host: str, port: int, *args, **kwargs):
+        nonlocal lookup_count
+        lookup_count += 1
+        ip = mapping[host.lower().rstrip(".")]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", dynamic_dns)
+
+    first_xml = b'<opml version="2.0"><body><outline text="First" xmlUrl="https://rebind.example/a.xml" /></body></opml>'
+    second_xml = b'<opml version="2.0"><body><outline text="Second" xmlUrl="https://rebind.example/b.xml" /></body></opml>'
+
+    first = import_opml_sources(first_xml)
+    assert first["imported"] == 1
+    assert lookup_count == 1
+
+    # Host flips to loopback before a subsequent OPML upload; must re-resolve instead of reusing stale results.
+    mapping["rebind.example"] = "127.0.0.1"
+    second = import_opml_sources(second_xml)
+    assert lookup_count == 2
+    assert second["imported"] == 0
+    assert second["skipped"] == 1
+    assert "Private, loopback, and link-local" in second["skip_reasons"][0]["reason"]
+
+    # Custom validate_url callbacks check every unique candidate URL even when sharing a host.
+    checked_urls: list[str] = []
+    callback_lock = threading.Lock()
+
+    def custom_validator(url: str) -> str:
+        with callback_lock:
+            checked_urls.append(url)
+        if url.endswith("/blocked.xml"):
+            raise ValueError("Blocked by custom policy")
+        return url
+
+    custom_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Allowed A" xmlUrl="https://custom-shared.example/a.xml" />
+    <outline text="Blocked" xmlUrl="https://custom-shared.example/blocked.xml" />
+    <outline text="Allowed B" xmlUrl="https://custom-shared.example/b.xml" />
+    <outline text="Duplicate A" xmlUrl="https://CUSTOM-SHARED.example/a.xml" />
+  </body>
+</opml>
+"""
+    custom_result = import_opml_sources(custom_xml, validate_url=custom_validator)
+    assert custom_result["imported"] == 2
+    assert custom_result["duplicates"] == 1
+    assert custom_result["skipped"] == 1
+    assert custom_result["skip_reasons"] == [
+        {
+            "url": "https://custom-shared.example/blocked.xml",
+            "reason": "Blocked by custom policy",
+        }
+    ]
+    assert Counter(checked_urls) == Counter(
+        [
+            "https://custom-shared.example/a.xml",
+            "https://custom-shared.example/blocked.xml",
+            "https://custom-shared.example/b.xml",
+        ]
+    )
+
+
+def test_opml_reuses_security_public_target_policy(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    assert not hasattr(opml, "_public_url_target")
+    monkeypatch.setattr(
+        security,
+        "BLOCKED_HOSTS",
+        {*security.BLOCKED_HOSTS, "policy-blocked.example"},
+    )
+
+    dns_calls: list[tuple[str, int]] = []
+
+    def tracking_dns(host: str, port: int, *args, **kwargs):
+        normalized = host.lower().rstrip(".")
+        dns_calls.append((normalized, int(port)))
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", tracking_dns)
+
+    parse_calls: list[str] = []
+    real_parse_public_target = security.parse_public_target
+
+    def spy_parse_public_target(url: str, allow_http: bool = False):
+        parse_calls.append(url)
+        return real_parse_public_target(url, allow_http=allow_http)
+
+    monkeypatch.setattr(security, "parse_public_target", spy_parse_public_target)
+
+    opml_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Blocked Host" xmlUrl="https://policy-blocked.example/rss.xml" />
+    <outline text="Empty User" xmlUrl="https://@allowed.example/rss.xml" />
+    <outline text="Port Zero" xmlUrl="https://allowed.example:0/rss.xml" />
+    <outline text="Loopback Literal" xmlUrl="https://127.0.0.1/rss.xml" />
+    <outline text="IPv6 Loopback" xmlUrl="https://[::1]/rss.xml" />
+    <outline text="Allowed Feed" xmlUrl="https://allowed.example/valid.xml" />
+  </body>
+</opml>
+"""
+    result = import_opml_sources(opml_xml)
+    assert result["imported"] == 1
+    assert result["skipped"] == 5
+    assert [item["reason"] for item in result["skip_reasons"]] == [
+        "Local addresses are not allowed",
+        "Invalid public URL",
+        "Invalid public URL",
+        "Private, loopback, and link-local addresses are not allowed",
+        "Private, loopback, and link-local addresses are not allowed",
+    ]
+    assert len(parse_calls) == 6
+    assert dns_calls == [("allowed.example", 443)]
+
+    with pytest.raises(ValueError, match="Local addresses are not allowed"):
+        security.validate_public_url("https://policy-blocked.example/rss.xml")
+    with pytest.raises(ValueError, match="Invalid public URL"):
+        security.validate_public_url("https://allowed.example:0/rss.xml")
+
+
+def test_opml_bounds_aggregate_resolver_work_across_concurrent_imports(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    from concurrent.futures import ThreadPoolExecutor as RealThreadPoolExecutor
+
+    opml.shutdown_opml_resolver(wait=True)
+    monkeypatch.setattr(opml, "OPML_DNS_CONCURRENCY", 4)
+
+    created_executors: list[RealThreadPoolExecutor] = []
+    executor_lock = threading.Lock()
+
+    def counting_executor_factory(*args, **kwargs):
+        instance = RealThreadPoolExecutor(*args, **kwargs)
+        with executor_lock:
+            created_executors.append(instance)
+        return instance
+
+    monkeypatch.setattr(opml, "ThreadPoolExecutor", counting_executor_factory)
+
+    upload_count = 6
+    profile_ids: list[str] = []
+    for idx in range(upload_count):
+        account = profiles.create_account(
+            f"concurrent-importer-{idx}",
+            f"concurrent-importer-{idx}-strong-password",
+            role="user",
+        )
+        pid = account["profile_id"]
+        with profile_scope(pid):
+            initialize(seed_demo=False)
+        profile_ids.append(pid)
+
+    active = 0
+    max_active = 0
+    dns_calls: Counter[str] = Counter()
+    shared_started = threading.Event()
+    release_shared = threading.Event()
+    state_lock = threading.Lock()
+
+    def bounded_concurrent_dns(host: str, port: int, *args, **kwargs):
+        nonlocal active, max_active
+        normalized = host.lower().rstrip(".")
+        with state_lock:
+            active += 1
+            max_active = max(max_active, active)
+            dns_calls[normalized] += 1
+        try:
+            if normalized == "shared-burst.example":
+                shared_started.set()
+                assert release_shared.wait(timeout=5.0)
+            else:
+                time.sleep(0.02)
+            if normalized.endswith("-dead.example"):
+                raise socket.gaierror("Name or service not known")
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        finally:
+            with state_lock:
+                active -= 1
+
+    monkeypatch.setattr(socket, "getaddrinfo", bounded_concurrent_dns)
+
+    start_barrier = threading.Barrier(upload_count + 1, timeout=5.0)
+
+    def run_upload(upload_idx: int) -> tuple[dict, list[dict]]:
+        xml_payload = f"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="U{upload_idx} Shared" xmlUrl="https://shared-burst.example/u{upload_idx}.xml" />
+    <outline text="U{upload_idx} H0" xmlUrl="https://u{upload_idx}-h0.example/rss.xml" />
+    <outline text="U{upload_idx} Dead" xmlUrl="https://u{upload_idx}-dead.example/rss.xml" />
+    <outline text="U{upload_idx} H1" xmlUrl="https://u{upload_idx}-h1.example/rss.xml" />
+    <outline text="U{upload_idx} H2" xmlUrl="https://u{upload_idx}-h2.example/rss.xml" />
+    <outline text="U{upload_idx} H3" xmlUrl="https://u{upload_idx}-h3.example/rss.xml" />
+  </body>
+</opml>
+""".encode("utf-8")
+        start_barrier.wait(timeout=5.0)
+        with profile_scope(profile_ids[upload_idx]):
+            res = import_opml_sources(xml_payload)
+            inserted = rows(
+                "SELECT name, url FROM sources WHERE id IN (?,?,?,?,?) ORDER BY id",
+                tuple(res["source_ids"]),
+            )
+            return res, inserted
+
+    with RealThreadPoolExecutor(max_workers=upload_count) as caller_pool:
+        upload_futures = [
+            caller_pool.submit(run_upload, idx) for idx in range(upload_count)
+        ]
+        start_barrier.wait(timeout=5.0)
+        assert shared_started.wait(timeout=5.0)
+        # Let all 6 concurrent uploads register against the in-flight shared-burst lookup.
+        time.sleep(0.03)
+        release_shared.set()
+        outcomes = [fut.result(timeout=10.0) for fut in upload_futures]
+
+    # Across 6 concurrent uploads (31 distinct hosts, 36 candidate feeds), only ONE shared
+    # executor is created and aggregate concurrent DNS lookups never exceed OPML_DNS_CONCURRENCY (4).
+    assert len(created_executors) == 1
+    assert 2 <= max_active <= 4
+    assert dns_calls["shared-burst.example"] == 1
+
+    for idx, (res, inserted) in enumerate(outcomes):
+        assert res["imported"] == 5
+        assert res["skipped"] == 1
+        assert [item["name"] for item in inserted] == [
+            f"U{idx} Shared",
+            f"U{idx} H0",
+            f"U{idx} H1",
+            f"U{idx} H2",
+            f"U{idx} H3",
+        ]
+        assert res["skip_reasons"] == [
+            {
+                "url": f"https://u{idx}-dead.example/rss.xml",
+                "reason": "Host could not be resolved",
+            }
+        ]
+
+    # Concurrent 1-target uploads also share the aggregate semaphore without creating new executors.
+    max_active = 0
+    single_upload_count = 10
+    single_barrier = threading.Barrier(single_upload_count, timeout=5.0)
+
+    def run_single_target_upload(idx: int) -> dict:
+        payload = (
+            f'<opml version="2.0"><body>'
+            f'<outline text="Single {idx}" xmlUrl="https://single-burst-{idx}.example/rss.xml" />'
+            f"</body></opml>"
+        ).encode("utf-8")
+        single_barrier.wait(timeout=5.0)
+        with profile_scope(profile_ids[idx % len(profile_ids)]):
+            return import_opml_sources(payload)
+
+    with RealThreadPoolExecutor(max_workers=single_upload_count) as caller_pool:
+        single_results = list(
+            caller_pool.map(run_single_target_upload, range(single_upload_count))
+        )
+
+    assert all(item["imported"] == 1 for item in single_results)
+    assert len(created_executors) == 1
+    assert 2 <= max_active <= 4
+
+    opml.shutdown_opml_resolver(wait=True)
+
+
+@respx.mock
+def test_opml_retains_fetch_time_address_validation_on_sync(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    mapping = {
+        "rebind-fetch.example": "93.184.216.34",
+        "openlibrary.org": "93.184.216.35",
+        "www.googleapis.com": "93.184.216.36",
+    }
+    rebind_resolutions = 0
+
+    def dynamic_dns(host: str, port: int, *args, **kwargs):
+        nonlocal rebind_resolutions
+        normalized = host.lower().rstrip(".")
+        if normalized == "rebind-fetch.example":
+            rebind_resolutions += 1
+        ip = mapping.get(normalized)
+        if not ip:
+            raise socket.gaierror("Name or service not known")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", dynamic_dns)
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        con.execute("DELETE FROM candidates")
+
+    respx.route(host="openlibrary.org").mock(
+        return_value=httpx.Response(200, json={"docs": [], "numFound": 0})
+    )
+    respx.route(host="www.googleapis.com").mock(
+        return_value=httpx.Response(200, json={"items": [], "totalItems": 0})
+    )
+    rebind_route = respx.route(host="93.184.216.34").mock(
+        return_value=httpx.Response(200, text="<rss version='2.0'><channel/></rss>")
+    )
+
+    opml_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Rebind Feed" xmlUrl="https://rebind-fetch.example/rss.xml" />
+  </body>
+</opml>
+"""
+    imported = import_opml_sources(opml_xml)
+    assert imported["imported"] == 1
+    assert rebind_resolutions == 1
+    source_id = imported["source_ids"][0]
+
+    # Flip DNS to loopback after OPML import; sync must re-resolve at fetch time and block outbound traffic.
+    mapping["rebind-fetch.example"] = "127.0.0.1"
+    sync_result = asyncio.run(handle_job("sync"))
+    assert rebind_resolutions == 2
+    assert rebind_route.call_count == 0
+    assert len(sync_result["errors"]) == 1
+    assert "Private, loopback, and link-local" in sync_result["errors"][0]["error"]
+    stored = row("SELECT last_status FROM sources WHERE id=?", (source_id,))
+    assert stored is not None
+    assert "Private, loopback, and link-local" in (stored["last_status"] or "")
 
 
 @pytest.mark.parametrize(

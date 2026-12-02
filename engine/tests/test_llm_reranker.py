@@ -632,10 +632,11 @@ def test_zero_delta_preserves_diversify_swaps_and_emits_zero_plus_zero_explanati
         assert "LLM delta" not in joined_reason
 
 
-def test_serving_releases_db_lock_before_network_io_and_caches_per_profile(
+def test_serving_provider_uses_no_db_connection_and_caches_per_profile(
     tmp_path: Path, monkeypatch
 ) -> None:
     import socket
+    from threading import get_ident
     from fastapi.testclient import TestClient
     from afterword_engine import profiles
     from afterword_engine.config import settings
@@ -715,13 +716,10 @@ def test_serving_releases_db_lock_before_network_io_and_caches_per_profile(
             url = request["url"]
             headers = request.get("headers") or {}
             payload = request["json"]
-            # Verify _LockedConnection and _ProfileDatabaseLock are NOT held during outbound HTTP!
-            active_db = profile_database_path()
-            lock = database_lock(active_db)
-            assert lock._connections == 0
-            # Verify an exclusive writer lock (like backup/restore) can acquire immediately without deadlock!
-            with lock:
-                pass
+            # The serving request can persist its run while the provider is in flight.
+            profile_id = alice["profile_id"] if headers.get("Authorization") == "Bearer sk-alice-key" else "legacy"
+            lock = database_lock(profile_database_path(profile_id))
+            assert lock._connections_by_thread.get(get_ident(), 0) == 0
 
             user_content = globals()["json"].loads(payload["messages"][1]["content"])
             cands = user_content["candidates"]
@@ -778,6 +776,16 @@ def test_serving_releases_db_lock_before_network_io_and_caches_per_profile(
     import afterword_engine.llm_reranker as reranker_module
 
     monkeypatch.setattr(reranker_module.httpx, "Client", LockCheckingSyncClient)
+    real_executor = reranker_module._BACKGROUND_RERANK_EXECUTOR
+    futures = []
+
+    class RecordingExecutor:
+        def submit(self, work):
+            future = real_executor.submit(work)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor())
 
     with TestClient(main_module.app) as client:
         for session_tok, key_val in ((owner_session, "sk-owner-key"), (alice_session, "sk-alice-key")):
@@ -794,14 +802,18 @@ def test_serving_releases_db_lock_before_network_io_and_caches_per_profile(
             )
             assert res.status_code == 200
 
-        # First /api/recommendations request for owner -> 1 outbound HTTP call, lock released before I/O
+        # A cold request serves the personalized base slate and queues the provider call.
         r1 = client.get("/api/recommendations?status=recommended", headers={"x-bookward-session": owner_session})
         assert r1.status_code == 200
+        assert r1.json()[0]["title"] == "Candidate 1"
+        assert len(futures) == 1
+        futures[0].result(timeout=3)
         assert len(http_calls) == 1
         assert http_calls[0]["timeout"] <= 25.0
         assert http_calls[0]["follow_redirects"] is False
-        # Candidate 2 (78.0 + 1.1 = 79.1) moved ahead of Candidate 1 (79.0 + 0.0 = 79.0)
-        r1_items = r1.json()
+        # The exact matching follow-up applies Candidate 2's cached +1.1 delta.
+        r1_cached = client.get("/api/recommendations?status=recommended", headers={"x-bookward-session": owner_session})
+        r1_items = r1_cached.json()
         assert r1_items[0]["title"] == "Candidate 2"
         assert any("LLM delta (+1.10)" in exp for exp in r1_items[0]["explanation"])
         assert all("+0.00" not in exp for item in r1_items for exp in item["explanation"])
@@ -817,6 +829,11 @@ def test_serving_releases_db_lock_before_network_io_and_caches_per_profile(
         # Alice's profile is strictly isolated -> issues her own HTTP call with her own history
         ra = client.get("/api/recommendations?status=recommended", headers={"x-bookward-session": alice_session})
         assert ra.status_code == 200
+        assert ra.json()[0]["title"] == "Candidate 1"
+        assert len(futures) == 2
+        futures[1].result(timeout=3)
+        ra_cached = client.get("/api/recommendations?status=recommended", headers={"x-bookward-session": alice_session})
+        assert ra_cached.json()[0]["title"] == "Candidate 2"
         assert len(http_calls) == 2
         assert http_calls[1]["liked"][0]["title"] == "Pride and Prejudice"
 
@@ -830,6 +847,10 @@ def test_serving_releases_db_lock_before_network_io_and_caches_per_profile(
         assert fb.status_code == 200
         r3 = client.get("/api/recommendations?status=recommended", headers={"x-bookward-session": owner_session})
         assert r3.status_code == 200
+        assert len(futures) == 3
+        futures[2].result(timeout=3)
+        r3_cached = client.get("/api/recommendations?status=recommended", headers={"x-bookward-session": owner_session})
+        assert r3_cached.status_code == 200
         assert len(http_calls) == 3
 
     # Verify bounded per-profile eviction does not evict another profile's cached entry
@@ -1473,6 +1494,74 @@ def test_cache_key_excludes_sensitive_api_key_material() -> None:
     )
 
 
+def test_background_refresh_is_nonblocking_singleflight_and_fenced(monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+
+    from afterword_engine import llm_reranker
+
+    llm_reranker.clear_llm_rerank_cache()
+    started = Event()
+    release = Event()
+    futures = []
+
+    def fetch(*args):
+        started.set()
+        assert release.wait(5)
+        return "adjustments", [{"id": 2, "delta": 1.1, "reason": "Grounded match"}]
+
+    reads = [{"title": "Dune", "author": "Frank Herbert", "rating": 5}]
+    candidates = [
+        {"id": 1, "title": "First", "author": "A", "score": 80.0},
+        {"id": 2, "title": "Second", "author": "B", "score": 79.0},
+    ]
+    options = {
+        "profile_id": "background-test",
+        "api_url": "https://api.openai.com",
+        "api_key": "test-key",
+        "model": "test-model",
+        "background_on_miss": True,
+    }
+    monkeypatch.setattr(llm_reranker, "_request_rerank_payload", fetch)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        def submit(work):
+            futures.append(executor.submit(work))
+
+        monkeypatch.setattr(
+            llm_reranker, "_BACKGROUND_RERANK_EXECUTOR", SimpleNamespace(submit=submit)
+        )
+        try:
+            cold, meta = rerank_with_llm_sync(reads, candidates, **options)
+            assert cold == candidates
+            assert meta["queued"]
+            assert started.wait(3)
+            repeated, meta = rerank_with_llm_sync(reads, candidates, **options)
+            assert repeated == candidates
+            assert not meta["queued"]
+            assert len(futures) == 1
+
+            llm_reranker.clear_llm_rerank_cache("background-test")
+            release.set()
+            futures[0].result(timeout=3)
+            _, meta = rerank_with_llm_sync(reads, candidates, **options)
+            assert meta["reason"] == "cache_miss"
+            assert meta["queued"]
+            futures[1].result(timeout=3)
+
+            warmed, meta = rerank_with_llm_sync(reads, candidates, **options)
+            assert meta["cached"]
+            assert warmed[0]["id"] == 2
+            changed = [{**candidates[0], "score": 81.0}, candidates[1]]
+            cold_again, meta = rerank_with_llm_sync(reads, changed, **options)
+            assert meta["reason"] == "cache_miss"
+            assert cold_again == changed
+            futures[2].result(timeout=3)
+        finally:
+            release.set()
+            llm_reranker.clear_llm_rerank_cache("background-test")
+
+
 def test_filtered_views_skip_llm_reranker(tmp_path: Path, monkeypatch) -> None:
     from fastapi.testclient import TestClient
     from afterword_engine import profiles
@@ -1698,7 +1787,21 @@ def test_serving_runs_llm_rerank_before_diversify_discovery_slate(
             return Resp()
 
     monkeypatch.setattr(reranker_module.httpx, "Client", BoostThirdRepeatClient)
+    real_executor = reranker_module._BACKGROUND_RERANK_EXECUTOR
+    futures = []
 
+    class RecordingExecutor:
+        def submit(self, work):
+            future = real_executor.submit(work)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor())
+
+    recs, run_id = main_module.tracked_recommendations(status="recommended")
+    assert {item["title"]: item["score"] for item in recs}["Prolific Book 3"] == 88.2
+    assert len(futures) == 1
+    futures[0].result(timeout=3)
     recs, run_id = main_module.tracked_recommendations(status="recommended")
     titles = [item["title"] for item in recs]
     # Across the 5-book slate (< DEFAULT_SLATE_SIZE=8), diversify_discovery_slate swaps both
