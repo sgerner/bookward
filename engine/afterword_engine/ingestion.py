@@ -1731,9 +1731,9 @@ def _storygraph_read_date(last_date_read, dates_read) -> str | None:
     return best_date
 
 
-def import_csv(
-    content: bytes, *, include_shelves: bool = False
-) -> dict[str, int | str | dict[str, int]]:
+def _import_csv(
+    content: bytes, _meta: dict[str, bool] | None = None
+) -> dict[str, int | str]:
     if len(content) > 10_000_000: raise ValueError("CSV is larger than 10 MB")
     try:
         text = content.decode("utf-8-sig", errors="strict")
@@ -1774,6 +1774,8 @@ def import_csv(
                 read_at = _read_date_value(source_row.get("Date Read"))
             if not title or not author: continue
             if shelf in {"to-read", "currently-reading"}:
+                if _meta is not None:
+                    _meta["has_shelf_rows"] = True
                 shelf_rows.append(
                     (
                         shelf,
@@ -1923,23 +1925,41 @@ def import_csv(
             )
         if previous_shelf_rows:
             purge_deleted_shelf_evidence(con, previous_shelf_rows)
-        synced_shelves = {"to-read": 0, "currently-reading": 0}
-        if include_shelves and has_shelf_rows:
-            for srow in con.execute(
-                "SELECT shelf, COUNT(*) AS total FROM goodreads_shelf_items "
-                "WHERE source='goodreads_csv' GROUP BY shelf"
-            ).fetchall():
-                shelf_name = str(srow["shelf"])
-                if shelf_name in synced_shelves:
-                    synced_shelves[shelf_name] = int(srow["total"])
         # Importing a history is also the point at which naturally supplied
         # ratings can become outcomes for recommendations shown earlier. Import
         # lazily to keep the ingestion module independent of the telemetry
         # module during application startup.
         attribute_read_outcomes(con)
-    if include_shelves:
-        return {"imported": count, "source": source, "shelves": synced_shelves}
     return {"imported": count, "source": source}
+
+
+def import_csv(
+    content: bytes, *, include_shelves: bool = False
+) -> dict[str, int | str | dict[str, int]]:
+    meta: dict[str, bool] | None = {} if include_shelves else None
+    result = _import_csv(content, meta)
+    if not include_shelves:
+        return result
+    synced_shelves = {"to-read": 0, "currently-reading": 0}
+    if meta and meta.get("has_shelf_rows"):
+        ddl_row = row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='goodreads_shelf_items'"
+        )
+        ddl_sql = str(ddl_row["sql"] or "") if ddl_row else ""
+        shelf_source = (
+            str(result["source"])
+            if f"'{result['source']}'" in ddl_sql
+            else "goodreads_csv"
+        )
+        for srow in rows(
+            "SELECT shelf, COUNT(*) AS total FROM goodreads_shelf_items "
+            "WHERE source=? GROUP BY shelf",
+            (shelf_source,),
+        ):
+            shelf_name = str(srow["shelf"])
+            if shelf_name in synced_shelves:
+                synced_shelves[shelf_name] = int(srow["total"])
+    return {**result, "shelves": synced_shelves}
 
 
 def import_goodreads_csv(content: bytes):

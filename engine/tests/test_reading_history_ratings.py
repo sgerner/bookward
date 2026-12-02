@@ -1155,10 +1155,15 @@ def test_zero_star_read_label_and_legacy_zero_rated_rows_attribute_as_completed_
     for unrated_input in (None, 0, 0.0, "0", "0.0", -1, -0.5, float("nan"), float("inf"), ""):
         assert _read_label({"rating": unrated_input}) == (0.75, "completed_unrated", 0.4)
 
+    assert _read_label({"rating": 0.25}) == (0.0, "rating_negative", 1.0)
     assert _read_label({"rating": 1}) == (0.0, "rating_negative", 1.0)
+    assert _read_label({"rating": 1.75}) == (0.0, "rating_negative", 1.0)
     assert _read_label({"rating": 2}) == (0.0, "rating_negative", 1.0)
+    assert _read_label({"rating": 2.5}) == (0.5, "rating_neutral", 0.25)
     assert _read_label({"rating": 3}) == (0.5, "rating_neutral", 0.25)
+    assert _read_label({"rating": 3.75}) == (0.5, "rating_neutral", 0.25)
     assert _read_label({"rating": 4}) == (1.0, "rating_positive", 1.0)
+    assert _read_label({"rating": 4.5}) == (1.0, "rating_positive", 1.0)
     assert _read_label({"rating": 5}) == (1.0, "rating_positive", 1.0)
 
     recs, run_id = tracked_recommendations(limit=5)
@@ -1187,3 +1192,402 @@ def test_zero_star_read_label_and_legacy_zero_rated_rows_attribute_as_completed_
         "SELECT COUNT(*) AS count FROM recommendation_outcomes WHERE label_kind='rating_negative'"
     )["count"]
     assert neg_count == 0
+
+
+def test_unrated_refreshes_preserve_existing_fractional_ratings_metadata_and_outcomes(
+    database, monkeypatch
+):
+    from afterword_engine import ingestion
+    from afterword_engine.ingestion import import_csv, import_goodreads_rss
+
+    headers = authenticated_headers()
+    recs, run_id = tracked_recommendations(limit=5)
+    assert len(recs) >= 3 and run_id
+    cand_pos, cand_neu, cand_neg = recs[0], recs[1], recs[2]
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2026-01-01T00:00:00+00:00'"
+        )
+
+    # Seed fractional ratings via StoryGraph CSV (4.75, 3.5, 0.25, plus intra-CSV reread with blank rating)
+    initial_sg_csv = (
+        "Title,Authors,Read Status,Star Rating,Last Date Read,ISBN/UID\n"
+        f'"{cand_pos["title"]}","{cand_pos["author"]}, Foreword Contributor",read,4.75,2026/02/01,9780446675505\n'
+        f'"{cand_neu["title"]}","{cand_neu["author"]}",read,3.5,2026/02/02,\n'
+        f'"{cand_neg["title"]}","{cand_neg["author"]}",read,0.25,2026/02/03,\n'
+        '"Reread Fractional Work","Fractional Author",read,4.25,2025/05/10,9780140449136\n'
+        '"Reread Fractional Work (Unabridged)","Fractional Author",read,,2026/02/04,\n'
+    ).encode("utf-8")
+    assert import_csv(initial_sg_csv) == {"imported": 4, "source": "storygraph_csv"}
+
+    pos_id = int(
+        row(
+            "SELECT id FROM reads WHERE title=? AND author=?",
+            (cand_pos["title"], cand_pos["author"]),
+        )["id"]
+    )
+    neu_id = int(
+        row(
+            "SELECT id FROM reads WHERE title=? AND author=?",
+            (cand_neu["title"], cand_neu["author"]),
+        )["id"]
+    )
+    neg_id = int(
+        row(
+            "SELECT id FROM reads WHERE title=? AND author=?",
+            (cand_neg["title"], cand_neg["author"]),
+        )["id"]
+    )
+    reread_row = row(
+        "SELECT id, rating, read_at, isbn FROM reads WHERE title='Reread Fractional Work'"
+    )
+    assert reread_row["rating"] == pytest.approx(4.25)
+    assert reread_row["read_at"] == "2026/02/04"
+    assert reread_row["isbn"] == "9780140449136"
+
+    # Attach verified Open Library metadata to cand_pos to ensure unchanged/missing ISBN refreshes keep it intact
+    checked_at = "2026-02-05T10:00:00+00:00"
+    with transaction() as con:
+        con.execute(
+            "UPDATE reads SET openlibrary_work_id='/works/OL59571W', "
+            "openlibrary_lookup_attempted_at=? WHERE id=?",
+            (checked_at, pos_id),
+        )
+        pos_record = dict(con.execute("SELECT * FROM reads WHERE id=?", (pos_id,)).fetchone())
+        pos_identity_hash = read_metadata_identity_hash(pos_record)
+        con.execute(
+            "INSERT INTO read_metadata("
+            "read_id, verified_work_id, identity_provider, identity_provider_id, "
+            "identity_hash, description, genres, metadata_checked_at"
+            ") VALUES(?, '/works/OL59571W', 'openlibrary', '/works/OL59571W', ?, "
+            "'Verified fractional read synopsis.', '[\"Sci-Fi\"]', ?)",
+            (pos_id, pos_identity_hash, checked_at),
+        )
+        con.execute(
+            "INSERT INTO metadata_field_provenance("
+            "entity_type, entity_id, field, provider, provider_id, confidence, source_payload, verified_at"
+            ") VALUES('read', ?, 'description', 'openlibrary', '/works/OL59571W', 0.95, '{}', ?)",
+            (pos_id, checked_at),
+        )
+
+    def assert_fractional_state_preserved() -> None:
+        pos_read = row("SELECT * FROM reads WHERE id=?", (pos_id,))
+        assert pos_read["rating"] == pytest.approx(4.75)
+        assert pos_read["additional_authors"] == "Foreword Contributor"
+        assert pos_read["isbn"] == "9780446675505"
+        assert pos_read["openlibrary_work_id"] == "/works/OL59571W"
+        assert row("SELECT description FROM read_metadata WHERE read_id=?", (pos_id,)) == {
+            "description": "Verified fractional read synopsis."
+        }
+        assert row("SELECT rating FROM reads WHERE id=?", (neu_id,))["rating"] == pytest.approx(3.5)
+        assert row("SELECT rating FROM reads WHERE id=?", (neg_id,))["rating"] == pytest.approx(0.25)
+        assert row(
+            "SELECT rating FROM reads WHERE id=?", (int(reread_row["id"]),)
+        )["rating"] == pytest.approx(4.25)
+
+        out_pos = row("SELECT * FROM recommendation_outcomes WHERE read_id=?", (pos_id,))
+        assert out_pos["label_kind"] == "rating_positive"
+        assert out_pos["label"] == pytest.approx(1.0)
+        assert out_pos["confidence"] == pytest.approx(1.0)
+        assert row(
+            "SELECT value FROM recommendation_events WHERE id=?", (out_pos["event_id"],)
+        )["value"] == pytest.approx(4.75)
+
+        out_neu = row("SELECT * FROM recommendation_outcomes WHERE read_id=?", (neu_id,))
+        assert out_neu["label_kind"] == "rating_neutral"
+        assert out_neu["label"] == pytest.approx(0.5)
+        assert out_neu["confidence"] == pytest.approx(0.25)
+        assert row(
+            "SELECT value FROM recommendation_events WHERE id=?", (out_neu["event_id"],)
+        )["value"] == pytest.approx(3.5)
+
+        out_neg = row("SELECT * FROM recommendation_outcomes WHERE read_id=?", (neg_id,))
+        assert out_neg["label_kind"] == "rating_negative"
+        assert out_neg["label"] == pytest.approx(0.0)
+        assert out_neg["confidence"] == pytest.approx(1.0)
+        assert row(
+            "SELECT value FROM recommendation_events WHERE id=?", (out_neg["event_id"],)
+        )["value"] == pytest.approx(0.25)
+
+    assert_fractional_state_preserved()
+
+    client = TestClient(app, headers=headers)
+    token = client.post("/api/settings/api-tokens", json={"name": "fractional-check"}).json()[
+        "token"
+    ]
+    v1_client = TestClient(app, headers={"Authorization": f"Bearer {token}"})
+
+    # 1. Unrated Goodreads CSV refreshes (0 and blank My Rating, unchanged/blank ISBN)
+    for gr_rating_cell, gr_isbn_cell in (("0", "9780446675505"), ("", "")):
+        gr_refresh = (
+            "Title,Author,Additional Authors,My Rating,Date Read,Exclusive Shelf,ISBN13\n"
+            f'"{cand_pos["title"]}","{cand_pos["author"]}","",{gr_rating_cell},2026/02/01,read,{gr_isbn_cell}\n'
+            f'"{cand_neu["title"]}","{cand_neu["author"]}","",{gr_rating_cell},2026/02/02,read,\n'
+            f'"{cand_neg["title"]}","{cand_neg["author"]}","",{gr_rating_cell},2026/02/03,read,\n'
+            f'"Reread Fractional Work","Fractional Author","",{gr_rating_cell},2026/02/04,read,\n'
+        ).encode("utf-8")
+        resp = client.post(
+            "/api/import/csv",
+            files={"file": ("goodreads_unrated.csv", gr_refresh, "text/csv")},
+        )
+        assert resp.status_code == 200
+        assert_fractional_state_preserved()
+
+    # 2. Unrated StoryGraph CSV refreshes (blank and 0.0 Star Rating, including edition suffix)
+    for sg_rating_cell in ("", "0.0"):
+        sg_refresh = (
+            "Title,Authors,Read Status,Star Rating,Last Date Read,ISBN/UID\n"
+            f'"{cand_pos["title"]} (Unabridged)","{cand_pos["author"]}",read,{sg_rating_cell},2026/02/01,\n'
+            f'"{cand_neu["title"]}","{cand_neu["author"]}",read,{sg_rating_cell},2026/02/02,\n'
+            f'"{cand_neg["title"]}","{cand_neg["author"]}",read,{sg_rating_cell},2026/02/03,\n'
+            f'"Reread Fractional Work","Fractional Author",read,{sg_rating_cell},2026/02/04,\n'
+        ).encode("utf-8")
+        assert import_csv(sg_refresh) == {"imported": 4, "source": "storygraph_csv"}
+        assert_fractional_state_preserved()
+
+    # 3. Unrated Goodreads RSS refresh (0, 0.0, blank, and omitted <user_rating>)
+    rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>{cand_pos["title"]}</title>
+        <author_name>{cand_pos["author"]}</author_name>
+        <user_rating>0</user_rating>
+        <user_read_at>2026/02/01</user_read_at>
+        <isbn13>9780446675505</isbn13>
+      </item>
+      <item>
+        <title>{cand_neu["title"]}</title>
+        <author_name>{cand_neu["author"]}</author_name>
+        <user_rating>0.0</user_rating>
+        <user_read_at>2026/02/02</user_read_at>
+      </item>
+      <item>
+        <title>{cand_neg["title"]}</title>
+        <author_name>{cand_neg["author"]}</author_name>
+        <user_rating></user_rating>
+        <user_read_at>2026/02/03</user_read_at>
+      </item>
+      <item>
+        <title>Reread Fractional Work</title>
+        <author_name>Fractional Author</author_name>
+        <user_read_at>2026/02/04</user_read_at>
+      </item>
+    </channel></rss>""".encode("utf-8")
+
+    async def fake_rss_fetch(url: str, **kwargs):
+        return rss_xml, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_rss_fetch)
+    rss_url = "https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read"
+    assert asyncio.run(import_goodreads_rss(rss_url)) == 4
+    assert_fractional_state_preserved()
+
+    # 4. Date-only PUT /api/reading-history/{id} and unrated POST /api/recommendations/{id}/read preserve fractional ratings
+    date_edit = client.put(
+        f"/api/reading-history/{pos_id}", json={"read_at": "2026-02-10"}
+    )
+    assert date_edit.status_code == 200
+    assert date_edit.json()["rating"] == pytest.approx(4.75)
+
+    mark_unrated = client.post(
+        f"/api/recommendations/{int(cand_pos['id'])}/read", json={}
+    )
+    assert mark_unrated.status_code == 200
+    assert_fractional_state_preserved()
+
+    for api_client, path in ((client, "/api/reading-history"), (v1_client, "/api/v1/reading-history")):
+        by_id = {item["id"]: item["rating"] for item in api_client.get(path).json()}
+        assert by_id[pos_id] == pytest.approx(4.75)
+        assert by_id[neu_id] == pytest.approx(3.5)
+        assert by_id[neg_id] == pytest.approx(0.25)
+
+
+def test_unrated_refreshes_preserve_cleared_ratings_and_completed_unrated_outcomes(
+    database, monkeypatch
+):
+    from afterword_engine import ingestion
+    from afterword_engine.ingestion import import_csv, import_goodreads_rss
+
+    headers = authenticated_headers()
+    recs, run_id = tracked_recommendations(limit=5)
+    assert len(recs) >= 3 and run_id
+    cand_whole, cand_fractional, cand_mark_clear = recs[0], recs[1], recs[2]
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2026-01-01T00:00:00+00:00'"
+        )
+
+    client = TestClient(app, headers=headers)
+    token = client.post("/api/settings/api-tokens", json={"name": "clear-check"}).json()[
+        "token"
+    ]
+    v1_client = TestClient(app, headers={"Authorization": f"Bearer {token}"})
+
+    # Seed 1: whole-star Bookward rating (5) -> cleared via PUT /api/reading-history/{id} {"rating": None}
+    mark_whole = client.post(
+        f"/api/recommendations/{int(cand_whole['id'])}/read", json={"rating": 5}
+    )
+    assert mark_whole.status_code == 200
+    whole_read_id = int(mark_whole.json()["read_id"])
+    assert (
+        client.put(f"/api/reading-history/{whole_read_id}", json={"rating": None}).status_code
+        == 200
+    )
+
+    # Seed 2: imported StoryGraph fractional rating (4.5) -> cleared via PUT /api/v1/reading-history/{id} {"rating": None}
+    seed_sg = (
+        "Title,Authors,Read Status,Star Rating,Last Date Read\n"
+        f'"{cand_fractional["title"]}","{cand_fractional["author"]}",read,4.5,2026/02/05\n'
+    ).encode("utf-8")
+    assert import_csv(seed_sg) == {"imported": 1, "source": "storygraph_csv"}
+    frac_read_id = int(
+        row(
+            "SELECT id FROM reads WHERE title=? AND author=?",
+            (cand_fractional["title"], cand_fractional["author"]),
+        )["id"]
+    )
+    assert (
+        row("SELECT label_kind FROM recommendation_outcomes WHERE read_id=?", (frac_read_id,))[
+            "label_kind"
+        ]
+        == "rating_positive"
+    )
+    assert (
+        v1_client.put(
+            f"/api/v1/reading-history/{frac_read_id}", json={"rating": None}
+        ).status_code
+        == 200
+    )
+
+    # Seed 3: negative 2-star read -> cleared via POST /api/recommendations/{id}/read {"rating": None}
+    mark_neg = client.post(
+        f"/api/recommendations/{int(cand_mark_clear['id'])}/read", json={"rating": 2}
+    )
+    assert mark_neg.status_code == 200
+    mark_clear_read_id = int(mark_neg.json()["read_id"])
+    clear_via_mark = client.post(
+        f"/api/recommendations/{int(cand_mark_clear['id'])}/read", json={"rating": None}
+    )
+    assert clear_via_mark.status_code == 200
+
+    cleared_ids = (whole_read_id, frac_read_id, mark_clear_read_id)
+    cleared_cids = (
+        int(cand_whole["id"]),
+        int(cand_fractional["id"]),
+        int(cand_mark_clear["id"]),
+    )
+
+    def evidence_counts() -> dict[int, int]:
+        return {
+            cid: row(
+                "SELECT COUNT(*) AS count FROM recommendation_evidence_outcomes WHERE candidate_id=?",
+                (cid,),
+            )["count"]
+            for cid in cleared_cids
+        }
+
+    def assert_cleared_state_preserved() -> None:
+        for rid in cleared_ids:
+            assert row("SELECT rating FROM reads WHERE id=?", (rid,))["rating"] is None
+            outcome = row("SELECT * FROM recommendation_outcomes WHERE read_id=?", (rid,))
+            assert outcome["label_kind"] == "completed_unrated"
+            assert outcome["label"] == pytest.approx(0.75)
+            assert outcome["confidence"] == pytest.approx(0.4)
+            ev = row("SELECT value FROM recommendation_events WHERE id=?", (outcome["event_id"],))
+            assert ev["value"] is None
+        assert (
+            row(
+                "SELECT COUNT(*) AS count FROM recommendation_outcomes "
+                "WHERE label_kind IN ('rating_positive', 'rating_negative', 'rating_neutral')"
+            )["count"]
+            == 0
+        )
+        for cid in cleared_cids:
+            latest_ev = row(
+                "SELECT event_key, revision, value FROM recommendation_evidence_events "
+                "WHERE candidate_id=? ORDER BY revision DESC LIMIT 1",
+                (cid,),
+            )
+            assert latest_ev["value"] is None
+            latest_out = row(
+                "SELECT label_kind, label, confidence FROM recommendation_evidence_outcomes "
+                "WHERE candidate_id=? ORDER BY event_revision DESC LIMIT 1",
+                (cid,),
+            )
+            assert latest_out["label_kind"] == "completed_unrated"
+            assert latest_out["label"] == pytest.approx(0.75)
+            assert latest_out["confidence"] == pytest.approx(0.4)
+
+    assert_cleared_state_preserved()
+
+    # 1. Unrated Goodreads CSV refreshes (0 and blank) keep cleared ratings NULL and repeat idempotently
+    for idx, gr_rating_cell in enumerate(("0", "")):
+        gr_csv = (
+            "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+            f'"{cand_whole["title"]}","{cand_whole["author"]}",{gr_rating_cell},2026/02/06,read\n'
+            f'"{cand_fractional["title"]}","{cand_fractional["author"]}",{gr_rating_cell},2026/02/06,read\n'
+            f'"{cand_mark_clear["title"]}","{cand_mark_clear["author"]}",{gr_rating_cell},2026/02/06,read\n'
+        ).encode("utf-8")
+        before = evidence_counts() if idx > 0 else None
+        assert import_csv(gr_csv) == {"imported": 3, "source": "goodreads_csv"}
+        assert_cleared_state_preserved()
+        if before is not None:
+            assert evidence_counts() == before
+
+    # 2. Unrated StoryGraph CSV refreshes (blank and 0.0, including edition suffix) keep cleared ratings NULL
+    for idx, sg_rating_cell in enumerate(("", "0.0")):
+        sg_csv = (
+            "Title,Authors,Read Status,Star Rating,Last Date Read\n"
+            f'"{cand_whole["title"]} (Unabridged)","{cand_whole["author"]}",read,{sg_rating_cell},2026/02/06\n'
+            f'"{cand_fractional["title"]}","{cand_fractional["author"]}",read,{sg_rating_cell},2026/02/06\n'
+            f'"{cand_mark_clear["title"]}","{cand_mark_clear["author"]}",read,{sg_rating_cell},2026/02/06\n'
+        ).encode("utf-8")
+        before = evidence_counts() if idx > 0 else None
+        assert import_csv(sg_csv) == {"imported": 3, "source": "storygraph_csv"}
+        assert_cleared_state_preserved()
+        if before is not None:
+            assert evidence_counts() == before
+
+    # 3. Unrated Goodreads RSS refresh (0, 0.0, blank, omitted) keeps cleared ratings NULL
+    rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>{cand_whole["title"]}</title>
+        <author_name>{cand_whole["author"]}</author_name>
+        <user_rating>0</user_rating>
+        <user_read_at>2026/02/06</user_read_at>
+      </item>
+      <item>
+        <title>{cand_fractional["title"]}</title>
+        <author_name>{cand_fractional["author"]}</author_name>
+        <user_rating>0.0</user_rating>
+        <user_read_at>2026/02/06</user_read_at>
+      </item>
+      <item>
+        <title>{cand_mark_clear["title"]}</title>
+        <author_name>{cand_mark_clear["author"]}</author_name>
+        <user_read_at>2026/02/06</user_read_at>
+      </item>
+    </channel></rss>""".encode("utf-8")
+
+    async def fake_rss_fetch(url: str, **kwargs):
+        return rss_xml, "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_rss_fetch)
+    rss_url = "https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read"
+    assert asyncio.run(import_goodreads_rss(rss_url)) == 3
+    assert_cleared_state_preserved()
+
+    # 4. Unrated POST /api/recommendations/{id}/read ({}) also keeps cleared rating NULL
+    re_mark = client.post(
+        f"/api/recommendations/{int(cand_whole['id'])}/read", json={}
+    )
+    assert re_mark.status_code == 200
+    assert_cleared_state_preserved()
+
+    history_by_id = {item["id"]: item["rating"] for item in client.get("/api/reading-history").json()}
+    for rid in cleared_ids:
+        assert history_by_id[rid] is None
+

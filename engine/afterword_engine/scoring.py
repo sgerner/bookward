@@ -199,64 +199,10 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         resolve_eligible_candidate_sources,
     )
 
-    from .identity import AsymmetricIdentityLookup
-    from .learning import _candidate_quality_attribution_projection
-
     read_identity_history = read_identity_rows_with_current_verified_work_ids(
         read_history, read_metadata_rows
     )
     read_identity_index = ReadIdentityIndex.from_reads(read_identity_history)
-    with transaction() as con:
-        currently_reading_rows = con.execute(
-            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id "
-            "FROM goodreads_shelf_items WHERE shelf='currently-reading'"
-        ).fetchall()
-        initial_currently_reading_lookup = AsymmetricIdentityLookup.from_rows(
-            dict(srow) for srow in currently_reading_rows
-        )
-        quality_projection = _candidate_quality_attribution_projection(con)
-        recoverable_hidden = con.execute(
-            f"""SELECT c.id, c.title, c.author, c.source_url, c.isbn13, c.isbn10,
-                       {quality_projection}
-               FROM candidates c
-               LEFT JOIN candidate_quality q ON q.candidate_id=c.id
-               WHERE c.status='hidden'
-                 AND NOT EXISTS (
-                     SELECT 1 FROM feedback f
-                     WHERE f.candidate_id=c.id
-                       AND f.undone_at IS NULL
-                       AND f.action IN ('reject','maybe_later')
-                       AND f.id=(
-                           SELECT MAX(f2.id) FROM feedback f2
-                           WHERE f2.candidate_id=c.id
-                             AND f2.undone_at IS NULL
-                       )
-                 )
-                 AND NOT EXISTS (
-                     SELECT 1 FROM recommendation_events e
-                     WHERE e.candidate_id=c.id
-                       AND e.event_type IN ('reject','maybe_later')
-                       AND e.id=(
-                           SELECT MAX(e2.id) FROM recommendation_events e2
-                           WHERE e2.candidate_id=c.id
-                             AND e2.event_type IN ('save','reject','maybe_later','restore','read','librarr_import')
-                       )
-                 )"""
-        ).fetchall()
-        recover_ids = [
-            int(row["id"])
-            for row in recoverable_hidden
-            if not initial_currently_reading_lookup.matches(dict(row))
-        ]
-        for start in range(0, len(recover_ids), 500):
-            chunk = recover_ids[start : start + 500]
-            marks = ",".join("?" for _ in chunk)
-            con.execute(
-                f"UPDATE candidates SET status='new', score=0, explanation='[]', "
-                f"score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP "
-                f"WHERE status='hidden' AND id IN ({marks})",
-                chunk,
-            )
     cs_enabled_clause = (
         "    OR EXISTS ("
         "        SELECT 1 FROM candidate_sources cs "
@@ -347,27 +293,24 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         for item, vector in zip(candidate_items, all_candidate_vectors)
     }
     candidate_vectors = [vectors_by_id[int(item["id"])] for item in candidates]
+    from .identity import AsymmetricIdentityLookup
+    with connect() as con:
+        shelf_rows = con.execute(
+            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id FROM goodreads_shelf_items"
+        ).fetchall()
+    currently_reading_rows: list[dict] = []
+    to_read_rows: list[dict] = []
+    for srow in shelf_rows:
+        target = currently_reading_rows if srow["shelf"] == "currently-reading" else to_read_rows
+        target.append(dict(srow))
+    currently_reading_lookup = AsymmetricIdentityLookup.from_rows(currently_reading_rows)
+    to_read_lookup = AsymmetricIdentityLookup.from_rows(to_read_rows)
+
     ranked = rank_candidates(reads, read_vectors, candidates, candidate_vectors)
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
     batch_id = uuid.uuid4().hex
     captured_at = datetime.now(UTC).isoformat()
     with transaction() as con:
-        shelf_rows = con.execute(
-            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id FROM goodreads_shelf_items"
-        ).fetchall()
-        currently_reading_rows_tx: list[dict] = []
-        to_read_rows_tx: list[dict] = []
-        for srow in shelf_rows:
-            target = (
-                currently_reading_rows_tx
-                if srow["shelf"] == "currently-reading"
-                else to_read_rows_tx
-            )
-            target.append(dict(srow))
-        currently_reading_lookup = AsymmetricIdentityLookup.from_rows(
-            currently_reading_rows_tx
-        )
-        to_read_lookup = AsymmetricIdentityLookup.from_rows(to_read_rows_tx)
         written = []
         to_read_written_ids: list[int] = []
         for candidate in ranked:
