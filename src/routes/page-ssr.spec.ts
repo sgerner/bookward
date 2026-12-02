@@ -26,6 +26,7 @@ vi.mock("$app/forms", () => ({
 }));
 
 import Page from "./+page.svelte";
+import { load } from "./+page.js";
 
 const createPageData = () => ({
   user: {
@@ -117,13 +118,17 @@ const createPageData = () => ({
 });
 
 describe("+page.svelte URL state & Read history initial render", () => {
-  it("restores ?view=decisions&filter=read with a loading state instead of a false empty state", () => {
+  it("restores ?view=decisions&filter=read with a loading state instead of a false empty state", async () => {
     mockPage.url = new URL("http://bookward.test/?view=decisions&filter=read");
     mockPage.shallow = null;
+    const data = await load({
+      url: mockPage.url,
+      data: createPageData() as never,
+    } as never);
 
     const { body } = render(Page, {
       props: {
-        data: createPageData() as never,
+        data: data as never,
         form: null,
       },
     });
@@ -133,13 +138,17 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).not.toContain("No read books yet");
   });
 
-  it("restores ?view=saved directly into the Shortlist view", () => {
+  it("restores ?view=saved directly into the Shortlist view", async () => {
     mockPage.url = new URL("http://bookward.test/?view=saved");
     mockPage.shallow = null;
+    const data = await load({
+      url: mockPage.url,
+      data: createPageData() as never,
+    } as never);
 
     const { body } = render(Page, {
       props: {
-        data: createPageData() as never,
+        data: data as never,
         form: null,
       },
     });
@@ -148,13 +157,13 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain('aria-label="Search shortlist"');
   });
 
-  it("renders personalized Digest Review picks beyond Discover's first page on ?view=discover&digest=1&digest_period=...", () => {
+  it("renders personalized Digest Review picks beyond Discover's first page on ?view=discover&digest=1&digest_period=...", async () => {
     mockPage.url = new URL(
       "http://bookward.test/?view=discover&digest=1&digest_period=2026-W39",
     );
     mockPage.shallow = null;
-    const data = createPageData();
-    data.digestReview = {
+    const rawData = createPageData();
+    rawData.digestReview = {
       requested: true,
       ids: [1, 30],
       books: [
@@ -202,6 +211,10 @@ describe("+page.svelte URL state & Read history initial render", () => {
         },
       ] as never,
     };
+    const data = await load({
+      url: mockPage.url,
+      data: rawData as never,
+    } as never);
 
     const { body } = render(Page, {
       props: {
@@ -437,11 +450,14 @@ describe("+page.svelte URL state & Read history initial render", () => {
             );
             if (!digestSearchTrigger) throw new Error('Digest Librarr search trigger not found');
             digestSearchTrigger.click();
-            await new Promise((r) => setTimeout(r, 150));
-
-            const digestAddBtn = document.querySelector(
-              'button[aria-label="Add Digest Pick Alpha to Librarr"]',
-            );
+            let digestAddBtn = null;
+            for (let i = 0; i < 40; i++) {
+              digestAddBtn = document.querySelector(
+                'button[aria-label="Add Digest Pick Alpha to Librarr"]',
+              );
+              if (digestAddBtn) break;
+              await new Promise((r) => setTimeout(r, 20));
+            }
             if (!digestAddBtn) throw new Error('Digest Librarr Add button not found');
             digestAddBtn.click();
             await new Promise((r) => setTimeout(r, 120));
@@ -458,11 +474,14 @@ describe("+page.svelte URL state & Read history initial render", () => {
             );
             if (!searchTrigger) throw new Error('Shortlist Librarr search trigger not found');
             searchTrigger.click();
-            await new Promise((r) => setTimeout(r, 150));
-
-            const addBtn = document.querySelector(
-              'button[aria-label="Add Shortlisted Acquisition Pick to Librarr"]',
-            );
+            let addBtn = null;
+            for (let i = 0; i < 40; i++) {
+              addBtn = document.querySelector(
+                'button[aria-label="Add Shortlisted Acquisition Pick to Librarr"]',
+              );
+              if (addBtn) break;
+              await new Promise((r) => setTimeout(r, 20));
+            }
             if (!addBtn) throw new Error('Librarr Add button not found');
             addBtn.click();
             await new Promise((r) => setTimeout(r, 100));
@@ -506,25 +525,33 @@ describe("+page.svelte URL state & Read history initial render", () => {
     30_000,
   );
 
-  it("renders Librarr disconnect and embedding key clear controls only when configured and restores Set up Librarr when disconnected", () => {
+  it("renders Librarr disconnect and embedding key clear controls only when configured and restores Set up Librarr when disconnected", async () => {
     mockPage.url = new URL("http://bookward.test/?view=settings");
     mockPage.shallow = null;
+    const disconnectedData = await load({
+      url: mockPage.url,
+      data: createPageData() as never,
+    } as never);
 
     const disconnectedSettings = render(Page, {
       props: {
-        data: createPageData() as never,
+        data: disconnectedData as never,
         form: null,
       },
     }).body;
     expect(disconnectedSettings).not.toContain("Disconnect Librarr");
     expect(disconnectedSettings).not.toContain("Clear saved embedding API key");
 
-    const configuredData = createPageData();
-    configuredData.profile.librar_url = "http://librarr:5050";
-    configuredData.profile.librar_connected = 1;
-    configuredData.profile.librarr_url = "http://librarr:5050";
-    configuredData.profile.librarr_api_key_set = true;
-    configuredData.profile.embedding_api_key_set = true;
+    const configuredRaw = createPageData();
+    configuredRaw.profile.librar_url = "http://librarr:5050";
+    configuredRaw.profile.librar_connected = 1;
+    configuredRaw.profile.librarr_url = "http://librarr:5050";
+    configuredRaw.profile.librarr_api_key_set = true;
+    configuredRaw.profile.embedding_api_key_set = true;
+    const configuredData = await load({
+      url: mockPage.url,
+      data: configuredRaw as never,
+    } as never);
 
     const connectedSettings = render(Page, {
       props: {
@@ -537,8 +564,8 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(connectedSettings).toContain("Clear saved embedding API key");
 
     mockPage.url = new URL("http://bookward.test/?view=saved");
-    const disconnectedShortlistData = createPageData();
-    disconnectedShortlistData.books = [
+    const disconnectedShortlistRaw = createPageData();
+    disconnectedShortlistRaw.books = [
       {
         id: 11,
         title: "Saved Book",
@@ -574,6 +601,10 @@ describe("+page.svelte URL state & Read history initial render", () => {
         recommendation_run_id: "run-1",
       },
     ] as never;
+    const disconnectedShortlistData = await load({
+      url: mockPage.url,
+      data: disconnectedShortlistRaw as never,
+    } as never);
 
     const disconnectedShortlist = render(Page, {
       props: {
@@ -586,13 +617,13 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(disconnectedShortlist).toContain("Imported Book");
   });
 
-  it("forces Settings recovery mode on /, disables library views and non-recovery actions, and renders available snapshots", () => {
+  it("forces Settings recovery mode on /, disables library views and non-recovery actions, and renders available snapshots", async () => {
     const fenceDetail =
       "Profile database is unavailable because an interrupted restore has not been recovered. Restore a valid backup or ask an administrator to clear the restore journal.";
     mockPage.url = new URL("http://bookward.test/");
     mockPage.shallow = null;
 
-    const fencedData = {
+    const fencedRaw = {
       ...createPageData(),
       restoreFenced: true,
       restoreFenceDetail: fenceDetail,
@@ -608,6 +639,10 @@ describe("+page.svelte URL state & Read history initial render", () => {
         ],
       },
     };
+    const fencedData = await load({
+      url: mockPage.url,
+      data: fencedRaw as never,
+    } as never);
 
     const { body } = render(Page, {
       props: {
@@ -641,13 +676,13 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(settingsBtn).not.toContain('disabled=""');
   });
 
-  it("explains the interrupted restore and directs readers to an administrator when zero valid snapshots exist", () => {
+  it("explains the interrupted restore and directs readers to an administrator when zero valid snapshots exist", async () => {
     const fenceDetail =
       "Profile database is unavailable because an interrupted restore has not been recovered. Restore a valid backup or ask an administrator to clear the restore journal.";
     mockPage.url = new URL("http://bookward.test/?view=settings");
     mockPage.shallow = null;
 
-    const fencedEmptyData = {
+    const fencedEmptyRaw = {
       ...createPageData(),
       restoreFenced: true,
       restoreFenceDetail: fenceDetail,
@@ -657,6 +692,10 @@ describe("+page.svelte URL state & Read history initial render", () => {
         backups: [],
       },
     };
+    const fencedEmptyData = await load({
+      url: mockPage.url,
+      data: fencedEmptyRaw as never,
+    } as never);
 
     const { body } = render(Page, {
       props: {
@@ -672,13 +711,17 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).not.toContain("Create a backup before using restore.");
   });
 
-  it("renders OPML import, export, profile guard, and skip reasons in ?view=sources", () => {
+  it("renders OPML import, export, profile guard, and skip reasons in ?view=sources", async () => {
     mockPage.url = new URL("http://bookward.test/?view=sources");
     mockPage.shallow = null;
+    const data = await load({
+      url: mockPage.url,
+      data: createPageData() as never,
+    } as never);
 
     const { body } = render(Page, {
       props: {
-        data: createPageData() as never,
+        data: data as never,
         form: {
           message:
             "Added 2 permanent sources (1 duplicate, 1 skipped); background scan queued.",
@@ -797,17 +840,21 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(withPriorDecisionsOnly.body).toContain("Refresh recommendations");
   });
 
-  it("renders #csv-import-settings in Settings without duplicating CSV or RSS import forms on Discover", () => {
+  it("renders #csv-import-settings in Settings without duplicating CSV or RSS import forms on Discover", async () => {
     mockPage.url = new URL("http://bookward.test/");
     mockPage.shallow = null;
+    const discoverData = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        readCount: 0,
+        priorDecisionCount: 0,
+        preparation: { active: false, scanning: false, scoring: false },
+      } as never,
+    } as never);
     const discoverRender = render(Page, {
       props: {
-        data: {
-          ...createPageData(),
-          readCount: 0,
-          priorDecisionCount: 0,
-          preparation: { active: false, scanning: false, scoring: false },
-        } as never,
+        data: discoverData as never,
         form: null,
       },
     });
@@ -816,9 +863,13 @@ describe("+page.svelte URL state & Read history initial render", () => {
 
     mockPage.url = new URL("http://bookward.test/?view=settings");
     mockPage.shallow = null;
+    const settingsData = await load({
+      url: mockPage.url,
+      data: createPageData() as never,
+    } as never);
     const settingsRender = render(Page, {
       props: {
-        data: createPageData() as never,
+        data: settingsData as never,
         form: null,
       },
     });

@@ -2568,13 +2568,30 @@ def test_api_v1_feedback_and_undo_record_api_v1_provenance(database):
         assert bulk.status_code == 200
         bulk_decisions = bulk.json()["decisions"]
 
+        second_restore = client.post(
+            f"/api/v1/recommendations/{second_id}/feedback",
+            headers=v1_headers,
+            json={"action": "restore"},
+        )
+        assert second_restore.status_code == 200
+        second_restore_decision = {
+            "id": second_id,
+            "decision_id": second_restore.json()["decision_id"],
+        }
+
+        # Submit older save decision before newer restore decision on second_id
+        # to verify per-candidate LIFO ordering in bulk-undo (#400 coordination).
+        all_bulk_decisions = [*bulk_decisions, second_restore_decision]
         bulk_undo = client.post(
             "/api/v1/recommendations/bulk-undo",
             headers=v1_headers,
-            json={"decisions": bulk_decisions},
+            json={"decisions": all_bulk_decisions},
         )
         assert bulk_undo.status_code == 200
+        assert bulk_undo.json()["undone"] == 3
 
+    assert row("SELECT status FROM candidates WHERE id=?", (second_id,))["status"] == "recommended"
+    assert row("SELECT status FROM candidates WHERE id=?", (third_id,))["status"] == "recommended"
     assert row(
         "SELECT source FROM recommendation_events WHERE event_key=?",
         (f"feedback:{single_decision_id}",),
@@ -2592,7 +2609,7 @@ def test_api_v1_feedback_and_undo_record_api_v1_provenance(database):
         (f"feedback:{single_decision_id}",),
     )["source"] == "api_v1_undo"
 
-    for item in bulk_decisions:
+    for item in all_bulk_decisions:
         dec_id = item["decision_id"]
         assert row(
             "SELECT source FROM recommendation_events WHERE event_key=?",

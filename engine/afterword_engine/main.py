@@ -103,6 +103,7 @@ from .opml import (
     OPMLTooLargeError,
     export_sources_opml,
     import_opml_sources,
+    shutdown_opml_resolver,
 )
 from .jobs import enqueue_job, worker_loop
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, _vector_dimensions
@@ -1496,7 +1497,10 @@ async def lifespan(app):
                 # from serving. Its worker retries initialization with backoff.
                 LOGGER.exception("Could not initialize profile %s during startup", profile_id)
     if not settings.enable_background_loops:
-        yield
+        try:
+            yield
+        finally:
+            shutdown_opml_resolver()
         return
     stop = asyncio.Event()
     worker = asyncio.create_task(worker_loop(handle_job, stop))
@@ -1532,6 +1536,7 @@ async def lifespan(app):
     try:
         yield
     finally:
+        shutdown_opml_resolver()
         stop.set()
         try:
             done, pending = await asyncio.wait(
@@ -3261,6 +3266,7 @@ def _complete_tracked_recommendations(
                             api_url=llm_cfg["api_url"],
                             api_key=llm_cfg["api_key"],
                             model=llm_cfg["model"],
+                            background_on_miss=True,
                         )
                     except Exception as exc:
                         LOGGER.warning(
@@ -4988,12 +4994,13 @@ def _undo_feedback_in_connection(
         or decision["previous_status"] == "read"
     ):
         raise HTTPException(404, "Undo is no longer available")
-    if decision["undone_at"]:
+    if str(decision["undone_at"] or "").strip():
         raise HTTPException(409, "This decision has already been undone")
     if decision["action"] not in {"save", "reject", "maybe_later", "restore"}:
         raise HTTPException(404, "Undo is no longer available")
     latest = con.execute(
         "SELECT id FROM feedback WHERE candidate_id=? "
+        "AND NULLIF(undone_at, '') IS NULL "
         "ORDER BY id DESC LIMIT 1",
         (candidate_id,),
     ).fetchone()
@@ -5066,21 +5073,33 @@ def _undo_feedback_in_connection(
             (target_label_kind, candidate_id, candidate_id),
         ).fetchone()
         if existing_live_outcome is None:
-            prior_event = con.execute(
-                "SELECT e.event_key, e.run_id, e.occurred_at "
+            lifecycle_types = (
+                "('save','reject','maybe_later','restore','librarr_import')"
+                if compensation == "librarr_import"
+                else "('save','reject','maybe_later','restore')"
+            )
+            latest_prior = con.execute(
+                "SELECT e.event_key, e.run_id, e.occurred_at, e.event_type "
                 "FROM recommendation_events e "
                 "LEFT JOIN feedback f "
-                "  ON e.event_key LIKE 'feedback:%' "
+                "  ON e.event_key GLOB 'feedback:[0-9]*' "
                 " AND CAST(SUBSTR(e.event_key, 10) AS INTEGER) = f.id "
+                " AND f.candidate_id = e.candidate_id "
                 "WHERE e.candidate_id=? "
-                "  AND e.event_type=? "
+                f"  AND e.event_type IN {lifecycle_types} "
                 "  AND e.event_key!=? "
-                "  AND e.event_key NOT LIKE 'undo-feedback:%' "
-                "  AND (f.id IS NULL OR f.undone_at IS NULL) "
+                "  AND NOT (e.event_key GLOB 'undo-feedback:*') "
+                "  AND NOT (f.id IS NOT NULL AND NULLIF(f.undone_at, '') IS NOT NULL) "
                 "ORDER BY datetime(e.occurred_at) DESC, e.id DESC "
                 "LIMIT 1",
-                (candidate_id, compensation, f"feedback:{decision_id}"),
+                (candidate_id, f"feedback:{decision_id}"),
             ).fetchone()
+            prior_event = (
+                latest_prior
+                if latest_prior is not None
+                and str(latest_prior["event_type"]) == compensation
+                else None
+            )
             resolved_run_id: str | None = None
             if prior_event is not None:
                 explicit_prior_run = str(prior_event["run_id"] or "").strip()
@@ -5350,10 +5369,23 @@ def _apply_bulk_undo_feedback(
     *,
     source: str = "ui_undo",
 ) -> dict[str, Any]:
-    items = list(dict.fromkeys((item.id, item.decision_id) for item in payload.decisions))
+    deduped = list(dict.fromkeys((item.id, item.decision_id) for item in payload.decisions))
+    by_candidate: dict[int, list[int]] = {}
+    for candidate_id, decision_id in deduped:
+        by_candidate.setdefault(candidate_id, []).append(decision_id)
+    for candidate_decisions in by_candidate.values():
+        candidate_decisions.sort(reverse=True)
+    ordered_items: list[tuple[int, int]] = []
+    seen_candidates: set[int] = set()
+    for candidate_id, _decision_id in deduped:
+        if candidate_id in seen_candidates:
+            continue
+        seen_candidates.add(candidate_id)
+        for sorted_decision_id in by_candidate[candidate_id]:
+            ordered_items.append((candidate_id, sorted_decision_id))
     restored = []
     with transaction() as con:
-        for candidate_id, decision_id in items:
+        for candidate_id, decision_id in ordered_items:
             restored.append(
                 _undo_feedback_in_connection(
                     con, candidate_id, decision_id, source=source
