@@ -7253,10 +7253,7 @@ def test_jsonld_entity_genres_deduplicate_with_catalog_and_suffixed_audiobooks_s
 
 
 def test_lossless_arbitrary_imported_fractional_ratings_and_zero_conflict_preservation(database):
-    from fastapi.testclient import TestClient
-    from afterword_engine.main import app, reading_history_scores
-    from afterword_engine.scoring import score_all
-    from tests.auth_helpers import authenticated_headers
+    from afterword_engine.main import reading_history_scores
 
     client = TestClient(app, headers=authenticated_headers())
 

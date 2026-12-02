@@ -158,6 +158,7 @@
 		labelledBy={resolvedLabelledBy}
 		describedBy={isFractional ? fractionalDescriptionId : undefined}
 		{busy}
+		{disabled}
 		columns={1}
 		selectOnMove={resolvedSelectOnMove}
 		clearable

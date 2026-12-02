@@ -204,6 +204,12 @@ describe('shared StarRating component', () => {
 		expect(md).toContain('size-11');
 		expect(md).toContain('min-h-11');
 
+		const disabledStars = render(StarRating, {
+			props: { value: 4.25, disabled: true, labelledBy: 'mark-read-rating-label' },
+		}).body;
+		expect(disabledStars.match(/tabindex="-1"/g)).toHaveLength(5);
+		expect(disabledStars).not.toContain('tabindex="0"');
+
 		const source = readFileSync(
 			join(process.cwd(), 'src/lib/components/StarRating.svelte'),
 			'utf8',
