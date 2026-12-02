@@ -7,8 +7,10 @@ import pytest
 import respx
 
 from afterword_engine import covers, ingestion
+from afterword_engine import main as main_module
 from afterword_engine.config import settings
 from afterword_engine.database import initialize, row, transaction
+from afterword_engine.identity import read_metadata_identity_hash
 
 
 ISBN13 = "9780593418574"
@@ -20,6 +22,31 @@ def database(tmp_path: Path):
     settings.db = str(tmp_path / "openlibrary-read-work.db")
     initialize()
     return settings.db
+
+
+def test_recommendation_read_index_tracks_live_identity_inputs(database):
+    with transaction() as con:
+        read_id = con.execute(
+            "INSERT INTO reads(title, author, source) VALUES ('Cache test', 'Example Author', 'test')"
+        ).lastrowid
+        initial, _ = main_module._recommendation_identity_context(con)
+        assert main_module._recommendation_identity_context(con)[0] is initial
+
+        read = con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
+        con.execute(
+            "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, "
+            "identity_provider_id, identity_hash) VALUES (?, ?, 'openlibrary', ?, ?)",
+            (read_id, "/works/OL123W", "/works/OL123W", read_metadata_identity_hash(read)),
+        )
+        with_metadata, _ = main_module._recommendation_identity_context(con)
+        assert with_metadata is not initial
+        assert with_metadata.matches({"openlibrary_work_id": "/works/OL123W"})
+        assert main_module._recommendation_identity_context(con)[0] is with_metadata
+
+        con.execute("UPDATE reads SET title='Changed title' WHERE id=?", (read_id,))
+        changed, _ = main_module._recommendation_identity_context(con)
+        assert changed.matches({"title": "Changed title", "author": "Example Author"})
+        assert not changed.matches({"openlibrary_work_id": "/works/OL123W"})
 
 
 def pin_openlibrary_dns(monkeypatch):
