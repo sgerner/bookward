@@ -549,3 +549,421 @@ def test_smtp_host_rejects_loopback_private_and_local_targets_unless_allowlisted
         },
     )
     assert allowed.status_code == 200
+
+
+def test_empty_manual_run_keeps_weekly_schedule_armed_while_automatic_run_marks_period(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "empty-manual.db"))
+    initialize()
+    now = datetime.now(UTC)
+    values = {
+        "digest_enabled": "1",
+        "digest_channels": "discord",
+        "digest_timezone": "UTC",
+        "digest_day": str(now.isoweekday()),
+        "digest_time": "00:00",
+        "digest_minimum_score": "99",
+        "digest_only_new": "1",
+    }
+
+    manual = asyncio.run(digest.send_digest(values, automatic=False))
+    assert manual["status"] == "skipped"
+    assert manual["reason"] == "no_new_recommendations"
+    assert row("SELECT value FROM settings WHERE key='digest_last_period'")["value"] == ""
+    assert digest.digest_is_due(values, at=now) is True
+
+    automatic = asyncio.run(digest.send_digest(values, automatic=True))
+    assert automatic["status"] == "skipped"
+    assert automatic["reason"] == "no_new_recommendations"
+    expected_period = digest.period_key(now, "UTC")
+    assert row("SELECT value FROM settings WHERE key='digest_last_period'")["value"] == expected_period
+    values["digest_last_period"] = expected_period
+    assert digest.digest_is_due(values, at=now) is False
+
+
+def test_stateless_channel_test_writes_zero_delivery_rows_and_preserves_failed_weekly_delivery(
+    tmp_path, monkeypatch
+):
+    import socket
+    from fastapi.testclient import TestClient
+    from afterword_engine.database import rows
+    from afterword_engine.main import app, handle_job
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "stateless-test.db"))
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("162.159.135.42", 443))],
+    )
+    initialize()
+
+    webhook_url = "https://discord.com/api/webhooks/555/stateless-hook"
+    client = TestClient(app)
+    headers = _auth_headers(client)
+
+    saved = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": True,
+            "channels": ["discord"],
+            "app_url": "https://books.example.com",
+            "discord_webhook_url": webhook_url,
+        },
+    )
+    assert saved.status_code == 200
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO notification_deliveries(id,period_key,channel,status,attempts,error,updated_at) "
+            "VALUES('weekly-fail-1','2026-W47','discord','failed',1,'Webhook HTTP 500','2026-11-20 10:00:00')"
+        )
+        con.execute(
+            "INSERT INTO notification_deliveries(id,period_key,channel,status,attempts,updated_at) "
+            "VALUES('legacy-test-1','test-20261121010101','discord','sent',1,'2026-11-21 01:01:01')"
+        )
+
+    # Legacy test-* row is excluded from settings status and deliveries API.
+    before_settings = client.get("/api/digest/settings", headers=headers).json()
+    assert before_settings["last_delivery"]["id"] == "weekly-fail-1"
+    assert before_settings["last_delivery"]["status"] == "failed"
+    assert before_settings["channel_deliveries"]["discord"]["id"] == "weekly-fail-1"
+    assert before_settings["channel_deliveries"]["email"] is None
+
+    deliveries_list = client.get("/api/digest/deliveries", headers=headers).json()["deliveries"]
+    assert [item["id"] for item in deliveries_list] == ["weekly-fail-1"]
+
+    with respx.mock(assert_all_called=False) as router:
+        router.post(webhook_url).mock(return_value=httpx.Response(204))
+        count_before = len(rows("SELECT id FROM notification_deliveries"))
+        outcome = asyncio.run(handle_job("digest:test:discord"))
+        assert outcome["status"] == "sent"
+        assert outcome["deliveries"] == [{"channel": "discord", "status": "sent"}]
+        count_after = len(rows("SELECT id FROM notification_deliveries"))
+        assert count_after == count_before
+
+    # Failed stateless channel tests also write zero rows and preserve armed schedule state.
+    now_due = datetime.now(UTC)
+    with transaction() as con:
+        con.execute("UPDATE settings SET value='UTC' WHERE key='digest_timezone'")
+        con.execute(
+            "UPDATE settings SET value=? WHERE key='digest_day'",
+            (str(now_due.isoweekday()),),
+        )
+        con.execute("UPDATE settings SET value='00:00' WHERE key='digest_time'")
+    with respx.mock(assert_all_called=False) as router:
+        router.post(webhook_url).mock(return_value=httpx.Response(502))
+        failed_test = asyncio.run(handle_job("digest:test:discord"))
+        assert failed_test["status"] == "failed"
+        assert failed_test["deliveries"][0]["channel"] == "discord"
+        assert failed_test["deliveries"][0]["status"] == "failed"
+        assert len(rows("SELECT id FROM notification_deliveries")) == count_before
+    assert row("SELECT value FROM settings WHERE key='digest_last_period'")["value"] == ""
+    from afterword_engine.database import private_settings
+    assert digest.digest_is_due(private_settings(), at=now_due) is True
+
+    # Failed weekly row remains visible and unmasked after stateless channel tests.
+    after_settings = client.get("/api/digest/settings", headers=headers).json()
+    assert after_settings["last_delivery"]["id"] == "weekly-fail-1"
+    assert after_settings["channel_deliveries"]["discord"]["id"] == "weekly-fail-1"
+    assert after_settings["channel_deliveries"]["discord"]["status"] == "failed"
+
+
+def test_prune_operational_history_does_not_shield_legacy_test_rows(tmp_path, monkeypatch):
+    from afterword_engine.database import connect, rows
+    from afterword_engine.maintenance import DELIVERIES_KEEP_PER_CHANNEL, prune_operational_tables
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "prune-test-rows.db"))
+    initialize()
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO notification_deliveries(id,period_key,channel,status,attempts,created_at,updated_at) "
+            "VALUES('weekly-keep','2025-W02','discord','sent',1,'2025-01-10 00:00:00','2025-01-10 00:00:00')"
+        )
+        for idx in range(DELIVERIES_KEEP_PER_CHANNEL + 2):
+            con.execute(
+                "INSERT INTO notification_deliveries(id,period_key,channel,status,attempts,created_at,updated_at) "
+                "VALUES(?,?, 'discord','sent',1,'2025-02-01 00:00:00','2025-02-01 00:00:00')",
+                (f"legacy-test-{idx}", f"test-202502010000{idx:02d}"),
+            )
+
+    with connect() as con:
+        prune_operational_tables(con, now=datetime(2026, 11, 28, tzinfo=UTC))
+        con.commit()
+
+    remaining = rows("SELECT id, period_key FROM notification_deliveries")
+    assert [item["id"] for item in remaining] == ["weekly-keep"]
+
+
+def test_partial_weekly_delivery_exposes_both_channel_deliveries_and_retries_failed_channel(
+    tmp_path, monkeypatch
+):
+    from fastapi.testclient import TestClient
+    from afterword_engine.main import app, handle_job
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "partial-channels.db"))
+    monkeypatch.setattr(settings, "smtp_allowed_hosts", "smtp.example.com")
+    initialize()
+
+    calls: list[str] = []
+    fail_email = True
+
+    async def fake_discord(*_args):
+        calls.append("discord")
+
+    async def fake_email(*_args):
+        calls.append("email")
+        if fail_email:
+            raise RuntimeError("SMTP auth rejected")
+
+    monkeypatch.setattr(digest, "_send_discord", fake_discord)
+    monkeypatch.setattr(digest, "_send_email", fake_email)
+
+    client = TestClient(app)
+    headers = _auth_headers(client)
+    with transaction() as con:
+        con.execute("UPDATE settings SET value='discord,email' WHERE key='digest_channels'")
+        con.execute("UPDATE settings SET value='0' WHERE key='digest_minimum_score'")
+
+    partial = asyncio.run(handle_job("digest:manual"))
+    assert partial["status"] == "failed"
+    assert calls == ["discord", "email"]
+
+    status_body = client.get("/api/digest/settings", headers=headers).json()
+    assert status_body["channel_deliveries"]["discord"]["status"] == "sent"
+    assert status_body["channel_deliveries"]["email"]["status"] == "failed"
+    assert "SMTP auth rejected" in status_body["channel_deliveries"]["email"]["error"]
+    failed_email_id = status_body["channel_deliveries"]["email"]["id"]
+
+    fail_email = False
+    retry_queued = client.post(
+        f"/api/digest/deliveries/{failed_email_id}/retry",
+        headers=headers,
+    )
+    assert retry_queued.status_code == 200
+    retried = asyncio.run(handle_job(f"notification_retry:{failed_email_id}"))
+    assert retried["status"] == "sent"
+    assert calls == ["discord", "email", "email"]
+
+    recovered_body = client.get("/api/digest/settings", headers=headers).json()
+    assert recovered_body["channel_deliveries"]["discord"]["status"] == "sent"
+    assert recovered_body["channel_deliveries"]["email"]["status"] == "sent"
+
+
+def test_off_schedule_saved_credentials_validate_and_allow_test_without_enabling_channel(
+    tmp_path, monkeypatch
+):
+    import socket
+    from fastapi.testclient import TestClient
+    from afterword_engine.main import app, handle_job
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "off-schedule-creds.db"))
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("162.159.135.42", 443))],
+    )
+    initialize()
+
+    client = TestClient(app)
+    headers = _auth_headers(client)
+    webhook_url = "https://discord.com/api/webhooks/777/off-schedule-secret"
+
+    # Unconfigured channel test returns HTTP 400.
+    unconfigured = client.post("/api/digest/test", headers=headers, json={"channel": "discord"})
+    assert unconfigured.status_code == 400
+    assert "Discord webhook URL is required" in unconfigured.json()["detail"]
+
+    # Save Discord webhook while channels=[] (off schedule).
+    saved_discord = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": False,
+            "channels": [],
+            "app_url": "https://books.example.com",
+            "discord_webhook_url": webhook_url,
+        },
+    )
+    assert saved_discord.status_code == 200
+    assert saved_discord.json()["digest"]["channels"] == []
+    assert saved_discord.json()["digest"]["discord_webhook_set"] is True
+    assert "off-schedule-secret" not in json.dumps(saved_discord.json())
+
+    with respx.mock(assert_all_called=False) as router:
+        route = router.post(webhook_url).mock(return_value=httpx.Response(204))
+        test_discord = client.post("/api/digest/test", headers=headers, json={"channel": "discord"})
+        assert test_discord.status_code == 200
+        result = asyncio.run(handle_job("digest:test:discord"))
+        assert result["status"] == "sent"
+        assert route.call_count == 1
+
+    # Save SMTP settings while channels=[] (off schedule) and test email statelessly.
+    sent_emails: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        digest,
+        "_smtp_send",
+        lambda cfg, subject, body: sent_emails.append((cfg["email_to"], subject)),
+    )
+    saved_email = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": False,
+            "channels": [],
+            "email_to": "reader@example.com",
+            "email_from": "bookward@example.com",
+            "smtp_host": "smtp.example.com",
+            "smtp_port": 587,
+            "smtp_security": "starttls",
+            "smtp_username": "smtp-user",
+            "smtp_password": "super-secret-smtp-password",
+        },
+    )
+    assert saved_email.status_code == 200
+    digest_payload = saved_email.json()["digest"]
+    assert digest_payload["channels"] == []
+    assert digest_payload["smtp_username_set"] is True
+    assert digest_payload["smtp_password_set"] is True
+    assert "super-secret-smtp-password" not in json.dumps(saved_email.json())
+
+    test_email = client.post("/api/digest/test", headers=headers, json={"channel": "email"})
+    assert test_email.status_code == 200
+    email_result = asyncio.run(handle_job("digest:test:email"))
+    assert email_result["status"] == "sent"
+    assert len(sent_emails) == 1
+    assert sent_emails[0][0] == "reader@example.com"
+
+
+def test_digest_preview_v1_and_internal_endpoints_are_non_mutating_and_safe(
+    tmp_path, monkeypatch
+):
+    import socket
+    from fastapi.testclient import TestClient
+    from afterword_engine.database import private_settings, rows
+    from afterword_engine.learning import create_recommendation_run
+    from afterword_engine.main import app
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "preview-v1.db"))
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("162.159.135.42", 443))],
+    )
+    initialize()
+
+    client = TestClient(app)
+    headers = _auth_headers(client)
+    due_now = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+
+    client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": True,
+            "channels": ["discord"],
+            "day": due_now.isoweekday(),
+            "time": "09:00",
+            "timezone": "UTC",
+            "minimum_score": 0,
+            "maximum_books": 3,
+            "discord_webhook_url": "https://discord.com/api/webhooks/888/preview-secret-hook",
+            "smtp_password": "preview-secret-smtp-pass",
+        },
+    )
+
+    token_res = client.post(
+        "/api/settings/api-tokens",
+        headers=headers,
+        json={"name": "Digest Preview Reader"},
+    )
+    assert token_res.status_code == 200
+    bearer = {"Authorization": f"Bearer {token_res.json()['token']}"}
+
+    v1_root = client.get("/api/v1", headers=bearer).json()
+    assert v1_root["endpoints"]["digest_preview"] == "GET /api/v1/digest/preview"
+
+    unauth_v1 = client.get("/api/v1/digest/preview")
+    assert unauth_v1.status_code == 401
+
+    preview_items: list[dict] = []
+    for path, req_headers in (
+        ("/api/digest/preview", headers),
+        ("/api/v1/digest/preview", bearer),
+    ):
+        res = client.get(path, headers=req_headers)
+        assert res.status_code == 200
+        payload = res.json()
+        assert payload["count"] >= 1
+        assert payload["count"] == len(payload["items"])
+        assert payload["maximum_books"] == 3
+        assert payload["minimum_score"] == 0
+        assert payload["channels"] == ["discord"]
+        serialized = json.dumps(payload)
+        assert "preview-secret-hook" not in serialized
+        assert "preview-secret-smtp-pass" not in serialized
+        preview_items = payload["items"]
+
+    assert row("SELECT value FROM settings WHERE key='digest_last_period'")["value"] == ""
+    assert digest.digest_is_due(private_settings(), at=due_now) is True
+    assert rows("SELECT * FROM digest_items") == []
+    assert rows("SELECT * FROM notification_deliveries") == []
+    assert rows("SELECT * FROM recommendation_runs") == []
+    assert rows("SELECT * FROM recommendation_impressions") == []
+
+    # Seed pre-existing delivery state and recommendation impressions, then verify
+    # repeated preview calls leave every delivery and impression record untouched.
+    seeded_candidate_id = int(preview_items[0]["id"])
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO notification_deliveries("
+            "id,period_key,channel,status,recipient,payload,candidate_ids,attempts,error,created_at,updated_at"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "prior-failed-discord",
+                "2026-W48",
+                "discord",
+                "failed",
+                "discord webhook",
+                "{}",
+                json.dumps([seeded_candidate_id]),
+                1,
+                "webhook timeout",
+                "2026-11-23 09:00:00",
+                "2026-11-23 09:00:05",
+            ),
+        )
+        con.execute(
+            "INSERT INTO digest_items(candidate_id,first_period) VALUES(?,?)",
+            (seeded_candidate_id, "2026-W47"),
+        )
+    create_recommendation_run(
+        [{"id": seeded_candidate_id, "score": 88.5, "propensity": 1.0}],
+        session_id="preview-check-session",
+    )
+
+    deliveries_before = rows("SELECT * FROM notification_deliveries ORDER BY id")
+    digest_items_before = rows("SELECT * FROM digest_items ORDER BY candidate_id, first_period")
+    safe_digest_before = digest.safe_digest_settings(private_settings())
+    runs_before = rows("SELECT * FROM recommendation_runs ORDER BY id")
+    impressions_before = rows("SELECT * FROM recommendation_impressions ORDER BY id")
+    assert len(deliveries_before) == 1
+    assert len(impressions_before) == 1
+
+    for path, req_headers in (
+        ("/api/digest/preview", headers),
+        ("/api/v1/digest/preview", bearer),
+    ):
+        res = client.get(path, headers=req_headers)
+        assert res.status_code == 200
+
+    assert row("SELECT value FROM settings WHERE key='digest_last_period'")["value"] == ""
+    assert digest.digest_is_due(private_settings(), at=due_now) is True
+    assert rows("SELECT * FROM notification_deliveries ORDER BY id") == deliveries_before
+    assert rows("SELECT * FROM digest_items ORDER BY candidate_id, first_period") == digest_items_before
+    assert digest.safe_digest_settings(private_settings()) == safe_digest_before
+    assert rows("SELECT * FROM recommendation_runs ORDER BY id") == runs_before
+    assert rows("SELECT * FROM recommendation_impressions ORDER BY id") == impressions_before
+

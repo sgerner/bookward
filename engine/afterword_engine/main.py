@@ -134,9 +134,11 @@ from .digest import (
     digest_config,
     digest_is_due,
     digest_preview,
+    has_digest_channel_credentials,
     retry_delivery,
     safe_digest_settings,
     send_digest,
+    validate_digest_channel_credentials,
     validate_digest_config,
 )
 from .decision_evidence import retract_recommendation_outcome_evidence
@@ -7391,7 +7393,7 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
 def digest_deliveries(limit: int = Query(default=20, ge=1, le=100)):
     return {"deliveries": rows(
         "SELECT id,period_key,channel,status,recipient,candidate_ids,attempts,error,created_at,updated_at,sent_at "
-        "FROM notification_deliveries ORDER BY created_at DESC LIMIT ?", (limit,)
+        "FROM notification_deliveries WHERE period_key NOT LIKE 'test-%' ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,)
     )}
 
 
@@ -7400,11 +7402,21 @@ def test_digest(payload: DigestTestIn = DigestTestIn()):
     config = digest_config(private_settings())
     channel = payload.channel
     if channel is None:
-        if len(config["channels"]) != 1:
-            raise HTTPException(400, "Choose a configured digest channel to test")
-        channel = config["channels"][0]
-    if channel not in config["channels"]:
-        raise HTTPException(400, "That digest channel is not enabled")
+        if len(config["channels"]) == 1:
+            channel = config["channels"][0]
+        else:
+            configured = [
+                candidate
+                for candidate in ("discord", "email")
+                if has_digest_channel_credentials(config, candidate)
+            ]
+            if len(configured) != 1:
+                raise HTTPException(400, "Choose a configured digest channel to test")
+            channel = configured[0]
+    try:
+        validate_digest_channel_credentials(config, channel)
+    except ValueError as exc:
+        raise HTTPException(400, safe_error_message(exc)) from exc
     return {"job_id": enqueue_job(f"digest:test:{channel}", dedupe=True)}
 
 
@@ -7992,6 +8004,7 @@ def api_root():
             "sources_opml_export": "GET /api/v1/sources/opml",
             "sources_opml_import": "POST /api/v1/sources/opml",
             "sync": "POST /api/v1/sync",
+            "digest_preview": "GET /api/v1/digest/preview",
         },
     }
 
@@ -8025,6 +8038,11 @@ def api_update_reading_history_rating(read_id: int, payload: ReadingHistoryRatin
 @api_v1.get("/settings")
 def api_settings():
     return safe_settings(include_api_tokens=False)
+
+
+@api_v1.get("/digest/preview")
+def api_digest_preview():
+    return preview_digest()
 
 
 @api_v1.get("/recommendations")
