@@ -19,6 +19,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 from .config import settings
+from .event_reversals import is_undo_compensation_event, normalize_event_order_id
 from .http_bounds import read_bounded_json_sync
 from .identity import ReadIdentityIndex, book_identity, book_row_identity_match_keys
 from .security import safe_error_message, validate_public_url
@@ -155,7 +156,7 @@ def _event_chronological_key(seq_index: int, event: Mapping[str, Any]) -> tuple[
     occurred = _parse_datetime(event.get("occurred_at") or event.get("created_at"))
     has_ts = 1 if occurred is not None else 0
     ts = occurred.timestamp() if occurred is not None else float("-inf")
-    event_id = _safe_int(event.get("id"), 0)
+    event_id = normalize_event_order_id(event.get("id"))
     return (has_ts, ts, event_id, seq_index)
 
 
@@ -180,7 +181,7 @@ def _resolve_active_discovery_decisions(
     for seq_idx, raw in enumerate(interaction_events):
         if not isinstance(raw, Mapping):
             continue
-        if raw.get("undone_at") or raw.get("undone"):
+        if str(raw.get("undone_at") or "").strip() or raw.get("undone"):
             continue
         event_type = str(raw.get("event_type") or raw.get("action") or "").strip().casefold()
         if event_type not in _DECISION_EVENT_TYPES:
@@ -193,6 +194,7 @@ def _resolve_active_discovery_decisions(
     work_records: list[dict[str, Any]] = []
     for order_key, event in indexed_events:
         event_type = str(event.get("event_type") or event.get("action") or "").strip().casefold()
+        is_fallback = is_undo_compensation_event(event)
         cid_raw = event.get("candidate_id")
         cid = _safe_int(cid_raw, -1) if cid_raw is not None else -1
         title = " ".join(str(event.get("title") or "").split())[:120].strip()
@@ -209,9 +211,11 @@ def _resolve_active_discovery_decisions(
         merged_author = author
         merged_genres = _parse_genres(event.get("genres"))
         merged_raw = dict(event)
+        popped_priors: list[dict[str, Any]] = []
         if matching_indices:
             for idx in reversed(matching_indices):
                 prior = work_records.pop(idx)
+                popped_priors.append(prior)
                 merged_keys.update(prior["keys"])
                 if not merged_title:
                     merged_title = prior["title"]
@@ -238,6 +242,25 @@ def _resolve_active_discovery_decisions(
                     if not merged_raw.get(field) and prior["raw_event"].get(field):
                         merged_raw[field] = prior["raw_event"][field]
 
+        prior_primary = [item for item in popped_priors if not item["is_fallback"]]
+        if is_fallback and prior_primary:
+            winner = max(prior_primary, key=lambda item: item["order_key"])
+            work_records.append(
+                {
+                    "keys": merged_keys,
+                    "cid": winner["cid"],
+                    "event_type": winner["event_type"],
+                    "value": winner["value"],
+                    "order_key": winner["order_key"],
+                    "title": winner["title"] or merged_title,
+                    "author": winner["author"] or merged_author,
+                    "genres": winner["genres"] or merged_genres,
+                    "raw_event": {**merged_raw, **winner["raw_event"]},
+                    "is_fallback": False,
+                }
+            )
+            continue
+
         work_records.append(
             {
                 "keys": merged_keys,
@@ -249,6 +272,7 @@ def _resolve_active_discovery_decisions(
                 "author": merged_author,
                 "genres": merged_genres,
                 "raw_event": merged_raw,
+                "is_fallback": is_fallback,
             }
         )
 
