@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
@@ -151,7 +151,11 @@ from .learning import (
     record_events,
     sync_read_rating_in_connection,
     validate_candidate_run_id,
+    _event_marked_historical,
+    _impression_cutoff_us,
+    _impression_sort_key,
     _latest_preceding_impression,
+    _latest_preceding_impression_before_cutoff,
     _find_latest_impression,
     _impression_precedes,
     _read_label,
@@ -199,11 +203,15 @@ rerank_with_llm_sync = _default_rerank_with_llm_sync
 from .identity import (
     ReadIdentityIndex,
     WorkIdentityIndex,
+    _is_unknown_author_row,
+    _split_title_match_keys,
     book_identity,
     book_identity_match_index,
     book_openlibrary_work_id,
+    book_row_author_identity_keys,
     book_row_exact_and_prefix_match_keys,
     derive_series_label,
+    read_metadata_identity_hash,
 )
 from .quality import active_decision_identity_index
 from .isbn import isbn_parts
@@ -3988,37 +3996,289 @@ def overview(
     )
 
 
+_OVERLAP_REJECTION_FLAGS = frozenset(
+    {"read_overlap", "shortlisted_overlap", "duplicate_identity"}
+)
+
+
+def _load_read_metadata_work_id_rows(
+    connection: sqlite3.Connection,
+) -> list[dict[str, Any]]:
+    try:
+        return [
+            dict(item)
+            for item in connection.execute(
+                "SELECT read_id,verified_work_id,identity_provider,"
+                "identity_provider_id,identity_hash "
+                "FROM read_metadata WHERE verified_work_id!=''"
+            ).fetchall()
+        ]
+    except sqlite3.OperationalError as exc:
+        if "no such table: read_metadata" not in str(exc).casefold():
+            raise
+        return []
+
+
+def _match_candidates_by_read_id(
+    projected_reads: Sequence[dict[str, Any]],
+    candidates: Sequence[dict[str, Any]],
+) -> dict[int, list[dict[str, Any]]]:
+    if not projected_reads or not candidates:
+        return {}
+    slice_index = ReadIdentityIndex.from_reads(projected_reads)
+    indexed_candidates: list[
+        tuple[int, dict[str, Any], set[tuple[str, ...]], set[tuple[str, ...]]]
+    ] = []
+    for order_idx, candidate in enumerate(candidates):
+        cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(candidate)
+        if slice_index.matches(candidate, candidate_keys=(cand_exact, cand_prefix)):
+            indexed_candidates.append((order_idx, candidate, cand_exact, cand_prefix))
+    if not indexed_candidates:
+        return {}
+
+    by_exact_match_key: dict[tuple[str, ...], list[tuple[int, dict[str, Any]]]] = (
+        defaultdict(list)
+    )
+    by_any_match_key: dict[tuple[str, ...], list[tuple[int, dict[str, Any]]]] = (
+        defaultdict(list)
+    )
+    unknown_cand_by_exact_title: dict[str, list[tuple[int, dict[str, Any]]]] = (
+        defaultdict(list)
+    )
+    unknown_cand_by_any_title: dict[str, list[tuple[int, dict[str, Any]]]] = (
+        defaultdict(list)
+    )
+    known_cand_by_exact_title: dict[str, list[tuple[int, dict[str, Any]]]] = (
+        defaultdict(list)
+    )
+    known_cand_by_any_title: dict[str, list[tuple[int, dict[str, Any]]]] = (
+        defaultdict(list)
+    )
+
+    for order_idx, candidate, cand_exact, cand_prefix in indexed_candidates:
+        entry = (order_idx, candidate)
+        for key in cand_exact:
+            by_exact_match_key[key].append(entry)
+            by_any_match_key[key].append(entry)
+        for key in cand_prefix:
+            by_any_match_key[key].append(entry)
+
+        cand_exact_titles, cand_prefix_titles = _split_title_match_keys(
+            candidate.get("title")
+        )
+        if _is_unknown_author_row(candidate):
+            for title_key in cand_exact_titles:
+                unknown_cand_by_exact_title[title_key].append(entry)
+                unknown_cand_by_any_title[title_key].append(entry)
+            for title_key in cand_prefix_titles:
+                unknown_cand_by_any_title[title_key].append(entry)
+        elif book_row_author_identity_keys(candidate):
+            for title_key in cand_exact_titles:
+                known_cand_by_exact_title[title_key].append(entry)
+                known_cand_by_any_title[title_key].append(entry)
+            for title_key in cand_prefix_titles:
+                known_cand_by_any_title[title_key].append(entry)
+
+    matches_by_read_id: dict[int, list[dict[str, Any]]] = {}
+    for read in projected_reads:
+        matched_by_order: dict[int, dict[str, Any]] = {}
+        read_exact, read_prefix = book_row_exact_and_prefix_match_keys(read)
+        for key in read_exact:
+            for order_idx, candidate in by_any_match_key.get(key, ()):
+                matched_by_order[order_idx] = candidate
+        for key in read_prefix:
+            for order_idx, candidate in by_exact_match_key.get(key, ()):
+                matched_by_order[order_idx] = candidate
+
+        read_exact_titles, read_prefix_titles = _split_title_match_keys(
+            read.get("title")
+        )
+        for title_key in read_exact_titles:
+            for order_idx, candidate in unknown_cand_by_any_title.get(title_key, ()):
+                matched_by_order[order_idx] = candidate
+        for title_key in read_prefix_titles:
+            for order_idx, candidate in unknown_cand_by_exact_title.get(title_key, ()):
+                matched_by_order[order_idx] = candidate
+
+        if _is_unknown_author_row(read):
+            for title_key in read_exact_titles:
+                for order_idx, candidate in known_cand_by_any_title.get(title_key, ()):
+                    matched_by_order[order_idx] = candidate
+            for title_key in read_prefix_titles:
+                for order_idx, candidate in known_cand_by_exact_title.get(
+                    title_key, ()
+                ):
+                    matched_by_order[order_idx] = candidate
+
+        if matched_by_order:
+            matches_by_read_id[int(read["id"])] = [
+                matched_by_order[idx] for idx in sorted(matched_by_order)
+            ]
+    return matches_by_read_id
+
+
+def _non_quarantine_quality_identity_projection(connection) -> str:
+    available = {
+        str(col[1])
+        for col in connection.execute("PRAGMA table_info(candidate_quality)").fetchall()
+    }
+    ol_expr = (
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN COALESCE(q.openlibrary_work_id,'') ELSE '' END"
+        if "openlibrary_work_id" in available
+        else "''"
+    )
+    provider_id_expr = (
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN COALESCE(q.provider_id,'') ELSE '' END"
+        if "provider_id" in available
+        else "''"
+    )
+    verified_expr = (
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN COALESCE(q.isbn_verified,0) ELSE 0 END"
+        if "isbn_verified" in available
+        else "0"
+    )
+    version_expr = (
+        "COALESCE(q.audit_version,'')"
+        if "audit_version" in available
+        else "''"
+    )
+    return (
+        f"{ol_expr} AS quality_openlibrary_work_id,"
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,"
+        f"{provider_id_expr} AS quality_provider_id,"
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,"
+        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10,"
+        f"{verified_expr} AS quality_isbn_verified,"
+        "COALESCE(q.quality_status,'') AS quality_status,"
+        f"{version_expr} AS quality_audit_version"
+    )
+
+
 @app.get("/api/reading-history")
 def reading_history():
-    """Return the read list without waiting for current-profile scoring."""
+    """Return the read list without waiting for current-profile scoring.
+
+    ``rank_score`` attributes the recommendation score shown before the book was
+    read, sharing ``learning.py``'s completion-cutoff and optional-visibility
+    semantics:
+
+    - **Completion cutoff**: ``reads.read_at`` is parsed into UTC microseconds
+      via ``_read_time`` / ``_impression_cutoff_us``. Day-only dates
+      (``YYYY-MM-DD`` / ``YYYY/MM/DD``) use ``00:00:00Z`` of that UTC date so
+      same-day and later exposures are strictly excluded. Historical sources
+      (``HISTORICAL_READ_SOURCES``) without a valid ``read_at`` and explicit
+      **Already read** triage events (``manual-read:*`` with
+      ``metadata.historical == true``) never fall back to ``created_at`` and
+      return ``rank_score = None``; live non-historical sources fall back to
+      ``created_at`` when ``read_at`` is omitted.
+    - **Visibility semantics**: Eligibility requires ``presented_at < cutoff``
+      while treating ``visible_at`` as optional so API surfaces, untracked
+      viewports, and batched viewport ``visible`` flushes straddling completion
+      (``presented_at < cutoff <= visible_at``) retain their served score, and
+      impressions served at or after completion (``presented_at >= cutoff``) are
+      excluded even under clock-skewed ``visible_at < cutoff``. Among eligible
+      preceding impressions, recency is ordered by effective UTC exposure time
+      ``COALESCE(visible_at, presented_at)`` descending (falling back to
+      ``presented_at`` when ``visible_at`` is ``NULL``, blank, or malformed) and
+      then ``recommendation_impressions.id DESC`` via
+      ``_latest_preceding_impression_before_cutoff`` and ``_impression_sort_key``.
+    """
     with connect() as connection:
-        items = [dict(item) for item in connection.execute(
-            "SELECT id,title,author,rating,read_at,source,created_at FROM reads "
-            f"ORDER BY {READS_RECENT_ORDER_SQL}"
-        ).fetchall()]
-        existing_scores = []
-        candidate_keys = list(dict.fromkeys(
-            normalize_key(item["title"], item["author"]) for item in items
-        ))
-        for start in range(0, len(candidate_keys), 500):
-            key_batch = candidate_keys[start:start + 500]
-            placeholders = ",".join("?" for _ in key_batch)
-            existing_scores.extend(connection.execute(
-                "SELECT title,author,score FROM candidates "
-                f"WHERE status!='new' AND normalized_key IN ({placeholders}) "
-                "ORDER BY updated_at DESC,id DESC",
-                key_batch,
-            ).fetchall())
-    scores = {}
-    for candidate in existing_scores:
-        key = (str(candidate["title"]).strip().casefold(), str(candidate["author"]).strip().casefold())
-        scores.setdefault(key, candidate["score"])
-    for item in items:
-        key = (str(item["title"]).strip().casefold(), str(item["author"]).strip().casefold())
-        item["rank_score"] = scores.get(key)
-        item["algorithm_score"] = None
-        item["algorithm_explanation"] = []
-        item["metadata_confidence"] = None
+        raw_reads = [
+            dict(item)
+            for item in connection.execute(
+                "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
+                "openlibrary_work_id,additional_authors FROM reads "
+                f"ORDER BY {READS_RECENT_ORDER_SQL}"
+            ).fetchall()
+        ]
+        projected_reads = read_identity_rows_with_current_verified_work_ids(
+            raw_reads, _load_read_metadata_work_id_rows(connection)
+        )
+        quality_projection = _non_quarantine_quality_identity_projection(connection)
+        served_candidates = (
+            [
+                dict(item)
+                for item in connection.execute(
+                    "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,"
+                    f"{quality_projection} "
+                    "FROM candidates c "
+                    "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+                    "WHERE EXISTS ("
+                    "SELECT 1 FROM recommendation_impressions i WHERE i.candidate_id=c.id"
+                    ") "
+                    "ORDER BY c.updated_at DESC,c.id DESC"
+                ).fetchall()
+            ]
+            if projected_reads
+            else []
+        )
+        matches_by_read_id = _match_candidates_by_read_id(
+            projected_reads, served_candidates
+        )
+        historical_triage_read_ids: set[int] = set()
+        if matches_by_read_id:
+            for ev_row in connection.execute(
+                "SELECT event_key,metadata FROM recommendation_events "
+                "WHERE event_type='read' AND event_key GLOB 'manual-read:*'"
+            ).fetchall():
+                if _event_marked_historical(ev_row["metadata"]):
+                    parts = str(ev_row["event_key"]).split(":")
+                    if len(parts) == 3 and parts[2].isdigit():
+                        historical_triage_read_ids.add(int(parts[2]))
+
+        preceding_impression_cache: dict[tuple[int, int], dict[str, Any] | None] = {}
+        items = []
+        for raw in raw_reads:
+            read_id = int(raw["id"])
+            matched_candidates = matches_by_read_id.get(read_id, ())
+            best_score: float | None = None
+            if matched_candidates and read_id not in historical_triage_read_ids:
+                read_time, day_precision = _read_time(raw.get("read_at"))
+                source = str(raw.get("source") or "").strip().casefold()
+                if read_time is None and source not in HISTORICAL_READ_SOURCES:
+                    read_time, day_precision = _read_time(raw.get("created_at"))
+                if read_time is not None:
+                    cutoff_us = _impression_cutoff_us(read_time, day_precision)
+                    best_exposure_key: tuple[datetime, int] | None = None
+                    for candidate in matched_candidates:
+                        candidate_id = int(candidate["id"])
+                        cache_key = (candidate_id, cutoff_us)
+                        if cache_key not in preceding_impression_cache:
+                            found = _latest_preceding_impression_before_cutoff(
+                                connection,
+                                candidate_id,
+                                cutoff_us,
+                            )
+                            preceding_impression_cache[cache_key] = (
+                                dict(found) if found is not None else None
+                            )
+                        impression = preceding_impression_cache[cache_key]
+                        if impression is None or impression.get("score") is None:
+                            continue
+                        exposure_key = _impression_sort_key(impression)
+                        if (
+                            best_exposure_key is None
+                            or exposure_key > best_exposure_key
+                        ):
+                            best_exposure_key = exposure_key
+                            best_score = float(impression["score"])
+            items.append(
+                {
+                    "id": raw["id"],
+                    "title": raw["title"],
+                    "author": raw["author"],
+                    "rating": raw["rating"],
+                    "read_at": raw["read_at"],
+                    "source": raw["source"],
+                    "created_at": raw["created_at"],
+                    "rank_score": best_score,
+                    "algorithm_score": None,
+                    "algorithm_explanation": [],
+                    "metadata_confidence": None,
+                }
+            )
     return items
 
 
@@ -4202,6 +4462,85 @@ def _load_reading_history_rater_inputs(
     return config, rated_reads, read_embedding_rows
 
 
+def _verified_candidate_confidence(candidate: dict[str, Any]) -> float | None:
+    status = str(candidate.get("quality_status") or "").strip().casefold()
+    try:
+        quality_score = float(candidate.get("quality_score") or 0.0)
+    except (TypeError, ValueError):
+        quality_score = 0.0
+    if status == "accepted":
+        return quality_score if quality_score > 0.0 else 0.85
+    if status != "rejected":
+        return None
+    try:
+        parsed_flags = json.loads(candidate.get("quality_flags_json") or "[]")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        parsed_flags = []
+    flags = (
+        {str(flag) for flag in parsed_flags if isinstance(flag, str)}
+        if isinstance(parsed_flags, list)
+        else set()
+    )
+    if not (flags & _OVERLAP_REJECTION_FLAGS):
+        return None
+    has_verified_identity = bool(
+        str(candidate.get("quality_openlibrary_work_id") or "").strip()
+        or str(candidate.get("quality_work_id") or "").strip()
+        or str(candidate.get("quality_provider") or "").strip()
+        or str(candidate.get("quality_audit_version") or "").strip()
+        == "builtin-curated-v1"
+    )
+    if has_verified_identity:
+        return quality_score if quality_score > 0.0 else 0.85
+    if quality_score >= 0.82:
+        audited_at = str(candidate.get("quality_audited_at") or "").strip()
+        try:
+            title_match = float(candidate.get("quality_title_match") or 0.0)
+            author_match = float(candidate.get("quality_author_match") or 0.0)
+        except (TypeError, ValueError):
+            title_match = 0.0
+            author_match = 0.0
+        if audited_at and (title_match < 0.82 or author_match < 0.65):
+            return None
+        return quality_score
+    return None
+
+
+def _verified_read_metadata_for_scoring(
+    read: dict[str, Any],
+) -> dict[str, Any] | None:
+    if read.get("rm_read_id") is None:
+        return None
+    if str(read.get("rm_identity_hash") or "") != read_metadata_identity_hash(read):
+        return None
+    raw_verified_work_id = str(read.get("rm_verified_work_id") or "").strip()
+    provider = str(read.get("rm_identity_provider") or "").strip()
+    provider_id = str(read.get("rm_identity_provider_id") or "").strip()
+    if not raw_verified_work_id and not (provider and provider_id):
+        return None
+    canonical_meta_work_id = book_openlibrary_work_id(
+        {"openlibrary_work_id": raw_verified_work_id}
+    )
+    current_work_id = book_openlibrary_work_id(read)
+    if (
+        current_work_id
+        and canonical_meta_work_id
+        and current_work_id != canonical_meta_work_id
+    ):
+        return None
+    if provider.casefold() == "openlibrary" and raw_verified_work_id:
+        canonical_provider_work_id = book_openlibrary_work_id(
+            {"openlibrary_work_id": provider_id}
+        )
+        if provider_id and canonical_meta_work_id != canonical_provider_work_id:
+            return None
+    return {
+        "description": str(read.get("rm_description") or ""),
+        "genres": read.get("rm_genres") or "[]",
+        "catalog_confidence": 1.0,
+    }
+
+
 _SQLITE_MAX_INTEGER = (1 << 63) - 1
 _POSITIVE_SCORE_ID_RE = re.compile(r"[1-9]\d*")
 
@@ -4246,50 +4585,102 @@ def _load_reading_history_score_inputs(
     list[dict[str, Any]],
     list[dict[str, Any]],
 ]:
+    reads_recent_order_prefixed = READS_RECENT_ORDER_SQL.replace(
+        "read_at", "r.read_at"
+    ).replace("created_at", "r.created_at").replace("id DESC", "r.id DESC")
+    read_with_meta_select = (
+        "SELECT r.id,r.title,r.author,r.rating,r.read_at,r.isbn,"
+        "r.source,r.created_at,r.openlibrary_work_id,r.additional_authors,"
+        "m.read_id AS rm_read_id,m.verified_work_id AS rm_verified_work_id,"
+        "m.identity_provider AS rm_identity_provider,"
+        "m.identity_provider_id AS rm_identity_provider_id,"
+        "m.identity_hash AS rm_identity_hash,"
+        "m.description AS rm_description,m.genres AS rm_genres "
+        "FROM reads r "
+        "LEFT JOIN read_metadata m ON m.read_id=r.id "
+    )
+    read_only_select = (
+        "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
+        "openlibrary_work_id,additional_authors FROM reads "
+    )
     with connect() as connection:
         if requested_ids is not None:
             unique_ids = list(dict.fromkeys(requested_ids))
             if not unique_ids:
                 return [], [], {}, [], []
             id_placeholders = ",".join("?" for _ in unique_ids)
-            rows_by_id = {
-                int(item["id"]): dict(item)
-                for item in connection.execute(
-                    "SELECT id,title,author,rating,read_at,source,created_at FROM reads "
-                    f"WHERE id IN ({id_placeholders})",
-                    unique_ids,
-                ).fetchall()
-            }
+            try:
+                rows_by_id = {
+                    int(item["id"]): dict(item)
+                    for item in connection.execute(
+                        f"{read_with_meta_select}WHERE r.id IN ({id_placeholders})",
+                        unique_ids,
+                    ).fetchall()
+                }
+            except sqlite3.OperationalError as exc:
+                if "no such table: read_metadata" not in str(exc).casefold():
+                    raise
+                rows_by_id = {
+                    int(item["id"]): dict(item)
+                    for item in connection.execute(
+                        f"{read_only_select}WHERE id IN ({id_placeholders})",
+                        unique_ids,
+                    ).fetchall()
+                }
             items = [
                 rows_by_id[read_id]
                 for read_id in unique_ids
                 if read_id in rows_by_id
             ]
         else:
-            items = [dict(item) for item in connection.execute(
-                "SELECT id,title,author,rating,read_at,source,created_at FROM reads "
-                f"ORDER BY {READS_RECENT_ORDER_SQL} LIMIT ? OFFSET ?",
-                (limit, offset),
-            ).fetchall()]
+            try:
+                items = [
+                    dict(item)
+                    for item in connection.execute(
+                        f"{read_with_meta_select}"
+                        f"ORDER BY {reads_recent_order_prefixed} LIMIT ? OFFSET ?",
+                        (limit, offset),
+                    ).fetchall()
+                ]
+            except sqlite3.OperationalError as exc:
+                if "no such table: read_metadata" not in str(exc).casefold():
+                    raise
+                items = [
+                    dict(item)
+                    for item in connection.execute(
+                        f"{read_only_select}"
+                        f"ORDER BY {READS_RECENT_ORDER_SQL} LIMIT ? OFFSET ?",
+                        (limit, offset),
+                    ).fetchall()
+                ]
         if not items:
             return [], [], {}, [], []
-        candidate_keys = list(dict.fromkeys(
-            normalize_key(item["title"], item["author"]) for item in items
-        ))
-        placeholders = ",".join("?" for _ in candidate_keys)
-        existing_candidates = (
-            [dict(item) for item in connection.execute(
-                "SELECT c.title,c.author,c.description,c.genres,c.status,"
-                "q.quality_score,q.quality_status,s.weight source_weight,s.name source_name "
+        quality_projection = _non_quarantine_quality_identity_projection(connection)
+        existing_candidates = [
+            dict(item)
+            for item in connection.execute(
+                "SELECT c.id,c.title,c.author,c.description,c.genres,c.status,"
+                "c.source_url,c.isbn13,c.isbn10,"
+                "q.quality_score,q.flags_json AS quality_flags_json,"
+                "q.audited_at AS quality_audited_at,"
+                "q.title_match AS quality_title_match,"
+                "q.author_match AS quality_author_match,"
+                f"{quality_projection},"
+                "s.weight source_weight,s.name source_name "
                 "FROM candidates c "
-                "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+                "JOIN candidate_quality q ON q.candidate_id=c.id "
                 "LEFT JOIN sources s ON s.id=c.source_id "
-                f"WHERE c.status!='new' AND c.normalized_key IN ({placeholders}) "
-                "ORDER BY c.updated_at DESC,c.id DESC",
-                candidate_keys,
-            ).fetchall()]
-            if candidate_keys else []
-        )
+                "WHERE q.quality_status='accepted' OR ("
+                "q.quality_status='rejected' AND ("
+                "q.flags_json LIKE '%\"read_overlap\"%' OR "
+                "q.flags_json LIKE '%\"shortlisted_overlap\"%' OR "
+                "q.flags_json LIKE '%\"duplicate_identity\"%'"
+                ")) "
+                "ORDER BY CASE WHEN q.quality_status='accepted' THEN 0 ELSE 1 END,"
+                "CASE WHEN c.status!='new' THEN 0 ELSE 1 END,"
+                "c.updated_at DESC,c.id DESC"
+            ).fetchall()
+        ]
         config, rated_reads, read_embedding_rows = _load_reading_history_rater_inputs(
             connection
         )
@@ -4320,29 +4711,64 @@ async def reading_history_scores(
     )
     if not items:
         return []
-    candidates_by_identity = {}
+
+    slice_metadata_rows = [
+        {
+            "read_id": item["id"],
+            "verified_work_id": item.get("rm_verified_work_id") or "",
+            "identity_provider": item.get("rm_identity_provider") or "",
+            "identity_provider_id": item.get("rm_identity_provider_id") or "",
+            "identity_hash": item.get("rm_identity_hash") or "",
+        }
+        for item in items
+        if item.get("rm_read_id") is not None
+        and str(item.get("rm_verified_work_id") or "").strip()
+    ]
+    projected_items = read_identity_rows_with_current_verified_work_ids(
+        items, slice_metadata_rows
+    )
+    verified_candidates: list[dict[str, Any]] = []
     for candidate in existing_candidates:
-        key = (str(candidate["title"]).strip().casefold(), str(candidate["author"]).strip().casefold())
-        candidates_by_identity.setdefault(key, candidate)
+        confidence = _verified_candidate_confidence(candidate)
+        if confidence is None:
+            continue
+        enriched = dict(candidate)
+        enriched["_verified_confidence"] = confidence
+        verified_candidates.append(enriched)
+
+    matches_by_read_id = _match_candidates_by_read_id(
+        projected_items, verified_candidates
+    )
     virtual_candidates = []
     for item in items:
-        key = (str(item["title"]).strip().casefold(), str(item["author"]).strip().casefold())
-        matched = candidates_by_identity.get(key)
+        matched_list = matches_by_read_id.get(int(item["id"]), ())
+        matched = matched_list[0] if matched_list else None
+        verified_meta = _verified_read_metadata_for_scoring(item)
+
+        cand_description = str(matched.get("description") or "") if matched else ""
+        meta_description = verified_meta["description"] if verified_meta else ""
+        description = cand_description if cand_description.strip() else meta_description
+
+        cand_genres = matched.get("genres", "[]") if matched else "[]"
+        meta_genres = verified_meta["genres"] if verified_meta else "[]"
+        genres = cand_genres if normalize_subjects(cand_genres) else meta_genres
+
+        cand_conf = float(matched["_verified_confidence"]) if matched else 0.0
+        meta_conf = float(verified_meta["catalog_confidence"]) if verified_meta else 0.0
+        catalog_confidence = (
+            max(cand_conf, meta_conf) if (matched or verified_meta) else 0.0
+        )
+
         virtual = {
             "id": -int(item["id"]),
             "title": item["title"],
             "author": item["author"],
-            "description": matched.get("description", "") if matched else "",
-            "genres": matched.get("genres", "[]") if matched else "[]",
+            "description": description,
+            "genres": genres,
             "source_weight": (matched.get("source_weight") or 1) if matched else 1,
+            "catalog_confidence": catalog_confidence,
         }
         if matched:
-            quality_score = float(matched.get("quality_score") or 0)
-            virtual["catalog_confidence"] = (
-                quality_score
-                if quality_score > 0
-                else 0.85 if matched.get("quality_status") == "accepted" else 0
-            )
             virtual["source_name"] = matched.get("source_name") or ""
         virtual_candidates.append(virtual)
 
