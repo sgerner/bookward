@@ -458,7 +458,7 @@ describe("status message formatters", () => {
         hasActiveFilter: false,
       }),
     ).toBe(
-      "No read books yet. Import a Goodreads or StoryGraph CSV, or a Goodreads read-shelf feed, in Settings to see your reading history here.",
+      "No read books yet. Import a CSV or TSV export from Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing—or a Goodreads read-shelf feed—in Settings to see your reading history here.",
     );
   });
 

@@ -31,9 +31,11 @@ from afterword_engine.identity import (
     ReadIdentityIndex,
     book_identity,
     book_identity_match_index,
+    book_row_exact_and_prefix_match_keys,
     book_row_identity_match_keys,
 )
 from afterword_engine.ingestion import read_identity_rows_with_current_verified_work_ids
+from afterword_engine.quality import active_decision_identity_index
 from afterword_engine.interaction_personalization import (
     load_cached_candidate_vectors,
     load_interaction_events,
@@ -427,20 +429,34 @@ def _score_eligible_candidates(connection: sqlite3.Connection) -> list[dict[str,
           AND s.enabled=1
     """
     read_history = [dict(item) for item in connection.execute("SELECT * FROM reads").fetchall()]
-    read_metadata_rows = [
-        dict(item)
-        for item in connection.execute(
-            "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
-            "FROM read_metadata WHERE verified_work_id!=''"
-        ).fetchall()
-    ]
+    try:
+        read_metadata_rows = [
+            dict(item)
+            for item in connection.execute(
+                "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
+                "FROM read_metadata WHERE verified_work_id!=''"
+            ).fetchall()
+        ]
+    except sqlite3.OperationalError as exc:
+        if "no such table: read_metadata" not in str(exc).casefold():
+            raise
+        read_metadata_rows = []
     read_identity_index = ReadIdentityIndex.from_reads(
         read_identity_rows_with_current_verified_work_ids(read_history, read_metadata_rows)
     )
-    return [
-        dict(item) for item in connection.execute(query).fetchall()
-        if not read_identity_index.matches(dict(item))
-    ]
+    decision_index = active_decision_identity_index(connection)
+    eligible: list[dict[str, Any]] = []
+    for item in connection.execute(query).fetchall():
+        row_dict = dict(item)
+        candidate_keys = book_row_exact_and_prefix_match_keys(row_dict)
+        if read_identity_index.matches(row_dict, candidate_keys=candidate_keys):
+            continue
+        if row_dict.get("status") != "maybe_later" and decision_index.matches_keys(
+            *candidate_keys
+        ):
+            continue
+        eligible.append(row_dict)
+    return eligible
 
 
 def _vector_record(
@@ -658,7 +674,7 @@ def _recomputed_arms(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     rated_reads = [
         dict(item) for item in connection.execute(
-            "SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id"
+            "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id"
         ).fetchall()
     ]
     active = _score_eligible_candidates(connection)
@@ -1054,7 +1070,7 @@ def _run_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             events = load_interaction_events(connection)
             rated_reads = [
                 dict(item) for item in connection.execute(
-                    "SELECT * FROM reads WHERE rating BETWEEN 1 AND 5 ORDER BY id"
+                    "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id"
                 ).fetchall()
             ]
             active = _score_eligible_candidates(connection)
