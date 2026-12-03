@@ -443,7 +443,8 @@ describe('split notification channels', () => {
 		expect(snapshots).toHaveLength(countBeforeDismiss + 1);
 		expect(channels.getState()).toEqual({
 			transientNotice: null,
-			undoBanner: null
+			undoBanner: null,
+			undoBanners: []
 		});
 
 		// Subsequent transient notice still schedules normal auto-dismiss because pause flags were reset.
