@@ -634,4 +634,86 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(settingsSsr).not.toContain("No read books imported yet");
     expect(settingsSsr).toContain(">7<");
   });
+
+  it("renders neutral continuation cards and load-more controls instead of false empty states during SSR when recommendations_has_more or decisions_has_more is true", async () => {
+    mockPage.url = new URL("http://bookward.test/");
+    mockPage.shallow = null;
+    const discoverPagedSsr = render(Page, {
+      props: {
+        data: (await load({
+          url: mockPage.url,
+          data: {
+            ...createPageData(),
+            books: [],
+            recommendations_has_more: true,
+            readCount: 12,
+            priorDecisionCount: 4,
+            preparation: { active: false, scanning: false, scoring: false },
+          } as never,
+        } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(discoverPagedSsr).toContain("More recommendations available");
+    expect(discoverPagedSsr).toContain("Load more");
+    expect(discoverPagedSsr).not.toContain("You are all caught up");
+    expect(discoverPagedSsr).not.toContain("Set up your recommendations");
+
+    mockPage.url = new URL("http://bookward.test/?view=decisions");
+    mockPage.shallow = null;
+    const decisionsAllPagedSsr = render(Page, {
+      props: {
+        data: (await load({
+          url: mockPage.url,
+          data: {
+            ...createPageData(),
+            decisions: [],
+            decisions_has_more: true,
+          } as never,
+        } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(decisionsAllPagedSsr).toContain("More past decisions available");
+    expect(decisionsAllPagedSsr).toContain("Load more decisions");
+    expect(decisionsAllPagedSsr).not.toContain("No past decisions");
+
+    mockPage.url = new URL("http://bookward.test/?view=decisions&filter=maybe_later");
+    mockPage.shallow = null;
+    const deferredPagedSsr = render(Page, {
+      props: {
+        data: (await load({
+          url: mockPage.url,
+          data: {
+            ...createPageData(),
+            decisions: [],
+            decisions_has_more: true,
+          } as never,
+        } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(deferredPagedSsr).toContain("More deferred books available");
+    expect(deferredPagedSsr).toContain("Load more decisions");
+    expect(deferredPagedSsr).not.toContain("No deferred books");
+
+    mockPage.url = new URL("http://bookward.test/?view=decisions&filter=rejected");
+    mockPage.shallow = null;
+    const rejectedPagedSsr = render(Page, {
+      props: {
+        data: (await load({
+          url: mockPage.url,
+          data: {
+            ...createPageData(),
+            decisions: [],
+            decisions_has_more: true,
+          } as never,
+        } as never)) as never,
+        form: null,
+      },
+    }).body;
+    expect(rejectedPagedSsr).toContain("More passed books available");
+    expect(rejectedPagedSsr).toContain("Load more decisions");
+    expect(rejectedPagedSsr).not.toContain("No passed books");
+  });
 });
