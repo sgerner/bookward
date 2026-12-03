@@ -154,7 +154,6 @@
     PageSource,
     RemoveReadBookItem,
   } from "#lib/components/reader/types.js";
-  import { getSharedRatingSession } from "#lib/components/reader/shared-rating-session.js";
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
   import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
