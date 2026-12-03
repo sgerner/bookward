@@ -2769,6 +2769,179 @@ def test_indexed_impression_lookup_preserves_day_strictness_microseconds_offsets
     )
 
 
+def test_bulk_feedback_per_item_run_ids_and_fallback_evidence_archiving(database):
+    with transaction() as con:
+        source_id = con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        cand_a = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Mixed Batch A','Author A',94,'recommended',?,'mixed batch a')",
+            (source_id,),
+        ).lastrowid
+        cand_b = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Mixed Batch B','Author B',89,'recommended',?,'mixed batch b')",
+            (source_id,),
+        ).lastrowid
+        cand_fallback = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Mixed Batch Fallback','Author C',85,'recommended',?,'mixed batch fallback')",
+            (source_id,),
+        ).lastrowid
+        cand_unimpressed = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Mixed Batch Unimpressed','Author D',81,'recommended',?,'mixed batch unimpressed')",
+            (source_id,),
+        ).lastrowid
+
+    run_a = create_recommendation_run([{"id": cand_a, "score": 94}])
+    run_b = create_recommendation_run([{"id": cand_b, "score": 89}])
+    run_fallback = create_recommendation_run([{"id": cand_fallback, "score": 85}])
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        saved = client.post(
+            "/api/recommendations/bulk-feedback",
+            json={
+                "ids": [cand_a, cand_b, cand_fallback, cand_unimpressed],
+                "action": "save",
+                "run_ids": {str(cand_a): run_a, str(cand_b): run_b},
+            },
+        )
+        assert saved.status_code == 200
+        assert saved.json()["updated"] == 4
+
+    for cid, expected_run in ((cand_a, run_a), (cand_b, run_b)):
+        ev = row(
+            "SELECT id, run_id, source FROM recommendation_events WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+            (cid,),
+        )
+        assert ev["run_id"] == expected_run
+        assert ev["source"] == "ui"
+        live_out = row("SELECT label, confidence FROM recommendation_outcomes WHERE event_id=?", (ev["id"],))
+        arch_out = row(
+            "SELECT label, confidence FROM recommendation_evidence_outcomes WHERE run_id=? AND candidate_id=?",
+            (expected_run, cid),
+        )
+        assert live_out == {"label": 1.0, "confidence": 0.8}
+        assert arch_out == {"label": 1.0, "confidence": 0.8}
+
+    fb_ev = row(
+        "SELECT id, run_id FROM recommendation_events WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+        (cand_fallback,),
+    )
+    assert fb_ev["run_id"] is None
+    assert row(
+        "SELECT i.run_id, o.label, o.confidence FROM recommendation_outcomes o "
+        "JOIN recommendation_impressions i ON i.id=o.impression_id "
+        "WHERE o.event_id=?",
+        (fb_ev["id"],),
+    ) == {"run_id": run_fallback, "label": 1.0, "confidence": 0.5}
+    assert row(
+        "SELECT COUNT(*) count FROM recommendation_evidence_outcomes WHERE run_id=? AND candidate_id=?",
+        (run_fallback, cand_fallback),
+    )["count"] == 0
+
+    unimpressed_ev = row(
+        "SELECT id FROM recommendation_events WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+        (cand_unimpressed,),
+    )
+    assert row(
+        "SELECT COUNT(*) count FROM recommendation_outcomes WHERE event_id=?",
+        (unimpressed_ev["id"],),
+    )["count"] == 0
+
+
+def test_api_v1_feedback_and_undo_record_api_v1_provenance(database):
+    recs, run_id = tracked_recommendations()
+    first_id = recs[0]["id"]
+    second_id = recs[1]["id"]
+    third_id = recs[2]["id"]
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        token = client.post(
+            "/api/settings/api-tokens", json={"name": "External Client"}
+        ).json()["token"]
+        v1_headers = {"Authorization": f"Bearer {token}"}
+
+        single = client.post(
+            f"/api/v1/recommendations/{first_id}/feedback",
+            headers=v1_headers,
+            json={"action": "save", "run_id": run_id},
+        )
+        assert single.status_code == 200
+        single_decision_id = single.json()["decision_id"]
+
+        single_undo = client.post(
+            f"/api/v1/recommendations/{first_id}/undo",
+            headers=v1_headers,
+            json={"decision_id": single_decision_id},
+        )
+        assert single_undo.status_code == 200
+
+        bulk = client.post(
+            "/api/v1/recommendations/bulk-feedback",
+            headers=v1_headers,
+            json={
+                "ids": [second_id, third_id],
+                "action": "save",
+                "run_ids": {str(second_id): run_id, str(third_id): run_id},
+            },
+        )
+        assert bulk.status_code == 200
+        bulk_decisions = bulk.json()["decisions"]
+
+        second_restore = client.post(
+            f"/api/v1/recommendations/{second_id}/feedback",
+            headers=v1_headers,
+            json={"action": "restore"},
+        )
+        assert second_restore.status_code == 200
+        second_restore_decision = {
+            "id": second_id,
+            "decision_id": second_restore.json()["decision_id"],
+        }
+
+        # Submit older save decision before newer restore decision on second_id
+        # to verify per-candidate LIFO ordering in bulk-undo (#400 coordination).
+        all_bulk_decisions = [*bulk_decisions, second_restore_decision]
+        bulk_undo = client.post(
+            "/api/v1/recommendations/bulk-undo",
+            headers=v1_headers,
+            json={"decisions": all_bulk_decisions},
+        )
+        assert bulk_undo.status_code == 200
+        assert bulk_undo.json()["undone"] == 3
+
+    assert row("SELECT status FROM candidates WHERE id=?", (second_id,))["status"] == "recommended"
+    assert row("SELECT status FROM candidates WHERE id=?", (third_id,))["status"] == "recommended"
+    assert row(
+        "SELECT source FROM recommendation_events WHERE event_key=?",
+        (f"feedback:{single_decision_id}",),
+    )["source"] == "api_v1"
+    assert row(
+        "SELECT source FROM recommendation_events WHERE event_key=?",
+        (f"undo-feedback:{single_decision_id}",),
+    )["source"] == "api_v1_undo"
+    assert row(
+        "SELECT source FROM recommendation_evidence_events WHERE event_key=? ORDER BY revision ASC LIMIT 1",
+        (f"feedback:{single_decision_id}",),
+    )["source"] == "api_v1"
+    assert row(
+        "SELECT source FROM recommendation_evidence_events WHERE event_key=? ORDER BY revision DESC LIMIT 1",
+        (f"feedback:{single_decision_id}",),
+    )["source"] == "api_v1_undo"
+
+    for item in all_bulk_decisions:
+        dec_id = item["decision_id"]
+        assert row(
+            "SELECT source FROM recommendation_events WHERE event_key=?",
+            (f"feedback:{dec_id}",),
+        )["source"] == "api_v1"
+        assert row(
+            "SELECT source FROM recommendation_events WHERE event_key=?",
+            (f"undo-feedback:{dec_id}",),
+        )["source"] == "api_v1_undo"
+
+
 def test_unrated_rss_and_csv_syncs_preserve_attributed_rating_outcomes(database, monkeypatch):
     import afterword_engine.ingestion as ingestion_module
     from afterword_engine.ingestion import import_csv, import_goodreads_rss
@@ -5177,11 +5350,12 @@ def test_learning_digest_and_evaluation_share_identical_reversal_semantics(datab
             assert verify_decision_evidence_replay(load_decision_evidence(con, run_id))[
                 "matches_archived"
             ] is True
-        # Evaluation: Alpha restored to 1.0, Beta unlabeled!
+        # Evaluation: Alpha restored to 1.0 on run_id, Beta and unacted digest_review impressions unlabeled!
         rows_4 = load_rows(database)
-        eval_4 = {r["candidate_id"]: r["label"] for r in rows_4}
+        eval_4 = {r["candidate_id"]: r["label"] for r in rows_4 if r["run_id"] == run_id}
         assert eval_4[cand_a_id] == 1.0
         assert eval_4[cand_b_id] is None
+        assert all(r["label"] is None for r in rows_4 if r["run_id"] != run_id)
         diag_4 = signal_diagnostics(rows_4)["shortlist_intent"]
         assert diag_4["labeled_impressions"] == 1
         assert diag_4["positive_impressions"] == 1
@@ -5229,7 +5403,7 @@ def test_learning_digest_and_evaluation_share_identical_reversal_semantics(datab
             cand_b_id
         ]
 
-        # Evaluation primary outcome on Alpha is now rating_negative (0.0 @ 1.0)!
+        # Evaluation primary outcome on Alpha's latest impression is now rating_negative (0.0 @ 1.0)!
         eval_5 = {r["candidate_id"]: r for r in load_rows(database)}
         assert eval_5[cand_a_id]["label_kind"] == "rating_negative"
         assert eval_5[cand_a_id]["label"] == pytest.approx(0.0)

@@ -2663,13 +2663,14 @@ describe("page actions", () => {
 
   it("hydrates full Digest Review picks beyond the initial 24 Discover page and exposes full-pool genres", async () => {
     const overview = {
-      recommendation_run_id: "run-9999",
+      recommendation_run_id: "",
       recommendations_has_more: true,
       recommendation_genres: ["Fantasy", "Xenolinguistics"],
       decision_genres: ["Historical Fiction", "Solarpunk"],
       recommendations: [
         {
           id: 1,
+          recommendation_run_id: "",
           title: "Top Ranked Pick",
           author: "Writer One",
           description: "In page one",
@@ -2678,8 +2679,8 @@ describe("page actions", () => {
           release_date: "2026-09-01",
           date_kind: "day",
           genres: ["Fantasy"],
-          score: 95,
-          explanation: ["Strong match"],
+          score: 91,
+          explanation: ["Base match"],
           status: "recommended",
           source_name: "Feed A",
         },
@@ -2703,10 +2704,17 @@ describe("page actions", () => {
       period: "2026-W39",
       ids: [1, 30],
       found: true,
+      recommendation_run_id: "run-digest-2026w39",
       items: [
-        overview.recommendations[0],
+        {
+          ...overview.recommendations[0],
+          score: 95,
+          explanation: ["Strong match"],
+          recommendation_run_id: "run-digest-2026w39",
+        },
         {
           id: 30,
+          recommendation_run_id: "run-digest-2026w39",
           title: "Rank Thirty Digest Gem",
           author: "Writer Thirty",
           description: "Ranked below page one",
@@ -2715,7 +2723,7 @@ describe("page actions", () => {
           release_date: "2026-09-15",
           date_kind: "day",
           genres: ["Xenolinguistics"],
-          score: 83,
+          score: 88,
           explanation: ["Digest standout"],
           status: "recommended",
           source_name: "Feed B",
@@ -2762,14 +2770,30 @@ describe("page actions", () => {
       expect.objectContaining({
         id: 1,
         title: "Top Ranked Pick",
-        recommendation_run_id: "run-9999",
+        score: 95,
+        recommendation_run_id: "run-digest-2026w39",
       }),
       expect.objectContaining({
         id: 30,
         title: "Rank Thirty Digest Gem",
-        recommendation_run_id: "",
+        score: 88,
+        recommendation_run_id: "run-digest-2026w39",
       }),
     ]);
+    const overviewCall = fetchMock.mock.calls.find(([input]) =>
+      String(input).includes("/api/overview"),
+    );
+    expect(String(overviewCall?.[0])).toContain(
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=discover&track_recommendations=false",
+    );
+    expect(
+      fetchMock.mock.calls.some(([input]) => String(input).endsWith("/api/backups")),
+    ).toBe(false);
+    expect(
+      fetchMock.mock.calls.some(([input]) =>
+        String(input).endsWith("/api/candidates/quality"),
+      ),
+    ).toBe(false);
   });
 
   it("marks unknown digest periods unrequested and returns an empty digestReview.books slice", async () => {
@@ -2818,6 +2842,12 @@ describe("page actions", () => {
       ids: [],
       books: [],
     });
+    const overviewCall = fetchMock.mock.calls.find(([input]) =>
+      String(input).includes("/api/overview"),
+    );
+    expect(String(overviewCall?.[0])).toBe(
+      "http://127.0.0.1:8000/api/overview?recommendation_limit=24&decision_limit=24&view=discover",
+    );
   });
 
   it("exposes database storage and evidence quota metrics and compacts storage online", async () => {
@@ -3226,6 +3256,59 @@ describe("page actions", () => {
       ids: [7, 8],
       action: "save",
       run_id: "run-digest-1",
+    });
+  });
+
+  it("forwards per-item run_ids for mixed shortlistBulk selections without dropping valid run attribution", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          updated: 3,
+          decisions: [
+            { id: 7, decision_id: 31 },
+            { id: 30, decision_id: 32 },
+            { id: 42, decision_id: 33 },
+          ],
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.append("ids", "7");
+    body.append("run_ids", "7:run-digest-a");
+    body.append("ids", "30");
+    body.append("run_ids", "30:run-digest-b");
+    body.append("ids", "42");
+    const result = await actions.shortlistBulk!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(result).toEqual({
+      message: "3 books added to your shortlist.",
+      undo_decisions: [
+        { id: 7, decision_id: 31 },
+        { id: 30, decision_id: 32 },
+        { id: 42, decision_id: 33 },
+      ],
+      undo_label: "shortlisting 3 books",
+      delta: {
+        books: [
+          { id: 7, status: "saved" },
+          { id: 30, status: "saved" },
+          { id: 42, status: "saved" },
+        ],
+      },
+    });
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      ids: [7, 30, 42],
+      action: "save",
+      run_ids: {
+        "7": "run-digest-a",
+        "30": "run-digest-b",
+      },
     });
   });
 
@@ -5595,13 +5678,16 @@ describe("page actions", () => {
       requestedPaths.push(pathWithQuery);
       if (parsed.pathname === "/api/overview") {
         const view = parsed.searchParams.get("view") ?? "discover";
+        const tracked =
+          parsed.searchParams.get("track_recommendations") !== "false";
         return Promise.resolve(
           new Response(
             JSON.stringify(
               baseOverview({
-                recommendation_run_id: view === "discover" ? "run-disc-1" : "",
+                recommendation_run_id:
+                  view === "discover" && tracked ? "run-disc-1" : "",
                 hydrated: {
-                  discover: view === "discover",
+                  discover: view === "discover" && tracked,
                   saved: view === "saved",
                   decisions:
                     view === "decisions" &&
@@ -5718,7 +5804,7 @@ describe("page actions", () => {
     expect(settingsData.catalogQuality?.identifiers.total).toBe(0);
     expect(settingsData.digestReview.requested).toBe(false);
 
-    // 4. Discover with digest_period requests view=discover and /api/digest/review
+    // 4. Discover with digest_period requests /api/digest/review and suppresses Discover run tracking on /api/overview
     requestedPaths.length = 0;
     const discoverDigest = (await load({
       url: new URL("http://afterword.test/?digest=1&digest_period=2026-W40"),
@@ -5730,10 +5816,10 @@ describe("page actions", () => {
     };
     expect(requestedPaths.sort()).toEqual([
       "/api/digest/review?period=2026-W40",
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=discover",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=discover&track_recommendations=false",
     ]);
-    expect(discoverDigest.recommendation_run_id).toBe("run-disc-1");
-    expect(discoverDigest.hydrated.discover).toBe(true);
+    expect(discoverDigest.recommendation_run_id).toBe("");
+    expect(discoverDigest.hydrated.discover).toBe(false);
     expect(discoverDigest.digestReview).toMatchObject({
       requested: true,
       ids: [101],
@@ -5758,5 +5844,103 @@ describe("page actions", () => {
       caughtError = err;
     }
     expect(isHttpError(caughtError, 503)).toBe(true);
+  });
+
+  it("scopes recommendation_run_id to recommended items and keeps digest=1 without digest_period free of digest review fetches", async () => {
+    const overview = {
+      recommendation_run_id: "run-discover-9000",
+      recommendations: [
+        {
+          id: 101,
+          recommendation_run_id: "run-discover-9000",
+          title: "Unread Discover Pick",
+          author: "Author One",
+          description: "Summary",
+          cover_url: "",
+          source_url: "https://books.example/101",
+          release_date: "2026-10-01",
+          date_kind: "day",
+          genres: ["Science Fiction"],
+          score: 93,
+          metadata_confidence: 0.9,
+          explanation: ["Matches rated books"],
+          status: "recommended",
+          source_name: "Feed A",
+        },
+        {
+          id: 102,
+          recommendation_run_id: "run-stale-saved",
+          title: "Already Shortlisted Pick",
+          author: "Author Two",
+          description: "Summary",
+          cover_url: "",
+          source_url: "https://books.example/102",
+          release_date: "2026-10-02",
+          date_kind: "day",
+          genres: ["Fantasy"],
+          score: 89,
+          metadata_confidence: 0.9,
+          explanation: ["Trusted list"],
+          status: "saved",
+          source_name: "Feed B",
+        },
+      ],
+      decisions: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(overview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const loaded = (await load({
+      url: new URL("http://afterword.test/?view=discover&digest=1"),
+      locals: { user: null },
+    } as never)) as {
+      books: Array<{ id: number; status: string; recommendation_run_id: string }>;
+      digestReview: { requested: boolean; ids: number[]; books: unknown[] };
+    };
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toContain(
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=discover",
+    );
+    expect(String(fetchMock.mock.calls[0][0])).not.toContain("track_recommendations=false");
+    expect(loaded.digestReview).toEqual({
+      requested: false,
+      ids: [],
+      books: [],
+    });
+    expect(loaded.books.map((book) => ({
+      id: book.id,
+      status: book.status,
+      recommendation_run_id: book.recommendation_run_id,
+    }))).toEqual([
+      {
+        id: 101,
+        status: "recommended",
+        recommendation_run_id: "run-discover-9000",
+      },
+      {
+        id: 102,
+        status: "saved",
+        recommendation_run_id: "",
+      },
+    ]);
   });
 });
