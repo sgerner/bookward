@@ -409,12 +409,20 @@ def _event_label(event: dict[str, Any]) -> tuple[float | None, float]:
             rating = float(event.get("value"))
         except (TypeError, ValueError):
             return None, 0.0
-        if not math.isfinite(rating):
+        if not math.isfinite(rating) or rating <= 0:
             return None, 0.0
-        if rating >= 4:
-            return 1.0, 1.0 if rating >= 5 else 0.85
-        if 0 < rating <= 2:
-            return 0.0, 1.0 if rating <= 1 else 0.85
+        if rating >= 3.5:
+            if rating >= 5:
+                return 1.0, 1.0
+            if rating >= 4:
+                return 1.0, 0.85
+            return 1.0, 0.7
+        if rating <= 2.5:
+            if rating <= 1:
+                return 0.0, 1.0
+            if rating <= 2:
+                return 0.0, 0.85
+            return 0.0, 0.7
     # Three-star and unrated reads are neutral. Opens, searches, and missing
     # actions are not satisfaction labels.
     return None, 0.0

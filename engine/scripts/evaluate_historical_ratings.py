@@ -119,8 +119,8 @@ def metrics(ratings, predictions):
     predictions = np.asarray(predictions, dtype=np.float64)
     residual = predictions - ratings
     rho = spearmanr(ratings, predictions).statistic if len(np.unique(ratings)) > 1 and len(np.unique(predictions)) > 1 else None
-    gain = 2 ** (ratings - 1) - 1
-    positive, negative = predictions[ratings >= 4], predictions[ratings < 4]
+    gain = np.maximum(0.0, 2 ** (ratings - 1) - 1)
+    positive, negative = predictions[ratings >= 3.5], predictions[ratings < 3.5]
     auc = ((positive[:, None] > negative).sum() + .5 * (positive[:, None] == negative).sum()) / (len(positive) * len(negative)) if len(positive) and len(negative) else None
     return {
         "count": int(len(ratings)),
@@ -155,8 +155,8 @@ def _score_deciles(ratings: np.ndarray, scores: np.ndarray) -> list[dict[str, fl
     for index, cohort in enumerate(np.array_split(order, 10), start=1):
         count = int(len(cohort))
         cohort_ratings = ratings[cohort]
-        high_count = int(np.sum(cohort_ratings >= 4))
-        low_count = int(np.sum(cohort_ratings <= 2))
+        high_count = int(np.sum(cohort_ratings >= 3.5))
+        low_count = int(np.sum((cohort_ratings > 0) & (cohort_ratings <= 2.5)))
         deciles.append({
             "decile": index,
             "count": count,
@@ -192,14 +192,14 @@ def raw_ranking_metrics(ratings, scores):
             "score_deciles": _score_deciles(ratings, scores),
         }
 
-    gains = 2 ** (ratings - 1) - 1
+    gains = np.maximum(0.0, 2 ** (ratings - 1) - 1)
     rho = (
         spearmanr(ratings, scores).statistic
         if len(np.unique(ratings)) > 1 and len(np.unique(scores)) > 1
         else None
     )
-    high = ratings >= 4
-    low = ratings <= 2
+    high = ratings >= 3.5
+    low = (ratings > 0) & (ratings <= 2.5)
     non_neutral = high | low
     high_top_20, _ = tail_metrics_at_k(scores, high, k=20, lowest=False)
     low_bottom_20, _ = tail_metrics_at_k(scores, low, k=20, lowest=True)
