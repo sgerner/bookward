@@ -28,6 +28,7 @@ import {
   shouldNavigateForWorkspaceReload,
   shouldRefillDrainedSlice,
   shouldReloadForSourceToggle,
+  shouldResetReadingHistoryAfterAction,
   sortReadingHistory,
   splitOverviewBooks,
   type DecisionFilter,
@@ -2459,4 +2460,14 @@ describe("scoped overview hydration, shortlist delta counts, and active-view rel
       }),
     ).toBe(true);
   });
+});
+
+it("clears cached reading history scores after embedding actions and preserves existing reset rules", () => {
+  expect(shouldResetReadingHistoryAfterAction("embeddings", false)).toBe(true);
+  expect(shouldResetReadingHistoryAfterAction("rebuild-embeddings", false)).toBe(true);
+  expect(shouldResetReadingHistoryAfterAction("read-42", false)).toBe(true);
+  expect(shouldResetReadingHistoryAfterAction("shortlist-read-7", false)).toBe(true);
+  expect(shouldResetReadingHistoryAfterAction("goodreads-rss", true)).toBe(true);
+  expect(shouldResetReadingHistoryAfterAction("goodreads-rss", false)).toBe(false);
+  expect(shouldResetReadingHistoryAfterAction("save-42", true)).toBe(false);
 });

@@ -3212,6 +3212,9 @@ def _prepare_tracked_recommendations(
     }
     can_personalize = status in (None, "", "all", "recommended")
     fallback_triggered = False
+    candidate_match_keys: dict[
+        int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+    ] = {}
     if can_personalize:
         try:
             # Score the full eligible recommendation pool before pagination so
@@ -3227,6 +3230,7 @@ def _prepare_tracked_recommendations(
                 include_imported=include_imported,
                 candidate_ids=candidate_ids,
                 format_urls=False,
+                candidate_match_keys=candidate_match_keys,
             )
             if not is_filtered:
                 base_pool = [dict(item) for item in ranked]
@@ -3331,6 +3335,7 @@ def _prepare_tracked_recommendations(
                 identity_context=identity_context,
                 decision_index=decision_index,
                 include_imported=include_imported,
+                candidate_match_keys=candidate_match_keys,
                 candidate_ids=candidate_ids,
             )
             learning_metadata = {
@@ -3383,6 +3388,7 @@ def _prepare_tracked_recommendations(
         "personalized_pool": personalized_pool,
         "ranked": ranked,
         "recommendations": recommendations,
+        "candidate_match_keys": candidate_match_keys,
         "interaction_events": interaction_events,
         "cached_vectors": cached_vectors,
         "document_hashes": document_hashes,
@@ -3637,6 +3643,7 @@ def _complete_tracked_recommendations(
         surface=surface,
         ranking_metadata=learning_metadata,
         discovery_slate_metadata=discovery_metadata,
+        candidate_match_keys=prepared.get("candidate_match_keys"),
     )
     performance_logger.info(
         "bookward_recommendation_persist elapsed_ms=%.1f",
@@ -5185,6 +5192,10 @@ def _recommendation_rows(
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
     include_imported: bool = False,
+    candidate_match_keys: dict[
+        int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+    ]
+    | None = None,
     candidate_ids: Sequence[int] | None = None,
 ):
     if candidate_ids is not None:
@@ -5311,6 +5322,8 @@ def _recommendation_rows(
             continue
         if item["status"] == "recommended":
             seen_recommendations.add_keys(exact_keys, prefix_keys)
+        if candidate_match_keys is not None and item.get("id") is not None:
+            candidate_match_keys[int(item["id"])] = (exact_keys, prefix_keys)
         visible.append(item)
     if has_filters:
         visible = [
@@ -5396,6 +5409,10 @@ def recommendation_list(
     include_imported: bool = False,
     candidate_ids: Sequence[int] | None = None,
     format_urls: bool = True,
+    candidate_match_keys: dict[
+        int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+    ]
+    | None = None,
 ):
     effective_include_imported = include_imported or status in {"saved", "imported", "all"}
     if identity_context is None and status not in {"saved", "imported"}:
@@ -5411,6 +5428,7 @@ def recommendation_list(
             genre=genre,
             identity_context=identity_context,
             decision_index=decision_index,
+            candidate_match_keys=candidate_match_keys,
             candidate_ids=candidate_ids,
         )
         result.extend(
@@ -5423,6 +5441,7 @@ def recommendation_list(
                 identity_context=identity_context,
                 decision_index=decision_index,
                 include_imported=effective_include_imported,
+                candidate_match_keys=candidate_match_keys,
                 candidate_ids=candidate_ids,
             )
         )
@@ -5444,6 +5463,7 @@ def recommendation_list(
             identity_context=identity_context,
             decision_index=decision_index,
             include_imported=effective_include_imported,
+            candidate_match_keys=candidate_match_keys,
             candidate_ids=candidate_ids,
         )
     provenance_series_map = _load_candidate_provenance_series_tags(

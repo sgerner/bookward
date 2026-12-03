@@ -1682,14 +1682,27 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
 
     # 3) Empty RSS shelf sync purges RSS-only shelf evidence (`rss_batch` + `rss_run`),
     #    while preserving CSV shelf rows and CSV shelf evidence (`csv_removed_batch` + `csv_removed_run`).
+    import zlib
+
+    decompress_calls: list[int] = []
+    real_decompress = zlib.decompress
+
+    def _spy_decompress(data: bytes, *args, **kwargs) -> bytes:
+        decompress_calls.append(len(data))
+        return real_decompress(data, *args, **kwargs)
+
+    monkeypatch.setattr(zlib, "decompress", _spy_decompress)
+
     async def rss_empty(url: str, **kwargs):
         return empty_xml, "application/xml"
 
     monkeypatch.setattr("afterword_engine.ingestion.fetch_bytes", rss_empty)
+    decompress_calls.clear()
     assert asyncio.run(import_goodreads_shelves(rss_url)) == {
         "to-read": 0,
         "currently-reading": 0,
     }
+    assert decompress_calls == []
     with connect() as con:
         assert (
             con.execute(
@@ -1733,7 +1746,9 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
     assert rss_batch_2 is not None
     with TestClient(app, headers=authenticated_headers()) as client:
         assert client.put("/api/settings/goodreads-rss", json={"url": rss_url}).status_code == 200
+        decompress_calls.clear()
         assert client.put("/api/settings/goodreads-rss", json={"url": ""}).status_code == 200
+        assert decompress_calls == []
     with connect() as con:
         assert (
             con.execute(
@@ -1769,7 +1784,9 @@ def test_source_scoped_shelf_deletes_purge_only_removed_source_evidence(
         "Anchor Read,Anchor Author,5,2025/05/01,2025/04/01,read,\n"
         "CSV Kept Boosted,Author Kept,0,,2026/01/11,to-read,\n"
     ).encode("utf-8")
+    decompress_calls.clear()
     assert import_goodreads_csv(csv_after_drop) == 1
+    assert decompress_calls == []
     with connect() as con:
         assert (
             con.execute(
@@ -2167,6 +2184,15 @@ def test_purge_deleted_shelf_evidence_does_not_collide_with_remaining_or_read_se
         ).fetchone()[0]
 
     # Re-import CSV dropping Gunslinger from to-read while keeping Waste Lands (read) and Drawing (to-read).
+    import zlib
+
+    monkeypatch.setattr(
+        zlib,
+        "decompress",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("zlib.decompress must not be called during indexed shelf purge")
+        ),
+    )
     csv_after = (
         "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
         "The Dark Tower: The Waste Lands,Stephen King,5,2025/05/01,2025/04/01,read,\n"
@@ -3655,6 +3681,404 @@ def test_importing_each_new_tracker_format_preserves_goodreads_and_storygraph_sh
     }
     with connect() as con:
         assert _snapshot_by_source(con) == expected_shelves_by_source
+
+
+def test_shelf_transition_to_currently_reading_purges_stale_to_read_evidence_with_zero_decompress(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import zlib
+
+    from afterword_engine.database import connect, transaction
+    from afterword_engine.main import tracked_recommendations
+
+    db_path = tmp_path / "shelf_transition_purge.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) "
+            "VALUES(999, 'Curated', 'https://example.com/feed', 'rss', 1)"
+        )
+        for cid, title, author, isbn in (
+            (301, "CSV Transition Novel", "Alice Example", "9780316769488"),
+            (302, "RSS Transition Novel", "Bob Example", "9780593135204"),
+            (303, "Steady Queue Novel", "Carol Example", "9780441172719"),
+        ):
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, description, genres, status, normalized_key) "
+                "VALUES(?, 999, ?, ?, 'Speculative fiction', '[\"sci-fi\"]', 'new', ?)",
+                (cid, title, author, normalize_key(title, author)),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, "
+                "metadata_confidence=1.0, isbn13=? WHERE candidate_id=?",
+                (isbn, cid),
+            )
+
+    # 1. Import CSV with 301 & 303 on to-read, score & serve each separately.
+    csv_initial = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "Anchor Completed Read,Anchor Writer,5,2025/05/01,2025/04/01,read,\n"
+        "CSV Transition Novel,Alice Example,0,,2026/01/10,to-read,=\"9780316769488\"\n"
+        "Steady Queue Novel,Carol Example,0,,2026/01/11,to-read,=\"9780441172719\"\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(csv_initial) == 1
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected' WHERE id IN (302, 303)")
+    assert asyncio.run(score_all("local", "hashing-768")) == 1
+    with connect() as con:
+        _, csv_run = tracked_recommendations(status="recommended", limit=10, offset=0, connection=con)
+        csv_batch = con.execute("SELECT score_batch_id FROM candidates WHERE id=301").fetchone()[0]
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected' WHERE id=301")
+        con.execute("UPDATE candidates SET status='new', score=0.0 WHERE id=303")
+    assert asyncio.run(score_all("local", "hashing-768")) == 1
+    with connect() as con:
+        _, steady_run = tracked_recommendations(status="recommended", limit=10, offset=0, connection=con)
+        steady_batch = con.execute("SELECT score_batch_id FROM candidates WHERE id=303").fetchone()[0]
+
+    # Transition 301 from to-read -> currently-reading in CSV:
+    # retains Goodreads shelf presence without purging csv_batch & csv_run; subsequently
+    # removing 301 from CSV shelves purges csv_batch & csv_run with zero zlib.decompress.
+    decompress_calls: list[int] = []
+    real_decompress = zlib.decompress
+    monkeypatch.setattr(
+        zlib,
+        "decompress",
+        lambda data, *a, **kw: (decompress_calls.append(len(data)) or real_decompress(data, *a, **kw)),
+    )
+    csv_transition = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "Anchor Completed Read,Anchor Writer,5,2025/05/01,2025/04/01,read,\n"
+        "CSV Transition Novel,Alice Example,0,,2026/01/10,currently-reading,=\"9780316769488\"\n"
+        "Steady Queue Novel,Carol Example,0,,2026/01/11,to-read,=\"9780441172719\"\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(csv_transition) == 1
+    assert decompress_calls == []
+
+    with connect() as con:
+        assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (csv_batch,)).fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (csv_run,)).fetchone() is not None
+
+    csv_removed = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "Anchor Completed Read,Anchor Writer,5,2025/05/01,2025/04/01,read,\n"
+        "Steady Queue Novel,Carol Example,0,,2026/01/11,to-read,=\"9780441172719\"\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(csv_removed) == 1
+    assert decompress_calls == []
+
+    with connect() as con:
+        assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (csv_batch,)).fetchone() is None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (csv_run,)).fetchone() is None
+        assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (steady_batch,)).fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (steady_run,)).fetchone() is not None
+
+    # 2. Sync RSS with 302 on to-read, score & serve, transition 302 to currently-reading
+    #    (retaining RSS shelf presence), then remove 302 from RSS shelves completely.
+    rss_initial = {
+        "to-read": (
+            b"""<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><item>
+            <title>RSS Transition Novel</title><author_name>Bob Example</author_name>
+            <isbn>9780593135204</isbn></item></channel></rss>"""
+        ),
+        "currently-reading": b"""<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>""",
+    }
+    current_feeds = dict(rss_initial)
+
+    async def fake_fetch(url: str, **kwargs):
+        if "shelf=currently-reading" in url:
+            return current_feeds["currently-reading"], "application/rss+xml"
+        return current_feeds["to-read"], "application/rss+xml"
+
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_fetch)
+    assert asyncio.run(
+        import_goodreads_shelves("https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read")
+    ) == {"to-read": 1, "currently-reading": 0}
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected' WHERE id=303")
+        con.execute("UPDATE candidates SET status='new', score=0.0 WHERE id=302")
+    assert asyncio.run(score_all("local", "hashing-768")) == 1
+    with connect() as con:
+        _, rss_run = tracked_recommendations(status="recommended", limit=10, offset=0, connection=con)
+        rss_batch = con.execute("SELECT score_batch_id FROM candidates WHERE id=302").fetchone()[0]
+
+    current_feeds = {
+        "to-read": b"""<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>""",
+        "currently-reading": rss_initial["to-read"],
+    }
+    decompress_calls.clear()
+    assert asyncio.run(
+        import_goodreads_shelves("https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read")
+    ) == {"to-read": 0, "currently-reading": 1}
+    assert decompress_calls == []
+    with connect() as con:
+        assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (rss_batch,)).fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (rss_run,)).fetchone() is not None
+
+    current_feeds = {
+        "to-read": b"""<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>""",
+        "currently-reading": b"""<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>""",
+    }
+    decompress_calls.clear()
+    assert asyncio.run(
+        import_goodreads_shelves("https://www.goodreads.com/review/list_rss/12345?key=secret&shelf=read")
+    ) == {"to-read": 0, "currently-reading": 0}
+    assert decompress_calls == []
+
+    with connect() as con:
+        assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (rss_batch,)).fetchone() is None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (rss_run,)).fetchone() is None
+        assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (steady_batch,)).fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (steady_run,)).fetchone() is not None
+
+
+def test_multi_provider_source_scoped_stale_shelf_deletion_preserves_other_provider_archives(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import hashlib
+    import zlib
+
+    import numpy as np
+    from afterword_engine.database import connect, transaction
+    from afterword_engine.decision_evidence import archive_served_exposures, persist_run_evidence
+    from afterword_engine.embeddings import content_hash, vector_blob
+    from afterword_engine.ingestion import purge_deleted_shelf_evidence
+    from afterword_engine.scoring import SCORING_BATCH_SIZE, document
+    from afterword_engine.scoring_evidence import (
+        build_scoring_batch_evidence,
+        persist_scoring_batch,
+    )
+    from afterword_engine.shelf_evidence_index import (
+        COMBINED_TO_READ_EXPLANATION as COMBINED_TO_READ_SHELF_EXPLANATION,
+        GOODREADS_TO_READ_EXPLANATION as GOODREADS_TO_READ_SHELF_EXPLANATION,
+        STORYGRAPH_TO_READ_EXPLANATION as STORYGRAPH_TO_READ_SHELF_EXPLANATION,
+    )
+
+    db_path = tmp_path / "multi_provider_shelf_purge.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        con.execute("UPDATE settings SET value='local' WHERE key='embedding_backend'")
+        con.execute("UPDATE settings SET value='hashing-768' WHERE key='embedding_model'")
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) "
+            "VALUES(999, 'Curated', 'https://example.com/feed', 'rss', 1)"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, description, genres, isbn13, status, normalized_key) "
+            "VALUES(401, 999, 'Shared Cross-Provider Book', 'M. Author', 'Desc', '[\"fiction\"]', '9780143127741', 'recommended', ?)",
+            (normalize_key("Shared Cross-Provider Book", "M. Author"),),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.9, "
+            "metadata_confidence=0.85, isbn13='9780143127741' WHERE candidate_id=401"
+        )
+        read_id = int(
+            con.execute(
+                "INSERT INTO reads(title, author, rating, read_at, source) "
+                "VALUES('Anchor Read', 'R. Author', 5.0, '2026-01-01', 'fixture')"
+            ).lastrowid
+        )
+        read_row = dict(con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone())
+        cand_row = {
+            **dict(con.execute("SELECT * FROM candidates WHERE id=401").fetchone()),
+            "genres": ["fiction"],
+            "source_weight": 1.0,
+            "catalog_confidence": 0.9,
+            "quality_status": "accepted",
+            "quality_score": 0.9,
+            "quality_isbn13": "9780143127741",
+        }
+        vec_read = np.asarray([0.8, 0.6, 0.0, 0.0], dtype=np.float32)
+        vec_cand = np.asarray([0.7, 0.7, 0.1, 0.0], dtype=np.float32)
+        con.execute(
+            "INSERT INTO embeddings(entity_type, entity_id, backend, model, vector, dimensions, content_hash) "
+            "VALUES('read', ?, 'local', 'hashing-768', ?, 4, ?)",
+            (read_id, vector_blob(vec_read), content_hash(document(read_row))),
+        )
+        con.execute(
+            "INSERT INTO embeddings(entity_type, entity_id, backend, model, vector, dimensions, content_hash) "
+            "VALUES('candidate', 401, 'local', 'hashing-768', ?, 4, ?)",
+            (vector_blob(vec_cand), content_hash(document(cand_row))),
+        )
+
+        # Seed Goodreads CSV, Goodreads RSS, and StoryGraph CSV to-read rows for the same book.
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) VALUES('to-read', ?, ?, ?, ?)",
+            [
+                ("goodreads_csv", "Shared Cross-Provider Book", "M. Author", "9780143127741"),
+                ("goodreads_rss", "Shared Cross-Provider Book", "M. Author", "9780143127741"),
+                ("storygraph_csv", "Shared Cross-Provider Book", "M. Author", "9780143127741"),
+            ],
+        )
+
+        def _seed_provider_archive(
+            suffix: str, providers: list[str], explanation_label: str
+        ) -> tuple[str, str]:
+            batch_id = f"batch-{suffix}"
+            run_id = f"run-{suffix}"
+            batch_ev = build_scoring_batch_evidence(
+                con,
+                captured_at="2026-11-15T00:00:00Z",
+                read_history=[read_row],
+                rated_reads=[read_row],
+                candidates=[cand_row],
+                ranked=[
+                    {
+                        **cand_row,
+                        "score": 88.0,
+                        "base_score": 78.0,
+                        "shelf_boost": 10.0,
+                        "metadata_confidence": 0.85,
+                        "on_goodreads_to_read": True,
+                        "explanation": [explanation_label],
+                    }
+                ],
+                read_vectors=[vec_read],
+                candidate_vectors={401: vec_cand},
+                backend="local",
+                model="hashing-768",
+                scoring_batch_size=SCORING_BATCH_SIZE,
+                to_read_candidate_ids=[401],
+                to_read_candidate_sources={401: list(providers)},
+            )
+            assert persist_scoring_batch(con, batch_id=batch_id, evidence=batch_ev) == "complete"
+            con.execute(
+                "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count) "
+                "VALUES(?, 'p', 'v1', 1)",
+                (run_id,),
+            )
+            cand_snap = {
+                "id": 401,
+                "source_id": 999,
+                "title": "Shared Cross-Provider Book",
+                "author": "M. Author",
+                "isbn13": "9780143127741",
+                "score": 88.0,
+                "shelf_boost": 10.0,
+                "on_goodreads_to_read": True,
+                "explanation": [explanation_label],
+            }
+            archive_served_exposures(
+                con,
+                run_id=run_id,
+                recommendations=[cand_snap],
+                presented_at="2026-11-15T00:00:00Z",
+                identity_hashes={401: hashlib.sha256(suffix.encode()).hexdigest()},
+            )
+            persist_run_evidence(
+                con,
+                run_id=run_id,
+                evidence={
+                    "schema_version": 2,
+                    "pools": {
+                        "base": [
+                            {
+                                "id": 401,
+                                "title": "Shared Cross-Provider Book",
+                                "author": "M. Author",
+                                "isbn13": "9780143127741",
+                            }
+                        ],
+                        "final": [{"id": 401, "score": 88.0, "explanation": [explanation_label]}],
+                    },
+                },
+            )
+            return batch_id, run_id
+
+        gr_batch, gr_run = _seed_provider_archive(
+            "gr-only", ["goodreads"], GOODREADS_TO_READ_SHELF_EXPLANATION
+        )
+        sg_batch, sg_run = _seed_provider_archive(
+            "sg-only", ["storygraph"], STORYGRAPH_TO_READ_SHELF_EXPLANATION
+        )
+        both_batch, both_run = _seed_provider_archive(
+            "both", ["goodreads", "storygraph"], COMBINED_TO_READ_SHELF_EXPLANATION
+        )
+
+    monkeypatch.setattr(
+        zlib,
+        "decompress",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("zlib.decompress must not be called during provider-scoped indexed purge")
+        ),
+    )
+
+    # 1. Disconnect goodreads_rss while goodreads_csv still has the book on to-read:
+    #    Goodreads provider is STILL active, so zero archives are purged!
+    with transaction() as con:
+        prev_rss = [
+            dict(r)
+            for r in con.execute(
+                "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
+                "FROM goodreads_shelf_items WHERE source='goodreads_rss'"
+            ).fetchall()
+        ]
+        con.execute("DELETE FROM goodreads_shelf_items WHERE source='goodreads_rss'")
+        res_rss = purge_deleted_shelf_evidence(con, previous_rows=prev_rss)
+        assert res_rss in (None, {"scoring_batches_removed": 0, "runs_removed": 0, "vectors_removed": 0})
+        for bid in (gr_batch, sg_batch, both_batch):
+            assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (bid,)).fetchone() is not None
+
+    # 2. Remove the book from StoryGraph to-read while goodreads_csv STILL retains it:
+    #    StoryGraph-only and combined Goodreads+StoryGraph archives MUST be purged,
+    #    while Goodreads-only archives MUST remain intact!
+    with transaction() as con:
+        prev_sg = [
+            dict(r)
+            for r in con.execute(
+                "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
+                "FROM goodreads_shelf_items WHERE source='storygraph_csv'"
+            ).fetchall()
+        ]
+        con.execute("DELETE FROM goodreads_shelf_items WHERE source='storygraph_csv'")
+        res_sg = purge_deleted_shelf_evidence(con, previous_rows=prev_sg)
+        assert res_sg["scoring_batches_removed"] == 2
+        assert res_sg["runs_removed"] == 2
+        assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (sg_batch,)).fetchone() is None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (sg_run,)).fetchone() is None
+        assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (both_batch,)).fetchone() is None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (both_run,)).fetchone() is None
+        assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (gr_batch,)).fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (gr_run,)).fetchone() is not None
+
+    # 3. Moving the book from to-read -> currently-reading on goodreads_csv retains
+    #    Goodreads shelf presence; subsequently deleting it from goodreads_csv purges gr_batch & gr_run!
+    with transaction() as con:
+        prev_gr_move = [
+            dict(r)
+            for r in con.execute(
+                "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
+                "FROM goodreads_shelf_items WHERE source='goodreads_csv'"
+            ).fetchall()
+        ]
+        con.execute(
+            "UPDATE goodreads_shelf_items SET shelf='currently-reading' WHERE source='goodreads_csv'"
+        )
+        assert purge_deleted_shelf_evidence(con, previous_rows=prev_gr_move) is None
+        assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (gr_batch,)).fetchone() is not None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (gr_run,)).fetchone() is not None
+
+    with transaction() as con:
+        prev_gr = [
+            dict(r)
+            for r in con.execute(
+                "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
+                "FROM goodreads_shelf_items WHERE source='goodreads_csv'"
+            ).fetchall()
+        ]
+        con.execute("DELETE FROM goodreads_shelf_items WHERE source='goodreads_csv'")
+        res_gr = purge_deleted_shelf_evidence(con, previous_rows=prev_gr)
+        assert res_gr["scoring_batches_removed"] == 1
+        assert res_gr["runs_removed"] == 1
+        assert con.execute("SELECT 1 FROM scoring_batches WHERE id=?", (gr_batch,)).fetchone() is None
+        assert con.execute("SELECT 1 FROM recommendation_runs WHERE id=?", (gr_run,)).fetchone() is None
 
 
 def test_mark_recommendation_read_deletes_matching_shelves_across_all_sources_and_preserves_attribution(
