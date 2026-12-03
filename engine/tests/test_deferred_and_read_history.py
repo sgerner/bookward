@@ -1634,5 +1634,3 @@ def test_year_only_and_month_only_dates_against_historical_outcome_attribution(d
     assert chronology_counts.get("missing_or_invalid_time", 0) == 0
     assert chronology_counts.get("same_utc_day", 0) == 0
     assert chronology_counts.get("day_before", 0) == 0
-
-
