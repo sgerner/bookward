@@ -92,6 +92,16 @@
     type FocusTarget,
   } from "#lib/actions/modal-focus.js";
   import {
+    createActionJobCoordinator,
+    createEmptyJobTrackerSnapshot,
+    createJobTracker,
+    extractQueuedJobIds,
+    isUuidJobId,
+    normalizeOverviewJobs,
+    type JobTrackerSnapshot,
+    type ScoreMutationFence,
+  } from "#lib/job-tracker.js";
+  import {
     isDocumentFocusLost,
     reconcilePendingFocusAfterUpdate,
     resolvePendingActionFallback,
@@ -492,6 +502,7 @@
   let readingHistoryImmediate = $state(false);
   let readingHistoryVisibleCount = $state(30);
   let readingHistoryStatusMessage = $state("");
+  let readingHistoryScoreRefreshVersion = $state(0);
   // Keep identity sentinels outside `$state` to avoid proxying server arrays
   // and retriggering synchronization effects unnecessarily.
   let previousServerData: typeof data | null = untrack(() => data);
@@ -559,8 +570,20 @@
       undoBanners = snapshot.undoBanners;
       undoBanner = snapshot.announcedUndo;
     },
-    { profileId: untrack(() => data.user?.profile_id) },
+    {
+      autoDismiss: typeof window !== "undefined",
+      profileId: untrack(() => data.user?.profile_id),
+    },
   );
+  if (typeof window === "undefined") {
+    notifications.applyForm(untrack(() => form as FormState));
+  }
+  let jobTrackerState = $state<JobTrackerSnapshot>(
+    createEmptyJobTrackerSnapshot(),
+  );
+  let workspaceRefreshDepth = 0;
+  let bufferedRefreshDeltas: ActionDeltaPayload[] = [];
+  let lastTrackedFormRef: unknown = null;
   let defaultSourceEnabledOverride = $state<boolean | null>(null);
   let sourceEnabledOverrides = $state<Record<number, boolean>>({});
   let librarrUrlOverride = $state<string | null>(null);
@@ -929,8 +952,14 @@
   });
   const discoverPreparation = $derived.by(() => {
     const base = workspacePreparation;
-    const scanning = Boolean(base.scanning || localScanningQueued);
-    const scoring = Boolean(base.scoring || workspaceCatalogQuality.audit.active);
+    const scanning = Boolean(
+      base.scanning || jobTrackerState.scanningActive || localScanningQueued,
+    );
+    const scoring = Boolean(
+      base.scoring ||
+        jobTrackerState.scoringActive ||
+        workspaceCatalogQuality.audit.active,
+    );
     return {
       active: Boolean(base.active || scanning || scoring),
       scanning,
@@ -966,16 +995,17 @@
       !hydratedSlices.discover ||
       discoverViewVisibleBooks.length > 0 ||
       effectiveDiscoverHasMore ||
-      !discoverPreparation.active
+      !discoverPreparation.active ||
+      jobTrackerState.activeCount > 0
     ) {
       return;
     }
     if (untrack(() => localScanningQueued)) {
       localScanningQueued = false;
-      void reloadActiveWorkspace();
+      void runCoordinatedWorkspaceRefresh();
     }
     const timer = window.setInterval(() => {
-      void reloadActiveWorkspace();
+      void runCoordinatedWorkspaceRefresh();
     }, 4000);
     return () => window.clearInterval(timer);
   });
@@ -1110,6 +1140,9 @@
   );
   const formState = $derived((form ?? null) as FormState);
   const formIsError = $derived(Boolean(transientNotice?.error));
+  const formIsPending = $derived(
+    Boolean(transientNotice?.pending && !transientNotice?.error),
+  );
 
   function onNotificationFocusOut(event: FocusEvent) {
     const container = event.currentTarget as HTMLElement;
@@ -1207,6 +1240,9 @@
         }
         if (payload.preparation) {
           workspacePreparation = payload.preparation;
+        }
+        if (payload.overviewJobs) {
+          trackPassiveOverviewJobs(payload.overviewJobs);
         }
 
         if (target === "discover") {
@@ -1547,7 +1583,6 @@
   function retryReadingHistoryPanel() {
     requestReadingHistoryPanel({ clearError: true });
   }
-
   const urlNavigation = createUrlNavigationController({
     getState: () =>
       untrack(() => ({
@@ -1579,6 +1614,9 @@
       librarrChunkErrorBook = null;
       markReadChunkError = "";
       markReadChunkErrorRequest = null;
+      if (view === "discover") {
+        void actionJobCoordinator.flushDiscoverRefresh();
+      }
       if (typeof window !== "undefined") {
         if (view === "sources" && !untrack(() => ResolvedSourcesView)) {
           void requestSourcesView({ clearError: true });
@@ -2093,6 +2131,7 @@
   type CommitDeltaOptions = {
     skipRefill?: boolean;
     focusSnapshot?: CardFocusSnapshot | null;
+    recordBufferedDelta?: boolean;
   };
 
   function countCommittedDiscoverSliceBooks(): number {
@@ -2270,6 +2309,12 @@
     commitOptions?: CommitDeltaOptions,
   ) {
     if (!delta) return;
+    if (
+      (commitOptions?.recordBufferedDelta ?? true) &&
+      workspaceRefreshDepth > 0
+    ) {
+      bufferedRefreshDeltas.push(delta);
+    }
     if (delta.read) {
       const candidateId = delta.read.candidate_id;
       const knownBook =
@@ -2515,6 +2560,181 @@
     });
   }
 
+  async function runCoordinatedWorkspaceRefresh() {
+    workspaceRefreshDepth += 1;
+    try {
+      await reloadActiveWorkspace();
+      await tick();
+    } finally {
+      workspaceRefreshDepth = Math.max(0, workspaceRefreshDepth - 1);
+      if (workspaceRefreshDepth === 0 && bufferedRefreshDeltas.length > 0) {
+        const queued = bufferedRefreshDeltas;
+        bufferedRefreshDeltas = [];
+        for (const delta of queued) {
+          applyActionDelta(delta, undefined, { recordBufferedDelta: false });
+        }
+      }
+    }
+  }
+
+  const actionJobCoordinator = createActionJobCoordinator({
+    getActiveView: () => activeView,
+    getTrackerState: () => jobTracker.getState(),
+    isServerPreparingDiscover: () => Boolean(workspacePreparation.active),
+    applyDelta: (delta) => {
+      applyActionDelta(delta as unknown as ActionDeltaPayload);
+    },
+    refreshDiscoverWorkspace: async ({ resetPagination, refreshDecisions }) => {
+      if (!hydratedSlices.discover && !digestRequested) {
+        if (
+          hydratedSlices.saved ||
+          (refreshDecisions && hydratedSlices.decisions)
+        ) {
+          hydratedSlices = {
+            ...hydratedSlices,
+            saved: false,
+            ...(refreshDecisions ? { decisions: false } : {}),
+          };
+        }
+        if (resetPagination) {
+          resetClientPagination();
+        }
+        if (hasActiveDiscoverFilter) reloadFilteredDiscover();
+        if (refreshDecisions && isQueriedDecisionMode) reloadQueriedDecisions();
+        return;
+      }
+      await runCoordinatedWorkspaceRefresh();
+      if (resetPagination) {
+        resetClientPagination();
+      }
+      if (activeView === "discover" && !digestRequested) {
+        await startOrRefreshDiscoverRun(true);
+      } else if (hasActiveDiscoverFilter) {
+        reloadFilteredDiscover();
+      }
+      if (refreshDecisions && isQueriedDecisionMode) reloadQueriedDecisions();
+    },
+    refreshQueriedDecisions: () => {
+      if (isQueriedDecisionMode) reloadQueriedDecisions();
+    },
+    reloadReadingHistoryItems: () => {
+      resetReadingHistory();
+    },
+    invalidateReadingHistoryScores: () => {
+      readingHistoryScoreRefreshVersion += 1;
+    },
+  });
+
+  const jobTracker = createJobTracker({
+    enabled: () => typeof window !== "undefined" && !restoreFenced,
+    getHeaders: () => profileHeaders,
+    onStateChange: (next) => {
+      jobTrackerState = next;
+    },
+    onSettled: async (batch) => {
+      await actionJobCoordinator.handleSettledBatch(batch);
+    },
+    onCompletionNotice: (notice) => {
+      announceActionSuccess(notice);
+    },
+    onFailureNotice: (notice) => {
+      announceActionError(notice);
+    },
+    onPendingCleared: () => {
+      notifications.clearPending();
+    },
+  });
+
+  function actionSourceIdFromKey(key: string): number | null {
+    for (const prefix of [
+      "source-lifecycle-",
+      "source-filters-",
+      "refresh-source-",
+      "toggle-source-",
+      "edit-source-",
+    ]) {
+      if (key.startsWith(prefix)) {
+        const parsed = Number(key.slice(prefix.length));
+        if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+      }
+    }
+    return null;
+  }
+
+  function doesToggleSourceQueueScoreOnly(sourceId: number | null): boolean {
+    if (sourceId === null) return false;
+    const source = workspaceSources.find((item) => item.id === sourceId);
+    if (!source) return false;
+    if (source.kind !== "web") return true;
+    if (source.lifecycle !== "one_time") return false;
+    return (
+      Boolean(source.last_scanned_at) ||
+      Boolean(
+        source.last_attempted_at &&
+          (source.last_status === "empty:0" ||
+            source.last_status === "filtered:0" ||
+            source.last_status === "unverified:0"),
+      )
+    );
+  }
+
+  function trackActionJobs(
+    actionKey: string,
+    payload: unknown,
+    fallbackSourceId: number | null = null,
+    options: {
+      trackedSeq?: number;
+      recordMutation?: boolean;
+      kindHint?: string;
+    } = {},
+  ): boolean {
+    const record =
+      payload && typeof payload === "object"
+        ? (payload as Record<string, unknown>)
+        : {};
+    const payloadSourceId =
+      typeof record.source_id === "number" &&
+      Number.isSafeInteger(record.source_id) &&
+      record.source_id > 0
+        ? record.source_id
+        : null;
+    const sourceId =
+      payloadSourceId ?? fallbackSourceId ?? actionSourceIdFromKey(actionKey);
+    const trackedSeq =
+      options.trackedSeq !== undefined
+        ? options.trackedSeq
+        : options.recordMutation === false
+          ? 0
+          : actionJobCoordinator.recordAction(actionKey, { sourceId });
+    const jobIds = extractQueuedJobIds(payload);
+    if (!jobIds.length) return false;
+    const pending = Boolean(record.pending);
+    jobTracker.track({
+      jobIds,
+      actionKey,
+      kindHint: options.kindHint,
+      sourceId: options.kindHint === "score" ? null : sourceId,
+      announceCompletion: pending,
+      trackedSeq,
+    });
+    return jobIds.some((id) => isUuidJobId(id));
+  }
+
+  function beginReaderScoreMutation(actionKey: string): ScoreMutationFence {
+    return actionJobCoordinator.beginScoreMutation(actionKey);
+  }
+
+  function handleReaderScoreJobQueued(
+    actionKey: string,
+    payload: unknown,
+    trackedSeq?: number,
+  ) {
+    trackActionJobs(actionKey, payload, null, {
+      trackedSeq,
+      recordMutation: false,
+    });
+  }
+
   function submitMarkRead(bookId: number): SubmitFunction {
     const expectedEpoch = discoverSession.getEpoch();
     const fallbackBook =
@@ -2524,6 +2744,8 @@
     const fallbackMap = fallbackBook
       ? new Map<number, PageBook>([[bookId, fallbackBook]])
       : undefined;
+    const actionKey = `shortlist-read-${bookId}`;
+    let scoreMutationFence: ScoreMutationFence | null = null;
     return createMarkReadSubmit<ActionResponseData>({
       bookId,
       isPending,
@@ -2531,7 +2753,17 @@
         if (discoverSession.getEpoch() !== expectedEpoch) return;
         markReadError = message;
       },
-      setPending: withPending,
+      setPending: (key, pending) => {
+        if (pending) {
+          scoreMutationFence?.finish();
+          scoreMutationFence =
+            actionJobCoordinator.beginScoreMutation(actionKey);
+        } else {
+          scoreMutationFence?.finish();
+          scoreMutationFence = null;
+        }
+        withPending(key, pending);
+      },
       startOptimistic: optimisticShortlistRead,
       onSuccess: (responseData) => {
         if (discoverSession.getEpoch() !== expectedEpoch) return;
@@ -2547,6 +2779,10 @@
         lastCardActionFocusSnapshot = markReadRefillFocus;
         applyActionDelta(responseData?.delta, fallbackMap, {
           focusSnapshot: markReadRefillFocus,
+        });
+        trackActionJobs(actionKey, responseData, null, {
+          trackedSeq: scoreMutationFence?.seq,
+          recordMutation: false,
         });
         resetReadingHistory();
         notifications.clearUndoForBook(bookId);
@@ -2582,7 +2818,7 @@
           activeReloadSeq = discoverSession.beginReload();
         }
       },
-      reloadWorkspace: reloadActiveWorkspace,
+      reloadWorkspace: runCoordinatedWorkspaceRefresh,
       onSuccess: (responseData) => {
         if (discoverSession.getEpoch() !== expectedEpoch) return;
         const fallbackBook = allBooks.find((item) => item.id === bookId);
@@ -2630,6 +2866,9 @@
     formElement: HTMLFormElement | undefined;
     cardSnapshot: CardFocusSnapshot | null;
     optimisticFocusTarget: HTMLElement | null;
+    formSourceId: number | null;
+    scoreMutationFence: ScoreMutationFence | null;
+    toggleQueuesScoreOnly: boolean;
   };
   function setPending(
     key: string,
@@ -2649,13 +2888,35 @@
           activeReloadSeq = discoverSession.beginReload();
         }
       },
-      onBeforeOptimistic: ({ submitter, formElement }) => {
+      onBeforeOptimistic: ({ formData, submitter, formElement }) => {
         capturedEpoch = discoverSession.getEpoch();
         if (key.startsWith("catalog-audit-")) {
           catalogPollerControls?.abortInFlight();
         }
         const doc = formElement?.ownerDocument;
         const hadFocus = Boolean(submitter && doc?.activeElement === submitter);
+        const rawFormId = Number(formData.get("id"));
+        const formSourceId =
+          (key.startsWith("source-") ||
+            key.startsWith("refresh-source-") ||
+            key.startsWith("toggle-source-")) &&
+          Number.isSafeInteger(rawFormId) &&
+          rawFormId > 0
+            ? rawFormId
+            : actionSourceIdFromKey(key);
+        const toggleQueuesScoreOnly =
+          key.startsWith("toggle-source-") &&
+          doesToggleSourceQueueScoreOnly(formSourceId);
+        const scoreMutationFence =
+          key.startsWith("read-") ||
+          key.startsWith("shortlist-read-") ||
+          key === "llm-rerank" ||
+          key === "toggle-default" ||
+          toggleQueuesScoreOnly
+            ? actionJobCoordinator.beginScoreMutation(key, {
+                sourceId: formSourceId,
+              })
+            : null;
         const triageKeyMatch = TRIAGE_KEY_PATTERN.exec(key);
         const isBulkTriage = key === "shortlist-bulk";
         const keyAction = triageKeyMatch?.[1] ?? (isBulkTriage ? "save" : null);
@@ -2681,6 +2942,9 @@
           formElement,
           cardSnapshot,
           optimisticFocusTarget: null,
+          formSourceId,
+          scoreMutationFence,
+          toggleQueuesScoreOnly,
         };
       },
       onAfterOptimistic: (state) => {
@@ -2708,18 +2972,55 @@
           ],
         });
       },
-      reloadWorkspace: reloadActiveWorkspace,
-      onSuccess: ({ key: actionKey, data: responseData, reloadedWorkspace }) => {
+      reloadWorkspace: runCoordinatedWorkspaceRefresh,
+      onSuccess: ({
+        key: actionKey,
+        data: responseData,
+        formData,
+        state,
+        reloadedWorkspace,
+      }) => {
         if (discoverSession.getEpoch() !== capturedEpoch && actionKey !== "restore-backup") {
           return;
         }
+        if (actionKey === "restore-backup") {
+          jobTracker.reset();
+          actionJobCoordinator.reset();
+          notifications.clearPending();
+          bufferedRefreshDeltas = [];
+          localScanningQueued = false;
+        }
+        const rawFormId = Number(formData.get("id"));
+        const formSourceId =
+          (actionKey.startsWith("source-") ||
+            actionKey.startsWith("refresh-source-") ||
+            actionKey.startsWith("toggle-source-")) &&
+          Number.isSafeInteger(rawFormId) &&
+          rawFormId > 0
+            ? rawFormId
+            : state.formSourceId;
+        const trackedUuidJob = trackActionJobs(
+          actionKey,
+          responseData,
+          formSourceId,
+          {
+            ...(state.scoreMutationFence
+              ? {
+                  trackedSeq: state.scoreMutationFence.seq,
+                  recordMutation: false,
+                }
+              : {}),
+            ...(state.toggleQueuesScoreOnly ? { kindHint: "score" } : {}),
+          },
+        );
         if (!reloadedWorkspace) {
           applyActionDelta(responseData?.delta);
           if (
-            actionKey === "source" ||
-            actionKey.startsWith("refresh-source-") ||
-            (typeof responseData?.message === "string" &&
-              /\b(?:scan|refresh)\b.*\bqueued\b/i.test(responseData.message))
+            !trackedUuidJob &&
+            (actionKey === "source" ||
+              actionKey.startsWith("refresh-source-") ||
+              (typeof responseData?.message === "string" &&
+                /\b(?:scan|refresh)\b.*\bqueued\b/i.test(responseData.message)))
           ) {
             localScanningQueued = true;
           }
@@ -2737,7 +3038,10 @@
             };
           }
         }
-        if (actionKey === "sync" || actionKey === "restore-backup") {
+        if (
+          (actionKey === "sync" && reloadedWorkspace) ||
+          actionKey === "restore-backup"
+        ) {
           resetClientPagination();
         }
         if (shouldResetReadingHistoryAfterAction(actionKey, reloadedWorkspace)) {
@@ -2758,7 +3062,7 @@
           if (activeView === "decisions" && isQueriedDecisionMode) {
             reloadQueriedDecisions();
           }
-          if (activeView === "discover") {
+          if (activeView === "discover" && !digestRequested) {
             void startOrRefreshDiscoverRun(true);
           }
         }
@@ -2768,6 +3072,7 @@
         applyActionDelta(failureData?.delta);
       },
       onFinally: async ({ failed, submitter, state }) => {
+        state.scoreMutationFence?.finish();
         const snapshot = state.cardSnapshot;
         if (snapshot) {
           await tick();
@@ -2805,8 +3110,58 @@
     return setPending("shortlist-bulk", optimisticShortlistBulk);
   }
 
+  function inferFormActionKey(state: FormState): string | null {
+    if (!state) return null;
+    const msg = typeof state.message === "string" ? state.message : "";
+    if (msg.startsWith("Refresh is still running")) return "sync";
+    if (msg.startsWith("Embedding rebuild is still running"))
+      return "rebuild-embeddings";
+    if (
+      msg.startsWith("Sending Discord test") ||
+      msg.startsWith("Discord test is still running")
+    )
+      return "digest-test-discord";
+    if (
+      msg.startsWith("Sending email test") ||
+      msg.startsWith("Email test is still running")
+    )
+      return "digest-test-email";
+    if (msg.startsWith("Retrying digest") || msg.startsWith("Digest retry is still running"))
+      return "digest-retry";
+    if (msg.startsWith("Running digest") || msg.startsWith("Digest is still running"))
+      return "digest-run";
+    if (msg.startsWith("Full catalog audit")) return "catalog-audit-full";
+    if (msg.startsWith("Catalog audit")) return "catalog-audit-incremental";
+    if (msg.includes("Recommendation refresh is still running"))
+      return "csv-import";
+    return null;
+  }
+
   function isPending(key: string) {
-    return pendingActions.has(key);
+    if (
+      pendingActions.has(key) ||
+      jobTrackerState.pendingActionKeys.has(key) ||
+      (key.startsWith("digest-retry-") &&
+        jobTrackerState.pendingActionKeys.has("digest-retry"))
+    ) {
+      return true;
+    }
+    if (typeof window === "undefined" && formState?.pending) {
+      const inferred = inferFormActionKey(formState);
+      if (
+        inferred === key ||
+        (inferred === "digest-retry" && key.startsWith("digest-retry-"))
+      ) {
+        return true;
+      }
+    }
+    if (key === "sync") {
+      return jobTrackerState.syncRunning;
+    }
+    if (key === "rebuild-embeddings") {
+      return jobTrackerState.rebuildEmbeddingsRunning;
+    }
+    return false;
   }
 
   function isBlockedByPendingAction(key: string) {
@@ -2829,9 +3184,20 @@
     );
   }
 
-  function handleSourceEditSuccess(responseData?: ActionResponseData) {
+  function handleSourceEditSuccess(
+    responseData?: ActionResponseData,
+    sourceId?: number,
+  ) {
+    const key =
+      sourceId !== undefined ? `edit-source-${sourceId}` : "edit-source";
+    const trackedUuidJob = trackActionJobs(
+      key,
+      responseData,
+      sourceId ?? null,
+    );
     applyActionDelta(responseData?.delta);
     if (
+      !trackedUuidJob &&
       typeof responseData?.message === "string" &&
       /\bscan\b.*\bqueued\b/i.test(responseData.message)
     ) {
@@ -2879,8 +3245,8 @@
   }
 
   async function handleCatalogAuditCompleted() {
-    await reloadActiveWorkspace();
-    if (activeView === "discover") {
+    await runCoordinatedWorkspaceRefresh();
+    if (activeView === "discover" && !digestRequested) {
       void startOrRefreshDiscoverRun(true);
     }
     if (activeView === "decisions" && isQueriedDecisionMode) {
@@ -3435,6 +3801,14 @@
   }
 
   async function loadMoreDiscover(options?: PagedLoadOptions) {
+    if (discoverLoading || filteredDiscoverPending || digestRequested) return;
+    if (
+      discoverVisibleCount >= discoverViewBooks.length &&
+      effectiveDiscoverHasMore &&
+      (await actionJobCoordinator.flushBeforeDiscoverPagination())
+    ) {
+      return;
+    }
     const focusContext = capturePostPaginationFocusContext(options);
     const outcome = await discoverSession.loadMore();
     if (outcome?.status === "ready" || outcome?.status === "error") {
@@ -3612,6 +3986,29 @@
       url.searchParams.delete("digest_period");
       void goto(url, { shallow: true });
     }
+  }
+
+  function isSourceScanning(source: PageSource): boolean {
+    if (jobTrackerState.scanningSourceIds.has(source.id)) return true;
+    const isSsr = typeof window === "undefined";
+    if (isSsr && data.overviewJobs?.source_ids?.includes(source.id)) {
+      return true;
+    }
+    const syncScanning =
+      jobTrackerState.syncScanningSources ||
+      (isSsr && Boolean(data.overviewJobs?.sync));
+    if (!syncScanning) return false;
+    if (source.kind !== "web" || !sourceEnabled(source)) return false;
+    if (source.lifecycle !== "one_time") return true;
+    return (
+      !source.last_scanned_at &&
+      !(
+        source.last_attempted_at &&
+        (source.last_status === "empty:0" ||
+          source.last_status === "filtered:0" ||
+          source.last_status === "unverified:0")
+      )
+    );
   }
 
   function getBookRunId(bookId: number) {
@@ -4099,6 +4496,81 @@
   });
 
   $effect(() => {
+    if (typeof window === "undefined") return;
+    const currentForm = formState;
+    if (!currentForm || currentForm === lastTrackedFormRef) return;
+    lastTrackedFormRef = currentForm;
+    const inferredKey = inferFormActionKey(currentForm) ?? "form";
+    trackActionJobs(
+      inferredKey,
+      {
+        message: currentForm.message,
+        error: currentForm.error,
+        pending: currentForm.pending,
+        job_id: currentForm.job_id,
+        job_ids: currentForm.job_ids,
+        source_id: currentForm.source_id,
+      },
+      null,
+      { recordMutation: false },
+    );
+  });
+
+  function trackPassiveOverviewJobs(rawJobs: unknown) {
+    if (typeof window === "undefined" || restoreFenced) return;
+    const overviewJobs = normalizeOverviewJobs(rawJobs);
+    if (!overviewJobs.active) return;
+    if (overviewJobs.entries.length > 0) {
+      for (const entry of overviewJobs.entries) {
+        if (!isUuidJobId(entry.id) || jobTracker.hasJob(entry.id)) continue;
+        jobTracker.track({
+          jobIds: [entry.id],
+          actionKey: "passive",
+          kindHint: entry.kind || undefined,
+          announceCompletion: false,
+          skipIfSettled: true,
+        });
+      }
+      return;
+    }
+    for (const jobId of overviewJobs.job_ids) {
+      if (!isUuidJobId(jobId) || jobTracker.hasJob(jobId)) continue;
+      jobTracker.track({
+        jobIds: [jobId],
+        actionKey: "passive",
+        kindHint: overviewJobs.sync
+          ? "sync"
+          : overviewJobs.score && overviewJobs.source_ids.length === 0
+            ? "score"
+            : undefined,
+        announceCompletion: false,
+        skipIfSettled: true,
+      });
+    }
+  }
+
+  $effect(() => {
+    trackPassiveOverviewJobs(data.overviewJobs);
+  });
+
+  $effect(() => {
+    if (typeof window === "undefined" || restoreFenced) return;
+    const audit = workspaceCatalogQuality.audit;
+    if (!audit.active || !isUuidJobId(audit.job_id)) return;
+    if (jobTracker.hasJob(audit.job_id)) return;
+    jobTracker.track({
+      jobIds: [audit.job_id],
+      actionKey:
+        audit.mode === "full"
+          ? "catalog-audit-full"
+          : "catalog-audit-incremental",
+      kindHint: "candidate_quality",
+      announceCompletion: false,
+      skipIfSettled: true,
+    });
+  });
+
+  $effect(() => {
     const nextProfileId = data.user?.profile_id;
     notifications.setProfile(nextProfileId);
     if (previousProfileId === nextProfileId) return;
@@ -4106,6 +4578,10 @@
     discoverSession.resetForProfile();
     activeReloadSeq = null;
     activeRunIdOverride = null;
+    jobTracker.reset();
+    actionJobCoordinator.reset();
+    notifications.clearPending();
+    bufferedRefreshDeltas = [];
     const nextHydrated = normalizeHydratedSlices(data.hydrated);
     const split = splitOverviewBooks(data.books);
     hydratedSlices = nextHydrated;
@@ -4688,6 +5164,13 @@
       }
       const entering = !wasRestoreFenced;
       wasRestoreFenced = true;
+      if (entering) {
+        jobTracker.reset();
+        actionJobCoordinator.reset();
+        notifications.clearPending();
+        bufferedRefreshDeltas = [];
+        localScanningQueued = false;
+      }
       if (typeof window !== "undefined" && !ResolvedSettingsView) {
         if (!settingsChunkError && !settingsChunkLoading) {
           void requestSettingsView();
@@ -4869,6 +5352,7 @@
     }
     return () => {
       lifecycle.abort();
+      jobTracker.destroy();
       notifications.destroy();
       if (discoverFilterDebounceTimer) clearTimeout(discoverFilterDebounceTimer);
       if (decisionQueryDebounceTimer) clearTimeout(decisionQueryDebounceTimer);
@@ -4956,6 +5440,7 @@
             <button
               class="btn btn-icon min-h-11 min-w-11 preset-tonal-primary"
               type="submit"
+              aria-disabled={isPending("sync")}
               aria-label="Refresh recommendations"
               aria-busy={isPending("sync")}
               ><RefreshCw
@@ -5111,7 +5596,11 @@
               <div
                 class="w-full shrink-0"
                 role="group"
-                aria-label={formIsError ? "Action error notification" : "Action success notification"}
+                aria-label={formIsError
+                  ? "Action error notification"
+                  : formIsPending
+                    ? "Action in progress notification"
+                    : "Action success notification"}
                 onpointerenter={() => notifications.setPointerInside(true)}
                 onpointerleave={() => notifications.setPointerInside(false)}
                 onfocusin={() => notifications.setFocusInside(true)}
@@ -5121,24 +5610,24 @@
                   <div
                     in:fly={{ x: 24, y: -8, duration: motionDuration(240) }}
                     out:fly={{ x: 16, duration: motionDuration(170) }}
-                    class={`relative w-full overflow-hidden rounded-2xl border bg-surface-50-950/90 p-4 text-sm shadow-2xl shadow-primary-500/10 backdrop-blur-xl ${formIsError ? "border-error-500/25" : "border-success-500/25"}`}
+                    class={`relative w-full overflow-hidden rounded-2xl border bg-surface-50-950/90 p-4 text-sm shadow-2xl shadow-primary-500/10 backdrop-blur-xl ${formIsError ? "border-error-500/25" : formIsPending ? "border-secondary-500/25" : "border-success-500/25"}`}
                   >
                     <span
                       aria-hidden="true"
-                      class={`absolute inset-y-0 left-0 w-1 ${formIsError ? "bg-error-500" : "bg-success-500"}`}
+                      class={`absolute inset-y-0 left-0 w-1 ${formIsError ? "bg-error-500" : formIsPending ? "bg-secondary-500" : "bg-success-500"}`}
                     ></span>
                     <div class="flex items-start gap-3 pl-1">
                       <span
-                        class={`mt-0.5 grid size-9 shrink-0 place-items-center rounded-xl ${formIsError ? "preset-tonal-error" : "preset-tonal-success"}`}
+                        class={`mt-0.5 grid size-9 shrink-0 place-items-center rounded-xl ${formIsError ? "preset-tonal-error" : formIsPending ? "preset-tonal-secondary" : "preset-tonal-success"}`}
                         aria-hidden="true"
                       >
-                        {#if formIsError}<CircleQuestionMark size={18} />{:else}<Check size={18} />{/if}
+                        {#if formIsError}<CircleQuestionMark size={18} />{:else if formIsPending}<RefreshCw size={18} class="animate-spin" />{:else}<Check size={18} />{/if}
                       </span>
                       <div class="min-w-0 flex-1">
                         <p
-                          class={`mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] ${formIsError ? "text-error-600-400" : "text-success-600-400"}`}
+                          class={`mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] ${formIsError ? "text-error-600-400" : formIsPending ? "text-secondary-600-400" : "text-success-600-400"}`}
                         >
-                          {formIsError ? "Action needs attention" : "All set"}
+                          {transientNotice.heading}
                         </p>
                         <p class="leading-relaxed text-surface-900-100">
                           {transientNotice.message}
@@ -5757,11 +6246,14 @@
             {browserTimeZone}
             onRefreshToday={refreshLocalToday}
             {profileHeaders}
+            scoreRefreshVersion={readingHistoryScoreRefreshVersion}
             {announceActionSuccess}
             {announceActionError}
             onHistoryItemRated={handleHistoryItemRated}
             onHistoryItemDateChanged={handleHistoryItemDateChanged}
             onRequestRemoveRead={openRemoveRead}
+            beginScoreMutation={beginReaderScoreMutation}
+            onScoreJobQueued={handleReaderScoreJobQueued}
           />
         {:else}
           <section
@@ -5847,6 +6339,7 @@
                 {setPending}
                 {withPending}
                 {isPending}
+                {isSourceScanning}
                 {announceActionError}
                 onSourceEditSuccess={handleSourceEditSuccess}
                 {motionDuration}
@@ -5921,6 +6414,9 @@
                 {announceActionError}
                 onHistoryItemRated={handleHistoryItemRated}
                 onRequestRemoveRead={openRemoveRead}
+                beginScoreMutation={beginReaderScoreMutation}
+                onScoreJobQueued={handleReaderScoreJobQueued}
+                catalogAuditJobRunning={jobTrackerState.catalogAuditRunning}
                 onCatalogAuditCompleted={handleCatalogAuditCompleted}
                 {restoreFenced}
                 {restoreFenceDetail}

@@ -19,6 +19,7 @@ import {
   engineStatus,
   isPayloadTooLarge,
   resolveDeferredSessionUser,
+  sanitizeJobError,
   throwEngineUnavailable,
 } from "#lib/server/engine.js";
 import { formatReadingSourceProvider } from "#lib/reading-sources.js";
@@ -52,6 +53,7 @@ import {
   INVALID_LLM_RERANK_MODE_MESSAGE,
   parseLlmRerankMode,
 } from "#lib/llm-rerank.js";
+import { IDLE_OVERVIEW_JOBS } from "#lib/job-tracker.js";
 
 type SourceFilters = {
   include_genres: string[];
@@ -74,6 +76,7 @@ type Overview = {
     scanning?: boolean;
     scoring?: boolean;
   };
+  jobs?: unknown;
   recommendation_run_id?: string;
   recommendations: Array<{
     id: number;
@@ -368,6 +371,7 @@ export const load: PageServerLoad = async ({
         history: [],
         readCount: 0,
         shortlistCount: 0,
+        overviewJobs: IDLE_OVERVIEW_JOBS,
         hydrated: {
           discover: false,
           saved: false,
@@ -472,6 +476,7 @@ export const load: PageServerLoad = async ({
     acceptedCandidateCount: mappedOverview.acceptedCandidateCount,
     priorDecisionCount: mappedOverview.priorDecisionCount,
     preparation: mappedOverview.preparation,
+    overviewJobs: mappedOverview.overviewJobs,
     hydrated:
       isDiscover && !hasDigestReview && !shouldTrackDiscoverRun
         ? { ...mappedOverview.hydrated, discover: true }
@@ -487,6 +492,9 @@ export const load: PageServerLoad = async ({
       .filter((source) => !source.is_default)
       .map((source) => ({
         ...source,
+        last_status: source.last_status?.startsWith("error:")
+          ? `error:${sanitizeJobError(source.last_status.slice("error:".length)) ?? ""}`
+          : source.last_status,
         label: source.name,
         is_custom: source.is_custom ?? source.kind === "web",
       })),
@@ -517,6 +525,40 @@ const idSchema = z.coerce.number().int().positive();
 const urlSchema = z.url();
 const fail = <T extends { message: string }>(statusCode: number, data: T) =>
   kitFail(statusCode, { ...data, error: true as const });
+const normalizeQueuedJobId = (value: unknown): string | null => {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed ? trimmed : null;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return String(value);
+  }
+  return null;
+};
+const collectQueuedJobIds = (...values: unknown[]): string[] => {
+  const ids: string[] = [];
+  for (const value of values) {
+    const normalized = normalizeQueuedJobId(value);
+    if (normalized && !ids.includes(normalized)) ids.push(normalized);
+  }
+  return ids;
+};
+const withQueuedJobId = <T extends Record<string, unknown>>(
+  payload: T,
+  rawJobId: unknown,
+) => {
+  const jobId = normalizeQueuedJobId(rawJobId);
+  return jobId ? { ...payload, job_id: jobId } : payload;
+};
+const withQueuedJobIds = <T extends Record<string, unknown>>(
+  payload: T,
+  rawJobIds: readonly unknown[],
+) => {
+  const ids = collectQueuedJobIds(...rawJobIds);
+  if (ids.length === 0) return payload;
+  if (ids.length === 1) return { ...payload, job_id: ids[0] };
+  return { ...payload, job_id: ids[0], job_ids: ids };
+};
 const comparableSourceUrl = (value: string) => {
   try {
     return new URL(value).href;
@@ -556,6 +598,13 @@ const parseReadAtDateInput = (
 ) => parseOptionalReadAtInput(raw, timezone);
 const toPageSource = (source: Overview["sources"][number]) => ({
   ...source,
+  ...(source.last_status !== undefined
+    ? {
+        last_status: source.last_status?.startsWith("error:")
+          ? `error:${sanitizeJobError(source.last_status.slice("error:".length)) ?? ""}`
+          : source.last_status,
+      }
+    : {}),
   label: source.name,
   is_custom: source.is_custom ?? source.kind === "web",
 });
@@ -616,6 +665,7 @@ const updateSourceLifecycle = async (
     return fail(400, { message: "Invalid source." });
   try {
     const updated = await engine<{
+      job_id?: string | number | null;
       source?: Overview["sources"][number] | null;
       candidate_eligibility?: unknown;
     }>(`/api/sources/${id.data}`, {
@@ -625,13 +675,16 @@ const updateSourceLifecycle = async (
     const candidateEligibility = toCandidateEligibilityDelta(
       updated?.candidate_eligibility,
     );
-    return {
-      message:
-        lifecycle.data === "one_time"
-          ? "Source changed to a one-time import."
-          : "Source restored to a permanent feed.",
-      delta: {
-        ...(updated?.source
+    const jobId = normalizeQueuedJobId(updated?.job_id);
+    const scanSuffix = jobId ? "; a fresh scan is queued." : ".";
+    return withQueuedJobId(
+      {
+        message:
+          lifecycle.data === "one_time"
+            ? `Source changed to a one-time import${scanSuffix}`
+            : `Source restored to a permanent feed${scanSuffix}`,
+        delta: {
+          ...(updated?.source
           ? { sourceUpsert: toPageSource(updated.source) }
           : {
               sourcePatch: {
@@ -642,9 +695,11 @@ const updateSourceLifecycle = async (
                   : {}),
               },
             }),
-        ...(candidateEligibility ? { candidateEligibility } : {}),
-      },
-    };
+            ...(candidateEligibility ? { candidateEligibility } : {}),
+          },
+        },
+        jobId,
+      );
   } catch (error) {
     return fail(engineStatus(error), { message: message(error) });
   }
@@ -699,7 +754,7 @@ async function handleCsvImport(request: Request) {
       source?: string;
       shelves?: SyncedShelves;
       shelf_items?: number;
-      job_id?: string | null;
+      job_id?: string | number | null;
     }>(
       "/api/import/csv",
       { method: "POST", body },
@@ -715,8 +770,9 @@ async function handleCsvImport(request: Request) {
         ? `Synced ${shelfSummary} from ${provider}`
         : `Imported ${result.imported} ${noun} and synced ${shelfSummary} from ${provider}`
       : `Imported ${result.imported} ${noun} from ${provider}`;
-    if (result.job_id) {
-      const job = await waitForJob(result.job_id, 20);
+    const jobId = normalizeQueuedJobId(result.job_id);
+    if (jobId) {
+      const job = await waitForJob(jobId, 20);
       if (job.status === "complete") {
         return {
           message: `${importSummary} and refreshed recommendations.`,
@@ -726,13 +782,15 @@ async function handleCsvImport(request: Request) {
       if (job.status === "failed") {
         return fail(502, {
           message:
-            job.error ||
+            sanitizeJobError(job.error) ||
             `${importSummary}, but recommendation refresh failed.`,
         });
       }
       return {
-        message: `${importSummary}. Recommendation refresh is still running (${result.job_id.slice(0, 8)}).`,
+        message: `${importSummary}. Recommendation refresh is still running (${jobId.slice(0, 8)}).`,
         reloadWorkspace: true,
+        job_id: jobId,
+        pending: true,
       };
     }
     return {
@@ -810,16 +868,19 @@ async function handleOpmlImport(request: Request) {
       imported > 0
         ? `Added ${imported} ${noun}${suffix}; background scan queued.`
         : `No new sources added${suffix}.`;
-    return {
-      message: summary,
-      ...(imported > 0 ? { reloadWorkspace: true } : {}),
-      opmlImport: {
-        imported,
-        duplicates,
-        skipped,
-        skipReasons,
+    return withQueuedJobId(
+      {
+        message: summary,
+        ...(imported > 0 ? { reloadWorkspace: true } : {}),
+        opmlImport: {
+          imported,
+          duplicates,
+          skipped,
+          skipReasons,
+        },
       },
-    };
+      result.job_id,
+    );
   } catch (error) {
     return fail(engineStatus(error), { message: message(error) });
   }
@@ -1275,6 +1336,9 @@ export const actions: Actions = {
         source?: string;
         created_at?: string;
         already_present?: boolean;
+        job_id?: string | number | null;
+        read_work_identities_job_id?: string | number | null;
+        read_metadata_job_id?: string | number | null;
       }>(`/api/recommendations/${id.data}/read`, {
         method: "POST",
         body: JSON.stringify({
@@ -1284,6 +1348,12 @@ export const actions: Actions = {
           ...(callerTimezone ? { timezone: callerTimezone } : {}),
         }),
       });
+      const primaryJobId = normalizeQueuedJobId(result?.job_id);
+      const allJobIds = collectQueuedJobIds(
+        result?.job_id,
+        result?.read_work_identities_job_id,
+        result?.read_metadata_job_id,
+      );
       const delta = {
         books: [{ id: id.data, status: "read" }],
         ...(typeof result?.read_id === "number"
@@ -1309,19 +1379,18 @@ export const actions: Actions = {
             }
           : {}),
       };
-      if (historical) {
-        return {
-          message: rating === undefined
-            ? "Added past read to your reading history."
-            : `Added past read to your reading history with a ${rating}-star rating.`,
-          delta,
-        };
-      }
-      return {
-        message: rating === undefined
+      const messageText = historical
+        ? rating === undefined
+          ? "Added past read to your reading history."
+          : `Added past read to your reading history with a ${rating}-star rating.`
+        : rating === undefined
           ? "Marked Read and added to your history."
-          : `Marked Read and added to your history with a ${rating}-star rating.`,
+          : `Marked Read and added to your history with a ${rating}-star rating.`;
+      return {
+        message: messageText,
         delta,
+        ...(primaryJobId ? { job_id: primaryJobId } : {}),
+        ...(allJobIds.length > (primaryJobId ? 1 : 0) ? { job_ids: allJobIds } : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1392,6 +1461,7 @@ export const actions: Actions = {
           : url.data;
       const created = await engine<{
         id?: number;
+        job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
       }>("/api/sources", {
         method: "POST",
@@ -1402,6 +1472,7 @@ export const actions: Actions = {
           filters,
         }),
       });
+      const jobId = normalizeQueuedJobId(created?.job_id);
       const detectedSummary =
         filters.include_genres.length > 0 && untaggedCount > 0
           ? preview.count > 0
@@ -1426,15 +1497,14 @@ export const actions: Actions = {
               last_attempted_at: null,
             })
           : null;
-      if (zeroMatch) {
-        return {
-          message: `Zero-match ${lifecycle === "one_time" ? "one-time import" : "permanent source"} confirmed and added; its first scan is queued (0 of ${rawCount} book${rawCount === 1 ? "" : "s"} matched).`,
-          ...(sourceUpsert ? { delta: { sourceUpsert } } : {}),
-        };
-      }
+      const messageText = zeroMatch
+        ? `Zero-match ${lifecycle === "one_time" ? "one-time import" : "permanent source"} confirmed and added; its first scan is queued (0 of ${rawCount} book${rawCount === 1 ? "" : "s"} matched).`
+        : `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${detectedSummary}).`;
       return {
-        message: `${lifecycle === "one_time" ? "One-time import" : "Permanent source"} added; its first scan is queued (${detectedSummary}).`,
+        message: messageText,
         ...(sourceUpsert ? { delta: { sourceUpsert } } : {}),
+        ...(jobId ? { job_id: jobId } : {}),
+        ...(jobId && typeof created?.id === "number" ? { source_id: created.id } : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1557,6 +1627,7 @@ export const actions: Actions = {
             editSource: editState,
           });
         const updated = await engine<{
+          job_id?: string | number | null;
           source?: Overview["sources"][number] | null;
           candidate_eligibility?: unknown;
         }>(`/api/sources/${id.data}`, {
@@ -1582,21 +1653,29 @@ export const actions: Actions = {
         const statusMessage = zeroMatch
           ? `Zero-match source update confirmed and saved${scanQueued ? "; a fresh scan is queued" : ""} (${zeroMatchSummary}).`
           : `Source updated${scanQueued ? "; a fresh scan is queued" : ""} (${detectedSummary}).`;
-        return {
-          message: statusMessage + provenanceNote,
-          delta: {
-            sourceUpsert: updated?.source
-              ? toPageSource(updated.source)
-              : toPageSource({
-                  ...current, name: label.data, url: resolvedUrl,
-                  ...(submittedFilters ? { filters: submittedFilters } : {}),
-                  ...(resolvedUrlChanged ? { last_scanned_at: null, last_attempted_at: null } : {}),
-                }),
-            ...(candidateEligibility ? { candidateEligibility } : {}),
+        return withQueuedJobId(
+          {
+            message: statusMessage + provenanceNote,
+            delta: {
+              sourceUpsert: updated?.source
+                ? toPageSource(updated.source)
+                : toPageSource({
+                    ...current,
+                    name: label.data,
+                    url: resolvedUrl,
+                    ...(submittedFilters ? { filters: submittedFilters } : {}),
+                    ...(resolvedUrlChanged
+                      ? { last_scanned_at: null, last_attempted_at: null }
+                      : {}),
+                  }),
+              ...(candidateEligibility ? { candidateEligibility } : {}),
+            },
           },
-        };
+          updated?.job_id,
+        );
       }
       const updated = await engine<{
+        job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
         candidate_eligibility?: unknown;
       }>(`/api/sources/${id.data}`, {
@@ -1606,15 +1685,22 @@ export const actions: Actions = {
       const candidateEligibility = toCandidateEligibilityDelta(
         updated?.candidate_eligibility,
       );
-      return {
-        message: "Source updated.",
-        delta: {
-          sourceUpsert: updated?.source
-            ? toPageSource(updated.source)
-            : toPageSource({ ...current, name: label.data, ...(submittedFilters ? { filters: submittedFilters } : {}) }),
-          ...(candidateEligibility ? { candidateEligibility } : {}),
+      return withQueuedJobId(
+        {
+          message: "Source updated.",
+          delta: {
+            sourceUpsert: updated?.source
+              ? toPageSource(updated.source)
+              : toPageSource({
+                  ...current,
+                  name: label.data,
+                  ...(submittedFilters ? { filters: submittedFilters } : {}),
+                }),
+            ...(candidateEligibility ? { candidateEligibility } : {}),
+          },
         },
-      };
+        updated?.job_id,
+      );
     } catch (error) {
       return fail(engineStatus(error), {
         message: message(error),
@@ -1797,27 +1883,36 @@ export const actions: Actions = {
               : `${previewUntaggedCount} untagged book${previewUntaggedCount === 1 ? "" : "s"} queued for catalog verification`
             : `${previewCount} book${previewCount === 1 ? "" : "s"} matched`;
       if (updatePayload.url) {
-        return {
-          message:
-            matchSummary === null
-              ? `Source URL and filters updated${scanSuffix}`
-              : `Source updated (${matchSummary})${scanSuffix}`,
-          delta: sourceDelta,
-        };
+        return withQueuedJobId(
+          {
+            message:
+              matchSummary === null
+                ? `Source URL and filters updated${scanSuffix}`
+                : `Source updated (${matchSummary})${scanSuffix}`,
+            delta: sourceDelta,
+          },
+          updated?.job_id,
+        );
       }
       if (previewCount === 0 && !(hasIncludeGenres && previewUntaggedCount > 0)) {
-        return {
-          message: `Zero-match source filters confirmed and saved${scanSuffix}`,
-          delta: sourceDelta,
-        };
+        return withQueuedJobId(
+          {
+            message: `Zero-match source filters confirmed and saved${scanSuffix}`,
+            delta: sourceDelta,
+          },
+          updated?.job_id,
+        );
       }
-      return {
-        message:
-          matchSummary === null
-            ? `Source filters updated${scanSuffix}`
-            : `Source filters updated (${matchSummary})${scanSuffix}`,
-        delta: sourceDelta,
-      };
+      return withQueuedJobId(
+        {
+          message:
+            matchSummary === null
+              ? `Source filters updated${scanSuffix}`
+              : `Source filters updated (${matchSummary})${scanSuffix}`,
+          delta: sourceDelta,
+        },
+        updated?.job_id,
+      );
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1833,17 +1928,21 @@ export const actions: Actions = {
     if (!id.success) return fail(400, { message: "Invalid source." });
     try {
       const refreshed = await engine<{
+        job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
       }>(`/api/sources/${id.data}/refresh`, {
         method: "POST",
         body: "{}",
       });
-      return {
-        message: "Source refresh queued.",
-        delta: refreshed?.source
-          ? { sourceUpsert: toPageSource(refreshed.source) }
-          : { sourcePatch: { id: id.data } },
-      };
+      return withQueuedJobId(
+        {
+          message: "Source refresh queued.",
+          delta: refreshed?.source
+            ? { sourceUpsert: toPageSource(refreshed.source) }
+            : { sourcePatch: { id: id.data } },
+        },
+        refreshed?.job_id,
+      );
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1870,15 +1969,18 @@ export const actions: Actions = {
         !("job_id" in updated) || Boolean(updated.job_id)
           ? "; a fresh scan is queued."
           : ".";
-      return {
-        message: `Source changed to a permanent feed${scanSuffix}`,
-        delta: {
-          ...(updated?.source
-            ? { sourceUpsert: toPageSource(updated.source) }
-            : { sourcePatch: { id: id.data, lifecycle: "permanent" as const } }),
-          ...(candidateEligibility ? { candidateEligibility } : {}),
+      return withQueuedJobId(
+        {
+          message: `Source changed to a permanent feed${scanSuffix}`,
+          delta: {
+            ...(updated?.source
+              ? { sourceUpsert: toPageSource(updated.source) }
+              : { sourcePatch: { id: id.data, lifecycle: "permanent" as const } }),
+            ...(candidateEligibility ? { candidateEligibility } : {}),
+          },
         },
-      };
+        updated?.job_id,
+      );
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1893,6 +1995,7 @@ export const actions: Actions = {
         demoted_candidates?: number;
         affected_recommended?: number;
         purged_demo?: number;
+        job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
         candidate_eligibility?: unknown;
       }>(`/api/sources/${id.data}/toggle`, {
@@ -1910,34 +2013,37 @@ export const actions: Actions = {
             (toggled.affected_recommended ?? 0) > 0 ||
             (toggled.purged_demo ?? 0) > 0)
         : undefined;
-      return {
-        message: "Source preference updated.",
-        ...(reloadWorkspace !== undefined ? { reloadWorkspace } : {}),
-        ...(hasEnabled || toggled?.source || candidateEligibility
-          ? {
-              delta: {
-                ...(toggled?.source && !toggled.source.is_default
-                  ? { sourceUpsert: toPageSource(toggled.source) }
-                  : enabledNum !== undefined
-                    ? { sourcePatch: { id: id.data, enabled: enabledNum } }
+      return withQueuedJobId(
+        {
+          message: "Source preference updated.",
+          ...(reloadWorkspace !== undefined ? { reloadWorkspace } : {}),
+          ...(hasEnabled || toggled?.source || candidateEligibility
+            ? {
+                delta: {
+                  ...(toggled?.source && !toggled.source.is_default
+                    ? { sourceUpsert: toPageSource(toggled.source) }
+                    : enabledNum !== undefined
+                      ? { sourcePatch: { id: id.data, enabled: enabledNum } }
+                      : {}),
+                  ...(enabledNum !== undefined
+                    ? {
+                        sourceToggle: {
+                          id: id.data,
+                          enabled: enabledNum,
+                          isDefault: false,
+                          demotedCandidates: toggled?.demoted_candidates ?? 0,
+                          affectedRecommended: toggled?.affected_recommended ?? 0,
+                          purgedDemo: toggled?.purged_demo ?? 0,
+                        },
+                      }
                     : {}),
-                ...(enabledNum !== undefined
-                  ? {
-                      sourceToggle: {
-                        id: id.data,
-                        enabled: enabledNum,
-                        isDefault: false,
-                        demotedCandidates: toggled?.demoted_candidates ?? 0,
-                        affectedRecommended: toggled?.affected_recommended ?? 0,
-                        purgedDemo: toggled?.purged_demo ?? 0,
-                      },
-                    }
-                  : {}),
-                ...(candidateEligibility ? { candidateEligibility } : {}),
-              },
-            }
-          : {}),
-      };
+                  ...(candidateEligibility ? { candidateEligibility } : {}),
+                },
+              }
+            : {}),
+        },
+        toggled?.job_id,
+      );
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -1987,6 +2093,7 @@ export const actions: Actions = {
         affected_recommended?: number;
         purged_demo?: number;
         candidate_eligibility?: unknown;
+        job_id?: string | number | null;
       }>("/api/sources/default/toggle", {
         method: "PUT",
         body: "{}",
@@ -2002,30 +2109,33 @@ export const actions: Actions = {
             (toggled.affected_recommended ?? 0) > 0 ||
             (toggled.purged_demo ?? 0) > 0)
         : undefined;
-      return {
-        message: "Upcoming-book source updated.",
-        ...(reloadWorkspace !== undefined ? { reloadWorkspace } : {}),
-        ...(enabledNum !== undefined || candidateEligibility
-          ? {
-              delta: {
-                ...(enabledNum !== undefined
-                  ? {
-                      profile: { default_source_enabled: enabledNum },
-                      sourceToggle: {
-                        id: toggled?.id ?? 0,
-                        enabled: enabledNum,
-                        isDefault: true,
-                        demotedCandidates: toggled?.demoted_candidates ?? 0,
-                        affectedRecommended: toggled?.affected_recommended ?? 0,
-                        purgedDemo: toggled?.purged_demo ?? 0,
-                      },
-                    }
-                  : {}),
-                ...(candidateEligibility ? { candidateEligibility } : {}),
-              },
-            }
-          : {}),
-      };
+      return withQueuedJobId(
+        {
+          message: "Upcoming-book source updated.",
+          ...(reloadWorkspace !== undefined ? { reloadWorkspace } : {}),
+          ...(enabledNum !== undefined || candidateEligibility
+            ? {
+                delta: {
+                  ...(enabledNum !== undefined
+                    ? {
+                        profile: { default_source_enabled: enabledNum },
+                        sourceToggle: {
+                          id: toggled?.id ?? 0,
+                          enabled: enabledNum,
+                          isDefault: true,
+                          demotedCandidates: toggled?.demoted_candidates ?? 0,
+                          affectedRecommended: toggled?.affected_recommended ?? 0,
+                          purgedDemo: toggled?.purged_demo ?? 0,
+                        },
+                      }
+                    : {}),
+                  ...(candidateEligibility ? { candidateEligibility } : {}),
+                },
+              }
+            : {}),
+        },
+        toggled?.job_id,
+      );
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -2075,28 +2185,25 @@ export const actions: Actions = {
       const result = await engine<{
         imported: number;
         shelves?: SyncedShelves;
+        job_id?: string | number | null;
       }>("/api/import/goodreads/rss", {
         method: "POST",
         body: JSON.stringify({ url: url.data }),
       });
       const noun = result.imported === 1 ? "book" : "books";
       const shelfSummary = formatSyncedShelvesSummary(result.shelves);
-      if (shelfSummary) {
-        if (result.imported === 0) {
-          return {
-            message: `Saved and synced ${shelfSummary} from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
-            reloadWorkspace: true,
-          };
-        }
-        return {
-          message: `Saved and synced ${result.imported} ${noun} and ${shelfSummary} from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
+      const syncMessage = shelfSummary
+        ? result.imported === 0
+          ? `Saved and synced ${shelfSummary} from Goodreads. Automatic sync runs nightly at 02:00 UTC.`
+          : `Saved and synced ${result.imported} ${noun} and ${shelfSummary} from Goodreads. Automatic sync runs nightly at 02:00 UTC.`
+        : `Saved and synced ${result.imported} ${noun} from Goodreads. Automatic sync runs nightly at 02:00 UTC.`;
+      return withQueuedJobId(
+        {
+          message: syncMessage,
           reloadWorkspace: true,
-        };
-      }
-      return {
-        message: `Saved and synced ${result.imported} ${noun} from Goodreads. Automatic sync runs nightly at 02:00 UTC.`,
-        reloadWorkspace: true,
-      };
+        },
+        result.job_id,
+      );
     } catch (error) {
       return fail(502, {
         message: `The feed was saved for nightly sync, but this sync failed: ${message(error)}`,
@@ -2370,17 +2477,23 @@ export const actions: Actions = {
       if (!apiKey) {
         return { message: "Existing Google Books API key kept.", delta };
       }
+      const queuedIds = collectQueuedJobIds(
+        result.job_ids?.metadata,
+        result.job_ids?.read_metadata,
+      );
       if (result.validation_status === "deferred") {
         return {
           message: result.validation_warning
             ? `${result.validation_warning} Metadata refresh queued.`
             : "Google Books API key saved (live verification deferred); metadata refresh queued.",
           delta,
+          ...(queuedIds.length ? { job_ids: queuedIds } : {}),
         };
       }
       return {
         message: "Google Books API key verified and saved; metadata refresh queued.",
         delta,
+        ...(queuedIds.length ? { job_ids: queuedIds } : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -2521,11 +2634,13 @@ export const actions: Actions = {
         };
       if (job.status === "failed")
         return fail(502, {
-          message: job.error || "Embedding rebuild failed.",
+          message: sanitizeJobError(job.error) || "Embedding rebuild failed.",
         });
       return {
         message: `Embedding rebuild is still running (${result.job_id.slice(0, 8)}).`,
-        reloadWorkspace: true,
+        job_id: result.job_id,
+        pending: true,
+        reloadWorkspace: false,
       };
     } catch (error) {
       return fail(502, { message: message(error) });
@@ -2557,11 +2672,13 @@ export const actions: Actions = {
       }
       if (job.status === "failed")
         return fail(502, {
-          message: job.error || "Recommendation refresh failed.",
+          message: sanitizeJobError(job.error) || "Recommendation refresh failed.",
         });
       return {
         message: `Refresh is still running (${result.job_id.slice(0, 8)}).`,
-        reloadWorkspace: true,
+        job_id: result.job_id,
+        pending: true,
+        reloadWorkspace: false,
       };
     } catch (error) {
       return fail(502, { message: message(error) });
@@ -2589,7 +2706,7 @@ export const actions: Actions = {
       const job = await waitForJob(queued.job_id, 2, 250);
       if (job.status === "failed")
         return fail(502, {
-          message: job.error || `${modeLabel} failed.`,
+          message: sanitizeJobError(job.error) || `${modeLabel} failed.`,
         });
       const qualityDelta = extractAuditQualityDelta(
         job.result,
@@ -2597,28 +2714,35 @@ export const actions: Actions = {
       );
       if (job.status === "complete") {
         const remaining = parseAuditRemaining(job.result);
+        const followupJobIds = parseAuditFollowupJobIds(job.result);
         if (remaining !== null && remaining > 0)
-          return {
-            message: `${modeLabel} batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
-            reloadWorkspace: false,
-            delta: qualityDelta
-              ? { catalogQuality: qualityDelta }
-              : {
-                  catalogAuditPatch: {
-                    status: "queued" as const,
-                    active: true,
-                    mode,
-                    remaining,
-                    job_id: queued.job_id,
-                    last_error: null,
+          return withQueuedJobIds(
+            {
+              message: `${modeLabel} batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
+              reloadWorkspace: false,
+              delta: qualityDelta
+                ? { catalogQuality: qualityDelta }
+                : {
+                    catalogAuditPatch: {
+                      status: "queued" as const,
+                      active: true,
+                      mode,
+                      remaining,
+                      job_id: queued.job_id,
+                      last_error: null,
+                    },
                   },
-                },
-          };
-        return {
-          message: `${modeLabel} complete and recommendations queued for refresh.`,
-          reloadWorkspace: true,
-          ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
-        };
+            },
+            followupJobIds,
+          );
+        return withQueuedJobIds(
+          {
+            message: `${modeLabel} complete and recommendations queued for refresh.`,
+            reloadWorkspace: true,
+            ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
+          },
+          followupJobIds,
+        );
       }
       const remainingSuffix =
         typeof queued.remaining === "number" && queued.remaining > 0
@@ -2626,6 +2750,8 @@ export const actions: Actions = {
           : "";
       return {
         message: `${modeLabel} queued in bounded 50-book batches${remainingSuffix}.`,
+        job_id: queued.job_id,
+        pending: true,
         reloadWorkspace: false,
         delta: qualityDelta
           ? { catalogQuality: qualityDelta }
@@ -2663,7 +2789,7 @@ export const actions: Actions = {
       const job = await waitForJob(queued.job_id, 2, 250);
       if (job.status === "failed")
         return fail(502, {
-          message: job.error || "Catalog audit retry failed.",
+          message: sanitizeJobError(job.error) || "Catalog audit retry failed.",
         });
       const qualityDelta = extractAuditQualityDelta(
         job.result,
@@ -2672,32 +2798,41 @@ export const actions: Actions = {
       const retryMode = queued.mode === "full" ? ("full" as const) : ("incremental" as const);
       if (job.status === "complete") {
         const remaining = parseAuditRemaining(job.result);
+        const followupJobIds = parseAuditFollowupJobIds(job.result);
         if (remaining !== null && remaining > 0)
-          return {
-            message: `Catalog audit retry batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
-            reloadWorkspace: false,
-            delta: qualityDelta
-              ? { catalogQuality: qualityDelta }
-              : {
-                  catalogAuditPatch: {
-                    status: "queued" as const,
-                    active: true,
-                    mode: retryMode,
-                    remaining,
-                    job_id: queued.job_id,
-                    last_error: null,
-                    can_retry: false,
+          return withQueuedJobIds(
+            {
+              message: `Catalog audit retry batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
+              reloadWorkspace: false,
+              delta: qualityDelta
+                ? { catalogQuality: qualityDelta }
+                : {
+                    catalogAuditPatch: {
+                      status: "queued" as const,
+                      active: true,
+                      mode: retryMode,
+                      remaining,
+                      job_id: queued.job_id,
+                      last_error: null,
+                      can_retry: false,
+                    },
                   },
-                },
-          };
-        return {
-          message: "Catalog audit complete and recommendations queued for refresh.",
-          reloadWorkspace: true,
-          ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
-        };
+            },
+            followupJobIds,
+          );
+        return withQueuedJobIds(
+          {
+            message: "Catalog audit complete and recommendations queued for refresh.",
+            reloadWorkspace: true,
+            ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
+          },
+          followupJobIds,
+        );
       }
       return {
         message: `Catalog audit retry queued (${queued.job_id.slice(0, 8)}).`,
+        job_id: queued.job_id,
+        pending: true,
         reloadWorkspace: false,
         delta: qualityDelta
           ? { catalogQuality: qualityDelta }
@@ -2833,16 +2968,27 @@ export const actions: Actions = {
       });
       const job = await waitForJob(queued.job_id);
       if (job.status === "failed")
-        return fail(502, { message: job.error || "Digest test failed." });
+        return fail(502, {
+          message: sanitizeJobError(job.error) || "Digest test failed.",
+        });
       const parsed = parseDigestJobResult(job.result);
       const digestDelta =
         parsed?.digest && typeof parsed.digest === "object"
           ? { delta: { profile: { digest: parsed.digest } } }
           : {};
       const deliveryError = digestJobFailure(job.result);
-      if (deliveryError) return fail(502, { message: deliveryError, ...digestDelta });
+      if (deliveryError)
+        return fail(502, {
+          message: sanitizeJobError(deliveryError) || "Digest test failed.",
+          ...digestDelta,
+        });
       if (job.status !== "complete")
-        return { message: `${channel.data === "discord" ? "Discord" : "Email"} test is still running (${queued.job_id.slice(0, 8)}).` };
+        return {
+          message: `${channel.data === "discord" ? "Discord" : "Email"} test is still running (${queued.job_id.slice(0, 8)}).`,
+          job_id: queued.job_id,
+          pending: true,
+          ...digestDelta,
+        };
       return {
         message: `${channel.data === "discord" ? "Discord" : "Email"} test sent.`,
         ...digestDelta,
@@ -2859,16 +3005,31 @@ export const actions: Actions = {
       });
       const job = await waitForJob(queued.job_id);
       if (job.status === "failed")
-        return fail(502, { message: job.error || "Digest could not be delivered." });
+        return fail(502, {
+          message: sanitizeJobError(job.error) || "Digest could not be delivered.",
+        });
       const parsed = parseDigestJobResult(job.result);
       const digestDelta =
         parsed?.digest && typeof parsed.digest === "object"
           ? { delta: { profile: { digest: parsed.digest } } }
           : {};
       const deliveryError = digestJobFailure(job.result);
-      if (deliveryError) return fail(502, { message: deliveryError, ...digestDelta });
+      if (deliveryError)
+        return fail(502, {
+          message: sanitizeJobError(deliveryError) || "Digest could not be delivered.",
+          ...digestDelta,
+        });
+      const runMessage = digestRunMessage(job.result, queued.job_id, job.status);
+      if (job.status !== "complete") {
+        return {
+          message: runMessage,
+          job_id: queued.job_id,
+          pending: true,
+          ...digestDelta,
+        };
+      }
       return {
-        message: digestRunMessage(job.result, queued.job_id, job.status),
+        message: runMessage,
         ...digestDelta,
       };
     } catch (error) {
@@ -2885,16 +3046,27 @@ export const actions: Actions = {
       );
       const job = await waitForJob(queued.job_id);
       if (job.status === "failed")
-        return fail(502, { message: job.error || "Digest retry failed." });
+        return fail(502, {
+          message: sanitizeJobError(job.error) || "Digest retry failed.",
+        });
       const parsed = parseDigestJobResult(job.result);
       const digestDelta =
         parsed?.digest && typeof parsed.digest === "object"
           ? { delta: { profile: { digest: parsed.digest } } }
           : {};
       const deliveryError = digestJobFailure(job.result);
-      if (deliveryError) return fail(502, { message: deliveryError, ...digestDelta });
+      if (deliveryError)
+        return fail(502, {
+          message: sanitizeJobError(deliveryError) || "Digest retry failed.",
+          ...digestDelta,
+        });
       if (job.status !== "complete")
-        return { message: `Digest retry is still running (${queued.job_id.slice(0, 8)}).` };
+        return {
+          message: `Digest retry is still running (${queued.job_id.slice(0, 8)}).`,
+          job_id: queued.job_id,
+          pending: true,
+          ...digestDelta,
+        };
       if (parsed?.duplicate)
         return { message: "Digest delivery was already sent.", ...digestDelta };
       return { message: "Digest delivery sent.", ...digestDelta };
@@ -3064,6 +3236,19 @@ function parseAuditRemaining(result: string | null): number | null {
       : null;
   } catch {
     return null;
+  }
+}
+
+function parseAuditFollowupJobIds(result: string | null): string[] {
+  if (!result) return [];
+  try {
+    const parsed = JSON.parse(result) as {
+      followup_job_id?: unknown;
+      score_job_id?: unknown;
+    };
+    return collectQueuedJobIds(parsed?.followup_job_id, parsed?.score_job_id);
+  } catch {
+    return [];
   }
 }
 

@@ -140,6 +140,7 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 	setPending: (key: string, pending: boolean) => void;
 	startOptimistic: (formData: FormData) => OptimisticChange | void;
 	onSuccess: (data?: TData, formData?: FormData) => void;
+	onSuccessResult?: (data: Record<string, unknown> | undefined) => void;
 	flushTelemetry?: () => Promise<void> | void;
 }): SubmitFunction {
 	const key = `shortlist-read-${options.bookId}`;
@@ -205,6 +206,11 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 				const payload =
 					result.type === 'success' ? (result.data as TData | undefined) : undefined;
 				options.onSuccess(payload, formData);
+				options.onSuccessResult?.(
+					result.type === 'success'
+						? (result.data as Record<string, unknown> | undefined)
+						: undefined
+				);
 				change?.commit?.(result);
 			} catch (error) {
 				failed = true;
@@ -508,6 +514,7 @@ export function createPendingActionSubmit<
 		key: string;
 		data?: TData;
 		formData: FormData;
+		state: TState;
 		reloadedWorkspace: boolean;
 		formElement?: HTMLFormElement;
 	}) => void;
@@ -630,6 +637,7 @@ export function createPendingActionSubmit<
 						key: pendingKey,
 						data: rawData as TData | undefined,
 						formData,
+						state,
 						reloadedWorkspace: reloadWorkspace,
 						formElement
 					});
