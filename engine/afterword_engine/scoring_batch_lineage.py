@@ -9,16 +9,19 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from .config import settings
-from .database import SCORING_BATCH_LINEAGE_MIGRATION_VERSION
-from .embeddings import resolve_embedding_target
 from .evidence_archive import (
     identity_hash as _lineage_identity_hash,
     safe_identifier as safe_lineage_identifier,
 )
 
+SCORING_BATCH_LINEAGE_MIGRATION_VERSION = 40
+SCORING_BATCH_LINEAGE_MIGRATION_MARKER = "-- DYNAMIC_SCORING_BATCH_LINEAGE_COLUMNS"
+
 __all__ = [
+    "SCORING_BATCH_LINEAGE_MIGRATION_MARKER",
     "SCORING_BATCH_LINEAGE_MIGRATION_VERSION",
     "active_scoring_embedding_lineage",
+    "apply_scoring_batch_lineage_columns_migration",
     "batch_embedding_lineage_columns",
     "candidates_need_scoring_lineage_refresh",
     "inspect_legacy_batch_policy_lineage",
@@ -29,8 +32,32 @@ __all__ = [
 ]
 
 
+def apply_scoring_batch_lineage_columns_migration(connection) -> None:
+    """Idempotently add scoring-batch embedding lineage columns."""
+
+    table_exists = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scoring_batches'"
+    ).fetchone()
+    if not table_exists:
+        return
+    existing_cols = {
+        str(col[1])
+        for col in connection.execute("PRAGMA table_info(scoring_batches)").fetchall()
+    }
+    if "embedding_backend" not in existing_cols:
+        connection.execute(
+            "ALTER TABLE scoring_batches ADD COLUMN embedding_backend TEXT NOT NULL DEFAULT ''"
+        )
+    if "embedding_model" not in existing_cols:
+        connection.execute(
+            "ALTER TABLE scoring_batches ADD COLUMN embedding_model TEXT NOT NULL DEFAULT ''"
+        )
+
+
 def active_scoring_embedding_lineage(connection) -> tuple[str, str]:
     """Return the active sanitized ``(embedding_backend, embedding_model)`` pair."""
+
+    from .embeddings import resolve_embedding_target
 
     configured = {
         str(item["key"]): str(item["value"])

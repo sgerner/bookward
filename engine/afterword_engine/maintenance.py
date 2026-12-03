@@ -21,6 +21,7 @@ from .decision_evidence import (
     is_storage_retention_enabled,
 )
 from .embeddings import read_embedding_target_fence
+from .jobs import verify_active_job_claim
 
 
 TELEMETRY_RETENTION_DAYS = 90
@@ -117,7 +118,9 @@ class _BatchRunner:
                 self.batches_committed += 1
             return deleted
         with transaction() as con:
+            verify_active_job_claim(con)
             deleted = max(0, int(fn(con, step_limit) or 0))
+            verify_active_job_claim(con)
         if deleted > 0:
             self.batches_committed += 1
         return deleted

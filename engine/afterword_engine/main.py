@@ -31,6 +31,7 @@ from .config import settings
 from .database import (
     DEFAULT_DIGEST_APP_URLS,
     DEFAULT_SOURCE_URLS,
+    JobClaimError,
     RestoreEpochError,
     bind_request_restore_epoch,
     connect,
@@ -50,6 +51,7 @@ from .database import (
     transaction,
     upsert_setting,
     upsert_settings,
+    verify_restore_fence,
 )
 from .backups import (
     BackupError,
@@ -127,7 +129,13 @@ from .opml import (
     import_opml_sources,
     shutdown_opml_resolver,
 )
-from .jobs import enqueue_job, fenced_write_transaction, run_fenced_write_stage, worker_loop
+from .jobs import (
+    enqueue_job,
+    fenced_write_transaction,
+    run_fenced_write_stage,
+    verify_active_job_claim,
+    worker_loop,
+)
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, _vector_dimensions
 from .read_profile import ReadProfile, prepare_read_profile
 from .ranking import (
@@ -797,9 +805,22 @@ def queue_digest_if_due():
     """Schedule a digest immediately after scoring, when its window is open."""
 
     try:
+        verify_restore_fence(for_write=True)
+        verify_active_job_claim()
         if digest_is_due(private_settings()) and not active_job("digest"):
-            return enqueue_job("digest", dedupe=True)
-    except RestoreEpochError:
+            with fenced_write_transaction() as con:
+                existing = con.execute(
+                    "SELECT id FROM jobs WHERE kind='digest' AND status IN ('queued','running') LIMIT 1"
+                ).fetchone()
+                if existing:
+                    return existing[0]
+                job_id = str(uuid.uuid4())
+                con.execute(
+                    "INSERT INTO jobs(id,kind,status) VALUES(?,'digest','queued')",
+                    (job_id,),
+                )
+                return job_id
+    except (RestoreEpochError, ProfileDeletedError, JobClaimError):
         raise
     except Exception:
         return None
@@ -1397,7 +1418,7 @@ async def handle_job(kind: str):
                     result["model"],
                 )
         except EmbeddingTargetSupersededError:
-            await asyncio.to_thread(
+            await run_fenced_write_stage(
                 ensure_superseded_job_followup,
                 "rebuild_embeddings",
             )
@@ -1417,13 +1438,13 @@ async def handle_job(kind: str):
                     config.get("embedding_api_key"),
                 )
         except EmbeddingTargetSupersededError:
-            await asyncio.to_thread(ensure_superseded_job_followup, "score")
+            await run_fenced_write_stage(ensure_superseded_job_followup, "score")
             return {
                 "scored": 0,
                 "digest_job_id": None,
                 "skipped": "superseded_embedding_target",
             }
-        digest_job_id = await asyncio.to_thread(queue_digest_if_due)
+        digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
         return {"scored": scored, "digest_job_id": digest_job_id}
     if kind == "metadata":
         metadata = await refresh_missing_candidate_metadata()
@@ -1594,7 +1615,7 @@ async def handle_job(kind: str):
         digest_job_id = (
             None
             if score_superseded
-            else await asyncio.to_thread(queue_digest_if_due)
+            else await run_fenced_write_stage(queue_digest_if_due)
         )
         return {"collected":collected,"metadata":metadata,"quality":quality,"scored":scored,"source_id":source_id,"digest_job_id":digest_job_id}
     if kind in {"sync", "sync_due"}:
@@ -1661,7 +1682,7 @@ async def handle_job(kind: str):
         digest_job_id = (
             None
             if score_superseded
-            else await asyncio.to_thread(queue_digest_if_due)
+            else await run_fenced_write_stage(queue_digest_if_due)
         )
         return {"collected":total,"metadata":metadata,"quality":quality,"scored":scored,"errors":errors,"digest_job_id":digest_job_id}
     raise ValueError(f"Unsupported job kind: {kind}")
@@ -4755,7 +4776,9 @@ async def _cached_rated_read_profile(
     try:
         with embedding_target_fence_scope(expected_fence):
             computed = await cached_vectors(embedder, "read", rated_reads)
-    except EmbeddingTargetSupersededError:
+    except (EmbeddingTargetSupersededError, JobClaimError) as exc:
+        if isinstance(exc, JobClaimError):
+            verify_restore_fence()
         superseded = True
         with embedding_target_fence_scope(None):
             computed = await cached_vectors(

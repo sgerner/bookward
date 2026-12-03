@@ -1,3 +1,4 @@
+import asyncio
 import itertools
 import json
 import logging
@@ -14,6 +15,8 @@ from .database import (
     fenced_async,
     rows,
     transaction,
+    verify_connection_restore_fence,
+    verify_restore_fence,
 )
 from .embeddings import (
     EmbeddingTargetFence,
@@ -166,6 +169,15 @@ class _CachedVectorList(list):
         self.queried_ids = queried_ids if queried_ids is not None else frozenset()
 
 
+async def _checkpoint_stage(*, for_write: bool = True) -> None:
+    """Yield to the event loop and enforce cancellation, claim, and restore fencing."""
+
+    await asyncio.sleep(0)
+    verify_restore_fence(for_write=for_write)
+    if for_write:
+        verify_active_job_claim()
+
+
 @fenced_async
 async def cached_vectors(
     embedder,
@@ -183,6 +195,9 @@ async def cached_vectors(
         or expected_dimensions <= 0
     ):
         raise ValueError("Expected embedding dimensions must be a positive integer")
+    verify_restore_fence(for_write=bool(force and persist and items))
+    if persist:
+        verify_active_job_claim()
     vectors, missing = [None] * len(items), []
 
     cached_by_id = {}
@@ -215,6 +230,10 @@ async def cached_vectors(
                 str(cached["content_hash"] or ""),
                 stored_dims,
             )
+    if force and items and persist:
+        with connect() as con:
+            verify_connection_restore_fence(con, for_write=True)
+            verify_active_job_claim(con)
 
     document_hashes: dict[int, str] = {}
     cached_dimensions = set()
@@ -240,7 +259,9 @@ async def cached_vectors(
     if missing:
         generated = []
         for start in range(0, len(missing), 64):
+            await _checkpoint_stage(for_write=bool(persist))
             generated.extend(await embedder.embed([entry[2] for entry in missing[start:start + 64]]))
+        await _checkpoint_stage(for_write=bool(persist))
         if len(generated) != len(missing): raise ValueError("Embedding provider returned the wrong number of vectors")
         generated, dimensions = _provider_vector_values(generated)
         if not dimensions:
@@ -273,17 +294,22 @@ async def cached_vectors(
                 persisted_rows[entity_id] = (digest, len(vector))
 
             def _persist_generated_vectors() -> None:
+                verify_restore_fence(for_write=True)
+                verify_active_job_claim()
                 with fenced_write_transaction(
                     expected_fence=expected_fence,
                     check_embedding_target=True,
                 ) as con:
-                    con.executemany(
-                        "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
-                        "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_type,entity_id,backend,model) "
-                        "DO UPDATE SET vector=excluded.vector,dimensions=excluded.dimensions,"
-                        "content_hash=excluded.content_hash,updated_at=CURRENT_TIMESTAMP",
-                        cache_rows,
-                    )
+                    for start in range(0, len(cache_rows), 128):
+                        if start:
+                            verify_active_job_claim(con)
+                        con.executemany(
+                            "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
+                            "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_type,entity_id,backend,model) "
+                            "DO UPDATE SET vector=excluded.vector,dimensions=excluded.dimensions,"
+                            "content_hash=excluded.content_hash,updated_at=CURRENT_TIMESTAMP",
+                            cache_rows[start : start + 128],
+                        )
 
             await run_fenced_write_stage(_persist_generated_vectors)
             embedding_rows.update(persisted_rows)
@@ -356,7 +382,10 @@ async def score_all(
     *,
     expected_fence: EmbeddingTargetFence | None = None,
 ):
+    verify_restore_fence(for_write=True)
+    verify_active_job_claim()
     with connect() as con:
+        verify_connection_restore_fence(con, for_write=True)
         verify_active_job_claim(con)
         fence = (
             expected_fence
@@ -544,22 +573,29 @@ async def score_all(
     candidate_items = list(candidate_items_by_id.values())
     from .publication_year_metadata import attach_publication_years
     with connect() as con:
+        verify_connection_restore_fence(con, for_write=True)
+        verify_active_job_claim(con)
         attach_publication_years(con, reads, candidates)
+    await _checkpoint_stage()
     embedder = embedder or get_embedder(backend, model, url, api_key)
     with embedding_target_fence_scope(fence):
         read_vectors = await cached_vectors(embedder, "read", reads)
+        await _checkpoint_stage()
         all_candidate_vectors = await cached_vectors(
             embedder,
             "candidate",
             candidate_items,
             expected_dimensions=_vector_dimensions(read_vectors),
         )
+    await _checkpoint_stage()
     vectors_by_id = {
         int(item["id"]): vector
         for item, vector in zip(candidate_items, all_candidate_vectors)
     }
     candidate_vectors = [vectors_by_id[int(item["id"])] for item in candidates]
     with connect() as con:
+        verify_connection_restore_fence(con, for_write=True)
+        verify_active_job_claim(con)
         shelf_rows = con.execute(
             "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
             "FROM goodreads_shelf_items"
@@ -581,10 +617,13 @@ async def score_all(
         candidates,
         candidate_vectors,
     )
+    await _checkpoint_stage()
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
     batch_id = uuid.uuid4().hex
     captured_at = datetime.now(UTC).isoformat()
     def _publish_scored_batch() -> None:
+        verify_restore_fence(for_write=True)
+        verify_active_job_claim()
         with fenced_write_transaction(
             expected_fence=fence,
             check_embedding_target=True,
@@ -592,7 +631,9 @@ async def score_all(
             written = []
             to_read_written_ids: list[int] = []
             to_read_written_sources: dict[int, list[str]] = {}
-            for candidate in ranked:
+            for upd_idx, candidate in enumerate(ranked):
+                if upd_idx and upd_idx % 64 == 0:
+                    verify_active_job_claim(con)
                 candidate_keys = candidate_keys_by_id.get(int(candidate["id"]))
                 if candidate_keys is None:
                     candidate_keys = book_row_exact_and_prefix_match_keys(candidate)
@@ -647,6 +688,7 @@ async def score_all(
                     to_read_written_ids.append(cid)
                     to_read_written_sources[cid] = matched_providers
             if written:
+                verify_active_job_claim(con)
                 written_ids = {int(item["id"]) for item in written}
                 written_inputs = [
                     candidate_inputs_by_id[candidate_id]
@@ -713,6 +755,7 @@ async def score_all(
                         ),
                         to_read_candidate_sources=to_read_written_sources,
                     )
+                    verify_active_job_claim(con)
                     capture_status = persist_scoring_batch(
                         con,
                         batch_id=batch_id,
@@ -763,7 +806,10 @@ async def rebuild_all_embeddings(
     vectors for the selected provider are replaced only after the complete
     replacement set has been generated successfully.
     """
+    verify_restore_fence(for_write=True)
+    verify_active_job_claim()
     with connect() as con:
+        verify_connection_restore_fence(con, for_write=True)
         verify_active_job_claim(con)
         fence = (
             expected_fence
@@ -777,9 +823,11 @@ async def rebuild_all_embeddings(
     embedder = get_embedder(backend, model, url, api_key)
     reads = rows("SELECT * FROM reads")
     candidates = rows("SELECT * FROM candidates")
+    await _checkpoint_stage()
     # Generate off to the side first. A provider failure must leave both the
     # current provider cache and caches for other providers untouched.
     read_vectors = await cached_vectors(embedder, "read", reads, force=True, persist=False)
+    await _checkpoint_stage()
     candidate_vectors = await cached_vectors(
         embedder,
         "candidate",
@@ -788,8 +836,11 @@ async def rebuild_all_embeddings(
         persist=False,
         expected_dimensions=_vector_dimensions(read_vectors),
     )
+    await _checkpoint_stage()
 
     def _replace_target_vectors() -> None:
+        verify_restore_fence(for_write=True)
+        verify_active_job_claim()
         with fenced_write_transaction(
             expected_fence=fence,
             check_embedding_target=True,
@@ -812,13 +863,17 @@ async def rebuild_all_embeddings(
                         )
                         for item, vector in zip(items, vectors)
                     ]
-                    con.executemany(
-                        "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
-                        "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_type,entity_id,backend,model) "
-                        "DO UPDATE SET vector=excluded.vector,dimensions=excluded.dimensions,"
-                        "content_hash=excluded.content_hash,updated_at=CURRENT_TIMESTAMP",
-                        upsert_rows,
-                    )
+                    for start in range(0, len(upsert_rows), 128):
+                        if start:
+                            verify_active_job_claim(con)
+                        con.executemany(
+                            "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
+                            "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_type,entity_id,backend,model) "
+                            "DO UPDATE SET vector=excluded.vector,dimensions=excluded.dimensions,"
+                            "content_hash=excluded.content_hash,updated_at=CURRENT_TIMESTAMP",
+                            upsert_rows[start : start + 128],
+                        )
+                verify_active_job_claim(con)
                 existing_rows = con.execute(
                     "SELECT rowid, entity_id FROM embeddings "
                     "WHERE entity_type=? AND backend=? AND model=?",
@@ -838,6 +893,7 @@ async def rebuild_all_embeddings(
                     )
 
     await run_fenced_write_stage(_replace_target_vectors)
+    await _checkpoint_stage()
     with embedding_target_fence_scope(fence):
         scored = await score_all(
             backend,

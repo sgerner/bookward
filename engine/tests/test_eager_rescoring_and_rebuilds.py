@@ -1998,6 +1998,7 @@ def test_module_separation_job_claim_cancellation_fencing_and_405_vector_ownersh
         for node in ast.walk(sched_ast)
         if isinstance(node, ast.ImportFrom) and node.module
     }
+    assert "database" not in lineage_imports
     assert "rebuild_scheduling" not in lineage_imports
     assert "jobs" not in lineage_imports
     assert "main" not in lineage_imports
@@ -2297,3 +2298,702 @@ def test_reset_profile_history_and_undo_to_shortlist_queue_eager_rescore(
             "status": "imported",
             "score": 0.0,
         }
+
+
+def _create_schema_version_database(db_path: Path, *, max_version: int) -> None:
+    from afterword_engine.database import _execute_migration_script
+
+    raw_con = sqlite3.connect(db_path)
+    try:
+        raw_con.execute("PRAGMA foreign_keys=ON")
+        raw_con.execute(
+            "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        for version, sql in MIGRATIONS:
+            if version > max_version:
+                continue
+            _execute_migration_script(raw_con, sql)
+            raw_con.execute(
+                "INSERT INTO schema_migrations(version) VALUES(?)", (version,)
+            )
+        raw_con.commit()
+    finally:
+        raw_con.close()
+
+
+def test_upgrade_from_populated_v39_store_preserves_shelf_indexes_replay_and_job_deduplication(
+    tmp_path: Path, monkeypatch
+):
+    from afterword_engine import profiles
+    from afterword_engine.database import SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
+    from afterword_engine.decision_evidence import (
+        load_decision_evidence,
+        persist_run_evidence,
+        replay_decision_evidence,
+    )
+    from afterword_engine.jobs import worker_loop
+    from afterword_engine.scoring_batch_lineage import (
+        candidates_need_scoring_lineage_refresh,
+    )
+    from afterword_engine.scoring_evidence import replay_scoring_batch
+
+    assert SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION == 39
+    assert SCORING_BATCH_LINEAGE_MIGRATION_VERSION == 40
+
+    monkeypatch.setattr(
+        settings,
+        "embedding_allowed_hosts",
+        "ollama,api.example.com",
+    )
+
+    staging_db = tmp_path / "staging-v40-for-v39.db"
+    monkeypatch.setattr(settings, "db", str(staging_db))
+    initialize()
+
+    model_v1 = _DeterministicModelEmbedder(
+        "fastembed", "BAAI/bge-small-en-v1.5", [0.85, 0.25, 0.1]
+    )
+    model_v2 = _DeterministicModelEmbedder(
+        "ollama", "qwen3-embedding:0.6b", [0.15, 0.9, 0.2]
+    )
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('embedding_backend','fastembed',0) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('embedding_model','BAAI/bge-small-en-v1.5',0) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+        seeded = [
+            dict(r)
+            for r in con.execute(
+                "SELECT id, title, author FROM candidates ORDER BY id"
+            ).fetchall()
+        ]
+        rec_a, rec_b, saved_cand, imported_cand = seeded[:4]
+        con.execute(
+            "UPDATE candidates SET status='saved' WHERE id=?", (saved_cand["id"],)
+        )
+        con.execute(
+            "UPDATE candidates SET status='imported' WHERE id=?",
+            (imported_cand["id"],),
+        )
+        # Seed a to-read shelf item matching rec_a so v39 shelf-match index tables are populated.
+        con.execute(
+            "INSERT INTO goodreads_shelf_items("
+            "shelf, source, title, author, isbn, openlibrary_work_id, added_at, additional_authors"
+            ") VALUES('to-read', 'goodreads_csv', ?, ?, NULL, NULL, '2026-09-01', '')",
+            (rec_a["title"], rec_a["author"]),
+        )
+
+    assert asyncio.run(score_all(embedder=model_v1)) == 4
+
+    with transaction() as con:
+        staged_cands = [
+            dict(r)
+            for r in con.execute("SELECT * FROM candidates ORDER BY id").fetchall()
+        ]
+        rec_cands = [c for c in staged_cands if c["status"] == "recommended"]
+        loaded_vecs = load_cached_candidate_vectors(rec_cands, connection=con)
+        run_id = "pre-upgrade-run-v39"
+        con.execute(
+            "INSERT INTO recommendation_runs(id, created_at, policy, policy_version, candidate_count) "
+            "VALUES(?, '2026-11-01T00:00:00+00:00', 'rating-neighborhood', 'v2', ?)",
+            (run_id, len(rec_cands)),
+        )
+        run_ev = build_decision_evidence(
+            con,
+            base_pool=rec_cands,
+            personalized_pool=rec_cands,
+            final_pool=rec_cands,
+            interaction_events=[],
+            cached_vectors={
+                int(c["id"]): loaded_vecs[int(c["id"])] for c in rec_cands
+            },
+            ranking_metadata={},
+            discovery_slate_metadata={},
+            request_context={},
+        )
+        assert persist_run_evidence(con, run_id=run_id, evidence=run_ev) == "complete"
+        pre_batch_id = str(rec_cands[0]["score_batch_id"])
+        expected_batch_shelf_matches = [
+            tuple(r)
+            for r in con.execute(
+                "SELECT key_kind, match_key, shelf_provider, batch_id "
+                "FROM scoring_batch_shelf_matches ORDER BY key_kind, match_key, shelf_provider, batch_id"
+            ).fetchall()
+        ]
+        expected_run_shelf_matches = [
+            tuple(r)
+            for r in con.execute(
+                "SELECT key_kind, match_key, shelf_provider, run_id "
+                "FROM recommendation_run_shelf_matches ORDER BY key_kind, match_key, shelf_provider, run_id"
+            ).fetchall()
+        ]
+        assert expected_batch_shelf_matches
+        assert expected_run_shelf_matches
+
+    # Construct a genuine v39 store (#454 schema, before migration 40).
+    upgrade_db = tmp_path / "populated-store-v39.db"
+    _create_schema_version_database(
+        upgrade_db, max_version=SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
+    )
+
+    src = sqlite3.connect(staging_db)
+    src.row_factory = sqlite3.Row
+    dst = sqlite3.connect(upgrade_db)
+    try:
+        v39_versions = [
+            int(r[0])
+            for r in dst.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            ).fetchall()
+        ]
+        assert v39_versions == list(range(1, 40))
+        v39_sb_cols = {
+            str(r[1])
+            for r in dst.execute("PRAGMA table_info(scoring_batches)").fetchall()
+        }
+        assert "shelf_evidence_indexed" in v39_sb_cols
+        assert "embedding_backend" not in v39_sb_cols
+        assert "embedding_model" not in v39_sb_cols
+
+        src_tables = {
+            str(r[0])
+            for r in src.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        dst_tables = [
+            str(r[0])
+            for r in dst.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%' AND name != 'schema_migrations'"
+            ).fetchall()
+        ]
+        dst.execute("PRAGMA foreign_keys=OFF")
+        for table in dst_tables:
+            if table not in src_tables:
+                continue
+            t_cols = [
+                str(r[1])
+                for r in dst.execute(f"PRAGMA table_info({table})").fetchall()
+            ]
+            col_list = ",".join(t_cols)
+            placeholders = ",".join("?" for _ in t_cols)
+            dst.execute(f"DELETE FROM {table}")
+            for item in src.execute(f"SELECT {col_list} FROM {table}").fetchall():
+                dst.execute(
+                    f"INSERT INTO {table}({col_list}) VALUES({placeholders})",
+                    tuple(item),
+                )
+
+        dst.execute(
+            "INSERT INTO scoring_batches("
+            "id, schema_version, capture_status, reason, captured_at, "
+            "read_count, candidate_count, vector_count, shelf_evidence_indexed"
+            ") VALUES('pre-v39-incomplete', 2, 'incomplete', 'read_limit_exceeded', "
+            "'2026-11-01T00:00:00+00:00', 4, 2, 0, 1)"
+        )
+        dst.execute(
+            "INSERT INTO jobs(id, kind, status, lease_token, started_at, heartbeat_at, attempts, created_at) VALUES"
+            "('expired-rebuild-39', 'rebuild_embeddings', 'running', 'old-v39-lease-1', '2000-01-01T00:00:00+00:00', '2000-01-01T00:00:00+00:00', 1, '2026-11-01 00:00:01'),"
+            "('queued-rebuild-39', 'rebuild_embeddings', 'queued', NULL, NULL, NULL, 0, '2026-11-01 00:00:02'),"
+            "('expired-score-39', 'score', 'running', 'old-v39-lease-2', '2000-01-01T00:00:00+00:00', '2000-01-01T00:00:00+00:00', 1, '2026-11-01 00:00:03')"
+        )
+        dst.commit()
+    finally:
+        src.close()
+        dst.close()
+
+    # Upgrade v39 -> v40 via initialize()!
+    monkeypatch.setattr(settings, "db", str(upgrade_db))
+    profiles.initialize_auth()
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        applied_versions = [
+            int(r["version"])
+            for r in con.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            ).fetchall()
+        ]
+        assert applied_versions == list(
+            range(1, SCORING_BATCH_LINEAGE_MIGRATION_VERSION + 1)
+        )
+        assert [
+            tuple(r)
+            for r in con.execute(
+                "SELECT key_kind, match_key, shelf_provider, batch_id "
+                "FROM scoring_batch_shelf_matches ORDER BY key_kind, match_key, shelf_provider, batch_id"
+            ).fetchall()
+        ] == expected_batch_shelf_matches
+        assert [
+            tuple(r)
+            for r in con.execute(
+                "SELECT key_kind, match_key, shelf_provider, run_id "
+                "FROM recommendation_run_shelf_matches ORDER BY key_kind, match_key, shelf_provider, run_id"
+            ).fetchall()
+        ] == expected_run_shelf_matches
+        assert (
+            con.execute(
+                "SELECT shelf_evidence_indexed FROM scoring_batches WHERE id=?",
+                (pre_batch_id,),
+            ).fetchone()["shelf_evidence_indexed"]
+            == 1
+        )
+
+        replayed_batch = load_scoring_batch(con, pre_batch_id)
+        assert replayed_batch is not None
+        assert (
+            replayed_batch["embedding_backend"],
+            replayed_batch["embedding_model"],
+        ) == ("fastembed", "BAAI/bge-small-en-v1.5")
+        assert (
+            replay_scoring_batch(replayed_batch)["verification"]["matches_archived"]
+            is True
+        )
+
+        replayed_inc = load_scoring_batch(con, "pre-v39-incomplete")
+        assert replayed_inc is not None
+        assert replayed_inc["capture_status"] == "incomplete"
+        assert (
+            replayed_inc["embedding_backend"],
+            replayed_inc["embedding_model"],
+        ) == ("", "")
+
+        replayed_run = load_decision_evidence(con, run_id)
+        assert replayed_run is not None
+        assert (
+            replay_decision_evidence(replayed_run)["verification"]["matches_archived"]
+            is True
+        )
+
+        upgraded_all = [
+            dict(r)
+            for r in con.execute("SELECT * FROM candidates ORDER BY id").fetchall()
+        ]
+        assert (
+            candidates_need_scoring_lineage_refresh(
+                con, [int(c["id"]) for c in upgraded_all]
+            )
+            is False
+        )
+
+    def fake_get_embedder(backend=None, model=None, url=None, api_key=None):
+        resolved_backend, resolved_model = resolve_embedding_target(backend, model)
+        if resolved_backend == "ollama":
+            return model_v2
+        return model_v1
+
+    monkeypatch.setattr(main_module, "get_embedder", fake_get_embedder)
+    monkeypatch.setattr("afterword_engine.scoring.get_embedder", fake_get_embedder)
+
+    # Switching target deduplicates onto the existing pre-upgrade queued-rebuild-39 job!
+    with TestClient(app, headers=authenticated_headers()) as client:
+        switched = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "ollama",
+                "embedding_model": "qwen3-embedding:0.6b",
+                "embedding_url": "http://ollama:11434",
+            },
+        )
+        assert switched.status_code == 200
+        assert switched.json()["rebuild_job_id"] == "queued-rebuild-39"
+
+    with connect() as con:
+        assert (
+            candidates_need_scoring_lineage_refresh(
+                con, [int(c["id"]) for c in upgraded_all]
+            )
+            is True
+        )
+
+    async def drain_v39_upgrade_jobs():
+        stop = asyncio.Event()
+        worker = asyncio.create_task(worker_loop(main_module.handle_job, stop))
+        try:
+            for _ in range(80):
+                pending = row(
+                    "SELECT COUNT(*) AS count FROM jobs WHERE status IN ('queued','running')"
+                )["count"]
+                if pending == 0:
+                    break
+                await asyncio.sleep(0.05)
+            assert pending == 0
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, timeout=3)
+
+    asyncio.run(drain_v39_upgrade_jobs())
+
+    assert (
+        json.loads(row("SELECT result FROM jobs WHERE id='expired-rebuild-39'")["result"])[
+            "skipped"
+        ]
+        == "superseded_by_queued_job"
+    )
+    assert (
+        json.loads(row("SELECT result FROM jobs WHERE id='expired-score-39'")["result"])[
+            "skipped"
+        ]
+        == "superseded_by_queued_job"
+    )
+    assert json.loads(
+        row("SELECT result FROM jobs WHERE id='queued-rebuild-39'")["result"]
+    ) == {"embeddings": 8, "scored": 4}
+
+    with connect() as con:
+        refreshed_cands = [
+            dict(r)
+            for r in con.execute(
+                "SELECT id, status, score_batch_id FROM candidates ORDER BY id"
+            ).fetchall()
+        ]
+        assert {c["status"] for c in refreshed_cands} == {
+            "recommended",
+            "saved",
+            "imported",
+        }
+        new_batches = {str(c["score_batch_id"]) for c in refreshed_cands}
+        assert len(new_batches) == 1
+        new_batch_id = next(iter(new_batches))
+        assert new_batch_id != pre_batch_id
+        assert dict(
+            con.execute(
+                "SELECT embedding_backend, embedding_model, shelf_evidence_indexed "
+                "FROM scoring_batches WHERE id=?",
+                (new_batch_id,),
+            ).fetchone()
+        ) == {
+            "embedding_backend": "ollama",
+            "embedding_model": "qwen3-embedding:0.6b",
+            "shelf_evidence_indexed": 1,
+        }
+        assert (
+            candidates_need_scoring_lineage_refresh(
+                con, [int(c["id"]) for c in refreshed_cands]
+            )
+            is False
+        )
+        # Historical v39 batch & run remain replayable after v40 rebuild prunes stale embeddings.
+        hist_batch = load_scoring_batch(con, pre_batch_id)
+        assert hist_batch is not None
+        assert replay_scoring_batch(hist_batch)["verification"]["matches_archived"] is True
+        hist_run = load_decision_evidence(con, run_id)
+        assert hist_run is not None
+        assert replay_decision_evidence(hist_run)["verification"]["matches_archived"] is True
+
+
+def test_lease_loss_during_rebuild_fences_vector_replacement_score_publication_and_pruning(
+    database, monkeypatch
+):
+    import threading
+    import afterword_engine.scoring as scoring_module
+    from afterword_engine import jobs as jobs_module
+    from afterword_engine import profiles
+    from afterword_engine.jobs import active_job_claim, worker_loop
+
+    profiles.initialize_auth()
+    assert asyncio.run(score_all("local", "hashing-768")) == 4
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
+            "VALUES('read', 9999, 'legacy', 'old-model', ?, 1, 'legacy-keep-until-valid-rebuild')",
+            (b"\x00\x00\x80\x3f",),
+        )
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES"
+            "('embedding_backend','ollama',0),"
+            "('embedding_model','qwen3-embedding:0.6b',0),"
+            "('embedding_url','http://ollama:11434',0),"
+            "('embedding_target_generation','1',0) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+
+    initial_cand_state = [
+        dict(r)
+        for r in rows("SELECT id, status, score, score_batch_id FROM candidates ORDER BY id")
+    ]
+    initial_batch_count = row("SELECT COUNT(*) AS count FROM scoring_batches")["count"]
+    ollama_embedder = _DeterministicModelEmbedder(
+        "ollama", "qwen3-embedding:0.6b", [0.1, 0.9, 0.2]
+    )
+
+    def _run_single_rebuild_until_idle(job_id: str, usurper_token: str) -> dict:
+        async def _runner():
+            stop = asyncio.Event()
+            worker = asyncio.create_task(worker_loop(main_module.handle_job, stop))
+            try:
+                for _ in range(80):
+                    state = row(
+                        "SELECT status, lease_token, result, error FROM jobs WHERE id=?",
+                        (job_id,),
+                    )
+                    if state and state["lease_token"] == usurper_token:
+                        # Give worker_loop time to finish draining its aborted claim.
+                        await asyncio.sleep(0.1)
+                        break
+                    await asyncio.sleep(0.02)
+            finally:
+                stop.set()
+                await asyncio.wait_for(worker, timeout=3)
+            return row(
+                "SELECT status, lease_token, result, error FROM jobs WHERE id=?",
+                (job_id,),
+            )
+
+        return asyncio.run(_runner())
+
+    # 1) Lease stolen during embedder.embed() + mid-transaction cancellation inside _replace_target_vectors:
+    #    First verify mid-transaction lost-lease rollback inside _replace_target_vectors after SQLite writes begin!
+    orig_fenced_tx = scoring_module.fenced_write_transaction
+    replace_stage_finished = threading.Event()
+    injected_mid_tx_loss = {"done": False}
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def mid_replace_lost_lease_tx(*args, **kwargs):
+        with orig_fenced_tx(*args, **kwargs) as con:
+            yield con
+            if not injected_mid_tx_loss["done"]:
+                injected_mid_tx_loss["done"] = True
+                # Verify partial ollama vector rows exist inside the uncommitted transaction, then signal lost lease!
+                uncommitted_ollama = con.execute(
+                    "SELECT COUNT(*) AS count FROM embeddings WHERE backend='ollama'"
+                ).fetchone()["count"]
+                assert uncommitted_ollama == 8
+                claim = active_job_claim()
+                assert claim is not None
+                claim.mark_cancelled(lease_lost=True)
+        replace_stage_finished.set()
+
+    monkeypatch.setattr(main_module, "get_embedder", lambda *_a, **_kw: ollama_embedder)
+    monkeypatch.setattr(scoring_module, "get_embedder", lambda *_a, **_kw: ollama_embedder)
+    monkeypatch.setattr(
+        scoring_module, "fenced_write_transaction", mid_replace_lost_lease_tx
+    )
+
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+        con.execute(
+            "INSERT INTO jobs(id, kind, status) VALUES('rebuild-lost-mid-replace', 'rebuild_embeddings', 'queued')"
+        )
+
+    async def run_mid_replace_abort():
+        stop = asyncio.Event()
+        worker = asyncio.create_task(worker_loop(main_module.handle_job, stop))
+        try:
+            for _ in range(80):
+                if injected_mid_tx_loss["done"]:
+                    await asyncio.sleep(0.1)
+                    break
+                await asyncio.sleep(0.02)
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, timeout=3)
+
+    asyncio.run(run_mid_replace_abort())
+    assert injected_mid_tx_loss["done"] is True
+    # Rolled back completely: zero ollama vectors, zero new batches, legacy + local untouched!
+    assert (
+        row("SELECT COUNT(*) AS count FROM embeddings WHERE backend='ollama'")["count"]
+        == 0
+    )
+    assert (
+        row("SELECT COUNT(*) AS count FROM embeddings WHERE backend='local'")["count"]
+        == 8
+    )
+    assert (
+        row("SELECT COUNT(*) AS count FROM embeddings WHERE backend='legacy'")["count"]
+        == 1
+    )
+    assert (
+        row("SELECT COUNT(*) AS count FROM scoring_batches")["count"]
+        == initial_batch_count
+    )
+    monkeypatch.setattr(scoring_module, "fenced_write_transaction", orig_fenced_tx)
+
+    # 2) Lease stolen in SQLite during embedder.embed() before _replace_target_vectors opens its write transaction.
+    class _StealLeaseDuringEmbed(_DeterministicModelEmbedder):
+        def __init__(self):
+            super().__init__("ollama", "qwen3-embedding:0.6b", [0.1, 0.9, 0.2])
+            self._stole = False
+
+        async def embed(self, texts: list[str]) -> list[list[float]]:
+            vecs = await super().embed(texts)
+            if not self._stole:
+                self._stole = True
+                with transaction() as con:
+                    con.execute(
+                        "UPDATE jobs SET lease_token='usurper-replace-token' "
+                        "WHERE id='rebuild-stolen-before-replace'"
+                    )
+            return vecs
+
+    steal_embedder = _StealLeaseDuringEmbed()
+    monkeypatch.setattr(main_module, "get_embedder", lambda *_a, **_kw: steal_embedder)
+    monkeypatch.setattr(scoring_module, "get_embedder", lambda *_a, **_kw: steal_embedder)
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+        con.execute(
+            "INSERT INTO jobs(id, kind, status) VALUES('rebuild-stolen-before-replace', 'rebuild_embeddings', 'queued')"
+        )
+
+    state_after_replace_steal = _run_single_rebuild_until_idle(
+        "rebuild-stolen-before-replace", "usurper-replace-token"
+    )
+    assert state_after_replace_steal == {
+        "status": "running",
+        "lease_token": "usurper-replace-token",
+        "result": None,
+        "error": None,
+    }
+    assert (
+        row("SELECT COUNT(*) AS count FROM embeddings WHERE backend='ollama'")["count"]
+        == 0
+    )
+    assert [
+        dict(r)
+        for r in rows("SELECT id, status, score, score_batch_id FROM candidates ORDER BY id")
+    ] == initial_cand_state
+
+    # 3) Lease stolen AFTER _replace_target_vectors commits, right before score_all publishes scores & batch evidence.
+    monkeypatch.setattr(main_module, "get_embedder", lambda *_a, **_kw: ollama_embedder)
+    monkeypatch.setattr(scoring_module, "get_embedder", lambda *_a, **_kw: ollama_embedder)
+    orig_prepare_profile = scoring_module.prepare_read_profile
+
+    def steal_before_score_publish(reads, read_vectors, *args, **kwargs):
+        profile = orig_prepare_profile(reads, read_vectors, *args, **kwargs)
+        with transaction() as con:
+            con.execute(
+                "UPDATE jobs SET lease_token='usurper-score-token' "
+                "WHERE id='rebuild-stolen-before-score'"
+            )
+        return profile
+
+    monkeypatch.setattr(
+        scoring_module, "prepare_read_profile", steal_before_score_publish
+    )
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+        con.execute(
+            "INSERT INTO jobs(id, kind, status) VALUES('rebuild-stolen-before-score', 'rebuild_embeddings', 'queued')"
+        )
+
+    state_after_score_steal = _run_single_rebuild_until_idle(
+        "rebuild-stolen-before-score", "usurper-score-token"
+    )
+    assert state_after_score_steal == {
+        "status": "running",
+        "lease_token": "usurper-score-token",
+        "result": None,
+        "error": None,
+    }
+    # Vectors were written while lease was valid, but score publication AND stale-embedding pruning were both fenced!
+    assert (
+        row("SELECT COUNT(*) AS count FROM embeddings WHERE backend='ollama'")["count"]
+        == 8
+    )
+    assert (
+        row("SELECT COUNT(*) AS count FROM scoring_batches")["count"]
+        == initial_batch_count
+    )
+    assert [
+        dict(r)
+        for r in rows("SELECT id, status, score, score_batch_id FROM candidates ORDER BY id")
+    ] == initial_cand_state
+    assert (
+        row("SELECT COUNT(*) AS count FROM embeddings WHERE backend='legacy'")["count"]
+        == 1
+    )
+    monkeypatch.setattr(scoring_module, "prepare_read_profile", orig_prepare_profile)
+
+    # 4) Lease stolen right after rebuild_all_embeddings finishes, before _prune_stale_embeddings runs!
+    orig_rebuild_all = main_module.rebuild_all_embeddings
+
+    async def rebuild_then_steal_before_prune(*args, **kwargs):
+        out = await orig_rebuild_all(*args, **kwargs)
+        with transaction() as con:
+            con.execute(
+                "UPDATE jobs SET lease_token='usurper-prune-token' "
+                "WHERE id='rebuild-stolen-before-prune'"
+            )
+        return out
+
+    monkeypatch.setattr(
+        main_module, "rebuild_all_embeddings", rebuild_then_steal_before_prune
+    )
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+        con.execute(
+            "INSERT INTO jobs(id, kind, status) VALUES('rebuild-stolen-before-prune', 'rebuild_embeddings', 'queued')"
+        )
+
+    state_after_prune_steal = _run_single_rebuild_until_idle(
+        "rebuild-stolen-before-prune", "usurper-prune-token"
+    )
+    assert state_after_prune_steal == {
+        "status": "running",
+        "lease_token": "usurper-prune-token",
+        "result": None,
+        "error": None,
+    }
+    # Stale worker was blocked from pruning legacy/local caches and blocked from marking usurper's job complete!
+    assert (
+        row("SELECT COUNT(*) AS count FROM embeddings WHERE backend='legacy'")["count"]
+        == 1
+    )
+    assert (
+        row("SELECT COUNT(*) AS count FROM embeddings WHERE backend='local'")["count"]
+        == 8
+    )
+    monkeypatch.setattr(main_module, "rebuild_all_embeddings", orig_rebuild_all)
+
+    # 5) Finally, when the legitimate replacement worker runs rebuild_embeddings, vectors, scores, and pruning converge cleanly.
+    with transaction() as con:
+        con.execute(
+            "UPDATE jobs SET status='queued', started_at=NULL, heartbeat_at=NULL, lease_token=NULL "
+            "WHERE id='rebuild-stolen-before-prune'"
+        )
+
+    async def drain_valid_rebuild():
+        stop = asyncio.Event()
+        worker = asyncio.create_task(worker_loop(main_module.handle_job, stop))
+        try:
+            for _ in range(80):
+                done_row = row(
+                    "SELECT status, result FROM jobs WHERE id='rebuild-stolen-before-prune'"
+                )
+                if done_row["status"] in {"complete", "failed"}:
+                    break
+                await asyncio.sleep(0.02)
+            assert done_row["status"] == "complete"
+            assert json.loads(done_row["result"]) == {"embeddings": 8, "scored": 4}
+        finally:
+            stop.set()
+            await asyncio.wait_for(worker, timeout=3)
+
+    asyncio.run(drain_valid_rebuild())
+    assert {
+        (r["backend"], r["model"])
+        for r in rows("SELECT DISTINCT backend, model FROM embeddings")
+    } == {("ollama", "qwen3-embedding:0.6b")}
+    final_batches = {
+        r["score_batch_id"] for r in rows("SELECT score_batch_id FROM candidates")
+    }
+    assert len(final_batches) == 1
+    assert row(
+        "SELECT embedding_backend, embedding_model, capture_status FROM scoring_batches WHERE id=?",
+        (next(iter(final_batches)),),
+    ) == {
+        "embedding_backend": "ollama",
+        "embedding_model": "qwen3-embedding:0.6b",
+        "capture_status": "complete",
+    }
+
