@@ -147,6 +147,7 @@ def create_recommendation_run(
     ranking_metadata: dict[str, Any] | None = None,
     discovery_slate_metadata: dict[str, Any] | None = None,
     decision_evidence: dict[str, Any] | None = None,
+    candidate_match_keys: Mapping[int, Any] | None = None,
 ) -> str:
     """Persist a ranked response and return its opaque run identifier.
 
@@ -199,6 +200,11 @@ def create_recommendation_run(
                 "VALUES(?,?,?,?,?,?)",
                 (run_id, int(item["id"]), rank, float(item.get("score") or 0), propensity, now),
             )
+        shared_match_keys: dict[int, Any] = (
+            dict(candidate_match_keys)
+            if isinstance(candidate_match_keys, Mapping)
+            else {}
+        )
         try:
             con.execute("SAVEPOINT archive_served_exposures")
             precomputed_identities = (
@@ -212,6 +218,7 @@ def create_recommendation_run(
                 recommendations=items,
                 presented_at=now,
                 identity_hashes=precomputed_identities,
+                candidate_match_keys=shared_match_keys,
             )
             con.execute("RELEASE SAVEPOINT archive_served_exposures")
         except Exception:
@@ -221,7 +228,12 @@ def create_recommendation_run(
         if decision_evidence is not None:
             try:
                 con.execute("SAVEPOINT persist_decision_evidence")
-                persist_run_evidence(con, run_id=run_id, evidence=decision_evidence)
+                persist_run_evidence(
+                    con,
+                    run_id=run_id,
+                    evidence=decision_evidence,
+                    candidate_match_keys=shared_match_keys,
+                )
                 con.execute("RELEASE SAVEPOINT persist_decision_evidence")
             except Exception:
                 con.execute("ROLLBACK TO SAVEPOINT persist_decision_evidence")

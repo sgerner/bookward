@@ -1824,6 +1824,19 @@ export function shouldRefillDrainedSlice({
   return true;
 }
 
+export function shouldResetReadingHistoryAfterAction(action: string, reloadedWorkspace: boolean) {
+  return (
+    action.startsWith("read-") ||
+    action.startsWith("shortlist-read-") ||
+    (action === "goodreads-rss" && reloadedWorkspace) ||
+    action === "csv-import" ||
+    action === "goodreads-csv" ||
+    action === "restore-backup" ||
+    action === "embeddings" ||
+    action === "rebuild-embeddings"
+  );
+}
+
 export function shouldReloadForSourceToggle<
   T extends { status: string; source_id?: number | null },
 >(params: {
