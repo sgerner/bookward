@@ -1277,10 +1277,12 @@ def test_decision_archive_attribution_and_restoration_guardrails_across_single_a
         assert payload_map[unaudited_passed_id]["quality_status"] == "pending"
         assert payload_map[unaudited_passed_id]["source_id"] == eligible_secondary_id
         assert payload_map[unaudited_passed_id]["source_enabled"] is True
+        assert payload_map[unaudited_passed_id]["source_filter_eligible"] is True
 
         # Filtered single-source book remains visible in archive with its enabled source.
         assert payload_map[filtered_single_id]["source_id"] == filtered_active_id
         assert payload_map[filtered_single_id]["source_enabled"] is True
+        assert payload_map[filtered_single_id]["source_filter_eligible"] is False
         assert payload_map[filtered_single_id]["quality_status"] == "accepted"
 
         # Shared book with eligible secondary source attributes to that active source.
@@ -1290,6 +1292,7 @@ def test_decision_archive_attribution_and_restoration_guardrails_across_single_a
             == "Eligible Speculative Feed"
         )
         assert payload_map[shared_restorable_id]["source_enabled"] is True
+        assert payload_map[shared_restorable_id]["source_filter_eligible"] is True
         assert (
             "From Eligible Speculative Feed"
             in payload_map[shared_restorable_id]["explanation"]
@@ -1301,6 +1304,7 @@ def test_decision_archive_attribution_and_restoration_guardrails_across_single_a
             payload_map[shared_filtered_id]["source_name"] == "Filtered Sci-Fi Feed"
         )
         assert payload_map[shared_filtered_id]["source_enabled"] is True
+        assert payload_map[shared_filtered_id]["source_filter_eligible"] is False
         assert (
             "From Filtered Sci-Fi Feed"
             in payload_map[shared_filtered_id]["explanation"]
@@ -1401,3 +1405,200 @@ def test_decision_archive_attribution_and_restoration_guardrails_across_single_a
     )
     assert direct_read.status_code == 200
     assert direct_read.json()["status"] == "read"
+
+
+def test_unicode_casefold_source_filter_eligibility_and_live_source_mutation_patches(
+    database,
+):
+    headers = authenticated_headers()
+    with transaction() as con:
+        german_source_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled,is_default,lifecycle,weight,filters) "
+                "VALUES(?,?,?,?,0,'permanent',?,?)",
+                (
+                    "Berliner Literatur",
+                    "https://93.184.216.34/berliner-literatur.xml",
+                    "web",
+                    1,
+                    1.2,
+                    json.dumps(
+                        {
+                            "include_genres": ["Strasse"],
+                            "exclude_genres": [],
+                        }
+                    ),
+                ),
+            ).lastrowid
+        )
+        backup_source_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled,is_default,lifecycle,weight,filters) "
+                "VALUES(?,?,?,?,0,'permanent',?,?)",
+                (
+                    "Zweite Quelle",
+                    "https://93.184.216.34/zweite-quelle.xml",
+                    "web",
+                    0,
+                    1.0,
+                    json.dumps(
+                        {
+                            "include_genres": ["Roman"],
+                            "exclude_genres": [],
+                        }
+                    ),
+                ),
+            ).lastrowid
+        )
+
+        strasse_book_id = _insert_accepted_candidate(
+            con,
+            title="Schatten der Straße",
+            source_id=german_source_id,
+            explanation=["From Berliner Literatur"],
+        )
+        con.execute(
+            "UPDATE candidates SET genres=? WHERE id=?",
+            (json.dumps(["Historische Straße", "Roman"]), strasse_book_id),
+        )
+        con.executemany(
+            "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+            [
+                (
+                    strasse_book_id,
+                    german_source_id,
+                    "https://93.184.216.34/berliner-literatur/strasse-1",
+                ),
+                (
+                    strasse_book_id,
+                    backup_source_id,
+                    "https://93.184.216.34/zweite-quelle/strasse-1",
+                ),
+            ],
+        )
+
+        untagged_book_id = _insert_accepted_candidate(
+            con,
+            title="Ohne Schlagwort",
+            source_id=german_source_id,
+        )
+        con.execute(
+            "UPDATE candidates SET genres='[]' WHERE id=?",
+            (untagged_book_id,),
+        )
+
+    client = TestClient(app, headers=headers)
+    assert (
+        client.post(
+            f"/api/recommendations/{strasse_book_id}/feedback",
+            json={"action": "reject"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/api/recommendations/{untagged_book_id}/feedback",
+            json={"action": "maybe_later"},
+        ).status_code
+        == 200
+    )
+
+    # Initial load: Python NFKC + casefold matches "Strasse" against "Historische Straße".
+    overview_items = {
+        item["id"]: item for item in client.get("/api/overview").json()["decisions"]
+    }
+    scoped_items = {
+        item["id"]: item
+        for item in client.get("/api/overview?view=decisions&filter=all").json()[
+            "decisions"
+        ]
+    }
+    paged_items = {
+        item["id"]: item
+        for item in client.get(
+            "/api/recommendations?status=decisions&limit=24&offset=0"
+        ).json()
+    }
+    for mapping in (overview_items, scoped_items, paged_items):
+        assert mapping[strasse_book_id]["source_filter_eligible"] is True
+        assert mapping[strasse_book_id]["source_enabled"] is True
+        assert mapping[untagged_book_id]["source_filter_eligible"] is False
+
+    # Restore succeeds for "Straße" book, then pass it again to test live source mutations.
+    assert (
+        client.post(
+            f"/api/recommendations/{strasse_book_id}/feedback",
+            json={"action": "restore"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/api/recommendations/{strasse_book_id}/feedback",
+            json={"action": "reject"},
+        ).status_code
+        == 200
+    )
+
+    runs_before = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
+
+    # Live edit #1: exclude "STRASSE" -> casefold blocks "Historische Straße" in candidate_eligibility.
+    block_resp = client.put(
+        f"/api/sources/{german_source_id}",
+        json={
+            "filters": {
+                "include_genres": ["Strasse"],
+                "exclude_genres": ["STRASSE"],
+            }
+        },
+    )
+    assert block_resp.status_code == 200
+    blocked_patches = {
+        item["id"]: item for item in block_resp.json()["candidate_eligibility"]
+    }
+    assert blocked_patches[strasse_book_id]["source_filter_eligible"] is False
+    assert blocked_patches[strasse_book_id]["source_id"] == german_source_id
+    assert blocked_patches[strasse_book_id]["source_enabled"] is True
+    assert blocked_patches[untagged_book_id]["source_filter_eligible"] is False
+    assert (
+        client.post(
+            f"/api/recommendations/{strasse_book_id}/feedback",
+            json={"action": "restore"},
+        ).status_code
+        == 409
+    )
+
+    # Live toggle: enabling backup_source_id ("Roman" include filter) makes shared strasse_book_id eligible via Zweite Quelle!
+    toggle_resp = client.put(f"/api/sources/{backup_source_id}/toggle")
+    assert toggle_resp.status_code == 200
+    assert toggle_resp.json()["enabled"] == 1
+    toggle_patches = {
+        item["id"]: item for item in toggle_resp.json()["candidate_eligibility"]
+    }
+    assert toggle_patches[strasse_book_id]["source_filter_eligible"] is True
+    assert toggle_patches[strasse_book_id]["source_id"] == backup_source_id
+    assert toggle_patches[strasse_book_id]["source_name"] == "Zweite Quelle"
+    assert toggle_patches[strasse_book_id]["source_enabled"] is True
+    assert "From Zweite Quelle" in toggle_patches[strasse_book_id]["explanation"]
+
+    # Disable backup_source_id again and clear filters on german_source_id -> both strasse_book_id and untagged_book_id become eligible.
+    assert client.put(f"/api/sources/{backup_source_id}/toggle").status_code == 200
+    clear_resp = client.put(
+        f"/api/sources/{german_source_id}",
+        json={"filters": {"include_genres": [], "exclude_genres": []}},
+    )
+    assert clear_resp.status_code == 200
+    cleared_patches = {
+        item["id"]: item for item in clear_resp.json()["candidate_eligibility"]
+    }
+    assert cleared_patches[strasse_book_id]["source_filter_eligible"] is True
+    assert cleared_patches[strasse_book_id]["source_id"] == german_source_id
+    assert cleared_patches[untagged_book_id]["source_filter_eligible"] is True
+    assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_before
+    assert (
+        client.post(
+            f"/api/recommendations/{strasse_book_id}/feedback",
+            json={"action": "restore"},
+        ).status_code
+        == 200
+    )

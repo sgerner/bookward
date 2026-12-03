@@ -100,6 +100,8 @@
   import {
     appendPagedBooks,
     applyBookStatusDeltas,
+    applyCandidateEligibilityPatchToBook,
+    applyCandidateEligibilityToBookSlices,
     applyReadHistoryDelta,
     applySourceEnabledToBookSlices,
     buildActiveWorkspaceReloadUrl,
@@ -619,80 +621,18 @@
     if (matchedSource) return sourceEnabled(matchedSource);
     return book.source_enabled !== false;
   }
-  function genrePhraseWords(value: string): string[] {
-    return value.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [];
-  }
-  function genreMatchesFilterPhrase(wanted: string, available: string): boolean {
-    const wantedWords = genrePhraseWords(wanted);
-    const availableWords = genrePhraseWords(available);
-    if (
-      !wantedWords.length ||
-      !availableWords.length ||
-      wantedWords.length > availableWords.length
-    ) {
-      return false;
-    }
-    for (let index = 0; index <= availableWords.length - wantedWords.length; index += 1) {
-      if (wantedWords.every((word, offset) => availableWords[index + offset] === word)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  function genresMatchSourceFilters(
-    genres: ReadonlyArray<string> | undefined,
-    filters:
-      | {
-          include_genres?: ReadonlyArray<string>;
-          exclude_genres?: ReadonlyArray<string>;
-        }
-      | null
-      | undefined,
-  ): boolean {
-    const include = (filters?.include_genres ?? [])
-      .map((item) => String(item ?? "").trim())
-      .filter(Boolean);
-    const exclude = (filters?.exclude_genres ?? [])
-      .map((item) => String(item ?? "").trim())
-      .filter(Boolean);
-    if (!include.length && !exclude.length) return true;
-    const cleanedGenres = (genres ?? [])
-      .map((item) => String(item ?? ""))
-      .filter((item) => item.trim().length > 0);
-    if (!cleanedGenres.length) return include.length === 0;
-    if (
-      include.length > 0 &&
-      !include.some((wanted) =>
-        cleanedGenres.some((genre) => genreMatchesFilterPhrase(wanted, genre)),
-      )
-    ) {
-      return false;
-    }
-    if (
-      exclude.length > 0 &&
-      exclude.some((blocked) =>
-        cleanedGenres.some((genre) => genreMatchesFilterPhrase(blocked, genre)),
-      )
-    ) {
-      return false;
-    }
-    return true;
-  }
   function isBookQualityAccepted(book: PageBook) {
     const qualityStatus = (book as { quality_status?: string | null }).quality_status;
     return qualityStatus === undefined || qualityStatus === "accepted";
   }
-  function doesBookMatchSourceFilters(book: PageBook) {
-    if (book.source_id == null) return true;
-    const matchedSource = workspaceSources.find((source) => source.id === book.source_id);
-    if (!matchedSource) return true;
-    return genresMatchSourceFilters(book.genres, matchedSource.filters);
+  function isBookSourceFilterEligible(book: PageBook) {
+    return book.source_filter_eligible !== false;
   }
   function isBookRestorable(book: PageBook) {
     return (
       isBookSourceEnabled(book) &&
       isBookQualityAccepted(book) &&
-      doesBookMatchSourceFilters(book)
+      isBookSourceFilterEligible(book)
     );
   }
   function disabledRestoreMessage(book: PageBook) {
@@ -2314,6 +2254,42 @@
       filteredDiscoverBooks = updatedSlices.filteredDiscoverBooks;
       queriedDecisionBooks = updatedSlices.queriedDecisionBooks;
       detachedBooks = updatedSlices.detachedBooks;
+    }
+    if (delta.candidateEligibility?.length) {
+      const updatedSlices = applyCandidateEligibilityToBookSlices(
+        {
+          serverBooks: workspaceDiscoverBooks,
+          serverShortlistBooks: workspaceShortlistBooks,
+          serverDecisions: workspaceDecisions,
+          digestReviewBooks: workspaceDigestBooks ?? [],
+          additionalDiscoverBooks,
+          additionalDecisionBooks,
+          filteredDiscoverBooks,
+          queriedDecisionBooks,
+          detachedBooks,
+        },
+        delta.candidateEligibility,
+      );
+      workspaceDiscoverBooks = updatedSlices.serverBooks;
+      workspaceShortlistBooks = updatedSlices.serverShortlistBooks;
+      workspaceDecisions = updatedSlices.serverDecisions;
+      if (Array.isArray(workspaceDigestBooks)) {
+        workspaceDigestBooks = updatedSlices.digestReviewBooks;
+      }
+      additionalDiscoverBooks = updatedSlices.additionalDiscoverBooks;
+      additionalDecisionBooks = updatedSlices.additionalDecisionBooks;
+      filteredDiscoverBooks = updatedSlices.filteredDiscoverBooks;
+      queriedDecisionBooks = updatedSlices.queriedDecisionBooks;
+      detachedBooks = updatedSlices.detachedBooks;
+      for (const patch of delta.candidateEligibility) {
+        const snapshotEntry = undoBookSnapshots.get(patch.id);
+        if (snapshotEntry) {
+          undoBookSnapshots.set(patch.id, {
+            ...snapshotEntry,
+            book: applyCandidateEligibilityPatchToBook(snapshotEntry.book, patch),
+          });
+        }
+      }
     }
     if (delta.profile) {
       workspaceProfile = {

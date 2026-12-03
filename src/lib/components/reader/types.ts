@@ -6,6 +6,7 @@ import type {
 } from "#lib/catalog-quality.js";
 import type {
   BookStatusDelta,
+  CandidateEligibilityPatch,
   ReadHistoryDelta,
   SourceToggleDelta,
 } from "#lib/page-state.js";
@@ -32,6 +33,7 @@ export type ActionDeltaPayload = {
   sourceUpsert?: PageSource;
   sourcePatch?: Partial<PageSource> & { id: number };
   sourceToggle?: SourceToggleDelta;
+  candidateEligibility?: CandidateEligibilityPatch[];
   apiTokenAdded?: ApiTokenEntry;
   apiTokenRevokedId?: number;
   profile?: Partial<PageProfile>;
