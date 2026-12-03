@@ -2469,7 +2469,5 @@ it("clears cached reading history scores after embedding actions and preserves e
   expect(shouldResetReadingHistoryAfterAction("shortlist-read-7", false)).toBe(true);
   expect(shouldResetReadingHistoryAfterAction("goodreads-rss", true)).toBe(true);
   expect(shouldResetReadingHistoryAfterAction("goodreads-rss", false)).toBe(false);
-  expect(shouldResetReadingHistoryAfterAction("bookwyrm-rss", true)).toBe(true);
-  expect(shouldResetReadingHistoryAfterAction("bookwyrm-rss", false)).toBe(true);
   expect(shouldResetReadingHistoryAfterAction("save-42", true)).toBe(false);
 });

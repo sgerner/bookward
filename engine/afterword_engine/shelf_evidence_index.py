@@ -96,7 +96,7 @@ def shelf_provider_for_source(source: Any) -> str | None:
         return GOODREADS_SHELF_PROVIDER
     if raw in {"storygraph_csv", STORYGRAPH_SHELF_PROVIDER}:
         return STORYGRAPH_SHELF_PROVIDER
-    if raw in {"bookwyrm_csv", "bookwyrm_rss", BOOKWYRM_SHELF_PROVIDER}:
+    if raw in {"bookwyrm_csv", BOOKWYRM_SHELF_PROVIDER}:
         return BOOKWYRM_SHELF_PROVIDER
     if raw in {"calibre_csv", CALIBRE_SHELF_PROVIDER}:
         return CALIBRE_SHELF_PROVIDER

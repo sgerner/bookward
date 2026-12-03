@@ -937,7 +937,6 @@ describe("+page.svelte URL state & Read history initial render", () => {
     });
     expect(discoverRender.body).not.toContain('action="?/importCsv"');
     expect(discoverRender.body).not.toContain('action="?/configureGoodreads"');
-    expect(discoverRender.body).not.toContain('action="?/importBookwyrmRss"');
 
     mockPage.url = new URL("http://bookward.test/?view=settings");
     mockPage.shallow = null;
@@ -951,8 +950,6 @@ describe("+page.svelte URL state & Read history initial render", () => {
         form: null,
       },
     });
-    expect(settingsRender.body).toContain('id="bookwyrm-rss-settings"');
-    expect(settingsRender.body).toContain('action="?/importBookwyrmRss"');
     expect(settingsRender.body).toContain('id="csv-import-settings"');
     expect(settingsRender.body).toContain('action="?/importCsv"');
   });

@@ -47,12 +47,7 @@ export function resolvePendingActionFallback(
 			() => formElement?.closest?.('details')?.querySelector<HTMLElement>('summary') ?? null
 		];
 	}
-	if (
-		key === 'goodreads-rss' ||
-		key === 'bookwyrm-rss' ||
-		key === 'librarr' ||
-		key === 'source'
-	) {
+	if (key === 'goodreads-rss' || key === 'librarr' || key === 'source') {
 		return () =>
 			formElement?.querySelector<HTMLElement>('button[type="submit"]:not(:disabled)') ?? null;
 	}

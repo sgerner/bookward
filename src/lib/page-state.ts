@@ -1829,7 +1829,6 @@ export function shouldResetReadingHistoryAfterAction(action: string, reloadedWor
     action.startsWith("read-") ||
     action.startsWith("shortlist-read-") ||
     (action === "goodreads-rss" && reloadedWorkspace) ||
-    action === "bookwyrm-rss" ||
     action === "csv-import" ||
     action === "goodreads-csv" ||
     action === "restore-backup" ||

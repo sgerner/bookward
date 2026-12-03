@@ -30,7 +30,6 @@ describe("formatReadingSourceLabel", () => {
     expect(formatReadingSourceLabel("goodreads_rss")).toBe(
       "Goodreads read shelf RSS",
     );
-    expect(formatReadingSourceLabel("bookwyrm_rss")).toBe("BookWyrm RSS");
     expect(formatReadingSourceLabel("manual")).toBe("Added in Bookward");
     expect(formatReadingSourceLabel("demo")).toBe("Demo data");
   });
@@ -53,7 +52,6 @@ describe("formatReadingSourceLabel", () => {
       "The StoryGraph",
     );
     expect(formatReadingSourceProvider("bookwyrm_csv")).toBe("BookWyrm");
-    expect(formatReadingSourceProvider("bookwyrm_rss")).toBe("BookWyrm");
     expect(formatReadingSourceProvider("calibre_csv")).toBe("Calibre");
     expect(formatReadingSourceProvider("openlibrary_csv")).toBe("Open Library");
     expect(formatReadingSourceProvider("openreads_csv")).toBe("OpenReads");

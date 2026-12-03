@@ -73,12 +73,9 @@ from . import ingestion
 from .ingestion import (
     apply_eligible_source_attribution,
     has_candidate_sources_table,
-    import_bookwyrm_rss,
     import_csv,
     import_goodreads_csv,
     import_goodreads_rss,
-    reject_personal_shelf_source_url,
-    validate_bookwyrm_rss_url,
     validate_goodreads_rss_url,
     import_goodreads_shelves,
     normalize_source_filters,
@@ -6882,31 +6879,9 @@ async def goodreads_rss(payload: UrlIn):
     except (ValueError,httpx.HTTPError) as exc: raise HTTPException(400,safe_error_message(exc))
     return {**result, "job_id": enqueue_job("score", dedupe=True)}
 
-
-@fenced_async
-async def _import_bookwyrm_rss_fenced(url: str) -> int:
-    return await import_bookwyrm_rss(url)
-
-
-@app.post("/api/import/bookwyrm/rss")
-async def bookwyrm_rss(payload: UrlIn):
-    try:
-        imported = await _import_bookwyrm_rss_fenced(str(payload.url))
-    except RestoreEpochError:
-        raise
-    except (ValueError, httpx.HTTPError) as exc:
-        raise HTTPException(400, safe_error_message(exc)) from exc
-    enqueue_job("read_work_identities", dedupe=True)
-    return {
-        "imported": imported,
-        "source": "bookwyrm_rss",
-        "job_id": enqueue_job("score", dedupe=True),
-    }
-
-
 @app.post("/api/sources/preview")
 async def source_preview(payload: SourcePreviewIn):
-    _reject_disallowed_source_url(str(payload.url))
+    _reject_inline_nyt_key(str(payload.url))
     try: return await preview_source(str(payload.url), payload.filters.model_dump())
     except (ValueError,httpx.HTTPError) as exc: raise HTTPException(400,safe_error_message(exc))
 
@@ -6920,14 +6895,6 @@ def _reject_inline_nyt_key(url: str):
             "Store NYT credentials in encrypted NYT API settings instead of the source URL.",
         )
 
-
-def _reject_disallowed_source_url(url: str) -> None:
-    _reject_inline_nyt_key(url)
-    try:
-        reject_personal_shelf_source_url(url)
-    except ValueError as exc:
-        raise HTTPException(400, safe_error_message(exc)) from exc
-
 @app.get("/api/sources")
 def list_sources():
     return [
@@ -6938,7 +6905,7 @@ def list_sources():
 
 @app.post("/api/sources")
 def add_source(payload: SourceIn):
-    _reject_disallowed_source_url(str(payload.url))
+    _reject_inline_nyt_key(str(payload.url))
     try: validate_public_url(str(payload.url))
     except ValueError as exc: raise HTTPException(400,safe_error_message(exc))
     with transaction() as con:
@@ -7134,7 +7101,7 @@ async def _import_opml_request(
             content,
             lifecycle=lifecycle_literal,
             filters=filters,
-            reject_inline_nyt_key=_reject_disallowed_source_url,
+            reject_inline_nyt_key=_reject_inline_nyt_key,
             validate_url=validate_public_url,
         )
     except OPMLTooLargeError as exc:
@@ -7628,7 +7595,7 @@ def update_source(source_id: int, payload: SourceUpdateIn):
         raw_url = payload.url.strip()
         if not raw_url or len(raw_url) > 2048:
             raise HTTPException(400, "Invalid public URL")
-        _reject_disallowed_source_url(raw_url)
+        _reject_inline_nyt_key(raw_url)
         try:
             validate_public_url(raw_url)
         except ValueError as exc:
@@ -8641,11 +8608,6 @@ def api_refresh_source(source_id: int):
 @api_v1.post("/import/goodreads/rss")
 async def api_goodreads_rss(payload: UrlIn):
     return await goodreads_rss(payload)
-
-
-@api_v1.post("/import/bookwyrm/rss")
-async def api_bookwyrm_rss(payload: UrlIn):
-    return await bookwyrm_rss(payload)
 
 
 @api_v1.post("/sync")
