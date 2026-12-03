@@ -567,9 +567,7 @@ describe("dependency-review workflow guardrails", () => {
     expect(Number(job?.timeoutMinutes)).toBe(5);
 
     const step = job?.steps[0];
-    expect(step?.uses).toBe(
-      "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec",
-    );
+    expect(step?.uses).toMatch(PINNED_ACTION_RE);
     expect(step?.withInputs.get("fail-on-severity")).toEqual({ kind: "scalar", value: "high" });
     expect(step?.withInputs.get("fail-on-scopes")).toEqual({
       kind: "scalar",
@@ -648,11 +646,40 @@ describe("dependency-review workflow guardrails", () => {
       "top-level permissions must be strictly { contents: read }",
     ]);
 
+    const rotatedHex = validSource.includes(`@${"a".repeat(40)}`)
+      ? "b".repeat(40)
+      : "a".repeat(40);
+    const rotatedSha = validSource.replace(
+      /actions\/dependency-review-action@[0-9a-f]{40}/,
+      `actions/dependency-review-action@${rotatedHex}`,
+    );
+    expect(rotatedSha).not.toBe(validSource);
+    expect(validateDependencyReviewWorkflow(rotatedSha)).toEqual([]);
+
     const mutableTag = validSource.replace(
-      "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5",
+      /actions\/dependency-review-action@[0-9a-f]{40}/,
       "actions/dependency-review-action@v5",
     );
+    expect(mutableTag).not.toBe(validSource);
     expect(validateDependencyReviewWorkflow(mutableTag)).toEqual([
+      "actions/dependency-review-action must be pinned to a full 40-char commit SHA",
+    ]);
+
+    const truncatedSha = validSource.replace(
+      /actions\/dependency-review-action@[0-9a-f]{40}/,
+      `actions/dependency-review-action@${rotatedHex.slice(0, 12)}`,
+    );
+    expect(truncatedSha).not.toBe(validSource);
+    expect(validateDependencyReviewWorkflow(truncatedSha)).toEqual([
+      "actions/dependency-review-action must be pinned to a full 40-char commit SHA",
+    ]);
+
+    const uppercaseSha = validSource.replace(
+      /actions\/dependency-review-action@[0-9a-f]{40}/,
+      `actions/dependency-review-action@${rotatedHex.toUpperCase()}`,
+    );
+    expect(uppercaseSha).not.toBe(validSource);
+    expect(validateDependencyReviewWorkflow(uppercaseSha)).toEqual([
       "actions/dependency-review-action must be pinned to a full 40-char commit SHA",
     ]);
   });

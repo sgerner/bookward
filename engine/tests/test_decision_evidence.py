@@ -2612,6 +2612,221 @@ def test_base_snapshot_indexing_reuses_pool_pass_and_keeps_duplicate_ids(databas
     ]
 
 
+def test_shelf_match_indexing_hydrates_compact_deltas_without_mutating_tracked_state_or_decompressing_on_purge(
+    database, monkeypatch
+):
+    canonical_calls: list[int] = []
+    real_canonical_json = decision_evidence_module._canonical_json
+
+    def _counting_canonical_json(value) -> bytes:
+        encoded = real_canonical_json(value)
+        canonical_calls.append(len(encoded))
+        return encoded
+
+    identity_calls: list[tuple[str, str]] = []
+    real_identity_hash = decision_evidence_module._identity_hash
+
+    def _counting_identity_hash(title, author) -> str:
+        identity_calls.append((str(title or ""), str(author or "")))
+        return real_identity_hash(title, author)
+
+    content_hash_calls: list[str] = []
+    real_content_hash = decision_evidence_module.content_hash
+
+    def _counting_content_hash(text: str) -> str:
+        content_hash_calls.append(text)
+        return real_content_hash(text)
+
+    monkeypatch.setattr(decision_evidence_module, "_canonical_json", _counting_canonical_json)
+    monkeypatch.setattr(decision_evidence_module, "_identity_hash", _counting_identity_hash)
+    monkeypatch.setattr(decision_evidence_module, "content_hash", _counting_content_hash)
+
+    vector = np.asarray([0.6, 0.8, 0.0], dtype=np.float32)
+    with transaction() as con:
+        shelf_cand = _candidate(
+            con,
+            "Compact Delta Shelf Book: The Hidden Chapters",
+            "Delta Writer",
+            score=89.0,
+        )
+        shelf_cand["explanation"] = json.dumps(
+            ["Strong match", "On your Goodreads to-read shelf"]
+        )
+        shelf_cand["shelf_boost"] = 10.0
+        shelf_cand["on_goodreads_to_read"] = True
+        con.execute(
+            "UPDATE candidates SET explanation=? WHERE id=?",
+            (shelf_cand["explanation"], int(shelf_cand["id"])),
+        )
+        stage_only_cand = _candidate(
+            con,
+            "Stage Delta Hydrated Book: The Lost Notebooks",
+            "Stage Writer",
+            score=84.0,
+        )
+        other_cand = _candidate(con, "Non Shelf Companion", "Other Writer", score=81.0)
+        _set_embeddings(
+            con,
+            [shelf_cand, stage_only_cand, other_cand],
+            {
+                int(shelf_cand["id"]): vector,
+                int(stage_only_cand["id"]): vector,
+                int(other_cand["id"]): vector,
+            },
+        )
+
+        # Build v2 evidence where personalized & final pools have modified scores (compact stage deltas),
+        # and stage_only_cand gains shelf explanation only in final_pool's compact stage delta.
+        personalized_shelf = dict(shelf_cand, score=90.5)
+        final_shelf = dict(shelf_cand, score=91.0)
+        final_stage_only = dict(
+            stage_only_cand,
+            score=86.0,
+            explanation=["On your Goodreads to-read shelf", "Stage boost"],
+        )
+        ev = decision_evidence_module.build_decision_evidence(
+            con,
+            base_pool=[shelf_cand, stage_only_cand, other_cand],
+            personalized_pool=[personalized_shelf, stage_only_cand, other_cand],
+            final_pool=[final_shelf, final_stage_only, other_cand],
+            interaction_events=[],
+            cached_vectors={
+                int(shelf_cand["id"]): vector,
+                int(stage_only_cand["id"]): vector,
+                int(other_cand["id"]): vector,
+            },
+            ranking_metadata={},
+            discovery_slate_metadata={},
+            request_context={},
+        )
+        assert ev["schema_version"] == 2
+        assert isinstance(ev["pools"], decision_evidence_module._TrackedDict)
+        assert isinstance(ev["pools"]["final"], decision_evidence_module._TrackedList)
+        assert "title" not in ev["pools"]["final"][0]
+        assert "title" not in ev["pools"]["final"][1]
+        assert ev["_raw_json_state"].dirty is False
+
+        canonical_calls.clear()
+        identity_calls.clear()
+        content_hash_calls.clear()
+
+        con.execute(
+            "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count) "
+            "VALUES('compact-shelf-run', 'p', 'v1', 3)"
+        )
+        decision_evidence_module.archive_served_exposures(
+            con,
+            run_id="compact-shelf-run",
+            recommendations=[final_shelf, other_cand],
+            presented_at="2026-10-02T19:37:00+00:00",
+            identity_hashes=ev.get("_identity_hashes"),
+        )
+        # Exactly 2 _canonical_json calls for the 2 exposure snapshots, zero extra for shelf match keys.
+        assert len(canonical_calls) == 2
+        assert identity_calls == []
+        assert content_hash_calls == []
+
+        canonical_calls.clear()
+        assert persist_run_evidence(con, run_id="compact-shelf-run", evidence=ev) == "complete"
+
+        # Shelf-key indexing must not dirty _raw_json_state or invoke canonical/hash helpers.
+        assert ev["_raw_json_state"].dirty is False
+        assert canonical_calls == []
+        assert identity_calls == []
+        assert content_hash_calls == []
+
+        run_kinds = {
+            str(r[0])
+            for r in con.execute(
+                "SELECT DISTINCT key_kind FROM recommendation_run_shelf_matches WHERE run_id='compact-shelf-run'"
+            ).fetchall()
+        }
+        exposure_kinds = {
+            str(r[0])
+            for r in con.execute(
+                "SELECT DISTINCT key_kind FROM recommendation_exposure_shelf_matches WHERE run_id='compact-shelf-run'"
+            ).fetchall()
+        }
+        from afterword_engine.shelf_evidence_index import encode_shelf_match_key
+
+        assert run_kinds == {"exact", "prefix", "candidate"}
+        assert exposure_kinds == {"exact", "prefix", "candidate"}
+        assert {
+            str(r[0])
+            for r in con.execute(
+                "SELECT DISTINCT shelf_provider FROM recommendation_run_shelf_matches "
+                "WHERE run_id='compact-shelf-run'"
+            ).fetchall()
+        } == {"goodreads"}
+        assert {
+            str(r[0])
+            for r in con.execute(
+                "SELECT DISTINCT shelf_provider FROM recommendation_exposure_shelf_matches "
+                "WHERE run_id='compact-shelf-run'"
+            ).fetchall()
+        } == {"goodreads"}
+
+        # Verify stage_only_cand's compact delta in final_pool was hydrated from pools["base"]!
+        stage_prefix_key = encode_shelf_match_key(
+            ("set:stage writer", "stage delta hydrated book")
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_shelf_matches "
+                "WHERE run_id='compact-shelf-run' AND key_kind='prefix' AND match_key=?",
+                (stage_prefix_key,),
+            ).fetchone()
+            is not None
+        )
+
+        # Delete candidates so purge relies solely on archived shelf match index keys (bare prefix match!).
+        con.execute(
+            "DELETE FROM candidates WHERE id IN (?, ?)",
+            (int(shelf_cand["id"]), int(stage_only_cand["id"])),
+        )
+
+    monkeypatch.setattr(
+        zlib,
+        "decompress",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("zlib.decompress must not be called during indexed shelf purge")
+        ),
+    )
+    with transaction() as con:
+        purged = decision_evidence_module.purge_recommendation_evidence(
+            con,
+            shelf_items=[{"title": "Compact Delta Shelf Book", "author": "Delta Writer"}],
+        )
+        assert purged["runs_removed"] == 1
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_runs WHERE id='compact-shelf-run'"
+            ).fetchone()
+            is not None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_run_evidence WHERE run_id='compact-shelf-run'"
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT 1 FROM recommendation_evidence_exposures "
+                "WHERE run_id='compact-shelf-run' AND candidate_id=?",
+                (int(shelf_cand["id"]),),
+            ).fetchone()
+            is None
+        )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM recommendation_exposure_shelf_matches "
+                "WHERE run_id='compact-shelf-run'"
+            ).fetchone()[0]
+            == 0
+        )
+
+
 def test_compact_stage_deltas_and_legacy_v1_v2_replay_parity(database):
     with transaction() as con:
         con.execute("DELETE FROM candidates")

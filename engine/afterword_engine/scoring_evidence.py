@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import math
 import os
 import platform
 import re
-import zlib
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -26,6 +23,10 @@ from .scoring import (
     VALID_TO_READ_SHELF_PROVIDERS,
     document,
     format_to_read_shelf_explanation,
+)
+from .shelf_evidence_index import (
+    batch_payload_shelf_match_rows_with_status,
+    batch_shelf_providers_by_candidate,
 )
 
 
@@ -909,34 +910,69 @@ def _insert_incomplete(connection, *, batch_id: str, evidence: Mapping[str, Any]
     if used_bytes + marker_bytes > int(_decision_evidence.MAX_STORED_EVIDENCE_BYTES):
         LOGGER.warning("Scoring batch evidence marker skipped because the shared evidence budget is full")
         return "unavailable"
-    connection.execute(
-        "INSERT INTO scoring_batches(" 
-        "id,schema_version,capture_status,reason,captured_at,read_count,candidate_count,vector_count) "
-        "VALUES(?,?,?,?,?,?,?,?)",
-        (
-            batch_id,
-            SCORING_BATCH_SCHEMA_VERSION,
-            "incomplete",
-            bounded_reason,
-            captured_at,
-            max(0, int(evidence.get("read_count") or 0))
-            if not isinstance(evidence.get("read_count"), bool)
-            and isinstance(evidence.get("read_count"), int)
-            else 0,
-            max(0, int(evidence.get("candidate_count") or 0))
-            if not isinstance(evidence.get("candidate_count"), bool)
-            and isinstance(evidence.get("candidate_count"), int)
-            else 0,
-            max(0, int(evidence.get("vector_count") or 0))
-            if not isinstance(evidence.get("vector_count"), bool)
-            and isinstance(evidence.get("vector_count"), int)
-            else 0,
-        ),
+    read_count = (
+        max(0, int(evidence.get("read_count") or 0))
+        if not isinstance(evidence.get("read_count"), bool)
+        and isinstance(evidence.get("read_count"), int)
+        else 0
     )
+    candidate_count = (
+        max(0, int(evidence.get("candidate_count") or 0))
+        if not isinstance(evidence.get("candidate_count"), bool)
+        and isinstance(evidence.get("candidate_count"), int)
+        else 0
+    )
+    vector_count = (
+        max(0, int(evidence.get("vector_count") or 0))
+        if not isinstance(evidence.get("vector_count"), bool)
+        and isinstance(evidence.get("vector_count"), int)
+        else 0
+    )
+    if "shelf_evidence_indexed" in _decision_evidence._sqlite_table_columns(
+        connection, "scoring_batches"
+    ):
+        connection.execute(
+            "INSERT INTO scoring_batches("
+            "id,schema_version,capture_status,reason,captured_at,read_count,"
+            "candidate_count,vector_count,shelf_evidence_indexed) "
+            "VALUES(?,?,?,?,?,?,?,?,1)",
+            (
+                batch_id,
+                SCORING_BATCH_SCHEMA_VERSION,
+                "incomplete",
+                bounded_reason,
+                captured_at,
+                read_count,
+                candidate_count,
+                vector_count,
+            ),
+        )
+    else:
+        connection.execute(
+            "INSERT INTO scoring_batches("
+            "id,schema_version,capture_status,reason,captured_at,read_count,candidate_count,vector_count) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                batch_id,
+                SCORING_BATCH_SCHEMA_VERSION,
+                "incomplete",
+                bounded_reason,
+                captured_at,
+                read_count,
+                candidate_count,
+                vector_count,
+            ),
+        )
     return "incomplete"
 
 
-def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, Any]) -> str:
+def persist_scoring_batch(
+    connection,
+    *,
+    batch_id: str,
+    evidence: Mapping[str, Any],
+    candidate_match_keys: Mapping[int, Any] | None = None,
+) -> str:
     """Persist a complete batch or an explicit small incomplete marker."""
 
     if evidence.get("capture_status") != "complete":
@@ -1108,6 +1144,7 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
 
         if unmodified_raw_json and isinstance(raw_state.raw_json, bytes):
             raw_json = raw_state.raw_json
+            index_source: Mapping[str, Any] = evidence
         else:
             payload_value = _revalidate_scoring_snapshot(
                 evidence,
@@ -1119,9 +1156,10 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
                 vector_records=vector_records,
             )
             raw_json = _canonical_json(payload_value)
+            index_source = payload_value
         if len(raw_json) > MAX_SCORING_JSON_BYTES:
             raise _LimitError("storage_quota_exceeded")
-        packed = zlib.compress(raw_json, level=1)
+        packed, payload_sha256 = _evidence_archive.pack_zlib_payload(raw_json)
         if len(packed) > MAX_SCORING_JSON_BYTES:
             raise _LimitError("storage_quota_exceeded")
         unique_vector_bytes: dict[str, int] = {}
@@ -1135,33 +1173,78 @@ def persist_scoring_batch(connection, *, batch_id: str, evidence: Mapping[str, A
             rotate_fn=_decision_evidence.rotate_recommendation_evidence_if_needed,
             error_cls=_LimitError,
         )
+        batch_cols = _decision_evidence._sqlite_table_columns(connection, "scoring_batches")
+        has_batch_index_col = "shelf_evidence_indexed" in batch_cols
+        has_batch_match_table = (
+            has_batch_index_col
+            and _decision_evidence._sqlite_table_exists(
+                connection, "scoring_batch_shelf_matches"
+            )
+        )
+        batch_match_rows, batch_shelf_indexed = (
+            batch_payload_shelf_match_rows_with_status(
+                batch_id,
+                index_source,
+                candidate_match_keys=candidate_match_keys if unmodified_raw_json else None,
+            )
+            if has_batch_match_table
+            else ([], False)
+        )
     except _LimitError as exc:
         return _insert_incomplete(connection, batch_id=batch_id, evidence=evidence, reason=exc.reason)
     except Exception:
         LOGGER.warning("Scoring batch evidence validation failed")
         return _insert_incomplete(connection, batch_id=batch_id, evidence=evidence, reason="validation_failed")
 
-    payload_sha256 = hashlib.sha256(raw_json).hexdigest()
-    connection.execute(
-        "INSERT INTO scoring_batches(" 
-        "id,schema_version,capture_status,reason,captured_at,payload_encoding,payload,payload_sha256," 
-        "payload_bytes,read_count,candidate_count,vector_count) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-        (
-            batch_id,
-            schema_version,
-            "complete",
-            "",
-            captured_at,
-            "zlib-json",
-            packed,
-            payload_sha256,
-            len(raw_json),
-            history_count,
-            len(candidate_records),
-            len(vector_records),
-        ),
-    )
+    if has_batch_index_col:
+        connection.execute(
+            "INSERT INTO scoring_batches("
+            "id,schema_version,capture_status,reason,captured_at,payload_encoding,payload,payload_sha256,"
+            "payload_bytes,read_count,candidate_count,vector_count,shelf_evidence_indexed) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                batch_id,
+                schema_version,
+                "complete",
+                "",
+                captured_at,
+                "zlib-json",
+                packed,
+                payload_sha256,
+                len(raw_json),
+                history_count,
+                len(candidate_records),
+                len(vector_records),
+                1 if (has_batch_match_table and batch_shelf_indexed) else 0,
+            ),
+        )
+    else:
+        connection.execute(
+            "INSERT INTO scoring_batches("
+            "id,schema_version,capture_status,reason,captured_at,payload_encoding,payload,payload_sha256,"
+            "payload_bytes,read_count,candidate_count,vector_count) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                batch_id,
+                schema_version,
+                "complete",
+                "",
+                captured_at,
+                "zlib-json",
+                packed,
+                payload_sha256,
+                len(raw_json),
+                history_count,
+                len(candidate_records),
+                len(vector_records),
+            ),
+        )
+    if batch_match_rows:
+        connection.executemany(
+            "INSERT OR IGNORE INTO scoring_batch_shelf_matches("
+            "key_kind,match_key,shelf_provider,batch_id,candidate_id) VALUES(?,?,?,?,?)",
+            batch_match_rows,
+        )
     _evidence_archive.persist_vector_artifacts(
         connection,
         owner_id=batch_id,
@@ -1217,24 +1300,11 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
     }
     if row["capture_status"] != "complete":
         return result
-    if row["payload_encoding"] != "zlib-json" or row["payload"] is None:
-        raise ValueError("Unsupported scoring batch encoding")
-    try:
-        raw_json = zlib.decompress(bytes(row["payload"]))
-        if len(raw_json) != int(row["payload_bytes"]):
-            raise ValueError("Scoring batch size does not match")
-        if hashlib.sha256(raw_json).hexdigest() != str(row["payload_sha256"]):
-            raise ValueError("Scoring batch checksum does not match")
-        payload = json.loads(raw_json)
-    except (zlib.error, UnicodeError, json.JSONDecodeError) as exc:
-        raise ValueError("Scoring batch payload is unreadable") from exc
-    schema_version = int(row["schema_version"])
-    if (
-        not isinstance(payload, dict)
-        or schema_version not in SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS
-        or int(payload.get("schema_version", 0)) != schema_version
-    ):
-        raise ValueError("Unsupported scoring batch schema")
+    schema_version, payload = _evidence_archive.unpack_verified_zlib_json(
+        row,
+        supported_schemas=SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS,
+        artifact_label="scoring batch",
+    )
     if schema_version >= 2:
         if "goodreads_shelf_items" in payload:
             raise ValueError("Scoring batch must not persist raw Goodreads shelf items")
@@ -1392,28 +1462,12 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
     from .ranking import rank_candidates_with_profile
     from .read_profile import prepare_read_profile
 
-    if not isinstance(record_or_decision, Mapping):
-        raise ValueError("Scoring batch record must be a mapping")
-    if "decision" in record_or_decision and isinstance(record_or_decision.get("decision"), Mapping):
-        if record_or_decision.get("capture_status") != "complete":
-            raise ValueError("Incomplete scoring batch cannot be replayed")
-        decision = record_or_decision["decision"]
-    else:
-        if record_or_decision.get("capture_status") not in (None, "complete"):
-            raise ValueError("Incomplete scoring batch cannot be replayed")
-        decision = record_or_decision
-
-    schema_version = int(decision.get("schema_version") or 0)
-    if schema_version not in SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS:
-        raise ValueError("Unsupported scoring batch schema")
-
-    vector_sources = decision.get("_vector_artifacts") or decision.get("vectors") or []
-    vector_map: dict[tuple[str, int], np.ndarray] = {}
-    for item in vector_sources:
-        if not isinstance(item, Mapping) or "vector_bytes" not in item:
-            continue
-        key = (str(item["entity_type"]), int(item["entity_id"]))
-        vector_map[key] = np.frombuffer(bytes(item["vector_bytes"]), dtype="<f4").copy()
+    decision, schema_version, vector_map = _evidence_archive.unwrap_replay_decision(
+        record_or_decision,
+        supported_schemas=SUPPORTED_SCORING_BATCH_SCHEMA_VERSIONS,
+        artifact_label="scoring batch",
+        key_by_entity_type=True,
+    )
 
     rated_reads = [dict(item) for item in decision.get("rated_read_inputs") or []]
     candidate_inputs = [dict(item) for item in decision.get("candidate_inputs") or []]
@@ -1433,6 +1487,7 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
         candidate_vectors.append(vector_map[candidate_key])
 
     archived_outputs = list(decision.get("candidate_outputs") or [])
+    providers_by_cid = batch_shelf_providers_by_candidate(decision)
     input_selection = decision.get("input_selection")
     input_selection = input_selection if isinstance(input_selection, Mapping) else {}
     to_read_explanations: dict[int, str] = {}
@@ -1469,6 +1524,10 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
                     fallback_providers.append("storygraph")
                 to_read_explanations[cid] = format_to_read_shelf_explanation(
                     fallback_providers or ("goodreads",)
+                )
+            elif providers_by_cid.get(cid):
+                to_read_explanations[cid] = format_to_read_shelf_explanation(
+                    providers_by_cid[cid]
                 )
             else:
                 to_read_explanations[cid] = GOODREADS_TO_READ_EXPLANATION
