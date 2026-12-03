@@ -8,6 +8,10 @@ export type OptimisticChange = {
 	rollback?: () => void;
 };
 
+export function isTerminalUndoErrorStatus(status: number | undefined): boolean {
+	return status === 404 || status === 409;
+}
+
 const FULL_RELOAD_PENDING_KEYS = new Set([
 	'sync',
 	'csv-import',
@@ -172,21 +176,32 @@ export function createUndoDecisionSubmit<
 	setPending: (key: string, pending: boolean) => void;
 	startOptimistic: (formData: FormData) => OptimisticChange | void;
 	clearUndoKey: (key: string) => void;
+	clearUndoSnapshots?: (ids: number[]) => void;
 	announceError: (message: string) => void;
 	onSuccess?: (data?: TData, formData?: FormData) => void;
+	onFailure?: (params: {
+		status: number;
+		terminalConflict: boolean;
+		ids: number[];
+		data?: TData;
+		formData: FormData;
+	}) => void;
 	onBeforeOptimistic?: (params: {
 		formData: FormData;
 		submitter: HTMLElement | null;
+		ids: number[];
 	}) => TState;
 	onAfterOptimistic?: (state: TState) => void;
 	onFinally?: (params: {
 		failed: boolean;
+		terminalConflict: boolean;
 		submitter: HTMLElement | null;
 		state: TState;
 	}) => void | Promise<void>;
 }): SubmitFunction {
 	return ({ formData, submitter, cancel }) => {
 		const resolvedSubmitter = submitter ?? null;
+
 		if (
 			options.isPending?.(options.key) ||
 			resolvedSubmitter?.getAttribute?.('aria-disabled') === 'true'
@@ -194,9 +209,19 @@ export function createUndoDecisionSubmit<
 			cancel?.();
 			return;
 		}
+		const ids = [
+			...new Set(
+				formData
+					.getAll('id')
+					.map((value) => Number(value))
+					.filter((id) => Number.isInteger(id))
+			)
+		];
+
 		const state = options.onBeforeOptimistic?.({
 			formData,
-			submitter: resolvedSubmitter
+			submitter: resolvedSubmitter,
+			ids
 		}) as TState;
 		options.setPending(options.key, true);
 		let change: OptimisticChange | void;
@@ -209,6 +234,9 @@ export function createUndoDecisionSubmit<
 		return async ({ update, result }) => {
 			const succeeded = result.type === 'success' || result.type === 'redirect';
 			let failed = !succeeded;
+			const status =
+				'status' in result && typeof result.status === 'number' ? result.status : undefined;
+			const terminalConflict = !succeeded && isTerminalUndoErrorStatus(status);
 			const rollback = () => {
 				try {
 					change?.rollback?.();
@@ -220,19 +248,29 @@ export function createUndoDecisionSubmit<
 				if (!succeeded) {
 					rollback();
 				}
+				if (terminalConflict) {
+					options.clearUndoSnapshots?.(ids);
+					options.clearUndoKey(options.key);
+				}
 				if (result.type === 'error') {
 					options.announceError(actionResultMessage(result));
 					return;
 				}
-				if (succeeded) {
-					options.clearUndoKey(options.key);
-				}
 				await update({ reset: false, navigate: false, invalidateAll: false });
 				if (succeeded) {
+					options.clearUndoKey(options.key);
 					const payload =
 						result.type === 'success' ? (result.data as TData | undefined) : undefined;
 					options.onSuccess?.(payload, formData);
 					change?.commit?.();
+				} else if (result.type === 'failure') {
+					options.onFailure?.({
+						status: result.status,
+						terminalConflict,
+						ids,
+						data: result.data as TData | undefined,
+						formData
+					});
 				}
 			} catch (error) {
 				failed = true;
@@ -246,6 +284,7 @@ export function createUndoDecisionSubmit<
 				options.setPending(options.key, false);
 				await options.onFinally?.({
 					failed,
+					terminalConflict,
 					submitter: resolvedSubmitter,
 					state
 				});

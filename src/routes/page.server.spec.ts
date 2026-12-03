@@ -2998,6 +2998,129 @@ describe("page actions", () => {
     );
   });
 
+  it("announces adaptive shortlist removal and exposes status 'new' when a removed book cannot return to Discover", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ id: 12, status: "new", decision_id: 88 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.set("id", "12");
+    body.set("status", "recommended");
+    body.set("run_id", "run-shortlist-2");
+    const result = await actions.decide!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+
+    expect(result).toEqual({
+      message: "Removed from your shortlist.",
+      status: "new",
+      undo_id: 88,
+      id: 12,
+      undo_label: "removing this book from your shortlist",
+      delta: {
+        books: [{ id: 12, status: "new" }],
+      },
+    });
+  });
+
+  it("announces when a shortlisted book is already on the Librarr wishlist for the configured format", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          id: 12,
+          status: "imported",
+          remote_id: "remote-12",
+          duplicate: true,
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.set("id", "12");
+    body.set("media_type", "ebook");
+    const result = await actions.importLibrar!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+
+    expect(result).toEqual({
+      message: "Book is already on the Librarr wishlist for this format.",
+      delta: {
+        books: [{ id: 12, status: "imported" }],
+      },
+    });
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      media_type: "ebook",
+    });
+  });
+
+  it("returns undone_items alongside delta when undoDecision restores shortlist saved/imported statuses", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 12, status: "imported" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            undone: 2,
+            items: [
+              { id: 7, status: "saved" },
+              { id: 8, status: "imported" },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const singleBody = new FormData();
+    singleBody.append("id", "12");
+    singleBody.append("decision_id", "88");
+    const singleResult = await actions.undoDecision!({
+      request: new Request("http://afterword.test", { method: "POST", body: singleBody }),
+    } as never);
+    expect(singleResult).toEqual({
+      message: "Decision undone.",
+      delta: { books: [{ id: 12, status: "imported" }] },
+      undone_items: [{ id: 12, status: "imported" }],
+    });
+
+    const bulkBody = new FormData();
+    bulkBody.append("id", "7");
+    bulkBody.append("decision_id", "21");
+    bulkBody.append("id", "8");
+    bulkBody.append("decision_id", "22");
+    const bulkResult = await actions.undoDecision!({
+      request: new Request("http://afterword.test", { method: "POST", body: bulkBody }),
+    } as never);
+    expect(bulkResult).toEqual({
+      message: "Decisions undone.",
+      delta: {
+        books: [
+          { id: 7, status: "saved" },
+          { id: 8, status: "imported" },
+        ],
+      },
+      undone_items: [
+        { id: 7, status: "saved" },
+        { id: 8, status: "imported" },
+      ],
+    });
+  });
+
   it("forwards a shared run_id and returns batch undo tokens for shortlistBulk", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
@@ -3663,7 +3786,6 @@ describe("page actions", () => {
           JSON.stringify({
             imported: item.imported,
             source: item.source,
-            job_id: `job-${item.source}`,
           }),
           {
             status: 200,
@@ -3692,6 +3814,81 @@ describe("page actions", () => {
     }
   });
 
+  async function advanceCsvJobTimers<T>(pending: T | Promise<T>, ms: number): Promise<T> {
+    const promise = Promise.resolve(pending);
+    let settled = false;
+    promise.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    while (!settled && vi.getTimerCount() === 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    if (!settled) await vi.advanceTimersByTimeAsync(ms);
+    return promise;
+  }
+
+  it("reports CSV import completion and recommendation refresh status", async () => {
+    vi.useFakeTimers({ toNotFake: ["setImmediate", "clearImmediate"] });
+    try {
+      const body = new FormData();
+      body.set(
+        "file",
+        new File(["Title,Authors\nPiranesi,Susanna Clarke\n"], "storygraph.csv", {
+          type: "text/csv",
+        }),
+      );
+      const request = () =>
+        actions.importCsv!({
+          request: new Request("http://afterword.test", { method: "POST", body }),
+        } as never);
+      const response = (value: unknown) =>
+        new Response(JSON.stringify(value), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          response({ imported: 3, source: "storygraph_csv", job_id: "job-sg-complete" }),
+        )
+        .mockResolvedValueOnce(
+          response({ status: "complete", error: null, result: '{"scored":3}' }),
+        );
+      vi.stubGlobal("fetch", fetchMock);
+
+      const completePromise = request();
+      await advanceCsvJobTimers(completePromise, 500);
+      await expect(completePromise).resolves.toEqual({
+        message: "Imported 3 books from The StoryGraph and refreshed recommendations.",
+        reloadWorkspace: true,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      fetchMock.mockReset();
+      fetchMock
+        .mockResolvedValueOnce(
+          response({ imported: 1, source: "goodreads_csv", job_id: "job-gr-failed" }),
+        )
+        .mockResolvedValueOnce(
+          response({ status: "failed", error: "Scoring failed.", result: null }),
+        );
+      const failedPromise = request();
+      await advanceCsvJobTimers(failedPromise, 500);
+      await expect(failedPromise).resolves.toMatchObject({
+        status: 502,
+        data: { message: "Scoring failed.", error: true },
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("retains importGoodreadsCsv compatibility and surfaces 400 format errors clearly", async () => {
     const unsupportedDetail =
       "CSV or TSV must match Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export format";
@@ -3699,7 +3896,7 @@ describe("page actions", () => {
       .fn()
       .mockResolvedValueOnce(
         new Response(
-          JSON.stringify({ imported: 1, source: "goodreads_csv", job_id: "job-gr" }),
+          JSON.stringify({ imported: 1, source: "goodreads_csv", job_id: null }),
           {
             status: 200,
             headers: { "content-type": "application/json" },
