@@ -28,7 +28,12 @@ from .jobs import (
     run_fenced_write_stage,
     verify_active_job_claim,
 )
-from .ranking import calibrate_publication_era, rank_candidates
+from .ranking import (
+    calibrate_publication_era_with_profile,
+    rank_candidates,
+    rank_candidates_with_profile,
+)
+from .read_profile import ReadProfile, prepare_read_profile
 from .subjects import normalize_subjects
 from .tenancy import ProfileDeletedError
 
@@ -659,7 +664,9 @@ def _load_scoring_inputs_stage():
 
 def _calibrate_scoring_era_stage(reads, read_vectors, candidates):
     verify_restore_fence(for_write=True)
-    return calibrate_publication_era(reads, read_vectors, candidates)
+    read_profile = prepare_read_profile(reads, read_vectors)
+    era_fit = calibrate_publication_era_with_profile(read_profile, candidates)
+    return read_profile, era_fit
 
 
 def _rank_scoring_candidates_stage(
@@ -675,17 +682,26 @@ def _rank_scoring_candidates_stage(
 ):
     verify_restore_fence(for_write=True)
 
+    if (
+        isinstance(era_fit, tuple)
+        and len(era_fit) == 2
+        and isinstance(era_fit[0], ReadProfile)
+    ):
+        read_profile, resolved_era_fit = era_fit
+    else:
+        read_profile = prepare_read_profile(reads, read_vectors)
+        resolved_era_fit = era_fit
+
     vectors_by_id = {
         int(item["id"]): vector
         for item, vector in zip(candidate_items, all_candidate_vectors)
     }
     candidate_vectors = [vectors_by_id[int(item["id"])] for item in candidates]
-    ranked = rank_candidates(
-        reads,
-        read_vectors,
+    ranked = rank_candidates_with_profile(
+        read_profile,
         candidates,
         candidate_vectors,
-        era_fit=era_fit,
+        era_fit=resolved_era_fit,
     )
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
     resolved_keys = candidate_keys_by_id if isinstance(candidate_keys_by_id, dict) else {}
