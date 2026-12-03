@@ -3777,3 +3777,261 @@ def test_zero_ratings_are_guarded_across_learning_personalization_and_llm_rerank
     disliked_titles = {item["title"] for item in payload["rated_reads_disliked"]}
     assert liked_titles == {"Loved Book"}
     assert disliked_titles == {"Quarter Star Disliked", "One Star Event Book"}
+
+
+def test_run_ownership_when_filters_change_and_named_profile_seed_boundary(
+    tmp_path, monkeypatch
+):
+    from fastapi.testclient import TestClient
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize, row, rows, transaction
+    from afterword_engine.main import app, tracked_recommendations_page
+    from afterword_engine.tenancy import profile_scope, session_scope
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "filter-run-ownership.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.setattr(settings, "llm_rerank_enabled", False)
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    profiles.initialize_auth()
+    profiles.create_first_admin("owner", "owner-password-with-enough-length")
+    alice = profiles.create_account("alice", "alice-password-with-enough-length")
+    bob = profiles.create_account("bob", "bob-password-with-enough-length")
+    alice_token, alice_sess = profiles.create_session(alice["id"])
+    alice_sess_id = str(alice_sess["id"])
+    with profile_scope("legacy"):
+        initialize(seed_demo=False)
+
+    book_ids: dict[str, int] = {}
+    with profile_scope(alice["profile_id"]):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            source_id = con.execute("SELECT id FROM sources LIMIT 1").fetchone()[0]
+            con.execute("UPDATE sources SET enabled=1 WHERE id=?", (source_id,))
+            for idx, (title, author, score, genres) in enumerate(
+                [
+                    ("Fantasy Crown", "Author F1", 94.0, ["Fantasy"]),
+                    ("Cyber Signal", "Author C1", 92.0, ["Cyberpunk"]),
+                    ("Fantasy Spire", "Author F2", 90.0, ["Fantasy"]),
+                    ("Fantasy Harbor", "Author F3", 88.0, ["Fantasy"]),
+                ],
+                start=1,
+            ):
+                cur = con.execute(
+                    "INSERT INTO candidates(title,author,score,status,source_id,normalized_key,genres,explanation) "
+                    "VALUES(?,?,?,'recommended',?,?,?,?)",
+                    (
+                        title,
+                        author,
+                        score,
+                        source_id,
+                        f"own-{idx}",
+                        json.dumps(genres),
+                        json.dumps(["Base match"]),
+                    ),
+                )
+                cid = int(cur.lastrowid)
+                book_ids[title] = cid
+                con.execute(
+                    "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score) "
+                    "VALUES(?, 'accepted', 1.0)",
+                    (cid,),
+                )
+
+    with TestClient(app, headers={"x-bookward-session": alice_token}) as client:
+        # 1. Unfiltered Discover establishes run_u1.
+        u1 = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 4, "offset": 0},
+        )
+        assert u1.status_code == 200
+        run_u1 = u1.headers["x-bookward-recommendation-run"]
+
+        # 2. Switch to Filter A (Fantasy, limit=2): establishes run_fa_p1 (page 1) and run_fa_p2 (page 2).
+        fa_p1 = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "genre": "Fantasy",
+                "limit": 2,
+                "offset": 0,
+                "seed_run_id": run_u1,
+            },
+        )
+        assert fa_p1.status_code == 200
+        assert fa_p1.headers["x-bookward-has-more"] == "true"
+        run_fa_p1 = fa_p1.headers["x-bookward-recommendation-run"]
+        assert run_fa_p1 != run_u1
+
+        fa_p2 = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "genre": "Fantasy",
+                "limit": 2,
+                "offset": 2,
+                "seed_run_id": run_fa_p1,
+            },
+        )
+        assert fa_p2.status_code == 200
+        assert fa_p2.headers["x-bookward-has-more"] == "false"
+        run_fa_p2 = fa_p2.headers["x-bookward-recommendation-run"]
+        assert run_fa_p2 not in {run_u1, run_fa_p1}
+        assert [b["title"] for b in fa_p2.json()] == ["Fantasy Harbor"]
+
+        # 3. Switch to Filter B (Cyberpunk): establishes run_fb.
+        fb = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "genre": "Cyberpunk",
+                "limit": 2,
+                "offset": 0,
+                "seed_run_id": run_u1,
+            },
+        )
+        assert fb.status_code == 200
+        assert fb.headers["x-bookward-has-more"] == "false"
+        run_fb = fb.headers["x-bookward-recommendation-run"]
+        assert run_fb not in {run_u1, run_fa_p1, run_fa_p2}
+        assert [b["title"] for b in fb.json()] == ["Cyber Signal"]
+
+        # 4. Visibility + Shortlist on Fantasy Harbor under run_fa_p2 attributes strictly to run_fa_p2 (not run_u1).
+        vis_fa2 = client.post(
+            "/api/telemetry/events",
+            json={
+                "events": [
+                    {
+                        "event_key": "vis-harbor-fa2",
+                        "candidate_id": book_ids["Fantasy Harbor"],
+                        "run_id": run_fa_p2,
+                        "event_type": "visible",
+                    }
+                ]
+            },
+        )
+        assert vis_fa2.status_code == 200
+        save_fa2 = client.post(
+            f"/api/recommendations/{book_ids['Fantasy Harbor']}/feedback",
+            json={"action": "save", "run_id": run_fa_p2},
+        )
+        assert save_fa2.status_code == 200
+
+        # 5. Stale cross-filter run_id (sending run_fa_p1 for Cyber Signal, which was NEVER in Fantasy run_fa_p1)
+        #    is rejected with HTTP 400 and must NOT fall through and misattribute to run_u1 or run_fb!
+        stale_vis = client.post(
+            "/api/telemetry/events",
+            json={
+                "events": [
+                    {
+                        "event_key": "vis-cyber-stale",
+                        "candidate_id": book_ids["Cyber Signal"],
+                        "run_id": run_fa_p1,
+                        "event_type": "visible",
+                    }
+                ]
+            },
+        )
+        assert stale_vis.status_code == 400
+        stale_fb = client.post(
+            f"/api/recommendations/{book_ids['Cyber Signal']}/feedback",
+            json={"action": "save", "run_id": run_fa_p1},
+        )
+        assert stale_fb.status_code == 400
+
+        # Now triage Cyber Signal with its true Filter B run_id (run_fb) -> attributes strictly to run_fb.
+        reject_fb = client.post(
+            f"/api/recommendations/{book_ids['Cyber Signal']}/feedback",
+            json={"action": "reject", "run_id": run_fb},
+        )
+        assert reject_fb.status_code == 200
+
+    with profile_scope(alice["profile_id"]):
+        # Verify Fantasy Harbor visible_at and outcome belong exclusively to run_fa_p2.
+        harbor_u1_imp = row(
+            "SELECT visible_at FROM recommendation_impressions WHERE run_id=? AND candidate_id=?",
+            (run_u1, book_ids["Fantasy Harbor"]),
+        )
+        harbor_fa2_imp = row(
+            "SELECT visible_at, rank FROM recommendation_impressions WHERE run_id=? AND candidate_id=?",
+            (run_fa_p2, book_ids["Fantasy Harbor"]),
+        )
+        assert harbor_u1_imp["visible_at"] is None
+        assert harbor_fa2_imp["visible_at"] is not None
+        assert harbor_fa2_imp["rank"] == 3
+
+        harbor_outcomes = rows(
+            "SELECT i.run_id, o.label_kind, o.label "
+            "FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id = o.impression_id "
+            "WHERE i.candidate_id=?",
+            (book_ids["Fantasy Harbor"],),
+        )
+        assert harbor_outcomes == [
+            {"run_id": run_fa_p2, "label_kind": "explicit_feedback", "label": 1.0}
+        ]
+
+        # Verify Cyber Signal stale run_fa_p1 visibility did not touch run_u1 or run_fb, and reject bound to run_fb.
+        cyber_u1_imp = row(
+            "SELECT visible_at FROM recommendation_impressions WHERE run_id=? AND candidate_id=?",
+            (run_u1, book_ids["Cyber Signal"]),
+        )
+        cyber_fb_imp = row(
+            "SELECT visible_at, rank FROM recommendation_impressions WHERE run_id=? AND candidate_id=?",
+            (run_fb, book_ids["Cyber Signal"]),
+        )
+        assert cyber_u1_imp["visible_at"] is None
+        assert cyber_fb_imp["visible_at"] is None
+        assert cyber_fb_imp["rank"] == 1
+        cyber_outcomes = rows(
+            "SELECT i.run_id, o.label_kind, o.label "
+            "FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id = o.impression_id "
+            "WHERE i.candidate_id=?",
+            (book_ids["Cyber Signal"],),
+        )
+        assert cyber_outcomes == [
+            {"run_id": run_fb, "label_kind": "explicit_feedback", "label": 0.0}
+        ]
+
+        # 6. Stored run seed profile boundary: a stored run row missing metadata.profile_id
+        #    (or stamped with bob's profile_id) is rejected when Alice requests seed_run_id.
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO recommendation_runs(id, policy, policy_version, session_id, candidate_count, metadata, created_at) "
+                "VALUES(?, 'rank_v2', '2.0', ?, 2, ?, '2026-11-01T00:00:00Z')",
+                ("run-untagged-seed", alice_sess_id, json.dumps({"exploration_seed": "seed-untagged"})),
+            )
+            con.execute(
+                "INSERT INTO recommendation_runs(id, policy, policy_version, session_id, candidate_count, metadata, created_at) "
+                "VALUES(?, 'rank_v2', '2.0', ?, 2, ?, '2026-11-01T00:00:00Z')",
+                (
+                    "run-bob-tagged-seed",
+                    alice_sess_id,
+                    json.dumps({"profile_id": bob["profile_id"], "exploration_seed": "seed-bob"}),
+                ),
+            )
+        with session_scope(alice_sess_id):
+            _, minted_from_untagged, _ = tracked_recommendations_page(
+                status="recommended",
+                limit=2,
+                offset=0,
+                seed_run_id="run-untagged-seed",
+            )
+            _, minted_from_bob_tag, _ = tracked_recommendations_page(
+                status="recommended",
+                limit=2,
+                offset=0,
+                seed_run_id="run-bob-tagged-seed",
+            )
+        meta_untagged = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (minted_from_untagged,))["metadata"]
+        )
+        meta_bob_tag = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (minted_from_bob_tag,))["metadata"]
+        )
+        assert meta_untagged["exploration_seed"] == minted_from_untagged
+        assert meta_untagged["profile_id"] == alice["profile_id"]
+        assert meta_bob_tag["exploration_seed"] == minted_from_bob_tag
+        assert meta_bob_tag["profile_id"] == alice["profile_id"]

@@ -291,13 +291,16 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   ]);
   const catalogQuality = isSettings ? normalizeCatalogQuality(rawCatalogQuality) : null;
   const builtIn = overview.sources.find((source) => source.is_default);
-  const runId = overview.recommendation_run_id ?? "";
+  const rawRunId = overview.recommendation_run_id ?? "";
   const books = overview.recommendations.map((book) =>
     toPageBook({
       ...book,
-      recommendation_run_id: book.status === "recommended" ? runId : "",
+      recommendation_run_id: book.status === "recommended" ? rawRunId : "",
     }),
   );
+  const runId = books.some((book) => book.status === "recommended")
+    ? rawRunId
+    : "";
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));
   const decisions = (overview.decisions ?? []).map((book) =>
     toPageBook({ ...book, recommendation_run_id: "" }),

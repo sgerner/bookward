@@ -22,14 +22,20 @@ from typing import Any
 from .database import transaction
 from .tenancy import current_profile_id
 from .decision_evidence import (
+    DISCOVERY_RUN_STATUSES,
+    NON_DISCOVERY_ITEM_STATUSES,
     POLICY,
     POLICY_VERSION,
     archive_recommendation_event,
     archive_recommendation_outcome,
     archive_served_exposures,
+    build_decision_evidence,
+    is_discovery_exposure_item,
+    is_discovery_exposure_snapshot,
+    is_discovery_run_metadata,
+    parse_run_metadata,
     persist_run_evidence,
     purge_recommendation_evidence,
-    build_decision_evidence,
 )
 from .identity import (
     AsymmetricIdentityLookup,
@@ -127,42 +133,7 @@ def _validate_value(value: float | None) -> float | None:
     return number
 
 
-DISCOVERY_RUN_STATUSES = frozenset({"", "recommended", "all"})
-NON_DISCOVERY_ITEM_STATUSES = frozenset(
-    {
-        "new",
-        "saved",
-        "imported",
-        "rejected",
-        "maybe_later",
-        "decisions",
-        "excluded",
-        "read",
-    }
-)
 NON_DISCOVERY_CANDIDATE_STATUSES = NON_DISCOVERY_ITEM_STATUSES
-
-
-def is_discovery_run_metadata(raw_metadata: Any) -> bool:
-    """Return True when run metadata belongs to a discovery recommendation run."""
-
-    if raw_metadata is None or raw_metadata == "":
-        return True
-    if isinstance(raw_metadata, str):
-        try:
-            parsed = json.loads(raw_metadata)
-        except (TypeError, ValueError):
-            return False
-    elif isinstance(raw_metadata, Mapping):
-        parsed = raw_metadata
-    else:
-        return False
-    if not isinstance(parsed, Mapping):
-        return False
-    status = parsed.get("status")
-    if status is None:
-        return True
-    return isinstance(status, str) and status.strip() in DISCOVERY_RUN_STATUSES
 
 
 def _discover_impression_sql(alias: str = "recommendation_impressions") -> str:
@@ -372,8 +343,12 @@ def _values_equal(left: Any, right: float | None) -> bool:
 
 
 def validate_candidate_run_id(con, candidate_id: int | None, run_id: str | None) -> str | None:
-    if run_id is None or (isinstance(run_id, str) and not run_id.strip()):
+    if run_id is None:
         return None
+    if isinstance(run_id, str):
+        run_id = run_id.strip()
+        if not run_id:
+            return None
     _validate_identifier(run_id, "recommendation run")
     if candidate_id is None or int(candidate_id) <= 0 or not _candidate_exists(con, int(candidate_id)):
         raise ValueError("Recommendation not found")
@@ -490,8 +465,8 @@ def record_event_in_connection(
     candidate_id = int(candidate_id)
     if candidate_id <= 0 or not _candidate_exists(con, candidate_id):
         raise ValueError("Recommendation not found")
-    if isinstance(run_id, str) and not run_id.strip():
-        run_id = None
+    if isinstance(run_id, str):
+        run_id = run_id.strip() or None
     if run_id is not None:
         _validate_identifier(run_id, "recommendation run")
         if _run_impression(con, run_id, candidate_id) is None:

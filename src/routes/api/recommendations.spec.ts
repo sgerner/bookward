@@ -144,6 +144,7 @@ describe("recommendations endpoint", () => {
         },
       ],
       has_more: false,
+      recommendation_run_id: "",
     });
   });
 
@@ -619,5 +620,81 @@ describe("recommendations endpoint", () => {
         genres: ["Science Fiction"],
       }),
     ]);
+  });
+
+  it("omits X-Bookward-Recommendation-Run on zero-exposure mixed tail pages and handles exact-limit terminal continuation pages", async () => {
+    engineWithHeadersMock.mockResolvedValueOnce(
+      enginePage(
+        [
+          {
+            ...recommendation(61),
+            status: "saved",
+            recommendation_run_id: "run-stale-tail",
+          },
+          {
+            ...recommendation(62),
+            status: "new",
+            recommendation_run_id: "run-stale-tail",
+          },
+        ],
+        "false",
+        "run-stale-tail",
+      ),
+    );
+
+    const mixedTail = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=all&limit=2&offset=6&seed_run_id=run-root-1234",
+      ),
+    } as never);
+    const mixedTailPayload = await mixedTail.json();
+
+    expect(mixedTail.status).toBe(200);
+    expect(mixedTail.headers.get("X-Bookward-Has-More")).toBe("false");
+    expect(mixedTail.headers.get("X-Bookward-Recommendation-Run")).toBeNull();
+    expect(mixedTailPayload).toEqual({
+      items: [
+        expect.objectContaining({
+          id: 61,
+          status: "saved",
+          recommendation_run_id: "",
+        }),
+        expect.objectContaining({
+          id: 62,
+          status: "new",
+          recommendation_run_id: "",
+        }),
+      ],
+      has_more: false,
+      recommendation_run_id: "",
+    });
+
+    engineWithHeadersMock.mockResolvedValueOnce(
+      enginePage(
+        Array.from({ length: 8 }, (_, index) => ({
+          ...recommendation(71 + index),
+          status: "recommended",
+          recommendation_run_id: "run-terminal-8",
+        })),
+        "false",
+        "run-terminal-8",
+      ),
+    );
+
+    const exactTerminal = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id=run-root-1234",
+      ),
+    } as never);
+    const exactTerminalPayload = await exactTerminal.json();
+
+    expect(exactTerminal.status).toBe(200);
+    expect(exactTerminal.headers.get("X-Bookward-Has-More")).toBe("false");
+    expect(exactTerminal.headers.get("X-Bookward-Recommendation-Run")).toBe(
+      "run-terminal-8",
+    );
+    expect(exactTerminalPayload.items).toHaveLength(8);
+    expect(exactTerminalPayload.has_more).toBe(false);
+    expect(exactTerminalPayload.recommendation_run_id).toBe("run-terminal-8");
   });
 });

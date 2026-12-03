@@ -22,6 +22,12 @@ from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
+from .decision_evidence import (
+    DISCOVERY_RUN_STATUSES,
+    is_discovery_exposure_snapshot,
+    is_discovery_run_metadata,
+)
+
 
 DEFAULT_K = 20
 DEFAULT_BOOTSTRAP_ITERATIONS = 1000
@@ -837,54 +843,14 @@ def _read_json_or_sqlite(path: Path) -> dict[str, Any]:
         )}
 
 
-_DISCOVERY_RUN_STATUSES = frozenset({"", "recommended", "all"})
-
-
-def _is_discovery_exposure_snapshot(raw_snapshot: Any) -> bool:
-    if raw_snapshot is None or raw_snapshot == "":
-        return True
-    if isinstance(raw_snapshot, str):
-        try:
-            snapshot = json.loads(raw_snapshot)
-        except (TypeError, ValueError):
-            return True
-    elif isinstance(raw_snapshot, Mapping):
-        snapshot = raw_snapshot
-    else:
-        return True
-    if not isinstance(snapshot, Mapping):
-        return True
-    status = snapshot.get("status")
-    if status is None:
-        return True
-    return isinstance(status, str) and status.strip() in {"", "recommended"}
-
-
 def _is_discovery_run(run: Mapping[str, Any]) -> bool:
     direct_status = run.get("status")
     if direct_status is not None and (
         not isinstance(direct_status, str)
-        or direct_status.strip() not in _DISCOVERY_RUN_STATUSES
+        or direct_status.strip() not in DISCOVERY_RUN_STATUSES
     ):
         return False
-    raw_metadata = run.get("metadata")
-    if raw_metadata is None or raw_metadata == "":
-        return True
-    if isinstance(raw_metadata, str):
-        try:
-            metadata = json.loads(raw_metadata)
-        except (TypeError, ValueError):
-            return False
-    elif isinstance(raw_metadata, Mapping):
-        metadata = raw_metadata
-    else:
-        return False
-    if not isinstance(metadata, Mapping):
-        return False
-    status = metadata.get("status")
-    if status is None:
-        return True
-    return isinstance(status, str) and status.strip() in _DISCOVERY_RUN_STATUSES
+    return is_discovery_run_metadata(run.get("metadata"))
 
 
 def load_rows(source: str | Path | Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -898,7 +864,7 @@ def load_rows(source: str | Path | Mapping[str, Any]) -> list[dict[str, Any]]:
     excluded_exposures = {
         (str(row.get("run_id")), str(row.get("candidate_id")))
         for row in data.get("recommendation_evidence_exposures", [])
-        if not _is_discovery_exposure_snapshot(row.get("candidate_snapshot_json"))
+        if not is_discovery_exposure_snapshot(row.get("candidate_snapshot_json"))
     }
     impressions = data.get("recommendation_impressions", [])
     outcomes_by_impression: dict[Any, list[Mapping[str, Any]]] = defaultdict(list)
@@ -911,7 +877,7 @@ def load_rows(source: str | Path | Mapping[str, Any]) -> list[dict[str, Any]]:
             continue
         if (run_key, str(impression.get("candidate_id"))) in excluded_exposures:
             continue
-        if not _is_discovery_exposure_snapshot(impression.get("candidate_snapshot_json")):
+        if not is_discovery_exposure_snapshot(impression.get("candidate_snapshot_json")):
             continue
         run = runs.get(run_key, {})
         candidates = outcomes_by_impression.get(impression.get("id"), [])

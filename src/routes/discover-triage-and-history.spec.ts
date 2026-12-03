@@ -77,6 +77,13 @@ describe('+page.svelte interactive Discover auto-pagination, telemetry scoping, 
 									action: actionUrl,
 									result,
 									update: async (opts) => {
+										if (typeof window.__setForm === 'function') {
+											window.__setForm(
+												result && (result.type === 'success' || result.type === 'failure')
+													? (result.data ?? null)
+													: null,
+											);
+										}
 										if (opts?.invalidateAll !== false && typeof window.__mockFormUpdate === 'function') {
 											await window.__mockFormUpdate(
 												formElement.getAttribute('action') || '',
@@ -94,7 +101,15 @@ describe('+page.svelte interactive Discover auto-pagination, telemetry scoping, 
 							},
 						};
 					}
-					export async function applyAction() {}
+					export async function applyAction(result) {
+						if (typeof window !== 'undefined' && typeof window.__setForm === 'function') {
+							window.__setForm(
+								result && (result.type === 'success' || result.type === 'failure')
+									? (result.data ?? null)
+									: null,
+							);
+						}
+					}
 					export function deserialize(text) {
 						return JSON.parse(text);
 					}
@@ -106,7 +121,16 @@ describe('+page.svelte interactive Discover auto-pagination, telemetry scoping, 
 					import Page from './+page.svelte';
 
 					let currentInstance: Record<string, unknown> | null = null;
-					let reactiveState = $state<{ data: Record<string, unknown> }>({ data: {} });
+					let reactiveState = $state<{ data: Record<string, unknown>; form: Record<string, unknown> | null }>({
+						data: {},
+						form: null,
+					});
+
+					(window as unknown as Record<string, unknown>).__setForm = (
+						nextForm: Record<string, unknown> | null,
+					) => {
+						reactiveState.form = nextForm;
+					};
 
 					(window as unknown as Record<string, unknown>).__updatePageData = (
 						updater: (prev: Record<string, unknown>) => Record<string, unknown>,
@@ -122,13 +146,16 @@ describe('+page.svelte interactive Discover auto-pagination, telemetry scoping, 
 						}
 						target.innerHTML = '';
 						reactiveState.data = data;
+						reactiveState.form = null;
 						currentInstance = mount(Page, {
 							target,
 							props: {
 								get data() {
 									return reactiveState.data as never;
 								},
-								form: null,
+								get form() {
+									return reactiveState.form as never;
+								},
 							},
 						});
 					};
@@ -687,5 +714,420 @@ describe('+page.svelte interactive Discover auto-pagination, telemetry scoping, 
 				run_id: 'run-disc-99',
 			}),
 		]);
+	});
+
+	it('preserves strict run ownership across filter switches, pagination seeds, Undo, and profile switches', async () => {
+		await browser.loadBundle(bundle);
+		await browser.send('Page.bringToFront');
+
+		const result = await browser.evaluate<{
+			recommendationUrls: string[];
+			visibleEvents: Array<{ candidate_id: number; run_id?: string }>;
+			submittedDecisions: Array<{ action: string; id: string; status?: string; run_id?: string }>;
+			unfilteredRunInputAfterClear: string;
+			bobGenreValueAfterSwitch: string;
+			bobTitlesAfterSwitch: string[];
+			bobPageTwoUrl: string;
+		}>(`
+			(async () => {
+				const recommendationUrls = [];
+				const visibleEvents = [];
+				const submittedDecisions = [];
+
+				const makeBook = (id, title, genres, runId, score = 92) => ({
+					id,
+					recommendation_run_id: runId,
+					title,
+					author: 'Author ' + id,
+					synopsis: 'Detailed synopsis for ' + title,
+					cover_url: '',
+					source_url: 'https://books.example/' + id,
+					source_id: 1,
+					source_name: 'Curated Source',
+					source_enabled: true,
+					quality_status: 'accepted',
+					published_on: '2026-03-01',
+					published_kind: 'published',
+					genres,
+					score,
+					metadata_confidence: 0.94,
+					explanation: ['Strong match'],
+					reason: 'Strong match',
+					status: 'recommended',
+				});
+
+				let nextSeq = 500;
+				window.__mockFormSubmit = async (action, fields) => {
+					submittedDecisions.push({
+						action,
+						id: String(fields.id || ''),
+						status: fields.status ? String(fields.status) : undefined,
+						run_id: fields.run_id ? String(fields.run_id) : '',
+					});
+					const idNum = Number(fields.id);
+					if (action.includes('?/undoDecision')) {
+						return {
+							type: 'success',
+							status: 200,
+							data: {
+								undone: true,
+								delta: { books: [{ id: idNum, status: 'recommended' }] },
+							},
+						};
+					}
+					const nextStatus = String(fields.status || 'saved');
+					const seq = ++nextSeq;
+					return {
+						type: 'success',
+						status: 200,
+						data: {
+							message: nextStatus === 'saved' ? 'Shortlisted.' : 'Passed.',
+							decisionId: seq,
+							action: nextStatus,
+							undo_decisions: [{ id: idNum, decision_id: seq }],
+							undo_label: nextStatus === 'saved' ? 'Shortlist' : 'Pass',
+							delta: { books: [{ id: idNum, status: nextStatus }] },
+						},
+					};
+				};
+				window.__mockFormUpdate = async () => {};
+
+				window.fetch = async (input, init) => {
+					const url = typeof input === 'string' ? input : input.url;
+					if (url.includes('/api/telemetry') && init?.body) {
+						const parsed = JSON.parse(String(init.body));
+						for (const ev of parsed.events || []) {
+							if (ev.event_type === 'visible') {
+								visibleEvents.push({ candidate_id: ev.candidate_id, run_id: ev.run_id });
+							}
+						}
+						return new Response(JSON.stringify({ accepted: parsed.events?.length || 0 }), {
+							status: 202,
+							headers: { 'content-type': 'application/json' },
+						});
+					}
+					if (url.includes('/api/recommendations')) {
+						recommendationUrls.push(url);
+						const reqUrl = new URL(url, 'http://bookward.test');
+						const genre = reqUrl.searchParams.get('genre') || '';
+						const offset = Number(reqUrl.searchParams.get('offset') || '0');
+						await new Promise((r) => setTimeout(r, 25));
+
+						if (genre === 'Fantasy' && offset === 0) {
+							return new Response(
+								JSON.stringify({
+									items: [
+										makeBook(1, 'Shared Fantasy Card', ['Fantasy'], 'run-filter-a1', 95),
+										makeBook(3, 'Deep Fantasy Card', ['Fantasy'], 'run-filter-a1', 89),
+									],
+									has_more: true,
+									recommendation_run_id: 'run-filter-a1',
+								}),
+								{ status: 200, headers: { 'content-type': 'application/json' } },
+							);
+						}
+						if (genre === 'Fantasy' && offset > 0) {
+							return new Response(
+								JSON.stringify({
+									items: [
+										makeBook(4, 'Terminal Fantasy Card', ['Fantasy'], 'run-filter-a2', 84),
+									],
+									has_more: false,
+									recommendation_run_id: 'run-filter-a2',
+								}),
+								{ status: 200, headers: { 'content-type': 'application/json' } },
+							);
+						}
+						if (genre === 'Cyberpunk') {
+							return new Response(
+								JSON.stringify({
+									items: [
+										makeBook(2, 'Cyberpunk Card', ['Cyberpunk'], 'run-filter-b1', 91),
+									],
+									has_more: false,
+									recommendation_run_id: 'run-filter-b1',
+								}),
+								{ status: 200, headers: { 'content-type': 'application/json' } },
+							);
+						}
+						// Bob's unfiltered page 2
+						return new Response(
+							JSON.stringify({
+								items: [
+									makeBook(51, 'Bob Page Two Card', ['Mystery'], 'run-bob-u2', 87),
+								],
+								has_more: false,
+								recommendation_run_id: 'run-bob-u2',
+							}),
+							{ status: 200, headers: { 'content-type': 'application/json' } },
+						);
+					}
+					return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+				};
+
+				const baseProfile = {
+					goodreads_url: '',
+					goodreads_rss_last_sync_at: '',
+					goodreads_rss_last_status: '',
+					goodreads_rss_last_attempt_at: '',
+					goodreads_rss_last_error: '',
+					default_source_enabled: 1,
+					librar_url: '',
+					librar_connected: 0,
+					embedding_backend: 'local',
+					embedding_model: 'hashing-768',
+					embedding_url: '',
+					embedding_api_key_set: false,
+					nyt_api_key_set: false,
+					librarr_url: '',
+					librarr_api_key_set: false,
+					librarr_media_type: 'audiobook',
+					source_sync_interval_hours: 24,
+					api_tokens: [],
+					digest: {
+						enabled: false,
+						channels: [],
+						day: 5,
+						time: '14:00',
+						timezone: 'UTC',
+						minimum_score: 60,
+						maximum_books: 5,
+						only_new: true,
+						app_url: '',
+						discord_webhook_set: false,
+						email_to: '',
+						email_from: '',
+						smtp_host: '',
+						smtp_port: 587,
+						smtp_security: 'starttls',
+						smtp_username_set: false,
+						smtp_password_set: false,
+						last_period: '',
+						last_delivery: null,
+					},
+					associations: {
+						openlibrary_enabled: false,
+						openlibrary_contact: '',
+						librarything_enabled: false,
+						librarything_api_key_set: false,
+						google_books_api_key_set: false,
+					},
+					llm_rerank: {
+						enabled: false,
+						provider: '',
+						api_url: '',
+						api_key_set: false,
+						model: '',
+					},
+				};
+
+				window.history.replaceState({}, '', 'http://bookward.test/');
+				window.__mountPage({
+					user: {
+						id: 'u1',
+						username: 'alice',
+						display_name: 'Alice',
+						role: 'admin',
+						profile_id: 'alice-profile',
+					},
+					activeProfileId: 'alice-profile',
+					engineOnline: true,
+					recommendation_run_id: 'run-ssr-u1',
+					books: [
+						makeBook(1, 'Shared Fantasy Card', ['Fantasy'], 'run-ssr-u1', 95),
+						makeBook(2, 'Cyberpunk Card', ['Cyberpunk'], 'run-ssr-u1', 91),
+					],
+					recommendations_has_more: false,
+					recommendation_genres: ['Cyberpunk', 'Fantasy'],
+					decisions: [],
+					decisions_has_more: false,
+					decision_genres: [],
+					history: [],
+					readCount: 3,
+					backupStatus: {
+						enabled: false,
+						interval_hours: 24,
+						retention_count: 14,
+						last_success_at: null,
+						last_error: null,
+						next_backup_at: null,
+						backups: [],
+					},
+					digestReview: { requested: false, ids: [], books: [] },
+					sources: [],
+					profile: baseProfile,
+				});
+
+				// 1. Initial unfiltered Discover visibility binds to run-ssr-u1.
+				await new Promise((r) => setTimeout(r, 40));
+				document.querySelector('#main-content article')?.scrollIntoView({ block: 'center' });
+				await new Promise((r) => setTimeout(r, 250));
+
+				// 2. Switch to Filter A (Fantasy): fetches with seed_run_id=run-ssr-u1 and binds Shared Fantasy Card (#1) to run-filter-a1.
+				const discoverSelect = document.querySelector('#main-content select');
+				if (!(discoverSelect instanceof HTMLSelectElement)) {
+					throw new Error('Discover genre select not found');
+				}
+				discoverSelect.value = 'Fantasy';
+				discoverSelect.dispatchEvent(new Event('change', { bubbles: true }));
+				await new Promise((r) => setTimeout(r, 320));
+
+				document.querySelector('#main-content article')?.scrollIntoView({ block: 'center' });
+				await new Promise((r) => setTimeout(r, 250));
+
+				// Shortlist Shared Fantasy Card (#1) while in Filter A -> must submit run_id=run-filter-a1 (NOT run-ssr-u1)!
+				const shortlistCardOne = Array.from(
+					document.querySelectorAll('#main-content article'),
+				)
+					.find((art) => (art.textContent || '').includes('Shared Fantasy Card'))
+					?.querySelectorAll('form[action="?/decide"] button[type="submit"]');
+				const shortlistBtn = Array.from(shortlistCardOne || []).find((b) =>
+					(b.textContent || '').includes('Shortlist'),
+				);
+				if (!shortlistBtn) throw new Error('Shortlist button not found on Shared Fantasy Card');
+				shortlistBtn.click();
+				await new Promise((r) => setTimeout(r, 60));
+
+				// Click Undo on toast -> restores #1 in both slices with their respective run IDs!
+				const undoBtn = Array.from(
+					document.querySelectorAll('form[action="?/undoDecision"] button[type="submit"]'),
+				)[0];
+				if (!undoBtn) throw new Error('Undo button not found');
+				undoBtn.click();
+				await new Promise((r) => setTimeout(r, 60));
+
+				// Click Load more in Filter A -> fetches page 2 with seed_run_id=run-filter-a1.
+				const loadMoreBtn = Array.from(document.querySelectorAll('#main-content button')).find(
+					(b) => (b.textContent || '').includes('Load more'),
+				);
+				if (loadMoreBtn) {
+					loadMoreBtn.click();
+					await new Promise((r) => setTimeout(r, 120));
+				}
+
+				// 3. Switch directly from Filter A to Filter B (Cyberpunk) -> must NOT send run-filter-a1/a2 as seed_run_id!
+				discoverSelect.value = 'Cyberpunk';
+				discoverSelect.dispatchEvent(new Event('change', { bubbles: true }));
+				await new Promise((r) => setTimeout(r, 320));
+
+				const passBtn = document.querySelector(
+					'#main-content article button[data-card-action="pass"]',
+				);
+				if (!(passBtn instanceof HTMLButtonElement)) {
+					throw new Error('Pass button not found on Cyberpunk Card');
+				}
+				passBtn.click();
+				await new Promise((r) => setTimeout(r, 60));
+
+				// 4. Clear filter back to unfiltered -> Shared Fantasy Card (#1) still carries its unfiltered run-ssr-u1!
+				discoverSelect.value = '';
+				discoverSelect.dispatchEvent(new Event('change', { bubbles: true }));
+				await new Promise((r) => setTimeout(r, 100));
+
+				const unfilteredCardOneRunInput = Array.from(
+					document.querySelectorAll('#main-content article'),
+				)
+					.find((art) => (art.textContent || '').includes('Shared Fantasy Card'))
+					?.querySelector('input[name="run_id"]');
+				const unfilteredRunInputAfterClear =
+					unfilteredCardOneRunInput instanceof HTMLInputElement
+						? unfilteredCardOneRunInput.value
+						: 'missing';
+
+				// Re-activate a genre filter right before switching profiles to verify profile switch resets everything cleanly.
+				discoverSelect.value = 'Fantasy';
+				discoverSelect.dispatchEvent(new Event('change', { bubbles: true }));
+				await new Promise((r) => setTimeout(r, 80));
+
+				// 5. Switch user.profile_id to Bob -> resets filters, overrides, and continuation seeds to Bob's SSR run!
+				window.__updatePageData((prev) => ({
+					...prev,
+					user: {
+						id: 'u2',
+						username: 'bob',
+						display_name: 'Bob',
+						role: 'user',
+						profile_id: 'bob-profile',
+					},
+					activeProfileId: 'bob-profile',
+					recommendation_run_id: 'run-bob-u1',
+					books: [makeBook(50, 'Bob Unfiltered Card', ['Mystery'], 'run-bob-u1', 93)],
+					recommendations_has_more: true,
+					recommendation_genres: ['Mystery'],
+				}));
+				await new Promise((r) => setTimeout(r, 100));
+
+				const bobSelect = document.querySelector('#main-content select');
+				const bobGenreValueAfterSwitch =
+					bobSelect instanceof HTMLSelectElement ? bobSelect.value : 'missing';
+
+				// DiscoverLoadMoreFooter's IntersectionObserver may have already auto-loaded page 2
+				// because Bob's 1-card page leaves the sentinel visible in the viewport; click if still present.
+				const bobLoadMore = Array.from(document.querySelectorAll('#main-content button')).find(
+					(b) => (b.textContent || '').includes('Load more'),
+				);
+				if (bobLoadMore) {
+					bobLoadMore.click();
+				}
+				await new Promise((r) => setTimeout(r, 150));
+				const bobTitlesAfterSwitch = Array.from(
+					document.querySelectorAll('#main-content article h2'),
+				).map((h) => (h.textContent || '').trim());
+				const bobPageTwoUrl = recommendationUrls[recommendationUrls.length - 1] || '';
+
+				return {
+					recommendationUrls,
+					visibleEvents,
+					submittedDecisions,
+					unfilteredRunInputAfterClear,
+					bobGenreValueAfterSwitch,
+					bobTitlesAfterSwitch,
+					bobPageTwoUrl,
+				};
+			})()
+		`);
+
+		// Initial Filter A fetch uses SSR seed_run_id=run-ssr-u1; Filter A page 2 uses seed_run_id=run-filter-a1.
+		expect(result.recommendationUrls[0]).toContain('genre=Fantasy');
+		expect(result.recommendationUrls[0]).toContain('seed_run_id=run-ssr-u1');
+		expect(result.recommendationUrls[1]).toContain('genre=Fantasy');
+		expect(result.recommendationUrls[1]).toContain('offset=2');
+		expect(result.recommendationUrls[1]).toContain('seed_run_id=run-filter-a1');
+
+		// Switching to Filter B (Cyberpunk) resets filteredDiscoverSeedRunId and uses run-ssr-u1 (never run-filter-a1/a2).
+		const cyberpunkFetch = result.recommendationUrls.find((u) => u.includes('genre=Cyberpunk'));
+		expect(cyberpunkFetch).toBeDefined();
+		expect(cyberpunkFetch).toContain('seed_run_id=run-ssr-u1');
+		expect(cyberpunkFetch).not.toContain('run-filter-a');
+
+		// Visible telemetry records Shared Fantasy Card (#1) once for run-ssr-u1 AND once for run-filter-a1, without duplicating run-ssr-u1 on clear.
+		expect(
+			result.visibleEvents.filter(
+				(e) => e.candidate_id === 1 && e.run_id === 'run-ssr-u1',
+			),
+		).toHaveLength(1);
+		expect(
+			result.visibleEvents.filter(
+				(e) => e.candidate_id === 1 && e.run_id === 'run-filter-a1',
+			),
+		).toHaveLength(1);
+
+		// Shortlisting #1 in Filter A submits run-filter-a1, and Passing #2 in Filter B submits run-filter-b1.
+		const decideSubmissions = result.submittedDecisions.filter((d) =>
+			d.action.includes('?/decide'),
+		);
+		expect(decideSubmissions).toEqual([
+			expect.objectContaining({ id: '1', status: 'saved', run_id: 'run-filter-a1' }),
+			expect.objectContaining({ id: '2', status: 'rejected', run_id: 'run-filter-b1' }),
+		]);
+
+		// After Undo + clearing Filter B back to unfiltered, Card #1 still holds its unfiltered run-ssr-u1!
+		expect(result.unfilteredRunInputAfterClear).toBe('run-ssr-u1');
+
+		// Switching profile to Bob clears active filters and binds Bob's continuation seed to run-bob-u1.
+		expect(result.bobGenreValueAfterSwitch).toBe('');
+		expect(result.bobTitlesAfterSwitch).toEqual(['Bob Unfiltered Card', 'Bob Page Two Card']);
+		expect(result.bobPageTwoUrl).toContain('seed_run_id=run-bob-u1');
+		expect(result.bobPageTwoUrl).not.toContain('run-ssr-u1');
 	});
 });

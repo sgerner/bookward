@@ -1947,6 +1947,16 @@ def test_cached_llm_rerank_applies_before_search_and_genre_filters_with_zero_ext
             return Resp()
 
     monkeypatch.setattr(reranker_module.httpx, "Client", SinglePassLlmClient)
+    real_executor = reranker_module._BACKGROUND_RERANK_EXECUTOR
+    futures = []
+
+    class RecordingExecutor:
+        def submit(self, work):
+            future = real_executor.submit(work)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor())
 
     with TestClient(main_module.app, headers={"x-bookward-session": owner_session}) as client:
         cfg = client.put(
@@ -1961,9 +1971,17 @@ def test_cached_llm_rerank_applies_before_search_and_genre_filters_with_zero_ext
         )
         assert cfg.status_code == 200
 
-        # 1. Unfiltered Discover load populates the profile LLM rerank cache (1 HTTP call).
+        # 1. Cold unfiltered Discover load serves base slate immediately and queues 1 background LLM refresh.
+        cold_initial = client.get("/api/recommendations", params={"status": "recommended", "limit": 8})
+        assert cold_initial.status_code == 200
+        assert len(futures) == 1
+        futures[0].result(timeout=3)
+        assert len(http_calls) == 1
+
+        # Warm unfiltered Discover load applies the cached LLM rerank with 0 extra HTTP calls.
         initial = client.get("/api/recommendations", params={"status": "recommended", "limit": 8})
         assert initial.status_code == 200
+        assert len(futures) == 1
         assert len(http_calls) == 1
         initial_items = initial.json()
         assert initial_items[0]["title"] == "Piranesi"
@@ -2026,3 +2044,664 @@ def test_cached_llm_rerank_applies_before_search_and_genre_filters_with_zero_ext
         assert cold_search.status_code == 200
         assert len(http_calls) == 1
         assert cold_search.json()[0]["score"] == 86.0
+
+
+def test_repeat_and_paginated_pages_served_from_cache_without_extra_llm_calls(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import socket
+    from fastapi.testclient import TestClient
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import initialize, row, rows, transaction
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+    from afterword_engine.tenancy import profile_scope
+
+    reranker_module.clear_llm_rerank_cache()
+    monkeypatch.setattr(settings, "db", str(tmp_path / "repeat-cached-pages.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.setattr(settings, "llm_rerank_enabled", True)
+    monkeypatch.setattr(
+        settings, "llm_rerank_api_url", "https://api.openai.com/v1/chat/completions"
+    )
+    monkeypatch.setattr(settings, "llm_rerank_api_key", "")
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+
+    profiles.initialize_auth()
+    profiles.create_first_admin("owner", "owner-password-with-enough-length")
+    alice = profiles.create_account("alice", "alice-password-with-enough-length")
+    alice_session, _ = profiles.create_session(alice["id"])
+    with profile_scope("legacy"):
+        initialize(seed_demo=False)
+
+    book_ids: dict[str, int] = {}
+    with profile_scope(alice["profile_id"]):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('The Left Hand of Darkness','Ursula K. Le Guin',5.0,'2026-09-10','test')"
+            )
+            source_id = con.execute("SELECT id FROM sources LIMIT 1").fetchone()[0]
+            con.execute("UPDATE sources SET enabled=1 WHERE id=?", (source_id,))
+            seeded = [
+                ("Starfall", "Writer 1", 90.0, ["Space Opera"]),
+                ("Moonglass", "Writer 2", 89.0, ["Fantasy"]),
+                ("Sunforge", "Writer 3", 88.0, ["Fantasy"]),
+                ("Voidwake", "Writer 4", 87.0, ["Space Opera"]),
+                ("Thornspire", "Writer 5", 86.5, ["Fantasy"]),
+                ("Driftlight", "Writer 6", 85.0, ["Space Opera"]),
+            ]
+            for idx, (title, author, score, genres) in enumerate(seeded, start=1):
+                cur = con.execute(
+                    "INSERT INTO candidates(title,author,score,status,source_id,normalized_key,genres,explanation) "
+                    "VALUES(?,?,?,'recommended',?,?,?,?)",
+                    (
+                        title,
+                        author,
+                        score,
+                        source_id,
+                        f"rep-{idx}",
+                        json.dumps(genres),
+                        json.dumps(["Base match"]),
+                    ),
+                )
+                cid = int(cur.lastrowid)
+                book_ids[title] = cid
+                con.execute(
+                    "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score) "
+                    "VALUES(?, 'accepted', 1.0)",
+                    (cid,),
+                )
+
+    http_calls: list[dict] = []
+
+    class CountingLlmClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            assert stream is True
+            http_calls.append(request)
+
+            class Resp:
+                status_code = 200
+                headers = {"content-type": "application/json"}
+
+                def raise_for_status(self) -> None:
+                    return None
+
+                def iter_bytes(self):
+                    yield globals()["json"].dumps(
+                        {
+                            "choices": [
+                                {
+                                    "message": {
+                                        "content": globals()["json"].dumps(
+                                            {
+                                                "adjustments": [
+                                                    {
+                                                        "id": book_ids["Thornspire"],
+                                                        "delta": 1.2,
+                                                        "reason": "Lyrical mythic resonance",
+                                                    },
+                                                    {
+                                                        "id": book_ids["Moonglass"],
+                                                        "delta": -0.8,
+                                                        "reason": "Lighter tone",
+                                                    },
+                                                ]
+                                            }
+                                        )
+                                    }
+                                }
+                            ]
+                        }
+                    ).encode("utf-8")
+
+                def close(self) -> None:
+                    return None
+
+            return Resp()
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", CountingLlmClient)
+    real_executor = reranker_module._BACKGROUND_RERANK_EXECUTOR
+    futures = []
+
+    class RecordingExecutor:
+        def submit(self, work):
+            future = real_executor.submit(work)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor())
+
+    with TestClient(
+        main_module.app, headers={"x-bookward-session": alice_session}
+    ) as client:
+        assert (
+            client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "provider": "openai",
+                    "api_url": "https://api.openai.com/v1/chat/completions",
+                    "model": "gpt-4o-mini",
+                    "api_key": "sk-alice-repeat",
+                },
+            ).status_code
+            == 200
+        )
+
+        # 0. Cold unfiltered request queues 1 background LLM refresh (cached=False, queued=True).
+        u_cold = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 3, "offset": 0},
+        )
+        assert u_cold.status_code == 200
+        run_u_cold = u_cold.headers["x-bookward-recommendation-run"]
+        assert len(futures) == 1
+        futures[0].result(timeout=3)
+        assert len(http_calls) == 1
+
+        # 1. Warm unfiltered page 1 (offset=0, limit=3): served from cache (0 extra LLM calls).
+        u_p1 = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 3, "offset": 0},
+        )
+        assert u_p1.status_code == 200
+        assert len(futures) == 1
+        assert len(http_calls) == 1
+        assert u_p1.headers.get("x-bookward-has-more") == "true"
+        run_u1 = u_p1.headers["x-bookward-recommendation-run"]
+        assert run_u1 != run_u_cold
+
+        # 2. Unfiltered page 2 (offset=3, limit=3): exact-limit terminal page served from cache (0 extra LLM calls).
+        u_p2 = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "limit": 3,
+                "offset": 3,
+                "seed_run_id": run_u1,
+            },
+        )
+        assert u_p2.status_code == 200
+        assert len(http_calls) == 1
+        assert u_p2.headers.get("x-bookward-has-more") == "false"
+        run_u2 = u_p2.headers["x-bookward-recommendation-run"]
+        assert run_u2 != run_u1
+
+        # 3. Repeat unfiltered page 1 (offset=0, limit=3): served from cache with identical order & deltas, new run_id.
+        u_p1_repeat = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 3, "offset": 0},
+        )
+        assert u_p1_repeat.status_code == 200
+        assert len(http_calls) == 1
+        run_u1_repeat = u_p1_repeat.headers["x-bookward-recommendation-run"]
+        assert run_u1_repeat not in {run_u1, run_u2}
+        assert [(b["id"], b["score"]) for b in u_p1_repeat.json()] == [
+            (b["id"], b["score"]) for b in u_p1.json()
+        ]
+
+        # 4. Filtered Fantasy page 1 (offset=0, limit=2): served from cache (Thornspire 87.7, Moonglass 88.2, Sunforge 88.0 -> Moonglass, Sunforge, Thornspire).
+        f_p1 = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "genre": "Fantasy",
+                "limit": 2,
+                "offset": 0,
+                "seed_run_id": run_u1_repeat,
+            },
+        )
+        assert f_p1.status_code == 200
+        assert len(http_calls) == 1
+        assert f_p1.headers.get("x-bookward-has-more") == "true"
+        run_f1 = f_p1.headers["x-bookward-recommendation-run"]
+        assert [b["title"] for b in f_p1.json()] == ["Moonglass", "Sunforge"]
+
+        # 5. Filtered Fantasy page 2 (offset=2, limit=2): terminal page served from cache with LLM delta preserved.
+        f_p2 = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "genre": "Fantasy",
+                "limit": 2,
+                "offset": 2,
+                "seed_run_id": run_f1,
+            },
+        )
+        assert f_p2.status_code == 200
+        assert len(http_calls) == 1
+        assert f_p2.headers.get("x-bookward-has-more") == "false"
+        run_f2 = f_p2.headers["x-bookward-recommendation-run"]
+        assert [b["title"] for b in f_p2.json()] == ["Thornspire"]
+        assert f_p2.json()[0]["score"] == 87.7
+        assert any(
+            "LLM delta (+1.20): Lyrical mythic resonance" in exp
+            for exp in f_p2.json()[0]["explanation"]
+        )
+
+        # 6. Repeat filtered Fantasy page 1: served from cache with 0 extra HTTP calls and distinct run_id.
+        f_p1_repeat = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "genre": "Fantasy",
+                "limit": 2,
+                "offset": 0,
+            },
+        )
+        assert f_p1_repeat.status_code == 200
+        assert len(http_calls) == 1
+        run_f1_repeat = f_p1_repeat.headers["x-bookward-recommendation-run"]
+        assert run_f1_repeat not in {run_f1, run_f2}
+        assert [(b["id"], b["score"]) for b in f_p1_repeat.json()] == [
+            (b["id"], b["score"]) for b in f_p1.json()
+        ]
+
+    with profile_scope(alice["profile_id"]):
+        u_cold_meta = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (run_u_cold,))[
+                "metadata"
+            ]
+        )
+        u1_meta = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (run_u1,))[
+                "metadata"
+            ]
+        )
+        u2_meta = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (run_u2,))[
+                "metadata"
+            ]
+        )
+        u1_rep_meta = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (run_u1_repeat,))[
+                "metadata"
+            ]
+        )
+        f1_meta = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (run_f1,))[
+                "metadata"
+            ]
+        )
+        f2_meta = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (run_f2,))[
+                "metadata"
+            ]
+        )
+        f1_rep_meta = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (run_f1_repeat,))[
+                "metadata"
+            ]
+        )
+        assert u_cold_meta["interaction_learning"]["llm_rerank"]["cached"] is False
+        assert u_cold_meta["interaction_learning"]["llm_rerank"]["queued"] is True
+        assert u1_meta["interaction_learning"]["llm_rerank"]["cached"] is True
+        assert u2_meta["interaction_learning"]["llm_rerank"]["cached"] is True
+        assert u1_rep_meta["interaction_learning"]["llm_rerank"]["cached"] is True
+        assert f1_meta["interaction_learning"]["llm_rerank"]["cached"] is True
+        assert f2_meta["interaction_learning"]["llm_rerank"]["cached"] is True
+        assert f1_rep_meta["interaction_learning"]["llm_rerank"]["cached"] is True
+        assert u2_meta["exploration_seed"] == run_u1
+        assert f1_meta["exploration_seed"] == run_u1_repeat
+        assert f2_meta["exploration_seed"] == run_u1_repeat
+        assert [
+            r["rank"]
+            for r in rows(
+                "SELECT rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
+                (run_u2,),
+            )
+        ] == [4, 5, 6]
+        assert [
+            r["rank"]
+            for r in rows(
+                "SELECT rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
+                (run_f2,),
+            )
+        ] == [3]
+
+
+def test_stored_slate_replay_preserves_profile_and_database_boundaries(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import socket
+    from fastapi.testclient import TestClient
+    from afterword_engine import profiles
+    from afterword_engine.config import settings
+    from afterword_engine.database import (
+        connect,
+        initialize,
+        row,
+        transaction,
+    )
+    import afterword_engine.llm_reranker as reranker_module
+    import afterword_engine.main as main_module
+    from afterword_engine.tenancy import (
+        database_path_override,
+        profile_scope,
+        session_scope,
+    )
+
+    reranker_module.clear_llm_rerank_cache()
+    monkeypatch.setattr(settings, "db", str(tmp_path / "profile-boundary-replay.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.setattr(settings, "llm_rerank_enabled", True)
+    monkeypatch.setattr(
+        settings, "llm_rerank_api_url", "https://api.openai.com/v1/chat/completions"
+    )
+    monkeypatch.setattr(settings, "llm_rerank_api_key", "")
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+
+    profiles.initialize_auth()
+    profiles.create_first_admin("owner", "owner-password-with-enough-length")
+    alice = profiles.create_account("alice", "alice-password-with-enough-length")
+    bob = profiles.create_account("bob", "bob-password-with-enough-length")
+    alice_session, alice_sess = profiles.create_session(alice["id"])
+    alice_sess_id = str(alice_sess["id"])
+    bob_session, _ = profiles.create_session(bob["id"])
+    with profile_scope("legacy"):
+        initialize(seed_demo=False)
+
+    def seed_identical_catalog() -> None:
+        initialize(seed_demo=False)
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Dune','Frank Herbert',5.0,'2026-10-01','test')"
+            )
+            source_id = con.execute("SELECT id FROM sources LIMIT 1").fetchone()[0]
+            con.execute("UPDATE sources SET enabled=1 WHERE id=?", (source_id,))
+            for idx, (title, author, score) in enumerate(
+                [
+                    ("Shared Book Alpha", "Author Alpha", 85.0),
+                    ("Shared Book Beta", "Author Beta", 84.5),
+                ],
+                start=1,
+            ):
+                cur = con.execute(
+                    "INSERT INTO candidates(title,author,score,status,source_id,normalized_key,genres,explanation) "
+                    "VALUES(?,?,?,'recommended',?,?,?,?)",
+                    (
+                        title,
+                        author,
+                        score,
+                        source_id,
+                        f"bnd-{idx}",
+                        json.dumps(["Science Fiction"]),
+                        json.dumps(["Base match"]),
+                    ),
+                )
+                con.execute(
+                    "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score) "
+                    "VALUES(?, 'accepted', 1.0)",
+                    (cur.lastrowid,),
+                )
+
+    with profile_scope(alice["profile_id"]):
+        seed_identical_catalog()
+    with profile_scope(bob["profile_id"]):
+        seed_identical_catalog()
+
+    http_calls: list[str] = []
+
+    class AliceBoostClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def build_request(self, method: str, url: str, **kwargs):
+            return {"method": method, "url": str(url), **kwargs}
+
+        def send(self, request, *, stream: bool = False, **kwargs):
+            assert stream is True
+            auth_header = (request.get("headers") or {}).get("Authorization", "")
+            http_calls.append(auth_header)
+
+            class Resp:
+                status_code = 200
+                headers = {"content-type": "application/json"}
+
+                def raise_for_status(self) -> None:
+                    return None
+
+                def iter_bytes(self):
+                    delta = 1.15 if "sk-alice" in auth_header else -1.15
+                    reason = (
+                        "Alice secret boost"
+                        if "sk-alice" in auth_header
+                        else "Bob distinct penalty"
+                    )
+                    yield globals()["json"].dumps(
+                        {
+                            "choices": [
+                                {
+                                    "message": {
+                                        "content": globals()["json"].dumps(
+                                            {
+                                                "adjustments": [
+                                                    {
+                                                        "id": 2,
+                                                        "delta": delta,
+                                                        "reason": reason,
+                                                    }
+                                                ]
+                                            }
+                                        )
+                                    }
+                                }
+                            ]
+                        }
+                    ).encode("utf-8")
+
+                def close(self) -> None:
+                    return None
+
+            return Resp()
+
+    monkeypatch.setattr(reranker_module.httpx, "Client", AliceBoostClient)
+    real_executor = reranker_module._BACKGROUND_RERANK_EXECUTOR
+    futures = []
+
+    class RecordingExecutor:
+        def submit(self, work):
+            future = real_executor.submit(work)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(reranker_module, "_BACKGROUND_RERANK_EXECUTOR", RecordingExecutor())
+
+    # Warm Alice's cached slate via HTTP.
+    with TestClient(
+        main_module.app, headers={"x-bookward-session": alice_session}
+    ) as alice_client:
+        assert (
+            alice_client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "provider": "openai",
+                    "api_url": "https://api.openai.com/v1/chat/completions",
+                    "model": "gpt-4o-mini",
+                    "api_key": "sk-alice-key",
+                },
+            ).status_code
+            == 200
+        )
+        alice_cold = alice_client.get(
+            "/api/recommendations", params={"status": "recommended"}
+        )
+        assert alice_cold.status_code == 200
+        assert len(futures) == 1
+        futures[0].result(timeout=3)
+        assert len(http_calls) == 1
+
+        alice_initial = alice_client.get(
+            "/api/recommendations", params={"status": "recommended"}
+        )
+        assert alice_initial.status_code == 200
+        assert [b["title"] for b in alice_initial.json()] == [
+            "Shared Book Beta",
+            "Shared Book Alpha",
+        ]
+        assert alice_initial.json()[0]["score"] == 85.65
+        assert len(http_calls) == 1
+
+    # 1. Bob with identical read history + identical candidate IDs/titles NEVER replays Alice's cached slate!
+    with TestClient(
+        main_module.app, headers={"x-bookward-session": bob_session}
+    ) as bob_client:
+        assert (
+            bob_client.put(
+                "/api/settings/llm-rerank",
+                json={
+                    "enabled": True,
+                    "provider": "openai",
+                    "api_url": "https://api.openai.com/v1/chat/completions",
+                    "model": "gpt-4o-mini",
+                    "api_key": "sk-bob-key",
+                },
+            ).status_code
+            == 200
+        )
+        # Cold filtered search for Bob must NOT replay Alice's cached slate or issue a live HTTP call.
+        bob_filtered = bob_client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "search": "Beta"},
+        )
+        assert bob_filtered.status_code == 200
+        assert bob_filtered.json()[0]["score"] == 84.5
+        assert all(
+            "Alice secret boost" not in exp
+            for exp in bob_filtered.json()[0]["explanation"]
+        )
+        assert len(http_calls) == 1
+
+    # 2. Direct cross-profile calls under Bob's profile_scope passing profile_id=alice["profile_id"] are rejected!
+    shared_reads = [
+        {"title": "Dune", "author": "Frank Herbert", "rating": 5.0, "read_at": "2026-10-01"}
+    ]
+    shared_cands = [
+        {"id": 1, "title": "Shared Book Alpha", "author": "Author Alpha", "score": 85.0},
+        {"id": 2, "title": "Shared Book Beta", "author": "Author Beta", "score": 84.5},
+    ]
+    with profile_scope(bob["profile_id"]):
+        assert (
+            reranker_module.has_cached_llm_rerank(
+                profile_id=alice["profile_id"],
+            )
+            is False
+        )
+        replayed_cross, cross_diag = reranker_module.apply_cached_llm_rerank(
+            shared_reads,
+            shared_cands,
+            profile_id=alice["profile_id"],
+            api_url="https://api.openai.com/v1/chat/completions",
+            api_key="sk-alice-key",
+            model="gpt-4o-mini",
+        )
+        assert cross_diag == {"applied": False, "reason": "profile_mismatch"}
+        assert [c["score"] for c in replayed_cross] == [85.0, 84.5]
+
+        synced_cross, sync_cross_diag = reranker_module.rerank_with_llm_sync(
+            shared_reads,
+            shared_cands,
+            profile_id=alice["profile_id"],
+            api_url="https://api.openai.com/v1/chat/completions",
+            api_key="sk-alice-key",
+            model="gpt-4o-mini",
+        )
+        assert sync_cross_diag == {"applied": False, "reason": "profile_mismatch"}
+        assert [c["score"] for c in synced_cross] == [85.0, 84.5]
+        assert len(http_calls) == 1
+
+    # 3. Passing alice_con under profile_scope(bob) refuses cached LLM replay and refuses cross-profile run persistence!
+    with profile_scope(alice["profile_id"]), connect() as alice_con:
+        with profile_scope(bob["profile_id"]), session_scope(alice_sess_id):
+            cross_recs, cross_run_id = main_module.tracked_recommendations(
+                connection=alice_con,
+                status="recommended",
+                search="Beta",
+            )
+            assert cross_run_id == ""
+            assert cross_recs[0].get("recommendation_run_id", "") == ""
+            assert cross_recs[0]["score"] == 84.5
+            assert all("Alice secret boost" not in exp for exp in cross_recs[0]["explanation"])
+
+    # 4. Candidate (id, title, author) identity guard: mutating candidate id=2 in Alice's scope prevents stale adjustment replay!
+    with profile_scope(alice["profile_id"]):
+        reassigned_cands = [
+            {"id": 1, "title": "Shared Book Alpha", "author": "Author Alpha", "score": 85.0},
+            {"id": 2, "title": "Unrelated Replacement", "author": "Different Writer", "score": 84.5},
+        ]
+        reassigned_out, reassigned_diag = reranker_module.apply_cached_llm_rerank(
+            shared_reads,
+            reassigned_cands,
+            profile_id=alice["profile_id"],
+            api_url="https://api.openai.com/v1/chat/completions",
+            api_key="sk-alice-key",
+            model="gpt-4o-mini",
+        )
+        assert reassigned_diag["applied"] is False
+        assert [c["score"] for c in reassigned_out] == [85.0, 84.5]
+
+    # 5. Isolated database_path_override SQLite files outside named profile_scope never share cached slates.
+    db_one = tmp_path / "override-one.db"
+    db_two = tmp_path / "override-two.db"
+    with database_path_override(db_one):
+        seed_identical_catalog()
+        r_db1, d_db1 = reranker_module.rerank_with_llm_sync(
+            shared_reads,
+            shared_cands,
+            api_url="https://api.openai.com/v1/chat/completions",
+            api_key="sk-alice-key",
+            model="gpt-4o-mini",
+        )
+        assert d_db1["applied"] is True
+        assert d_db1["cached"] is False
+        assert r_db1[0]["score"] == 85.65
+
+    with database_path_override(db_two):
+        seed_identical_catalog()
+        assert reranker_module.has_cached_llm_rerank() is False
+        r_db2, d_db2 = reranker_module.apply_cached_llm_rerank(
+            shared_reads,
+            shared_cands,
+            api_url="https://api.openai.com/v1/chat/completions",
+            api_key="sk-alice-key",
+            model="gpt-4o-mini",
+        )
+        assert d_db2 == {"applied": False, "reason": "cache_miss"}
+        assert [c["score"] for c in r_db2] == [85.0, 84.5]

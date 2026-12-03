@@ -920,13 +920,19 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
   it("forwards profileHeaders and AbortSignal, normalizes has_more, and retains recommendation_run_id", async () => {
     const controller = new AbortController();
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
-      Response.json({
-        items: [
-          trackedBook(11, "recommended", "run-discover-001"),
-          trackedBook(12, "recommended", ""),
-        ],
-        has_more: true,
-      }),
+      Response.json(
+        {
+          items: [
+            trackedBook(11, "recommended", "run-discover-001"),
+            trackedBook(12, "recommended", ""),
+          ],
+          has_more: true,
+          recommendation_run_id: "run-discover-001",
+        },
+        {
+          headers: { "x-bookward-recommendation-run": "run-discover-001" },
+        },
+      ),
     );
 
     const firstPage = await fetchRecommendationsPage<TrackedTestBook>({
@@ -965,12 +971,14 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
         },
       ],
       hasMore: true,
+      recommendationRunId: "run-discover-001",
     });
 
     fetchMock.mockResolvedValueOnce(
       Response.json({
         items: [trackedBook(13, "rejected", "")],
         has_more: "yes",
+        recommendation_run_id: "",
       }),
     );
     const nonBooleanHasMore = await fetchRecommendationsPage<TrackedTestBook>({
@@ -978,6 +986,7 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
       fetchFn: fetchMock,
     });
     expect(nonBooleanHasMore.hasMore).toBe(false);
+    expect(nonBooleanHasMore.recommendationRunId).toBe("");
   });
 
   it("parses message, detail, malformed items, and non-JSON error fallbacks via payloadErrorMessage", async () => {
@@ -1157,6 +1166,7 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
       Response.json({
         items: [trackedBook(2, "recommended", "run-fresh")],
         has_more: true,
+        recommendation_run_id: "run-fresh",
       }),
     );
     const secondOutcome = await secondTask;
@@ -1164,6 +1174,7 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
       status: "ready",
       items: [trackedBook(2, "recommended", "run-fresh")],
       hasMore: true,
+      recommendationRunId: "run-fresh",
     });
     expect(committedKeys).toEqual(["dune"]);
     expect(errorCallbacks).toEqual([]);
@@ -1846,5 +1857,120 @@ describe("applyBookStatusDeltas recommendation_run_id scoping", () => {
       status: "recommended",
       recommendation_run_id: "",
     });
+  });
+
+  it("serializes valid seed_run_id, scopes recommendationRunId to discovery exposures, and restores per-slice run_ids on Undo", async () => {
+    expect(
+      buildRecommendationsSearchParams({
+        status: "recommended",
+        limit: 8,
+        offset: 8,
+        seedRunId: "run-seed-1234",
+      }).toString(),
+    ).toBe("status=recommended&limit=8&offset=8&seed_run_id=run-seed-1234");
+
+    expect(
+      buildRecommendationsSearchParams({
+        status: "recommended",
+        limit: 8,
+        offset: 8,
+        seedRunId: "bad",
+      }).toString(),
+    ).toBe("status=recommended&limit=8&offset=8");
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            items: [{ id: 1, title: "Saved Only", status: "saved", recommendation_run_id: "" }],
+            has_more: false,
+            recommendation_run_id: "run-should-clear",
+          },
+          { headers: { "x-bookward-recommendation-run": "run-should-clear" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            items: [{ id: 2, title: "Rec Card", status: "recommended", recommendation_run_id: "run-header-only" }],
+            has_more: false,
+          },
+          { headers: { "x-bookward-recommendation-run": "run-header-only" } },
+        ),
+      );
+
+    const zeroExposure = await fetchRecommendationsPage({
+      query: { status: "all", limit: 8, offset: 8, seedRunId: "run-seed-1234" },
+      fetchFn: fetchMock,
+    });
+    expect(zeroExposure.recommendationRunId).toBe("");
+
+    const headerFallback = await fetchRecommendationsPage({
+      query: { status: "recommended", limit: 8, offset: 0 },
+      fetchFn: fetchMock,
+    });
+    expect(headerFallback.recommendationRunId).toBe("run-header-only");
+
+    // Verify per-slice run_id preservation across Undo when a card belongs to both serverBooks and filteredDiscoverBooks.
+    const unfilteredCard = {
+      id: 15,
+      title: "Shared Book 15",
+      status: "recommended",
+      score: 93,
+      recommendation_run_id: "run-unfiltered-ssr",
+    };
+    const filteredCard = {
+      ...unfilteredCard,
+      recommendation_run_id: "run-filtered-a1",
+    };
+
+    const afterSave = applyBookStatusDeltas(
+      {
+        serverBooks: [unfilteredCard],
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [filteredCard],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [{ id: 15, status: "saved" }],
+    );
+    expect(afterSave.serverBooks[0].recommendation_run_id).toBe("");
+    expect(afterSave.filteredDiscoverBooks[0].recommendation_run_id).toBe("");
+
+    const afterPerSliceUndo = applyBookStatusDeltas(
+      {
+        serverBooks: afterSave.serverBooks,
+        serverDecisions: afterSave.serverDecisions,
+        digestReviewBooks: afterSave.digestReviewBooks,
+        additionalDiscoverBooks: afterSave.additionalDiscoverBooks,
+        additionalDecisionBooks: afterSave.additionalDecisionBooks,
+        filteredDiscoverBooks: afterSave.filteredDiscoverBooks,
+        queriedDecisionBooks: afterSave.queriedDecisionBooks,
+        detachedBooks: afterSave.detachedBooks,
+      },
+      [{ id: 15, status: "recommended" }],
+      {
+        fallbackSnapshots: new Map([[15, filteredCard]]),
+        sliceRunIds: new Map([
+          [
+            15,
+            {
+              unfilteredRunId: "run-unfiltered-ssr",
+              filteredRunId: "run-filtered-a1",
+            },
+          ],
+        ]),
+      },
+    );
+    expect(afterPerSliceUndo.serverBooks[0].recommendation_run_id).toBe(
+      "run-unfiltered-ssr",
+    );
+    expect(
+      afterPerSliceUndo.filteredDiscoverBooks[0].recommendation_run_id,
+    ).toBe("run-filtered-a1");
   });
 });

@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import re
+from pathlib import Path
 import threading
 import time
 from typing import Any
@@ -40,6 +41,7 @@ MAX_DISLIKED_READS = 8
 _DECISION_EVENT_TYPES = frozenset(
     {"save", "reject", "librarr_import", "maybe_later", "restore", "undo", "read"}
 )
+_PROFILE_SCOPE_ID_RE = re.compile(r"^(?:legacy|[0-9a-f]{32})$")
 
 _RERANK_CACHE_LOCK = threading.Lock()
 _RERANK_CACHE_BY_PROFILE: OrderedDict[
@@ -678,14 +680,66 @@ def _bounded_timeout(timeout_seconds: float | None) -> float:
     return max(MIN_LLM_TIMEOUT_SECONDS, min(MAX_LLM_TIMEOUT_SECONDS, parsed))
 
 
-def _profile_cache_scope(profile_id: str | None = None) -> str:
+def _resolve_cache_scope(
+    profile_id: str | None = None,
+    *,
+    db_path: str | Path | None = None,
+) -> str | None:
+    """Resolve the strictly bounded profile/database cache scope, or ``None`` on a boundary mismatch."""
     explicit = (profile_id or "").strip()
-    if explicit:
-        return f"profile:{explicit}"
-    active = current_profile_id()
-    if active:
-        return f"profile:{active}"
-    return f"db:{profile_database_path()}"
+    active = (current_profile_id() or "").strip()
+    if explicit and active and explicit != active:
+        return None
+    resolved_db: str | None = None
+    if db_path is not None and str(db_path).strip():
+        raw_db = str(db_path).strip()
+        if raw_db.startswith(":memory:"):
+            resolved_db = raw_db
+        else:
+            try:
+                resolved_db = str(Path(raw_db).resolve())
+            except OSError:
+                return None
+    target_profile = explicit or active
+    if target_profile:
+        if _PROFILE_SCOPE_ID_RE.fullmatch(target_profile):
+            try:
+                expected_db = str(profile_database_path(target_profile).resolve())
+            except (OSError, ValueError):
+                return None
+            if resolved_db is not None and resolved_db != expected_db:
+                return None
+            if target_profile == "legacy":
+                return f"profile:legacy:{expected_db}"
+            return f"profile:{target_profile}"
+        if resolved_db is not None:
+            return f"profile:{target_profile}:{resolved_db}"
+        return f"profile:{target_profile}"
+    fallback_db = resolved_db or str(profile_database_path().resolve())
+    return f"db:{fallback_db}"
+
+
+def _scope_db_fingerprint(profile_scope: str) -> str:
+    if profile_scope.startswith("profile:"):
+        tail = profile_scope[len("profile:") :]
+        if re.fullmatch(r"[0-9a-f]{32}", tail):
+            try:
+                return f"{profile_scope}:{profile_database_path(tail).resolve()}"
+            except (OSError, ValueError):
+                return profile_scope
+    return profile_scope
+
+
+def _profile_cache_scope(
+    profile_id: str | None = None,
+    *,
+    db_path: str | Path | None = None,
+) -> str:
+    resolved = _resolve_cache_scope(profile_id, db_path=db_path)
+    if resolved is not None:
+        return resolved
+    explicit = (profile_id or "").strip()
+    return f"profile:{explicit}" if explicit else f"db:{profile_database_path().resolve()}"
 
 
 def _build_cache_key(
@@ -731,7 +785,7 @@ def _build_cache_key(
         for d in _resolve_active_discovery_decisions(interaction_events)
     ]
     material = {
-        "profile_scope": profile_scope,
+        "profile_scope": _scope_db_fingerprint(profile_scope),
         "url": url,
         "model": model,
         "top_k": int(top_k),
@@ -776,7 +830,7 @@ def _build_context_key(
         for d in _resolve_active_discovery_decisions(interaction_events)
     ]
     material = {
-        "profile_scope": profile_scope,
+        "profile_scope": _scope_db_fingerprint(profile_scope),
         "url": url,
         "model": model,
         "top_k": int(top_k),
@@ -891,9 +945,15 @@ def _cache_put(
             _RERANK_CACHE_CONTEXT.pop((profile_scope, evicted_key), None)
 
 
-def has_cached_llm_rerank(profile_id: str | None = None) -> bool:
-    """Return True if the profile currently has at least one live cached LLM adjustment entry."""
-    scope = _profile_cache_scope(profile_id)
+def has_cached_llm_rerank(
+    profile_id: str | None = None,
+    *,
+    db_path: str | Path | None = None,
+) -> bool:
+    """Return True if the caller-owned profile/database scope has at least one live cached LLM entry."""
+    scope = _resolve_cache_scope(profile_id, db_path=db_path)
+    if scope is None:
+        return False
     now = time.monotonic()
     with _RERANK_CACHE_LOCK:
         bucket = _RERANK_CACHE_BY_PROFILE.get(scope)
@@ -908,16 +968,22 @@ def has_cached_llm_rerank(profile_id: str | None = None) -> bool:
         return True
 
 
-def clear_llm_rerank_cache(profile_id: str | None = None) -> None:
-    """Clear cached LLM rerank entries globally or for a single profile."""
+def clear_llm_rerank_cache(
+    profile_id: str | None = None,
+    *,
+    db_path: str | Path | None = None,
+) -> None:
+    """Clear cached LLM rerank entries globally or for a single profile/database scope."""
     with _RERANK_CACHE_LOCK:
-        if profile_id is None:
+        if profile_id is None and db_path is None:
             _RERANK_CACHE_BY_PROFILE.clear()
             _RERANK_CACHE_CONTEXT.clear()
             for cancelled in _PENDING_RERANKS.values():
                 cancelled.set()
         else:
-            scope = _profile_cache_scope(profile_id)
+            scope = _resolve_cache_scope(profile_id, db_path=db_path)
+            if scope is None:
+                return
             evicted = _RERANK_CACHE_BY_PROFILE.pop(scope, None)
             if evicted is not None:
                 for key in evicted:
@@ -986,6 +1052,77 @@ def _validate_redirect_target(origin_url: str, status_code: int, location: str) 
     return target
 
 
+def _candidate_identity_pair(candidate: Mapping[str, Any]) -> tuple[str, str]:
+    return (
+        str(candidate.get("title") or "").strip(),
+        str(candidate.get("author") or "").strip(),
+    )
+
+
+def _tag_cached_payload_items(
+    items: Sequence[Mapping[str, Any]],
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    top_k: int,
+) -> list[dict[str, Any]]:
+    by_id = {
+        int(cand["id"]): _candidate_identity_pair(cand)
+        for cand in list(candidates)[: max(0, int(top_k))]
+        if isinstance(cand, Mapping) and cand.get("id") is not None
+    }
+    tagged: list[dict[str, Any]] = []
+    for raw in items:
+        if not isinstance(raw, Mapping):
+            continue
+        cid = _safe_int(raw.get("id"), -1)
+        if cid not in by_id:
+            continue
+        title, author = by_id[cid]
+        entry = {k: v for k, v in raw.items() if not str(k).startswith("_")}
+        entry["_title"] = title
+        entry["_author"] = author
+        tagged.append(entry)
+    return tagged
+
+
+def _filter_replayed_payload_items(
+    kind: str,
+    items: Sequence[Mapping[str, Any]],
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    top_k: int,
+) -> list[dict[str, Any]] | None:
+    by_id = {
+        int(cand["id"]): _candidate_identity_pair(cand)
+        for cand in list(candidates)[: max(0, int(top_k))]
+        if isinstance(cand, Mapping) and cand.get("id") is not None
+    }
+    filtered: list[dict[str, Any]] = []
+    had_identity_conflict = False
+    for raw in items:
+        if not isinstance(raw, Mapping):
+            continue
+        cid = _safe_int(raw.get("id"), -1)
+        if cid not in by_id:
+            continue
+        if "_title" in raw or "_author" in raw:
+            expected = (
+                str(raw.get("_title") or "").strip(),
+                str(raw.get("_author") or "").strip(),
+            )
+            if by_id[cid] != expected:
+                had_identity_conflict = True
+                if kind != "adjustments":
+                    return None
+                continue
+        filtered.append({k: v for k, v in raw.items() if not str(k).startswith("_")})
+    if items and not filtered:
+        return None
+    if had_identity_conflict and not filtered:
+        return None
+    return filtered
+
+
 def _apply_parsed_payload(
     candidates: Sequence[dict[str, Any]],
     kind: str,
@@ -995,13 +1132,24 @@ def _apply_parsed_payload(
     max_delta: float,
     cached: bool,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    payload_items: Sequence[dict[str, Any]] = items
+    if cached:
+        verified_items = _filter_replayed_payload_items(
+            kind, items, candidates, top_k=top_k
+        )
+        if verified_items is None:
+            return [dict(c) for c in candidates], {
+                "applied": False,
+                "reason": "cache_miss",
+            }
+        payload_items = verified_items
     if kind == "adjustments":
         reranked, diag = apply_llm_rerank_adjustments(
-            candidates, items, top_k=top_k, max_delta=max_delta
+            candidates, payload_items, top_k=top_k, max_delta=max_delta
         )
     else:
         reranked, diag = apply_llm_rerank_order(
-            candidates, items, top_k=top_k, max_nudge=max_delta
+            candidates, payload_items, top_k=top_k, max_nudge=max_delta
         )
     return reranked, {**diag, "cached": cached}
 
@@ -1082,6 +1230,7 @@ def rerank_with_llm_sync(
     *,
     interaction_events: Sequence[dict[str, Any]] | None = None,
     profile_id: str | None = None,
+    db_path: str | Path | None = None,
     api_url: str | None = None,
     api_key: str | None = None,
     model: str | None = None,
@@ -1125,7 +1274,18 @@ def rerank_with_llm_sync(
                 "reason": "insufficient_evidence",
             }
 
-        scope = _profile_cache_scope(profile_id)
+        scope = _resolve_cache_scope(profile_id, db_path=db_path)
+        if scope is None:
+            return safe_candidates, (
+                {
+                    "applied": False,
+                    "reason": "profile_mismatch",
+                    "cached": False,
+                    "queued": False,
+                }
+                if background_on_miss
+                else {"applied": False, "reason": "profile_mismatch"}
+            )
         context_key = _build_context_key(
             profile_scope=scope,
             url=url,
@@ -1149,7 +1309,7 @@ def rerank_with_llm_sync(
         cached_hit = _cache_get(scope, cache_key)
         if cached_hit is not None:
             kind, payload_items = cached_hit
-            return _apply_parsed_payload(
+            replayed, replayed_diag = _apply_parsed_payload(
                 safe_candidates,
                 kind,
                 payload_items,
@@ -1157,12 +1317,24 @@ def rerank_with_llm_sync(
                 max_delta=delta,
                 cached=True,
             )
+            if replayed_diag.get("applied"):
+                return replayed, replayed_diag
+            with _RERANK_CACHE_LOCK:
+                bucket = _RERANK_CACHE_BY_PROFILE.get(scope)
+                if bucket is not None:
+                    bucket.pop(cache_key, None)
+                _RERANK_CACHE_CONTEXT.pop((scope, cache_key), None)
 
         if background_on_miss:
-            # Keep only the prepared prompt and slate fields needed to validate the result.
+            # Keep only the prepared prompt and slate fields needed to validate and tag the result.
             head = [
-                {"id": item.get("id"), "score": item.get("score")}
-                for item in safe_candidates[:max(0, int(k))]
+                {
+                    "id": item.get("id"),
+                    "score": item.get("score"),
+                    "title": item.get("title"),
+                    "author": item.get("author"),
+                }
+                for item in safe_candidates[: max(0, int(k))]
             ]
 
             def refresh(cancelled: threading.Event) -> None:
@@ -1175,7 +1347,11 @@ def rerank_with_llm_sync(
                         scope,
                         cache_key,
                         kind,
-                        payload_items,
+                        _tag_cached_payload_items(
+                            payload_items,
+                            head,
+                            top_k=k,
+                        ),
                         context_key=context_key,
                         cancelled=cancelled,
                     )
@@ -1189,12 +1365,16 @@ def rerank_with_llm_sync(
         reranked, diag = _apply_parsed_payload(
             safe_candidates, kind, payload_items, top_k=k, max_delta=delta, cached=False,
         )
-        if diag.get("applied"):
+        if diag.get("applied") and scope is not None:
             _cache_put(
                 scope,
                 cache_key,
                 kind,
-                payload_items,
+                _tag_cached_payload_items(
+                    payload_items,
+                    safe_candidates,
+                    top_k=k,
+                ),
                 context_key=context_key,
             )
         return reranked, diag
@@ -1212,6 +1392,7 @@ def apply_cached_llm_rerank(
     *,
     interaction_events: Sequence[dict[str, Any]] | None = None,
     profile_id: str | None = None,
+    db_path: str | Path | None = None,
     api_url: str | None = None,
     api_key: str | None = None,
     model: str | None = None,
@@ -1238,8 +1419,10 @@ def apply_cached_llm_rerank(
         if not key or not url or not chosen_model or len(safe_candidates) < 2:
             return safe_candidates, {"applied": False, "reason": "not_configured"}
 
-        scope = _profile_cache_scope(profile_id)
-        if not has_cached_llm_rerank(profile_id):
+        scope = _resolve_cache_scope(profile_id, db_path=db_path)
+        if scope is None:
+            return safe_candidates, {"applied": False, "reason": "profile_mismatch"}
+        if not has_cached_llm_rerank(profile_id, db_path=db_path):
             return safe_candidates, {"applied": False, "reason": "cache_miss"}
 
         messages, _payload, evidence_count = _build_rerank_prompt_data(

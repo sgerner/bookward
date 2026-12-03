@@ -1,4 +1,5 @@
 import hashlib
+import inspect
 import ipaddress
 import json
 import asyncio
@@ -2962,34 +2963,103 @@ def _slice_discovery_pool(
     discovery_slice = [
         item for item in recommendations if item.get("status") == "recommended"
     ]
-    exposure_offset = sum(
-        1 for item in ranked[:start] if item.get("status") == "recommended"
-    )
     has_more = bool(end is not None and len(ranked) > end)
-    return recommendations, discovery_slice, has_more, exposure_offset, limit
+    return recommendations, discovery_slice, has_more, start, limit
+
+
+def _paginate_discovery_pool(
+    *,
+    recommended: list[dict[str, Any]],
+    non_recommended: list[dict[str, Any]],
+    status: str | None,
+    limit: int | None,
+    offset: int,
+    recommended_limit: int | None,
+    page_summary: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, int, int | None]:
+    (
+        recommendations,
+        discovery_slice,
+        has_more,
+        exposure_offset,
+        run_limit,
+    ) = _slice_discovery_pool(
+        recommended=recommended,
+        non_recommended=non_recommended,
+        status=status,
+        limit=limit,
+        offset=offset,
+        recommended_limit=recommended_limit,
+    )
+    _format_recommendation_urls(recommendations)
+    if page_summary is not None:
+        page_summary["has_more"] = bool(has_more)
+    return recommendations, discovery_slice, has_more, exposure_offset, run_limit
+
+
+def _attach_recommendations_transport(
+    response: Response,
+    items: Sequence[Mapping[str, Any]],
+    *,
+    run_id: str,
+    has_more: bool,
+) -> list[dict[str, Any]]:
+    has_discovery_exposure = any(
+        item.get("status") == "recommended" for item in items
+    )
+    effective_run_id = str(run_id or "").strip() if has_discovery_exposure else ""
+    payload = [
+        {
+            **item,
+            "recommendation_run_id": (
+                effective_run_id
+                if effective_run_id and item.get("status") == "recommended"
+                else ""
+            ),
+        }
+        for item in items
+    ]
+    response.headers["X-Bookward-Has-More"] = "true" if has_more else "false"
+    if effective_run_id:
+        response.headers["X-Bookward-Recommendation-Run"] = effective_run_id
+    return payload
 
 
 EXPLORATION_SEED_WINDOW_SECONDS = 1800
 _EXPLORATION_PROFILE_ID_RE = re.compile(r"^(?:legacy|[0-9a-f]{32})$")
 
 
-def _connection_matches_profile(connection, profile_id: str) -> bool:
-    if not _EXPLORATION_PROFILE_ID_RE.fullmatch(profile_id):
-        return False
+def _resolve_connection_db_path(connection) -> str | None:
     if connection is None:
-        return True
+        try:
+            return str(profile_database_path().resolve())
+        except (OSError, ValueError):
+            return None
     try:
-        expected = str(profile_database_path(profile_id).resolve())
         for _seq, name, filename in connection.execute(
             "PRAGMA database_list"
         ).fetchall():
             if name == "main":
                 if not filename:
-                    return False
-                return str(Path(filename).resolve()) == expected
+                    return f":memory:{id(connection)}"
+                return str(Path(filename).resolve())
     except (OSError, sqlite3.Error, ValueError):
+        return None
+    return None
+
+
+def _connection_matches_profile(connection, profile_id: str) -> bool:
+    if not _EXPLORATION_PROFILE_ID_RE.fullmatch(profile_id):
         return False
-    return False
+    active_profile = (current_profile_id() or "").strip()
+    if active_profile and active_profile != profile_id:
+        return False
+    try:
+        expected = str(profile_database_path(profile_id).resolve())
+    except (OSError, ValueError):
+        return False
+    actual = _resolve_connection_db_path(connection)
+    return bool(actual and actual == expected)
 
 
 def _extract_owned_discovery_seed(
@@ -3019,8 +3089,8 @@ def _extract_owned_discovery_seed(
         return None
     if not isinstance(parsed, dict):
         return None
-    if "profile_id" in parsed:
-        stored_profile = parsed.get("profile_id")
+    stored_profile = parsed.get("profile_id")
+    if caller_profile_id != "legacy" or "profile_id" in parsed:
         if (
             not isinstance(stored_profile, str)
             or not stored_profile.strip()
@@ -3198,6 +3268,15 @@ def _prepare_tracked_recommendations(
     if effective_session_id:
         _validate_identifier(effective_session_id, "session identifier")
     authenticated_profile_id = (current_profile_id() or "").strip()
+    connection_db_path = _resolve_connection_db_path(connection)
+    profile_boundary_valid = (
+        _connection_matches_profile(connection, authenticated_profile_id)
+        if authenticated_profile_id
+        else connection_db_path is not None
+    )
+    verified_profile_id = (
+        authenticated_profile_id if profile_boundary_valid else ""
+    )
     profile_id = authenticated_profile_id or "legacy"
     ranking_at = datetime.now(UTC)
     is_filtered = bool((search and search.strip()) or (genre and genre.strip()))
@@ -3319,7 +3398,7 @@ def _prepare_tracked_recommendations(
                 personalized_pool = _project_stage_pool(ranked)
             learning_metadata.update(diagnostics)
             has_recommended = any(item.get("status") == "recommended" for item in ranked)
-            if has_recommended:
+            if has_recommended and profile_boundary_valid:
                 try:
                     llm_cfg = {
                         **effective_llm_rerank_settings(connection, private),
@@ -3340,7 +3419,10 @@ def _prepare_tracked_recommendations(
                     else:
                         llm_cached_active = (
                             llm_configured
-                            and llm_reranker.has_cached_llm_rerank(profile_id)
+                            and llm_reranker.has_cached_llm_rerank(
+                                verified_profile_id or None,
+                                db_path=connection_db_path,
+                            )
                         )
                         if llm_cached_active:
                             read_rows, llm_events = _load_llm_rerank_inputs(
@@ -3442,7 +3524,346 @@ def _prepare_tracked_recommendations(
         "llm_events": llm_events,
         "profile_id": profile_id,
         "authenticated_profile_id": authenticated_profile_id,
+        "verified_profile_id": verified_profile_id,
+        "connection_db_path": connection_db_path,
+        "profile_boundary_valid": profile_boundary_valid,
     }
+
+
+def _reranker_accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+    if fn is _default_rerank_with_llm_sync:
+        return True
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg_name in parameters or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in parameters.values()
+    )
+
+
+def _rank_and_filter_discovery_pool(
+    ranked: Sequence[Mapping[str, Any]],
+    *,
+    status: str | None,
+    is_filtered: bool,
+    search: str | None,
+    genre: str | None,
+    cached_vectors: Mapping[int, Any],
+    learning_metadata: Mapping[str, Any],
+    exploration_scope: str,
+    exploration_seed: str,
+    pool_summary: dict[str, Any] | None = None,
+    llm_active: bool = False,
+    llm_cached_active: bool = False,
+    llm_cfg: Mapping[str, Any] | None = None,
+    read_rows: Sequence[dict[str, Any]] = (),
+    llm_events: Sequence[dict[str, Any]] = (),
+    cache_profile_id: str | None = None,
+    cache_db_path: str | None = None,
+    allow_llm_replay: bool = True,
+) -> dict[str, Any]:
+    performance_logger = logging.getLogger("uvicorn.error.bookward.performance")
+    next_learning_metadata = dict(learning_metadata)
+    llm_rerank_output: dict[str, Any] | None = None
+    final_pool: list[dict[str, Any]] | None = None
+    recommended = [
+        dict(item) for item in ranked if item.get("status") == "recommended"
+    ]
+    non_recommended = [
+        dict(item) for item in ranked if item.get("status") != "recommended"
+    ]
+    if recommended and allow_llm_replay and llm_cfg:
+        if not is_filtered and llm_active:
+            unreranked_recommended = [dict(item) for item in recommended]
+            rerank_fn = (
+                rerank_with_llm_sync
+                if rerank_with_llm_sync is not _default_rerank_with_llm_sync
+                else llm_reranker.rerank_with_llm_sync
+            )
+            rerank_kwargs: dict[str, Any] = {
+                "interaction_events": llm_events,
+                "profile_id": cache_profile_id,
+                "api_url": llm_cfg["api_url"],
+                "api_key": llm_cfg["api_key"],
+                "model": llm_cfg["model"],
+            }
+            if _reranker_accepts_kwarg(rerank_fn, "db_path"):
+                rerank_kwargs["db_path"] = cache_db_path
+            if _reranker_accepts_kwarg(rerank_fn, "background_on_miss"):
+                rerank_kwargs["background_on_miss"] = True
+            rerank_started = time.perf_counter()
+            try:
+                recommended, llm_diag = rerank_fn(
+                    read_rows,
+                    recommended,
+                    **rerank_kwargs,
+                )
+            except Exception as exc:
+                LOGGER.warning(
+                    "LLM reranker failed; preserving personalized slate: %s",
+                    safe_error_message(exc),
+                )
+                recommended = unreranked_recommended
+                llm_diag = {"applied": False, "reason": "fallback"}
+            llm_rerank_output = llm_diag
+            cached = llm_diag.get("cached")
+            performance_logger.info(
+                "bookward_llm_rerank elapsed_ms=%.1f cache=%s",
+                (time.perf_counter() - rerank_started) * 1000,
+                "hit" if cached is True else "miss" if cached is False else "unavailable",
+            )
+            next_learning_metadata["llm_rerank"] = {
+                key: value
+                for key, value in llm_diag.items()
+                if key not in {"adjustments", "rankings"}
+            }
+        elif is_filtered and llm_cached_active:
+            unreranked_recommended = [dict(item) for item in recommended]
+            try:
+                recommended, llm_diag = llm_reranker.apply_cached_llm_rerank(
+                    read_rows,
+                    recommended,
+                    interaction_events=llm_events,
+                    profile_id=cache_profile_id,
+                    db_path=cache_db_path,
+                    api_url=llm_cfg["api_url"],
+                    api_key=llm_cfg["api_key"],
+                    model=llm_cfg["model"],
+                    top_k=llm_cfg.get("top_k"),
+                    max_delta=llm_cfg.get("max_delta"),
+                )
+            except Exception as exc:
+                LOGGER.warning(
+                    "Cached LLM rerank failed; preserving personalized slate: %s",
+                    safe_error_message(exc),
+                )
+                recommended = unreranked_recommended
+                llm_diag = {"applied": False, "reason": "fallback"}
+            if llm_diag.get("applied"):
+                llm_rerank_output = llm_diag
+                next_learning_metadata["llm_rerank"] = {
+                    key: value
+                    for key, value in llm_diag.items()
+                    if key not in {"adjustments", "rankings"}
+                }
+    if pool_summary is not None:
+        pool_summary["recommended_total"] = len(recommended)
+        pool_summary["recommendation_genres"] = _distinct_genres(recommended)
+    if is_filtered:
+        recommended = [
+            item
+            for item in recommended
+            if _matches_recommendation_filter(item, search=search, genre=genre)
+        ]
+        non_recommended = [
+            item
+            for item in non_recommended
+            if _matches_recommendation_filter(item, search=search, genre=genre)
+        ]
+    if recommended:
+        diversified, discovery_metadata = diversify_discovery_slate(
+            recommended, cached_vectors
+        )
+        recommended = diversified
+    else:
+        discovery_metadata = empty_discovery_slate_diagnostics(
+            "no_recommended_candidates"
+        )
+    if not is_filtered:
+        ranked_pool = (
+            recommended
+            if status == "recommended"
+            else recommended + non_recommended
+        )
+        final_pool = _project_stage_pool(ranked_pool)
+    # Keep exploration outside the scorer and behind an environment flag,
+    # scoped strictly to the discovery pool before pagination so non-discovery
+    # items never inflate tail_size or receive exploration propensities.
+    if settings.exploration_enabled and recommended:
+        recommended = epsilon_tail_explore(
+            recommended,
+            epsilon=settings.exploration_epsilon,
+            stable_top_k=settings.exploration_stable_top_k,
+            rng=_exploration_rng(exploration_scope, exploration_seed),
+        )
+    return {
+        "recommended": recommended,
+        "non_recommended": non_recommended,
+        "final_pool": final_pool,
+        "llm_rerank_output": llm_rerank_output,
+        "learning_metadata": next_learning_metadata,
+        "discovery_metadata": discovery_metadata,
+    }
+
+
+def _filter_fallback_discovery_pool(
+    raw_pool: Sequence[Mapping[str, Any]],
+    *,
+    is_filtered: bool,
+    search: str | None,
+    genre: str | None,
+    exploration_scope: str,
+    exploration_seed: str,
+    pool_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    fallback_recommended = [
+        dict(item) for item in raw_pool if item.get("status") == "recommended"
+    ]
+    fallback_other = [
+        dict(item) for item in raw_pool if item.get("status") != "recommended"
+    ]
+    if settings.exploration_enabled and fallback_recommended:
+        fallback_recommended = epsilon_tail_explore(
+            fallback_recommended,
+            epsilon=settings.exploration_epsilon,
+            stable_top_k=settings.exploration_stable_top_k,
+            rng=_exploration_rng(exploration_scope, exploration_seed),
+        )
+    if pool_summary is not None:
+        pool_summary["recommended_total"] = len(fallback_recommended)
+        pool_summary["recommendation_genres"] = _distinct_genres(
+            fallback_recommended
+        )
+    if is_filtered:
+        fallback_recommended = [
+            item
+            for item in fallback_recommended
+            if _matches_recommendation_filter(item, search=search, genre=genre)
+        ]
+        fallback_other = [
+            item
+            for item in fallback_other
+            if _matches_recommendation_filter(item, search=search, genre=genre)
+        ]
+    return {
+        "recommended": fallback_recommended,
+        "non_recommended": fallback_other,
+        "final_pool": None,
+        "llm_rerank_output": None,
+        "learning_metadata": {
+            "mode": "base_ranker_fallback",
+            "scope": "installation",
+            "applied": False,
+            "observed_books": 0,
+            "qualified_features": 0,
+            "semantic_evidence_books": 0,
+            "semantic_adjusted_candidates": 0,
+            "adjusted_candidates": 0,
+            "max_score_adjustment": 0.0,
+        },
+        "discovery_metadata": empty_discovery_slate_diagnostics(
+            "base_ranker_fallback"
+        ),
+    }
+
+
+def _persist_discovery_page_run(
+    discovery_slice: list[dict[str, Any]],
+    *,
+    connection=None,
+    track_impressions: bool = True,
+    completion_boundary_valid: bool = True,
+    is_filtered: bool = False,
+    can_personalize: bool = True,
+    status: str | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+    recommended_limit: int | None = None,
+    exposure_offset: int = 0,
+    run_limit: int | None = None,
+    planned_run_id: str = "",
+    verified_profile_id: str = "",
+    run_session_id: str = "",
+    exploration_seed: str = "",
+    ranking_at: datetime,
+    base_pool: list[dict[str, Any]] | None = None,
+    personalized_pool: list[dict[str, Any]] | None = None,
+    final_pool: list[dict[str, Any]] | None = None,
+    interaction_events: list[dict[str, Any]] | None = None,
+    cached_vectors: Mapping[int, Any] | None = None,
+    learning_metadata: dict[str, Any] | None = None,
+    discovery_metadata: dict[str, Any] | None = None,
+    visible_day_counts: Mapping[int, int] | None = None,
+    fatigue_settings: Mapping[str, Any] | None = None,
+    llm_cfg: Mapping[str, Any] | None = None,
+    llm_rerank_output: dict[str, Any] | None = None,
+    fallback_reason: str = "base_ranker_fallback",
+    document_hashes: dict[int, str] | None = None,
+    embedding_backend: str | None = None,
+    embedding_model: str | None = None,
+    embedding_rows: Any = None,
+    queried_embedding_ids: Any = None,
+) -> str:
+    if not discovery_slice or not track_impressions or not completion_boundary_valid:
+        return ""
+
+    if is_filtered:
+        decision_evidence = {
+            "schema_version": EVIDENCE_SCHEMA_VERSION,
+            "capture_status": "incomplete",
+            "reason": "filtered_query",
+            "captured_at": ranking_at.isoformat(),
+        }
+    elif base_pool is not None and personalized_pool is not None and final_pool is not None:
+        decision_evidence = build_decision_evidence(
+            connection,
+            base_pool=base_pool,
+            personalized_pool=personalized_pool,
+            final_pool=final_pool,
+            interaction_events=interaction_events or [],
+            cached_vectors=cached_vectors or {},
+            ranking_metadata=learning_metadata or {},
+            discovery_slate_metadata=discovery_metadata or {},
+            request_context={
+                "status": status,
+                "limit": limit,
+                "offset": offset,
+                "recommended_limit": recommended_limit,
+                "ranking_at": ranking_at.isoformat(),
+                "exploration_enabled": settings.exploration_enabled,
+                "exploration_epsilon": settings.exploration_epsilon,
+                "exploration_stable_top_k": settings.exploration_stable_top_k,
+                "exploration_seed": exploration_seed,
+            },
+            visible_day_counts=dict(visible_day_counts or {}),
+            impression_fatigue_settings=dict(fatigue_settings or {}),
+            llm_rerank_settings=dict(llm_cfg or {}),
+            llm_rerank_output=llm_rerank_output,
+            document_hashes=document_hashes,
+            embedding_backend=embedding_backend,
+            embedding_model=embedding_model,
+            embedding_rows=embedding_rows,
+            queried_embedding_ids=queried_embedding_ids,
+        )
+    else:
+        decision_evidence = {
+            "schema_version": EVIDENCE_SCHEMA_VERSION,
+            "capture_status": "incomplete",
+            "reason": fallback_reason,
+            "captured_at": ranking_at.isoformat(),
+        }
+    performance_logger = logging.getLogger("uvicorn.error.bookward.performance")
+    persist_started = time.perf_counter()
+    run_id = create_recommendation_run(
+        discovery_slice,
+        run_id=planned_run_id or None,
+        profile_id=verified_profile_id or None,
+        session_id=run_session_id,
+        exploration_seed=exploration_seed or None,
+        decision_evidence=decision_evidence,
+        status=status,
+        limit=run_limit,
+        offset=exposure_offset,
+        ranking_metadata=learning_metadata,
+        discovery_slate_metadata=discovery_metadata,
+    )
+    performance_logger.info(
+        "bookward_recommendation_persist elapsed_ms=%.1f",
+        (time.perf_counter() - persist_started) * 1000,
+    )
+    return run_id
 
 
 def _complete_tracked_recommendations(
@@ -3487,7 +3908,6 @@ def _complete_tracked_recommendations(
     discovery_metadata = prepared["discovery_metadata"]
     llm_cfg = prepared["llm_cfg"]
     llm_rerank_output: dict[str, Any] | None = None
-    performance_logger = logging.getLogger("uvicorn.error.bookward.performance")
     final_pool = None
 
     if not can_personalize:
@@ -3495,208 +3915,69 @@ def _complete_tracked_recommendations(
         # recommendation run or explore the tail.
         return _result(recommendations, "", has_more)
 
-    def _assemble_fallback_slate(raw_pool: list[dict[str, Any]]):
-        fallback_recommended = [
-            item for item in raw_pool if item.get("status") == "recommended"
-        ]
-        fallback_other = [
-            item for item in raw_pool if item.get("status") != "recommended"
-        ]
-        if settings.exploration_enabled and fallback_recommended:
-            fallback_recommended = epsilon_tail_explore(
-                fallback_recommended,
-                epsilon=settings.exploration_epsilon,
-                stable_top_k=settings.exploration_stable_top_k,
-                rng=_exploration_rng(exploration_scope, exploration_seed),
-            )
-        if pool_summary is not None:
-            pool_summary["recommended_total"] = len(fallback_recommended)
-            pool_summary["recommendation_genres"] = _distinct_genres(
-                fallback_recommended
-            )
-        if is_filtered:
-            fallback_recommended = [
-                item
-                for item in fallback_recommended
-                if _matches_recommendation_filter(item, search=search, genre=genre)
-            ]
-            fallback_other = [
-                item
-                for item in fallback_other
-                if _matches_recommendation_filter(item, search=search, genre=genre)
-            ]
-        (
-            fb_recommendations,
-            fb_discovery_slice,
-            fb_has_more,
-            fb_exposure_offset,
-            fb_run_limit,
-        ) = _slice_discovery_pool(
-            recommended=fallback_recommended,
-            non_recommended=fallback_other,
-            status=status,
-            limit=limit,
-            offset=offset,
-            recommended_limit=recommended_limit,
+    prepared_auth_profile = (prepared.get("authenticated_profile_id") or "").strip()
+    prepared_verified_profile = (prepared.get("verified_profile_id") or "").strip()
+    prepared_db_path = prepared.get("connection_db_path")
+    active_profile = (current_profile_id() or "").strip()
+    current_db_path = _resolve_connection_db_path(connection)
+    completion_boundary_valid = bool(
+        prepared.get("profile_boundary_valid", True)
+        and active_profile == prepared_auth_profile
+        and (
+            prepared_db_path is None
+            or (current_db_path is not None and current_db_path == prepared_db_path)
         )
-        _format_recommendation_urls(fb_recommendations)
-        fb_learning_metadata = {
-            "mode": "base_ranker_fallback",
-            "scope": "installation",
-            "applied": False,
-            "observed_books": 0,
-            "qualified_features": 0,
-            "semantic_evidence_books": 0,
-            "semantic_adjusted_candidates": 0,
-            "adjusted_candidates": 0,
-            "max_score_adjustment": 0.0,
-        }
-        fb_discovery_metadata = empty_discovery_slate_diagnostics(
-            "base_ranker_fallback"
+        and (
+            not prepared_verified_profile
+            or _connection_matches_profile(connection, prepared_verified_profile)
         )
-        return (
-            fb_recommendations,
-            fb_discovery_slice,
-            fb_has_more,
-            fb_exposure_offset,
-            fb_run_limit,
-            fb_learning_metadata,
-            fb_discovery_metadata,
-        )
+    )
+    cache_profile_id = (
+        prepared_verified_profile if completion_boundary_valid and prepared_verified_profile else None
+    )
+    cache_db_path = prepared_db_path or current_db_path
 
     if not prepared["fallback_triggered"] and ranked is not None:
         try:
-            recommended = [
-                item for item in ranked if item.get("status") == "recommended"
-            ]
-            non_recommended = [
-                item for item in ranked if item.get("status") != "recommended"
-            ]
-            if recommended:
-                if not is_filtered and prepared["llm_active"]:
-                    llm_cfg = prepared["llm_cfg"]
-                    unreranked_recommended = [dict(item) for item in recommended]
-                    rerank_fn = (
-                        rerank_with_llm_sync
-                        if rerank_with_llm_sync is not _default_rerank_with_llm_sync
-                        else llm_reranker.rerank_with_llm_sync
-                    )
-                    rerank_started = time.perf_counter()
-                    try:
-                        recommended, llm_diag = rerank_fn(
-                            prepared["read_rows"],
-                            recommended,
-                            interaction_events=prepared["llm_events"],
-                            profile_id=prepared["profile_id"],
-                            api_url=llm_cfg["api_url"],
-                            api_key=llm_cfg["api_key"],
-                            model=llm_cfg["model"],
-                            background_on_miss=True,
-                        )
-                    except Exception as exc:
-                        LOGGER.warning(
-                            "LLM reranker failed; preserving personalized slate: %s",
-                            safe_error_message(exc),
-                        )
-                        recommended = unreranked_recommended
-                        llm_diag = {"applied": False, "reason": "fallback"}
-                    llm_rerank_output = llm_diag
-                    cached = llm_diag.get("cached")
-                    performance_logger.info(
-                        "bookward_llm_rerank elapsed_ms=%.1f cache=%s",
-                        (time.perf_counter() - rerank_started) * 1000,
-                        "hit" if cached is True else "miss" if cached is False else "unavailable",
-                    )
-                    learning_metadata["llm_rerank"] = {
-                        key: value
-                        for key, value in llm_diag.items()
-                        if key not in {"adjustments", "rankings"}
-                    }
-                elif is_filtered and prepared.get("llm_cached_active"):
-                    llm_cfg = prepared["llm_cfg"]
-                    unreranked_recommended = [dict(item) for item in recommended]
-                    try:
-                        recommended, llm_diag = llm_reranker.apply_cached_llm_rerank(
-                            prepared["read_rows"],
-                            recommended,
-                            interaction_events=prepared["llm_events"],
-                            profile_id=prepared["profile_id"],
-                            api_url=llm_cfg["api_url"],
-                            api_key=llm_cfg["api_key"],
-                            model=llm_cfg["model"],
-                            top_k=llm_cfg.get("top_k"),
-                            max_delta=llm_cfg.get("max_delta"),
-                        )
-                    except Exception as exc:
-                        LOGGER.warning(
-                            "Cached LLM rerank failed; preserving personalized slate: %s",
-                            safe_error_message(exc),
-                        )
-                        recommended = unreranked_recommended
-                        llm_diag = {"applied": False, "reason": "fallback"}
-                    if llm_diag.get("applied"):
-                        llm_rerank_output = llm_diag
-                        learning_metadata["llm_rerank"] = {
-                            key: value
-                            for key, value in llm_diag.items()
-                            if key not in {"adjustments", "rankings"}
-                        }
-            if pool_summary is not None:
-                pool_summary["recommended_total"] = len(recommended)
-                pool_summary["recommendation_genres"] = _distinct_genres(recommended)
-            if is_filtered:
-                recommended = [
-                    item
-                    for item in recommended
-                    if _matches_recommendation_filter(item, search=search, genre=genre)
-                ]
-                non_recommended = [
-                    item
-                    for item in non_recommended
-                    if _matches_recommendation_filter(item, search=search, genre=genre)
-                ]
-            if recommended:
-                # Apply bounded anti-redundancy swaps after search/genre filtering.
-                diversified, discovery_metadata = diversify_discovery_slate(
-                    recommended, cached_vectors
-                )
-                recommended = diversified
-            else:
-                discovery_metadata = empty_discovery_slate_diagnostics(
-                    "no_recommended_candidates"
-                )
-            if not is_filtered:
-                ranked_pool = (
-                    recommended
-                    if status == "recommended"
-                    else recommended + non_recommended
-                )
-                final_pool = _project_stage_pool(ranked_pool)
-            # Keep exploration outside the scorer and behind an environment flag,
-            # scoped strictly to the discovery pool before pagination so non-discovery
-            # items never inflate tail_size or receive exploration propensities.
-            if settings.exploration_enabled and recommended:
-                recommended = epsilon_tail_explore(
-                    recommended,
-                    epsilon=settings.exploration_epsilon,
-                    stable_top_k=settings.exploration_stable_top_k,
-                    rng=_exploration_rng(exploration_scope, exploration_seed),
-                )
+            pool_stage = _rank_and_filter_discovery_pool(
+                ranked,
+                status=status,
+                is_filtered=is_filtered,
+                search=search,
+                genre=genre,
+                cached_vectors=cached_vectors,
+                learning_metadata=learning_metadata,
+                exploration_scope=exploration_scope,
+                exploration_seed=exploration_seed,
+                pool_summary=pool_summary,
+                llm_active=bool(prepared["llm_active"]),
+                llm_cached_active=bool(prepared.get("llm_cached_active")),
+                llm_cfg=llm_cfg,
+                read_rows=prepared["read_rows"],
+                llm_events=prepared["llm_events"],
+                cache_profile_id=cache_profile_id,
+                cache_db_path=cache_db_path,
+                allow_llm_replay=completion_boundary_valid,
+            )
+            final_pool = pool_stage["final_pool"]
+            llm_rerank_output = pool_stage["llm_rerank_output"]
+            learning_metadata = pool_stage["learning_metadata"]
+            discovery_metadata = pool_stage["discovery_metadata"]
             (
                 recommendations,
                 discovery_slice,
                 has_more,
                 exposure_offset,
                 run_limit,
-            ) = _slice_discovery_pool(
-                recommended=recommended,
-                non_recommended=non_recommended,
+            ) = _paginate_discovery_pool(
+                recommended=pool_stage["recommended"],
+                non_recommended=pool_stage["non_recommended"],
                 status=status,
                 limit=limit,
                 offset=offset,
                 recommended_limit=recommended_limit,
+                page_summary=page_summary,
             )
-            _format_recommendation_urls(recommendations)
         except Exception:
             LOGGER.exception(
                 "Post-personalization slate assembly failed; serving base ranking"
@@ -3724,91 +4005,98 @@ def _complete_tracked_recommendations(
                         include_imported=prepared["include_imported"],
                         format_urls=False,
                     )
+            pool_stage = _filter_fallback_discovery_pool(
+                post_fallback_pool,
+                is_filtered=is_filtered,
+                search=search,
+                genre=genre,
+                exploration_scope=exploration_scope,
+                exploration_seed=exploration_seed,
+                pool_summary=pool_summary,
+            )
+            learning_metadata = pool_stage["learning_metadata"]
+            discovery_metadata = pool_stage["discovery_metadata"]
             (
                 recommendations,
                 discovery_slice,
                 has_more,
                 exposure_offset,
                 run_limit,
-                learning_metadata,
-                discovery_metadata,
-            ) = _assemble_fallback_slate(post_fallback_pool)
+            ) = _paginate_discovery_pool(
+                recommended=pool_stage["recommended"],
+                non_recommended=pool_stage["non_recommended"],
+                status=status,
+                limit=limit,
+                offset=offset,
+                recommended_limit=recommended_limit,
+                page_summary=page_summary,
+            )
     else:
+        pool_stage = _filter_fallback_discovery_pool(
+            prepared["fallback_pool"] or [],
+            is_filtered=is_filtered,
+            search=search,
+            genre=genre,
+            exploration_scope=exploration_scope,
+            exploration_seed=exploration_seed,
+            pool_summary=pool_summary,
+        )
+        learning_metadata = pool_stage["learning_metadata"]
+        discovery_metadata = pool_stage["discovery_metadata"]
         (
             recommendations,
             discovery_slice,
             has_more,
             exposure_offset,
             run_limit,
-            learning_metadata,
-            discovery_metadata,
-        ) = _assemble_fallback_slate(prepared["fallback_pool"] or [])
-
-    if not discovery_slice or not track_impressions:
-        return _result(recommendations, "", has_more)
-
-    if is_filtered:
-        decision_evidence = {
-            "schema_version": EVIDENCE_SCHEMA_VERSION,
-            "capture_status": "incomplete",
-            "reason": "filtered_query",
-            "captured_at": ranking_at.isoformat(),
-        }
-    elif base_pool is not None and personalized_pool is not None and final_pool is not None:
-        decision_evidence = build_decision_evidence(
-            connection,
-            base_pool=base_pool,
-            personalized_pool=personalized_pool,
-            final_pool=final_pool,
-            interaction_events=interaction_events,
-            cached_vectors=cached_vectors,
-            ranking_metadata=learning_metadata,
-            discovery_slate_metadata=discovery_metadata,
-            request_context={
-                "status": status,
-                "limit": limit,
-                "offset": offset,
-                "recommended_limit": recommended_limit,
-                "ranking_at": ranking_at.isoformat(),
-                "exploration_enabled": settings.exploration_enabled,
-                "exploration_epsilon": settings.exploration_epsilon,
-                "exploration_stable_top_k": settings.exploration_stable_top_k,
-                "exploration_seed": exploration_seed,
-            },
-            visible_day_counts=visible_day_counts,
-            impression_fatigue_settings=fatigue_settings,
-            llm_rerank_settings=llm_cfg,
-            llm_rerank_output=llm_rerank_output,
-            document_hashes=prepared.get("document_hashes"),
-            embedding_backend=prepared.get("embedding_backend"),
-            embedding_model=prepared.get("embedding_model"),
-            embedding_rows=prepared.get("embedding_rows"),
-            queried_embedding_ids=prepared.get("queried_embedding_ids"),
+        ) = _paginate_discovery_pool(
+            recommended=pool_stage["recommended"],
+            non_recommended=pool_stage["non_recommended"],
+            status=status,
+            limit=limit,
+            offset=offset,
+            recommended_limit=recommended_limit,
+            page_summary=page_summary,
         )
-    else:
-        decision_evidence = {
-            "schema_version": EVIDENCE_SCHEMA_VERSION,
-            "capture_status": "incomplete",
-            "reason": "base_ranker_fallback" if can_personalize else "non_ranking_request",
-            "captured_at": ranking_at.isoformat(),
-        }
-    persist_started = time.perf_counter()
-    run_id = create_recommendation_run(
-        discovery_slice,
-        run_id=planned_run_id or None,
-        profile_id=prepared.get("authenticated_profile_id") or None,
-        session_id=run_session_id,
-        exploration_seed=exploration_seed or None,
-        decision_evidence=decision_evidence,
-        status=status,
-        limit=run_limit,
-        offset=exposure_offset,
-        ranking_metadata=learning_metadata,
-        discovery_slate_metadata=discovery_metadata,
+
+    fallback_reason = (
+        "base_ranker_fallback" if can_personalize else "non_ranking_request"
     )
-    performance_logger.info(
-        "bookward_recommendation_persist elapsed_ms=%.1f",
-        (time.perf_counter() - persist_started) * 1000,
+    run_id = _persist_discovery_page_run(
+        discovery_slice,
+        connection=connection,
+        track_impressions=track_impressions,
+        completion_boundary_valid=completion_boundary_valid,
+        is_filtered=is_filtered,
+        can_personalize=can_personalize,
+        status=status,
+        limit=limit,
+        offset=offset,
+        recommended_limit=recommended_limit,
+        exposure_offset=exposure_offset,
+        run_limit=run_limit,
+        planned_run_id=planned_run_id,
+        verified_profile_id=prepared_verified_profile,
+        run_session_id=run_session_id,
+        exploration_seed=exploration_seed,
+        ranking_at=ranking_at,
+        base_pool=base_pool,
+        personalized_pool=personalized_pool,
+        final_pool=final_pool,
+        interaction_events=interaction_events,
+        cached_vectors=cached_vectors,
+        learning_metadata=learning_metadata,
+        discovery_metadata=discovery_metadata,
+        visible_day_counts=visible_day_counts,
+        fatigue_settings=fatigue_settings,
+        llm_cfg=llm_cfg,
+        llm_rerank_output=llm_rerank_output,
+        fallback_reason=fallback_reason,
+        document_hashes=prepared.get("document_hashes"),
+        embedding_backend=prepared.get("embedding_backend"),
+        embedding_model=prepared.get("embedding_model"),
+        embedding_rows=prepared.get("embedding_rows"),
+        queried_embedding_ids=prepared.get("queried_embedding_ids"),
     )
     return _result(recommendations, run_id, has_more)
 
@@ -4205,7 +4493,10 @@ def overview_payload(
                 deferred_prepared, connection=None, _return_has_more=True
             )
         )
-    effective_run_id = str(run_id or "")
+    has_overview_discovery = any(
+        item.get("status") == "recommended" for item in (recommendations or [])
+    )
+    effective_run_id = str(run_id or "") if has_overview_discovery else ""
     recommendations = [
         {
             **item,
@@ -5020,14 +5311,12 @@ def recommendations(
         include_imported=status in {"saved", "imported", "all"},
         seed_run_id=seed_run_id,
     )
-    for item in values:
-        item["recommendation_run_id"] = (
-            run_id if run_id and item.get("status") == "recommended" else ""
-        )
-    response.headers["X-Bookward-Has-More"] = "true" if has_more else "false"
-    if run_id:
-        response.headers["X-Bookward-Recommendation-Run"] = run_id
-    return values
+    return _attach_recommendations_transport(
+        response,
+        values,
+        run_id=run_id,
+        has_more=has_more,
+    )
 
 
 def _mark_candidate_read_in_connection(

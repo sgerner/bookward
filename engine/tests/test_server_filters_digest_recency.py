@@ -785,3 +785,332 @@ def test_overview_decision_archive_summarizes_visible_rows_beyond_the_page(datab
         assert payload["decision_genres"] == [
             f"Archive Genre {idx:02d}" for idx in range(4, 29)
         ]
+
+
+def test_post_rerank_filtering_is_decoupled_from_pagination_and_transport():
+    from fastapi import Response
+    import afterword_engine.main as main_module
+
+    raw_pool = [
+        {
+            "id": 1,
+            "title": "Nebula Archive",
+            "author": "Writer One",
+            "status": "recommended",
+            "score": 92.0,
+            "genres": ["Space Opera", "Mystery"],
+            "explanation": ["Base"],
+            "cover_url": "",
+            "source_url": "https://example.com/1",
+        },
+        {
+            "id": 2,
+            "title": "Harbor Cipher",
+            "author": "Writer Two",
+            "status": "recommended",
+            "score": 90.0,
+            "genres": ["Mystery"],
+            "explanation": ["Base"],
+            "cover_url": "",
+            "source_url": "https://example.com/2",
+        },
+        {
+            "id": 3,
+            "title": "Lantern Protocol",
+            "author": "Writer Three",
+            "status": "recommended",
+            "score": 88.0,
+            "genres": ["Mystery"],
+            "explanation": ["Base"],
+            "cover_url": "",
+            "source_url": "https://example.com/3",
+        },
+        {
+            "id": 4,
+            "title": "Saved Mystery",
+            "author": "Writer Four",
+            "status": "saved",
+            "score": 85.0,
+            "genres": ["Mystery"],
+            "explanation": ["Base"],
+            "cover_url": "",
+            "source_url": "https://example.com/4",
+        },
+        {
+            "id": 5,
+            "title": "New Mystery",
+            "author": "Writer Five",
+            "status": "new",
+            "score": 81.0,
+            "genres": ["Mystery"],
+            "explanation": ["Base"],
+            "cover_url": "",
+            "source_url": "https://example.com/5",
+        },
+    ]
+
+    pool_summary: dict[str, object] = {}
+    filtered_stage = main_module._rank_and_filter_discovery_pool(
+        raw_pool,
+        status=None,
+        is_filtered=True,
+        search=None,
+        genre="Mystery",
+        cached_vectors={},
+        learning_metadata={"mode": "confidence_gated_live", "applied": False},
+        exploration_scope="legacy:sess-stage",
+        exploration_seed="run-seed-stage",
+        pool_summary=pool_summary,
+    )
+    # Pool summary captures full pre-filter discovery counts/genres while filtering happens before pagination.
+    assert pool_summary == {
+        "recommended_total": 3,
+        "recommendation_genres": ["Mystery", "Space Opera"],
+    }
+    assert [item["id"] for item in filtered_stage["recommended"]] == [1, 2, 3]
+    assert [item["id"] for item in filtered_stage["non_recommended"]] == [4, 5]
+    assert all("recommendation_run_id" not in item for item in filtered_stage["recommended"])
+
+    # Stage 2 (_paginate_discovery_pool) slices exact pages without touching run persistence or HTTP headers.
+    p1_items, p1_disc, p1_more, p1_off, p1_lim = main_module._paginate_discovery_pool(
+        recommended=filtered_stage["recommended"],
+        non_recommended=filtered_stage["non_recommended"],
+        status=None,
+        limit=2,
+        offset=0,
+        recommended_limit=None,
+    )
+    assert [item["id"] for item in p1_items] == [1, 2]
+    assert [item["id"] for item in p1_disc] == [1, 2]
+    assert (p1_more, p1_off, p1_lim) == (True, 0, 2)
+
+    p2_items, p2_disc, p2_more, p2_off, _ = main_module._paginate_discovery_pool(
+        recommended=filtered_stage["recommended"],
+        non_recommended=filtered_stage["non_recommended"],
+        status=None,
+        limit=2,
+        offset=2,
+        recommended_limit=None,
+    )
+    assert [(item["id"], item["status"]) for item in p2_items] == [
+        (3, "recommended"),
+        (4, "saved"),
+    ]
+    assert [item["id"] for item in p2_disc] == [3]
+    assert (p2_more, p2_off) == (True, 2)
+
+    p3_items, p3_disc, p3_more, p3_off, _ = main_module._paginate_discovery_pool(
+        recommended=filtered_stage["recommended"],
+        non_recommended=filtered_stage["non_recommended"],
+        status=None,
+        limit=2,
+        offset=4,
+        recommended_limit=None,
+    )
+    assert [(item["id"], item["status"]) for item in p3_items] == [(5, "new")]
+    assert p3_disc == []
+    assert (p3_more, p3_off) == (False, 4)
+
+    # Exact-limit terminal page on recommended pool (3 items, offset=1, limit=2 -> has_more=False).
+    exact_items, exact_disc, exact_more, exact_off, _ = main_module._paginate_discovery_pool(
+        recommended=filtered_stage["recommended"],
+        non_recommended=[],
+        status="recommended",
+        limit=2,
+        offset=1,
+        recommended_limit=None,
+    )
+    assert [item["id"] for item in exact_items] == [2, 3]
+    assert [item["id"] for item in exact_disc] == [2, 3]
+    assert (exact_more, exact_off) == (False, 1)
+
+    # Stage 3 (_persist_discovery_page_run) skips persistence when zero discovery exposures, track_impressions=False, or boundary invalid.
+    from datetime import UTC, datetime
+
+    assert (
+        main_module._persist_discovery_page_run(
+            p3_disc,
+            ranking_at=datetime.now(UTC),
+        )
+        == ""
+    )
+    assert (
+        main_module._persist_discovery_page_run(
+            p1_disc,
+            track_impressions=False,
+            ranking_at=datetime.now(UTC),
+        )
+        == ""
+    )
+    assert (
+        main_module._persist_discovery_page_run(
+            p1_disc,
+            completion_boundary_valid=False,
+            ranking_at=datetime.now(UTC),
+        )
+        == ""
+    )
+
+    # Stage 4 (_attach_recommendations_transport) attaches headers & per-item run IDs strictly for discovery exposures.
+    mixed_resp = Response()
+    mixed_payload = main_module._attach_recommendations_transport(
+        mixed_resp,
+        p2_items,
+        run_id="run-stage-mixed",
+        has_more=p2_more,
+    )
+    assert mixed_resp.headers["X-Bookward-Has-More"] == "true"
+    assert mixed_resp.headers["X-Bookward-Recommendation-Run"] == "run-stage-mixed"
+    assert [(item["id"], item["recommendation_run_id"]) for item in mixed_payload] == [
+        (3, "run-stage-mixed"),
+        (4, ""),
+    ]
+
+    tail_resp = Response()
+    tail_payload = main_module._attach_recommendations_transport(
+        tail_resp,
+        p3_items,
+        run_id="run-should-not-leak",
+        has_more=p3_more,
+    )
+    assert tail_resp.headers["X-Bookward-Has-More"] == "false"
+    assert tail_resp.headers.get("X-Bookward-Recommendation-Run") is None
+    assert [(item["id"], item["recommendation_run_id"]) for item in tail_payload] == [
+        (5, ""),
+    ]
+
+
+def test_mixed_and_exact_limit_terminal_pages_preserve_exposure_contract(database):
+    from afterword_engine.database import row, rows
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM recommendation_runs")
+        con.execute("DELETE FROM recommendation_impressions")
+        con.execute("DELETE FROM recommendation_evidence_exposures")
+        rec_ids = [
+            _seed_candidate(
+                con,
+                title=f"Mixed Rec {idx}",
+                author=f"Mixed Author {idx}",
+                score=float(96 - idx),
+                genres=["Literary Fiction"],
+            )
+            for idx in range(1, 5)
+        ]
+        saved_id = _seed_candidate(
+            con,
+            title="Mixed Saved",
+            author="Saved Writer",
+            score=75.0,
+            genres=["Literary Fiction"],
+        )
+        imported_id = _seed_candidate(
+            con,
+            title="Mixed Imported",
+            author="Imported Writer",
+            score=74.0,
+            genres=["Literary Fiction"],
+        )
+        new_id = _seed_candidate(
+            con,
+            title="Mixed New",
+            author="New Writer",
+            score=73.0,
+            genres=["Literary Fiction"],
+        )
+        con.execute("UPDATE candidates SET status='saved' WHERE id=?", (saved_id,))
+        con.execute("UPDATE candidates SET status='imported' WHERE id=?", (imported_id,))
+        con.execute("UPDATE candidates SET status='new' WHERE id=?", (new_id,))
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # 1. Exact-limit terminal page on status=recommended (4 items total, limit=2 -> page 2 has 2 items and has_more=false).
+        rec_p1 = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 2, "offset": 0},
+        )
+        assert rec_p1.status_code == 200
+        assert rec_p1.headers.get("x-bookward-has-more") == "true"
+        run_rec_p1 = rec_p1.headers.get("x-bookward-recommendation-run")
+        assert run_rec_p1
+
+        rec_p2 = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "limit": 2,
+                "offset": 2,
+                "seed_run_id": run_rec_p1,
+            },
+        )
+        assert rec_p2.status_code == 200
+        assert rec_p2.headers.get("x-bookward-has-more") == "false"
+        run_rec_p2 = rec_p2.headers.get("x-bookward-recommendation-run")
+        assert run_rec_p2 and run_rec_p2 != run_rec_p1
+        assert len(rec_p2.json()) == 2
+        assert [
+            r["rank"]
+            for r in rows(
+                "SELECT rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
+                (run_rec_p2,),
+            )
+        ] == [3, 4]
+        assert [
+            r["rank"]
+            for r in rows(
+                "SELECT rank FROM recommendation_evidence_exposures WHERE run_id=? ORDER BY rank",
+                (run_rec_p2,),
+            )
+        ] == [3, 4]
+
+        # 2. Mixed page (status=all, offset=2, limit=3): contains 2 recommended + 1 non-recommended.
+        mixed_mid = client.get(
+            "/api/recommendations",
+            params={"status": "all", "limit": 3, "offset": 2, "seed_run_id": run_rec_p1},
+        )
+        assert mixed_mid.status_code == 200
+        assert mixed_mid.headers.get("x-bookward-has-more") == "true"
+        run_mixed = mixed_mid.headers.get("x-bookward-recommendation-run")
+        assert run_mixed
+        mixed_items = mixed_mid.json()
+        assert len(mixed_items) == 3
+        rec_on_mixed = [item for item in mixed_items if item["status"] == "recommended"]
+        non_rec_on_mixed = [item for item in mixed_items if item["status"] != "recommended"]
+        assert len(rec_on_mixed) == 2
+        assert len(non_rec_on_mixed) == 1
+        assert all(item["recommendation_run_id"] == run_mixed for item in rec_on_mixed)
+        assert all(item["recommendation_run_id"] == "" for item in non_rec_on_mixed)
+        assert [
+            (r["candidate_id"], r["rank"])
+            for r in rows(
+                "SELECT candidate_id, rank FROM recommendation_impressions WHERE run_id=? ORDER BY rank",
+                (run_mixed,),
+            )
+        ] == [(rec_on_mixed[0]["id"], 3), (rec_on_mixed[1]["id"], 4)]
+        assert [
+            (r["candidate_id"], r["rank"])
+            for r in rows(
+                "SELECT candidate_id, rank FROM recommendation_evidence_exposures WHERE run_id=? ORDER BY rank",
+                (run_mixed,),
+            )
+        ] == [(rec_on_mixed[0]["id"], 3), (rec_on_mixed[1]["id"], 4)]
+
+        # 3. Exact-limit mixed terminal page with ZERO recommended items (offset=5, limit=2 on 7-item pool):
+        #    X-Bookward-Has-More is false, X-Bookward-Recommendation-Run is omitted, and zero runs are created.
+        runs_before_tail = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
+        mixed_tail = client.get(
+            "/api/recommendations",
+            params={"status": "all", "limit": 2, "offset": 5, "seed_run_id": run_mixed},
+        )
+        assert mixed_tail.status_code == 200
+        assert mixed_tail.headers.get("x-bookward-has-more") == "false"
+        assert mixed_tail.headers.get("x-bookward-recommendation-run") is None
+        tail_items = mixed_tail.json()
+        assert len(tail_items) == 2
+        assert all(item["status"] != "recommended" for item in tail_items)
+        assert all(item["recommendation_run_id"] == "" for item in tail_items)
+        assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_before_tail
+        assert set(rec_ids) == {
+            item["id"] for item in (rec_p1.json() + rec_p2.json())
+        }

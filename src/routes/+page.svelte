@@ -91,6 +91,8 @@
     type DecisionFilter,
     type ReadHistoryDelta,
     type RecommendationsStatus,
+    type SliceRecommendationRunIds,
+    type SourceToggleDelta,
     type View,
   } from "#lib/page-state.js";
   import bookwardMark from "#lib/assets/bookward-mark.svg";
@@ -315,10 +317,14 @@
   let unfilteredDiscoverHasMore = $state(
     untrack(() => Boolean(data.recommendations_has_more)),
   );
+  let discoverSeedRunId = $state(
+    untrack(() => (data.recommendation_run_id ?? "").trim()),
+  );
   let filteredDiscoverBooks = $state<PageBook[]>([]);
   let filteredDiscoverOffset = $state(0);
   let filteredDiscoverHasMore = $state(false);
   let filteredDiscoverLoadedKey = $state("");
+  let filteredDiscoverSeedRunId = $state("");
   let filteredDiscoverPending = $state(false);
   let discoverFilterAbortController: AbortController | null = null;
   let discoverFilterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -347,6 +353,9 @@
   // Keep identity sentinels outside `$state` to avoid proxying server arrays
   // and retriggering synchronization effects unnecessarily.
   let previousDataBooks: PageBook[] | null = untrack(() => data.books);
+  let previousDataRunId: string = untrack(() =>
+    (data.recommendation_run_id ?? "").trim(),
+  );
   let previousDataRecommendationsHasMore: boolean | null = untrack(() =>
     Boolean(data.recommendations_has_more),
   );
@@ -382,6 +391,7 @@
       previousStatus: string;
       discoverIndex: number;
       decisionIndex: number;
+      sliceRunIds?: SliceRecommendationRunIds;
     }
   >();
   let pendingActions = $state(new Set<string>());
@@ -602,6 +612,15 @@
       ? discoverViewBooks
       : discoverViewBooks.slice(0, discoverVisibleCount),
   );
+  function findActiveBook(candidateId: number): PageBook | undefined {
+    if (activeView === "discover") {
+      const activeDiscoverMatch =
+        discoverViewBooks.find((item) => item.id === candidateId) ??
+        discoverBooks.find((item) => item.id === candidateId);
+      if (activeDiscoverMatch) return activeDiscoverMatch;
+    }
+    return allBooks.find((item) => item.id === candidateId);
+  }
   const savedBooks = $derived(
     allBooks.filter((book) => book.status === "saved" || book.status === "imported"),
   );
@@ -766,7 +785,9 @@
   const selectedDigestCount = $derived(selectedDigestIds.size);
   const selectedDigestRunId = $derived.by(() => {
     if (!selectedDigestIds.size) return "";
-    const booksById = new Map(allBooks.map((book) => [book.id, book]));
+    const booksById = new Map(
+      [...allBooks, ...discoverViewBooks].map((book) => [book.id, book]),
+    );
     let sharedRunId = "";
     for (const id of selectedDigestIds) {
       const runId = booksById.get(id)?.recommendation_run_id?.trim() ?? "";
@@ -835,10 +856,12 @@
       (book) => book.status === "recommended",
     ).length;
     unfilteredDiscoverHasMore = Boolean(data.recommendations_has_more);
+    discoverSeedRunId = (data.recommendation_run_id ?? "").trim();
     filteredDiscoverBooks = [];
     filteredDiscoverOffset = 0;
     filteredDiscoverHasMore = false;
     filteredDiscoverLoadedKey = "";
+    filteredDiscoverSeedRunId = "";
     filteredDiscoverPending = false;
     discoverLoading = false;
     discoverLoadError = "";
@@ -1384,15 +1407,25 @@
   function commitBookStatusDeltas(
     updates: readonly BookStatusDelta[],
     fallbackSnapshots?: ReadonlyMap<number, PageBook>,
+    explicitSliceRunIds?: ReadonlyMap<number, SliceRecommendationRunIds>,
   ) {
     if (!updates.length) return;
     const snapshots = new Map<number, PageBook>();
+    const resolvedSliceRunIds = new Map<number, SliceRecommendationRunIds>();
     for (const [id, snap] of undoBookSnapshots.entries()) {
       snapshots.set(id, snap.book);
+      if (snap.sliceRunIds) {
+        resolvedSliceRunIds.set(id, snap.sliceRunIds);
+      }
     }
     if (fallbackSnapshots) {
       for (const [id, book] of fallbackSnapshots.entries()) {
         if (!snapshots.has(id)) snapshots.set(id, book);
+      }
+    }
+    if (explicitSliceRunIds) {
+      for (const [id, sliceRuns] of explicitSliceRunIds.entries()) {
+        resolvedSliceRunIds.set(id, sliceRuns);
       }
     }
     const applied = applyBookStatusDeltas(
@@ -1409,6 +1442,7 @@
       updates,
       {
         fallbackSnapshots: snapshots,
+        sliceRunIds: resolvedSliceRunIds,
         queriedDecisionApiStatus: activeDecisionApiStatus,
         hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
       },
@@ -1855,14 +1889,31 @@
   ): OptimisticChange | void {
     const discoverIndex = additionalDiscoverBooks.findIndex((item) => item.id === id);
     const decisionIndex = additionalDecisionBooks.findIndex((item) => item.id === id);
-    const book = allBooks.find((item) => item.id === id);
+    const book = findActiveBook(id);
     if (!book) return;
+    const unfilteredEntry =
+      workspaceBooks.find((item) => item.id === id) ??
+      additionalDiscoverBooks.find((item) => item.id === id);
+    const filteredEntry = filteredDiscoverBooks.find((item) => item.id === id);
+    const digestEntry = workspaceDigestBooks?.find((item) => item.id === id);
+    const sliceRunIds: SliceRecommendationRunIds = {
+      ...(unfilteredEntry
+        ? { unfilteredRunId: unfilteredEntry.recommendation_run_id ?? "" }
+        : {}),
+      ...(filteredEntry
+        ? { filteredRunId: filteredEntry.recommendation_run_id ?? "" }
+        : {}),
+      ...(digestEntry
+        ? { digestRunId: digestEntry.recommendation_run_id ?? "" }
+        : {}),
+    };
     if (recordUndo && ["saved", "rejected", "maybe_later"].includes(status)) {
       undoBookSnapshots.set(id, {
         book: { ...book },
         previousStatus: book.status,
         discoverIndex,
         decisionIndex,
+        sliceRunIds,
       });
     } else if (status === "recommended" || status === "read") {
       undoBookSnapshots.delete(id);
@@ -1925,15 +1976,19 @@
       commit: () => {
         const pendingCommits: BookStatusDelta[] = [];
         const fallbackMap = new Map<number, PageBook>();
+        const sliceRunIdsMap = new Map<number, SliceRecommendationRunIds>();
         for (const entry of entries) {
           if (entry.snapshot) fallbackMap.set(entry.id, entry.snapshot);
+          if (entry.undoSnapshot?.sliceRunIds) {
+            sliceRunIdsMap.set(entry.id, entry.undoSnapshot.sliceRunIds);
+          }
           if (bookStatusOverrides[entry.id] === entry.restoredStatus) {
             pendingCommits.push({ id: entry.id, status: entry.restoredStatus });
           }
           undoBookSnapshots.delete(entry.id);
         }
         if (pendingCommits.length > 0) {
-          commitBookStatusDeltas(pendingCommits, fallbackMap);
+          commitBookStatusDeltas(pendingCommits, fallbackMap, sliceRunIdsMap);
         }
       },
       rollback: () => {
@@ -2084,11 +2139,14 @@
     searchQuery: string,
     selectedGenre: string,
   ) {
+    const seedRunId =
+      discoverSeedRunId || (data.recommendation_run_id ?? "").trim();
     await runPagedRecommendationsRequest<PageBook>({
       query: {
         status: "recommended",
         limit: DISCOVER_PAGE_SIZE,
         offset: 0,
+        ...(seedRunId ? { seedRunId } : {}),
         search: searchQuery,
         genre: selectedGenre,
       },
@@ -2104,11 +2162,14 @@
       setError: (message) => {
         discoverLoadError = message;
       },
+      isCurrent: () => hasActiveDiscoverFilter && activeDiscoverFilterKey === key,
       onSuccess: (result) => {
         filteredDiscoverBooks = result.items;
         filteredDiscoverOffset = result.items.length;
         filteredDiscoverHasMore = result.hasMore;
         filteredDiscoverLoadedKey = key;
+        filteredDiscoverSeedRunId =
+          result.recommendationRunId || seedRunId;
         filteredDiscoverPending = false;
         discoverVisibleCount = DISCOVER_PAGE_SIZE;
         recommendationsImmediate = true;
@@ -2118,6 +2179,7 @@
         filteredDiscoverOffset = 0;
         filteredDiscoverHasMore = false;
         filteredDiscoverLoadedKey = key;
+        filteredDiscoverSeedRunId = "";
         filteredDiscoverPending = false;
       },
     });
@@ -2157,11 +2219,15 @@
     const filteredMode = hasActiveDiscoverFilter;
     const expectedFilterKey = activeDiscoverFilterKey;
     const offset = filteredMode ? filteredDiscoverOffset : unfilteredDiscoverOffset;
+    const seedRunId = filteredMode
+      ? filteredDiscoverSeedRunId
+      : discoverSeedRunId || (data.recommendation_run_id ?? "").trim();
     await runPagedRecommendationsRequest<PageBook>({
       query: {
         status: "recommended",
         limit: DISCOVER_PAGE_SIZE,
         offset,
+        ...(seedRunId ? { seedRunId } : {}),
         ...(filteredMode
           ? {
               search: discoverSearch.trim(),
@@ -2192,6 +2258,9 @@
           filteredDiscoverBooks = appended.items;
           filteredDiscoverOffset = appended.nextOffset;
           filteredDiscoverHasMore = result.hasMore;
+          if (result.recommendationRunId) {
+            filteredDiscoverSeedRunId = result.recommendationRunId;
+          }
         } else {
           const appended = appendPagedBooks({
             current: additionalDiscoverBooks,
@@ -2202,6 +2271,9 @@
           additionalDiscoverBooks = appended.items;
           unfilteredDiscoverOffset = appended.nextOffset;
           unfilteredDiscoverHasMore = result.hasMore;
+          if (!discoverSeedRunId && result.recommendationRunId) {
+            discoverSeedRunId = result.recommendationRunId;
+          }
         }
         recommendationsImmediate = true;
         discoverVisibleCount = wasEmptyBeforeLoad
@@ -2353,7 +2425,7 @@
   }
 
   function getBookRunId(bookId: number) {
-    const book = allBooks.find((item) => item.id === bookId);
+    const book = findActiveBook(bookId);
     return activeView === "discover" && book?.status === "recommended"
       ? String(book.recommendation_run_id || "").trim()
       : "";
@@ -2494,8 +2566,9 @@
     candidateId: number,
     eventType: "visible" | "detail_open" | "source_open" | "librarr_search" | "librarr_import",
     metadata: Record<string, unknown> = {},
+    explicitRunId?: string,
   ) {
-    const book = allBooks.find((item) => item.id === candidateId);
+    const book = findActiveBook(candidateId);
     if (
       eventType === "visible" &&
       (activeView !== "discover" || book?.status !== "recommended")
@@ -2503,9 +2576,11 @@
       return;
     }
     const runId =
-      activeView === "discover" && book?.status === "recommended"
-        ? String(book.recommendation_run_id || "")
-        : "";
+      explicitRunId !== undefined
+        ? explicitRunId.trim()
+        : activeView === "discover" && book?.status === "recommended"
+          ? String(book.recommendation_run_id || "").trim()
+          : "";
     telemetry.enqueue({
       candidate_id: candidateId,
       event_type: eventType,
@@ -2514,25 +2589,34 @@
     });
   }
 
+  const trackedVisibleExposures = new Set<string>();
   function trackRecommendation(
     node: HTMLElement,
-    detail: { candidateId: number; enabled: boolean },
+    detail: { candidateId: number; enabled: boolean; runId?: string },
   ) {
     let currentDetail = detail;
-    let sent = false;
     let subscription: ReturnType<typeof onceVisible> | null = null;
+    const resolveExposureKey = (target: { candidateId: number; runId?: string }) =>
+      `${target.candidateId}:${(target.runId ?? "").trim() || "__untracked__"}`;
     const stopObservation = () => {
       subscription?.destroy();
       subscription = null;
     };
     const markVisible = () => {
       subscription = null;
-      if (sent || !currentDetail.enabled) return;
-      sent = true;
-      recordBookEvent(currentDetail.candidateId, "visible");
+      const exposureKey = resolveExposureKey(currentDetail);
+      if (!currentDetail.enabled || trackedVisibleExposures.has(exposureKey)) return;
+      trackedVisibleExposures.add(exposureKey);
+      recordBookEvent(
+        currentDetail.candidateId,
+        "visible",
+        {},
+        currentDetail.runId,
+      );
     };
     const syncObservation = () => {
-      if (sent || !currentDetail.enabled) {
+      const exposureKey = resolveExposureKey(currentDetail);
+      if (!currentDetail.enabled || trackedVisibleExposures.has(exposureKey)) {
         stopObservation();
         return;
       }
@@ -2542,9 +2626,12 @@
     };
     syncObservation();
     return {
-      update(nextDetail: { candidateId: number; enabled: boolean }) {
-        if (nextDetail.candidateId !== currentDetail.candidateId) {
-          sent = false;
+      update(nextDetail: {
+        candidateId: number;
+        enabled: boolean;
+        runId?: string;
+      }) {
+        if (resolveExposureKey(nextDetail) !== resolveExposureKey(currentDetail)) {
           stopObservation();
         }
         currentDetail = nextDetail;
@@ -2570,6 +2657,16 @@
     const nextProfileId = data.user?.profile_id;
     if (previousProfileId === nextProfileId) return;
     previousProfileId = nextProfileId;
+    trackedVisibleExposures.clear();
+    telemetry.setProfileId(nextProfileId);
+    bookStatusOverrides = {};
+    discoverSearch = "";
+    savedSearch = "";
+    decisionsSearch = "";
+    discoverGenre = "";
+    savedGenre = "";
+    decisionsGenre = "";
+    selectedDigestIds = new Set();
     workspaceCatalogQuality = data.catalogQuality ?? EMPTY_CATALOG_QUALITY;
     catalogPollerControls?.reset();
     localScanningQueued = false;
@@ -2618,11 +2715,13 @@
 
   $effect(() => {
     const nextBooks = data.books;
+    const nextRunId = (data.recommendation_run_id ?? "").trim();
     const nextRecommendationsHasMore = Boolean(data.recommendations_has_more);
     const nextDecisions = data.decisions;
     const nextDecisionsHasMore = Boolean(data.decisions_has_more);
     if (
       previousDataBooks === nextBooks &&
+      previousDataRunId === nextRunId &&
       previousDataRecommendationsHasMore === nextRecommendationsHasMore &&
       previousDataDecisions === nextDecisions &&
       previousDataDecisionsHasMore === nextDecisionsHasMore
@@ -2633,10 +2732,15 @@
     const prevDecisions = untrack(() => additionalDecisionBooks);
     const prevDiscoverHasMore = untrack(() => unfilteredDiscoverHasMore);
     const prevDecisionsOverride = untrack(() => decisionsHasMoreOverride);
+    const runIdChanged = previousDataRunId !== nextRunId;
     previousDataBooks = nextBooks;
+    previousDataRunId = nextRunId;
     previousDataRecommendationsHasMore = nextRecommendationsHasMore;
     previousDataDecisions = nextDecisions;
     previousDataDecisionsHasMore = nextDecisionsHasMore;
+    if (runIdChanged) {
+      discoverSeedRunId = nextRunId;
+    }
     workspaceBooks = nextBooks;
     workspaceDecisions = nextDecisions;
     detachedBooks = new Map();
@@ -2755,11 +2859,15 @@
       filteredDiscoverOffset = 0;
       filteredDiscoverHasMore = false;
       filteredDiscoverLoadedKey = "";
+      filteredDiscoverSeedRunId = "";
       discoverLoading = false;
       discoverLoadError = "";
       return;
     }
     if (loadedKey === key) return;
+    discoverFilterAbortController?.abort();
+    discoverFilterAbortController = null;
+    filteredDiscoverSeedRunId = "";
     filteredDiscoverPending = true;
     discoverLoadError = "";
     discoverFilterDebounceTimer = setTimeout(() => {
@@ -2946,9 +3054,15 @@
             annotations: { readOnlyHint: false, untrustedContentHint: false },
             async execute(input: unknown) {
               const id = Number((input as { id?: unknown })?.id);
-              const targetBook = allBooks.find(
-                (book) => book.id === id && book.status === "recommended",
-              );
+              const candidateBook = Number.isInteger(id)
+                ? findActiveBook(id)
+                : undefined;
+              const targetBook =
+                candidateBook?.status === "recommended"
+                  ? candidateBook
+                  : allBooks.find(
+                      (book) => book.id === id && book.status === "recommended",
+                    );
               if (!Number.isInteger(id) || !targetBook)
                 throw new Error("Choose a current recommendation ID.");
               const body = new URLSearchParams({
@@ -3444,7 +3558,18 @@
             {@const formattedRank = Number(book.score).toFixed(1)}
             <article
               data-book-card={book.id}
-              use:trackRecommendation={{ candidateId: book.id, enabled: view === "discover" && book.status === "recommended" }}
+              use:trackRecommendation={{
+                candidateId: book.id,
+                enabled:
+                  view === "discover" &&
+                  book.status === "recommended" &&
+                  (!hasActiveDiscoverFilter ||
+                    filteredDiscoverLoadedKey === activeDiscoverFilterKey),
+                runId:
+                  view === "discover" && book.status === "recommended"
+                    ? book.recommendation_run_id
+                    : "",
+              }}
               out:fade={{ duration: motionDuration(160) }}
               animate:flip={{ duration: motionDuration(360) }}
               class={`relative isolate card group grid min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 ${openReadMenuId === book.id ? "z-30 overflow-visible" : "overflow-hidden"} sm:grid-cols-[10rem_minmax(0,1fr)] ${index === 0 && view === "discover" ? "lg:col-span-2 lg:grid-cols-[12rem_minmax(0,1fr)]" : ""}`}

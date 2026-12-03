@@ -39,36 +39,59 @@ export const GET: RequestHandler = async ({ url }) => {
   if (parsed.data.search) params.set("search", parsed.data.search);
   if (parsed.data.genre) params.set("genre", parsed.data.genre);
   try {
-    const { data: items, headers } = await engineWithHeaders<Recommendation[]>(
-      `/api/recommendations?${params.toString()}`,
-    );
+    const { data: rawData, headers } = await engineWithHeaders<
+      Recommendation[] | { items?: Recommendation[]; has_more?: unknown; recommendation_run_id?: unknown }
+    >(`/api/recommendations?${params.toString()}`);
+    const items = Array.isArray(rawData)
+      ? rawData
+      : Array.isArray(rawData?.items)
+        ? rawData.items
+        : [];
     const hasMoreHeader = headers.get("x-bookward-has-more")?.trim().toLowerCase();
     const has_more =
       hasMoreHeader === "true"
         ? true
         : hasMoreHeader === "false"
           ? false
-          : items.length >= parsed.data.limit;
+          : !Array.isArray(rawData) && typeof rawData?.has_more === "boolean"
+            ? rawData.has_more
+            : items.length >= parsed.data.limit;
+    const rawRunId =
+      headers.get("x-bookward-recommendation-run")?.trim() ||
+      (!Array.isArray(rawData) && typeof rawData?.recommendation_run_id === "string"
+        ? rawData.recommendation_run_id.trim()
+        : "");
+    const mappedItems = items.slice(0, parsed.data.limit).map((item) =>
+      toPageBook({
+        ...item,
+        recommendation_run_id:
+          item.status === "recommended"
+            ? (item.recommendation_run_id || rawRunId || "")
+            : "",
+      }),
+    );
+    const hasRecommendedExposure = mappedItems.some(
+      (item) => item.status === "recommended",
+    );
+    const recommendation_run_id = hasRecommendedExposure
+      ? (mappedItems.find(
+          (item) => item.status === "recommended" && item.recommendation_run_id,
+        )?.recommendation_run_id ||
+          rawRunId ||
+          "")
+      : "";
     const responseHeaders = new Headers();
     if (hasMoreHeader === "true" || hasMoreHeader === "false") {
       responseHeaders.set("X-Bookward-Has-More", hasMoreHeader);
     }
-    const runId = headers.get("x-bookward-recommendation-run")?.trim() ?? "";
-    if (runId) {
-      responseHeaders.set("X-Bookward-Recommendation-Run", runId);
+    if (recommendation_run_id) {
+      responseHeaders.set("X-Bookward-Recommendation-Run", recommendation_run_id);
     }
     return Response.json(
       {
-        items: items.slice(0, parsed.data.limit).map((item) =>
-          toPageBook({
-            ...item,
-            recommendation_run_id:
-              item.status === "recommended"
-                ? (item.recommendation_run_id || runId || "")
-                : "",
-          }),
-        ),
+        items: mappedItems,
         has_more,
+        recommendation_run_id,
       },
       { headers: responseHeaders },
     );

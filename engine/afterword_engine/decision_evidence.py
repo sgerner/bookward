@@ -1526,7 +1526,8 @@ def _candidate_snapshot_json(item: Mapping[str, Any]) -> tuple[str, str]:
     return _canonical_json(minimal).decode("utf-8"), "minimal"
 
 
-_NON_DISCOVERY_EXPOSURE_STATUSES = frozenset(
+DISCOVERY_RUN_STATUSES = frozenset({"", "recommended", "all"})
+NON_DISCOVERY_ITEM_STATUSES = frozenset(
     {
         "new",
         "saved",
@@ -1540,16 +1541,70 @@ _NON_DISCOVERY_EXPOSURE_STATUSES = frozenset(
 )
 
 
-def _is_discovery_exposure_item(item: Mapping[str, Any]) -> bool:
+def parse_run_metadata(raw_metadata: Any) -> dict[str, Any] | None:
+    """Parse stored recommendation run metadata into a mapping, or return ``None`` when malformed."""
+
+    if raw_metadata is None or raw_metadata == "":
+        return {}
+    if isinstance(raw_metadata, str):
+        try:
+            parsed = json.loads(raw_metadata)
+        except (TypeError, ValueError):
+            return None
+    elif isinstance(raw_metadata, Mapping):
+        parsed = raw_metadata
+    else:
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    return dict(parsed)
+
+
+def is_discovery_run_metadata(raw_metadata: Any) -> bool:
+    """Return True when run metadata belongs to a discovery recommendation run."""
+
+    parsed = parse_run_metadata(raw_metadata)
+    if parsed is None:
+        return False
+    status = parsed.get("status")
+    if status is None:
+        return True
+    return isinstance(status, str) and status.strip() in DISCOVERY_RUN_STATUSES
+
+
+def is_discovery_exposure_item(item: Mapping[str, Any]) -> bool:
+    """Return True when a candidate item represents an eligible discovery exposure."""
+
+    if not isinstance(item, Mapping):
+        return False
     raw_status = item.get("status")
     if raw_status is None:
         return True
     if not isinstance(raw_status, str):
         return False
     cleaned = raw_status.strip()
-    if cleaned in _NON_DISCOVERY_EXPOSURE_STATUSES:
+    if cleaned in NON_DISCOVERY_ITEM_STATUSES:
         return False
     return cleaned in {"", "recommended"}
+
+
+def is_discovery_exposure_snapshot(raw_snapshot: Any) -> bool:
+    """Return True when an archived candidate snapshot belongs to an eligible discovery exposure."""
+
+    if raw_snapshot is None or raw_snapshot == "":
+        return True
+    if isinstance(raw_snapshot, str):
+        try:
+            parsed = json.loads(raw_snapshot)
+        except (TypeError, ValueError):
+            return False
+    elif isinstance(raw_snapshot, Mapping):
+        parsed = raw_snapshot
+    else:
+        return False
+    if not isinstance(parsed, Mapping):
+        return False
+    return is_discovery_exposure_item(parsed)
 
 
 def archive_served_exposures(
@@ -1565,7 +1620,7 @@ def archive_served_exposures(
 
     if isinstance(offset, bool) or int(offset) < 0:
         raise ValueError("Recommendation offset must be a non-negative integer")
-    items = [item for item in recommendations if _is_discovery_exposure_item(item)]
+    items = [item for item in recommendations if is_discovery_exposure_item(item)]
     if len(items) > MAX_EXPOSURES_PER_RUN:
         LOGGER.warning("Recommendation evidence exposure cap exceeded")
         return 0
