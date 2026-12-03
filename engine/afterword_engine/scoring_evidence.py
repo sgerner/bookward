@@ -1396,7 +1396,8 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
 def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any]:
     """Deterministically replay a scoring batch archive including candidate-scoped shelf boosts."""
 
-    from .ranking import rank_candidates
+    from .ranking import rank_candidates_with_profile
+    from .read_profile import prepare_read_profile
 
     if not isinstance(record_or_decision, Mapping):
         raise ValueError("Scoring batch record must be a mapping")
@@ -1423,10 +1424,20 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
 
     rated_reads = [dict(item) for item in decision.get("rated_read_inputs") or []]
     candidate_inputs = [dict(item) for item in decision.get("candidate_inputs") or []]
-    read_vectors = [vector_map[("read", int(item["id"]))] for item in rated_reads]
-    candidate_vectors = [
-        vector_map[("candidate", int(item["id"]))] for item in candidate_inputs
-    ]
+    read_vectors = []
+    for item in rated_reads:
+        read_key = ("read", int(item["id"]))
+        if read_key not in vector_map:
+            raise ValueError(f"Missing archived read vector for id={int(item['id'])}")
+        read_vectors.append(vector_map[read_key])
+    candidate_vectors = []
+    for item in candidate_inputs:
+        candidate_key = ("candidate", int(item["id"]))
+        if candidate_key not in vector_map:
+            raise ValueError(
+                f"Missing archived candidate vector for id={int(item['id'])}"
+            )
+        candidate_vectors.append(vector_map[candidate_key])
 
     archived_outputs = list(decision.get("candidate_outputs") or [])
     input_selection = decision.get("input_selection")
@@ -1503,12 +1514,15 @@ def replay_scoring_batch(record_or_decision: Mapping[str, Any]) -> dict[str, Any
             or policy_version.endswith(("-v1", "-v2"))
         )
     )
-    ranked = rank_candidates(
+    read_profile = prepare_read_profile(
         rated_reads,
         read_vectors,
+        legacy_author_keys=use_legacy_author_keys,
+    )
+    ranked = rank_candidates_with_profile(
+        read_profile,
         candidate_inputs,
         candidate_vectors,
-        legacy_author_keys=use_legacy_author_keys,
     )
     replayed_outputs: list[dict[str, Any]] = []
     for candidate in ranked:
