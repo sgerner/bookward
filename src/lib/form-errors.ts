@@ -1,5 +1,9 @@
 import { enhance, type SubmitFunction } from '$app/forms';
 import { tick } from 'svelte';
+import { actionResultMessage } from '#lib/action-result-message.js';
+
+type EnhanceCallback = Exclude<Awaited<ReturnType<SubmitFunction>>, void>;
+export type EnhanceResult = Parameters<EnhanceCallback>[0]['result'];
 
 export type FieldErrorMap = Record<string, string>;
 
@@ -7,10 +11,19 @@ export type StructuredFormState = {
 	formId?: string;
 	error?: boolean;
 	credentialError?: boolean;
+	rateLimited?: boolean;
 	message?: string;
 	fieldErrors?: FieldErrorMap;
 	values?: Record<string, string>;
 } | null | undefined;
+
+export type FormIdContext = {
+	action?: URL | null;
+	formData?: FormData | null;
+	formElement?: HTMLFormElement | null;
+};
+
+export type FormIdResolver = string | ((context: FormIdContext) => string);
 
 export function fieldError(
 	form: StructuredFormState,
@@ -73,33 +86,81 @@ export function conciseFieldErrorToast(form: StructuredFormState): string {
 		: 'Fix the highlighted field and try again.';
 }
 
-export function focusFirstInvalidControl(formElement: HTMLFormElement | null | undefined): boolean {
+function openAncestorDetails(element: Element | null | undefined): void {
+	let details = element?.closest?.('details') ?? null;
+	while (details) {
+		details.open = true;
+		details = details.parentElement?.closest?.('details') ?? null;
+	}
+}
+
+export function actionFormId(
+	action?: URL | null,
+	formElement?: HTMLFormElement | null
+): string {
+	if (action) {
+		for (const key of action.searchParams.keys()) {
+			if (key.startsWith('/') && key.length > 1) return key.slice(1);
+		}
+	}
+	const rawAction = formElement?.getAttribute?.('action') ?? '';
+	const slashIndex = rawAction.indexOf('?/');
+	if (slashIndex !== -1) {
+		return rawAction.slice(slashIndex + 2).split('&')[0] ?? '';
+	}
+	return '';
+}
+
+export function focusFirstInvalidControl(
+	formElement: HTMLFormElement | null | undefined,
+	fallbackSubmitter?: HTMLElement | null
+): boolean {
 	if (!formElement) return false;
 	const invalid = formElement.querySelector<HTMLElement>('[aria-invalid="true"]:not(:disabled)');
 	if (invalid) {
-		let details = invalid.closest('details');
-		while (details) {
-			details.open = true;
-			details = details.parentElement?.closest('details') ?? null;
-		}
+		openAncestorDetails(invalid);
 		invalid.focus();
 		return true;
 	}
 	const alert = formElement.querySelector<HTMLElement>('[role="alert"]');
-	if (alert) {
-		let details = alert.closest('details');
-		while (details) {
-			details.open = true;
-			details = details.parentElement?.closest('details') ?? null;
-		}
+	openAncestorDetails(alert ?? formElement);
+
+	const doc = formElement.ownerDocument;
+	const active = doc?.activeElement ?? null;
+	const lostFocus =
+		!active ||
+		active === doc?.body ||
+		active === doc?.documentElement ||
+		(typeof active === 'object' && 'isConnected' in active && active.isConnected === false) ||
+		(typeof active === 'object' &&
+			'hasAttribute' in active &&
+			typeof (active as HTMLElement).hasAttribute === 'function' &&
+			(active as HTMLElement).hasAttribute('disabled'));
+	const submitter =
+		fallbackSubmitter ??
+		(lostFocus
+			? formElement.querySelector<HTMLElement>(
+					'button[type="submit"]:not(:disabled), input[type="submit"]:not(:disabled)'
+				)
+			: null);
+	if (
+		submitter &&
+		submitter.isConnected !== false &&
+		!submitter.hasAttribute?.('disabled') &&
+		(lostFocus || active === submitter)
+	) {
+		submitter.focus({ preventScroll: true });
 	}
 	return false;
 }
 
-type EnhanceCallback = Exclude<Awaited<ReturnType<SubmitFunction>>, void>;
-export type EnhanceResult = Parameters<EnhanceCallback>[0]['result'];
-
 export type EnhanceValidatedFormOptions = {
+	formId?: FormIdResolver;
+	setFormError?: (state: NonNullable<StructuredFormState> | null) => void;
+	shouldCancel?: (params: {
+		submitter: HTMLElement | null;
+		formElement: HTMLFormElement;
+	}) => boolean;
 	onStart?: () => void;
 	onResult?: (result: EnhanceResult) => void | Promise<void>;
 	onFinish?: () => void;
@@ -110,20 +171,73 @@ export function enhanceValidatedForm(
 	options: EnhanceValidatedFormOptions = {}
 ) {
 	let currentOptions = options;
+	let pending = false;
 	formElement.noValidate = true;
 
-	const submit: SubmitFunction = () => {
+	const submit: SubmitFunction = (input) => {
+		const { action, formData, formElement: submittedForm, submitter: rawSubmitter, cancel } =
+			input ?? {};
+		const targetForm = submittedForm ?? formElement;
+		const submitter = rawSubmitter ?? null;
 		const activeOptions = currentOptions;
+		if (
+			pending ||
+			activeOptions.shouldCancel?.({ submitter, formElement: targetForm }) ||
+			submitter?.getAttribute?.('aria-disabled') === 'true'
+		) {
+			cancel?.();
+			return;
+		}
+		pending = true;
+		const doc = targetForm?.ownerDocument;
+		const hadSubmitterFocus = Boolean(submitter && doc?.activeElement === submitter);
 		activeOptions.onStart?.();
+		const resolvedFormId = activeOptions.setFormError
+			? typeof activeOptions.formId === 'function'
+				? activeOptions.formId({ action, formData, formElement: targetForm })
+				: activeOptions.formId || actionFormId(action, targetForm)
+			: '';
+
 		return async ({ result, update }) => {
 			try {
 				await activeOptions.onResult?.(result);
-				await update({ reset: result.type === 'success' });
-				if (result.type === 'failure') {
+				if (result.type === 'error' && activeOptions.setFormError) {
+					activeOptions.setFormError({
+						formId: resolvedFormId,
+						error: true,
+						message: actionResultMessage(result),
+						fieldErrors: {}
+					});
 					await tick();
-					focusFirstInvalidControl(formElement);
+					focusFirstInvalidControl(targetForm, hadSubmitterFocus ? submitter : null);
+					return;
 				}
+				activeOptions.setFormError?.(null);
+				await update({ reset: result.type === 'success' });
+				if (
+					(result.type === 'failure' || result.type === 'error') &&
+					targetForm?.isConnected !== false
+				) {
+					await tick();
+					focusFirstInvalidControl(targetForm, hadSubmitterFocus ? submitter : null);
+				}
+			} catch (error) {
+				if (!activeOptions.setFormError) {
+					throw error;
+				}
+				activeOptions.setFormError({
+					formId: resolvedFormId,
+					error: true,
+					message:
+						error instanceof Error && error.message.trim()
+							? error.message
+							: actionResultMessage({ type: 'error', error }),
+					fieldErrors: {}
+				});
+				await tick();
+				focusFirstInvalidControl(targetForm, hadSubmitterFocus ? submitter : null);
 			} finally {
+				pending = false;
 				activeOptions.onFinish?.();
 			}
 		};
@@ -136,6 +250,7 @@ export function enhanceValidatedForm(
 			currentOptions = nextOptions;
 		},
 		destroy() {
+			pending = false;
 			enhanced?.destroy?.();
 			formElement.noValidate = false;
 		}
