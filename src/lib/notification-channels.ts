@@ -290,6 +290,17 @@ export function createNotificationChannels(
 			if (announcedUndo?.key === key) announcedUndo = null;
 			emit();
 		},
+		dismissAll() {
+			const hadActive = Boolean(transientNotice || undoBanners.length);
+			clearTimer();
+			resetPauseFlags();
+			if (!hadActive) return false;
+			transientNotice = null;
+			undoBanners = [];
+			announcedUndo = null;
+			emit();
+			return true;
+		},
 		clearUndoKey(key: string) {
 			if (!undoBanners.some((banner) => banner.key === key)) return;
 			undoBanners = undoBanners.filter((banner) => banner.key !== key);
