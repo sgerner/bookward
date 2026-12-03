@@ -2298,7 +2298,11 @@ def _candidate_fields_complete(candidate: dict[str, Any]) -> bool:
         and str(candidate.get("release_date") or "").strip()
         and cover_url
         and not is_weak_cover_url(cover_url)
-        and safe_cover_url(cover_url, str(candidate.get("source_url") or ""))
+        and safe_cover_url(
+            cover_url,
+            str(candidate.get("source_url") or ""),
+            str(candidate.get("source_root") or ""),
+        )
     )
 
 

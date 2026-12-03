@@ -1431,7 +1431,15 @@ async def handle_job(kind: str):
                     (kind,),
                 )
             }
-            url_changed = current["url"] != started_url
+            promoted_url = (
+                str(source.get("_promoted_url") or "").strip()
+                if isinstance(source, dict)
+                else ""
+            )
+            allowed_urls = (
+                {started_url, promoted_url} if promoted_url else {started_url}
+            )
+            url_changed = current["url"] not in allowed_urls
             lifecycle_changed = current["lifecycle"] != started_lifecycle
             filters_changed = (
                 normalize_source_filters(current.get("filters")) != started_filters
@@ -3826,7 +3834,7 @@ def _overview_decision_archive_in_snapshot(
     decisions: list[dict[str, Any]] = []
     if page_ids:
         full_fields = (
-            "c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
+            "c.*,s.name source_name,s.url _source_feed_url,COALESCE(s.enabled, 0) source_enabled,"
             f"q.metadata_confidence,{quality_identity}"
         )
         query, params = _decision_archive_query(
@@ -5089,7 +5097,7 @@ def _recommendation_rows(
             params.extend(statuses)
     projection = _candidate_quality_identity_projection(connection)
     select_fields = (
-        f"c.*,s.name source_name,COALESCE(s.enabled, 0) source_enabled,"
+        f"c.*,s.name source_name,s.url _source_feed_url,COALESCE(s.enabled, 0) source_enabled,"
         f"q.metadata_confidence,{projection}"
     )
     if is_decision_archive:
@@ -5183,13 +5191,55 @@ def _recommendation_rows(
 
 
 def _format_recommendation_urls(items):
+    missing_source_ids = {
+        int(item["source_id"])
+        for item in items
+        if item.get("source_id") is not None
+        and "_source_feed_url" not in item
+        and "_eligible_source_feed_url" not in item
+        and "source_feed_url" not in item
+    }
+    source_urls_by_id: dict[int, str] = {}
+    if missing_source_ids:
+        placeholders = ",".join("?" for _ in missing_source_ids)
+        try:
+            source_urls_by_id = {
+                int(src["id"]): str(src["url"] or "")
+                for src in rows(
+                    f"SELECT id, url FROM sources WHERE id IN ({placeholders})",
+                    tuple(missing_source_ids),
+                )
+            }
+        except sqlite3.OperationalError:
+            source_urls_by_id = {}
     for item in items:
         source_url = item.get("source_url", "")
+        primary_feed_url = item.pop("_source_feed_url", None)
+        eligible_feed_url = item.pop("_eligible_source_feed_url", None)
+        explicit_feed_url = item.get("source_feed_url", "")
+        fallback_id_url = (
+            source_urls_by_id.get(int(item["source_id"]), "")
+            if item.get("source_id") is not None
+            else ""
+        )
+        feed_urls = tuple(
+            dict.fromkeys(
+                str(candidate_url)
+                for candidate_url in (
+                    eligible_feed_url,
+                    primary_feed_url,
+                    explicit_feed_url,
+                    fallback_id_url,
+                )
+                if candidate_url
+            )
+        )
         item["cover_url"] = fallback_cover_url(
             item["title"],
             item["author"],
             item.get("cover_url", ""),
             source_url,
+            feed_urls[0] if len(feed_urls) == 1 else feed_urls,
         )
         item["source_url"] = canonical_book_source_url(
             item["title"],
@@ -7504,7 +7554,7 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
             raw_delivery_rows = [
                 dict(item)
                 for item in connection.execute(
-                    f"SELECT c.*,s.name source_name,COALESCE(s.enabled,0) source_enabled,"
+                    f"SELECT c.*,s.name source_name,s.url _source_feed_url,COALESCE(s.enabled,0) source_enabled,"
                     f"q.metadata_confidence,{projection} "
                     "FROM candidates c "
                     "LEFT JOIN sources s ON s.id=c.source_id "
