@@ -32,20 +32,16 @@ from .database import (
     DEFAULT_SOURCE_URLS,
     JobClaimError,
     RestoreEpochError,
-    SupersededEmbeddingTargetError,
-    bind_embedding_target_fence,
     bind_request_restore_epoch,
-    bump_embedding_target_generation,
-    configured_embedding_target,
     connect,
     database_lock,
     demote_orphaned_recommended_candidates,
-    embedding_target_generation,
     fenced_async,
     initialize,
     normalize_key,
     private_setting,
     private_settings,
+    profile_restore_generation,
     purge_demo_reads,
     recompute_candidate_sources,
     reset_profile_history,
@@ -55,6 +51,7 @@ from .database import (
     transaction,
     upsert_setting,
     upsert_settings,
+    verify_restore_fence,
 )
 from .backups import (
     BackupError,
@@ -110,11 +107,13 @@ from .opml import (
     OPMLTooLargeError,
     export_sources_opml,
     import_opml_sources,
+    shutdown_opml_resolver,
 )
 from .jobs import (
     enqueue_job,
     fenced_write_transaction,
     run_fenced_write_stage,
+    verify_active_job_claim,
     worker_loop,
 )
 from .scoring import cached_vectors, rebuild_all_embeddings, score_all, _vector_dimensions
@@ -613,31 +612,6 @@ def enqueue_followup_job(kind: str):
         return job_id
 
 
-def _enqueue_superseded_followup_job(kind: str) -> str:
-    """Ensure a single queued continuation exists when embedding settings supersede a job."""
-
-    with fenced_write_transaction(check_embedding_target=False) as con:
-        if kind == "score":
-            existing_rebuild = con.execute(
-                "SELECT id FROM jobs WHERE kind='rebuild_embeddings' "
-                "AND status IN ('queued','running') LIMIT 1"
-            ).fetchone()
-            if existing_rebuild:
-                return str(existing_rebuild["id"])
-        existing = con.execute(
-            "SELECT id FROM jobs WHERE kind=? AND status='queued' LIMIT 1",
-            (kind,),
-        ).fetchone()
-        if existing:
-            return str(existing["id"])
-        job_id = str(uuid.uuid4())
-        con.execute(
-            "INSERT INTO jobs(id,kind,status) VALUES(?,?,'queued')",
-            (job_id, kind),
-        )
-        return job_id
-
-
 def _get_quality_recovery_setting_float(key: str) -> float | None:
     raw = private_setting(key, "").strip()
     if not raw:
@@ -708,8 +682,10 @@ def queue_digest_if_due():
     """Schedule a digest immediately after scoring, when its window is open."""
 
     try:
+        verify_restore_fence(for_write=True)
+        verify_active_job_claim()
         if digest_is_due(private_settings()) and not active_job("digest"):
-            with fenced_write_transaction(check_embedding_target=False) as con:
+            with fenced_write_transaction() as con:
                 existing = con.execute(
                     "SELECT id FROM jobs WHERE kind='digest' AND status IN ('queued','running') LIMIT 1"
                 ).fetchone()
@@ -1014,12 +990,7 @@ def _enqueue_post_audit_jobs(*, check_followup: bool = True) -> None:
 
 
 def _prune_stale_embeddings(backend: str, model: str) -> None:
-    with fenced_write_transaction(check_embedding_target=True) as con:
-        active_backend, active_model, _ = configured_embedding_target(con)
-        if (active_backend, active_model) != (backend, model):
-            raise SupersededEmbeddingTargetError(
-                f"Embedding target changed before pruning ({backend}/{model} -> {active_backend}/{active_model})"
-            )
+    with fenced_write_transaction() as con:
         con.execute(
             "DELETE FROM embeddings WHERE backend != ? OR model != ?",
             (backend, model),
@@ -1175,18 +1146,9 @@ def _record_source_scan_error(source_id: int, message: str) -> None:
         )
 
 
-def _load_job_settings() -> tuple[dict[str, Any], tuple[str, str, str], int]:
-    target_gen = embedding_target_generation()
-    loaded_config = private_settings()
-    target = configured_embedding_target(private=loaded_config)
-    return loaded_config, target, target_gen
-
-
 @fenced_async
 async def handle_job(kind: str):
-    config, started_target, started_target_gen = await asyncio.to_thread(
-        _load_job_settings
-    )
+    config = await asyncio.to_thread(private_settings)
     if kind == "read_work_identities":
         result = await refresh_read_work_identities()
         if result["remaining"] or result["matched"]:
@@ -1274,56 +1236,23 @@ async def handle_job(kind: str):
         # Embedding vectors are model-specific. Rebuild the selected provider's
         # set first, then remove incompatible vectors only after success so an
         # unavailable remote provider cannot erase the previous cache.
-        try:
-            with bind_embedding_target_fence(
-                started_target, generation=started_target_gen
-            ):
-                result = await rebuild_all_embeddings(
-                    config.get("embedding_backend"),
-                    config.get("embedding_model"),
-                    config.get("embedding_url"),
-                    config.get("embedding_api_key"),
-                )
-                await run_fenced_write_stage(
-                    _prune_stale_embeddings,
-                    result["backend"],
-                    result["model"],
-                    check_embedding_target=True,
-                )
-        except SupersededEmbeddingTargetError:
-            followup_job_id = await run_fenced_write_stage(
-                _enqueue_superseded_followup_job,
-                "rebuild_embeddings",
-            )
-            return {
-                "embeddings": 0,
-                "scored": 0,
-                "superseded": True,
-                "followup_job_id": followup_job_id,
-            }
+        result = await rebuild_all_embeddings(
+            config.get("embedding_backend"),
+            config.get("embedding_model"),
+            config.get("embedding_url"),
+            config.get("embedding_api_key"),
+        )
+        await run_fenced_write_stage(
+            _prune_stale_embeddings, result["backend"], result["model"]
+        )
         return {"embeddings": result["embeddings"], "scored": result["scored"]}
     if kind == "score":
-        try:
-            with bind_embedding_target_fence(
-                started_target, generation=started_target_gen
-            ):
-                scored = await score_all(
-                    config.get("embedding_backend"),
-                    config.get("embedding_model"),
-                    config.get("embedding_url"),
-                    config.get("embedding_api_key"),
-                )
-        except SupersededEmbeddingTargetError:
-            followup_job_id = await run_fenced_write_stage(
-                _enqueue_superseded_followup_job,
-                "score",
-            )
-            return {
-                "scored": 0,
-                "digest_job_id": None,
-                "superseded": True,
-                "followup_job_id": followup_job_id,
-            }
+        scored = await score_all(
+            config.get("embedding_backend"),
+            config.get("embedding_model"),
+            config.get("embedding_url"),
+            config.get("embedding_api_key"),
+        )
         digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
         return {"scored": scored, "digest_job_id": digest_job_id}
     if kind == "metadata":
@@ -1366,22 +1295,12 @@ async def handle_job(kind: str):
             quality,
         )
         if followup_job_id is None and quality.get("audited", 0) > 0:
-            try:
-                with bind_embedding_target_fence(
-                    started_target, generation=started_target_gen
-                ):
-                    scored = await score_all(
-                        config.get("embedding_backend"),
-                        config.get("embedding_model"),
-                        config.get("embedding_url"),
-                        config.get("embedding_api_key"),
-                    )
-            except SupersededEmbeddingTargetError:
-                await run_fenced_write_stage(
-                    _enqueue_superseded_followup_job,
-                    "score",
-                )
-                scored = 0
+            scored = await score_all(
+                config.get("embedding_backend"),
+                config.get("embedding_model"),
+                config.get("embedding_url"),
+                config.get("embedding_api_key"),
+            )
         else:
             scored = 0
         summary = await asyncio.to_thread(quality_summary)
@@ -1506,25 +1425,8 @@ async def handle_job(kind: str):
         await asyncio.to_thread(_enqueue_metadata_if_remaining)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         await asyncio.to_thread(_enqueue_post_audit_jobs)
-        try:
-            with bind_embedding_target_fence(
-                started_target, generation=started_target_gen
-            ):
-                scored = await score_all(
-                    config.get("embedding_backend"),
-                    config.get("embedding_model"),
-                    config.get("embedding_url"),
-                    config.get("embedding_api_key"),
-                )
-        except SupersededEmbeddingTargetError:
-            await run_fenced_write_stage(
-                _enqueue_superseded_followup_job,
-                "score",
-            )
-            scored = 0
-            digest_job_id = None
-        else:
-            digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
+        scored = await score_all(config.get("embedding_backend"),config.get("embedding_model"),config.get("embedding_url"),config.get("embedding_api_key"))
+        digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
         return {"collected":collected,"metadata":metadata,"quality":quality,"scored":scored,"source_id":source_id,"digest_job_id":digest_job_id}
     if kind in {"sync", "sync_due"}:
         total = 0
@@ -1586,25 +1488,8 @@ async def handle_job(kind: str):
         await asyncio.to_thread(_enqueue_metadata_if_remaining)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         await asyncio.to_thread(_enqueue_post_audit_jobs)
-        try:
-            with bind_embedding_target_fence(
-                started_target, generation=started_target_gen
-            ):
-                scored = await score_all(
-                    config.get("embedding_backend"),
-                    config.get("embedding_model"),
-                    config.get("embedding_url"),
-                    config.get("embedding_api_key"),
-                )
-        except SupersededEmbeddingTargetError:
-            await run_fenced_write_stage(
-                _enqueue_superseded_followup_job,
-                "score",
-            )
-            scored = 0
-            digest_job_id = None
-        else:
-            digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
+        scored = await score_all(config.get("embedding_backend"),config.get("embedding_model"),config.get("embedding_url"),config.get("embedding_api_key"))
+        digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
         return {"collected":total,"metadata":metadata,"quality":quality,"scored":scored,"errors":errors,"digest_job_id":digest_job_id}
     raise ValueError(f"Unsupported job kind: {kind}")
 
@@ -1645,7 +1530,10 @@ async def lifespan(app):
                 # from serving. Its worker retries initialization with backoff.
                 LOGGER.exception("Could not initialize profile %s during startup", profile_id)
     if not settings.enable_background_loops:
-        yield
+        try:
+            yield
+        finally:
+            shutdown_opml_resolver()
         return
     stop = asyncio.Event()
     worker = asyncio.create_task(worker_loop(handle_job, stop))
@@ -1681,6 +1569,7 @@ async def lifespan(app):
     try:
         yield
     finally:
+        shutdown_opml_resolver()
         stop.set()
         try:
             done, pending = await asyncio.wait(
@@ -1723,17 +1612,6 @@ app = FastAPI(title="Bookward Engine", version="0.1.0", lifespan=lifespan)
 async def handle_restore_epoch_error(_request: Request, _exc: RestoreEpochError):
     return JSONResponse(
         {"detail": "Profile database was restored during this request; retry the action."},
-        status_code=409,
-        headers={"cache-control": "private, no-store"},
-    )
-
-
-@app.exception_handler(SupersededEmbeddingTargetError)
-async def handle_superseded_embedding_target_error(
-    _request: Request, _exc: SupersededEmbeddingTargetError
-):
-    return JSONResponse(
-        {"detail": "Embedding settings changed during this request; retry the action."},
         status_code=409,
         headers={"cache-control": "private, no-store"},
     )
@@ -3360,6 +3238,7 @@ def _complete_tracked_recommendations(
                             api_url=llm_cfg["api_url"],
                             api_key=llm_cfg["api_key"],
                             model=llm_cfg["model"],
+                            background_on_miss=True,
                         )
                     except Exception as exc:
                         LOGGER.warning(
@@ -3999,6 +3878,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
 
 
 READING_HISTORY_SCORE_MAX_LIMIT = 200
+READING_HISTORY_SCORE_CONCURRENCY = 2
 _RATED_READ_VECTOR_CACHE_MAX_ENTRIES = 8
 # Bounded by entry count (8 LRU profiles/states); individual entries are not
 # size-capped and hold one frozen float64 vector per rated read in that profile.
@@ -4007,6 +3887,24 @@ _RATED_READ_VECTOR_CACHE_LOCK = threading.Lock()
 _RATED_READ_VECTOR_INFLIGHT_LOCKS: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[tuple[object, ...], list[Any]]
 ] = weakref.WeakKeyDictionary()
+_READING_HISTORY_SCORE_SEMAPHORES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]
+] = weakref.WeakKeyDictionary()
+
+
+@asynccontextmanager
+async def _reading_history_score_slot():
+    loop = asyncio.get_running_loop()
+    limit = max(1, int(READING_HISTORY_SCORE_CONCURRENCY))
+    with _RATED_READ_VECTOR_CACHE_LOCK:
+        cached = _READING_HISTORY_SCORE_SEMAPHORES.get(loop)
+        if cached is None or cached[0] != limit:
+            semaphore = asyncio.Semaphore(limit)
+            _READING_HISTORY_SCORE_SEMAPHORES[loop] = (limit, semaphore)
+        else:
+            semaphore = cached[1]
+    async with semaphore:
+        yield
 
 
 @asynccontextmanager
@@ -4086,13 +3984,33 @@ def _read_embedding_cache_digest(connection, backend: str, model: str) -> str:
 
 def _compute_rated_read_cache_keys(
     rated_reads: Sequence[dict[str, Any]],
-) -> tuple[tuple[str, str], str]:
+    *,
+    generation: int | None = None,
+) -> tuple[tuple[str, str, int], str]:
+    db_path = profile_database_path().resolve()
+    resolved_generation = (
+        profile_restore_generation(db_path)
+        if generation is None
+        else int(generation)
+    )
     tenant_key = (
         current_profile_id() or "legacy",
-        str(profile_database_path().resolve()),
+        str(db_path),
+        resolved_generation,
     )
     reads_state_key = _rated_read_state_digest(rated_reads)
     return tenant_key, reads_state_key
+
+
+def _verify_rated_read_cache_generation(tenant_key: tuple[object, ...]) -> None:
+    db_path = str(tenant_key[1]) if len(tenant_key) > 1 else None
+    verify_restore_fence(db_path)
+    if len(tenant_key) > 2 and db_path is not None:
+        expected_generation = int(tenant_key[2])  # type: ignore[arg-type]
+        if profile_restore_generation(db_path) != expected_generation:
+            raise RestoreEpochError(
+                "Profile restore generation changed during reading-history score calculation"
+            )
 
 
 def _cached_vectors_accepts_as_numpy(fn: Any) -> bool:
@@ -4111,6 +4029,7 @@ def _freeze_and_digest_rated_read_vectors(
     computed: Sequence[Sequence[float]],
     backend: str,
     model: str,
+    tenant_key: tuple[object, ...] = (),
 ) -> tuple[tuple[np.ndarray, ...], str]:
     frozen: list[np.ndarray] = []
     for idx, vector in enumerate(computed):
@@ -4124,7 +4043,9 @@ def _freeze_and_digest_rated_read_vectors(
             del computed[-128:]
             if computed:
                 time.sleep(0)
+    _verify_rated_read_cache_generation(tenant_key)
     post_digest = _read_embedding_cache_digest(None, backend, model)
+    _verify_rated_read_cache_generation(tenant_key)
     return tuple(frozen), post_digest
 
 
@@ -4134,7 +4055,7 @@ async def _cached_rated_read_vectors(
     rated_reads: list[dict[str, Any]],
     embedding_cache_digest: str,
     *,
-    precomputed_keys: tuple[tuple[str, str], str] | None = None,
+    precomputed_keys: tuple[tuple[object, ...], str] | None = None,
 ) -> Sequence[Sequence[float]]:
     if precomputed_keys is None:
         tenant_key, reads_state_key = await asyncio.to_thread(
@@ -4187,13 +4108,30 @@ async def _cached_rated_read_vectors(
             if _cached_vectors_accepts_as_numpy(cached_vectors)
             else {}
         )
-        computed = await cached_vectors(embedder, "read", rated_reads, **extra_kwargs)
+        try:
+            computed = await cached_vectors(embedder, "read", rated_reads, **extra_kwargs)
+        except JobClaimError:
+            _verify_rated_read_cache_generation(tenant_key)
+            computed = await cached_vectors(
+                embedder, "read", rated_reads, persist=False, **extra_kwargs
+            )
+            stored_ephemeral, _ = await asyncio.to_thread(
+                _freeze_and_digest_rated_read_vectors,
+                computed,
+                embedder.name,
+                embedder.model,
+                tenant_key,
+            )
+            _verify_rated_read_cache_generation(tenant_key)
+            return stored_ephemeral
         stored, post_digest = await asyncio.to_thread(
             _freeze_and_digest_rated_read_vectors,
             computed,
             embedder.name,
             embedder.model,
+            tenant_key,
         )
+        _verify_rated_read_cache_generation(tenant_key)
         store_key = (tenant_key, (*embedder_base_key, post_digest), reads_state_key)
         with _RATED_READ_VECTOR_CACHE_LOCK:
             _RATED_READ_VECTOR_CACHE[store_key] = stored
@@ -4269,12 +4207,14 @@ def _load_reading_history_score_inputs(
     dict[str, Any],
     list[dict[str, Any]],
     list[dict[str, Any]],
+    int,
 ]:
     with connect() as connection:
+        loaded_generation = profile_restore_generation()
         if requested_ids is not None:
             unique_ids = list(dict.fromkeys(requested_ids))
             if not unique_ids:
-                return [], [], {}, [], []
+                return [], [], {}, [], [], loaded_generation
             id_placeholders = ",".join("?" for _ in unique_ids)
             rows_by_id = {
                 int(item["id"]): dict(item)
@@ -4296,7 +4236,7 @@ def _load_reading_history_score_inputs(
                 (limit, offset),
             ).fetchall()]
         if not items:
-            return [], [], {}, [], []
+            return [], [], {}, [], [], loaded_generation
         candidate_keys = list(dict.fromkeys(
             normalize_key(item["title"], item["author"]) for item in items
         ))
@@ -4317,7 +4257,14 @@ def _load_reading_history_score_inputs(
         config, rated_reads, read_embedding_rows = _load_reading_history_rater_inputs(
             connection
         )
-    return items, existing_candidates, config, rated_reads, read_embedding_rows
+    return (
+        items,
+        existing_candidates,
+        config,
+        rated_reads,
+        read_embedding_rows,
+        loaded_generation,
+    )
 
 
 def _prepare_reading_history_scoring_context(
@@ -4326,6 +4273,7 @@ def _prepare_reading_history_scoring_context(
     config: dict[str, Any],
     rated_reads: list[dict[str, Any]],
     read_embedding_rows: list[dict[str, Any]],
+    loaded_generation: int | None = None,
 ):
     candidates_by_identity = {}
     for candidate in existing_candidates:
@@ -4372,7 +4320,9 @@ def _prepare_reading_history_scoring_context(
             if entry["backend"] == embedder.name and entry["model"] == embedder.model
         ]
     )
-    precomputed_keys = _compute_rated_read_cache_keys(rated_reads)
+    precomputed_keys = _compute_rated_read_cache_keys(
+        rated_reads, generation=loaded_generation
+    )
     return virtual_candidates, embedder, embedding_cache_digest, precomputed_keys
 
 
@@ -4407,6 +4357,7 @@ def _rank_and_format_reading_history_scores(
 
 
 @app.get("/api/reading-history/scores")
+@fenced_async
 async def reading_history_scores(
     ids: Annotated[list[str] | None, Query()] = None,
     offset: Annotated[int, Query(ge=0)] = 0,
@@ -4419,24 +4370,21 @@ async def reading_history_scores(
     requested_ids = (
         _parse_reading_history_score_ids(ids) if ids is not None else None
     )
-    started_target_gen = embedding_target_generation()
-    (
-        items,
-        existing_candidates,
-        config,
-        rated_reads,
-        read_embedding_rows,
-    ) = await asyncio.to_thread(
-        _load_reading_history_score_inputs, offset, limit, requested_ids
-    )
-    if not items:
-        return []
-    started_target = configured_embedding_target(private=config)
+    async with _reading_history_score_slot():
+        (
+            items,
+            existing_candidates,
+            config,
+            rated_reads,
+            read_embedding_rows,
+            loaded_generation,
+        ) = await asyncio.to_thread(
+            _load_reading_history_score_inputs, offset, limit, requested_ids
+        )
+        if not items:
+            return []
 
-    try:
-        with bind_embedding_target_fence(
-            started_target, generation=started_target_gen
-        ):
+        try:
             (
                 virtual_candidates,
                 embedder,
@@ -4449,6 +4397,7 @@ async def reading_history_scores(
                 config,
                 rated_reads,
                 read_embedding_rows,
+                loaded_generation,
             )
             read_vectors = await _cached_rated_read_vectors(
                 embedder,
@@ -4457,7 +4406,9 @@ async def reading_history_scores(
                 embedding_cache_digest,
                 precomputed_keys=precomputed_keys,
             )
-            expected_dimensions = await asyncio.to_thread(_vector_dimensions, read_vectors)
+            expected_dimensions = await asyncio.to_thread(
+                _vector_dimensions, read_vectors
+            )
             extra_kwargs = (
                 {"_as_numpy": True}
                 if _cached_vectors_accepts_as_numpy(cached_vectors)
@@ -4471,6 +4422,7 @@ async def reading_history_scores(
                 expected_dimensions=expected_dimensions,
                 **extra_kwargs,
             )
+            _verify_rated_read_cache_generation(precomputed_keys[0])
             return await asyncio.to_thread(
                 _rank_and_format_reading_history_scores,
                 items,
@@ -4479,12 +4431,11 @@ async def reading_history_scores(
                 virtual_candidates,
                 candidate_vectors,
             )
-    except (RestoreEpochError, SupersededEmbeddingTargetError):
-        raise
-    except Exception:
-        LOGGER.exception("Could not calculate current-profile reading history scores")
-        raise
-
+        except RestoreEpochError:
+            raise
+        except Exception:
+            LOGGER.exception("Could not calculate current-profile reading history scores")
+            raise
 
 def _candidate_quality_identity_projection(connection=None) -> str:
     if connection is None:
@@ -7273,8 +7224,7 @@ async def update_settings(payload: EngineSettings, request: Request):
 
     def _commit_settings():
         with transaction() as con:
-            stored_before = private_settings(con)
-            _, final_values = _merge_settings(stored_before)
+            _, final_values = _merge_settings(private_settings(con))
             if (
                 not payload.clear_librarr_api_key
                 and "librarr_url" in effective_fields_set
@@ -7282,13 +7232,7 @@ async def update_settings(payload: EngineSettings, request: Request):
                 and not final_values["librarr_api_key"].strip()
             ):
                 raise HTTPException(400, "Enter a Librarr API key for the first connection.")
-            target_before = configured_embedding_target(private=stored_before)
             upsert_settings(final_values, connection=con)
-            if (
-                has_embedding_fields
-                and configured_embedding_target(private=final_values) != target_before
-            ):
-                bump_embedding_target_generation()
             return final_values
 
     final_values = await asyncio.to_thread(_commit_settings)

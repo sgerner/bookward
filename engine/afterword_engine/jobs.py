@@ -4,30 +4,31 @@ import asyncio
 import contextvars
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
 import logging
 from datetime import UTC, datetime, timedelta
-from threading import Event, Lock, Thread, get_ident
+from threading import Event, Thread, get_ident
 import time
 from typing import Any
 
+from . import database as _db_module
 from .database import (
     JobClaimError,
-    RESTORE_QUIESCENCE_TIMEOUT_SECONDS,
     RestoreEpochError,
+    _ACTIVE_JOB_CLAIM,
+    _ActiveJobClaim,
     _ActiveWriteStage,
     _CURRENT_WRITE_STAGE,
+    _verify_active_write_context,
     bind_restore_epoch,
     current_restore_epoch,
     database_lock,
     profile_restore_generation,
     rows,
     transaction,
-    verify_bound_embedding_target,
     verify_restore_fence,
 )
 from .security import safe_error_message
-from .tenancy import ProfileDeletedError
+from .tenancy import ProfileDeletedError, current_profile_id, profile_database_path
 
 LOGGER = logging.getLogger(__name__)
 JOB_LEASE_SECONDS = 300
@@ -42,44 +43,9 @@ _ACTIVE_JOB_CONTEXT: ContextVar[tuple[str, str, Any] | None] = ContextVar(
     "afterword_active_job", default=None
 )
 
-@dataclass(eq=False)
-class _ActiveJobClaim:
-    profile_id: str
-    job_id: str
-    lease_token: str
-    stop_event: Any = None
-    cancelled: Event = field(default_factory=Event)
-    lease_lost: Event = field(default_factory=Event)
-    _guard: Lock = field(default_factory=Lock)
-    _active_write_stages: set[_ActiveWriteStage] = field(default_factory=set)
 
-    def mark_cancelled(self, *, lease_lost: bool = False) -> None:
-        if lease_lost:
-            self.lease_lost.set()
-        self.cancelled.set()
-        with self._guard:
-            stages = list(self._active_write_stages)
-        for stage in stages:
-            stage.cancel()
-
-    def register_write_stage(self, stage: _ActiveWriteStage) -> None:
-        with self._guard:
-            if self.cancelled.is_set():
-                stage.cancel()
-            self._active_write_stages.add(stage)
-
-    def unregister_write_stage(self, stage: _ActiveWriteStage) -> None:
-        with self._guard:
-            self._active_write_stages.discard(stage)
-
-    def active_write_stages(self) -> list[_ActiveWriteStage]:
-        with self._guard:
-            return list(self._active_write_stages)
-
-
-_ACTIVE_JOB_CLAIM: ContextVar[_ActiveJobClaim | None] = ContextVar(
-    "afterword_active_job_claim", default=None
-)
+def active_job_claim() -> _ActiveJobClaim | None:
+    return _ACTIVE_JOB_CLAIM.get()
 
 
 @contextmanager
@@ -87,85 +53,83 @@ def bind_job_claim(
     job_id: str,
     lease_token: str,
     *,
-    profile_id: str = "legacy",
+    profile_id: str | None = None,
+    epoch: int | None = None,
     stop_event: Any = None,
+    cancelled: Event | None = None,
+    lease_lost: Event | None = None,
 ):
+    db_path = str(profile_database_path())
+    resolved_profile_id = (
+        profile_id if profile_id is not None else (current_profile_id() or "legacy")
+    )
+    resolved_epoch = current_restore_epoch() if epoch is None else max(0, int(epoch))
     claim = _ActiveJobClaim(
-        profile_id=profile_id,
+        profile_id=resolved_profile_id,
+        db_path=db_path,
         job_id=job_id,
         lease_token=lease_token,
+        epoch=resolved_epoch,
+        generation=profile_restore_generation(db_path),
         stop_event=stop_event,
+        cancelled=cancelled if cancelled is not None else Event(),
+        lease_lost=lease_lost if lease_lost is not None else Event(),
     )
-    ctx_token = _ACTIVE_JOB_CONTEXT.set((job_id, lease_token, stop_event))
+    ctx_stop = stop_event if stop_event is not None else claim.cancelled
+    ctx_token = _ACTIVE_JOB_CONTEXT.set((job_id, lease_token, ctx_stop))
     claim_token = _ACTIVE_JOB_CLAIM.set(claim)
     try:
         yield claim
     finally:
+        claim.mark_closed()
         _ACTIVE_JOB_CLAIM.reset(claim_token)
         _ACTIVE_JOB_CONTEXT.reset(ctx_token)
 
 
-def verify_active_job_claim(con=None) -> None:
-    """Raise ``JobClaimError`` if the active write stage or job claim is invalid."""
+def verify_active_job_claim(con=None) -> _ActiveJobClaim | None:
+    """Raise ``JobClaimError`` or ``RestoreEpochError`` if the write stage or job claim is invalid."""
 
-    stage = _CURRENT_WRITE_STAGE.get()
-    if stage is not None and stage.cancelled.is_set():
-        raise JobClaimError("Active write stage was cancelled before publication")
-
+    _verify_active_write_context()
     claim = _ACTIVE_JOB_CLAIM.get()
     if claim is None:
-        return
-    if claim.cancelled.is_set():
-        if claim.lease_lost.is_set():
-            raise JobClaimError(
-                f"Job {claim.job_id} lost its lease before publication"
-            )
-        raise JobClaimError(f"Job {claim.job_id} was cancelled before publication")
-
-    if con is not None:
-        owned = con.execute(
-            "SELECT 1 FROM jobs WHERE id=? AND status='running' AND lease_token=?",
-            (claim.job_id, claim.lease_token),
-        ).fetchone()
-        if owned is None:
-            claim.mark_cancelled(lease_lost=True)
-            raise JobClaimError(
-                f"Job {claim.job_id} no longer owns running lease {claim.lease_token}"
-            )
+        return None
+    if con is None:
+        return claim
+    owned = con.execute(
+        "SELECT 1 FROM jobs WHERE id=? AND status='running' AND lease_token=?",
+        (claim.job_id, claim.lease_token),
+    ).fetchone()
+    if owned is None:
+        claim.mark_cancelled(lease_lost=True)
+        raise JobClaimError(
+            f"Job {claim.job_id} no longer owns running lease {claim.lease_token}"
+        )
+    return claim
 
 
 @contextmanager
-def fenced_write_transaction(*, check_embedding_target: bool = False):
-    """Open ``BEGIN IMMEDIATE`` fenced against restore epoch, job claim, and target supersession."""
+def fenced_write_transaction():
+    """Open ``BEGIN IMMEDIATE`` fenced against restore epoch and active job lease ownership."""
 
     verify_restore_fence(for_write=True)
     verify_active_job_claim()
-    if check_embedding_target:
-        verify_bound_embedding_target()
     with transaction() as con:
         verify_active_job_claim(con)
-        if check_embedding_target:
-            verify_bound_embedding_target(con)
         yield con
         verify_restore_fence(for_write=True)
-        verify_active_job_claim()
-        if check_embedding_target:
-            verify_bound_embedding_target()
+        verify_active_job_claim(con)
 
 
 async def run_fenced_write_stage(
     fn,
     /,
     *args,
-    check_embedding_target: bool = False,
     **kwargs,
 ):
     """Run a synchronous write stage on a worker thread with transactional cancellation fencing."""
 
     verify_restore_fence(for_write=True)
     verify_active_job_claim()
-    if check_embedding_target:
-        verify_bound_embedding_target()
 
     stage = _ActiveWriteStage(
         cancelled=Event(),
@@ -183,8 +147,6 @@ async def run_fenced_write_stage(
         try:
             verify_restore_fence(for_write=True)
             verify_active_job_claim()
-            if check_embedding_target:
-                verify_bound_embedding_target()
             return fn(*args, **kwargs)
         finally:
             _CURRENT_WRITE_STAGE.reset(token)
@@ -208,32 +170,71 @@ async def run_fenced_write_stage(
         if claim is not None:
             claim.mark_cancelled()
         lock.notify_waiters()
-        deadline = time.monotonic() + max(0.0, RESTORE_QUIESCENCE_TIMEOUT_SECONDS)
-        try:
-            await asyncio.wait_for(
-                asyncio.shield(future),
-                timeout=max(0.0, deadline - time.monotonic()),
-            )
-        except (asyncio.CancelledError, TimeoutError):
-            stage.done.wait(timeout=max(0.0, deadline - time.monotonic()))
-        except Exception:
-            pass
+        await _drain_write_stage(stage)
         raise
+
+
+def _default_write_stage_drain_timeout() -> float:
+    grace = max(0.0, float(JOB_STOP_GRACE_SECONDS))
+    if database_lock().is_restoring():
+        return min(
+            0.005,
+            max(0.0, float(_db_module.RESTORE_QUIESCENCE_TIMEOUT_SECONDS)) * 0.1,
+            grace,
+        )
+    return grace
+
+
+async def _drain_write_stage(
+    stage: _ActiveWriteStage,
+    timeout: float | None = None,
+) -> bool:
+    stage.cancel()
+    database_lock().notify_waiters()
+    if stage.done.is_set() or stage.owner_thread_id == get_ident():
+        return True
+    now_mono = time.monotonic()
+    effective_timeout = (
+        _default_write_stage_drain_timeout()
+        if timeout is None
+        else max(0.0, float(timeout))
+    )
+    requested_deadline = now_mono + effective_timeout
+    if stage.drain_deadline is None:
+        stage.drain_deadline = requested_deadline
+    elif timeout is not None:
+        stage.drain_deadline = min(stage.drain_deadline, requested_deadline)
+    remaining = stage.drain_deadline - now_mono
+    if remaining <= 0:
+        return stage.done.is_set()
+    wait_task = asyncio.ensure_future(
+        asyncio.to_thread(stage.done.wait, max(0.0, remaining))
+    )
+    wait_task.add_done_callback(
+        lambda done_future: (
+            None if done_future.cancelled() else done_future.exception()
+        )
+    )
+    await asyncio.shield(wait_task)
+    return stage.done.is_set()
 
 
 async def _drain_job_write_stages(
     claim: _ActiveJobClaim,
     timeout: float | None = None,
 ) -> bool:
-    if timeout is None:
-        timeout = RESTORE_QUIESCENCE_TIMEOUT_SECONDS
-    deadline = time.monotonic() + max(0.0, timeout)
+    effective_timeout = (
+        _default_write_stage_drain_timeout()
+        if timeout is None
+        else max(0.0, float(timeout))
+    )
+    deadline = time.monotonic() + effective_timeout
     current_thread = get_ident()
     while True:
         stages = [
             stage
             for stage in claim.active_write_stages()
-            if stage.owner_thread_id != current_thread
+            if not stage.done.is_set() and stage.owner_thread_id != current_thread
         ]
         if not stages:
             return True
@@ -244,23 +245,12 @@ async def _drain_job_write_stages(
         if remaining <= 0:
             return False
         target = stages[0]
-        outer = asyncio.current_task()
-        if outer is not None and outer.cancelling() > 0:
-            target.done.wait(timeout=max(0.0, remaining))
-            continue
-        wait_task = asyncio.ensure_future(
-            asyncio.to_thread(target.done.wait, max(0.0, remaining))
-        )
-        wait_task.add_done_callback(
-            lambda done_future: (
-                None if done_future.cancelled() else done_future.exception()
-            )
-        )
-        try:
-            await asyncio.shield(wait_task)
-        except asyncio.CancelledError:
-            target.done.wait(timeout=max(0.0, deadline - time.monotonic()))
-            raise
+        if (
+            target.drain_deadline is not None
+            and target.drain_deadline <= time.monotonic()
+        ):
+            return False
+        await _drain_write_stage(target, timeout=remaining)
 
 def now(): return datetime.now(UTC).isoformat()
 
@@ -311,6 +301,10 @@ def update_job_progress(
 
     if con is not None:
         return _apply(con)
+    if job_id is None:
+        claim = _ACTIVE_JOB_CLAIM.get()
+        if claim is not None and (claim.cancelled.is_set() or claim.closed.is_set()):
+            return 0
     with transaction() as managed:
         return _apply(managed)
 
@@ -620,19 +614,29 @@ async def worker_loop(handler, stop):
                 with profile_scope(profile_id), bind_restore_epoch(epoch):
                     heartbeat_stop = Event()
                     job_aborted = Event()
+                    lease_lost = Event()
+                    db_path = str(profile_database_path())
                     claim = _ActiveJobClaim(
                         profile_id=profile_id,
+                        db_path=db_path,
                         job_id=job["id"],
                         lease_token=lease_token,
+                        epoch=epoch,
+                        generation=profile_restore_generation(db_path),
                         stop_event=stop,
                     )
                     job_token = _ACTIVE_JOB_CONTEXT.set((job["id"], lease_token, stop))
                     claim_token = _ACTIVE_JOB_CLAIM.set(claim)
-                    handler_task = asyncio.create_task(handler(job["kind"]))
+                    try:
+                        handler_task = asyncio.create_task(handler(job["kind"]))
+                    finally:
+                        _ACTIVE_JOB_CLAIM.reset(claim_token)
 
-                    def _schedule_handler_cancel(*, lease_lost: bool = False) -> None:
+                    def _schedule_handler_cancel(*, lost_lease: bool = False) -> None:
+                        if lost_lease:
+                            lease_lost.set()
                         job_aborted.set()
-                        claim.mark_cancelled(lease_lost=lease_lost)
+                        claim.mark_cancelled(lease_lost=lost_lease)
                         lock.notify_waiters()
                         if get_ident() == loop_thread_id:
                             handler_task.cancel()
@@ -643,13 +647,13 @@ async def worker_loop(handler, stop):
                             pass
 
                     def cancel_handler() -> None:
-                        _schedule_handler_cancel(lease_lost=False)
+                        _schedule_handler_cancel(lost_lease=False)
 
                     def cancel_on_lost_lease() -> None:
-                        _schedule_handler_cancel(lease_lost=True)
+                        _schedule_handler_cancel(lost_lease=True)
 
                     async def _requeue_if_still_claimed(outer_cancelling: bool) -> bool:
-                        if claim.lease_lost.is_set():
+                        if lease_lost.is_set() or claim.lease_lost.is_set():
                             return outer_cancelling
                         requeue_task = asyncio.ensure_future(
                             asyncio.to_thread(
@@ -680,24 +684,9 @@ async def worker_loop(handler, stop):
                             except (
                                 ProfileDeletedError,
                                 RestoreEpochError,
+                                asyncio.CancelledError,
                             ):
                                 pass
-                            except asyncio.CancelledError:
-                                try:
-                                    _requeue_aborted_job(
-                                        profile_id,
-                                        job["id"],
-                                        lease_token,
-                                        epoch,
-                                    )
-                                except (ProfileDeletedError, RestoreEpochError):
-                                    pass
-                                except Exception:
-                                    LOGGER.debug(
-                                        "Could not immediately requeue cancelled job %s",
-                                        job["id"],
-                                        exc_info=True,
-                                    )
                             except Exception:
                                 LOGGER.debug(
                                     "Could not immediately requeue cancelled job %s",
@@ -769,8 +758,9 @@ async def worker_loop(handler, stop):
                                 await asyncio.gather(
                                     stop_watcher, return_exceptions=True
                                 )
+                                claim.mark_closed()
                                 await _drain_job_write_stages(claim)
-                                if claim.lease_lost.is_set():
+                                if lease_lost.is_set() or claim.lease_lost.is_set():
                                     completed = False
                                     reset_profile_ready(profile_id)
                                 else:
@@ -821,11 +811,13 @@ async def worker_loop(handler, stop):
                                 if not job_aborted.is_set() or outer_cancelling:
                                     raise
                             except ProfileDeletedError:
+                                stop_watcher.cancel()
                                 claim.mark_cancelled()
                                 lock.notify_waiters()
                                 await _drain_job_write_stages(claim)
                                 raise
                             except RestoreEpochError:
+                                stop_watcher.cancel()
                                 claim.mark_cancelled()
                                 lock.notify_waiters()
                                 await _drain_job_write_stages(claim)
@@ -835,9 +827,14 @@ async def worker_loop(handler, stop):
                                 outer_cancelling = (
                                     outer is not None and outer.cancelling() > 0
                                 )
+                                stop_watcher.cancel()
                                 claim.mark_cancelled()
                                 lock.notify_waiters()
                                 await _drain_job_write_stages(claim)
+                                try:
+                                    await stop_heartbeat()
+                                except asyncio.CancelledError:
+                                    outer_cancelling = True
                                 reset_profile_ready(profile_id)
                                 outer_cancelling = await _requeue_if_still_claimed(
                                     outer_cancelling
@@ -845,8 +842,10 @@ async def worker_loop(handler, stop):
                                 if outer_cancelling:
                                     raise asyncio.CancelledError
                             except Exception as exc:
+                                stop_watcher.cancel()
+                                claim.mark_closed()
                                 await _drain_job_write_stages(claim)
-                                if claim.lease_lost.is_set():
+                                if lease_lost.is_set() or claim.lease_lost.is_set():
                                     reset_profile_ready(profile_id)
                                 else:
                                     if job_aborted.is_set():
@@ -867,6 +866,8 @@ async def worker_loop(handler, stop):
                                     except RestoreEpochError:
                                         reset_profile_ready(profile_id)
                             finally:
+                                claim.mark_closed()
+                                lock.notify_waiters()
                                 try:
                                     await _drain_job_write_stages(claim)
                                 except asyncio.CancelledError:
@@ -885,7 +886,6 @@ async def worker_loop(handler, stop):
                                     )
                                 await stop_heartbeat()
                     finally:
-                        _ACTIVE_JOB_CLAIM.reset(claim_token)
                         _ACTIVE_JOB_CONTEXT.reset(job_token)
             except ProfileDeletedError:
                 reset_profile_ready(profile_id)

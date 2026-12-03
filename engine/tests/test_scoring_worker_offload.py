@@ -14,16 +14,27 @@ import httpx
 import pytest
 import respx
 
-from afterword_engine import backups, main, profiles, ranking, scoring, scoring_evidence
+from afterword_engine import (
+    backups,
+    database as db_module,
+    ingestion,
+    jobs,
+    main,
+    profiles,
+    ranking,
+    scoring,
+    scoring_evidence,
+)
 from afterword_engine.config import settings
 from afterword_engine.database import (
     JobClaimError,
     RestoreEpochError,
-    SupersededEmbeddingTargetError,
+    bind_request_restore_epoch,
     connect,
     current_restore_epoch,
     database_lock,
     initialize,
+    reset_profile_history,
     row,
     rows,
     transaction,
@@ -1453,421 +1464,617 @@ def test_stale_job_cannot_publish_or_prune_after_lease_is_lost_in_same_restore_e
     asyncio.run(run())
 
 
-def test_settings_supersession_fences_in_flight_rebuild_and_pruning_across_models_urls_and_consecutive_saves(
+def _snapshot_profile_db_state(profile_id: str) -> dict[str, object]:
+    with profile_scope(profile_id), connect() as con:
+        return {
+            "epoch": current_restore_epoch(),
+            "reads": [
+                dict(r)
+                for r in con.execute(
+                    "SELECT id, title, author, rating, source FROM reads ORDER BY id"
+                ).fetchall()
+            ],
+            "candidates": [
+                dict(r)
+                for r in con.execute(
+                    "SELECT id, title, status, score, explanation, score_batch_id "
+                    "FROM candidates ORDER BY id"
+                ).fetchall()
+            ],
+            "scoring_batches": [
+                dict(r)
+                for r in con.execute(
+                    "SELECT id, capture_status, candidate_count, payload_bytes, payload_sha256 "
+                    "FROM scoring_batches ORDER BY id"
+                ).fetchall()
+            ],
+            "embeddings": [
+                dict(r)
+                for r in con.execute(
+                    "SELECT entity_type, entity_id, backend, model, dimensions, content_hash "
+                    "FROM embeddings ORDER BY entity_type, entity_id, backend, model"
+                ).fetchall()
+            ],
+            "jobs": [
+                dict(r)
+                for r in con.execute(
+                    "SELECT id, kind, status, progress, attempts, lease_token, result, error "
+                    "FROM jobs ORDER BY id"
+                ).fetchall()
+            ],
+        }
+
+
+def test_late_worker_threads_outliving_quiesce_and_stop_grace_cannot_write_to_replacement_profile_database(
     isolated_env, monkeypatch
 ):
-    acct = profiles.create_account("supersession-fence", _fresh_cred())
-    _seed_profile_catalog(acct["profile_id"], 6, 8, seed_offset=90)
-    auth_headers = _session_headers(acct["id"])
+    """A late worker thread waking up after quiesce() times out and restore_backup()
+    swaps in a replacement profile database cannot mutate any table in the replacement DB.
+    """
 
-    async def save_embedding_settings(
-        client: httpx.AsyncClient,
-        *,
-        backend: str,
-        model: str,
-        url: str,
-        queue_followup: bool = False,
-    ) -> None:
-        resp = await client.put(
-            "/api/settings",
-            headers=auth_headers,
-            json={
-                "embedding_backend": backend,
-                "embedding_model": model,
-                "embedding_url": url,
-            },
-        )
-        assert resp.status_code == 200, resp.text
-        if queue_followup:
-            with profile_scope(acct["profile_id"]):
-                await asyncio.to_thread(
-                    main.enqueue_followup_job, "rebuild_embeddings"
-                )
+    monkeypatch.setattr(db_module, "RESTORE_QUIESCENCE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(jobs, "JOB_STOP_GRACE_SECONDS", 0.05)
+
+    acct = profiles.create_account("late-worker-restore", _fresh_cred())
+    profile_id = acct["profile_id"]
+    _seed_profile_catalog(profile_id, 8, 10, seed_offset=91)
 
     async def run():
-        with profile_scope(acct["profile_id"]):
-            # Seed baseline local embeddings so premature pruning would be immediately visible.
+        # Seed a known sentinel embedding + queued job into the baseline DB, then snapshot it.
+        with profile_scope(profile_id):
+            with transaction() as con:
+                con.execute(
+                    "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
+                    "VALUES('read',1,'local','hashing-768',X'0000803f',1,'replacement-sentinel')"
+                )
+            replacement_Queued_job_id = enqueue_job("score")
+            baseline_backup = backups.create_backup()
+
+            # Mutate the pre-restore DB heavily so any leaked write from the pre-restore worker
+            # would diverge from the replacement profile database.
+            with transaction() as con:
+                con.execute("DELETE FROM jobs WHERE id=?", (replacement_Queued_job_id,))
+                con.execute("DELETE FROM embeddings")
+                con.execute(
+                    "INSERT INTO reads(title,author,rating,source) "
+                    "VALUES('Pre-Restore Ephemeral Read','Author X',5,'test')"
+                )
+            stale_score_job_id = enqueue_job("score")
+
+        # 1. Late `score` write stage outlives quiesce(0.05) while restore_backup swaps in
+        #    the replacement profile database (epoch 0 -> 1).
+        persist_entered = threading.Event()
+        release_persist = threading.Event()
+        persist_finished = threading.Event()
+        late_outcomes: dict[str, object] = {}
+        real_persist_scores = scoring._persist_scores_stage
+
+        def stalled_late_persist_scores(**kwargs):
+            try:
+                ctx = jobs.current_job_context()
+                late_outcomes["job_context"] = (ctx[0], ctx[1]) if ctx else None
+                persist_entered.set()
+                release_persist.wait(timeout=5.0)
+                # Late thread is now awake AFTER restore_backup replaced the profile .sqlite3 file!
+                late_outcomes["progress_updated"] = jobs.update_job_progress(0.95)
+                try:
+                    assert ctx is not None
+                    jobs.update_job_progress(0.95, job_id=ctx[0])
+                except BaseException as exc:
+                    late_outcomes["explicit_progress_exc"] = type(exc)
+                try:
+                    main.queue_digest_if_due()
+                except BaseException as exc:
+                    late_outcomes["digest_exc"] = type(exc)
+                try:
+                    with jobs.fenced_write_transaction() as con:
+                        con.execute(
+                            "INSERT INTO reads(title,author,rating,source) "
+                            "VALUES('Forged Late Fenced Write','Attacker',5,'late')"
+                        )
+                except BaseException as exc:
+                    late_outcomes["fenced_tx_exc"] = type(exc)
+                try:
+                    with connect() as con:
+                        con.execute("SELECT COUNT(*) FROM reads").fetchone()
+                except BaseException as exc:
+                    late_outcomes["raw_connect_exc"] = type(exc)
+                try:
+                    with transaction() as con:
+                        con.execute(
+                            "INSERT INTO reads(title,author,rating,source) "
+                            "VALUES('Forged Late Raw Transaction','Attacker',5,'late')"
+                        )
+                except BaseException as exc:
+                    late_outcomes["raw_tx_exc"] = type(exc)
+                try:
+                    return real_persist_scores(**kwargs)
+                except BaseException as exc:
+                    late_outcomes["persist_stage_exc"] = type(exc)
+                    raise
+            finally:
+                persist_finished.set()
+
+        monkeypatch.setattr(scoring, "_persist_scores_stage", stalled_late_persist_scores)
+
+        stop_1 = asyncio.Event()
+        worker_1 = asyncio.create_task(worker_loop(main.handle_job, stop_1))
+        assert await asyncio.to_thread(persist_entered.wait, 5.0)
+
+        # Swap in the replacement profile database while the late worker thread is still paused!
+        stop_1.set()
+        with profile_scope(profile_id):
+            await asyncio.to_thread(backups.restore_backup, baseline_backup["id"])
+        expected_replacement_state_1 = _snapshot_profile_db_state(profile_id)
+        assert expected_replacement_state_1["epoch"] == 1
+
+        # Release the late worker thread (which outlived worker_1's grace window) and verify every write path is fenced!
+        release_persist.set()
+        await asyncio.wait_for(worker_1, timeout=3.0)
+        assert await asyncio.to_thread(persist_finished.wait, 5.0)
+        monkeypatch.setattr(scoring, "_persist_scores_stage", real_persist_scores)
+
+        assert late_outcomes["progress_updated"] == 0
+        assert late_outcomes["explicit_progress_exc"] is RestoreEpochError
+        assert late_outcomes["digest_exc"] is RestoreEpochError
+        assert late_outcomes["fenced_tx_exc"] is RestoreEpochError
+        assert late_outcomes["raw_connect_exc"] is RestoreEpochError
+        assert late_outcomes["raw_tx_exc"] is RestoreEpochError
+        assert late_outcomes["persist_stage_exc"] is RestoreEpochError
+
+        # Even direct late bookkeeping helpers carrying the pre-restore (job_id, lease_token, epoch=0)
+        # raise RestoreEpochError before opening/modifying the replacement DB.
+        stale_id, stale_lease = late_outcomes["job_context"]
+        assert stale_id == stale_score_job_id
+        for late_bookkeeping in (
+            lambda: jobs._complete_claimed_job(
+                profile_id, stale_id, stale_lease, 0, {"late": True}
+            ),
+            lambda: jobs._fail_claimed_job(
+                profile_id, stale_id, stale_lease, 0, "late failure"
+            ),
+            lambda: jobs._requeue_aborted_job(profile_id, stale_id, stale_lease, 0),
+        ):
+            with pytest.raises(RestoreEpochError):
+                await asyncio.to_thread(late_bookkeeping)
+
+        # Replacement profile database is 100% identical to its immediate post-restore snapshot!
+        assert _snapshot_profile_db_state(profile_id) == expected_replacement_state_1
+
+        # 2. Late `rebuild_embeddings` persist stage AND late `_prune_stale_embeddings` stage
+        #    outliving quiesce(0.05) across replacement restores (epoch 1 -> 2 -> 3) cannot
+        #    insert pre-restore embeddings or prune the replacement database's embeddings.
+        with profile_scope(profile_id):
+            with transaction() as con:
+                con.execute("DELETE FROM jobs")
             await scoring.rebuild_all_embeddings("local", "hashing-768")
             with transaction() as con:
-                con.execute("UPDATE candidates SET score=0, explanation='[]', score_batch_id=NULL")
+                con.execute(
+                    "UPDATE candidates SET score=0, explanation='[]', score_batch_id=NULL"
+                )
                 con.execute("DELETE FROM scoring_batches")
+            replacement_with_vectors_backup = backups.create_backup()
+
+            with transaction() as con:
                 con.execute(
                     "INSERT OR REPLACE INTO settings(key,value,secret) VALUES"
                     "('embedding_backend','ollama',0),"
-                    "('embedding_model','model-v1',0),"
-                    "('embedding_url','http://ollama:11401',0)"
+                    "('embedding_model','stale-pre-restore-model',0),"
+                    "('embedding_url','http://ollama:11434',0)"
                 )
-            first_rebuild_id = enqueue_job("rebuild_embeddings")
+            enqueue_job("rebuild_embeddings")
 
-        v1_persist_entered = threading.Event()
-        release_v1_persist = threading.Event()
+        rebuild_persist_entered = threading.Event()
+        release_rebuild_persist = threading.Event()
+        rebuild_persist_finished = threading.Event()
+        late_rebuild_exc: list[type[BaseException]] = []
         real_persist_rebuild = scoring._persist_rebuilt_embeddings_stage
 
-        def gated_v1_persist(
-            backend_name: str,
-            model_name: str,
-            replacement_rows: list[tuple],
-            keep_keys: set[tuple[str, int]],
-        ) -> None:
-            if model_name == "model-v1":
-                v1_persist_entered.set()
-                release_v1_persist.wait(timeout=5.0)
-            return real_persist_rebuild(
-                backend_name, model_name, replacement_rows, keep_keys
-            )
+        def stalled_late_persist_rebuild(*args, **kwargs):
+            try:
+                rebuild_persist_entered.set()
+                release_rebuild_persist.wait(timeout=5.0)
+                try:
+                    return real_persist_rebuild(*args, **kwargs)
+                except BaseException as exc:
+                    late_rebuild_exc.append(type(exc))
+                    raise
+            finally:
+                rebuild_persist_finished.set()
 
         monkeypatch.setattr(
-            scoring, "_persist_rebuilt_embeddings_stage", gated_v1_persist
+            scoring, "_persist_rebuilt_embeddings_stage", stalled_late_persist_rebuild
         )
+        with respx.mock(assert_all_called=False) as router:
+            router.post("http://ollama:11434/api/embed").mock(
+                side_effect=lambda req: httpx.Response(
+                    200,
+                    json={
+                        "embeddings": [
+                            [0.9, 0.1, 0.2, 0.3]
+                            for _ in json.loads(req.content)["input"]
+                        ]
+                    },
+                )
+            )
+            stop_2 = asyncio.Event()
+            worker_2 = asyncio.create_task(worker_loop(main.handle_job, stop_2))
+            assert await asyncio.to_thread(rebuild_persist_entered.wait, 5.0)
 
-        vectors_by_port = {
-            11401: [1.0, 0.0, 0.0, 0.0],
-            11402: [0.0, 1.0, 0.0, 0.0],
-            11403: [0.0, 0.0, 1.0, 0.0],
-            11404: [0.2, 0.8, 0.0, 0.0],
-        }
+            stop_2.set()
+            with profile_scope(profile_id):
+                await asyncio.to_thread(
+                    backups.restore_backup, replacement_with_vectors_backup["id"]
+                )
+            expected_replacement_state_2 = _snapshot_profile_db_state(profile_id)
+            assert expected_replacement_state_2["epoch"] == 2
 
-        def mock_ollama(request: httpx.Request) -> httpx.Response:
-            port = int(request.url.port or 11401)
-            vec = vectors_by_port[port]
-            payload = json.loads(request.content)
-            return httpx.Response(
-                200,
-                json={"embeddings": [vec for _ in payload["input"]]},
+            release_rebuild_persist.set()
+            await asyncio.wait_for(worker_2, timeout=3.0)
+            assert await asyncio.to_thread(rebuild_persist_finished.wait, 5.0)
+
+        monkeypatch.setattr(
+            scoring, "_persist_rebuilt_embeddings_stage", real_persist_rebuild
+        )
+        assert late_rebuild_exc == [RestoreEpochError]
+        assert _snapshot_profile_db_state(profile_id) == expected_replacement_state_2
+
+        # Now stall _prune_stale_embeddings past quiesce(0.05) + restore_backup (epoch 2 -> 3)
+        # and prove the late prune thread cannot delete the replacement DB's local vectors!
+        with profile_scope(profile_id):
+            with transaction() as con:
+                con.execute(
+                    "INSERT OR REPLACE INTO settings(key,value,secret) VALUES"
+                    "('embedding_backend','ollama',0),"
+                    "('embedding_model','stale-prune-model',0),"
+                    "('embedding_url','http://ollama:11434',0)"
+                )
+            enqueue_job("rebuild_embeddings")
+
+        prune_entered = threading.Event()
+        release_prune = threading.Event()
+        prune_finished = threading.Event()
+        late_prune_exc: list[type[BaseException]] = []
+        real_prune = main._prune_stale_embeddings
+
+        def stalled_late_prune(keep_backend: str, keep_model: str) -> None:
+            try:
+                prune_entered.set()
+                release_prune.wait(timeout=5.0)
+                try:
+                    return real_prune(keep_backend, keep_model)
+                except BaseException as exc:
+                    late_prune_exc.append(type(exc))
+                    raise
+            finally:
+                prune_finished.set()
+
+        monkeypatch.setattr(main, "_prune_stale_embeddings", stalled_late_prune)
+        with respx.mock(assert_all_called=False) as router:
+            router.post("http://ollama:11434/api/embed").mock(
+                side_effect=lambda req: httpx.Response(
+                    200,
+                    json={
+                        "embeddings": [
+                            [0.9, 0.1, 0.2, 0.3]
+                            for _ in json.loads(req.content)["input"]
+                        ]
+                    },
+                )
+            )
+            stop_3 = asyncio.Event()
+            worker_3 = asyncio.create_task(worker_loop(main.handle_job, stop_3))
+            assert await asyncio.to_thread(prune_entered.wait, 5.0)
+
+            stop_3.set()
+            with profile_scope(profile_id):
+                await asyncio.to_thread(
+                    backups.restore_backup, replacement_with_vectors_backup["id"]
+                )
+            expected_replacement_state_3 = _snapshot_profile_db_state(profile_id)
+            assert expected_replacement_state_3["epoch"] == 3
+
+            release_prune.set()
+            await asyncio.wait_for(worker_3, timeout=3.0)
+            assert await asyncio.to_thread(prune_finished.wait, 5.0)
+
+        monkeypatch.setattr(main, "_prune_stale_embeddings", real_prune)
+        assert late_prune_exc == [RestoreEpochError]
+        assert _snapshot_profile_db_state(profile_id) == expected_replacement_state_3
+
+        # Finally, enqueue a new score job on the replacement profile database at epoch 3 and
+        # confirm a fresh worker_loop cleanly claims and completes it!
+        with profile_scope(profile_id):
+            fresh_job_id = enqueue_job("score")
+        stop_4 = asyncio.Event()
+        worker_4 = asyncio.create_task(worker_loop(main.handle_job, stop_4))
+        for _ in range(100):
+            with profile_scope(profile_id):
+                if (
+                    row("SELECT status FROM jobs WHERE id=?", (fresh_job_id,))["status"]
+                    == "complete"
+                ):
+                    break
+            await asyncio.sleep(0.03)
+        stop_4.set()
+        await asyncio.wait_for(worker_4, timeout=3.0)
+        with profile_scope(profile_id):
+            assert current_restore_epoch() == 3
+            assert (
+                row("SELECT status FROM jobs WHERE id=?", (fresh_job_id,))["status"]
+                == "complete"
+            )
+            assert (
+                row(
+                    "SELECT COUNT(*) AS cnt FROM candidates WHERE score_batch_id IS NOT NULL"
+                )["cnt"]
+                == 10
             )
 
+    asyncio.run(run())
+
+
+def test_late_reading_history_scores_and_reset_workers_cannot_contaminate_replacement_profile_state(
+    isolated_env, monkeypatch
+):
+    """Late /api/reading-history/scores and background score threads waking up after
+    restore_backup() or reset_profile_history() cannot write stale vectors or poison
+    _RATED_READ_VECTOR_CACHE for the replacement profile state.
+    """
+
+    monkeypatch.setattr(db_module, "RESTORE_QUIESCENCE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(jobs, "JOB_STOP_GRACE_SECONDS", 0.05)
+
+    acct = profiles.create_account("late-rh-restore", _fresh_cred())
+    profile_id = acct["profile_id"]
+    auth_headers = _session_headers(acct["id"])
+    _seed_profile_catalog(profile_id, 6, 8, seed_offset=95)
+
+    async def run():
+        with profile_scope(profile_id):
+            clean_backup = backups.create_backup()
+            with transaction() as con:
+                con.execute(
+                    "INSERT INTO reads(title,author,rating,read_at,source) "
+                    "VALUES('Pre-Restore Extra Book','Author Y',5,'2026-01-01','test')"
+                )
+
+        main._RATED_READ_VECTOR_CACHE.clear()
+        rh_cache_entered = threading.Event()
+        release_rh_cache = threading.Event()
+        real_finalize_cache = scoring._finalize_cached_vectors_stage
+
+        def stalled_rh_cache(*args, **kwargs):
+            if kwargs.get("persist", True) and not rh_cache_entered.is_set():
+                rh_cache_entered.set()
+                release_rh_cache.wait(timeout=5.0)
+            return real_finalize_cache(*args, **kwargs)
+
+        monkeypatch.setattr(
+            scoring, "_finalize_cached_vectors_stage", stalled_rh_cache
+        )
+
         transport = httpx.ASGITransport(app=main.app)
-        with respx.mock(assert_all_called=False) as router:
-            for port in vectors_by_port:
-                router.post(f"http://ollama:{port}/api/embed").mock(
-                    side_effect=mock_ollama
-                )
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver"
+        ) as client:
+            # 1. Stall cold GET /api/reading-history/scores while restore_backup swaps in clean_backup.
+            rh_task = asyncio.create_task(
+                client.get("/api/reading-history/scores", headers=auth_headers)
+            )
+            assert await asyncio.to_thread(rh_cache_entered.wait, 5.0)
 
-            async with httpx.AsyncClient(
-                transport=transport, base_url="http://testserver"
-            ) as client:
-                # 1. Two consecutive settings updates (v1 -> v2 -> v3) while v1 rebuild is in flight.
-                stop_first = asyncio.Event()
-                worker_first = asyncio.create_task(
-                    worker_loop(main.handle_job, stop_first)
-                )
-                assert await asyncio.to_thread(v1_persist_entered.wait, 5.0)
+            with profile_scope(profile_id):
+                await asyncio.to_thread(backups.restore_backup, clean_backup["id"])
+            post_restore_snapshot = _snapshot_profile_db_state(profile_id)
+            assert post_restore_snapshot["epoch"] == 1
+            assert len(post_restore_snapshot["reads"]) == 6
 
-                await save_embedding_settings(
-                    client,
-                    backend="ollama",
-                    model="model-v2",
-                    url="http://ollama:11402",
-                    queue_followup=True,
-                )
-                await save_embedding_settings(
-                    client,
-                    backend="ollama",
-                    model="model-v3",
-                    url="http://ollama:11403",
-                    queue_followup=True,
-                )
+            release_rh_cache.set()
+            late_resp = await asyncio.wait_for(rh_task, timeout=5.0)
+            assert late_resp.status_code == 409
+            assert len(main._RATED_READ_VECTOR_CACHE) == 0
+            assert _snapshot_profile_db_state(profile_id) == post_restore_snapshot
 
-                # Stop claiming further jobs so we can inspect DB state right after v1 aborts.
-                stop_first.set()
-                release_v1_persist.set()
-                await asyncio.wait_for(worker_first, timeout=5.0)
+            monkeypatch.setattr(
+                scoring, "_finalize_cached_vectors_stage", real_finalize_cache
+            )
 
-                with profile_scope(acct["profile_id"]):
-                    first_job_row = row(
-                        "SELECT status, result FROM jobs WHERE id=?",
-                        (first_rebuild_id,),
-                    )
-                    assert first_job_row["status"] == "complete"
-                    first_result = json.loads(first_job_row["result"])
-                    assert first_result["superseded"] is True
-                    # Older v1 rebuild published ZERO v1 vectors, published ZERO scores/batches,
-                    # and did NOT prune the existing local cache!
-                    counts_mid = {
-                        (r["backend"], r["model"]): r["cnt"]
-                        for r in rows(
-                            "SELECT backend,model,COUNT(*) AS cnt FROM embeddings GROUP BY backend,model"
-                        )
-                    }
-                    assert counts_mid == {("local", "hashing-768"): 14}
-                    assert (
-                        row(
-                            "SELECT COUNT(*) AS cnt FROM candidates "
-                            "WHERE score != 0 OR score_batch_id IS NOT NULL"
-                        )["cnt"]
-                        == 0
-                    )
-                    assert row("SELECT COUNT(*) AS cnt FROM scoring_batches")["cnt"] == 0
-                    queued_followups = rows(
-                        "SELECT id FROM jobs WHERE kind='rebuild_embeddings' AND status='queued'"
-                    )
-                    assert len(queued_followups) == 1
-                    followup_v3_id = queued_followups[0]["id"]
-                    assert followup_v3_id == first_result["followup_job_id"]
+            # Subsequent request against the replacement DB returns 200 for its 6 baseline reads.
+            fresh_resp = await client.get(
+                "/api/reading-history/scores", headers=auth_headers
+            )
+            assert fresh_resp.status_code == 200
+            assert len(fresh_resp.json()) == 6
+            assert len(main._RATED_READ_VECTOR_CACHE) == 1
 
-                # Run the deduplicated follow-up rebuild and confirm ONLY model-v3 is published & kept.
-                monkeypatch.setattr(
-                    scoring,
-                    "_persist_rebuilt_embeddings_stage",
-                    real_persist_rebuild,
-                )
-                stop_v3 = asyncio.Event()
-                worker_v3 = asyncio.create_task(
-                    worker_loop(main.handle_job, stop_v3)
-                )
-                for _ in range(100):
-                    with profile_scope(acct["profile_id"]):
-                        if (
-                            row(
-                                "SELECT status FROM jobs WHERE id=?",
-                                (followup_v3_id,),
-                            )["status"]
-                            == "complete"
-                        ):
-                            break
-                    await asyncio.sleep(0.03)
-                stop_v3.set()
-                await asyncio.wait_for(worker_v3, timeout=5.0)
-
-                with profile_scope(acct["profile_id"]):
-                    counts_v3 = {
-                        (r["backend"], r["model"]): r["cnt"]
-                        for r in rows(
-                            "SELECT backend,model,COUNT(*) AS cnt FROM embeddings GROUP BY backend,model"
-                        )
-                    }
-                    assert counts_v3 == {("ollama", "model-v3"): 14}
-                    assert (
-                        row(
-                            "SELECT COUNT(*) AS cnt FROM candidates WHERE score_batch_id IS NOT NULL"
-                        )["cnt"]
-                        == 8
-                    )
-
-                # 2. Endpoint URL change with the SAME (backend, model) fences stale-endpoint vectors,
-                #    AND supersession right before _prune_stale_embeddings refuses to prune the new target.
-                url_persist_entered = threading.Event()
-                release_url_persist = threading.Event()
-
-                def gated_same_model_persist(
-                    backend_name: str,
-                    model_name: str,
-                    replacement_rows: list[tuple],
-                    keep_keys: set[tuple[str, int]],
-                ) -> None:
-                    if model_name == "model-v3" and not url_persist_entered.is_set():
-                        url_persist_entered.set()
-                        release_url_persist.wait(timeout=5.0)
-                    return real_persist_rebuild(
-                        backend_name, model_name, replacement_rows, keep_keys
-                    )
-
-                monkeypatch.setattr(
-                    scoring,
-                    "_persist_rebuilt_embeddings_stage",
-                    gated_same_model_persist,
-                )
-                with profile_scope(acct["profile_id"]):
-                    same_model_job_id = enqueue_job("rebuild_embeddings")
-
-                stop_url_1 = asyncio.Event()
-                worker_url_1 = asyncio.create_task(
-                    worker_loop(main.handle_job, stop_url_1)
-                )
-                assert await asyncio.to_thread(url_persist_entered.wait, 5.0)
-
-                # Change ONLY embedding_url (11403 -> 11404) while keeping ('ollama', 'model-v3')!
-                await save_embedding_settings(
-                    client,
-                    backend="ollama",
-                    model="model-v3",
-                    url="http://ollama:11404",
-                )
-                stop_url_1.set()
-                release_url_persist.set()
-                await asyncio.wait_for(worker_url_1, timeout=5.0)
-
-                with profile_scope(acct["profile_id"]):
-                    superseded_url_job = json.loads(
-                        row(
-                            "SELECT result FROM jobs WHERE id=?",
-                            (same_model_job_id,),
-                        )["result"]
-                    )
-                    assert superseded_url_job["superseded"] is True
-                    followup_url_id = superseded_url_job["followup_job_id"]
-
-                # Now let the 11404 rebuild finish rebuild_all_embeddings, then switch target to
-                # local/hashing-768 right before _prune_stale_embeddings executes!
-                monkeypatch.setattr(
-                    scoring,
-                    "_persist_rebuilt_embeddings_stage",
-                    real_persist_rebuild,
-                )
-                prune_gate_entered = threading.Event()
-                release_prune_gate = threading.Event()
-                real_prune = main._prune_stale_embeddings
-
-                def gated_prune_supersede(keep_backend: str, keep_model: str) -> None:
-                    if (keep_backend, keep_model) == ("ollama", "model-v3"):
-                        with transaction() as con:
-                            con.execute(
-                                "INSERT OR REPLACE INTO embeddings("
-                                "entity_type,entity_id,backend,model,vector,dimensions,content_hash"
-                                ") VALUES('read',1,'local','hashing-768',X'0000803f',1,'protect-new-target')"
-                            )
-                        prune_gate_entered.set()
-                        release_prune_gate.wait(timeout=5.0)
-                    return real_prune(keep_backend, keep_model)
-
-                monkeypatch.setattr(
-                    main, "_prune_stale_embeddings", gated_prune_supersede
-                )
-
-                stop_url_2 = asyncio.Event()
-                worker_url_2 = asyncio.create_task(
-                    worker_loop(main.handle_job, stop_url_2)
-                )
-                assert await asyncio.to_thread(prune_gate_entered.wait, 5.0)
-
-                await save_embedding_settings(
-                    client,
-                    backend="local",
-                    model="hashing-768",
-                    url="",
-                )
-                stop_url_2.set()
-                release_prune_gate.set()
-                await asyncio.wait_for(worker_url_2, timeout=5.0)
-
-                with profile_scope(acct["profile_id"]):
-                    prune_superseded = json.loads(
-                        row(
-                            "SELECT result FROM jobs WHERE id=?",
-                            (followup_url_id,),
-                        )["result"]
-                    )
-                    assert prune_superseded["superseded"] is True
-                    # The newly active ('local', 'hashing-768') cache row was NOT pruned!
-                    assert (
-                        row(
-                            "SELECT COUNT(*) AS cnt FROM embeddings "
-                            "WHERE backend='local' AND model='hashing-768'"
-                        )["cnt"]
-                        == 1
-                    )
-                    # And the vectors written before supersession came from port 11404 ([0.2, 0.8, 0, 0]).
-                    sample_blob = row(
-                        "SELECT vector FROM embeddings "
-                        "WHERE backend='ollama' AND model='model-v3' LIMIT 1"
-                    )["vector"]
-                    import numpy as np
-
-                    assert np.frombuffer(sample_blob, dtype=np.float32).tolist() == pytest.approx(
-                        [0.2, 0.8, 0.0, 0.0]
-                    )
-
-                monkeypatch.setattr(main, "_prune_stale_embeddings", real_prune)
-
-                # 3. T1 -> T2 -> T1 consecutive settings round-trip still fences the in-flight T1 job
-                #    via monotonic embedding_target_generation, and GET /api/reading-history/scores
-                #    returns 409 without caching superseded read vectors when settings change mid-flight.
-                with profile_scope(acct["profile_id"]), transaction() as con:
-                    con.execute("DELETE FROM jobs WHERE status='queued'")
+            # 2. Stall BOTH a background `score` write stage AND a cold `reading_history_scores`
+            #    cache write across reset_profile_history(), then release both late threads.
+            main._RATED_READ_VECTOR_CACHE.clear()
+            with profile_scope(profile_id):
+                with transaction() as con:
                     con.execute("DELETE FROM embeddings")
-                roundtrip_job_id = None
-                with profile_scope(acct["profile_id"]):
-                    roundtrip_job_id = enqueue_job("rebuild_embeddings")
+                enqueue_job("score")
 
-                rt_entered = threading.Event()
-                release_rt = threading.Event()
+            score_persist_entered = threading.Event()
+            release_score_persist = threading.Event()
+            score_persist_finished = threading.Event()
+            late_reset_score_exc: list[type[BaseException]] = []
+            real_persist_scores = scoring._persist_scores_stage
 
-                def gated_rt_persist(
-                    backend_name: str,
-                    model_name: str,
-                    replacement_rows: list[tuple],
-                    keep_keys: set[tuple[str, int]],
-                ) -> None:
-                    if not rt_entered.is_set():
-                        rt_entered.set()
-                        release_rt.wait(timeout=5.0)
-                    return real_persist_rebuild(
-                        backend_name, model_name, replacement_rows, keep_keys
+            def stalled_score_persist(**kwargs):
+                try:
+                    score_persist_entered.set()
+                    release_score_persist.wait(timeout=5.0)
+                    try:
+                        return real_persist_scores(**kwargs)
+                    except BaseException as exc:
+                        late_reset_score_exc.append(type(exc))
+                        raise
+                finally:
+                    score_persist_finished.set()
+
+            rh_reset_entered = threading.Event()
+            release_rh_reset = threading.Event()
+
+            def stalled_rh_on_reset(*args, **kwargs):
+                if (
+                    kwargs.get("persist", True)
+                    and jobs.current_job_context() is None
+                    and not rh_reset_entered.is_set()
+                ):
+                    rh_reset_entered.set()
+                    release_rh_reset.wait(timeout=5.0)
+                return real_finalize_cache(*args, **kwargs)
+
+            monkeypatch.setattr(
+                scoring, "_persist_scores_stage", stalled_score_persist
+            )
+            monkeypatch.setattr(
+                scoring, "_finalize_cached_vectors_stage", stalled_rh_on_reset
+            )
+
+            stop_reset = asyncio.Event()
+            worker_reset = asyncio.create_task(
+                worker_loop(main.handle_job, stop_reset)
+            )
+            rh_reset_task = asyncio.create_task(
+                client.get("/api/reading-history/scores", headers=auth_headers)
+            )
+            assert await asyncio.to_thread(score_persist_entered.wait, 5.0)
+            assert await asyncio.to_thread(rh_reset_entered.wait, 5.0)
+
+            stop_reset.set()
+            reset_summary = await asyncio.to_thread(reset_profile_history, profile_id)
+            assert reset_summary["reset"] is True
+            post_reset_snapshot = _snapshot_profile_db_state(profile_id)
+            assert post_reset_snapshot["epoch"] == 2
+            assert post_reset_snapshot["reads"] == []
+            assert post_reset_snapshot["embeddings"] == []
+            assert post_reset_snapshot["scoring_batches"] == []
+
+            release_score_persist.set()
+            release_rh_reset.set()
+            reset_rh_resp = await asyncio.wait_for(rh_reset_task, timeout=5.0)
+            await asyncio.wait_for(worker_reset, timeout=3.0)
+            assert await asyncio.to_thread(score_persist_finished.wait, 5.0)
+
+            assert late_reset_score_exc == [RestoreEpochError]
+            assert reset_rh_resp.status_code == 409
+            assert len(main._RATED_READ_VECTOR_CACHE) == 0
+            assert _snapshot_profile_db_state(profile_id) == post_reset_snapshot
+
+            monkeypatch.setattr(
+                scoring, "_persist_scores_stage", real_persist_scores
+            )
+            monkeypatch.setattr(
+                scoring, "_finalize_cached_vectors_stage", real_finalize_cache
+            )
+
+    asyncio.run(run())
+
+
+def test_concurrent_csv_import_thread_background_scoring_and_reading_history_burst_coordinate_cleanly(
+    isolated_env, monkeypatch
+):
+    """Verify offloaded CSV imports (matching #419's worker-thread execution), background
+    scoring jobs, and concurrent /api/reading-history/scores bursts coordinate without
+    SQLite lock failures, event-loop stalls, or thread-pool starvation.
+    """
+
+    acct_import = profiles.create_account("coord-import", _fresh_cred())
+    acct_rh = profiles.create_account("coord-rh", _fresh_cred())
+    _seed_profile_catalog(acct_import["profile_id"], 25, 40, seed_offset=101)
+    _seed_profile_catalog(acct_rh["profile_id"], 60, 20, seed_offset=102)
+    headers_rh = _session_headers(acct_rh["id"])
+
+    csv_lines = ["Title,Author,My Rating,Date Read,Exclusive Shelf"]
+    for idx in range(60):
+        csv_lines.append(
+            f"Imported Novel {idx},Imported Author {idx % 12},{(idx % 5) + 1},2025/03/{(idx % 28) + 1:02d},read"
+        )
+    csv_bytes = ("\n".join(csv_lines) + "\n").encode("utf-8")
+
+    active_rh_slots = 0
+    peak_rh_slots = 0
+    slot_lock = threading.Lock()
+    real_prep = main._prepare_reading_history_scoring_context
+
+    def tracked_prep(*args, **kwargs):
+        nonlocal active_rh_slots, peak_rh_slots
+        with slot_lock:
+            active_rh_slots += 1
+            peak_rh_slots = max(peak_rh_slots, active_rh_slots)
+        try:
+            return real_prep(*args, **kwargs)
+        finally:
+            with slot_lock:
+                active_rh_slots -= 1
+
+    monkeypatch.setattr(
+        main, "_prepare_reading_history_scoring_context", tracked_prep
+    )
+
+    def _run_fenced_csv_import(profile_id: str, payload: bytes) -> dict[str, int | str]:
+        with profile_scope(profile_id), bind_request_restore_epoch():
+            return ingestion.import_csv(payload)
+
+    async def run():
+        with profile_scope(acct_import["profile_id"]):
+            score_job_id = enqueue_job("score")
+
+        main._RATED_READ_VECTOR_CACHE.clear()
+        stop = asyncio.Event()
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver"
+        ) as client:
+            worker = asyncio.create_task(worker_loop(main.handle_job, stop))
+            try:
+                async def workload():
+                    import_task = asyncio.to_thread(
+                        _run_fenced_csv_import, acct_import["profile_id"], csv_bytes
                     )
-
-                monkeypatch.setattr(
-                    scoring, "_persist_rebuilt_embeddings_stage", gated_rt_persist
-                )
-                stop_rt = asyncio.Event()
-                worker_rt = asyncio.create_task(
-                    worker_loop(main.handle_job, stop_rt)
-                )
-                assert await asyncio.to_thread(rt_entered.wait, 5.0)
-
-                await save_embedding_settings(
-                    client,
-                    backend="ollama",
-                    model="model-v2",
-                    url="http://ollama:11402",
-                )
-                await save_embedding_settings(
-                    client,
-                    backend="local",
-                    model="hashing-768",
-                    url="",
-                )
-                stop_rt.set()
-                release_rt.set()
-                await asyncio.wait_for(worker_rt, timeout=5.0)
-                monkeypatch.setattr(
-                    scoring,
-                    "_persist_rebuilt_embeddings_stage",
-                    real_persist_rebuild,
-                )
-
-                with profile_scope(acct["profile_id"]):
-                    rt_result = json.loads(
-                        row(
-                            "SELECT result FROM jobs WHERE id=?",
-                            (roundtrip_job_id,),
-                        )["result"]
+                    rh_tasks = [
+                        client.get(
+                            f"/api/reading-history/scores?offset={(idx % 3) * 20}&limit=20",
+                            headers=headers_rh,
+                        )
+                        for idx in range(6)
+                    ]
+                    import_res, *rh_resps = await asyncio.gather(
+                        import_task, *rh_tasks
                     )
-                    assert rt_result["superseded"] is True
-                    assert row("SELECT COUNT(*) AS cnt FROM embeddings")["cnt"] == 0
+                    for _ in range(100):
+                        with profile_scope(acct_import["profile_id"]):
+                            if (
+                                row(
+                                    "SELECT status FROM jobs WHERE id=?",
+                                    (score_job_id,),
+                                )["status"]
+                                == "complete"
+                            ):
+                                break
+                        await asyncio.sleep(0.03)
+                    return import_res, rh_resps
 
-                main._RATED_READ_VECTOR_CACHE.clear()
-                rh_entered = threading.Event()
-                release_rh = threading.Event()
-                real_finalize_cache = scoring._finalize_cached_vectors_stage
+                metrics = await _measure_loop_and_health(client, workload)
+            finally:
+                stop.set()
+                await asyncio.wait_for(worker, timeout=5.0)
 
-                def gated_rh_cache(*args, **kwargs):
-                    if kwargs.get("persist", True) and not rh_entered.is_set():
-                        rh_entered.set()
-                        release_rh.wait(timeout=5.0)
-                    return real_finalize_cache(*args, **kwargs)
-
-                monkeypatch.setattr(
-                    scoring, "_finalize_cached_vectors_stage", gated_rh_cache
-                )
-                rh_task = asyncio.create_task(
-                    client.get("/api/reading-history/scores", headers=auth_headers)
-                )
-                assert await asyncio.to_thread(rh_entered.wait, 5.0)
-                await save_embedding_settings(
-                    client,
-                    backend="ollama",
-                    model="model-v3",
-                    url="http://ollama:11403",
-                )
-                release_rh.set()
-                rh_resp = await asyncio.wait_for(rh_task, timeout=5.0)
-                assert rh_resp.status_code == 409
-                assert len(main._RATED_READ_VECTOR_CACHE) == 0
-                with profile_scope(acct["profile_id"]):
-                    assert row("SELECT COUNT(*) AS cnt FROM embeddings")["cnt"] == 0
-                monkeypatch.setattr(
-                    scoring, "_finalize_cached_vectors_stage", real_finalize_cache
-                )
+        import_result, rh_responses = metrics["result"]
+        assert import_result["imported"] == 60
+        assert all(resp.status_code == 200 for resp in rh_responses)
+        assert all(len(resp.json()) == 20 for resp in rh_responses)
+        assert 1 <= peak_rh_slots <= main.READING_HISTORY_SCORE_CONCURRENCY
+        assert metrics["max_health_ms"] < 250.0
+        with profile_scope(acct_import["profile_id"]):
+            assert row("SELECT COUNT(*) AS cnt FROM reads")["cnt"] == 85
+            assert (
+                row("SELECT status FROM jobs WHERE id=?", (score_job_id,))["status"]
+                == "complete"
+            )
 
     asyncio.run(run())
 

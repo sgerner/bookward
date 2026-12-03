@@ -69,7 +69,7 @@ from .identity import (
     book_identity,
     book_identity_match_index,
     book_openlibrary_work_id,
-    book_row_identity_match_keys,
+    book_row_exact_and_prefix_match_keys,
     canonical_part,
     normalize_key,
     extract_series_info,
@@ -3546,12 +3546,20 @@ def _dedupe_and_hide(con) -> int:
             "FROM read_metadata WHERE verified_work_id!=''"
         ).fetchall()
     ]
+    active_keys = {
+        int(item["id"]): book_row_exact_and_prefix_match_keys(item)
+        for item in active
+    }
     read_index = ReadIdentityIndex.from_reads(
         read_identity_rows_with_current_verified_work_ids(
             read_rows, read_metadata_rows
         )
     )
-    overlap = [item for item in active if read_index.matches(item)]
+    overlap = [
+        item
+        for item in active
+        if read_index.matches(item, candidate_keys=active_keys[int(item["id"])])
+    ]
     reject_candidates((item["id"] for item in overlap), "read_overlap")
     overlap_ids = {item["id"] for item in overlap}
     if read_rows:
@@ -3609,9 +3617,13 @@ def _dedupe_and_hide(con) -> int:
         ).fetchall()
     )
     shortlisted_overlap = [
-        item for item in active
+        item
+        for item in active
         if item["id"] not in overlap_ids
-        and book_row_identity_match_keys(item) & shortlisted_keys
+        and (
+            (active_keys[int(item["id"])][0] | active_keys[int(item["id"])][1])
+            & shortlisted_keys
+        )
     ]
     reject_candidates((item["id"] for item in shortlisted_overlap), "shortlisted_overlap")
 
@@ -3646,7 +3658,11 @@ def _dedupe_and_hide(con) -> int:
     seen_keys = set()
     duplicate_ids = []
     for item in ordered:
-        keys = book_row_identity_match_keys(item)
+        candidate_keys = active_keys.get(int(item["id"]))
+        if candidate_keys is None:
+            candidate_keys = book_row_exact_and_prefix_match_keys(item)
+        exact_keys, prefix_keys = candidate_keys
+        keys = exact_keys | prefix_keys
         if keys & seen_keys:
             duplicate_ids.append(int(item["id"]))
             continue

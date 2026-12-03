@@ -11,10 +11,9 @@ import weakref
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
 from .config import settings
 from .covers import (
     METADATA_NORMALIZATION_VERSION,
@@ -65,10 +64,6 @@ class RestoreEpochError(RuntimeError):
 
 class JobClaimError(RuntimeError):
     """Raised when a worker write stage has been cancelled or lost its job lease."""
-
-
-class SupersededEmbeddingTargetError(RuntimeError):
-    """Raised when embedding settings changed while an embedding or scoring stage was in flight."""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, secret INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -2050,13 +2045,65 @@ class _ActiveWriteStage:
     cancelled: threading.Event
     done: threading.Event
     owner_thread_id: int | None = None
+    drain_deadline: float | None = None
 
     def cancel(self) -> None:
         self.cancelled.set()
 
 
+@dataclass(eq=False)
+class _ActiveJobClaim:
+    profile_id: str
+    db_path: str
+    job_id: str
+    lease_token: str
+    epoch: int | None = None
+    generation: int | None = None
+    stop_event: object = None
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    lease_lost: threading.Event = field(default_factory=threading.Event)
+    closed: threading.Event = field(default_factory=threading.Event)
+    _guard: threading.Lock = field(default_factory=threading.Lock)
+    _active_write_stages: set[_ActiveWriteStage] = field(default_factory=set)
+
+    def mark_cancelled(
+        self, *, lease_lost: bool = False, lost_lease: bool = False
+    ) -> None:
+        if lease_lost or lost_lease:
+            self.lease_lost.set()
+        self.cancelled.set()
+        with self._guard:
+            stages = list(self._active_write_stages)
+        for stage in stages:
+            stage.cancel()
+
+    def mark_closed(self) -> None:
+        self.closed.set()
+        with self._guard:
+            stages = list(self._active_write_stages)
+        for stage in stages:
+            stage.cancel()
+
+    def register_write_stage(self, stage: _ActiveWriteStage) -> None:
+        with self._guard:
+            if self.cancelled.is_set() or self.closed.is_set():
+                stage.cancel()
+            self._active_write_stages.add(stage)
+
+    def unregister_write_stage(self, stage: _ActiveWriteStage) -> None:
+        with self._guard:
+            self._active_write_stages.discard(stage)
+
+    def active_write_stages(self) -> list[_ActiveWriteStage]:
+        with self._guard:
+            return list(self._active_write_stages)
+
+
 _CURRENT_WRITE_STAGE: ContextVar[_ActiveWriteStage | None] = ContextVar(
     "afterword_current_write_stage", default=None
+)
+_ACTIVE_JOB_CLAIM: ContextVar[_ActiveJobClaim | None] = ContextVar(
+    "afterword_active_job_claim", default=None
 )
 
 
@@ -2066,7 +2113,13 @@ def current_write_stage() -> _ActiveWriteStage | None:
 
 def _is_current_write_stage_cancelled() -> bool:
     stage = _CURRENT_WRITE_STAGE.get()
-    return bool(stage is not None and stage.cancelled.is_set())
+    if stage is not None and stage.cancelled.is_set():
+        return True
+    claim = _ACTIVE_JOB_CLAIM.get()
+    return bool(
+        claim is not None
+        and (claim.cancelled.is_set() or claim.closed.is_set())
+    )
 
 
 TOMBSTONE_SUFFIX = ".bookward-deleted"
@@ -2184,6 +2237,7 @@ class _ProfileDatabaseLock:
         self._deleted = False
         self._restoring_count = 0
         self._quiesce_deadlines: dict[int, list[float]] = {}
+        self._quiesce_cleanup_by_thread: dict[int, int] = {}
         self._active_jobs: set[_ActiveWorkerJob] = set()
         self._active_write_stages: set[_ActiveWriteStage] = set()
         self._active_schedulers: set[tuple[object, int]] = set()
@@ -2313,33 +2367,29 @@ class _ProfileDatabaseLock:
             if stages_to_cancel or jobs_to_cancel:
                 with self._condition:
                     self._condition.notify_all()
-            for stage in stages_to_cancel:
-                if stage.owner_thread_id == current_thread:
-                    continue
-                remaining = max(0.0, deadline - time.monotonic())
-                stage.done.wait(timeout=remaining)
             for job_handle in jobs_to_cancel:
                 if job_handle.loop_thread_id == current_thread:
                     continue
                 remaining = max(0.0, deadline - time.monotonic())
                 job_handle.done.wait(timeout=remaining)
-            while True:
-                with self._condition:
-                    remaining_stages = [
-                        stage
+            with self._condition:
+                while True:
+                    for stage in self._active_write_stages:
+                        if stage.owner_thread_id != current_thread:
+                            stage.cancel()
+                    connected_stage_active = any(
+                        stage.owner_thread_id is not None
+                        and stage.owner_thread_id != current_thread
+                        and self._connections_by_thread.get(stage.owner_thread_id, 0)
+                        > 0
                         for stage in self._active_write_stages
-                        if stage.owner_thread_id != current_thread
-                    ]
-                if not remaining_stages:
-                    break
-                for stage in remaining_stages:
-                    stage.cancel()
-                with self._condition:
-                    self._condition.notify_all()
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                remaining_stages[0].done.wait(timeout=max(0.0, remaining))
+                    )
+                    if not connected_stage_active:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._condition.wait(timeout=remaining)
             with self._condition:
                 while any(
                     thread_id != current_thread
@@ -2369,6 +2419,7 @@ class _ProfileDatabaseLock:
             if self._closing_for_delete and self._writer != owner and not owns_connection:
                 raise ProfileDeletedError("Profile has been deleted")
             if not owns_connection and _is_current_write_stage_cancelled():
+                _verify_active_write_context()
                 raise JobClaimError(
                     "Write stage cancelled before opening database connection"
                 )
@@ -2390,6 +2441,7 @@ class _ProfileDatabaseLock:
             ):
                 raise ProfileDeletedError("Profile has been deleted")
             if not owns_connection and _is_current_write_stage_cancelled():
+                _verify_active_write_context()
                 raise JobClaimError(
                     "Write stage cancelled while waiting for profile lock"
                 )
@@ -2422,16 +2474,22 @@ class _ProfileDatabaseLock:
     @contextmanager
     def try_shared(self, *, allow_during_quiesce: bool = False):
         owner = threading.get_ident()
+        quiesce_cleanup = False
         with self._condition:
             if self._deleted:
                 raise ProfileDeletedError("Profile has been deleted")
             owns_connection = self._connections_by_thread.get(owner, 0) > 0
             if self._closing_for_delete and self._writer != owner and not owns_connection:
                 raise ProfileDeletedError("Profile has been deleted")
+            quiesce_expired = bool(self._quiesce_deadlines) and not any(
+                stack[-1] > time.monotonic()
+                for stack in self._quiesce_deadlines.values()
+                if stack
+            )
             restoring_blocked = (
                 self._restoring_count > 0
                 and self._writer != owner
-                and not allow_during_quiesce
+                and (not allow_during_quiesce or quiesce_expired)
             )
             if (
                 restoring_blocked
@@ -2449,10 +2507,26 @@ class _ProfileDatabaseLock:
                 self._connections_by_thread[owner] = (
                     self._connections_by_thread.get(owner, 0) + 1
                 )
+                if (
+                    self._restoring_count > 0
+                    and allow_during_quiesce
+                    and self._writer != owner
+                ):
+                    quiesce_cleanup = True
+                    self._quiesce_cleanup_by_thread[owner] = (
+                        self._quiesce_cleanup_by_thread.get(owner, 0) + 1
+                    )
         try:
             yield acquired
         finally:
             if acquired:
+                if quiesce_cleanup:
+                    with self._condition:
+                        cleanup_count = self._quiesce_cleanup_by_thread.get(owner, 0)
+                        if cleanup_count <= 1:
+                            self._quiesce_cleanup_by_thread.pop(owner, None)
+                        else:
+                            self._quiesce_cleanup_by_thread[owner] = cleanup_count - 1
                 self.release_connection(owner)
 
     def acquire(self, deadline: float | None = None) -> None:
@@ -2470,6 +2544,9 @@ class _ProfileDatabaseLock:
                 stack = self._quiesce_deadlines.get(owner)
                 if stack:
                     effective_deadline = stack[-1]
+            cleanup_grace_deadline = (
+                effective_deadline + 1.0 if effective_deadline is not None else None
+            )
             self._waiting_writers += 1
             try:
                 while (
@@ -2478,7 +2555,20 @@ class _ProfileDatabaseLock:
                     and (self._writer is not None or self._connections)
                 ):
                     if effective_deadline is not None:
-                        remaining = effective_deadline - time.monotonic()
+                        only_quiesce_cleanup = (
+                            self._writer is None
+                            and bool(self._connections_by_thread)
+                            and all(
+                                thread_id in self._quiesce_cleanup_by_thread
+                                for thread_id in self._connections_by_thread
+                            )
+                        )
+                        active_deadline = (
+                            cleanup_grace_deadline
+                            if only_quiesce_cleanup and cleanup_grace_deadline is not None
+                            else effective_deadline
+                        )
+                        remaining = active_deadline - time.monotonic()
                         if remaining <= 0:
                             from .backups import BackupError
 
@@ -2575,7 +2665,6 @@ _DATABASE_SETUP_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = (
 )
 _RECORDED_RESTORE_EPOCHS: dict[str, int] = {}
 _RESTORE_GENERATIONS: dict[str, int] = {}
-_EMBEDDING_TARGET_GENERATIONS: dict[str, int] = {}
 
 
 def database_lock(path: str | Path | None = None) -> _ProfileDatabaseLock:
@@ -2607,9 +2696,6 @@ def record_restore_epoch(epoch: int, path: str | Path | None = None) -> int:
         updated = max(_RECORDED_RESTORE_EPOCHS.get(key, 0), normalized)
         _RECORDED_RESTORE_EPOCHS[key] = updated
         _RESTORE_GENERATIONS[key] = _RESTORE_GENERATIONS.get(key, 0) + 1
-        _EMBEDDING_TARGET_GENERATIONS[key] = (
-            _EMBEDDING_TARGET_GENERATIONS.get(key, 0) + 1
-        )
         return updated
 
 
@@ -2617,20 +2703,6 @@ def profile_restore_generation(path: str | Path | None = None) -> int:
     key = str(Path(path) if path is not None else profile_database_path())
     with _DATABASE_LOCKS_GUARD:
         return _RESTORE_GENERATIONS.get(key, 0)
-
-
-def embedding_target_generation(path: str | Path | None = None) -> int:
-    key = str(Path(path) if path is not None else profile_database_path())
-    with _DATABASE_LOCKS_GUARD:
-        return _EMBEDDING_TARGET_GENERATIONS.get(key, 0)
-
-
-def bump_embedding_target_generation(path: str | Path | None = None) -> int:
-    key = str(Path(path) if path is not None else profile_database_path())
-    with _DATABASE_LOCKS_GUARD:
-        updated = _EMBEDDING_TARGET_GENERATIONS.get(key, 0) + 1
-        _EMBEDDING_TARGET_GENERATIONS[key] = updated
-        return updated
 
 
 def _database_setup_lock(path: Path) -> threading.RLock:
@@ -2675,6 +2747,11 @@ def connect():
     if database_lock(db_path).is_deleted:
         raise ProfileDeletedError("Profile has been deleted")
     if not restore_fence_bypassed():
+        if (
+            _CURRENT_WRITE_STAGE.get() is not None
+            or _ACTIVE_JOB_CLAIM.get() is not None
+        ):
+            _verify_active_write_context(db_path)
         from .backups import has_restore_journal
 
         if has_restore_journal():
@@ -2829,30 +2906,72 @@ def bind_request_restore_epoch(path: str | Path | None = None):
         yield binding
 
 
+def _verify_active_write_context(path: str | Path | None = None) -> None:
+    resolved_path = str(Path(path) if path is not None else profile_database_path())
+    claim = _ACTIVE_JOB_CLAIM.get()
+    if (
+        claim is not None
+        and resolved_path == claim.db_path
+        and not restore_fence_bypassed()
+    ):
+        if (
+            claim.generation is not None
+            and profile_restore_generation(resolved_path) != claim.generation
+        ):
+            actual_epoch = recorded_restore_epoch(resolved_path)
+            raise RestoreEpochError(
+                f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
+            )
+        if claim.epoch is not None:
+            recorded = recorded_restore_epoch(resolved_path)
+            if recorded > claim.epoch:
+                raise RestoreEpochError(
+                    f"Profile restore epoch changed ({claim.epoch} -> {recorded})"
+                )
+    stage = _CURRENT_WRITE_STAGE.get()
+    if stage is not None and stage.cancelled.is_set():
+        raise JobClaimError("Active write stage was cancelled before publication")
+    if claim is None:
+        return
+    if claim.cancelled.is_set():
+        if claim.lease_lost.is_set():
+            raise JobClaimError(
+                f"Job {claim.job_id} lost its lease before publication"
+            )
+        raise JobClaimError(f"Job {claim.job_id} was cancelled before publication")
+    if claim.closed.is_set():
+        raise JobClaimError(
+            f"Job {claim.job_id} is no longer active before publication"
+        )
+
+
 def verify_restore_fence(
     path: str | Path | None = None, *, for_write: bool = False
 ) -> None:
     resolved_path = Path(path) if path is not None else profile_database_path()
     if database_lock(resolved_path).is_deleted:
         raise ProfileDeletedError("Profile has been deleted")
-    binding = active_restore_epoch_binding(resolved_path)
-    if binding is None:
+    if restore_fence_bypassed():
         return
-    if (
-        (for_write or binding.epoch is not None)
-        and binding.generation is not None
-        and profile_restore_generation(resolved_path) != binding.generation
-    ):
-        actual_epoch = recorded_restore_epoch(resolved_path)
-        raise RestoreEpochError(
-            f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
-        )
-    if binding.epoch is not None:
-        recorded = recorded_restore_epoch(resolved_path)
-        if recorded > binding.epoch:
+    binding = active_restore_epoch_binding(resolved_path)
+    if binding is not None:
+        if (
+            (for_write or binding.epoch is not None)
+            and binding.generation is not None
+            and profile_restore_generation(resolved_path) != binding.generation
+        ):
+            actual_epoch = recorded_restore_epoch(resolved_path)
             raise RestoreEpochError(
-                f"Profile restore epoch changed ({binding.epoch} -> {recorded})"
+                f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
             )
+        if binding.epoch is not None:
+            recorded = recorded_restore_epoch(resolved_path)
+            if recorded > binding.epoch:
+                raise RestoreEpochError(
+                    f"Profile restore epoch changed ({binding.epoch} -> {recorded})"
+                )
+    if for_write:
+        _verify_active_write_context(resolved_path)
 
 
 def verify_connection_restore_fence(
@@ -2864,167 +2983,46 @@ def verify_connection_restore_fence(
     resolved_path = Path(path) if path is not None else profile_database_path()
     if database_lock(resolved_path).is_deleted:
         raise ProfileDeletedError("Profile has been deleted")
-    binding = active_restore_epoch_binding(resolved_path)
-    if binding is None:
+    if restore_fence_bypassed():
         return
-    actual_epoch = read_restore_epoch(con)
-    if (
-        (for_write or binding.epoch is not None)
-        and binding.generation is not None
-        and profile_restore_generation(resolved_path) != binding.generation
-    ):
-        raise RestoreEpochError(
-            f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
-        )
-    if binding.epoch is not None and actual_epoch != binding.epoch:
-        raise RestoreEpochError(
-            f"Profile restore epoch changed ({binding.epoch} -> {actual_epoch})"
-        )
-    if (
+    binding = active_restore_epoch_binding(resolved_path)
+    actual_epoch: int | None = None
+    if binding is not None:
+        actual_epoch = read_restore_epoch(con)
+        if (
+            (for_write or binding.epoch is not None)
+            and binding.generation is not None
+            and profile_restore_generation(resolved_path) != binding.generation
+        ):
+            raise RestoreEpochError(
+                f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
+            )
+        if binding.epoch is not None and actual_epoch != binding.epoch:
+            raise RestoreEpochError(
+                f"Profile restore epoch changed ({binding.epoch} -> {actual_epoch})"
+            )
+    if for_write:
+        claim = _ACTIVE_JOB_CLAIM.get()
+        if (
+            claim is not None
+            and str(resolved_path) == claim.db_path
+            and claim.epoch is not None
+        ):
+            claim_actual_epoch = (
+                actual_epoch if actual_epoch is not None else read_restore_epoch(con)
+            )
+            if claim_actual_epoch != claim.epoch:
+                raise RestoreEpochError(
+                    f"Profile restore epoch changed ({claim.epoch} -> {claim_actual_epoch})"
+                )
+        _verify_active_write_context(resolved_path)
+    if binding is not None and (
         for_write
         or binding.generation is None
         or profile_restore_generation(resolved_path) == binding.generation
     ):
+        assert actual_epoch is not None
         binding.epoch = actual_epoch
-
-
-@dataclass
-class _EmbeddingTargetBinding:
-    path: str
-    generation: int | None
-    target: tuple[str, str, str] | None = None
-
-
-_EMBEDDING_TARGET_FENCE: ContextVar[_EmbeddingTargetBinding | None] = ContextVar(
-    "afterword_embedding_target_fence", default=None
-)
-
-
-def configured_embedding_target(
-    con: sqlite3.Connection | None = None,
-    *,
-    private: Mapping[str, Any] | None = None,
-) -> tuple[str, str, str]:
-    """Resolve the active ``(backend, model, normalized_url)`` target for a profile."""
-
-    from .embeddings import resolve_embedding_target_spec
-
-    if private is not None:
-        raw_backend = private.get("embedding_backend", settings.embedding_backend)
-        raw_model = private.get("embedding_model", settings.embedding_model)
-        raw_url = private.get("embedding_url", settings.embedding_url)
-        return resolve_embedding_target_spec(raw_backend, raw_model, raw_url)
-
-    if con is None:
-        with connect() as owned:
-            return configured_embedding_target(owned)
-
-    stored: dict[str, str] = {}
-    try:
-        found = con.execute(
-            "SELECT key, value, secret FROM settings "
-            "WHERE key IN ('embedding_backend', 'embedding_model', 'embedding_url')"
-        ).fetchall()
-    except sqlite3.OperationalError:
-        found = []
-    for item in found:
-        stored[str(item["key"])] = (
-            unseal(item["value"]) if item["secret"] else str(item["value"])
-        )
-    return resolve_embedding_target_spec(
-        stored.get("embedding_backend", settings.embedding_backend),
-        stored.get("embedding_model", settings.embedding_model),
-        stored.get("embedding_url", settings.embedding_url),
-    )
-
-
-def active_embedding_target_binding(
-    path: str | Path | None = None,
-) -> _EmbeddingTargetBinding | None:
-    binding = _EMBEDDING_TARGET_FENCE.get()
-    if binding is None:
-        return None
-    resolved = str(Path(path) if path is not None else profile_database_path())
-    if binding.path != resolved:
-        return None
-    return binding
-
-
-@contextmanager
-def bind_embedding_target_fence(
-    target: tuple[str, str, str] | None = None,
-    *,
-    generation: int | None = None,
-    path: str | Path | None = None,
-):
-    resolved_path = Path(path) if path is not None else profile_database_path()
-    existing = active_embedding_target_binding(resolved_path)
-    if existing is not None and target is None and generation is None:
-        yield existing
-        return
-    resolved_generation = (
-        embedding_target_generation(resolved_path)
-        if generation is None
-        else int(generation)
-    )
-    binding = _EmbeddingTargetBinding(
-        path=str(resolved_path),
-        generation=resolved_generation,
-        target=target,
-    )
-    token = _EMBEDDING_TARGET_FENCE.set(binding)
-    try:
-        yield binding
-    finally:
-        _EMBEDDING_TARGET_FENCE.reset(token)
-
-
-def latch_connection_embedding_target_fence(
-    con: sqlite3.Connection,
-    path: str | Path | None = None,
-) -> tuple[str, str, str] | None:
-    resolved_path = Path(path) if path is not None else profile_database_path()
-    binding = active_embedding_target_binding(resolved_path)
-    if binding is None:
-        return None
-    if (
-        binding.generation is not None
-        and embedding_target_generation(resolved_path) != binding.generation
-    ):
-        raise SupersededEmbeddingTargetError(
-            "Embedding target settings changed while operation was in flight"
-        )
-    actual = configured_embedding_target(con)
-    if binding.target is not None and actual != binding.target:
-        raise SupersededEmbeddingTargetError(
-            f"Embedding target changed during operation ({binding.target} -> {actual})"
-        )
-    binding.target = actual
-    return actual
-
-
-def verify_bound_embedding_target(
-    con: sqlite3.Connection | None = None,
-    path: str | Path | None = None,
-) -> None:
-    resolved_path = Path(path) if path is not None else profile_database_path()
-    binding = active_embedding_target_binding(resolved_path)
-    if binding is None:
-        return
-    if (
-        binding.generation is not None
-        and embedding_target_generation(resolved_path) != binding.generation
-    ):
-        raise SupersededEmbeddingTargetError(
-            "Embedding target settings changed while operation was in flight"
-        )
-    if con is not None:
-        actual = configured_embedding_target(con)
-        if binding.target is not None and actual != binding.target:
-            raise SupersededEmbeddingTargetError(
-                f"Embedding target changed during operation ({binding.target} -> {actual})"
-            )
-        binding.target = actual
 
 
 def fenced_async(fn):
@@ -3053,15 +3051,30 @@ def scheduler_fenced(*, default=None):
 
 @contextmanager
 def transaction():
+    db_path = profile_database_path()
+    verify_restore_fence(db_path, for_write=True)
     con = connect()
     try:
         con.execute("BEGIN IMMEDIATE")
-        binding = active_restore_epoch_binding()
+        binding = active_restore_epoch_binding(db_path)
+        if not restore_fence_bypassed():
+            _verify_active_write_context(db_path)
+            claim = _ACTIVE_JOB_CLAIM.get()
+            if (
+                claim is not None
+                and str(db_path) == claim.db_path
+                and claim.epoch is not None
+            ):
+                claim_actual_epoch = read_restore_epoch(con)
+                if claim_actual_epoch != claim.epoch:
+                    raise RestoreEpochError(
+                        f"Profile restore epoch changed ({claim.epoch} -> {claim_actual_epoch})"
+                    )
         if binding is not None:
             actual_epoch = read_restore_epoch(con)
             if (
                 binding.generation is not None
-                and profile_restore_generation() != binding.generation
+                and profile_restore_generation(db_path) != binding.generation
             ):
                 raise RestoreEpochError(
                     f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
@@ -3072,6 +3085,32 @@ def transaction():
                 )
             binding.epoch = actual_epoch
         yield con
+        if not restore_fence_bypassed():
+            _verify_active_write_context(db_path)
+            claim = _ACTIVE_JOB_CLAIM.get()
+            if (
+                claim is not None
+                and str(db_path) == claim.db_path
+                and claim.epoch is not None
+            ):
+                claim_actual_epoch = read_restore_epoch(con)
+                if claim_actual_epoch != claim.epoch:
+                    raise RestoreEpochError(
+                        f"Profile restore epoch changed ({claim.epoch} -> {claim_actual_epoch})"
+                    )
+        if binding is not None:
+            actual_epoch = read_restore_epoch(con)
+            if (
+                binding.generation is not None
+                and profile_restore_generation(db_path) != binding.generation
+            ):
+                raise RestoreEpochError(
+                    f"Profile restore generation changed during operation (epoch -> {actual_epoch})"
+                )
+            if binding.epoch is not None and actual_epoch != binding.epoch:
+                raise RestoreEpochError(
+                    f"Profile restore epoch changed ({binding.epoch} -> {actual_epoch})"
+                )
         con.commit()
     except Exception:
         con.rollback()
@@ -4371,7 +4410,6 @@ def reset_profile_history(
                     (RESTORE_EPOCH_KEY, str(next_epoch)),
                 )
             record_restore_epoch(next_epoch, db_path)
-            bump_embedding_target_generation(db_path)
             _vacuum_and_checkpoint_unlocked(db_path)
             if has_scorable_candidates:
                 from .jobs import enqueue_job

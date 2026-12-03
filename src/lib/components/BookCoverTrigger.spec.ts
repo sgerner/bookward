@@ -108,6 +108,9 @@ describe('BookCoverTrigger component and +page.svelte wiring', () => {
 			(entry) => entry.type === 'RegularElement' && entry.name === 'img',
 		);
 		expect(nestedImgs).toHaveLength(1);
+		expect(nestedImgs[0].attributes?.map((attr) => attr.name)).toEqual(
+			expect.arrayContaining(['width', 'height', 'loading', 'fetchpriority', 'decoding']),
+		);
 		const altAttr = nestedImgs[0].attributes?.find((attr) => attr.name === 'alt');
 		expect(altAttr).toBeDefined();
 		expect(
