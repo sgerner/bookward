@@ -20,7 +20,9 @@ export type ReaderPageData = PageServerData;
 export type PageBook = ReaderPageData["books"][number];
 export type PageSource = ReaderPageData["sources"][number];
 export type PageHistoryItem = ReaderPageData["history"][number];
-export type PageProfile = ReaderPageData["profile"];
+export type PageProfile = Omit<ReaderPageData["profile"], "default_source_id"> & {
+  default_source_id?: number | null;
+};
 export type PageBackupStatus = BackupStatus;
 export type ApiTokenEntry = PageProfile["api_tokens"][number];
 

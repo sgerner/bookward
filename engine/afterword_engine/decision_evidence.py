@@ -228,6 +228,8 @@ def _resolve_pools(pools: Mapping[str, Any]) -> dict[str, Any]:
             else []
         ),
     }
+
+
 def _profile_snapshot(
     item: Mapping[str, Any],
     *,
@@ -282,6 +284,7 @@ def _runtime_source_lineage() -> dict[str, Any]:
         "config.py",
         "scoring.py",
         "ranking.py",
+        "read_profile.py",
         "read_dates.py",
         "publication_era_signal.py",
         "publication_year_metadata.py",

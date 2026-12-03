@@ -4,7 +4,8 @@ import hashlib
 import json
 import re
 import unicodedata
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from functools import lru_cache
 from urllib.parse import urlparse
 
@@ -576,6 +577,18 @@ def book_catalog_title_identity_key(value: object) -> str:
     ``Heartstopper (Vol. 2)``) to a shared volume-scoped key.
     """
 
+    text = str(value or "")
+    if len(text) <= 512:
+        return _cached_catalog_title_identity_key(text)
+    return _book_catalog_title_identity_key(text)
+
+
+@lru_cache(maxsize=4096)
+def _cached_catalog_title_identity_key(value: str) -> str:
+    return _book_catalog_title_identity_key(value)
+
+
+def _book_catalog_title_identity_key(value: str) -> str:
     series_info = extract_series_info(value)
     if (
         series_info.volume
@@ -586,6 +599,20 @@ def book_catalog_title_identity_key(value: object) -> str:
         if base_canon:
             return canonical_part(f"{base_canon} volume {series_info.volume}")
     return canonical_part(_title_without_format_suffix(value))
+
+
+def book_canonical_author_key(value: object) -> str:
+    """Return the canonical author component shared with ``book_identity``."""
+
+    text = str(value or "")
+    if len(text) <= 512:
+        return _cached_canonical_author(text)
+    return _canonical_author(text)
+
+
+@lru_cache(maxsize=4096)
+def _cached_canonical_author(value: str) -> str:
+    return _canonical_author(value)
 
 
 def _canonical_author(value: object) -> str:
@@ -600,15 +627,27 @@ def _canonical_author(value: object) -> str:
     return " ".join(tokens)
 
 
-def _author_match_key(value: object) -> str:
-    """Normalize harmless generational suffix differences in author names."""
+@lru_cache(maxsize=4096)
+def _cached_author_match_key(value: str) -> str:
+    return _uncached_author_match_key(value)
 
-    tokens = _canonical_author(value).split()
+
+def _uncached_author_match_key(value: object) -> str:
+    tokens = book_canonical_author_key(value).split()
     while len(tokens) >= 2 and tokens[-2:] == ["et", "al"]:
         tokens = tokens[:-2]
     while tokens and tokens[-1] in _AUTHOR_SUFFIXES:
         tokens.pop()
     return " ".join(tokens)
+
+
+def _author_match_key(value: object) -> str:
+    """Normalize harmless generational suffix differences in author names."""
+
+    text = str(value or "")
+    if len(text) <= 512:
+        return _cached_author_match_key(text)
+    return _uncached_author_match_key(text)
 
 
 def book_author_identity_key(value: object) -> str:
@@ -1116,11 +1155,148 @@ def book_row_exact_and_prefix_match_keys(
     return exact_keys, prefix_keys
 
 
-def book_row_identity_match_keys(item) -> set[tuple[str, ...]]:
-    """Return title and stable catalog keys for a read or candidate row."""
+@dataclass(slots=True)
+class WorkIdentityIndex:
+    """Two-tier work identity index separating exact keys from prefix keys.
+
+    Exact keys match both exact keys and omitted-subtitle prefix keys, while two
+    prefix keys never match each other. This matches a bare title to a subtitled
+    edition by the same author while keeping distinct sequels separate.
+    """
+
+    exact_keys: set[tuple[str, ...]] = field(default_factory=set)
+    prefix_keys: set[tuple[str, ...]] = field(default_factory=set)
+
+    @classmethod
+    def from_items(cls, items) -> "WorkIdentityIndex":
+        index = cls()
+        for item in items:
+            index.add(item)
+        return index
+
+    def copy(self) -> "WorkIdentityIndex":
+        return WorkIdentityIndex(
+            exact_keys=set(self.exact_keys),
+            prefix_keys=set(self.prefix_keys),
+        )
+
+    def add(self, item) -> None:
+        exact, prefix = book_row_exact_and_prefix_match_keys(item)
+        self.add_keys(exact, prefix)
+
+    def add_keys(
+        self,
+        exact_keys: Iterable[tuple[str, ...]],
+        prefix_keys: Iterable[tuple[str, ...]] = (),
+    ) -> None:
+        self.exact_keys.update(exact_keys)
+        for key in prefix_keys:
+            if key not in self.exact_keys:
+                self.prefix_keys.add(key)
+        if exact_keys and self.prefix_keys:
+            self.prefix_keys.difference_update(self.exact_keys)
+
+    def update(self, other) -> None:
+        if isinstance(other, WorkIdentityIndex):
+            self.add_keys(other.exact_keys, other.prefix_keys)
+            return
+        self.add_keys(other)
+
+    def matches_keys(
+        self,
+        exact_keys: set[tuple[str, ...]] | frozenset[tuple[str, ...]],
+        prefix_keys: set[tuple[str, ...]] | frozenset[tuple[str, ...]] = frozenset(),
+    ) -> bool:
+        return bool(
+            (exact_keys & self.exact_keys)
+            or (exact_keys & self.prefix_keys)
+            or (prefix_keys & self.exact_keys)
+        )
+
+    def matches_index(self, other: "WorkIdentityIndex") -> bool:
+        return self.matches_keys(other.exact_keys, other.prefix_keys)
+
+    def matches(
+        self,
+        item,
+        *,
+        candidate_keys: "tuple[set[tuple[str, ...]], set[tuple[str, ...]]] | WorkIdentityIndex | None" = None,
+    ) -> bool:
+        if candidate_keys is not None:
+            if isinstance(candidate_keys, WorkIdentityIndex):
+                return self.matches_index(candidate_keys)
+            exact, prefix = candidate_keys
+            return self.matches_keys(exact, prefix)
+        if isinstance(item, WorkIdentityIndex):
+            return self.matches_index(item)
+        exact, prefix = book_row_exact_and_prefix_match_keys(item)
+        return self.matches_keys(exact, prefix)
+
+    def covers(self, item) -> bool:
+        if isinstance(item, WorkIdentityIndex):
+            exact, prefix = item.exact_keys, item.prefix_keys
+        else:
+            exact, prefix = book_row_exact_and_prefix_match_keys(item)
+        return exact.issubset(self.exact_keys) and prefix.issubset(
+            self.prefix_keys | self.exact_keys
+        )
+
+    def __and__(self, other) -> set[tuple[str, ...]]:
+        if isinstance(other, WorkIdentityIndex):
+            return (
+                (self.exact_keys & other.exact_keys)
+                | (self.exact_keys & other.prefix_keys)
+                | (self.prefix_keys & other.exact_keys)
+            )
+        if isinstance(other, (set, frozenset)):
+            return (self.exact_keys | self.prefix_keys) & other
+        return NotImplemented
+
+    def __rand__(self, other) -> set[tuple[str, ...]]:
+        if isinstance(other, (set, frozenset)):
+            return other & (self.exact_keys | self.prefix_keys)
+        return NotImplemented
+
+    def __or__(self, other) -> "WorkIdentityIndex":
+        if isinstance(other, WorkIdentityIndex):
+            merged = self.copy()
+            merged.update(other)
+            return merged
+        if isinstance(other, (set, frozenset)):
+            merged = self.copy()
+            merged.add_keys(other)
+            return merged
+        return NotImplemented
+
+    def __ior__(self, other) -> "WorkIdentityIndex":
+        self.update(other)
+        return self
+
+    def __bool__(self) -> bool:
+        return bool(self.exact_keys or self.prefix_keys)
+
+    def __len__(self) -> int:
+        return len(self.exact_keys) + len(self.prefix_keys)
+
+    def __iter__(self):
+        yield from self.exact_keys
+        yield from self.prefix_keys
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.exact_keys or key in self.prefix_keys
+
+
+def book_rows_match_identity(left, right) -> bool:
+    """Return whether two rows describe the same work under two-tier matching."""
+
+    return book_rows_match_asymmetrically(left, right)
+
+
+def book_row_identity_match_keys(item) -> WorkIdentityIndex:
+    """Return two-tier exact and prefix identity keys for a read, shelf, or candidate row."""
 
     exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(item)
-    return exact_keys | prefix_keys
+    return WorkIdentityIndex(exact_keys=exact_keys, prefix_keys=prefix_keys)
 
 
 def book_openlibrary_work_id(item) -> str:
@@ -1305,13 +1481,10 @@ class AsymmetricIdentityLookup:
         return matched
 
 
-def book_identity_match_index(items) -> set[tuple[str, ...]]:
-    """Build a lookup index for a collection of title/author rows."""
+def book_identity_match_index(items) -> WorkIdentityIndex:
+    """Build a two-tier lookup index for a collection of bibliographic rows."""
 
-    index: set[tuple[str, ...]] = set()
-    for item in items:
-        index.update(book_row_identity_match_keys(item))
-    return index
+    return WorkIdentityIndex.from_items(items)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1376,7 +1549,11 @@ class ReadIdentityIndex:
         self,
         candidate,
         *,
-        candidate_keys: tuple[set[tuple[str, ...]], set[tuple[str, ...]]] | None = None,
+        candidate_keys: (
+            tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+            | WorkIdentityIndex
+            | None
+        ) = None,
     ) -> bool:
         """Return whether a provider result identifies a known read."""
 
@@ -1403,7 +1580,13 @@ class ReadIdentityIndex:
                 )
             return False
 
-        cand_exact, cand_prefix = candidate_keys
+        if isinstance(candidate_keys, WorkIdentityIndex):
+            cand_exact, cand_prefix = (
+                candidate_keys.exact_keys,
+                candidate_keys.prefix_keys,
+            )
+        else:
+            cand_exact, cand_prefix = candidate_keys
         if (cand_exact & self.match_keys) or (cand_prefix & self.exact_match_keys):
             return True
         if not self.title_keys:
@@ -1431,10 +1614,17 @@ class ReadIdentityIndex:
         return False
 
 
+def book_identity_and_author_key(title: object, author: object) -> tuple[str, str]:
+    """Return ``(book_identity(title, author), book_canonical_author_key(author))``."""
+
+    author_key = book_canonical_author_key(author)
+    return f"{book_catalog_title_identity_key(title)}\x1f{author_key}", author_key
+
+
 def book_identity(title: object, author: object) -> str:
     """Return a conservative, deterministic title/author identity."""
 
-    return f"{book_catalog_title_identity_key(title)}\x1f{_canonical_author(author)}"
+    return f"{book_catalog_title_identity_key(title)}\x1f{book_canonical_author_key(author)}"
 
 
 def book_identity_matches(

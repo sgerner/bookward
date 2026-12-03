@@ -2,6 +2,10 @@ import type { SubmitFunction } from '$app/forms';
 import { tick } from 'svelte';
 import { actionResultMessage } from '#lib/action-result-message.js';
 import { reconcilePendingFocusAfterUpdate } from '#lib/pending-focus.js';
+import {
+	READ_DATE_INPUT_VALIDATION_MESSAGE,
+	resolveBrowserTimeZone,
+} from '#lib/reading-history-dates.js';
 
 export type OptimisticChange = {
 	commit?: () => void;
@@ -10,6 +14,35 @@ export type OptimisticChange = {
 
 export function isTerminalUndoErrorStatus(status: number | undefined): boolean {
 	return status === 404 || status === 409;
+}
+
+export function parseUndoFormIds(formData: FormData): number[] {
+	const ids = new Set<number>();
+	for (const value of formData.getAll('id')) {
+		const id = Number(value);
+		if (Number.isInteger(id) && id > 0) {
+			ids.add(id);
+		}
+	}
+	const rawDecisions = formData.get('decisions');
+	if (typeof rawDecisions === 'string' && rawDecisions.trim()) {
+		try {
+			const parsed: unknown = JSON.parse(rawDecisions);
+			if (Array.isArray(parsed)) {
+				for (const entry of parsed) {
+					if (entry && typeof entry === 'object' && 'id' in entry) {
+						const id = Number((entry as { id: unknown }).id);
+						if (Number.isInteger(id) && id > 0) {
+							ids.add(id);
+						}
+					}
+				}
+			}
+		} catch {
+			// Fall back to explicit id fields when JSON is malformed.
+		}
+	}
+	return [...ids];
 }
 
 const FULL_RELOAD_PENDING_KEYS = new Set([
@@ -103,6 +136,19 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 }): SubmitFunction {
 	const key = `shortlist-read-${options.bookId}`;
 	return ({ formData, formElement, submitter, cancel }) => {
+		const dateInput = formElement?.querySelector?.('input[name="read_at"]') as
+			| HTMLInputElement
+			| null
+			| undefined;
+		if (dateInput?.validity?.badInput) {
+			options.setError(READ_DATE_INPUT_VALIDATION_MESSAGE);
+			cancel?.();
+			return;
+		}
+		if (!String(formData.get('timezone') ?? '').trim()) {
+			const timezone = resolveBrowserTimeZone();
+			if (timezone) formData.set('timezone', timezone);
+		}
 		const resolvedSubmitter = submitter ?? null;
 		if (
 			options.isPending?.(key) ||
@@ -209,15 +255,7 @@ export function createUndoDecisionSubmit<
 			cancel?.();
 			return;
 		}
-		const ids = [
-			...new Set(
-				formData
-					.getAll('id')
-					.map((value) => Number(value))
-					.filter((id) => Number.isInteger(id))
-			)
-		];
-
+		const ids = parseUndoFormIds(formData);
 		const state = options.onBeforeOptimistic?.({
 			formData,
 			submitter: resolvedSubmitter,
@@ -312,6 +350,7 @@ export function createPendingActionSubmit<
 	) => OptimisticChange | void;
 	announceError: (message: string) => void;
 	shouldReloadSourceToggle?: (resultData?: Record<string, unknown>, formData?: FormData) => boolean;
+	reloadWorkspace?: () => Promise<void>;
 	onSuccess?: (params: {
 		key: string;
 		data?: TData;
@@ -398,11 +437,20 @@ export function createPendingActionSubmit<
 						})
 					: false;
 				const resetForm = succeeded && shouldResetPendingForm(options.key);
-				await update({
-					reset: resetForm,
-					navigate: false,
-					invalidateAll: reloadWorkspace
-				});
+				if (reloadWorkspace && options.reloadWorkspace) {
+					await options.reloadWorkspace();
+					await update({
+						reset: resetForm,
+						navigate: false,
+						invalidateAll: false
+					});
+				} else {
+					await update({
+						reset: resetForm,
+						navigate: false,
+						invalidateAll: reloadWorkspace
+					});
+				}
 				if (succeeded) {
 					if (!resetForm) {
 						clearTransientSecretInputs(formElement);

@@ -33,6 +33,7 @@ def _coerce_row_dict(item: object) -> dict[str, Any] | None:
         return dict(item)
     return None
 
+
 LIFECYCLE_INTERACTION_EVENT_TYPES: tuple[str, ...] = (
     "save",
     "reject",

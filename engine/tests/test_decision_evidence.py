@@ -1488,10 +1488,11 @@ def test_runtime_source_lineage_covers_all_twenty_one_modules_and_tracks_stage_e
     decision_evidence_module._runtime_source_lineage.cache_clear()
     try:
         lineage = decision_evidence_module._runtime_source_lineage()
-        assert len(lineage["source_hashes"]) == 21
+        assert len(lineage["source_hashes"]) == 22
         assert {
             "impression_fatigue.py",
             "llm_reranker.py",
+            "read_profile.py",
             "read_dates.py",
             "evidence_archive.py",
             "decision_evidence.py",
