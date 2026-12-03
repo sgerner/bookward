@@ -26,6 +26,7 @@ from .embeddings import content_hash, resolve_embedding_target
 from .event_reversals import (
     event_not_undone_feedback_sql,
     feedback_active_sql,
+    filter_active_interaction_events,
     is_undo_compensation_event,
     normalize_event_order_id,
 )
@@ -580,8 +581,7 @@ def _latest_observations(
     interaction_vectors: dict[int, np.ndarray] | None = None,
 ) -> list[dict[str, Any]]:
     deduped: dict[str, list[Any]] = {}
-    for input_index, raw_event in enumerate(events):
-        event = dict(raw_event)
+    for input_index, event in enumerate(filter_active_interaction_events(events)):
         event_type = str(event.get("event_type") or "").casefold()
         if event_type not in _ELIGIBLE_EVENT_TYPES:
             continue
