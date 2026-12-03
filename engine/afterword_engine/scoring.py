@@ -1,3 +1,4 @@
+import itertools
 import json
 import logging
 import uuid
@@ -16,6 +17,75 @@ from .identity import (
 from .subjects import normalize_subjects
 SCORING_BATCH_SIZE = 256
 LOGGER = logging.getLogger(__name__)
+GOODREADS_TO_READ_EXPLANATION = "On your Goodreads to-read shelf"
+STORYGRAPH_TO_READ_EXPLANATION = "On your StoryGraph to-read shelf"
+COMBINED_TO_READ_EXPLANATION = "On your Goodreads and StoryGraph to-read shelves"
+TO_READ_SHELF_PROVIDER_ORDER: tuple[tuple[str, str], ...] = (
+    ("goodreads", "Goodreads"),
+    ("storygraph", "StoryGraph"),
+    ("bookwyrm", "BookWyrm"),
+    ("calibre", "Calibre"),
+    ("openlibrary", "Open Library"),
+    ("openreads", "OpenReads"),
+    ("librarything", "LibraryThing"),
+)
+TO_READ_SHELF_PROVIDER_LABELS: dict[str, str] = dict(TO_READ_SHELF_PROVIDER_ORDER)
+VALID_TO_READ_SHELF_PROVIDERS: frozenset[str] = frozenset(TO_READ_SHELF_PROVIDER_LABELS)
+SHELF_SOURCE_TO_PROVIDER: dict[str, str] = {
+    "goodreads_csv": "goodreads",
+    "goodreads_rss": "goodreads",
+    "legacy": "goodreads",
+    "storygraph_csv": "storygraph",
+    "bookwyrm_csv": "bookwyrm",
+    "calibre_csv": "calibre",
+    "openlibrary_csv": "openlibrary",
+    "openreads_csv": "openreads",
+    "librarything_tsv": "librarything",
+}
+
+
+def to_read_shelf_provider(raw_source: object) -> str:
+    source_key = str(raw_source or "").strip()
+    return SHELF_SOURCE_TO_PROVIDER.get(source_key, "goodreads")
+
+
+def format_to_read_shelf_explanation(providers) -> str:
+    provider_set = {
+        str(item)
+        for item in providers
+        if str(item) in VALID_TO_READ_SHELF_PROVIDERS
+    }
+    ordered_labels = [
+        label
+        for slug, label in TO_READ_SHELF_PROVIDER_ORDER
+        if slug in provider_set
+    ]
+    if not ordered_labels:
+        return GOODREADS_TO_READ_EXPLANATION
+    if len(ordered_labels) == 1:
+        return f"On your {ordered_labels[0]} to-read shelf"
+    if len(ordered_labels) == 2:
+        return f"On your {ordered_labels[0]} and {ordered_labels[1]} to-read shelves"
+    leading = ", ".join(ordered_labels[:-1])
+    return f"On your {leading}, and {ordered_labels[-1]} to-read shelves"
+
+
+def _build_to_read_shelf_explanation_map() -> dict[str, tuple[str, ...]]:
+    slugs = [slug for slug, _label in TO_READ_SHELF_PROVIDER_ORDER]
+    mapping: dict[str, tuple[str, ...]] = {}
+    for size in range(1, len(slugs) + 1):
+        for combo in itertools.combinations(slugs, size):
+            canonical = tuple(sorted(combo))
+            mapping[format_to_read_shelf_explanation(combo)] = canonical
+    return mapping
+
+
+TO_READ_SHELF_EXPLANATION_PROVIDERS: dict[str, tuple[str, ...]] = (
+    _build_to_read_shelf_explanation_map()
+)
+TO_READ_SHELF_EXPLANATIONS: frozenset[str] = frozenset(
+    TO_READ_SHELF_EXPLANATION_PROVIDERS
+)
 
 def document(item):
     # Read embeddings already exist in production with this exact representation.
@@ -253,7 +323,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         for row in read_history
         if isinstance(row.get("rating"), (int, float))
         and not isinstance(row.get("rating"), bool)
-        and 1 <= row["rating"] <= 5
+        and 0 < row["rating"] <= 5
     ]
     read_metadata_rows = rows(
         "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
@@ -265,11 +335,15 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         read_identity_rows_with_current_verified_work_ids,
         resolve_eligible_candidate_sources,
     )
+    from .quality import active_decision_identity_index, recover_stale_hidden_candidates
 
     read_identity_history = read_identity_rows_with_current_verified_work_ids(
         read_history, read_metadata_rows
     )
     read_identity_index = ReadIdentityIndex.from_reads(read_identity_history)
+    with transaction() as con:
+        recover_stale_hidden_candidates(con)
+    decision_index = active_decision_identity_index()
     cs_enabled_clause = (
         "    OR EXISTS ("
         "        SELECT 1 FROM candidate_sources cs "
@@ -325,6 +399,10 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
         candidate_keys = book_row_exact_and_prefix_match_keys(item)
         if read_identity_index.matches(item, candidate_keys=candidate_keys):
             continue
+        if item.get("status") != "maybe_later" and decision_index.matches_keys(
+            *candidate_keys
+        ):
+            continue
         candidate_keys_by_id[int(item["id"])] = candidate_keys
         eligible_candidates.append(
             apply_eligible_source_attribution(dict(item), eligible_source)
@@ -372,13 +450,17 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     candidate_vectors = [vectors_by_id[int(item["id"])] for item in candidates]
     with connect() as con:
         shelf_rows = con.execute(
-            "SELECT shelf, title, author, additional_authors, isbn, openlibrary_work_id FROM goodreads_shelf_items"
+            "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
+            "FROM goodreads_shelf_items"
         ).fetchall()
     currently_reading_rows: list[dict] = []
     to_read_rows: list[dict] = []
     for srow in shelf_rows:
-        target = currently_reading_rows if srow["shelf"] == "currently-reading" else to_read_rows
-        target.append(dict(srow))
+        sdict = dict(srow)
+        if srow["shelf"] in {"currently-reading", "did-not-finish"}:
+            currently_reading_rows.append(sdict)
+        elif srow["shelf"] == "to-read":
+            to_read_rows.append(sdict)
     currently_reading_lookup = AsymmetricIdentityLookup.from_rows(currently_reading_rows)
     to_read_lookup = AsymmetricIdentityLookup.from_rows(to_read_rows)
 
@@ -389,6 +471,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     with transaction() as con:
         written = []
         to_read_written_ids: list[int] = []
+        to_read_written_sources: dict[int, list[str]] = {}
         for candidate in ranked:
             candidate_keys = candidate_keys_by_id.get(int(candidate["id"]))
             if candidate_keys is None:
@@ -404,12 +487,24 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                 )
                 continue
             base_score = float(candidate["score"])
-            on_to_read = to_read_lookup.matches(candidate, candidate_keys=candidate_keys)
+            matched_to_read_rows = to_read_lookup.matching_rows(candidate, candidate_keys=candidate_keys)
+            on_to_read = bool(matched_to_read_rows)
+            matched_providers: list[str] = []
             if on_to_read:
+                matched_providers = sorted(
+                    {
+                        to_read_shelf_provider(srow.get("source"))
+                        for srow in matched_to_read_rows
+                    }
+                )
+                shelf_explanation = format_to_read_shelf_explanation(matched_providers)
                 candidate["score"] = round(min(100.0, base_score + 10.0), 1)
-                explanation = list(candidate.get("explanation") or [])
-                if "On your Goodreads to-read shelf" not in explanation:
-                    explanation.insert(0, "On your Goodreads to-read shelf")
+                explanation = [
+                    item
+                    for item in (candidate.get("explanation") or [])
+                    if item not in TO_READ_SHELF_EXPLANATIONS
+                ]
+                explanation.insert(0, shelf_explanation)
                 candidate["explanation"] = explanation
             candidate["base_score"] = base_score
             candidate["shelf_boost"] = round(float(candidate["score"]) - base_score, 1)
@@ -428,7 +523,9 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
             )
             written.append(candidate)
             if on_to_read:
-                to_read_written_ids.append(int(candidate["id"]))
+                cid = int(candidate["id"])
+                to_read_written_ids.append(cid)
+                to_read_written_sources[cid] = matched_providers
         if written:
             written_ids = {int(item["id"]) for item in written}
             written_inputs = [
@@ -494,6 +591,7 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                         if candidate_cache_matches
                         else None
                     ),
+                    to_read_candidate_sources=to_read_written_sources,
                 )
                 capture_status = persist_scoring_batch(
                     con, batch_id=batch_id, evidence=evidence

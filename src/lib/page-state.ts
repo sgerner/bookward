@@ -764,7 +764,6 @@ export async function runPagedRecommendationsRequest<T>(params: {
     }
   }
 }
-
 export function applyReadingHistoryScores<
   T extends {
     id: number;
@@ -1418,7 +1417,7 @@ export function applyBookStatusDeltas<
     const updatedBook: T =
       known.status === nextStatus ? known : { ...known, status: nextStatus };
 
-    if (nextStatus === "read") {
+    if (nextStatus === "read" || nextStatus === "new") {
       nextDetachedBooks.delete(id);
       continue;
     }

@@ -479,12 +479,33 @@ def test_put_reading_history_updates_and_clears_fields_reconciles_outcomes_and_v
     assert marked.status_code == 200
     read_id = marked.json()["read_id"]
 
-    # Repeat mark_read updates rating and reconciles without failing immutable event checks.
+    # Repeat mark_read updates rating (including quarter-star steps and explicit null clear)
+    # and rejects blank/unsupported steps consistently with PUT /api/reading-history.
+    assert client.post(f"/api/recommendations/{cid}/read", json={"rating": ""}).status_code == 400
+    for invalid_mark_rating in (True, 3.3, 0.1, 0, 6):
+        assert client.post(f"/api/recommendations/{cid}/read", json={"rating": invalid_mark_rating}).status_code == 422
+
+    quarter_marked = client.post(
+        f"/api/recommendations/{cid}/read",
+        json={"rating": 4.25},
+    )
+    assert quarter_marked.status_code == 200
+    assert quarter_marked.json()["rating"] == 4.25
+    assert quarter_marked.json()["already_present"] is True
+
+    cleared_via_mark = client.post(
+        f"/api/recommendations/{cid}/read",
+        json={"rating": None},
+    )
+    assert cleared_via_mark.status_code == 200
+    assert cleared_via_mark.json()["rating"] is None
+
     remarked = client.post(
         f"/api/recommendations/{cid}/read",
         json={"rating": 4},
     )
     assert remarked.status_code == 200
+    assert remarked.json()["rating"] == 4
     assert remarked.json()["already_present"] is True
 
     # PATCH and DELETE are not exposed on reading-history entries.
@@ -497,7 +518,8 @@ def test_put_reading_history_updates_and_clears_fields_reconciles_outcomes_and_v
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": ""}).status_code == 400
     assert client.put(f"/api/reading-history/{read_id}", json={"read_at": ""}).status_code == 400
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": True}).status_code == 422
-    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 3.5}).status_code == 422
+    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 3.3}).status_code == 422
+    assert client.put(f"/api/reading-history/{read_id}", json={"rating": 0.1}).status_code == 422
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": 0}).status_code == 422
     assert client.put(f"/api/reading-history/{read_id}", json={"rating": 6}).status_code == 422
     assert client.put("/api/reading-history/0", json={"rating": 4}).status_code == 404
@@ -505,6 +527,13 @@ def test_put_reading_history_updates_and_clears_fields_reconciles_outcomes_and_v
 
     outcome = row("SELECT label,label_kind FROM recommendation_outcomes WHERE read_id=?", (read_id,))
     assert outcome["label"] == 1.0
+    assert outcome["label_kind"] == "rating_positive"
+
+    quarter = client.put(f"/api/reading-history/{read_id}", json={"rating": 3.5})
+    assert quarter.status_code == 200
+    assert quarter.json()["rating"] == 3.5
+    outcome = row("SELECT label,label_kind FROM recommendation_outcomes WHERE read_id=?", (read_id,))
+    assert outcome["label"] == 0.75
     assert outcome["label_kind"] == "rating_positive"
 
     with transaction() as con:
@@ -995,4 +1024,3 @@ def test_profile_local_undo_isolates_consecutive_book_decisions_across_profiles(
         if not str(item.get("event_key") or "").startswith("undo-feedback:")
     ]
     assert (owner_cid, "reject") in owner_events
-

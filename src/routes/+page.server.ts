@@ -16,10 +16,16 @@ import {
   isPayloadTooLarge,
   throwEngineUnavailable,
 } from "#lib/server/engine.js";
+import { formatReadingSourceProvider } from "#lib/reading-sources.js";
 import {
   RESTORE_FENCE_DETAIL,
   isRestoreFenceMessage,
 } from "#lib/restore-fence.js";
+import {
+  RATING_VALIDATION_MESSAGE,
+  isQuarterStarRating,
+  parseStarRating,
+} from "#lib/reading-history-ratings.js";
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
@@ -522,19 +528,42 @@ async function handleCsvImport(request: Request) {
   }
   const file = incoming.get("file");
   if (!(file instanceof File) || file.size === 0)
-    return fail(400, { message: "Choose a Goodreads or StoryGraph CSV export." });
+    return fail(400, { message: "Choose a CSV or TSV library export." });
   if (file.size > GOODREADS_CSV_MAX_BYTES)
     return fail(413, { message: GOODREADS_CSV_LIMIT_MESSAGE });
   const body = new FormData();
   body.set("file", file, file.name);
   try {
-    const result = await engine<{ imported: number; source?: string }>(
+    const result = await engine<{
+      imported: number;
+      source?: string;
+      job_id?: string | null;
+    }>(
       "/api/import/csv",
       { method: "POST", body },
     );
-    const provider =
-      result.source === "storygraph_csv" ? "The StoryGraph" : "Goodreads";
+    const provider = formatReadingSourceProvider(result.source);
     const noun = result.imported === 1 ? "book" : "books";
+    if (result.job_id) {
+      const job = await waitForJob(result.job_id, 20);
+      if (job.status === "complete") {
+        return {
+          message: `Imported ${result.imported} ${noun} from ${provider} and refreshed recommendations.`,
+          reloadWorkspace: true,
+        };
+      }
+      if (job.status === "failed") {
+        return fail(502, {
+          message:
+            job.error ||
+            `Imported ${result.imported} ${noun} from ${provider}, but recommendation refresh failed.`,
+        });
+      }
+      return {
+        message: `Imported ${result.imported} ${noun} from ${provider}. Recommendation refresh is still running (${result.job_id.slice(0, 8)}).`,
+        reloadWorkspace: true,
+      };
+    }
     return {
       message: `Imported ${result.imported} ${noun} from ${provider}.`,
       reloadWorkspace: true,
@@ -873,24 +902,31 @@ export const actions: Actions = {
         typeof result?.status === "string" && result.status
           ? result.status
           : status.data;
+      const movedToDormantNew =
+        status.data === "recommended" && effectiveStatus === "new";
       const messages = {
         saved: "Saved to your shortlist.",
         rejected: "Passed on this recommendation.",
         maybe_later: "Set aside for later.",
-        recommended: "Returned to Discover.",
+        recommended: movedToDormantNew
+          ? "Removed from your shortlist."
+          : "Returned to Discover.",
       };
       return {
         message: messages[status.data],
+        ...(movedToDormantNew ? { status: "new" as const } : {}),
         ...(result.decision_id
           ? {
               undo_id: result.decision_id,
               id: id.data,
-              undo_label: {
-                saved: "shortlisting this book",
-                rejected: "passing on this book",
-                maybe_later: "setting this book aside",
-                recommended: "restoring this book",
-              }[status.data],
+              undo_label: movedToDormantNew
+                ? "removing this book from your shortlist"
+                : {
+                    saved: "shortlisting this book",
+                    rejected: "passing on this book",
+                    maybe_later: "setting this book aside",
+                    recommended: "restoring this book",
+                  }[status.data],
             }
           : {}),
         delta: {
@@ -982,17 +1018,32 @@ export const actions: Actions = {
   markRead: async ({ request }) => {
     const data = await request.formData();
     const id = idSchema.safeParse(data.get("id"));
-    const rawRating = formText(data, "rating");
-    const rating = rawRating ? Number(rawRating) : undefined;
+    const rawRatingEntry = data.get("rating");
+    const rawRating =
+      typeof rawRatingEntry === "string" ? rawRatingEntry.trim() : "";
+    const parsedRating =
+      rawRatingEntry instanceof File
+        ? ({ ok: false, message: RATING_VALIDATION_MESSAGE } as const)
+        : rawRating
+          ? parseStarRating(rawRating)
+          : ({ ok: true, value: null } as const);
+    const rating =
+      parsedRating.ok && parsedRating.value !== null
+        ? parsedRating.value
+        : undefined;
     const historical = ["1", "true", "on"].includes(
       formText(data, "historical").toLowerCase(),
     );
     const parsedReadAt = parseReadAtDateInput(formText(data, "read_at"));
     if (
       !id.success ||
-      (rating !== undefined && (!Number.isInteger(rating) || rating < 1 || rating > 5))
+      !parsedRating.ok ||
+      (rating !== undefined && !isQuarterStarRating(rating))
     ) {
-      return fail(400, { message: "Choose a valid book and an optional rating from 1 to 5." });
+      return fail(400, {
+        message:
+          "Choose a valid book and an optional rating in 0.25-star increments from 0.25 to 5.",
+      });
     }
     if (!parsedReadAt.ok) {
       return fail(400, { message: parsedReadAt.message });
@@ -1913,13 +1964,25 @@ export const actions: Actions = {
       .or(z.literal(""))
       .catch("")
       .parse(data.get("run_id"));
+    const mediaType = z
+      .enum(["ebook", "audiobook"])
+      .optional()
+      .catch(undefined)
+      .parse(data.get("media_type") || undefined);
     if (!id.success) return fail(400, { message: "Invalid book." });
     try {
-      const result = await engine<{ id?: number; status?: string }>(
+      const payload: Record<string, string> = {};
+      if (runId) payload.run_id = runId;
+      if (mediaType) payload.media_type = mediaType;
+      const result = await engine<{
+        id?: number;
+        status?: string;
+        duplicate?: boolean;
+      }>(
         `/api/recommendations/${id.data}/import`,
         {
           method: "POST",
-          body: JSON.stringify(runId ? { run_id: runId } : {}),
+          body: JSON.stringify(payload),
         },
       );
       const effectiveStatus =
@@ -1927,7 +1990,9 @@ export const actions: Actions = {
           ? result.status
           : "imported";
       return {
-        message: "Book added to the Librarr wishlist.",
+        message: result.duplicate
+          ? "Book is already on the Librarr wishlist for this format."
+          : "Book added to the Librarr wishlist.",
         delta: {
           books: [{ id: id.data, status: effectiveStatus }],
         },

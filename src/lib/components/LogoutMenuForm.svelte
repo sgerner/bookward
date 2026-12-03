@@ -22,9 +22,10 @@
 >
 	<ProfileField {profileId} />
 	<button
-		class="flex min-h-11 w-full items-center gap-3 rounded-container px-3 text-left text-sm text-surface-800-200 hover:preset-tonal-surface"
+		class="flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-container px-3 text-left text-sm text-surface-800-200 hover:preset-tonal-surface aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
 		type="submit"
-		disabled={pending}
+		data-pending-trigger
+		aria-disabled={pending}
 		aria-busy={pending}
 	>
 		{#if pending}
