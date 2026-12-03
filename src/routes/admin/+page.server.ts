@@ -1,6 +1,6 @@
-import { error as httpError, fail, redirect } from '@sveltejs/kit';
+import { fail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
-import { EngineError, engine } from '#lib/server/engine.js';
+import { EngineError, engine, throwEngineUnavailable } from '#lib/server/engine.js';
 import { runPasswordConfirmedAction } from '#lib/server/password-reauth.js';
 
 type Account = {
@@ -49,13 +49,14 @@ const failure = (
 		message: error instanceof Error ? error.message : 'Account operation failed.',
 		error: true as const,
 		fieldErrors,
-		...(values ? { values } : {})
+		...(values ? { values } : {}),
+		...(error instanceof EngineError && error.code ? { code: error.code } : {})
 	});
 };
 
 export const load: PageServerLoad = async ({ locals }) => {
 	if (locals?.engineUnavailable) {
-		throw httpError(503, "Bookward's recommendation engine is unavailable.");
+		throwEngineUnavailable(locals.engineUnavailableReason);
 	}
 	if (!locals.user) throw redirect(303, '/login');
 	if (locals.user.role !== 'admin') throw redirect(303, '/');
@@ -79,7 +80,7 @@ export const load: PageServerLoad = async ({ locals }) => {
 	} catch (error) {
 		if (error instanceof EngineError && error.status === 401) throw redirect(303, '/login');
 		if (error instanceof EngineError && error.status === 403) throw redirect(303, '/');
-		throw httpError(503, "Bookward's recommendation engine is unavailable.");
+		throwEngineUnavailable(error);
 	}
 	const accounts = result.accounts.map((account) => {
 		const hasLocal =

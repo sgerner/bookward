@@ -1,4 +1,4 @@
-import { error as httpError, fail as kitFail, redirect } from '@sveltejs/kit';
+import { fail as kitFail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import {
 	SESSION_COOKIE,
@@ -8,7 +8,8 @@ import {
 import {
 	EngineError,
 	SELF_DELETE_DEFERRED_MESSAGE,
-	engine
+	engine,
+	throwEngineUnavailable
 } from '#lib/server/engine.js';
 import { runPasswordConfirmedAction } from '#lib/server/password-reauth.js';
 import { setCurrentSessionToken } from '#lib/server/request-context.js';
@@ -78,6 +79,7 @@ const fail = (
 		message: string;
 		fieldErrors?: Record<string, string>;
 		values?: Record<string, string>;
+		code?: string;
 		rateLimited?: true;
 		retryAfterSeconds?: number;
 	}
@@ -91,7 +93,7 @@ function ownsLocalUsername(username: string | undefined, explicitFlag?: boolean)
 
 export const load: PageServerLoad = async ({ locals, url }) => {
 	if (locals?.engineUnavailable) {
-		throw httpError(503, "Bookward's recommendation engine is unavailable.");
+		throwEngineUnavailable(locals.engineUnavailableReason);
 	}
 	if (!locals.user) throw redirect(303, '/login');
 	let methods: AuthMethods;
@@ -105,7 +107,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		]);
 	} catch (error) {
 		if (error instanceof EngineError && error.status === 401) throw redirect(303, '/login');
-		throw httpError(503, "Bookward's recommendation engine is unavailable.");
+		throwEngineUnavailable(error);
 	}
 	const sessions = Array.isArray(sessionsPayload?.sessions) ? sessionsPayload.sessions : [];
 	const hasLocalUsername = ownsLocalUsername(
@@ -226,7 +228,8 @@ export const actions: Actions = {
 			}
 			return fail(error instanceof EngineError ? error.status : 503, {
 				formId: 'unlink',
-				message: error instanceof Error ? error.message : 'Login method could not be removed.'
+				message: error instanceof Error ? error.message : 'Login method could not be removed.',
+				...(error instanceof EngineError && error.code ? { code: error.code } : {})
 			});
 		}
 	},
@@ -242,7 +245,8 @@ export const actions: Actions = {
 		} catch (error) {
 			return fail(error instanceof EngineError ? error.status : 503, {
 				formId: 'revokeSession',
-				message: error instanceof Error ? error.message : 'Session could not be signed out.'
+				message: error instanceof Error ? error.message : 'Session could not be signed out.',
+				...(error instanceof EngineError && error.code ? { code: error.code } : {})
 			});
 		}
 	},
@@ -263,7 +267,8 @@ export const actions: Actions = {
 		} catch (error) {
 			return fail(error instanceof EngineError ? error.status : 503, {
 				formId: 'revokeOtherSessions',
-				message: error instanceof Error ? error.message : 'Other sessions could not be signed out.'
+				message: error instanceof Error ? error.message : 'Other sessions could not be signed out.',
+				...(error instanceof EngineError && error.code ? { code: error.code } : {})
 			});
 		}
 	},
