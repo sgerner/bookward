@@ -968,6 +968,90 @@ describe('authentication boundary', () => {
 		expect(outageResponse.status).toBe(503);
 	});
 
+	it('redirects 403 and 409 OIDC link requests and unauthenticated link starts back to the originating /account context while retaining bookward_session', async () => {
+		mockSessionLookup('alice-profile');
+
+		const crossSiteLink = new Request(
+			'http://afterword.test/auth/oidc/start?intent=link&profile_id=alice-profile',
+			{ headers: { 'sec-fetch-site': 'cross-site' } }
+		);
+		const crossSiteEvent = eventFor(crossSiteLink, 'valid-session') as {
+			cookies: { delete: ReturnType<typeof vi.fn> };
+		};
+		await expect(
+			handle({ event: crossSiteEvent as never, resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?link_error=1'
+		});
+		expect(crossSiteEvent.cookies.delete).not.toHaveBeenCalled();
+
+		const forcedCrossSiteLink = new Request(
+			'http://afterword.test/auth/oidc/start?intent=link&profile_id=alice-profile&force_password_change=1',
+			{ headers: { 'sec-fetch-site': 'cross-site' } }
+		);
+		await expect(
+			handle({ event: eventFor(forcedCrossSiteLink, 'valid-session'), resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?link_error=1&force_password_change=1'
+		});
+
+		const staleProfileLink = new Request(
+			'http://afterword.test/auth/oidc/start?intent=link&profile_id=other-profile',
+			{ headers: { 'sec-fetch-site': 'same-origin' } }
+		);
+		const staleEvent = eventFor(staleProfileLink, 'valid-session') as {
+			cookies: { delete: ReturnType<typeof vi.fn> };
+		};
+		await expect(
+			handle({ event: staleEvent as never, resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?stale_profile=1'
+		});
+		expect(staleEvent.cookies.delete).not.toHaveBeenCalled();
+
+		const missingProfileLink = new Request(
+			'http://afterword.test/auth/oidc/start?intent=link',
+			{ headers: { 'sec-fetch-site': 'same-origin' } }
+		);
+		await expect(
+			handle({ event: eventFor(missingProfileLink, 'valid-session'), resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?stale_profile=1'
+		});
+
+		const unauthLink = new Request(
+			'http://afterword.test/auth/oidc/start?intent=link&profile_id=alice-profile&force_password_change=1'
+		);
+		await expect(
+			handle({ event: eventFor(unauthLink), resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/login?next=%2Faccount%3Fforce_password_change%3D1'
+		});
+
+		const loginWithNext = new Request(
+			'http://afterword.test/login?next=%2Faccount%3Fforce_password_change%3D1'
+		);
+		await expect(
+			handle({ event: eventFor(loginWithNext, 'valid-session'), resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?force_password_change=1'
+		});
+
+		const loginSelfNext = new Request('http://afterword.test/login?next=%2Flogin');
+		await expect(
+			handle({ event: eventFor(loginSelfNext, 'valid-session'), resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/'
+		});
+	});
+
 	it('allows POST /auth/logout to clear bookward_session and redirect 303 during an engine outage', async () => {
 		vi.stubEnv('ORIGIN', 'http://afterword.test');
 		vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('fetch failed: ECONNREFUSED')));
