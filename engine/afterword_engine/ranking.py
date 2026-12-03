@@ -2,6 +2,8 @@
 
 import math
 import re
+import threading
+import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -30,6 +32,8 @@ from .subjects import normalize_subjects, resolve_subject_label, subject_display
 
 __all__ = [
     "ReadProfile",
+    "calibrate_publication_era",
+    "calibrate_publication_era_with_profile",
     "empty_read_profile",
     "format_era_explanation",
     "is_caveat_explanation",
@@ -252,6 +256,9 @@ def _metadata_confidence(candidate: Mapping[str, Any]) -> float:
     )
 
 
+_UNSET = object()
+
+
 def _resolve_candidate_inputs(
     candidates: Sequence[dict[str, Any]],
     candidate_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
@@ -308,6 +315,157 @@ def _resolve_candidate_inputs(
     return filtered_candidates, filtered_vectors
 
 
+def _fit_publication_era_for_profile(
+    read_profile: ReadProfile,
+    resolved_candidates: Sequence[dict[str, Any]],
+    *,
+    exclude_candidate_identity: bool = False,
+    publication_era: bool = True,
+):
+    # History diagnostics deliberately omit this fitted feature: fitting its
+    # gates with the target's own rating would leak the leave-one-out label.
+    # Prediction validation inside the era model also uses the baseline only.
+    if (
+        not resolved_candidates
+        or not publication_era
+        or exclude_candidate_identity
+        or not any(
+            item.get("first_publication_year") is not None for item in resolved_candidates
+        )
+    ):
+        return None
+
+    from .publication_era_signal import fit_publication_era_signal
+
+    if read_profile.history_rows is None and read_profile.size > 0:
+        raise ValueError(
+            "read_profile must retain full rows when publication_era is enabled"
+        )
+    era_profile = read_profile
+
+    era_rows = list(era_profile.history_rows or ())
+    era_vector_rows = [era_profile.all_matrix[idx] for idx in range(era_profile.size)]
+    row_index_by_obj_id = {id(row): idx for idx, row in enumerate(era_rows)}
+    era_titles = [row.get("title", "") for row in era_rows]
+    era_authors = [row.get("author", "") for row in era_rows]
+    era_read_ats = [row.get("read_at") for row in era_rows]
+    era_ratings = era_profile.rating_values
+    in_worker = threading.current_thread() is not threading.main_thread()
+    fold_counter = 0
+
+    def baseline_score(history_rows, history_vectors, query_rows, query_vectors):
+        nonlocal fold_counter
+        fold_counter += 1
+        if in_worker and fold_counter % 8 == 0:
+            time.sleep(0)
+        subset_indices: list[int] | None = None
+        if len(history_rows) == len(history_vectors):
+            if len(history_rows) == 0:
+                subset_indices = []
+            else:
+                matched: list[int] = []
+                prev_idx = -1
+                for h_row, h_vec in zip(history_rows, history_vectors):
+                    idx = row_index_by_obj_id.get(id(h_row))
+                    if (
+                        idx is None
+                        or idx <= prev_idx
+                        or h_vec is not era_vector_rows[idx]
+                        or h_row.get("title", "") != era_titles[idx]
+                        or h_row.get("author", "") != era_authors[idx]
+                        or h_row.get("read_at") != era_read_ats[idx]
+                        or float(h_row.get("rating") or 0) != float(era_ratings[idx])
+                    ):
+                        matched = []
+                        break
+                    prev_idx = idx
+                    matched.append(idx)
+                if matched:
+                    subset_indices = matched
+
+        if subset_indices is not None:
+            fold_profile = era_profile.subset(subset_indices, retain_full_rows=False)
+            return [
+                item["score"]
+                for item in rank_candidates_with_profile(
+                    fold_profile,
+                    query_rows,
+                    query_vectors,
+                    exclude_candidate_identity=True,
+                    publication_era=False,
+                )
+            ]
+        return [
+            item["score"]
+            for item in rank_candidates(
+                history_rows,
+                history_vectors,
+                query_rows,
+                query_vectors,
+                exclude_candidate_identity=True,
+                publication_era=False,
+                legacy_author_keys=read_profile.legacy_author_keys,
+            )
+        ]
+
+    return fit_publication_era_signal(
+        era_rows,
+        era_vector_rows,
+        baseline_score,
+    )
+
+
+def calibrate_publication_era_with_profile(
+    read_profile: ReadProfile,
+    candidates: Sequence[dict[str, Any]],
+    *,
+    exclude_candidate_identity: bool = False,
+    publication_era: bool = True,
+):
+    """Fit the optional publication-era signal against a precomputed ``ReadProfile``."""
+    if not isinstance(read_profile, ReadProfile):
+        raise TypeError("read_profile must be a ReadProfile instance")
+    return _fit_publication_era_for_profile(
+        read_profile,
+        candidates,
+        exclude_candidate_identity=exclude_candidate_identity,
+        publication_era=publication_era,
+    )
+
+
+def calibrate_publication_era(
+    reads: Sequence[dict[str, Any]],
+    read_vectors: Sequence[Sequence[float] | None] | Mapping[int, Sequence[float] | None],
+    candidates: Sequence[dict[str, Any]],
+    *,
+    exclude_candidate_identity: bool = False,
+    publication_era: bool = True,
+    skip_missing_vectors: bool = False,
+):
+    """Fit the optional publication-era signal for a candidate ranking pass."""
+    if not isinstance(read_vectors, Mapping) and len(reads) != len(read_vectors):
+        raise ValueError("items and embedding vectors must have equal lengths")
+    if (
+        not candidates
+        or not publication_era
+        or exclude_candidate_identity
+        or not any(item.get("first_publication_year") is not None for item in candidates)
+    ):
+        return None
+    profile = prepare_read_profile(
+        reads,
+        read_vectors,
+        retain_full_rows=True,
+        skip_missing_vectors=skip_missing_vectors,
+    )
+    return _fit_publication_era_for_profile(
+        profile,
+        candidates,
+        exclude_candidate_identity=exclude_candidate_identity,
+        publication_era=publication_era,
+    )
+
+
 def rank_candidates_with_profile(
     read_profile: ReadProfile,
     candidates: Sequence[dict[str, Any]],
@@ -316,6 +474,7 @@ def rank_candidates_with_profile(
     exclude_candidate_identity: bool = False,
     publication_era: bool = True,
     skip_missing_vectors: bool = False,
+    era_fit: Any = _UNSET,
 ) -> list[dict[str, Any]]:
     """Vectorized candidate ranker operating on a precomputed ``ReadProfile``."""
     if not isinstance(read_profile, ReadProfile):
@@ -332,84 +491,13 @@ def rank_candidates_with_profile(
         return []
 
     candidate_matrix = normalized_vector_matrix(resolved_vectors, dimensions or None)
-    era_fit = None
-    # History diagnostics deliberately omit this fitted feature: fitting its
-    # gates with the target's own rating would leak the leave-one-out label.
-    # Prediction validation inside the era model also uses the baseline only.
-    if publication_era and not exclude_candidate_identity and any(
-        item.get("first_publication_year") is not None for item in resolved_candidates
-    ):
-        from .publication_era_signal import fit_publication_era_signal
 
-        if read_profile.history_rows is None and read_profile.size > 0:
-            raise ValueError(
-                "read_profile must retain full rows when publication_era is enabled"
-            )
-        era_profile = read_profile
-
-        era_rows = list(era_profile.history_rows or ())
-        era_vector_rows = [era_profile.all_matrix[idx] for idx in range(era_profile.size)]
-        row_index_by_obj_id = {id(row): idx for idx, row in enumerate(era_rows)}
-        era_titles = [row.get("title", "") for row in era_rows]
-        era_authors = [row.get("author", "") for row in era_rows]
-        era_read_ats = [row.get("read_at") for row in era_rows]
-        era_ratings = era_profile.rating_values
-
-        def baseline_score(history_rows, history_vectors, query_rows, query_vectors):
-            subset_indices: list[int] | None = None
-            if len(history_rows) == len(history_vectors):
-                if len(history_rows) == 0:
-                    subset_indices = []
-                else:
-                    matched: list[int] = []
-                    prev_idx = -1
-                    for h_row, h_vec in zip(history_rows, history_vectors):
-                        idx = row_index_by_obj_id.get(id(h_row))
-                        if (
-                            idx is None
-                            or idx <= prev_idx
-                            or h_vec is not era_vector_rows[idx]
-                            or h_row.get("title", "") != era_titles[idx]
-                            or h_row.get("author", "") != era_authors[idx]
-                            or h_row.get("read_at") != era_read_ats[idx]
-                            or float(h_row.get("rating") or 0) != float(era_ratings[idx])
-                        ):
-                            matched = []
-                            break
-                        prev_idx = idx
-                        matched.append(idx)
-                    if matched:
-                        subset_indices = matched
-
-            if subset_indices is not None:
-                fold_profile = era_profile.subset(subset_indices, retain_full_rows=False)
-                return [
-                    item["score"]
-                    for item in rank_candidates_with_profile(
-                        fold_profile,
-                        query_rows,
-                        query_vectors,
-                        exclude_candidate_identity=True,
-                        publication_era=False,
-                    )
-                ]
-            return [
-                item["score"]
-                for item in rank_candidates(
-                    history_rows,
-                    history_vectors,
-                    query_rows,
-                    query_vectors,
-                    exclude_candidate_identity=True,
-                    publication_era=False,
-                    legacy_author_keys=read_profile.legacy_author_keys,
-                )
-            ]
-
-        era_fit = fit_publication_era_signal(
-            era_rows,
-            era_vector_rows,
-            baseline_score,
+    if era_fit is _UNSET:
+        era_fit = _fit_publication_era_for_profile(
+            read_profile,
+            resolved_candidates,
+            exclude_candidate_identity=exclude_candidate_identity,
+            publication_era=publication_era,
         )
     n_total = read_profile.size
     rating_values = read_profile.rating_values
@@ -431,8 +519,11 @@ def rank_candidates_with_profile(
     negative_titles = read_profile.negative_titles
     use_legacy_authors = read_profile.legacy_author_keys
 
+    in_worker = threading.current_thread() is not threading.main_thread()
     results: list[dict[str, Any]] = []
     for start in range(0, len(resolved_candidates), _BATCH_SIZE):
+        if in_worker and start:
+            time.sleep(0)
         batch = resolved_candidates[start : start + _BATCH_SIZE]
         batch_len = len(batch)
         vectors = candidate_matrix[start : start + batch_len]
@@ -833,6 +924,7 @@ def rank_candidates(
     read_profile: ReadProfile | None = None,
     skip_missing_vectors: bool = False,
     legacy_author_keys: bool = False,
+    era_fit: Any = _UNSET,
 ) -> list[dict[str, Any]]:
     """Rank candidates using positive/negative neighborhoods and author affinity.
 
@@ -843,6 +935,9 @@ def rank_candidates(
     ``exclude_candidate_identity`` supports leave-one-out scoring for books that
     are already in the read history.
     """
+    needs_era_rows = (
+        era_fit is _UNSET and publication_era and not exclude_candidate_identity
+    )
     if read_profile is None:
         if not isinstance(read_vectors, Mapping) and len(reads) != len(read_vectors):
             raise ValueError("items and embedding vectors must have equal lengths")
@@ -855,7 +950,7 @@ def rank_candidates(
         profile = prepare_read_profile(
             reads,
             read_vectors,
-            retain_full_rows=publication_era and not exclude_candidate_identity,
+            retain_full_rows=needs_era_rows,
             skip_missing_vectors=skip_missing_vectors,
             legacy_author_keys=legacy_author_keys,
         )
@@ -870,8 +965,7 @@ def rank_candidates(
             raise ValueError("items and embedding vectors must have equal lengths")
         profile = read_profile
         if (
-            publication_era
-            and not exclude_candidate_identity
+            needs_era_rows
             and profile.history_rows is None
             and profile.size > 0
             and any(item.get("first_publication_year") is not None for item in candidates)
@@ -900,4 +994,5 @@ def rank_candidates(
         exclude_candidate_identity=exclude_candidate_identity,
         publication_era=publication_era,
         skip_missing_vectors=skip_missing_vectors,
+        era_fit=era_fit,
     )

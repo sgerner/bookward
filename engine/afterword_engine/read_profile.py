@@ -3,6 +3,8 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
+import threading
+import time
 from types import MappingProxyType
 from typing import Any
 
@@ -34,7 +36,31 @@ def normalized_vector_matrix(
         return np.empty((0, dimensions or 0), dtype=np.float32)
     try:
         with np.errstate(over="ignore", invalid="ignore"):
-            matrix = np.asarray(vectors, dtype=np.float64)
+            if (
+                isinstance(vectors, np.ndarray)
+                or not isinstance(vectors, (list, tuple))
+                or len(vectors) <= 128
+            ):
+                matrix = np.asarray(vectors, dtype=np.float64)
+            else:
+                chunks = []
+                expected_cols: int | None = None
+                in_worker = threading.current_thread() is not threading.main_thread()
+                for start in range(0, len(vectors), 128):
+                    if in_worker and start:
+                        time.sleep(0)
+                    chunk = np.asarray(vectors[start : start + 128], dtype=np.float64)
+                    if chunk.ndim != 2 or not chunk.shape[1]:
+                        chunks = []
+                        matrix = np.empty((0, 0), dtype=np.float64)
+                        break
+                    if expected_cols is None:
+                        expected_cols = int(chunk.shape[1])
+                    elif chunk.shape[1] != expected_cols:
+                        raise ValueError("embedding vectors must contain numeric rows")
+                    chunks.append(chunk)
+                if chunks:
+                    matrix = np.vstack(chunks)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("embedding vectors must contain numeric rows") from exc
     if matrix.ndim != 2 or not matrix.shape[1]:
@@ -399,7 +425,10 @@ def prepare_read_profile(
     unique: dict[
         str, tuple[tuple[int, int, Any], Any, float, float, str, str, Mapping[str, Any], int]
     ] = {}
+    in_worker = threading.current_thread() is not threading.main_thread()
     for row_index, read in enumerate(resolved_reads):
+        if in_worker and row_index and row_index % 128 == 0:
+            time.sleep(0)
         rating = _valid_read_rating(read)
         if rating is None:
             continue
