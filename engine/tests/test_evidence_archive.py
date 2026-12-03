@@ -313,6 +313,7 @@ def test_persist_skips_pre_rotation_vector_queries_and_honors_dynamic_quota_monk
         assert replay_decision_evidence(loaded_run)["verification"]["matches_archived"] is True
 
         # Dynamic monkeypatch of decision_evidence.MAX_STORED_EVIDENCE_BYTES governs scoring_evidence too.
+        decision_evidence_module.set_evidence_rotation_enabled(False, con)
         monkeypatch.setattr(decision_evidence_module, "MAX_STORED_EVIDENCE_BYTES", 500)
         assert (
             persist_scoring_batch(con, batch_id="batch-quota-tight", evidence=scoring_ev)
