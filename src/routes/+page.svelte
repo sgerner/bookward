@@ -56,6 +56,12 @@
     createPendingActionSubmit,
     createUndoDecisionSubmit,
   } from "#lib/reader-form-actions.js";
+  import {
+    formatLocalIsoDate,
+    compareRecentReadsOrder,
+    resolveBrowserTimeZone,
+    type DateOverridePatch,
+  } from "#lib/reading-history-dates.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import { payloadErrorMessage } from "#lib/client-errors.js";
   import {
@@ -307,7 +313,8 @@
   let markReadInitialHistorical = $state(false);
   let markReadError = $state("");
   let markReadOpener = $state<Element | null>(null);
-  const todayIsoDate = new Date().toISOString().slice(0, 10);
+  let todayIsoDate = $state(formatLocalIsoDate());
+  let browserTimeZone = $state(resolveBrowserTimeZone());
   let discoverSearch = $state("");
   let savedSearch = $state("");
   let decisionsSearch = $state("");
@@ -2079,6 +2086,39 @@
     );
   }
 
+  function handleHistoryItemDateChanged(id: number, patch: DateOverridePatch) {
+    const currentOrder = new Map(
+      workspaceHistory.map((entry, index) => [entry.id, index]),
+    );
+    workspaceHistory = workspaceHistory
+      .map((entry) =>
+        entry.id === id
+          ? {
+              ...entry,
+              read_at: patch.read_at,
+              ...(patch.source !== undefined && "source" in entry
+                ? { source: patch.source }
+                : {}),
+            }
+          : entry,
+      )
+      .sort((left, right) => {
+        const leftDated = Boolean(left.read_at?.trim());
+        const rightDated = Boolean(right.read_at?.trim());
+        if (leftDated !== rightDated) return leftDated ? -1 : 1;
+        if (leftDated) return compareRecentReadsOrder(left, right);
+        return (currentOrder.get(left.id) ?? 0) - (currentOrder.get(right.id) ?? 0);
+      });
+  }
+
+  function refreshLocalToday(): string {
+    const nextToday = formatLocalIsoDate();
+    if (todayIsoDate !== nextToday) todayIsoDate = nextToday;
+    const nextTimeZone = resolveBrowserTimeZone();
+    if (browserTimeZone !== nextTimeZone) browserTimeZone = nextTimeZone;
+    return nextToday;
+  }
+
   async function handleCatalogAuditCompleted() {
     await refreshAll();
     if (hasActiveDiscoverFilter) reloadFilteredDiscover();
@@ -2725,6 +2765,7 @@
     book: PageBook,
     options: { historical?: boolean; preserveOpener?: boolean } = {},
   ) {
+    refreshLocalToday();
     if (!options.preserveOpener) {
       const activeBeforeOpen =
         typeof document !== "undefined" ? document.activeElement : null;
@@ -3304,6 +3345,13 @@
     };
   });
 </script>
+
+<svelte:window onfocus={refreshLocalToday} />
+<svelte:document
+  onvisibilitychange={() => {
+    if (document.visibilityState === "visible") refreshLocalToday();
+  }}
+/>
 
 <svelte:head>
   <title>{activeView === "saved" ? "Shortlist · Bookward" : activeView === "decisions" && decisionFilter === "read" ? "Reading history · Bookward" : activeView === "decisions" ? "History · Bookward" : activeView === "sources" ? "Sources · Bookward" : activeView === "settings" ? "Settings · Bookward" : "Discover · Bookward"}</title>
@@ -4084,11 +4132,13 @@
             bind:visibleCount={readingHistoryVisibleCount}
             bind:statusMessage={readingHistoryStatusMessage}
             bind:immediate={readingHistoryImmediate}
-            {todayIsoDate}
+            {browserTimeZone}
+            onRefreshToday={refreshLocalToday}
             {profileHeaders}
             {announceActionSuccess}
             {announceActionError}
             onHistoryItemRated={handleHistoryItemRated}
+            onHistoryItemDateChanged={handleHistoryItemDateChanged}
           />
         {:else}
           <section
@@ -4321,7 +4371,7 @@
       opener={markReadOpener}
       {resolveMarkReadFallback}
       profileId={data.user?.profile_id}
-      {todayIsoDate}
+      onRefreshToday={refreshLocalToday}
       {isPending}
       {submitMarkRead}
       {motionDuration}
