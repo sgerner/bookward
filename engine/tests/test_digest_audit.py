@@ -966,4 +966,3 @@ def test_digest_preview_v1_and_internal_endpoints_are_non_mutating_and_safe(
     assert digest.safe_digest_settings(private_settings()) == safe_digest_before
     assert rows("SELECT * FROM recommendation_runs ORDER BY id") == runs_before
     assert rows("SELECT * FROM recommendation_impressions ORDER BY id") == impressions_before
-
