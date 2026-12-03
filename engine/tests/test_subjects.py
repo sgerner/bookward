@@ -320,4 +320,3 @@ def test_normalize_explanation_items_defers_subject_display_map_until_parenthesi
         "Lowered using books you rejected (subject Space Opera)",
     ]
     assert len(calls) == 1
-

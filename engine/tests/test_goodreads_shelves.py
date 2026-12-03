@@ -4102,4 +4102,3 @@ def test_asymmetric_identity_lookup_cleans_completed_read_variants_across_csv_an
         ("goodreads_rss", "The Dark Tower: The Waste Lands"),
         ("storygraph_csv", "The Dark Tower: The Drawing of the Three"),
     ]
-
