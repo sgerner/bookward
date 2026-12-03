@@ -1,4 +1,4 @@
-"""Operator commands for identity-registry and restore-journal disaster recovery."""
+"""Operator commands for identity-registry, restore-journal, and recovery-hold disaster recovery."""
 
 import argparse
 import logging
@@ -14,8 +14,12 @@ from .auth_unlock import (
 )
 from .backups import (
     AUTH_BACKUP_ID,
+    BackupError,
     auth_backup_directory,
     clear_interrupted_restore_journal,
+    dismiss_auth_recovery_hold,
+    dismiss_recovery_hold,
+    identity_backup_status,
     restore_auth_backup,
 )
 from .database import is_profile_tombstoned
@@ -27,10 +31,13 @@ from .profiles import (
 from .tenancy import ProfileDeletedError, profile_scope
 
 LOGGER = logging.getLogger(__name__)
+_AUTH_HOLD_TARGETS = {"auth", "auth-registry"}
 
 
 def main(argv: list[str] | None = None):
-    parser = argparse.ArgumentParser(description="Bookward account-registry recovery and restore-journal controls")
+    parser = argparse.ArgumentParser(
+        description="Bookward account-registry recovery, restore-journal, and recovery-hold controls"
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list", help="List identity-registry snapshots")
     unlock = commands.add_parser(
@@ -87,6 +94,31 @@ def main(argv: list[str] | None = None):
         "--confirm",
         action="store_true",
         help="Confirm clearing the restore journal without automatic rollback",
+    )
+    holds = commands.add_parser(
+        "holds",
+        aliases=["list-holds", "recovery-holds"],
+        help="List identity-registry and profile backup recovery holds",
+    )
+    holds.add_argument(
+        "--all",
+        action="store_true",
+        dest="show_all",
+        help="Show recovery-hold status for the identity registry and all profiles, including unheld ones",
+    )
+    release_hold = commands.add_parser(
+        "release-hold",
+        aliases=["clear-hold", "dismiss-hold"],
+        help="Release an active backup recovery hold and resume scheduled backups and pruning",
+    )
+    release_hold.add_argument(
+        "target",
+        help="Target to release: 'auth' (or 'auth-registry') for the identity registry, or a profile ID",
+    )
+    release_hold.add_argument(
+        "--confirm",
+        action="store_true",
+        help="Confirm keeping the current database or identity registry and resuming retention pruning",
     )
     args = parser.parse_args(argv)
     if args.command == "list":
@@ -172,9 +204,13 @@ def main(argv: list[str] | None = None):
         if auth_path().is_file():
             known_profiles.update(profile_ids(active_only=False))
         if target_profile not in known_profiles:
-            if target_profile != "legacy" and is_profile_tombstoned(target_profile):
-                parser.error("Account deletion is incomplete; retry deleting this account")
-            parser.error(f"Profile not found: {target_profile}")
+            safe_target = target_profile.replace("\r", "").replace("\n", "")
+            try:
+                if target_profile != "legacy" and is_profile_tombstoned(target_profile):
+                    parser.error("Account deletion is incomplete; retry deleting this account")
+            except ValueError as exc:
+                parser.error(str(exc))
+            parser.error(f"Profile not found: {safe_target}")
         if not args.confirm:
             parser.error(
                 "Clearing a restore journal skips automatic rollback and leaves the current profile database in place; pass --confirm to proceed"
@@ -199,6 +235,87 @@ def main(argv: list[str] | None = None):
             )
         else:
             print(f"No restore journal found for profile {target_profile}.")
+        return
+    if args.command in {"holds", "list-holds", "recovery-holds"}:
+        lines: list[str] = []
+        if auth_path().is_file() or args.show_all:
+            auth_status = identity_backup_status()
+            auth_held = bool(auth_status["recovery_hold"])
+            if args.show_all or auth_held:
+                hold_state = "held" if auth_held else "clear"
+                lines.append(f"auth-registry\tstatus=active\taccount=-\t{hold_state}")
+        for item in profiles_journal_summary(include_recovery_hold=True):
+            fenced_item = bool(item.get("has_restore_journal"))
+            profile_held = fenced_item or bool(item.get("has_recovery_hold"))
+            if not args.show_all and not profile_held:
+                continue
+            owner = item["username"] or "-"
+            hold_state = (
+                "fenced" if fenced_item else "held" if profile_held else "clear"
+            )
+            lines.append(
+                f"{item['profile_id']}\tstatus={item['profile_status']}\taccount={owner}\t{hold_state}"
+            )
+        if not lines:
+            print("No active recovery holds.")
+            return
+        for line in lines:
+            print(line)
+        return
+    if args.command in {"release-hold", "clear-hold", "dismiss-hold"}:
+        target = args.target.strip()
+        if not args.confirm:
+            parser.error(
+                "Releasing a recovery hold resumes scheduled backups and retention pruning for the current database; pass --confirm to proceed"
+            )
+        if target in _AUTH_HOLD_TARGETS:
+            try:
+                result = dismiss_auth_recovery_hold(confirm=True)
+                had_hold = bool(result.get("released"))
+            except (BackupError, ValueError) as exc:
+                parser.error(str(exc))
+            LOGGER.warning(
+                "Operator released identity-registry recovery hold actor=cli target=auth-registry released=%s",
+                had_hold,
+            )
+            if had_hold:
+                print(
+                    "Released recovery hold for auth-registry. "
+                    "Scheduled backups and retention pruning may resume."
+                )
+            else:
+                print("No active recovery hold found for auth-registry.")
+            return
+        known_profiles = {"legacy"}
+        if auth_path().is_file():
+            known_profiles.update(profile_ids(active_only=False))
+        if target not in known_profiles:
+            safe_target = target.replace("\r", "").replace("\n", "")
+            try:
+                if target != "legacy" and is_profile_tombstoned(target):
+                    parser.error("Account deletion is incomplete; retry deleting this account")
+            except ValueError as exc:
+                parser.error(str(exc))
+            parser.error(f"Profile not found: {safe_target}")
+        try:
+            with profile_scope(target):
+                result = dismiss_recovery_hold(confirm=True)
+                had_hold = bool(result.get("released"))
+        except (ProfileDeletedError, BackupError, ValueError) as exc:
+            parser.error(str(exc))
+        safe_profile = target.replace("\r", "").replace("\n", "")
+        LOGGER.warning(
+            "Operator released recovery hold actor=cli profile_id=%s released=%s",
+            safe_profile,
+            had_hold,
+        )
+        if had_hold:
+            print(
+                f"Released recovery hold for profile {target}. "
+                "Scheduled backups and retention pruning may resume."
+            )
+        else:
+            print(f"No active recovery hold found for profile {target}.")
         return
     if not args.confirm:
         parser.error("Restoring replaces the account registry; pass --confirm after stopping the engine")

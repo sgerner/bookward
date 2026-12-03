@@ -1596,20 +1596,32 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
       ),
       "utf8",
     );
+    const librarrModalSource = readFileSync(
+      fileURLToPath(
+        new URL("./components/reader/LibrarrModal.svelte", import.meta.url),
+      ),
+      "utf8",
+    );
     const pageForms = collectActionForms(
       parse(pageSource, { modern: true }).fragment,
     ).map((form) => ({ ...form, source: pageSource }));
     const markReadForms = collectActionForms(
       parse(markReadModalSource, { modern: true }).fragment,
     ).map((form) => ({ ...form, source: markReadModalSource }));
-    const forms = [...pageForms, ...markReadForms];
+    const librarrForms = collectActionForms(
+      parse(librarrModalSource, { modern: true }).fragment,
+    ).map((form) => ({ ...form, source: librarrModalSource }));
+    const forms = [...pageForms, ...markReadForms, ...librarrForms];
 
     const expectedEnhancers: Record<string, string[]> = {
       "?/decide": ["use:enhance={setPending("],
       "?/undoDecision": ["use:enhance={submitUndoDecision("],
       "?/markRead": ["use:enhance={submitMarkRead("],
       "?/shortlistBulk": ["use:enhance={setPendingDigestBulk()"],
-      "?/importLibrar": ["use:enhance={setPending("],
+      "?/importLibrar": [
+        "use:enhance={setPending(",
+        "use:enhance={buildWaitlistSubmit(",
+      ],
     };
 
     let matchedFormCount = 0;
@@ -1630,15 +1642,17 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
         ).toBe(true);
       }
     }
-    expect(matchedFormCount).toBeGreaterThanOrEqual(9);
+    expect(matchedFormCount).toBeGreaterThanOrEqual(11);
 
-    const importForms = pageForms.filter(
+    const importForms = forms.filter(
       (form) => form.action === "?/importLibrar",
     );
-    expect(importForms.length).toBe(1);
-    expect(
-      pageSource.slice(importForms[0].start, importForms[0].end),
-    ).toContain('name="run_id"');
+    expect(importForms.length).toBe(3);
+    for (const importForm of importForms) {
+      expect(
+        importForm.source.slice(importForm.start, importForm.end),
+      ).toContain('name="run_id"');
+    }
 
     expect(pageSource).toContain("flushTelemetry: () => telemetry.flush()");
     expect(pageSource).toContain("createDiscoverSessionController");

@@ -1,68 +1,56 @@
 import { redirect } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
-import { oidcCookieDeleteOptions, oidcCookieOptions } from '#lib/server/cookies.js';
-import { EngineError, engine } from '#lib/server/engine.js';
+import { engine } from '#lib/server/engine.js';
+import {
+	accountContextFromStartUrl,
+	accountLocationWithContext,
+	accountOidcStartErrorLocation,
+	loginOidcErrorLocation,
+	persistOidcStartCookies
+} from '#lib/server/oidc-recovery.js';
 import { safeNext } from '#lib/server/safe-next.js';
 
-function loginErrorLocation(next: string) {
-	const query = new URLSearchParams({ error: 'sso' });
-	if (next !== '/') query.set('next', next);
-	return `/login?${query}`;
-}
-
-function accountStartErrorLocation(intent: 'link' | 'enroll', error: unknown): string {
-	const param = intent === 'enroll' ? 'enroll_error' : 'link_error';
-	if (error instanceof EngineError) {
-		if (error.status === 401) {
-			if (intent === 'link' && error.code !== 'session_required') {
-				return '/account?reauth=1';
-			}
-			return '/login?next=%2Faccount';
-		}
-		if (error.code === 'rate_limited' || error.status === 429) {
-			return `/account?${param}=rate_limited`;
-		}
-		if (intent === 'enroll' && error.code === 'no_linked_identity') {
-			return '/account?enroll_error=no_identity';
-		}
-		if (intent === 'enroll' && error.status === 400 && !error.code) {
-			return '/account?enroll_error=1';
-		}
-	}
-	return `/account?${param}=unavailable`;
-}
-
-export const GET: RequestHandler = async ({ url, cookies }) => {
+export const GET: RequestHandler = async ({ url, cookies, locals }) => {
 	const rawIntent = url.searchParams.get('intent');
 	const intent = rawIntent === 'link' || rawIntent === 'enroll' ? rawIntent : 'login';
 	const next = intent === 'login' ? safeNext(url.searchParams.get('next')) : '/';
+	const accountContext = accountContextFromStartUrl(url, locals?.user?.must_change_password);
 	let result: { authorization_url: string; csrf: string };
 	try {
-		result = await engine<{ authorization_url: string; csrf: string }>(`/auth/oidc/start?intent=${intent}`);
+		result = await engine<{ authorization_url: string; csrf: string }>(
+			`/auth/oidc/start?intent=${intent}`
+		);
 	} catch (error) {
-		if (intent === 'login') throw redirect(303, loginErrorLocation(next));
-		throw redirect(303, accountStartErrorLocation(intent, error));
+		if (intent === 'login') throw redirect(303, loginOidcErrorLocation('sso', next));
+		throw redirect(303, accountOidcStartErrorLocation(intent, error, accountContext));
 	}
 	let destination: URL;
 	try {
 		destination = new URL(result.authorization_url);
-		if (destination.protocol !== 'https:' && destination.hostname !== 'localhost' && destination.hostname !== '127.0.0.1') {
+		if (
+			destination.protocol !== 'https:' &&
+			destination.hostname !== 'localhost' &&
+			destination.hostname !== '127.0.0.1'
+		) {
 			throw new Error('The SSO provider returned an insecure authorization URL.');
 		}
 	} catch {
-		if (intent === 'login') throw redirect(303, loginErrorLocation(next));
+		if (intent === 'login') throw redirect(303, loginOidcErrorLocation('sso', next));
 		throw redirect(
 			303,
-			intent === 'enroll' ? '/account?enroll_error=unavailable' : '/account?link_error=unavailable'
+			accountLocationWithContext(
+				intent === 'enroll' ? { enroll_error: 'unavailable' } : { link_error: 'unavailable' },
+				accountContext
+			)
 		);
 	}
-	const cookieOptions = oidcCookieOptions(url);
-	cookies.set('oidc_state', result.csrf, cookieOptions);
-	cookies.set('oidc_intent', intent, cookieOptions);
-	if (intent === 'login') {
-		cookies.set('oidc_next', next, cookieOptions);
-	} else {
-		cookies.delete('oidc_next', oidcCookieDeleteOptions(url));
-	}
+	persistOidcStartCookies({
+		cookies,
+		url,
+		csrf: result.csrf,
+		intent,
+		next,
+		context: accountContext
+	});
 	throw redirect(302, destination.toString(), { external: true });
 };

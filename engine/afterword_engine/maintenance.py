@@ -21,6 +21,7 @@ from .decision_evidence import (
     is_storage_retention_enabled,
 )
 from .embeddings import resolve_embedding_target
+from .read_dates import normalized_date_sql
 
 
 TELEMETRY_RETENTION_DAYS = 90
@@ -444,7 +445,7 @@ def prune_stale_and_dismissed_embeddings(
                                 WHERE e.event_key = 'feedback:' || f.id
                             )
                       )
-                      ORDER BY datetime(occurred_at) DESC
+                      ORDER BY datetime({normalized_date_sql("occurred_at")}) DESC
                       LIMIT 5000
                   )
                 LIMIT ?
