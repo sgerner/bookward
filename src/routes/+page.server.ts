@@ -1,4 +1,4 @@
-import { error as httpError, fail as kitFail, redirect } from "@sveltejs/kit";
+import { fail as kitFail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 import {
   normalizeCatalogQuality,
@@ -18,6 +18,7 @@ import {
   engine,
   engineStatus,
   isPayloadTooLarge,
+  throwEngineUnavailable,
 } from "#lib/server/engine.js";
 import {
   RESTORE_FENCE_DETAIL,
@@ -173,7 +174,7 @@ const distinctGenres = (items: Array<{ genres: string[] }>) => {
 
 export const load: PageServerLoad = async ({ url, locals, cookies }) => {
   if (locals?.engineUnavailable) {
-    throw httpError(503, "Bookward's recommendation engine is unavailable.");
+    throwEngineUnavailable(locals.engineUnavailableReason);
   }
   const overviewRequest = engine<Overview>(
     "/api/overview?recommendation_limit=24&decision_limit=24",
@@ -292,7 +293,7 @@ export const load: PageServerLoad = async ({ url, locals, cookies }) => {
         },
       };
     }
-    throw httpError(503, "Bookward's recommendation engine is unavailable.");
+    throwEngineUnavailable(error);
   }
   const [backupStatus, rawCatalogQuality] = await Promise.all([
     backupStatusRequest,
