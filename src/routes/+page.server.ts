@@ -6,6 +6,10 @@ import {
   type CatalogQuality,
 } from "#lib/catalog-quality.js";
 import {
+  SESSION_COOKIE,
+  sessionCookieDeleteOptions,
+} from "#lib/server/cookies.js";
+import {
   EngineError,
   GOODREADS_CSV_LIMIT_MESSAGE,
   GOODREADS_CSV_MAX_BYTES,
@@ -220,7 +224,7 @@ const toProfileLlmRerank = (
   cooldown_until: raw?.cooldown_until ?? "",
 });
 
-export const load: PageServerLoad = async ({ url, locals }) => {
+export const load: PageServerLoad = async ({ url, locals, cookies }) => {
   if (locals?.engineUnavailable) {
     throwEngineUnavailable(locals.engineUnavailableReason);
   }
@@ -279,6 +283,11 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   try {
     overview = await engine<Overview>(overviewPath);
   } catch (error) {
+    if (error instanceof EngineError && error.status === 401) {
+      cookies?.delete(SESSION_COOKIE, sessionCookieDeleteOptions(url));
+      const next = `${url.pathname}${url.search}`;
+      throw redirect(303, `/login?next=${encodeURIComponent(next)}`);
+    }
     if (
       error instanceof EngineError &&
       error.status === 503 &&

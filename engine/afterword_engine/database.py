@@ -4703,6 +4703,7 @@ def erase_profile_database(
         _remove_sidecars,
         _restore_journal_key_path,
         _restore_journal_path,
+        profile_restore_lock_path,
     )
     from .decision_evidence import purge_recommendation_evidence
     from .llm_reranker import clear_llm_rerank_cache
@@ -4729,6 +4730,7 @@ def erase_profile_database(
             journal = _restore_journal_path(db_path)
             journal.unlink(missing_ok=True)
             _restore_journal_key_path(journal).unlink(missing_ok=True)
+            profile_restore_lock_path(db_path).unlink(missing_ok=True)
             _RESTORE_JOURNAL_ERRORS.pop(str(journal), None)
             with profile_scope(profile_id):
                 key_path = installation_key_path()

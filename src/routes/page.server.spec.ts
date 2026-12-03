@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { isHttpError } from "@sveltejs/kit";
+import { isHttpError, isRedirect } from "@sveltejs/kit";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { actions, load } from "./+page.server";
 
@@ -375,6 +375,39 @@ describe("page actions", () => {
       );
     }
     expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it("clears the session cookie and redirects to /login instead of throwing 503 when overview returns 401", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ detail: "Authentication required" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const deleteCookie = vi.fn();
+
+    let thrown: unknown;
+    try {
+      await load({
+        url: new URL("http://afterword.test/?view=history"),
+        request: new Request("http://afterword.test/?view=history"),
+        cookies: { delete: deleteCookie },
+        locals: { user: { id: "deleted-user", profile_id: "deleted-profile" } },
+      } as never);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(isRedirect(thrown)).toBe(true);
+    if (isRedirect(thrown)) {
+      expect(thrown.status).toBe(303);
+      expect(thrown.location).toBe("/login?next=%2F%3Fview%3Dhistory");
+    }
+    expect(deleteCookie).toHaveBeenCalledWith(
+      "bookward_session",
+      expect.objectContaining({ path: "/", httpOnly: true, sameSite: "lax" }),
+    );
   });
 
   it("marks a recommended book as read with whole, quarter-star, or cleared blank rating and no device session", async () => {

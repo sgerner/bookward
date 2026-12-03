@@ -40,6 +40,7 @@ from .database import (
     demote_orphaned_recommended_candidates,
     fenced_async,
     initialize,
+    is_profile_tombstoned,
     normalize_key,
     private_setting,
     private_settings,
@@ -69,6 +70,7 @@ from .backups import (
     recover_interrupted_restore,
     restore_backup,
     retry_pending_auth_backup_scrubs,
+    engine_process_lock,
 )
 from .decision_evidence import EVIDENCE_SCHEMA_VERSION, set_evidence_rotation_enabled
 from .maintenance import set_storage_retention_enabled
@@ -1663,6 +1665,13 @@ async def handle_job(kind: str):
 
 @asynccontextmanager
 async def lifespan(app):
+    with engine_process_lock(purpose="service"):
+        async with _engine_lifespan(app):
+            yield
+
+
+@asynccontextmanager
+async def _engine_lifespan(app):
     _reset_service_auth_warning_state()
     _warn_if_shared_rate_limit_bucket()
     identity_store.initialize_auth()
@@ -1993,13 +2002,18 @@ async def authenticate_engine_request(request: Request, call_next):
     account = await asyncio.to_thread(
         identity_store.resolve_session, request.headers.get("x-bookward-session")
     )
-    if not account:
+    if not account or await asyncio.to_thread(is_profile_tombstoned, account["profile_id"]):
         if path == "/auth/oidc/start":
             return JSONResponse(
                 {"detail": "Authentication required", "code": "session_required"},
                 status_code=401,
+                headers={"cache-control": "private, no-store"},
             )
-        return JSONResponse({"detail": "Authentication required"}, status_code=401)
+        return JSONResponse(
+            {"detail": "Authentication required"},
+            status_code=401,
+            headers={"cache-control": "private, no-store"},
+        )
     request.state.account = account
     expected_profile = request.headers.get("x-bookward-profile")
     if expected_profile is not None and (
@@ -2090,9 +2104,12 @@ async def local_login(payload: LocalLoginIn, request: Request):
         ) from exc
     if not account:
         raise HTTPException(401, "Username or password is incorrect")
-    raw, account = await asyncio.to_thread(
-        _issue_session, account["id"], request, auth_method="password"
-    )
+    try:
+        raw, account = await asyncio.to_thread(
+            _issue_session, account["id"], request, auth_method="password"
+        )
+    except LookupError as exc:
+        raise HTTPException(401, "Username or password is incorrect") from exc
     return {"session_token": raw, "max_age": identity_store.SESSION_IDLE_HOURS * 3600, "account": account}
 
 
@@ -2629,6 +2646,12 @@ async def oidc_callback(request: Request, code: str = Query(min_length=1, max_le
         )
     try:
         _ensure_profile_database(account["profile_id"])
+    except ProfileDeletedError as exc:
+        raise CodedHTTPException(
+            403,
+            "This SSO account is disabled",
+            code="account_disabled",
+        ) from exc
     except Exception as exc:
         LOGGER.exception("Could not initialize OIDC profile %s", account["profile_id"])
         raise CodedHTTPException(
@@ -2636,7 +2659,14 @@ async def oidc_callback(request: Request, code: str = Query(min_length=1, max_le
             "Your Bookward profile is temporarily unavailable. Please try again.",
             code="profile_unavailable",
         ) from exc
-    raw, account = _issue_session(account["id"], request, auth_method="oidc")
+    try:
+        raw, account = _issue_session(account["id"], request, auth_method="oidc")
+    except LookupError as exc:
+        raise CodedHTTPException(
+            403,
+            "This SSO account is disabled",
+            code="account_disabled",
+        ) from exc
     return {"session_token": raw, "max_age": identity_store.SESSION_IDLE_HOURS * 3600, "account": account}
 
 
