@@ -7,6 +7,7 @@ import argparse
 import base64
 from bisect import bisect_left
 from collections import defaultdict
+from collections.abc import Mapping
 from datetime import UTC, date, datetime
 from email.utils import parsedate_to_datetime
 import json
@@ -19,6 +20,10 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from afterword_engine.embeddings import content_hash
+from afterword_engine.event_reversals import (
+    is_feedback_undone,
+    parse_undo_feedback_event_id,
+)
 from afterword_engine.identity import ReadIdentityIndex, book_identity
 from afterword_engine.ingestion import read_identity_rows_with_current_verified_work_ids
 from afterword_engine.scoring import document
@@ -322,6 +327,15 @@ def load_corpus(path):
                 if "metadata_field_provenance" in tables
                 else []
             ),
+            **(
+                {
+                    "recommendation_events": [
+                        dict(r) for r in con.execute("SELECT * FROM recommendation_events")
+                    ]
+                }
+                if "recommendation_events" in tables
+                else {}
+            ),
         }
         return _normalize_loaded_corpus(
             raw_data,
@@ -527,10 +541,23 @@ def prepare_feedback_streaks(data):
     library imports cannot leak into the history available when the user decided.
     """
     normalized = _normalize_loaded_corpus(data) if "feedback" in data else {"feedback": []}
+    undone_from_events: set[int] = set()
+    for ev in data.get("recommendation_events", ()) if isinstance(data, Mapping) else ():
+        if isinstance(ev, Mapping):
+            target = parse_undo_feedback_event_id(ev.get("event_key"))
+            if target is not None:
+                undone_from_events.add(target)
     dated_events = []
     for index, raw in enumerate(normalized.get("feedback", [])):
-        if raw.get("undone_at"):
+        if is_feedback_undone(raw):
             continue
+        raw_id = raw.get("id")
+        if raw_id is not None and not isinstance(raw_id, bool):
+            try:
+                if int(raw_id) in undone_from_events:
+                    continue
+            except (TypeError, ValueError, OverflowError):
+                pass
         when = read_time(raw.get("created_at"))
         if when is None:
             continue

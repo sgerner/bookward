@@ -769,7 +769,12 @@ def test_purge_orphan_sweep_is_scoped_to_purged_runs(database):
             ).fetchone()[0]
             == 2
         )
-        assert load_decision_evidence(con, run_second)["outcomes"] == []
+        loaded_second = load_decision_evidence(con, run_second)
+        assert loaded_second["outcomes"] == []
+        assert [
+            (item["event_key"], item["revision"])
+            for item in loaded_second["events"]
+        ] == [(key_shared, 2), (key_shared, 3)]
         # Unrelated run-less evidence row is untouched because the sweep is scoped to run_first's keys.
         assert (
             con.execute(
@@ -1902,6 +1907,272 @@ def test_decision_evidence_replay_matches_archived_for_v3_and_legacy_v2_contribu
     verify_legacy = verify_decision_evidence_replay(legacy_decision)
     assert verify_legacy["matches_archived"] is True
     assert verify_legacy["max_score_drift"] == 0.0
+
+
+def test_undo_feedback_archiving_unlinked_revisions_replay_parity_and_scoped_purge(
+    database,
+):
+    from fastapi.testclient import TestClient
+    from auth_helpers import authenticated_headers
+    from afterword_engine.main import app
+
+    assert "event_key" not in decision_evidence_module.PROFILE_FIELDS
+    assert "source" not in decision_evidence_module.PROFILE_FIELDS
+
+    previous_exploration = settings.exploration_enabled
+    settings.exploration_enabled = False
+    try:
+        vec = np.asarray([0.6, 0.2, -0.4], dtype=np.float32)
+        with transaction() as con:
+            con.execute("UPDATE candidates SET status='excluded'")
+            unexposed = _candidate(con, "Never Exposed Candidate", "U. Writer", score=65.0)
+            con.execute(
+                "UPDATE candidates SET status='saved' WHERE id=?", (unexposed["id"],)
+            )
+            # Unlinked undo-feedback on a candidate with zero archived run evidence is ignored.
+            assert (
+                decision_evidence_module.archive_recommendation_event(
+                    con,
+                    event_key="undo-feedback:999999",
+                    run_id=None,
+                    candidate_id=unexposed["id"],
+                    event_type="save",
+                    value=None,
+                    source="ui_undo",
+                    occurred_at="2026-10-01T00:00:00+00:00",
+                )
+                is None
+            )
+
+            # Seed 6 5-star reads on Solar myth and 6 1-star reads on Dark thriller so personalization applies,
+            # then add an accidental shortlist + undo on each 1-star book to ensure PROFILE_FIELDS replay parity
+            # keeps negative-id undo compensations strictly below the 1-star read signal.
+            seeded_cands = []
+            for idx in range(6):
+                pos_cand = _candidate(con, f"Positive Read {idx}", f"Solar Writer {idx}", score=70.0)
+                neg_cand = _candidate(con, f"Negative Read {idx}", f"Dark Writer {idx}", score=70.0)
+                con.execute(
+                    "UPDATE candidates SET status='excluded', genres=? WHERE id=?",
+                    (json.dumps(["Solar myth"]), pos_cand["id"]),
+                )
+                con.execute(
+                    "UPDATE candidates SET status='saved', genres=? WHERE id=?",
+                    (json.dumps(["Dark thriller"]), neg_cand["id"]),
+                )
+                con.execute(
+                    "INSERT INTO recommendation_events(event_key,candidate_id,event_type,value,source,occurred_at) "
+                    "VALUES(?,?,'read',5.0,'read_import','2026-10-01T10:00:00+00:00')",
+                    (f"seed-pos-read:{idx}", pos_cand["id"]),
+                )
+                con.execute(
+                    "INSERT INTO recommendation_events(event_key,candidate_id,event_type,value,source,occurred_at) "
+                    "VALUES(?,?,'read',1.0,'read_import','2026-10-01T10:00:00+00:00')",
+                    (f"seed-neg-read:{idx}", neg_cand["id"]),
+                )
+                # Newer undo-feedback save compensation on the 1-star book must not flip Dark thriller positive!
+                con.execute(
+                    "INSERT INTO recommendation_events(event_key,candidate_id,event_type,value,source,occurred_at) "
+                    "VALUES(?,?,'save',NULL,'ui_undo','2026-10-15T10:00:00+00:00')",
+                    (f"undo-feedback:seed-{idx}", neg_cand["id"]),
+                )
+                seeded_cands.extend((pos_cand, neg_cand))
+
+            live_dark = _candidate(con, "Live Dark Candidate", "L. Dark", score=80.0)
+            live_solar = _candidate(con, "Live Solar Candidate", "L. Solar", score=79.5)
+            shared_cand = _candidate(con, "Shared Undo Candidate", "S. Shared", score=78.0)
+            con.execute(
+                "UPDATE candidates SET genres=? WHERE id=?",
+                (json.dumps(["Dark thriller"]), live_dark["id"]),
+            )
+            con.execute(
+                "UPDATE candidates SET genres=? WHERE id=?",
+                (json.dumps(["Solar myth"]), live_solar["id"]),
+            )
+            all_cands = [*seeded_cands, live_dark, live_solar, shared_cand]
+            _set_embeddings(con, all_cands, {item["id"]: vec for item in all_cands})
+
+        with connect() as con:
+            served_one, run_one = tracked_recommendations(
+                status="recommended", limit=10, offset=0, connection=con
+            )
+        # Solar myth outranks Dark thriller despite newer undo-feedback 'save' compensations on Dark thriller!
+        assert served_one[0]["id"] == live_solar["id"]
+
+        with connect() as con:
+            record_one_initial = load_decision_evidence(con, run_one)
+        replayed_one = replay_decision_evidence(record_one_initial)
+        assert replayed_one["verification"]["matches_archived"] is True
+        assert replayed_one["verification"]["max_score_drift"] == 0.0
+        assert any(
+            int(item["id"]) < 0
+            for item in record_one_initial["decision"]["interaction_profile"]
+        )
+
+        # Also verify legacy pre-existing PROFILE_FIELDS snapshots (with positive ids) maintain exact replay parity.
+        legacy_snapshot_events = [
+            {
+                "id": 900 + i,
+                "candidate_id": seeded_cands[i]["id"],
+                "event_type": "save" if i % 2 == 0 else "reject",
+                "value": None,
+                "occurred_at": "2026-10-05T12:00:00+00:00",
+                "title": seeded_cands[i]["title"],
+                "author": seeded_cands[i]["author"],
+                "genres": json.dumps(["Solar myth" if i % 2 == 0 else "Dark thriller"]),
+                "description": seeded_cands[i]["description"],
+                "release_date": "2026-11-01",
+            }
+            for i in range(12)
+        ]
+        legacy_pool_in = [dict(live_dark), dict(live_solar)]
+        legacy_pers, legacy_diag = personalize_recommendations(
+            legacy_pool_in,
+            legacy_snapshot_events,
+            now=datetime.fromisoformat("2026-10-20T12:00:00+00:00"),
+        )
+        with connect() as con:
+            legacy_ev = build_decision_evidence(
+                con,
+                base_pool=legacy_pool_in,
+                personalized_pool=legacy_pers,
+                final_pool=legacy_pers,
+                interaction_events=legacy_snapshot_events,
+                cached_vectors={live_dark["id"]: vec, live_solar["id"]: vec},
+                ranking_metadata=legacy_diag,
+                discovery_slate_metadata={"applied": False, "reason": "no_qualifying_swaps"},
+                request_context={
+                    "status": "recommended",
+                    "limit": 10,
+                    "offset": 0,
+                    "ranking_at": "2026-10-20T12:00:00+00:00",
+                    "exploration_enabled": False,
+                },
+            )
+        legacy_run = create_recommendation_run(legacy_pers, decision_evidence=legacy_ev)
+        with connect() as con:
+            assert verify_decision_evidence_replay(load_decision_evidence(con, legacy_run))[
+                "matches_archived"
+            ] is True
+
+        # Serve a second run exposing shared_cand and live_dark to test run-scoped vs shared unlinked undos.
+        with transaction() as con:
+            ev_two = _build(
+                con,
+                [shared_cand, live_dark],
+                [],
+                {shared_cand["id"]: vec, live_dark["id"]: vec},
+            )
+        run_two = create_recommendation_run([shared_cand, live_dark], decision_evidence=ev_two)
+
+        with TestClient(app, headers=authenticated_headers()) as client:
+            # 1. Run-linked save -> restore -> undo on live_dark in run_one
+            save_one = client.post(
+                f"/api/recommendations/{live_dark['id']}/feedback",
+                json={"action": "save", "run_id": run_one},
+            ).json()
+            restore_one = client.post(
+                f"/api/recommendations/{live_dark['id']}/feedback",
+                json={"action": "restore"},
+            ).json()
+            assert (
+                client.post(
+                    f"/api/recommendations/{live_dark['id']}/undo",
+                    json={"decision_id": restore_one["decision_id"]},
+                ).status_code
+                == 200
+            )
+
+            # 2. Unlinked save -> undo on shared_cand (exposed in both run_one and run_two)
+            unlinked_save = client.post(
+                f"/api/recommendations/{shared_cand['id']}/feedback",
+                json={"action": "save"},
+            ).json()
+            assert (
+                client.post(
+                    f"/api/recommendations/{shared_cand['id']}/undo",
+                    json={"decision_id": unlinked_save["decision_id"]},
+                ).status_code
+                == 200
+            )
+
+            # 3. Run-linked save in run_one -> unlinked undo recorded directly to verify targeted purge
+            targeted_save = client.post(
+                f"/api/recommendations/{live_solar['id']}/feedback",
+                json={"action": "save", "run_id": run_one},
+            ).json()
+            with transaction() as con:
+                record_event_in_connection(
+                    con,
+                    event_key=f"undo-feedback:{targeted_save['decision_id']}",
+                    candidate_id=live_solar["id"],
+                    event_type="restore",
+                    run_id=None,
+                    source="ui_undo",
+                )
+
+        undo_restore_key = f"undo-feedback:{restore_one['decision_id']}"
+        undo_shared_key = f"undo-feedback:{unlinked_save['decision_id']}"
+        undo_targeted_key = f"undo-feedback:{targeted_save['decision_id']}"
+        save_one_key = f"feedback:{save_one['decision_id']}"
+
+        with connect() as con:
+            ev_run_one = load_decision_evidence(con, run_one)
+            ev_run_two = load_decision_evidence(con, run_two)
+
+        run_one_event_pairs = [
+            (item["event_key"], item["revision"], item["source"])
+            for item in ev_run_one["events"]
+        ]
+        # Includes run_one's save (rev 1), its run_id IS NULL retraction (rev 2), restored undo-feedback,
+        # shared unlinked undo-feedback, and targeted unlinked undo-feedback.
+        assert (save_one_key, 1, "ui") in run_one_event_pairs
+        assert (save_one_key, 2, "ui") in run_one_event_pairs
+        assert (undo_restore_key, 1, "ui_undo") in run_one_event_pairs
+        assert (undo_shared_key, 1, "ui_undo") in run_one_event_pairs
+        assert (undo_targeted_key, 1, "ui_undo") in run_one_event_pairs
+
+        run_two_event_keys = {item["event_key"] for item in ev_run_two["events"]}
+        assert undo_shared_key in run_two_event_keys
+        assert undo_restore_key not in run_two_event_keys
+        assert undo_targeted_key not in run_two_event_keys
+
+        # Purging run_one removes run_one's targeted undo-feedback rows, keeps shared_cand's unlinked undo for run_two,
+        # and purging the remaining runs returns recommendation_evidence_budget.used_bytes to 0.
+        with transaction() as con:
+            purge_recommendation_evidence(con, run_ids=[run_one])
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM recommendation_evidence_events WHERE event_key IN (?,?)",
+                    (undo_restore_key, undo_targeted_key),
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM recommendation_evidence_events WHERE event_key=?",
+                    (undo_shared_key,),
+                ).fetchone()[0]
+                == 1
+            )
+            purge_recommendation_evidence(
+                con,
+                run_ids=[run_two, legacy_run],
+                clear_scoring_batches=True,
+            )
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM recommendation_evidence_events"
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                con.execute(
+                    "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"
+                ).fetchone()["used_bytes"]
+                == 0
+            )
+    finally:
+        settings.exploration_enabled = previous_exploration
 
 
 def test_unfiltered_requests_reuse_document_hashes_and_embedding_queries_with_direct_fallback(
