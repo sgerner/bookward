@@ -11,10 +11,7 @@ import {
 	engine,
 	throwEngineUnavailable
 } from '#lib/server/engine.js';
-import {
-	runPasswordConfirmedAction,
-	validateCurrentPassword
-} from '#lib/server/password-reauth.js';
+import { runPasswordConfirmedAction } from '#lib/server/password-reauth.js';
 import { setCurrentSessionToken } from '#lib/server/request-context.js';
 
 type IdentityInfo = { id: number; issuer: string; email: string; created_at: string };
@@ -162,7 +159,6 @@ export const actions: Actions = {
 		) {
 			fieldErrors.username = 'Username cannot be changed once set.';
 		}
-		validateCurrentPassword(form, fieldErrors, hasLocalUsername);
 		if (!new_password) {
 			fieldErrors.new_password = 'Enter a new password.';
 		} else if (new_password.length < 12 || new_password.length > 1024) {
@@ -174,6 +170,11 @@ export const actions: Actions = {
 			formId: 'changePassword',
 			requireCurrentPassword: hasLocalUsername,
 			fieldErrors,
+			validationMessage: (errors) =>
+				errors.username ??
+				errors.current_password ??
+				errors.new_password ??
+				'Password could not be updated.',
 			values: !hasLocalUsername ? { username } : undefined,
 			fallbackMessage: 'Password could not be updated.',
 			errorMatchers: [
@@ -212,7 +213,7 @@ export const actions: Actions = {
 		}
 		return { formId: 'changePassword', message: 'Password updated.' };
 	},
-	unlink: async ({ request }) => {
+	unlink: async ({ request, setHeaders }) => {
 		const form = await request.formData();
 		const id = Number(form.get('id'));
 		if (!Number.isSafeInteger(id) || id <= 0) {
@@ -222,6 +223,9 @@ export const actions: Actions = {
 			await engine(`/auth/identities/${id}`, { method: 'DELETE' });
 			return { formId: 'unlink', message: 'SSO login disconnected.' };
 		} catch (error) {
+			if (error instanceof EngineError && error.retryAfterSeconds !== undefined) {
+				setHeaders?.({ 'retry-after': String(error.retryAfterSeconds) });
+			}
 			return fail(error instanceof EngineError ? error.status : 503, {
 				formId: 'unlink',
 				message: error instanceof Error ? error.message : 'Login method could not be removed.',
