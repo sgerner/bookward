@@ -1284,6 +1284,8 @@ def _reconstruct_impression_outcomes(
             ev = item["event"]
             if _is_at_or_after(ev.get("occurred_at"), cutoff):
                 continue
+            if _is_undo_compensation_event(ev):
+                continue
             if _is_decision_undone_at(item.get("decision_id"), undo_by_decision, cutoff):
                 continue
             event_order = (
@@ -1301,8 +1303,7 @@ def _reconstruct_impression_outcomes(
         ev_type = str(ev.get("event_type") or "")
         is_undo = _is_undo_compensation_event(ev)
         if is_undo:
-            if ev_type != "librarr_import":
-                continue
+            continue
         if ev_type == "librarr_import" and has_later_shortlist_event(ev):
             continue
         stored = item.get("outcome")
@@ -1330,14 +1331,27 @@ def _reconstruct_impression_outcomes(
 
     if shortlist_events:
         candidate_impressions = context.get("candidate_impressions", ())
+        shortlist_events_for_state = list(shortlist_events)
+        shortlist_events_for_state.extend(
+            {**item, "decision_id": None}
+            for item in context.get("inspection_and_import_events", ())
+            if str(item["event"].get("event_type") or "") == "librarr_import"
+            and _is_undo_compensation_event(item["event"])
+        )
+        shortlist_events_for_state.sort(
+            key=lambda item: (
+                _time_sort_key(item["event"].get("occurred_at"))[0],
+                abs(_outcome_seq(item["event"])),
+            )
+        )
         active_explicit: tuple[Any, dict[str, Any]] | None = None
-        for item in shortlist_events:
+        for item in shortlist_events_for_state:
             ev = item["event"]
             if _is_at_or_after(ev.get("occurred_at"), cutoff):
                 continue
             ev_type = str(ev.get("event_type") or "")
             if _is_undo_compensation_event(ev):
-                if ev_type in {"restore", "maybe_later"}:
+                if ev_type in {"restore", "maybe_later", "librarr_import"}:
                     active_explicit = None
                     continue
                 if ev_type not in {"save", "reject"} or active_explicit is not None:

@@ -5439,6 +5439,7 @@ def _clear_explicit_feedback_outcomes(
     source: str = "ui",
     event_key: str | None = None,
     label_kinds: Sequence[str] = ("explicit_feedback",),
+    delete_live: bool = True,
 ) -> None:
     normalized_kinds = tuple(dict.fromkeys(str(kind) for kind in label_kinds if kind))
     if not normalized_kinds:
@@ -5446,12 +5447,13 @@ def _clear_explicit_feedback_outcomes(
     kind_placeholders = ",".join("?" for _ in normalized_kinds)
     now = datetime.now(UTC).isoformat()
     if event_key is not None:
-        con.execute(
-            "DELETE FROM recommendation_outcomes "
-            f"WHERE label_kind IN ({kind_placeholders}) AND event_id=("
-            "SELECT id FROM recommendation_events WHERE event_key=?)",
-            (*normalized_kinds, event_key),
-        )
+        if delete_live:
+            con.execute(
+                "DELETE FROM recommendation_outcomes "
+                f"WHERE label_kind IN ({kind_placeholders}) AND event_id=("
+                "SELECT id FROM recommendation_events WHERE event_key=?)",
+                (*normalized_kinds, event_key),
+            )
         retract_recommendation_outcome_evidence(
             con,
             candidate_id=candidate_id,
@@ -5462,13 +5464,14 @@ def _clear_explicit_feedback_outcomes(
             label_kinds=normalized_kinds,
         )
         return
-    con.execute(
-        "DELETE FROM recommendation_outcomes "
-        f"WHERE label_kind IN ({kind_placeholders}) AND ("
-        "event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?) "
-        "OR impression_id IN (SELECT id FROM recommendation_impressions WHERE candidate_id=?))",
-        (*normalized_kinds, candidate_id, candidate_id),
-    )
+    if delete_live:
+        con.execute(
+            "DELETE FROM recommendation_outcomes "
+            f"WHERE label_kind IN ({kind_placeholders}) AND ("
+            "event_id IN (SELECT id FROM recommendation_events WHERE candidate_id=?) "
+            "OR impression_id IN (SELECT id FROM recommendation_impressions WHERE candidate_id=?))",
+            (*normalized_kinds, candidate_id, candidate_id),
+        )
     retract_recommendation_outcome_evidence(
         con,
         candidate_id=candidate_id,
@@ -5511,7 +5514,7 @@ def feedback(candidate_id: int, payload: FeedbackIn):
             "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
             (candidate_id, payload.action, previous_status),
         ).lastrowid
-        if payload.action in {"restore", "maybe_later", "reject"}:
+        if payload.action == "maybe_later":
             _clear_explicit_feedback_outcomes(
                 con,
                 candidate_id,
@@ -5519,12 +5522,29 @@ def feedback(candidate_id: int, payload: FeedbackIn):
                 source="ui",
                 label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
             )
+        elif payload.action == "restore":
+            _clear_explicit_feedback_outcomes(
+                con,
+                candidate_id,
+                event_type=payload.action,
+                source="ui",
+            )
+        elif payload.action == "reject":
+            _clear_explicit_feedback_outcomes(
+                con,
+                candidate_id,
+                event_type=payload.action,
+                source="ui",
+                label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
+                delete_live=False,
+            )
         elif payload.action == "save":
             _clear_explicit_feedback_outcomes(
                 con,
                 candidate_id,
                 event_type="save",
                 source="ui",
+                delete_live=False,
             )
         label = 1.0 if payload.action == "save" else 0.0 if payload.action == "reject" else None
         try:
@@ -5892,13 +5912,21 @@ def bulk_feedback(payload: BulkFeedbackIn):
                 "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
                 (candidate_id, payload.action, previous_status),
             ).lastrowid
-            if payload.action in {"restore", "reject"}:
+            if payload.action == "restore":
+                _clear_explicit_feedback_outcomes(
+                    con,
+                    candidate_id,
+                    event_type=payload.action,
+                    source="ui",
+                )
+            elif payload.action == "reject":
                 _clear_explicit_feedback_outcomes(
                     con,
                     candidate_id,
                     event_type=payload.action,
                     source="ui",
                     label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
+                    delete_live=False,
                 )
             elif payload.action == "save":
                 _clear_explicit_feedback_outcomes(
@@ -5906,6 +5934,7 @@ def bulk_feedback(payload: BulkFeedbackIn):
                     candidate_id,
                     event_type="save",
                     source="ui",
+                    delete_live=False,
                 )
             candidate_run_id = (
                 payload.run_id if candidate_id in run_candidate_ids else None
