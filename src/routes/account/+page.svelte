@@ -1,6 +1,4 @@
 <script lang="ts">
-	import { enhance, type SubmitFunction } from '$app/forms';
-	import { tick } from 'svelte';
 	import FormField from '#lib/components/FormField.svelte';
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
 	import PasswordActionAlert from '#lib/components/PasswordActionAlert.svelte';
@@ -8,16 +6,22 @@
 	import {
 		enhanceValidatedForm,
 		fieldError,
-		focusFirstInvalidControl,
 		formErrorBanner,
 		formSuccessBanner,
 		formValue,
-		type EnhanceValidatedFormOptions
+		type EnhanceValidatedFormOptions,
+		type StructuredFormState
 	} from '#lib/form-errors.js';
 	import type { ActionData, PageData } from './$types';
 
 	type AccountPageData = Omit<PageData, 'sessions'> & { sessions?: PageData['sessions'] };
-	let { data, form }: { data: AccountPageData; form: ActionData } = $props();
+	let { data, form: serverForm }: { data: AccountPageData; form: ActionData } = $props();
+	let hookForm = $state<{ base: ActionData; state: NonNullable<StructuredFormState> } | null>(null);
+	const form = $derived(hookForm && hookForm.base === serverForm ? hookForm.state : serverForm);
+	const setHookFormError = (next: NonNullable<StructuredFormState> | null) => {
+		hookForm = next ? { base: serverForm, state: next } : null;
+	};
+	const accountEnhanceOptions: EnhanceValidatedFormOptions = { setFormError: setHookFormError };
 	const sessionTime = new Intl.DateTimeFormat('en', {
 		dateStyle: 'medium',
 		timeStyle: 'short',
@@ -138,17 +142,9 @@
 	const linkAlert = $derived(resolveLinkAlert(data.linkError));
 	const enrollAlert = $derived(resolveEnrollAlert(data.enrollError));
 
-	const enhanceForm: SubmitFunction = ({ formElement }) => {
-		return async ({ result, update }) => {
-			await update({ reset: result.type === 'success' });
-			if (result.type === 'failure') {
-				await tick();
-				focusFirstInvalidControl(formElement);
-			}
-		};
-	};
-
 	const deleteAccountEnhanceOptions: EnhanceValidatedFormOptions = {
+		...accountEnhanceOptions,
+		formId: 'deleteAccount',
 		onResult: (result) => {
 			if (result.type === 'redirect') {
 				try {
@@ -198,7 +194,7 @@
 			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'changePassword')}</p>
 		{/if}
 		{#if localLoginReady || enrollmentVerified}
-			<form method="POST" action="?/changePassword" use:enhanceValidatedForm class="mt-5 grid gap-4">
+			<form method="POST" action="?/changePassword" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
 				<ProfileField profileId={data.user?.profile_id} />
 				{#if !hasLocalUsername}
 					<FormField
@@ -276,7 +272,7 @@
 						{#if canUnlinkSso}
 							<details>
 								<summary class="btn btn-sm btn-reflow cursor-pointer preset-tonal-error" aria-label={`Disconnect ${identity.email || identity.issuer} from this account`}>Disconnect</summary>
-								<form method="POST" action="?/unlink" use:enhance={enhanceForm} class="mt-2 grid max-w-xs justify-items-start gap-2">
+								<form method="POST" action="?/unlink" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-2 grid max-w-xs justify-items-start gap-2">
 									<ProfileField profileId={data.user?.profile_id} />
 									<input type="hidden" name="id" value={identity.id} />
 									<p class="text-xs text-surface-700-300">You will need another sign-in method to access this profile.</p>
@@ -345,7 +341,7 @@
 								<form
 									method="POST"
 									action="?/revokeSession"
-									use:enhance={enhanceForm}
+									use:enhanceValidatedForm={accountEnhanceOptions}
 									class="mt-2 grid min-w-0 max-w-xs justify-items-start gap-2"
 								>
 									<ProfileField profileId={data.user?.profile_id} />
@@ -371,7 +367,7 @@
 				<form
 					method="POST"
 					action="?/revokeOtherSessions"
-					use:enhance={enhanceForm}
+					use:enhanceValidatedForm={accountEnhanceOptions}
 					class="mt-3 grid min-w-0 max-w-md justify-items-start gap-2"
 				>
 					<ProfileField profileId={data.user?.profile_id} />
@@ -389,7 +385,7 @@
 		{#if formSuccessBanner(form, 'resetHistory')}
 			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'resetHistory')}</p>
 		{/if}
-		<form method="POST" action="?/resetHistory" use:enhanceValidatedForm class="mt-5 grid gap-4">
+		<form method="POST" action="?/resetHistory" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
 			<ProfileField profileId={data.user?.profile_id} />
 			{#if data.methods.password_enabled}
 				<FormField
