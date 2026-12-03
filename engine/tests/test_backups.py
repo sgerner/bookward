@@ -1462,6 +1462,7 @@ def test_recovery_hold_api_is_read_only_for_release_and_cli_releases_holds(
     reader_cred = f"pw-{uuid.uuid4().hex}"
     admin = profiles.create_first_admin("new-admin", admin_cred)
     reader = profiles.create_account("new-reader", reader_cred)
+    profiles.update_password(reader["id"], reader_cred)
     with profile_scope("legacy"):
         initialize()
     with profile_scope(reader["profile_id"]):
