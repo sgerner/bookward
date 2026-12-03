@@ -8,7 +8,8 @@ import numpy as np
 
 from .database import fenced_async, rows, transaction, connect
 from .embeddings import get_embedder, content_hash, vector_blob
-from .ranking import rank_candidates
+from .ranking import rank_candidates, rank_candidates_with_profile
+from .read_profile import prepare_read_profile
 from .identity import (
     AsymmetricIdentityLookup,
     ReadIdentityIndex,
@@ -503,13 +504,22 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
     currently_reading_lookup = AsymmetricIdentityLookup.from_rows(currently_reading_rows)
     to_read_lookup = AsymmetricIdentityLookup.from_rows(to_read_rows)
 
+    read_profile = prepare_read_profile(reads, read_vectors)
     ranked = (
-        rank_candidates(reads, read_vectors, candidates, candidate_vectors)
+        rank_candidates_with_profile(
+            read_profile,
+            candidates,
+            candidate_vectors,
+        )
         if candidates
         else []
     )
     ranked_shortlist = (
-        rank_candidates(reads, read_vectors, shortlist_candidates, shortlist_vectors)
+        rank_candidates_with_profile(
+            read_profile,
+            shortlist_candidates,
+            shortlist_vectors,
+        )
         if shortlist_candidates
         else []
     )
