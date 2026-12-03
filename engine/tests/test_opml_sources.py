@@ -1303,4 +1303,3 @@ def test_opml_sync_promotes_permanent_redirects_and_autodiscovered_feeds_in_expo
     )
     assert atuan["source_url"] == "https://ephemeral-cdn.example/books/atuan"
     assert atuan["cover_url"] == "https://ephemeral-cdn.example/covers/atuan.jpg"
-

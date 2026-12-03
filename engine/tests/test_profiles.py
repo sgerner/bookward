@@ -6824,5 +6824,3 @@ def test_resolve_session_preserves_438_read_only_window_and_60s_idle_renewal_acr
         assert row["idle_expires_at"] == profiles.iso(
             current_time + timedelta(hours=profiles.SESSION_IDLE_HOURS)
         )
-
-

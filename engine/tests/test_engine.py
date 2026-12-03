@@ -8546,4 +8546,3 @@ def test_scan_source_url_promotion_enforces_security_uniqueness_rewrite_and_conc
         )["count"]
         == 1
     )
-
