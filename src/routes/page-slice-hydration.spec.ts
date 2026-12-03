@@ -20,6 +20,7 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 					let mounted = null;
 					const fetchQueue = [];
 					const fetchLog = [];
+					const actionLog = [];
 					const actionGateQueue = [];
 
 					globalThis.__bookwardEnhance = (formElement, submitFn) => {
@@ -27,6 +28,12 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 							event.preventDefault();
 							const submitter = event.submitter ?? null;
 							const formData = new FormData(formElement);
+							actionLog.push({
+								action: formElement.getAttribute('action') || '?/decide',
+								status: formData.get('status'),
+								id: formData.get('id'),
+								run_id: formData.get('run_id'),
+							});
 							const controller = new AbortController();
 							let cancelled = false;
 							const callback = submitFn
@@ -83,10 +90,23 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 						return originalFetch(input, init);
 					};
 
-					function makeBook({ id, status = 'recommended', title, author = 'Archive Author', genres = ['Fantasy'], score = 88 }) {
+					function makeBook({
+						id,
+						status = 'recommended',
+						title,
+						author = 'Archive Author',
+						genres = ['Fantasy'],
+						score = 88,
+						recommendation_run_id,
+					}) {
 						return {
 							id,
-							recommendation_run_id: 'run-12345678',
+							recommendation_run_id:
+								recommendation_run_id !== undefined
+									? recommendation_run_id
+									: status === 'recommended'
+										? 'run-12345678'
+										: '',
 							title,
 							author,
 							cover_url: '',
@@ -203,8 +223,10 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 					window.__harness = {
 						makeBook,
 						fetchLog,
+						actionLog,
 						clearLogs() {
 							fetchLog.length = 0;
+							actionLog.length = 0;
 							fetchQueue.length = 0;
 							actionGateQueue.length = 0;
 							window.__holdNextAction = false;
@@ -360,8 +382,8 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 		expect(discoverResult.duringInFlightTitles).toEqual(['Piranesi', 'Pirate Latitudes']);
 		expect(discoverResult.afterRefinedTitles).toEqual(['Piranesi']);
 		expect(discoverResult.fetchLog).toEqual([
-			'/api/recommendations?status=recommended&limit=8&offset=0&search=pir',
-			'/api/recommendations?status=recommended&limit=8&offset=0&search=piran',
+			'/api/recommendations?status=recommended&limit=8&offset=0&seed_run_id=run-12345678&search=pir',
+			'/api/recommendations?status=recommended&limit=8&offset=0&seed_run_id=run-12345678&search=piran',
 		]);
 
 		// Now verify the same guarantee in Past decisions hydrated from ?view=decisions&filter=maybe_later
@@ -562,7 +584,7 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 			),
 		).toBe(false);
 		expect(refillResult.discoverFetchLog).toEqual([
-			'/api/recommendations?status=recommended&limit=8&offset=0&search=dune',
+			'/api/recommendations?status=recommended&limit=8&offset=0&seed_run_id=run-filter501&search=dune',
 		]);
 		expect(refillResult.discoverRefilledTitles).toEqual(['Fresh Refill Pick']);
 
@@ -692,5 +714,198 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 			'Science Fiction',
 		]);
 		expect(homeAndGenres.rejectedGenres).toEqual(['All genres', 'History']);
+	});
+
+	it('advances cleanly across a mixed page, a page with no new exposures, and an exact-full final page while attributing triage actions only to the exposing run', async () => {
+		const continuation = await session.evaluate<{
+			fetchLog: string[];
+			afterMixedTitles: string[];
+			afterMixedHasLoadMore: boolean;
+			afterNoExposureTitles: string[];
+			afterNoExposureHasLoadMore: boolean;
+			afterExactFinalTitlesCount: number;
+			afterExactFinalHasLoadMore: boolean;
+			shortlistTitles: string[];
+			shortlistHasRunInputs: boolean;
+			actionLog: Array<{
+				action: string;
+				status: string | null;
+				id: string | null;
+				run_id: string | null;
+			}>;
+		}>(`(async () => {
+			const h = window.__harness;
+			h.clearLogs();
+
+			const RealIO = window.IntersectionObserver;
+			window.IntersectionObserver = class {
+				observe() {}
+				unobserve() {}
+				disconnect() {}
+			};
+
+			try {
+				const ssrBooks = Array.from({ length: 8 }, (_, idx) =>
+					h.makeBook({
+						id: 901 + idx,
+						status: 'recommended',
+						title: 'SSR Pick ' + (idx + 1),
+						recommendation_run_id: 'run-ssr-0001',
+					}),
+				);
+				h.mountScenario('/', {
+					recommendation_run_id: 'run-ssr-0001',
+					books: ssrBooks,
+					recommendations_has_more: true,
+				});
+
+				// 1) Mixed page at offset=8: 3 recommended (run-mixed-0002) + 2 saved + 1 imported (run_id=""), has_more=true
+				const resolveMixed = h.enqueueDeferredFetch();
+				const clickLoadMore = () => {
+					const btn = [...document.querySelectorAll('button')].find((b) =>
+						b.textContent.includes('Load more'),
+					);
+					if (btn) btn.click();
+				};
+				clickLoadMore();
+				resolveMixed({
+					items: [
+						h.makeBook({ id: 921, status: 'recommended', title: 'Mixed Pick 1', recommendation_run_id: 'run-mixed-0002' }),
+						h.makeBook({ id: 922, status: 'recommended', title: 'Mixed Pick 2', recommendation_run_id: 'run-mixed-0002' }),
+						h.makeBook({ id: 923, status: 'recommended', title: 'Mixed Pick 3', recommendation_run_id: 'run-mixed-0002' }),
+						h.makeBook({ id: 924, status: 'saved', title: 'Mixed Shortlist 1', recommendation_run_id: '' }),
+						h.makeBook({ id: 925, status: 'saved', title: 'Mixed Shortlist 2', recommendation_run_id: '' }),
+						h.makeBook({ id: 926, status: 'imported', title: 'Mixed Waitlist 1', recommendation_run_id: '' }),
+					],
+					has_more: true,
+					recommendation_run_id: 'run-mixed-0002',
+				});
+				await new Promise((r) => setTimeout(r, 25));
+				const afterMixedTitles = h.visibleCardTitles();
+				const afterMixedHasLoadMore = [...document.querySelectorAll('button')].some((b) =>
+					b.textContent.includes('Load more'),
+				);
+
+				// 2) Page with no new exposures at offset=14 (8 + 6): 2 saved/imported items, has_more=true, recommendation_run_id=""
+				const resolveNoExposure = h.enqueueDeferredFetch();
+				clickLoadMore();
+				resolveNoExposure({
+					items: [
+						h.makeBook({ id: 931, status: 'saved', title: 'No-Exposure Shortlist 1', recommendation_run_id: '' }),
+						h.makeBook({ id: 932, status: 'imported', title: 'No-Exposure Waitlist 2', recommendation_run_id: '' }),
+					],
+					has_more: true,
+					recommendation_run_id: '',
+				});
+				await new Promise((r) => setTimeout(r, 25));
+				const afterNoExposureTitles = h.visibleCardTitles();
+				const afterNoExposureHasLoadMore = [...document.querySelectorAll('button')].some((b) =>
+					b.textContent.includes('Load more'),
+				);
+
+				// 3) Exact-full final page at offset=16 (14 + 2): 8 recommended items (run-final-0003) == limit=8, has_more=false
+				const resolveExactFinal = h.enqueueDeferredFetch();
+				clickLoadMore();
+				resolveExactFinal({
+					items: Array.from({ length: 8 }, (_, idx) =>
+						h.makeBook({
+							id: 941 + idx,
+							status: 'recommended',
+							title: 'Final Pick ' + (idx + 1),
+							recommendation_run_id: 'run-final-0003',
+						}),
+					),
+					has_more: false,
+					recommendation_run_id: 'run-final-0003',
+				});
+				await new Promise((r) => setTimeout(r, 25));
+				const afterExactFinalTitlesCount = h.visibleCardTitles().length;
+				const afterExactFinalHasLoadMore = [...document.querySelectorAll('button')].some((b) =>
+					b.textContent.includes('Load more'),
+				);
+
+				// 4) Submit triage actions across SSR Run 1, Mixed Run 2, and Exact-Full Terminal Run 3 cards
+				document.querySelector('button[aria-label="Shortlist: SSR Pick 1 by Archive Author"]').click();
+				await new Promise((r) => setTimeout(r, 20));
+				document.querySelector('button[aria-label="Pass on Mixed Pick 1"]').click();
+				await new Promise((r) => setTimeout(r, 20));
+				document.querySelector('button[aria-label="Shortlist: Final Pick 1 by Archive Author"]').click();
+				await new Promise((r) => setTimeout(r, 20));
+
+				// 5) Defer SSR Pick 2, navigate to History -> Return to Discover -> navigate back to Discover and shortlist it:
+				//    its recommendation_run_id was cleared when it left Discover, so re-triaging does not blame run-ssr-0001!
+				document.querySelector('button[aria-label="Maybe later on SSR Pick 2"]').click();
+				await new Promise((r) => setTimeout(r, 20));
+				const historyNav = [...document.querySelectorAll('nav[aria-label="Primary navigation"] button')].find((b) =>
+					b.textContent.includes('History'),
+				);
+				historyNav.click();
+				await new Promise((r) => setTimeout(r, 20));
+				document.querySelector('button[aria-label="Return to Discover: SSR Pick 2"]').click();
+				await new Promise((r) => setTimeout(r, 20));
+
+				// Check Shortlist view: non-Discover cards from mixed & zero-exposure pages have NO hidden run_id inputs
+				const shortlistNav = [...document.querySelectorAll('nav[aria-label="Primary navigation"] button')].find((b) =>
+					b.textContent.includes('Shortlist'),
+				);
+				shortlistNav.click();
+				await new Promise((r) => setTimeout(r, 20));
+				const shortlistTitles = h.visibleCardTitles();
+				const shortlistHasRunInputs =
+					document.querySelectorAll('[data-view="recommendations"] input[name="run_id"]').length > 0;
+
+				// Navigate back to Discover and shortlist the restored SSR Pick 2 -> run_id is null
+				const discoverNav = [...document.querySelectorAll('nav[aria-label="Primary navigation"] button')].find((b) =>
+					b.textContent.includes('Discover'),
+				);
+				discoverNav.click();
+				await new Promise((r) => setTimeout(r, 20));
+				document.querySelector('button[aria-label="Shortlist: SSR Pick 2 by Archive Author"]').click();
+				await new Promise((r) => setTimeout(r, 20));
+
+				return {
+					fetchLog: [...h.fetchLog],
+					afterMixedTitles,
+					afterMixedHasLoadMore,
+					afterNoExposureTitles,
+					afterNoExposureHasLoadMore,
+					afterExactFinalTitlesCount,
+					afterExactFinalHasLoadMore,
+					shortlistTitles,
+					shortlistHasRunInputs,
+					actionLog: [...h.actionLog],
+				};
+			} finally {
+				window.IntersectionObserver = RealIO;
+			}
+		})()`);
+
+		expect(continuation.fetchLog).toEqual([
+			'/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id=run-ssr-0001',
+			'/api/recommendations?status=recommended&limit=8&offset=14&seed_run_id=run-ssr-0001',
+			'/api/recommendations?status=recommended&limit=8&offset=16&seed_run_id=run-ssr-0001',
+		]);
+		expect(continuation.afterMixedTitles).toHaveLength(11);
+		expect(continuation.afterMixedHasLoadMore).toBe(true);
+		expect(continuation.afterNoExposureTitles).toHaveLength(11);
+		expect(continuation.afterNoExposureHasLoadMore).toBe(true);
+		expect(continuation.afterExactFinalTitlesCount).toBe(19);
+		expect(continuation.afterExactFinalHasLoadMore).toBe(false);
+		expect(continuation.shortlistTitles).toEqual(
+			expect.arrayContaining([
+				'Mixed Shortlist 1',
+				'Mixed Waitlist 1',
+				'No-Exposure Shortlist 1',
+			]),
+		);
+		expect(continuation.shortlistHasRunInputs).toBe(false);
+		expect(continuation.actionLog).toEqual([
+			{ action: '?/decide', status: 'saved', id: '901', run_id: 'run-ssr-0001' },
+			{ action: '?/decide', status: 'rejected', id: '921', run_id: 'run-mixed-0002' },
+			{ action: '?/decide', status: 'saved', id: '941', run_id: 'run-final-0003' },
+			{ action: '?/decide', status: 'maybe_later', id: '902', run_id: 'run-ssr-0001' },
+			{ action: '?/decide', status: 'recommended', id: '902', run_id: null },
+			{ action: '?/decide', status: 'saved', id: '902', run_id: null },
+		]);
 	});
 });

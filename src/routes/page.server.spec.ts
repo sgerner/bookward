@@ -3993,21 +3993,36 @@ describe("page actions", () => {
         digest: {},
       },
     };
-    const deferredSlice = {
-      items: Array.from({ length: 24 }, (_, idx) =>
-        makeRawDecision(100 + idx, "maybe_later", "Cyberpunk"),
-      ),
-      has_more: true,
-      recommendation_run_id: "",
-    };
+    const deferredSlice = Array.from({ length: 24 }, (_, idx) =>
+      makeRawDecision(100 + idx, "maybe_later", "Cyberpunk"),
+    );
 
     const fetchMock = vi.fn().mockImplementation((input: string | URL) => {
       const target = String(input);
-      if (target.includes("/api/recommendations/page?status=maybe_later&limit=24&offset=0")) {
+      if (target.includes("/api/recommendations?status=maybe_later&limit=24&offset=0")) {
         return new Response(JSON.stringify(deferredSlice), {
           status: 200,
-          headers: { "content-type": "application/json" },
+          headers: {
+            "content-type": "application/json",
+            "x-bookward-has-more": "true",
+          },
         });
+      }
+      if (target.includes("/api/recommendations?status=rejected&limit=24&offset=0")) {
+        return new Response(
+          JSON.stringify(
+            Array.from({ length: 24 }, (_, idx) =>
+              makeRawDecision(200 + idx, "rejected", "Noir"),
+            ),
+          ),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-bookward-has-more": "false",
+            },
+          },
+        );
       }
       return new Response(JSON.stringify(overview), {
         status: 200,
@@ -4027,13 +4042,13 @@ describe("page actions", () => {
       };
       decision_slice: {
         status: string;
-        items: Array<{ id: number; status: string; title: string }>;
+        items: Array<{ id: number; status: string; title: string; recommendation_run_id: string }>;
         has_more: boolean;
       } | null;
     };
 
     expect(fetchMock).toHaveBeenCalledWith(
-      "http://127.0.0.1:8000/api/recommendations/page?status=maybe_later&limit=24&offset=0",
+      "http://127.0.0.1:8000/api/recommendations?status=maybe_later&limit=24&offset=0",
       expect.any(Object),
     );
     expect(result.decision_genres_by_status).toEqual({
@@ -4046,6 +4061,22 @@ describe("page actions", () => {
     expect(result.decision_slice?.has_more).toBe(true);
     expect(result.decision_slice?.items).toHaveLength(24);
     expect(result.decision_slice?.items[0].title).toBe("Deferred Book 100");
+    expect(result.decision_slice?.items[0].recommendation_run_id).toBe("");
+
+    // Exact-full terminal rejected slice (24 items with X-Bookward-Has-More: "false") sets has_more=false
+    const terminalResult = (await load({
+      url: new URL("http://bookward.test/?view=decisions&filter=rejected"),
+      locals: { user: null },
+    } as never)) as {
+      decision_slice: {
+        status: string;
+        items: Array<{ id: number }>;
+        has_more: boolean;
+      } | null;
+    };
+    expect(terminalResult.decision_slice?.status).toBe("rejected");
+    expect(terminalResult.decision_slice?.items).toHaveLength(24);
+    expect(terminalResult.decision_slice?.has_more).toBe(false);
   });
 
   it("keeps recommendation_run_id off non-Discover overview cards while preserving Discover card run IDs", async () => {

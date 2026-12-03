@@ -434,6 +434,23 @@ export function createUrlNavigationController(
   };
 }
 
+function withTransitionedStatus<T extends { status: string }>(
+  book: T,
+  nextStatus: string,
+  restoredRunId?: string,
+): T {
+  const updated: T =
+    book.status === nextStatus ? { ...book } : { ...book, status: nextStatus };
+  if ("recommendation_run_id" in (updated as Record<string, unknown>)) {
+    if (nextStatus !== "recommended") {
+      (updated as Record<string, unknown>).recommendation_run_id = "";
+    } else if (restoredRunId !== undefined) {
+      (updated as Record<string, unknown>).recommendation_run_id = restoredRunId;
+    }
+  }
+  return updated;
+}
+
 export function mergeLoadedBooks<T extends { id: number; status: string }>(
   serverBooks: readonly T[],
   serverDecisions: readonly T[],
@@ -453,7 +470,9 @@ export function mergeLoadedBooks<T extends { id: number; status: string }>(
       if (seen.has(book.id)) continue;
       seen.add(book.id);
       const override = statusOverrides[book.id];
-      merged.push(override === undefined ? book : { ...book, status: override });
+      merged.push(
+        override === undefined ? book : withTransitionedStatus(book, override),
+      );
     }
   }
   return merged;
@@ -581,7 +600,16 @@ export function reconcileBookMutation<T extends { id: number; status: string }>(
     return reconciled;
   }
 
-  const updated = { ...snapshot, status: nextStatus };
+  const restoredRunId =
+    nextStatus === "recommended"
+      ? snapshot.status === "recommended" &&
+        typeof (snapshot as { recommendation_run_id?: unknown })
+          .recommendation_run_id === "string"
+        ? ((snapshot as { recommendation_run_id?: string })
+            .recommendation_run_id ?? "")
+        : ""
+      : undefined;
+  const updated = withTransitionedStatus(snapshot, nextStatus, restoredRunId);
   if (nextStatus === "recommended") {
     const nextDiscover = [...reconciled.additionalDiscoverBooks];
     if (
@@ -632,6 +660,7 @@ export type PagedRecommendationsQuery = {
   status: RecommendationsStatus;
   limit: number;
   offset: number;
+  seedRunId?: string;
   search?: string;
   genre?: string;
 };
@@ -639,10 +668,16 @@ export type PagedRecommendationsQuery = {
 export type PagedRecommendationsResult<T> = {
   items: T[];
   hasMore: boolean;
+  recommendationRunId?: string;
 };
 
 export type PagedRecommendationsOutcome<T> =
-  | { status: "ready"; items: T[]; hasMore: boolean }
+  | {
+      status: "ready";
+      items: T[];
+      hasMore: boolean;
+      recommendationRunId?: string;
+    }
   | { status: "aborted" }
   | { status: "stale" }
   | { status: "error"; message: string };
@@ -656,6 +691,8 @@ function isAbortError(error: unknown): boolean {
   );
 }
 
+const SEED_RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
+
 export function buildRecommendationsSearchParams(
   query: PagedRecommendationsQuery,
 ): URLSearchParams {
@@ -664,6 +701,10 @@ export function buildRecommendationsSearchParams(
     limit: String(query.limit),
     offset: String(query.offset),
   });
+  const seedRunId = query.seedRunId?.trim();
+  if (seedRunId && SEED_RUN_ID_PATTERN.test(seedRunId)) {
+    params.set("seed_run_id", seedRunId);
+  }
   const search = query.search?.trim();
   if (search) params.set("search", search);
   const genre = query.genre?.trim();
@@ -697,15 +738,51 @@ export async function fetchRecommendationsPage<T>(params: {
   })) as {
     items?: T[];
     has_more?: unknown;
+    recommendation_run_id?: unknown;
     message?: unknown;
     detail?: unknown;
   };
   if (!response.ok || !Array.isArray(payload.items)) {
     throw new Error(payloadErrorMessage(payload, fallbackError));
   }
+  const headerHasMore = response.headers
+    ?.get?.("x-bookward-has-more")
+    ?.trim()
+    .toLowerCase();
+  const hasMore =
+    typeof payload.has_more === "boolean"
+      ? payload.has_more
+      : headerHasMore === "true"
+        ? true
+        : headerHasMore === "false"
+          ? false
+          : false;
+  const hasAnyStatusField = payload.items.some(
+    (item) => typeof item === "object" && item !== null && "status" in item,
+  );
+  const hasEligibleExposure = hasAnyStatusField
+    ? payload.items.some(
+        (item) =>
+          typeof item === "object" &&
+          item !== null &&
+          (item as { status?: unknown }).status === "recommended",
+      )
+    : payload.items.length > 0;
+  const hasRunHeader = Boolean(
+    response.headers?.has?.("x-bookward-recommendation-run"),
+  );
+  const hasRunSignal = "recommendation_run_id" in payload || hasRunHeader;
+  const rawRunId =
+    typeof payload.recommendation_run_id === "string" &&
+    payload.recommendation_run_id.trim()
+      ? payload.recommendation_run_id.trim()
+      : (response.headers?.get?.("x-bookward-recommendation-run")?.trim() ?? "");
   return {
     items: payload.items,
-    hasMore: payload.has_more === true,
+    hasMore,
+    ...(hasRunSignal
+      ? { recommendationRunId: hasEligibleExposure ? rawRunId : "" }
+      : {}),
   };
 }
 
@@ -749,6 +826,9 @@ export async function runPagedRecommendationsRequest<T>(params: {
       status: "ready",
       items: result.items,
       hasMore: result.hasMore,
+      ...(result.recommendationRunId !== undefined
+        ? { recommendationRunId: result.recommendationRunId }
+        : {}),
     };
   } catch (error) {
     if (
@@ -1384,12 +1464,40 @@ export function applyBookStatusDeltas<
     registerKnown(options.fallbackSnapshots.values());
   }
 
+  const restoredRunIdFor = (id: number, nextStatus: string): string | undefined => {
+    if (nextStatus !== "recommended") return undefined;
+    const snap = options.fallbackSnapshots?.get(id);
+    if (
+      snap &&
+      snap.status === "recommended" &&
+      typeof (snap as { recommendation_run_id?: unknown })
+        .recommendation_run_id === "string"
+    ) {
+      return (
+        (snap as { recommendation_run_id?: string }).recommendation_run_id ?? ""
+      );
+    }
+    return "";
+  };
+
   const patchList = (list: readonly T[]): T[] =>
     list.map((book) => {
       const nextStatus = statusById.get(book.id);
-      return nextStatus === undefined || nextStatus === book.status
-        ? book
-        : { ...book, status: nextStatus };
+      if (nextStatus === undefined) return book;
+      if (
+        nextStatus === book.status &&
+        (nextStatus === "recommended" ||
+          !("recommendation_run_id" in (book as Record<string, unknown>)) ||
+          (book as { recommendation_run_id?: unknown }).recommendation_run_id ===
+            "")
+      ) {
+        return book;
+      }
+      return withTransitionedStatus(
+        book,
+        nextStatus,
+        restoredRunIdFor(book.id, nextStatus),
+      );
     });
 
   const nextServerBooks = patchList(slices.serverBooks);
@@ -1404,9 +1512,13 @@ export function applyBookStatusDeltas<
     const nextStatus = statusById.get(id);
     nextDetachedBooks.set(
       id,
-      nextStatus === undefined || nextStatus === book.status
+      nextStatus === undefined
         ? book
-        : { ...book, status: nextStatus },
+        : withTransitionedStatus(
+            book,
+            nextStatus,
+            restoredRunIdFor(id, nextStatus),
+          ),
     );
   }
 
@@ -1424,8 +1536,11 @@ export function applyBookStatusDeltas<
   for (const [id, nextStatus] of statusById.entries()) {
     const known = knownById.get(id);
     if (!known) continue;
-    const updatedBook: T =
-      known.status === nextStatus ? known : { ...known, status: nextStatus };
+    const updatedBook: T = withTransitionedStatus(
+      known,
+      nextStatus,
+      restoredRunIdFor(id, nextStatus),
+    );
 
     if (nextStatus === "read") {
       nextDetachedBooks.delete(id);

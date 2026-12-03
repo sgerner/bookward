@@ -22,6 +22,12 @@ from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
+from .run_metadata import (
+    DISCOVERY_RUN_STATUSES as _DISCOVERY_RUN_STATUSES,
+    is_discovery_exposure_snapshot,
+    is_discovery_run_metadata,
+)
+
 
 DEFAULT_K = 20
 DEFAULT_BOOTSTRAP_ITERATIONS = 1000
@@ -830,22 +836,50 @@ def _read_json_or_sqlite(path: Path) -> dict[str, Any]:
         def fetch(table: str) -> list[dict[str, Any]]:
             return [dict(row) for row in con.execute(f"SELECT * FROM {table}")] if table in tables else []
         return {table: fetch(table) for table in (
-            "recommendation_runs", "recommendation_impressions", "recommendation_outcomes",
+            "recommendation_runs",
+            "recommendation_impressions",
+            "recommendation_outcomes",
+            "recommendation_evidence_exposures",
         )}
 
 
+def _is_discovery_run(run: Mapping[str, Any]) -> bool:
+    direct_status = run.get("status")
+    if direct_status is not None and (
+        not isinstance(direct_status, str)
+        or direct_status.strip() not in _DISCOVERY_RUN_STATUSES
+    ):
+        return False
+    return is_discovery_run_metadata(run.get("metadata"))
+
+
 def load_rows(source: str | Path | Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Load joined recommendation impressions and observed outcomes."""
+    """Load joined discovery recommendation impressions and observed outcomes."""
 
     data = dict(source) if isinstance(source, Mapping) else _read_json_or_sqlite(Path(source))
     runs = {str(row["id"]): row for row in data.get("recommendation_runs", [])}
+    excluded_run_ids = {
+        run_id for run_id, row in runs.items() if not _is_discovery_run(row)
+    }
+    excluded_exposures = {
+        (str(row.get("run_id")), str(row.get("candidate_id")))
+        for row in data.get("recommendation_evidence_exposures", [])
+        if not is_discovery_exposure_snapshot(row.get("candidate_snapshot_json"))
+    }
     impressions = data.get("recommendation_impressions", [])
     outcomes_by_impression: dict[Any, list[Mapping[str, Any]]] = defaultdict(list)
     for outcome in data.get("recommendation_outcomes", []):
         outcomes_by_impression[outcome.get("impression_id")].append(outcome)
     values: list[dict[str, Any]] = []
     for impression in impressions:
-        run = runs.get(str(impression.get("run_id")), {})
+        run_key = str(impression.get("run_id"))
+        if run_key in excluded_run_ids:
+            continue
+        if (run_key, str(impression.get("candidate_id"))) in excluded_exposures:
+            continue
+        if not is_discovery_exposure_snapshot(impression.get("candidate_snapshot_json")):
+            continue
+        run = runs.get(run_key, {})
         candidates = outcomes_by_impression.get(impression.get("id"), [])
         outcome = _select_primary_outcome(candidates)
         raw_confidence = outcome.get("confidence") if outcome is not None else None

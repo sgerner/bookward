@@ -11,10 +11,8 @@ from afterword_engine.config import settings
 from afterword_engine.database import initialize, normalize_key, row, rows, transaction
 from afterword_engine.main import (
     api_recommendations,
-    api_recommendations_page,
     app,
     recommendations,
-    recommendations_page,
 )
 from afterword_engine.secrets import seal
 
@@ -482,13 +480,17 @@ def test_recommendations_page_envelope_logs_exact_impressions_and_skips_empty_ru
                 )
             )
 
-    direct_page = recommendations_page(Response(), status="recommended", limit=8, offset=0)
-    assert len(direct_page["items"]) == 8
-    assert direct_page["has_more"] is True
-    assert direct_page["recommendation_run_id"] != ""
-    direct_v1_page = api_recommendations_page(Response(), status="recommended", limit=8, offset=0)
-    assert len(direct_v1_page["items"]) == 8
-    assert direct_v1_page["has_more"] is True
+    direct_resp = Response()
+    direct_page = recommendations(direct_resp, status="recommended", limit=8, offset=0)
+    assert len(direct_page) == 8
+    assert direct_resp.headers.get("X-Bookward-Has-More") == "true"
+    assert direct_resp.headers.get("X-Bookward-Recommendation-Run", "") != ""
+    direct_v1_resp = Response()
+    direct_v1_page = api_recommendations(
+        direct_v1_resp, status="recommended", limit=8, offset=0
+    )
+    assert len(direct_v1_page) == 8
+    assert direct_v1_resp.headers.get("X-Bookward-Has-More") == "true"
 
     with TestClient(app, headers=authenticated_headers()) as client:
         for cid in deferred_ids:
@@ -522,22 +524,27 @@ def test_recommendations_page_envelope_logs_exact_impressions_and_skips_empty_ru
             "rejected": ["Noir"],
         }
 
+        # Duplicate /page routes are absent; /api/recommendations and /api/v1/recommendations are the single contract.
+        assert client.get("/api/recommendations/page").status_code == 404
+
         deferred_page = client.get(
-            "/api/recommendations/page",
+            "/api/recommendations",
             params={"status": "maybe_later", "limit": 24, "offset": 0},
         )
         assert deferred_page.status_code == 200
-        deferred_payload = deferred_page.json()
-        assert len(deferred_payload["items"]) == 6
-        assert all(item["status"] == "maybe_later" for item in deferred_payload["items"])
-        assert deferred_payload["has_more"] is False
-        assert deferred_payload["recommendation_run_id"] == ""
+        deferred_items = deferred_page.json()
+        assert isinstance(deferred_items, list)
+        assert len(deferred_items) == 6
+        assert all(item["status"] == "maybe_later" for item in deferred_items)
+        assert all(item["recommendation_run_id"] == "" for item in deferred_items)
+        assert deferred_page.headers.get("x-bookward-has-more") == "false"
+        assert "x-bookward-recommendation-run" not in deferred_page.headers
 
         runs_before = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
         impressions_before = row("SELECT COUNT(*) count FROM recommendation_impressions")["count"]
 
         page_one = client.get(
-            "/api/recommendations/page",
+            "/api/recommendations",
             params={
                 "status": "recommended",
                 "limit": 8,
@@ -546,15 +553,14 @@ def test_recommendations_page_envelope_logs_exact_impressions_and_skips_empty_ru
             },
         )
         assert page_one.status_code == 200
-        page_one_payload = page_one.json()
-        run_one = page_one_payload["recommendation_run_id"]
+        page_one_items = page_one.json()
+        assert isinstance(page_one_items, list)
+        run_one = page_one.headers.get("x-bookward-recommendation-run") or ""
         assert run_one != ""
-        assert page_one.headers.get("x-bookward-recommendation-run") == run_one
         assert page_one.headers.get("x-bookward-has-more") == "true"
-        assert len(page_one_payload["items"]) == 8
-        assert page_one_payload["has_more"] is True
-        assert all(item["recommendation_run_id"] == run_one for item in page_one_payload["items"])
-        page_one_ids = [int(item["id"]) for item in page_one_payload["items"]]
+        assert len(page_one_items) == 8
+        assert all(item["recommendation_run_id"] == run_one for item in page_one_items)
+        page_one_ids = [int(item["id"]) for item in page_one_items]
         assert (
             row(
                 "SELECT candidate_count FROM recommendation_runs WHERE id=?",
@@ -585,27 +591,32 @@ def test_recommendations_page_envelope_logs_exact_impressions_and_skips_empty_ru
         )
 
         page_two_res = client.get(
-            "/api/recommendations/page",
+            "/api/recommendations",
             params={
                 "status": "recommended",
                 "limit": 8,
                 "offset": 8,
                 "genre": "Space Opera",
+                "seed_run_id": run_one,
             },
         )
         assert page_two_res.status_code == 200
         assert page_two_res.headers.get("x-bookward-has-more") == "true"
-        page_two = page_two_res.json()
-        run_two = page_two["recommendation_run_id"]
+        page_two_items = page_two_res.json()
+        run_two = page_two_res.headers.get("x-bookward-recommendation-run") or ""
         assert run_two != ""
-        assert page_two_res.headers.get("x-bookward-recommendation-run") == run_two
-        assert len(page_two["items"]) == 8
-        assert page_two["has_more"] is True
-        assert all(item["recommendation_run_id"] == run_two for item in page_two["items"])
-        page_two_ids = [int(item["id"]) for item in page_two["items"]]
-        assert json.loads(
+        assert run_two != run_one
+        assert len(page_two_items) == 8
+        assert all(item["recommendation_run_id"] == run_two for item in page_two_items)
+        page_two_ids = [int(item["id"]) for item in page_two_items]
+        run_one_meta = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (run_one,))["metadata"]
+        )
+        run_two_meta = json.loads(
             row("SELECT metadata FROM recommendation_runs WHERE id=?", (run_two,))["metadata"]
-        )["offset"] == 8
+        )
+        assert run_two_meta["offset"] == 8
+        assert run_two_meta["exploration_seed"] == run_one_meta["exploration_seed"]
         assert [
             (int(r["candidate_id"]), int(r["rank"]))
             for r in rows(
@@ -623,22 +634,41 @@ def test_recommendations_page_envelope_logs_exact_impressions_and_skips_empty_ru
             )
         ] == [(cid, idx) for idx, cid in enumerate(page_two_ids, 9)]
 
+        # Exact-full final page (offset=12, limit=8 out of 20 matching Space Opera candidates):
+        # returns exactly 8 items AND X-Bookward-Has-More: "false".
+        exact_full_final = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "limit": 8,
+                "offset": 12,
+                "genre": "Space Opera",
+                "seed_run_id": run_one,
+            },
+        )
+        assert exact_full_final.status_code == 200
+        assert exact_full_final.headers.get("x-bookward-has-more") == "false"
+        exact_full_items = exact_full_final.json()
+        assert len(exact_full_items) == 8
+        exact_full_run = exact_full_final.headers["x-bookward-recommendation-run"]
+        assert all(item["recommendation_run_id"] == exact_full_run for item in exact_full_items)
+
         page_three_res = client.get(
-            "/api/recommendations/page",
+            "/api/recommendations",
             params={
                 "status": "recommended",
                 "limit": 8,
                 "offset": 16,
                 "genre": "Space Opera",
+                "seed_run_id": run_one,
             },
         )
         assert page_three_res.status_code == 200
         assert page_three_res.headers.get("x-bookward-has-more") == "false"
-        page_three = page_three_res.json()
-        run_three = page_three["recommendation_run_id"]
-        assert len(page_three["items"]) == 4
-        assert page_three["has_more"] is False
-        page_three_ids = [int(item["id"]) for item in page_three["items"]]
+        page_three_items = page_three_res.json()
+        run_three = page_three_res.headers["x-bookward-recommendation-run"]
+        assert len(page_three_items) == 4
+        page_three_ids = [int(item["id"]) for item in page_three_items]
         assert [
             (int(r["candidate_id"]), int(r["rank"]))
             for r in rows(
@@ -660,7 +690,7 @@ def test_recommendations_page_envelope_logs_exact_impressions_and_skips_empty_ru
         impressions_after_three = row("SELECT COUNT(*) count FROM recommendation_impressions")["count"]
 
         exhausted = client.get(
-            "/api/recommendations/page",
+            "/api/recommendations",
             params={
                 "status": "recommended",
                 "limit": 8,
@@ -669,16 +699,12 @@ def test_recommendations_page_envelope_logs_exact_impressions_and_skips_empty_ru
             },
         )
         assert exhausted.status_code == 200
-        assert exhausted.json() == {
-            "items": [],
-            "has_more": False,
-            "recommendation_run_id": "",
-        }
+        assert exhausted.json() == []
         assert exhausted.headers.get("x-bookward-has-more") == "false"
         assert "x-bookward-recommendation-run" not in exhausted.headers
 
         zero_match = client.get(
-            "/api/recommendations/page",
+            "/api/recommendations",
             params={
                 "status": "recommended",
                 "limit": 8,
@@ -687,11 +713,7 @@ def test_recommendations_page_envelope_logs_exact_impressions_and_skips_empty_ru
             },
         )
         assert zero_match.status_code == 200
-        assert zero_match.json() == {
-            "items": [],
-            "has_more": False,
-            "recommendation_run_id": "",
-        }
+        assert zero_match.json() == []
         assert zero_match.headers.get("x-bookward-has-more") == "false"
         assert "x-bookward-recommendation-run" not in zero_match.headers
         assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_after_three
@@ -700,37 +722,16 @@ def test_recommendations_page_envelope_logs_exact_impressions_and_skips_empty_ru
             == impressions_after_three
         )
 
-        # Flat list contracts and exact-size headers work together on /api/recommendations and /api/v1/recommendations.
-        flat_res = client.get(
-            "/api/recommendations",
-            params={"status": "recommended", "limit": 8, "offset": 8, "genre": "Space Opera"},
-        )
-        assert flat_res.status_code == 200
-        assert isinstance(flat_res.json(), list)
-        assert len(flat_res.json()) == 8
-        assert flat_res.headers.get("x-bookward-has-more") == "true"
-        flat_run = flat_res.headers["x-bookward-recommendation-run"]
-        flat_ids = [int(item["id"]) for item in flat_res.json()]
-        assert [
-            (int(r["candidate_id"]), int(r["rank"]))
-            for r in rows(
-                "SELECT candidate_id, rank FROM recommendation_impressions "
-                "WHERE run_id=? ORDER BY rank",
-                (flat_run,),
-            )
-        ] == [(cid, idx) for idx, cid in enumerate(flat_ids, 9)]
-        assert [
-            (int(r["candidate_id"]), int(r["rank"]))
-            for r in rows(
-                "SELECT candidate_id, rank FROM recommendation_evidence_exposures "
-                "WHERE run_id=? ORDER BY rank",
-                (flat_run,),
-            )
-        ] == [(cid, idx) for idx, cid in enumerate(flat_ids, 9)]
-
         token = client.post(
             "/api/settings/api-tokens", json={"name": "Pagination Reader"}
         ).json()["token"]
+        assert (
+            client.get(
+                "/api/v1/recommendations/page",
+                headers={"Authorization": f"Bearer {token}"},
+            ).status_code
+            == 404
+        )
         v1_flat = client.get(
             "/api/v1/recommendations",
             params={"status": "recommended", "limit": 8, "offset": 8, "genre": "Space Opera"},
@@ -738,17 +739,24 @@ def test_recommendations_page_envelope_logs_exact_impressions_and_skips_empty_ru
         )
         assert v1_flat.status_code == 200
         assert isinstance(v1_flat.json(), list)
+        assert len(v1_flat.json()) == 8
         assert v1_flat.headers.get("x-bookward-has-more") == "true"
-        assert v1_flat.headers.get("x-bookward-recommendation-run") != ""
-        v1_page = client.get(
-            "/api/v1/recommendations/page",
-            params={"status": "recommended", "limit": 8},
+        v1_run = v1_flat.headers.get("x-bookward-recommendation-run") or ""
+        assert v1_run != ""
+        v1_exact_final = client.get(
+            "/api/v1/recommendations",
+            params={
+                "status": "recommended",
+                "limit": 8,
+                "offset": 12,
+                "genre": "Space Opera",
+                "seed_run_id": v1_run,
+            },
             headers={"Authorization": f"Bearer {token}"},
         )
-        assert v1_page.status_code == 200
-        assert v1_page.headers.get("x-bookward-has-more") == "true"
-        assert len(v1_page.json()["items"]) == 8
-        assert v1_page.json()["has_more"] is True
+        assert v1_exact_final.status_code == 200
+        assert v1_exact_final.headers.get("x-bookward-has-more") == "false"
+        assert len(v1_exact_final.json()) == 8
 
 
 def test_mixed_status_pages_restrict_run_ids_and_offset_ranks_to_discover_items(database):
@@ -757,6 +765,7 @@ def test_mixed_status_pages_restrict_run_ids_and_offset_ranks_to_discover_items(
     recommended_ids: list[int] = []
     saved_ids: list[int] = []
     imported_ids: list[int] = []
+    new_ids: list[int] = []
     with transaction() as con:
         con.execute("DELETE FROM candidates")
         for idx in range(1, 12):
@@ -792,12 +801,27 @@ def test_mixed_status_pages_restrict_run_ids_and_offset_ranks_to_discover_items(
                     genres=["Space Opera"],
                 )
             )
+        new_ids.append(
+            _seed_candidate(
+                con,
+                title="Unscored Intake 01",
+                author="Intake Author 01",
+                score=91.0,
+                status="new",
+                genres=["Space Opera"],
+            )
+        )
 
     with pytest.raises(ValueError, match="discovery slates"):
         create_recommendation_run([{"id": recommended_ids[0], "score": 99}], status="saved")
     with pytest.raises(ValueError, match="shortlist, imported, or archived"):
         create_recommendation_run(
             [{"id": saved_ids[0], "score": 98, "status": "saved"}],
+            status="all",
+        )
+    with pytest.raises(ValueError, match="shortlist, imported, or archived"):
+        create_recommendation_run(
+            [{"id": imported_ids[0], "score": 95, "status": "imported"}],
             status="all",
         )
     with pytest.raises(ValueError, match="non-negative integer"):
@@ -814,19 +838,17 @@ def test_mixed_status_pages_restrict_run_ids_and_offset_ranks_to_discover_items(
 
         # Page 1 (offset=0, limit=8, status=all): 8 Discover items at ranks 1..8
         first_res = client.get(
-            "/api/recommendations/page",
+            "/api/recommendations",
             params={"status": "all", "limit": 8, "offset": 0},
         )
         assert first_res.status_code == 200
         assert first_res.headers.get("x-bookward-has-more") == "true"
-        first_body = first_res.json()
-        first_run = first_body["recommendation_run_id"]
+        first_items = first_res.json()
+        first_run = first_res.headers.get("x-bookward-recommendation-run") or ""
         assert first_run != ""
-        assert first_res.headers.get("x-bookward-recommendation-run") == first_run
-        assert first_body["has_more"] is True
-        assert [item["status"] for item in first_body["items"]] == ["recommended"] * 8
-        assert all(item["recommendation_run_id"] == first_run for item in first_body["items"])
-        first_ids = [int(item["id"]) for item in first_body["items"]]
+        assert [item["status"] for item in first_items] == ["recommended"] * 8
+        assert all(item["recommendation_run_id"] == first_run for item in first_items)
+        first_ids = [int(item["id"]) for item in first_items]
         assert [
             (int(r["candidate_id"]), int(r["rank"]))
             for r in rows(
@@ -844,25 +866,23 @@ def test_mixed_status_pages_restrict_run_ids_and_offset_ranks_to_discover_items(
             )
         ] == [(cid, rank) for rank, cid in enumerate(first_ids, 1)]
 
-        # Page 2 (offset=8, limit=8, status=all): 3 remaining Discover items + 3 saved + 2 imported
+        # Page 2 (offset=8, limit=8, status=all): 3 remaining Discover items + 3 saved + 2 imported (1 new remains -> has_more="true")
         mixed_res = client.get(
-            "/api/recommendations/page",
-            params={"status": "all", "limit": 8, "offset": 8},
+            "/api/recommendations",
+            params={"status": "all", "limit": 8, "offset": 8, "seed_run_id": first_run},
         )
         assert mixed_res.status_code == 200
-        assert mixed_res.headers.get("x-bookward-has-more") == "false"
-        mixed_body = mixed_res.json()
-        mixed_run = mixed_body["recommendation_run_id"]
+        assert mixed_res.headers.get("x-bookward-has-more") == "true"
+        mixed_items = mixed_res.json()
+        mixed_run = mixed_res.headers.get("x-bookward-recommendation-run") or ""
         assert mixed_run != ""
-        assert mixed_res.headers.get("x-bookward-recommendation-run") == mixed_run
-        assert mixed_body["has_more"] is False
-        assert len(mixed_body["items"]) == 8
+        assert len(mixed_items) == 8
 
         mixed_discover = [
-            item for item in mixed_body["items"] if item["status"] == "recommended"
+            item for item in mixed_items if item["status"] == "recommended"
         ]
         mixed_non_discover = [
-            item for item in mixed_body["items"] if item["status"] != "recommended"
+            item for item in mixed_items if item["status"] != "recommended"
         ]
         assert len(mixed_discover) == 3
         assert [item["status"] for item in mixed_non_discover] == [
@@ -902,40 +922,30 @@ def test_mixed_status_pages_restrict_run_ids_and_offset_ranks_to_discover_items(
             )
         ] == [(cid, rank) for rank, cid in enumerate(mixed_discover_ids, 9)]
 
-        # Flat /api/recommendations and /api/v1/recommendations/page enforce identical mixed-page contracts
-        flat_mixed = client.get(
-            "/api/recommendations",
-            params={"status": "all", "limit": 8, "offset": 8},
-        )
-        assert flat_mixed.status_code == 200
-        assert flat_mixed.headers.get("x-bookward-has-more") == "false"
-        flat_mixed_run = flat_mixed.headers["x-bookward-recommendation-run"]
-        for item in flat_mixed.json():
-            expected_run = flat_mixed_run if item["status"] == "recommended" else ""
-            assert item["recommendation_run_id"] == expected_run
-
+        # /api/v1/recommendations enforces identical mixed-page contracts
         v1_mixed = client.get(
-            "/api/v1/recommendations/page",
+            "/api/v1/recommendations",
             params={"status": "all", "limit": 8, "offset": 8},
             headers=v1_headers,
         )
         assert v1_mixed.status_code == 200
-        assert v1_mixed.headers.get("x-bookward-has-more") == "false"
-        v1_mixed_run = v1_mixed.json()["recommendation_run_id"]
-        for item in v1_mixed.json()["items"]:
+        assert v1_mixed.headers.get("x-bookward-has-more") == "true"
+        v1_mixed_run = v1_mixed.headers["x-bookward-recommendation-run"]
+        for item in v1_mixed.json():
             expected_run = v1_mixed_run if item["status"] == "recommended" else ""
             assert item["recommendation_run_id"] == expected_run
 
-        # Default status=None mixed page also keeps run IDs off non-Discover items
+        # Default status=None mixed page also keeps run IDs off non-Discover (saved and new) items
         unscoped_mixed = client.get(
-            "/api/recommendations/page",
+            "/api/recommendations",
             params={"limit": 8, "offset": 8},
         )
         assert unscoped_mixed.status_code == 200
-        unscoped_body = unscoped_mixed.json()
-        unscoped_run = unscoped_body["recommendation_run_id"]
+        unscoped_items = unscoped_mixed.json()
+        unscoped_run = unscoped_mixed.headers.get("x-bookward-recommendation-run") or ""
         assert unscoped_run != ""
-        for item in unscoped_body["items"]:
+        assert any(item["status"] == "new" for item in unscoped_items)
+        for item in unscoped_items:
             expected_run = unscoped_run if item["status"] == "recommended" else ""
             assert item["recommendation_run_id"] == expected_run
 
@@ -951,31 +961,36 @@ def test_mixed_status_pages_restrict_run_ids_and_offset_ranks_to_discover_items(
             json={"decision_id": restored.json()["decision_id"]},
         ).status_code == 200
 
-        # Late mixed page (offset=11, limit=8, status=all): only saved + imported items remain -> zero runs!
+        # Pages with no new exposures:
+        # 1) Intermediate non-Discover page (offset=11, limit=3, status=all): saved items with has_more="true"
+        # 2) Terminal non-Discover page (offset=14, limit=8, status=all): imported + new items with has_more="false"
         runs_before_tail = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
         impressions_before_tail = row("SELECT COUNT(*) count FROM recommendation_impressions")["count"]
         exposures_before_tail = row(
             "SELECT COUNT(*) count FROM recommendation_evidence_exposures"
         )["count"]
 
+        non_discover_mid = client.get(
+            "/api/recommendations",
+            params={"status": "all", "limit": 3, "offset": 11, "seed_run_id": first_run},
+        )
+        assert non_discover_mid.status_code == 200
+        assert non_discover_mid.headers.get("x-bookward-has-more") == "true"
+        assert "x-bookward-recommendation-run" not in non_discover_mid.headers
+        mid_items = non_discover_mid.json()
+        assert [item["status"] for item in mid_items] == ["saved", "saved", "saved"]
+        assert all(item["recommendation_run_id"] == "" for item in mid_items)
+
         non_discover_tail = client.get(
-            "/api/recommendations/page",
-            params={"status": "all", "limit": 8, "offset": 11},
+            "/api/recommendations",
+            params={"status": "all", "limit": 8, "offset": 14, "seed_run_id": first_run},
         )
         assert non_discover_tail.status_code == 200
         assert non_discover_tail.headers.get("x-bookward-has-more") == "false"
         assert "x-bookward-recommendation-run" not in non_discover_tail.headers
-        tail_body = non_discover_tail.json()
-        assert tail_body["has_more"] is False
-        assert tail_body["recommendation_run_id"] == ""
-        assert [item["status"] for item in tail_body["items"]] == [
-            "saved",
-            "saved",
-            "saved",
-            "imported",
-            "imported",
-        ]
-        assert all(item["recommendation_run_id"] == "" for item in tail_body["items"])
+        tail_items = non_discover_tail.json()
+        assert [item["status"] for item in tail_items] == ["imported", "imported", "new"]
+        assert all(item["recommendation_run_id"] == "" for item in tail_items)
         assert row("SELECT COUNT(*) count FROM recommendation_runs")["count"] == runs_before_tail
         assert (
             row("SELECT COUNT(*) count FROM recommendation_impressions")["count"]
@@ -985,6 +1000,270 @@ def test_mixed_status_pages_restrict_run_ids_and_offset_ranks_to_discover_items(
             row("SELECT COUNT(*) count FROM recommendation_evidence_exposures")["count"]
             == exposures_before_tail
         )
+
+
+def test_continuation_pages_attribute_outcomes_to_exact_run_and_scope_seed_ownership(database):
+    from afterword_engine import evaluation
+
+    recommended_ids: list[int] = []
+    saved_ids: list[int] = []
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        for idx in range(1, 13):
+            recommended_ids.append(
+                _seed_candidate(
+                    con,
+                    title=f"Slate Candidate {idx:02d}",
+                    author=f"Slate Author {idx:02d}",
+                    score=float(100 - idx),
+                    status="recommended",
+                    genres=["Speculative"],
+                )
+            )
+        for idx in range(1, 3):
+            saved_ids.append(
+                _seed_candidate(
+                    con,
+                    title=f"Shortlist Holdover {idx:02d}",
+                    author=f"Shortlist Author {idx:02d}",
+                    score=float(85 - idx),
+                    status="saved",
+                    genres=["Speculative"],
+                )
+            )
+        saved_ids.append(
+            _seed_candidate(
+                con,
+                title="Unscored Intake 01",
+                author="Intake Author 01",
+                score=0.0,
+                status="new",
+                genres=["Speculative"],
+            )
+        )
+
+    headers_session_a = authenticated_headers()
+    headers_session_b = authenticated_headers()
+
+    with (
+        TestClient(app, headers=headers_session_a) as client_a,
+        TestClient(app, headers=headers_session_b) as client_b,
+    ):
+        # 1. SSR overview slice: 4 Discover exposures (Run 1) + 3 saved items
+        overview = client_a.get("/api/overview?recommendation_limit=4").json()
+        run_ssr = overview["recommendation_run_id"]
+        assert run_ssr != ""
+        assert overview["recommendations_has_more"] is True
+        ssr_discover = [
+            item for item in overview["recommendations"] if item["status"] == "recommended"
+        ]
+        ssr_saved = [
+            item for item in overview["recommendations"] if item["status"] != "recommended"
+        ]
+        assert len(ssr_discover) == 4
+        assert len(ssr_saved) == 3
+        assert all(item["recommendation_run_id"] == run_ssr for item in ssr_discover)
+        assert all(item["recommendation_run_id"] == "" for item in ssr_saved)
+
+        # 2. Exact-full final Discover page (12 recommended total: offset=4, limit=8 -> 8 items, has_more=false)
+        full_final = client_a.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 8, "offset": 4, "seed_run_id": run_ssr},
+        )
+        assert full_final.status_code == 200
+        assert full_final.headers.get("x-bookward-has-more") == "false"
+        run_final = full_final.headers["x-bookward-recommendation-run"]
+        final_items = full_final.json()
+        assert len(final_items) == 8
+        assert all(item["recommendation_run_id"] == run_final for item in final_items)
+
+        # 3. Mixed status=all page (offset=10, limit=4 -> 2 recommended + 2 saved, has_more=true)
+        mixed_page = client_a.get(
+            "/api/recommendations",
+            params={"status": "all", "limit": 4, "offset": 10, "seed_run_id": run_ssr},
+        )
+        assert mixed_page.status_code == 200
+        assert mixed_page.headers.get("x-bookward-has-more") == "true"
+        run_mixed = mixed_page.headers["x-bookward-recommendation-run"]
+        mixed_items = mixed_page.json()
+        mixed_rec = [item for item in mixed_items if item["status"] == "recommended"]
+        mixed_shortlist = [item for item in mixed_items if item["status"] != "recommended"]
+        assert len(mixed_rec) == 2
+        assert len(mixed_shortlist) == 2
+
+        # 4. Page with no new exposures (offset=12, limit=3 -> 3 saved items, has_more=false, no run)
+        no_exposure = client_a.get(
+            "/api/recommendations",
+            params={"status": "all", "limit": 3, "offset": 12, "seed_run_id": run_ssr},
+        )
+        assert no_exposure.status_code == 200
+        assert no_exposure.headers.get("x-bookward-has-more") == "false"
+        assert "x-bookward-recommendation-run" not in no_exposure.headers
+        assert len(no_exposure.json()) == 3
+        assert all(item["recommendation_run_id"] == "" for item in no_exposure.json())
+
+        # Caller-scoped seed ownership: Session A reuses run_ssr's exploration_seed; Session B cannot borrow run_ssr!
+        seed_ssr = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (run_ssr,))["metadata"]
+        )["exploration_seed"]
+        seed_final = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (run_final,))["metadata"]
+        )["exploration_seed"]
+        assert seed_final == seed_ssr
+
+        cross_session = client_b.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 4, "offset": 4, "seed_run_id": run_ssr},
+        )
+        assert cross_session.status_code == 200
+        run_cross = cross_session.headers["x-bookward-recommendation-run"]
+        seed_cross = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (run_cross,))["metadata"]
+        )["exploration_seed"]
+        assert seed_cross != seed_ssr
+
+        ssr_only_id = int(ssr_discover[0]["id"])
+        final_only_id = int(final_items[0]["id"])
+        mixed_rec_id = int(mixed_rec[0]["id"])
+        shortlist_id = int(mixed_shortlist[0]["id"])
+        corrupted_shortlist_id = int(mixed_shortlist[1]["id"])
+
+        # Seed a legacy/corrupted non-Discover impression + exposure row for corrupted_shortlist_id
+        # on run_mixed with candidate_snapshot_json status="saved" to verify attribution & evaluation exclude it!
+        with transaction() as con:
+            con.execute(
+                """
+                INSERT INTO recommendation_impressions (run_id, candidate_id, rank, score, propensity)
+                VALUES (?, ?, 99, 80.0, 1.0)
+                """,
+                (run_mixed, corrupted_shortlist_id),
+            )
+            con.execute(
+                """
+                INSERT INTO recommendation_evidence_exposures (
+                    run_id, candidate_id, identity_hash, rank, score, propensity,
+                    presented_at, candidate_snapshot_json, snapshot_status
+                ) VALUES (?, ?, 'corrupted-hash', 99, 80.0, 1.0, '2026-12-01 00:00:00', ?, 'complete')
+                """,
+                (run_mixed, corrupted_shortlist_id, json.dumps({"id": corrupted_shortlist_id, "status": "saved"})),
+            )
+
+        assert all(
+            int(item["candidate_id"]) != corrupted_shortlist_id
+            for item in evaluation.load_rows(database)
+        )
+
+        corrupted_explicit = client_a.post(
+            f"/api/recommendations/{corrupted_shortlist_id}/feedback",
+            json={"action": "reject", "run_id": run_mixed},
+        )
+        assert corrupted_explicit.status_code == 400
+        assert "does not contain this candidate" in corrupted_explicit.json()["detail"]
+
+        corrupted_implicit = client_a.post(
+            f"/api/recommendations/{corrupted_shortlist_id}/feedback",
+            json={"action": "reject"},
+        )
+        assert corrupted_implicit.status_code == 200
+        corrupted_read = client_a.post(
+            f"/api/recommendations/{corrupted_shortlist_id}/read",
+            json={"rating": 5},
+        )
+        assert corrupted_read.status_code == 200
+        assert (
+            row(
+                "SELECT COUNT(*) count FROM recommendation_outcomes o "
+                "JOIN recommendation_impressions i ON i.id = o.impression_id "
+                "WHERE i.candidate_id=?",
+                (corrupted_shortlist_id,),
+            )["count"]
+            == 0
+        )
+
+        save_ssr = client_a.post(
+            f"/api/recommendations/{ssr_only_id}/feedback",
+            json={"action": "save", "run_id": run_ssr},
+        )
+        assert save_ssr.status_code == 200
+
+        reject_final = client_a.post(
+            f"/api/recommendations/{final_only_id}/feedback",
+            json={"action": "reject", "run_id": run_final},
+        )
+        assert reject_final.status_code == 200
+
+        telemetry_mixed = client_a.post(
+            "/api/telemetry/events",
+            json={
+                "events": [
+                    {
+                        "event_key": "ui-mixed-expand-0001",
+                        "candidate_id": mixed_rec_id,
+                        "event_type": "detail_open",
+                        "run_id": run_mixed,
+                    }
+                ]
+            },
+        )
+        assert telemetry_mixed.status_code == 200
+
+        # Mismatched explicit run_id for a candidate not exposed in run_final fails closed (400)
+        # and never attaches outcomes to run_final or run_ssr!
+        mismatched = client_a.post(
+            f"/api/recommendations/{ssr_discover[1]['id']}/feedback",
+            json={"action": "save", "run_id": run_final},
+        )
+        assert mismatched.status_code == 400
+        assert "does not contain this candidate" in mismatched.json()["detail"]
+        assert (
+            row(
+                "SELECT COUNT(*) count FROM recommendation_outcomes o "
+                "JOIN recommendation_impressions i ON i.id = o.impression_id "
+                "WHERE i.candidate_id=?",
+                (int(ssr_discover[1]["id"]),),
+            )["count"]
+            == 0
+        )
+
+        # Shortlist card marked read without prior Discover exposure records zero recommendation_outcomes
+        mark_shortlist_read = client_a.post(
+            f"/api/recommendations/{shortlist_id}/read",
+            json={"rating": 5},
+        )
+        assert mark_shortlist_read.status_code == 200
+        assert (
+            row(
+                "SELECT COUNT(*) count FROM recommendation_outcomes o "
+                "JOIN recommendation_impressions i ON i.id = o.impression_id "
+                "WHERE i.candidate_id=?",
+                (shortlist_id,),
+            )["count"]
+            == 0
+        )
+
+        # Verify exact run attribution on SSR save, Final reject, and Mixed telemetry
+        ssr_outcome = row(
+            "SELECT i.run_id, o.label FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id = o.impression_id "
+            "WHERE i.candidate_id=?",
+            (ssr_only_id,),
+        )
+        assert ssr_outcome["run_id"] == run_ssr
+        assert float(ssr_outcome["label"]) == 1.0
+
+        final_outcome = row(
+            "SELECT i.run_id, o.label FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id = o.impression_id "
+            "WHERE i.candidate_id=?",
+            (final_only_id,),
+        )
+        assert final_outcome["run_id"] == run_final
+        assert float(final_outcome["label"]) == 0.0
+
+        mixed_event = row(
+            "SELECT run_id FROM recommendation_events WHERE event_key='ui-mixed-expand-0001'"
+        )
+        assert mixed_event["run_id"] == run_mixed
 
 
 def test_overview_decision_archive_summarizes_visible_rows_beyond_the_page(database):

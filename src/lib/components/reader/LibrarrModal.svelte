@@ -55,6 +55,7 @@
       candidateId: number,
       eventType: "librarr_search" | "librarr_import",
       metadata?: Record<string, unknown>,
+      runId?: string,
     ) => void;
     announceActionSuccess: (message: string) => void;
     onBookImported?: (candidate?: { id?: unknown; status?: unknown }) => void;
@@ -337,7 +338,7 @@
       if (!response.ok)
         throw new Error(payloadErrorMessage(payload, "Librarr could not add that book."));
       onBookImported?.(payload.candidate);
-      if (book) recordBookEvent(book.id, "librarr_import", { result_index: index });
+      if (book) recordBookEvent(book.id, "librarr_import", { result_index: index }, runId);
       librarrSearchMessage = `${resultTitle(result)} added to Librarr.`;
       if (closeAfter) {
         announceActionSuccess(`${resultTitle(result)} added to Librarr.`);

@@ -13,13 +13,18 @@ import {
   OPML_MAX_BYTES,
   engine,
   engineStatus,
+  engineWithHeaders,
   isPayloadTooLarge,
 } from "#lib/server/engine.js";
 import {
   RESTORE_FENCE_DETAIL,
   isRestoreFenceMessage,
 } from "#lib/restore-fence.js";
-import { toPageBook } from "#lib/server/recommendations.js";
+import {
+  toPageBook,
+  toRecommendationsPage,
+  type UpstreamRecommendationsPage,
+} from "#lib/server/recommendations.js";
 import { readUrlViewState } from "#lib/page-state.js";
 import { z } from "zod";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
@@ -189,12 +194,8 @@ export const load: PageServerLoad = async ({ url, locals }) => {
       ? initialUrlState.decisionFilter
       : null;
   const decisionSliceRequest = initialDecisionStatus
-    ? engine<{
-        items?: Overview["recommendations"];
-        has_more?: boolean;
-        recommendation_run_id?: string;
-      }>(
-        `/api/recommendations/page?status=${initialDecisionStatus}&limit=24&offset=0`,
+    ? engineWithHeaders<UpstreamRecommendationsPage>(
+        `/api/recommendations?status=${initialDecisionStatus}&limit=24&offset=0`,
       ).catch(() => null)
     : Promise.resolve(null);
   const fetchBackupStatus = () =>
@@ -330,7 +331,12 @@ export const load: PageServerLoad = async ({ url, locals }) => {
   ]);
   const catalogQuality = isSettings ? normalizeCatalogQuality(rawCatalogQuality) : null;
   const builtIn = overview.sources.find((source) => source.is_default);
-  const runId = overview.recommendation_run_id ?? "";
+  const hasRecommendedOverview = overview.recommendations.some(
+    (book) => book.status === "recommended",
+  );
+  const runId = hasRecommendedOverview
+    ? (overview.recommendation_run_id?.trim() ?? "")
+    : "";
   const books = overview.recommendations.map((book) =>
     toPageBook({
       ...book,
@@ -402,18 +408,21 @@ export const load: PageServerLoad = async ({ url, locals }) => {
           decisions.filter((book) => book.status === "rejected"),
         ),
       };
-  const decisionSlice =
-    initialDecisionStatus &&
-    rawDecisionSlice &&
-    Array.isArray(rawDecisionSlice.items)
-      ? {
-          status: initialDecisionStatus,
-          items: rawDecisionSlice.items.map((book) =>
-            toPageBook({ ...book, recommendation_run_id: "" }),
-          ),
-          has_more: rawDecisionSlice.has_more === true,
-        }
+  const mappedDecisionSlice =
+    initialDecisionStatus && rawDecisionSlice
+      ? toRecommendationsPage({
+          data: rawDecisionSlice.data,
+          headers: rawDecisionSlice.headers,
+          limit: 24,
+        })
       : null;
+  const decisionSlice = mappedDecisionSlice
+    ? {
+        status: initialDecisionStatus!,
+        items: mappedDecisionSlice.items,
+        has_more: mappedDecisionSlice.has_more,
+      }
+    : null;
   const fallbackDecisionCount =
     books.filter((book) => book.status === "saved" || book.status === "imported")
       .length + decisions.length;

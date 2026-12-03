@@ -56,6 +56,7 @@ from .evidence_archive import (
     validate_vector_artifacts,
     wrap_tracked as _wrap_tracked,
 )
+from .run_metadata import is_discovery_exposure_item
 from .scoring import document
 
 
@@ -274,6 +275,7 @@ def _runtime_source_lineage() -> dict[str, Any]:
         "subjects.py",
         "identity.py",
         "ingestion.py",
+        "run_metadata.py",
         "learning.py",
         "evidence_archive.py",
         "decision_evidence.py",
@@ -1539,7 +1541,9 @@ def archive_served_exposures(
 
     if isinstance(offset, bool) or int(offset) < 0:
         raise ValueError("Exposure offset must be a non-negative integer")
-    items = list(recommendations)
+    items = [
+        item for item in recommendations if is_discovery_exposure_item(item)
+    ]
     if len(items) > MAX_EXPOSURES_PER_RUN:
         LOGGER.warning("Recommendation evidence exposure cap exceeded")
         return 0

@@ -1,6 +1,9 @@
 import type { RequestHandler } from "./$types";
 import { engineStatus, engineWithHeaders } from "#lib/server/engine.js";
-import { toPageBook, type Recommendation } from "#lib/server/recommendations.js";
+import {
+  toRecommendationsPage,
+  type UpstreamRecommendationsPage,
+} from "#lib/server/recommendations.js";
 import { z } from "zod";
 
 const querySchema = z.object({
@@ -26,12 +29,6 @@ const querySchema = z.object({
 
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : "Recommendations could not be loaded.";
 
-type EngineRecommendationsPage = {
-  items: Recommendation[];
-  has_more?: boolean;
-  recommendation_run_id?: string;
-};
-
 export const GET: RequestHandler = async ({ url }) => {
   const parsed = querySchema.safeParse(Object.fromEntries(url.searchParams));
   if (!parsed.success) return Response.json({ message: "Choose a valid recommendation page." }, { status: 400 });
@@ -45,54 +42,32 @@ export const GET: RequestHandler = async ({ url }) => {
   if (parsed.data.search) params.set("search", parsed.data.search);
   if (parsed.data.genre) params.set("genre", parsed.data.genre);
   try {
-    const { data, headers } = await engineWithHeaders<
-      EngineRecommendationsPage | Recommendation[]
-    >(`/api/recommendations/page?${params.toString()}`);
-    const isEnvelope = !Array.isArray(data);
-    const rawItems = Array.isArray(data)
-      ? data
-      : Array.isArray(data.items)
-        ? data.items
-        : [];
-    const headerHasMore = headers.get("x-bookward-has-more")?.trim().toLowerCase();
-    const hasMore =
-      headerHasMore === "true"
-        ? true
-        : headerHasMore === "false"
-          ? false
-          : isEnvelope && data.has_more === true;
-    const headerRunId = headers.get("x-bookward-recommendation-run")?.trim() ?? "";
-    const envelopeRunId = isEnvelope ? (data.recommendation_run_id?.trim() ?? "") : "";
-    const items = rawItems.slice(0, parsed.data.limit).map((item) => {
-      const itemRunId =
-        item.status === "recommended"
-          ? (item.recommendation_run_id?.trim() || headerRunId || envelopeRunId)
-          : "";
-      return toPageBook({
-        ...item,
-        recommendation_run_id: itemRunId,
-      });
-    });
-    const runId =
-      headerRunId ||
-      envelopeRunId ||
-      items.find((item) => item.status === "recommended" && item.recommendation_run_id)
-        ?.recommendation_run_id ||
-      "";
-    const responseHeaders = new Headers({
-      "X-Bookward-Has-More": hasMore ? "true" : "false",
-    });
-    if (runId) {
-      responseHeaders.set("X-Bookward-Recommendation-Run", runId);
-    }
-    return Response.json(
-      {
-        items,
-        has_more: hasMore,
-        recommendation_run_id: runId,
-      },
-      { headers: responseHeaders },
+    const { data, headers } = await engineWithHeaders<UpstreamRecommendationsPage>(
+      `/api/recommendations?${params.toString()}`,
     );
+    const page = toRecommendationsPage({
+      data,
+      headers,
+      limit: parsed.data.limit,
+    });
+    const responseHeaders = new Headers();
+    const upstreamHasMore = headers
+      .get("x-bookward-has-more")
+      ?.trim()
+      .toLowerCase();
+    if (upstreamHasMore === "true" || upstreamHasMore === "false") {
+      responseHeaders.set(
+        "X-Bookward-Has-More",
+        page.has_more ? "true" : "false",
+      );
+    }
+    if (page.recommendation_run_id) {
+      responseHeaders.set(
+        "X-Bookward-Recommendation-Run",
+        page.recommendation_run_id,
+      );
+    }
+    return Response.json(page, { headers: responseHeaders });
   } catch (error) {
     return Response.json({ message: errorMessage(error) }, { status: engineStatus(error) });
   }
