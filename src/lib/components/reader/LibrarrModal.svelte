@@ -185,13 +185,14 @@
   );
 
   function resultIdentity(result: LibrarrResult) {
-    return resultText(
+    const raw = resultText(
       result,
       ["id", "guid", "isbn", "asin"],
       `${resultTitle(result)}-${resultAuthor(result)}-${resultFormat(result)}`,
     )
       .trim()
       .toLocaleLowerCase();
+    return `${librarrSearchedMediaType}:${raw}`;
   }
 
   function resultKey(result: LibrarrResult, index: number) {

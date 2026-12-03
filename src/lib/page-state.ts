@@ -562,8 +562,22 @@ export function reconcileBookMutation<T extends { id: number; status: string }>(
   );
 
   const inServerSlice =
-    serverBooks.some((book) => book.id === id) ||
-    serverDecisions.some((book) => book.id === id);
+    nextStatus === "recommended"
+      ? serverBooks.some(
+          (book) => book.id === id && book.status === "recommended",
+        )
+      : nextStatus === "rejected" || nextStatus === "maybe_later"
+        ? serverDecisions.some(
+            (book) => book.id === id && book.status === nextStatus,
+          )
+        : nextStatus === "saved" || nextStatus === "imported"
+          ? serverBooks.some(
+              (book) =>
+                book.id === id &&
+                (book.status === "saved" || book.status === "imported"),
+            )
+          : serverBooks.some((book) => book.id === id) ||
+            serverDecisions.some((book) => book.id === id);
   if (inServerSlice || !snapshot) {
     return reconciled;
   }
@@ -801,7 +815,6 @@ export async function runPagedRecommendationsRequest<T>(params: {
     }
   }
 }
-
 export function applyReadingHistoryScores<
   T extends {
     id: number;
@@ -1467,7 +1480,7 @@ export function applyBookStatusDeltas<
     if (!known) continue;
     const updatedBook: T = patchBookStatus(known, nextStatus);
 
-    if (nextStatus === "read") {
+    if (nextStatus === "read" || nextStatus === "new") {
       nextDetachedBooks.delete(id);
       continue;
     }
