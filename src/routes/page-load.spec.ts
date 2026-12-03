@@ -978,7 +978,7 @@ describe("lazy view/modal client interactions and focus restoration", () => {
       hasGoodreadsWarning: boolean;
       dialogStillOpen: boolean;
       alertText: string | null;
-      focusInsideDialog: boolean;
+      focusedSubmitButton: boolean;
       activeCardTriggers: string[];
       readChipText: string | null;
     }>(`(async () => {
@@ -1022,7 +1022,7 @@ describe("lazy view/modal client interactions and focus restoration", () => {
         hasGoodreadsWarning,
         dialogStillOpen: Boolean(document.querySelector('dialog#remove-read-dialog[open]')),
         alertText: dialog.querySelector('[role="alert"]')?.textContent?.trim() ?? null,
-        focusInsideDialog: Boolean(dialog.contains(document.activeElement)),
+        focusedSubmitButton: Boolean(document.activeElement?.hasAttribute('data-remove-read-submit')),
         activeCardTriggers,
         readChipText: readChip?.textContent?.replace(/\\s+/g, ' ').trim() ?? null,
       };
@@ -1032,7 +1032,7 @@ describe("lazy view/modal client interactions and focus restoration", () => {
       hasGoodreadsWarning: false,
       dialogStillOpen: true,
       alertText: "Database write failed during read removal.",
-      focusInsideDialog: true,
+      focusedSubmitButton: true,
       activeCardTriggers: ["history-11", "history-12"],
       readChipText: "Read (2)",
     });

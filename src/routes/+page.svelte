@@ -2622,7 +2622,9 @@
         const dialogEl = document.getElementById("remove-read-dialog");
         if (
           dialogEl &&
-          (!document.activeElement || !dialogEl.contains(document.activeElement))
+          (!document.activeElement ||
+            document.activeElement === dialogEl ||
+            !dialogEl.contains(document.activeElement))
         ) {
           resolveFocusTarget(
             [
