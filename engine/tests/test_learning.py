@@ -2386,8 +2386,22 @@ def test_bulk_feedback_records_previous_status_and_links_matching_run_impression
         )["count"] == 1
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "goodreads_csv",
+        "storygraph_csv",
+        "bookwyrm_csv",
+        "calibre_csv",
+        "openlibrary_csv",
+        "openreads_csv",
+        "librarything_tsv",
+    ],
+)
 @pytest.mark.parametrize("read_at", [None, "not-a-date"], ids=["missing-date", "invalid-date"])
-def test_storygraph_undated_imports_do_not_use_import_time_as_completion_time(database, read_at):
+def test_storygraph_undated_imports_do_not_use_import_time_as_completion_time(
+    database, source, read_at
+):
     recommendations, run_id = tracked_recommendations()
     candidate = recommendations[0]
     _set_candidate_exposure_time(candidate["id"], run_id, "2025-01-01T12:00:00+00:00")
@@ -2400,7 +2414,7 @@ def test_storygraph_undated_imports_do_not_use_import_time_as_completion_time(da
                 candidate["author"],
                 4.5,
                 read_at,
-                "storygraph_csv",
+                source,
                 "2099-01-02T12:00:00+00:00",
             ),
         )
