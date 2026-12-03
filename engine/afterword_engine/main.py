@@ -165,6 +165,7 @@ from .learning import (
     _latest_preceding_impression_before_cutoff,
     _find_latest_impression,
     _impression_precedes,
+    _normalized_read_rating,
     _read_label,
     _read_time,
     _run_impression,
@@ -208,6 +209,7 @@ from .llm_reranker import (
 
 rerank_with_llm_sync = _default_rerank_with_llm_sync
 from .identity import (
+    AsymmetricIdentityLookup,
     ReadIdentityIndex,
     WorkIdentityIndex,
     _is_unknown_author_row,
@@ -5241,10 +5243,13 @@ def _mark_candidate_read_in_connection(
             ),
         )
     else:
+        existing_rating = existing["rating"]
+        if existing_rating is not None and float(existing_rating) <= 0:
+            existing_rating = None
         target_rating = (
             rating
             if rating_provided or rating is not None
-            else existing["rating"]
+            else existing_rating
         )
         if read_at_provided:
             target_read_at = read_at
@@ -5269,7 +5274,7 @@ def _mark_candidate_read_in_connection(
             ),
         )
     read = con.execute(
-        "SELECT id,title,author,rating,read_at,source,isbn,openlibrary_work_id,created_at "
+        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at "
         "FROM reads WHERE title=? AND author=?",
         (candidate["title"], candidate["author"]),
     ).fetchone()
@@ -5281,10 +5286,52 @@ def _mark_candidate_read_in_connection(
             (openlibrary_work_id, read["id"]),
         )
         read = con.execute(
-            "SELECT id,title,author,rating,read_at,source,isbn,openlibrary_work_id,created_at "
+            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at "
             "FROM reads WHERE id=?",
             (read["id"],),
         ).fetchone()
+    # Manual Bookward completions promote matching shelf entries across all
+    # tracker sources (`GOODREADS_SHELF_SOURCES`) and shelf states (`to-read`,
+    # `currently-reading`, `did-not-finish`) while keeping prior scoring batches
+    # and serving runs intact for outcome attribution.
+    con.execute(
+        "DELETE FROM goodreads_shelf_items WHERE title=? AND author=?",
+        (candidate["title"], candidate["author"]),
+    )
+    remaining_shelf_rows = con.execute(
+        "SELECT id, shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
+        "FROM goodreads_shelf_items"
+    ).fetchall()
+    if remaining_shelf_rows:
+        read_metadata_rows = [
+            dict(mrow)
+            for mrow in con.execute(
+                "SELECT read_id, verified_work_id, identity_provider, "
+                "identity_provider_id, identity_hash "
+                "FROM read_metadata WHERE read_id=? AND verified_work_id != ''",
+                (read["id"],),
+            ).fetchall()
+        ]
+        target_shelf_lookup = AsymmetricIdentityLookup.from_rows(
+            [
+                dict(candidate),
+                *read_identity_rows_with_current_verified_work_ids(
+                    [dict(read)], read_metadata_rows
+                ),
+            ]
+        )
+        matching_shelf_ids = [
+            int(srow["id"])
+            for srow in remaining_shelf_rows
+            if target_shelf_lookup.matches(dict(srow))
+        ]
+        for start in range(0, len(matching_shelf_ids), 500):
+            chunk = matching_shelf_ids[start : start + 500]
+            marks = ",".join("?" for _ in chunk)
+            con.execute(
+                f"DELETE FROM goodreads_shelf_items WHERE id IN ({marks})",
+                chunk,
+            )
     manual_event_key = f"manual-read:{int(candidate['id'])}:{int(read['id']):08d}"
     read_event_key = f"read:{int(read['id']):08d}"
     candidate_read_event_key = f"read:{int(read['id']):08d}:{int(candidate['id'])}"
@@ -5305,7 +5352,7 @@ def _mark_candidate_read_in_connection(
             raise HTTPException(400, str(exc)) from exc
         return read, already_present
 
-    saved_rating = read["rating"]
+    saved_rating = _normalized_read_rating(read["rating"])
     read_time, day_precision = _read_time(read["read_at"])
     impression = None
     if not historical and read_time is not None:
@@ -5731,11 +5778,14 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
     )
     with transaction() as con:
         candidate = con.execute(
-            "SELECT c.id,c.title,c.author,c.source_url,"
+            "SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,"
             "q.openlibrary_work_id quality_openlibrary_work_id,"
             "q.work_id quality_work_id,q.provider quality_provider,"
+            "q.provider_id AS quality_provider_id,"
             "COALESCE(NULLIF(q.isbn13,''),NULLIF(c.isbn13,''),'') quality_isbn13,"
-            "COALESCE(NULLIF(q.isbn10,''),NULLIF(c.isbn10,''),'') quality_isbn10 "
+            "COALESCE(NULLIF(q.isbn10,''),NULLIF(c.isbn10,''),'') quality_isbn10,"
+            "COALESCE(q.isbn_verified,0) quality_isbn_verified,"
+            "q.quality_status quality_status,q.audit_version quality_audit_version "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.id=?",
             (candidate_id,),
@@ -6278,12 +6328,13 @@ async def _import_csv_upload(file: UploadFile):
     while chunk := await file.read(1024 * 1024):
         content.extend(chunk)
         if len(content) > 10_000_000: raise HTTPException(413, "CSV is larger than 10 MB")
-    try: result = import_csv(bytes(content))
+    try: result = import_csv(bytes(content), include_shelves=True)
     except ValueError as exc: raise HTTPException(400, safe_error_message(exc))
     enqueue_job("read_work_identities", dedupe=True)
     return {
         "imported": result["imported"],
         "source": result["source"],
+        "shelves": result["shelves"],
         "job_id": enqueue_job("score", dedupe=True),
     }
 
