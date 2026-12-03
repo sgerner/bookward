@@ -3955,3 +3955,432 @@ def test_local_audit_rejects_bundles_and_derivatives_without_network_and_keeps_s
     assert recommendation_list(status="recommended", limit=None) == []
     shortlist_ids = {item["id"] for item in recommendation_list(status="saved", limit=None)}
     assert {saved_bundle_id, imported_guide_id} <= shortlist_ids
+
+
+def test_quality_summary_reuses_single_connection_and_preserves_sweep_parity(
+    database, monkeypatch
+):
+    from afterword_engine import quality as quality_module
+
+    sweep_cutoff = "2026-06-01T00:00:00Z"
+    pre_cutoff = "2026-05-01T00:00:00Z"
+    post_cutoff = "2026-07-01T00:00:00Z"
+    ancient_ts = "2025-01-01T00:00:00Z"
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM metadata_field_provenance")
+        con.execute("DELETE FROM jobs")
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE url='builtin://upcoming'"
+        ).fetchone()[0]
+
+        def seed_row(
+            key: str,
+            *,
+            c_status: str = "new",
+            c_isbn13: str = "",
+            q_status: str = "pending",
+            audit_version: str = QUALITY_VERSION,
+            flags_json: str = "[]",
+            q_isbn13: str = "",
+            isbn_verified: int = 0,
+            provider: str = "",
+            provider_id: str = "",
+            work_id: str = "",
+            metadata_provider: str = "",
+            audited_at: str | None = None,
+        ) -> int:
+            cid = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,source_url,source_id,status,isbn13,normalized_key) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (
+                        f"Book {key}",
+                        "Parity Author",
+                        f"https://example.com/{key}",
+                        source_id,
+                        c_status,
+                        c_isbn13,
+                        f"parity-{key}",
+                    ),
+                ).lastrowid
+            )
+            con.execute(
+                "UPDATE candidate_quality SET "
+                "quality_status=?,audit_version=?,flags_json=?,isbn13=?,isbn_verified=?,"
+                "provider=?,provider_id=?,work_id=?,metadata_provider=?,audited_at=?,updated_at=? "
+                "WHERE candidate_id=?",
+                (
+                    q_status,
+                    audit_version,
+                    flags_json,
+                    q_isbn13,
+                    isbn_verified,
+                    provider,
+                    provider_id,
+                    work_id,
+                    metadata_provider,
+                    audited_at,
+                    audited_at or pre_cutoff,
+                    cid,
+                ),
+            )
+            return cid
+
+        # >500 rows total so due paging spans multiple 250-row pages on one connection.
+        for idx in range(290):
+            seed_row(
+                f"pending-pre-{idx}",
+                q_status="pending",
+                flags_json="" if idx % 2 == 0 else "[]",
+                audited_at=None if idx % 3 else pre_cutoff,
+            )
+        for idx in range(30):
+            seed_row(
+                f"pending-post-{idx}",
+                q_status="pending",
+                flags_json="[]",
+                audited_at=post_cutoff,
+            )
+        for idx in range(10):
+            seed_row(
+                f"legacy-pre-{idx}",
+                q_status="accepted",
+                audit_version="legacy-pending-audit-v1",
+                provider="openlibrary",
+                provider_id=f"/works/OLLEG{idx}",
+                audited_at=pre_cutoff,
+            )
+        for idx in range(4):
+            seed_row(
+                f"legacy-post-{idx}",
+                q_status="accepted",
+                audit_version="legacy-pending-audit-v1",
+                audited_at=post_cutoff,
+            )
+
+        # Curated rows must never count as due or full-sweep remaining.
+        for idx in range(5):
+            seed_row(
+                f"curated-{idx}",
+                q_status="accepted",
+                audit_version="builtin-curated-v1",
+                q_isbn13="9780307474278",
+                provider="openlibrary",
+                provider_id=f"/works/OLCUR{idx}",
+                audited_at=pre_cutoff,
+            )
+
+        # Current accepted & rejected rows (not due).
+        for idx in range(160):
+            seed_row(
+                f"accepted-cur-{idx}",
+                q_status="accepted",
+                audit_version=QUALITY_VERSION,
+                q_isbn13="9780307474278" if idx % 2 == 0 else "",
+                provider="openlibrary" if idx % 3 != 0 else "",
+                provider_id=f"/works/OLCURACC{idx}" if idx % 3 != 0 else "",
+                flags_json="[]",
+                audited_at=pre_cutoff if idx < 110 else post_cutoff,
+            )
+        for idx in range(12):
+            seed_row(
+                f"rejected-{idx}",
+                c_status="rejected",
+                q_status="rejected",
+                audit_version=QUALITY_VERSION,
+                flags_json='["noise_title","unknown_author"]',
+                audited_at=pre_cutoff,
+            )
+        seed_row(
+            "malformed-flags",
+            q_status="accepted",
+            audit_version=QUALITY_VERSION,
+            flags_json="{not-valid-json",
+            provider="google_books",
+            provider_id="gb-malformed",
+            audited_at=pre_cutoff,
+        )
+
+        # Gated due categories (mix of pre-cutoff and post-cutoff).
+        for idx in range(15):
+            seed_row(
+                f"prior-isbn-pre-{idx}",
+                c_isbn13="9780307474278",
+                q_status="accepted",
+                audit_version="candidate-quality-v3",
+                audited_at=pre_cutoff,
+            )
+        for idx in range(3):
+            seed_row(
+                f"prior-isbn-post-{idx}",
+                c_isbn13="9780307474278",
+                q_status="accepted",
+                audit_version="candidate-quality-v3",
+                audited_at=post_cutoff,
+            )
+        for idx in range(8):
+            seed_row(
+                f"prior-provider-{idx}",
+                q_status="accepted",
+                audit_version="candidate-quality-v4",
+                provider="openlibrary",
+                provider_id=f"/works/OLPV{idx}",
+                audited_at=pre_cutoff,
+            )
+        prov_only_id = seed_row(
+            "prior-provenance-only",
+            q_status="accepted",
+            audit_version="candidate-quality-v4",
+            provider="",
+            metadata_provider="",
+            audited_at=pre_cutoff,
+        )
+        con.execute(
+            "INSERT INTO metadata_field_provenance(entity_type,entity_id,field,provider,provider_id,source_payload) "
+            "VALUES('candidate',?,'description','google_books','gb-prov','{}')",
+            (prov_only_id,),
+        )
+        source_only_id = seed_row(
+            "prior-source-only-not-due",
+            q_status="accepted",
+            audit_version="candidate-quality-v4",
+            provider="",
+            metadata_provider="",
+            audited_at=pre_cutoff,
+        )
+        con.execute(
+            "INSERT INTO metadata_field_provenance(entity_type,entity_id,field,provider,provider_id,source_payload) "
+            "VALUES('candidate',?,'description','source','src-1','{}')",
+            (source_only_id,),
+        )
+        seed_row(
+            "apple-missing-work-due",
+            q_status="accepted",
+            audit_version=QUALITY_VERSION,
+            provider="apple_books",
+            provider_id="apple-track-1",
+            work_id="",
+            audited_at=ancient_ts,
+        )
+        seed_row(
+            "expired-outage-due",
+            q_status="quarantine",
+            audit_version=QUALITY_VERSION,
+            flags_json='["catalog_provider_unavailable"]',
+            audited_at=ancient_ts,
+        )
+        seed_row(
+            "expired-quarantine-due",
+            q_status="quarantine",
+            audit_version=QUALITY_VERSION,
+            flags_json='["catalog_unmatched"]',
+            audited_at=ancient_ts,
+        )
+
+    expected_due_breakdown = {
+        "pending": 320,
+        "legacy_pending": 14,
+        "prior_version_isbn": 18,
+        "prior_version_catalog": 9,
+        "legacy_apple_work_id": 1,
+        "outage_retry": 1,
+        "quarantine_retry": 1,
+    }
+    expected_due_total = sum(expected_due_breakdown.values())
+    # Post-cutoff due rows: 30 pending + 4 legacy_pending + 3 prior_version_isbn = 37.
+    expected_incremental_cutoff_remaining = expected_due_total - 37
+    expected_full_cutoff_remaining = int(
+        row(
+            "SELECT COUNT(*) AS count FROM candidates c "
+            "LEFT JOIN sources s ON s.id=c.source_id "
+            "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+            "WHERE c.status!='rejected' AND s.enabled=1 "
+            "AND COALESCE(q.audit_version,'')!='builtin-curated-v1' "
+            "AND (q.audited_at IS NULL OR julianday(q.audited_at)<julianday(?))",
+            (sweep_cutoff,),
+        )["count"]
+    )
+    expected_statuses = rows(
+        "SELECT quality_status, COUNT(*) AS count FROM candidate_quality "
+        "GROUP BY quality_status ORDER BY quality_status"
+    )
+    expected_identifiers = row(
+        "SELECT COUNT(*) AS total, "
+        "SUM(CASE WHEN isbn13!='' THEN 1 ELSE 0 END) AS with_isbn13, "
+        "SUM(CASE WHEN provider!='' THEN 1 ELSE 0 END) AS with_catalog_match "
+        "FROM candidate_quality"
+    )
+    expected_flags = {
+        "noise_title": 12,
+        "unknown_author": 12,
+        "catalog_provider_unavailable": 1,
+        "catalog_unmatched": 1,
+    }
+
+    connections = []
+    original_connect = quality_module.connect
+    parsed_flag_inputs: list[str] = []
+    original_loads = quality_module.json.loads
+
+    def tracking_connect():
+        con = original_connect()
+        connections.append(con)
+        return con
+
+    def tracking_loads(raw, *args, **kwargs):
+        if isinstance(raw, str):
+            parsed_flag_inputs.append(raw)
+        return original_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(quality_module, "connect", tracking_connect)
+    monkeypatch.setattr(quality_module.json, "loads", tracking_loads)
+
+    idle_summary = quality_module.quality_summary()
+    assert len(connections) == 1
+    assert "" not in parsed_flag_inputs
+    assert "[]" not in parsed_flag_inputs
+    assert idle_summary["statuses"] == expected_statuses
+    assert idle_summary["identifiers"] == expected_identifiers
+    assert idle_summary["flags"] == expected_flags
+    assert idle_summary["due"] == expected_due_total
+    assert idle_summary["due_breakdown"] == expected_due_breakdown
+    assert idle_summary["audit"]["mode"] == "incremental"
+    assert idle_summary["audit"]["status"] == "idle"
+    assert idle_summary["audit"]["remaining"] == expected_due_total
+
+    # Active incremental sweep with started_at cutoff: single connection, unfiltered due, cutoff remaining.
+    with transaction() as con:
+        for key, value in (
+            (quality_module.QUALITY_SWEEP_MODE_KEY, "incremental"),
+            (quality_module.QUALITY_SWEEP_STARTED_AT_KEY, sweep_cutoff),
+            (quality_module.QUALITY_SWEEP_ACTIVE_KEY, "1"),
+            (quality_module.QUALITY_SWEEP_COMPLETED_AT_KEY, ""),
+        ):
+            con.execute(
+                "INSERT OR REPLACE INTO settings(key,value,secret) VALUES(?,?,0)",
+                (key, value),
+            )
+        con.execute(
+            "INSERT INTO jobs(id,kind,status,progress) VALUES('inc-job-1','candidate_quality','running',0.4)"
+        )
+
+    connections.clear()
+    inc_summary = quality_module.quality_summary()
+    assert len(connections) == 1
+    assert inc_summary["due"] == expected_due_total
+    assert inc_summary["due_breakdown"] == expected_due_breakdown
+    assert inc_summary["audit"]["mode"] == "incremental"
+    assert inc_summary["audit"]["status"] == "running"
+    assert inc_summary["audit"]["active"] is True
+    assert inc_summary["audit"]["remaining"] == expected_incremental_cutoff_remaining
+
+    # Active full sweep with started_at cutoff: single connection, unfiltered due, full cutoff remaining.
+    with transaction() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key,value,secret) VALUES(?,?,0)",
+            (quality_module.QUALITY_SWEEP_MODE_KEY, "full"),
+        )
+
+    connections.clear()
+    full_summary = quality_module.quality_summary()
+    assert len(connections) == 1
+    assert full_summary["due"] == expected_due_total
+    assert full_summary["due_breakdown"] == expected_due_breakdown
+    assert full_summary["audit"]["mode"] == "full"
+    assert full_summary["audit"]["status"] == "running"
+    assert full_summary["audit"]["active"] is True
+    assert full_summary["audit"]["remaining"] == expected_full_cutoff_remaining
+
+
+def test_quality_read_helpers_reuse_supplied_connection(database, monkeypatch):
+    from afterword_engine import quality as quality_module
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE url='builtin://upcoming'"
+        ).fetchone()[0]
+        for idx in range(260):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,source_url,source_id,isbn13,normalized_key) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    f"Shared Con {idx}",
+                    "Helper Writer",
+                    f"https://example.com/shared-{idx}",
+                    source_id,
+                    "9780307474278" if idx < 10 else "",
+                    f"shared-con-{idx}",
+                ),
+            ).lastrowid
+            if idx < 10:
+                con.execute(
+                    "UPDATE candidate_quality SET quality_status='accepted',audit_version='candidate-quality-v3' "
+                    "WHERE candidate_id=?",
+                    (cid,),
+                )
+            else:
+                con.execute(
+                    "UPDATE candidate_quality SET quality_status='pending',audit_version=? "
+                    "WHERE candidate_id=?",
+                    (QUALITY_VERSION, cid),
+                )
+
+    connections = []
+    original_connect = quality_module.connect
+
+    def tracking_connect():
+        con = original_connect()
+        connections.append(con)
+        return con
+
+    monkeypatch.setattr(quality_module, "connect", tracking_connect)
+
+    with quality_module.connect() as shared_con:
+        due_total, due_breakdown = quality_module._due_candidate_quality_breakdown(
+            con=shared_con
+        )
+        counted = quality_module.count_candidate_quality_audit_candidates(
+            con=shared_con
+        )
+        selected = quality_module.candidate_quality_audit_candidates(
+            limit=25, con=shared_con
+        )
+        full_selected = quality_module.full_quality_audit_candidates(
+            limit=25, con=shared_con
+        )
+        rem_inc = quality_module.candidate_quality_audit_remaining(
+            mode="incremental", con=shared_con
+        )
+        rem_full = quality_module.candidate_quality_audit_remaining(
+            mode="full", con=shared_con
+        )
+        sweep = quality_module.get_candidate_quality_sweep_status(con=shared_con)
+        summary = quality_module.quality_summary(con=shared_con)
+
+    assert len(connections) == 1
+    assert due_total >= 260
+    assert counted == due_total
+    assert rem_inc == due_total
+    assert rem_full >= due_total
+    assert len(selected) == 25
+    assert len(full_selected) == 25
+    assert sweep["remaining"] == due_total
+    assert summary["due"] == due_total
+    assert summary["due_breakdown"] == due_breakdown
+
+    # Standalone calls with con=None each open only one connection across multi-page scans.
+    connections.clear()
+    assert quality_module.count_candidate_quality_audit_candidates() == due_total
+    assert len(connections) == 1
+
+    connections.clear()
+    assert len(quality_module.candidate_quality_audit_candidates(limit=50)) == 50
+    assert len(connections) == 1
+
+    connections.clear()
+    assert quality_module.get_candidate_quality_sweep_status()["remaining"] == due_total
+    assert len(connections) == 1
+
