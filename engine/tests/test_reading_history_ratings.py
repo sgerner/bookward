@@ -1599,4 +1599,3 @@ def test_unrated_refreshes_preserve_cleared_ratings_and_completed_unrated_outcom
     history_by_id = {item["id"]: item["rating"] for item in client.get("/api/reading-history").json()}
     for rid in cleared_ids:
         assert history_by_id[rid] is None
-
