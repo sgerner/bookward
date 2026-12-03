@@ -331,6 +331,15 @@ def _safe_parsed_cover_url(
     ):
         return ""
     host = parsed.host.casefold().rstrip(".")
+    domain, _, suffix = host.rpartition(".")
+    if not domain or not suffix or suffix.isdecimal() or suffix in {"local", "localhost"}:
+        return ""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return ""
     known = host in KNOWN_COVER_HOSTS or host.endswith(_KNOWN_COVER_HOST_SUFFIXES)
     if not known:
         cover_host = _comparable_cover_host(host)

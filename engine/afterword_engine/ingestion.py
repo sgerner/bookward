@@ -6164,15 +6164,7 @@ def _parse_json_feed_items(payload: dict, source_url: str) -> list[dict]:
             if isinstance(raw_image, str) and raw_image.strip():
                 candidate_image = raw_image.strip()
                 if not candidate_image.startswith("data:"):
-                    for scope_url in (base_url, source_url, item_source_url):
-                        if not scope_url:
-                            continue
-                        cover_url = safe_cover_url(
-                            urljoin(base_url or scope_url, candidate_image),
-                            scope_url,
-                        )
-                        if cover_url:
-                            break
+                    cover_url = safe_cover_url(urljoin(base_url, candidate_image), base_url)
                     if cover_url:
                         break
         raw_tags = entry.get("tags")
