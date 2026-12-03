@@ -68,7 +68,6 @@ class CdpClient {
         nullIdx = buffer.indexOf("\0");
       }
     });
-
     proc.on("error", (err) => {
       if (this.closed) return;
       this.failPending(new Error(`Chrome process error: ${err.message}`));
@@ -167,7 +166,16 @@ type HarnessAssets = {
   files: Map<string, { body: string | Uint8Array; contentType: string }>;
 };
 
-async function buildRealComponentHarness(): Promise<HarnessAssets> {
+let cachedHarnessPromise: Promise<HarnessAssets> | null = null;
+
+function buildRealComponentHarness(): Promise<HarnessAssets> {
+  if (!cachedHarnessPromise) {
+    cachedHarnessPromise = buildRealComponentHarnessUncached();
+  }
+  return cachedHarnessPromise;
+}
+
+async function buildRealComponentHarnessUncached(): Promise<HarnessAssets> {
   const virtualEntryId = "\0virtual:reflow-harness-entry.ts";
   const virtualPageStateId = "\0virtual:kit-app-state.svelte.js";
   const virtualFormsId = "\0virtual:kit-app-forms.js";
@@ -205,6 +213,7 @@ async function buildRealComponentHarness(): Promise<HarnessAssets> {
             form: null,
             state: {},
           });
+          export const liveHomeProps = $state({ data: {}, form: null });
           export function setHarnessPage(patch) {
             if (patch.href) page.url = new URL(patch.href, window.location.origin);
             if (typeof patch.status === 'number') page.status = patch.status;
@@ -260,7 +269,7 @@ async function buildRealComponentHarness(): Promise<HarnessAssets> {
       if (id === virtualEntryId) {
         return `
           import { flushSync, mount, unmount } from 'svelte';
-          import { setHarnessPage } from '$app/state';
+          import { liveHomeProps, setHarnessPage } from '$app/state';
           import '${join(ROUTES_DIR, "layout.css")}';
           import HomePage from '${join(ROUTES_DIR, "+page.svelte")}';
           import LoginPage from '${join(ROUTES_DIR, "login/+page.svelte")}';
@@ -293,9 +302,30 @@ async function buildRealComponentHarness(): Promise<HarnessAssets> {
               });
               const Component = routes[routeName];
               flushSync(() => {
-                currentInstance = mount(Component, { target, props });
+                if (routeName === 'home') {
+                  liveHomeProps.data = props.data;
+                  liveHomeProps.form = props.form ?? null;
+                  currentInstance = mount(Component, {
+                    target,
+                    props: {
+                      get data() {
+                        return liveHomeProps.data;
+                      },
+                      get form() {
+                        return liveHomeProps.form;
+                      },
+                    },
+                  });
+                } else {
+                  currentInstance = mount(Component, { target, props });
+                }
               });
               return true;
+            },
+            setForm(nextForm) {
+              flushSync(() => {
+                liveHomeProps.form = nextForm;
+              });
             },
             setPage(patch) {
               flushSync(() => {
@@ -421,7 +451,7 @@ async function withHarnessServer<T>(
       );
       return;
     }
-    if (reqUrl.pathname === "/api/books/read") {
+    if (reqUrl.pathname === "/api/books/read" || reqUrl.pathname === "/api/reading-history") {
       res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
       res.end(
         JSON.stringify({
@@ -442,9 +472,45 @@ async function withHarnessServer<T>(
       );
       return;
     }
-    if (reqUrl.pathname === "/api/books/read/scores") {
+    if (
+      reqUrl.pathname === "/api/books/read/scores" ||
+      reqUrl.pathname === "/api/reading-history/scores"
+    ) {
       res.writeHead(503, { "content-type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ detail: "Temporary score service interruption." }));
+      return;
+    }
+    if (reqUrl.pathname === "/api/backups") {
+      setTimeout(() => {
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            enabled: true,
+            interval_hours: 24,
+            retention_count: 7,
+            last_success_at: "2026-11-24T02:00:00Z",
+            last_error: null,
+            next_backup_at: "2026-11-25T02:00:00Z",
+            database_size_bytes: 524288,
+            live_size_bytes: 524288,
+            reclaimable_bytes: 0,
+            auto_vacuum_mode: "incremental",
+            backup_total_size_bytes: 524288,
+            evidence_used_bytes: 65536,
+            evidence_quota_bytes: 536870912,
+            evidence_status: "ok",
+            evidence_rotation_enabled: true,
+            retention_enabled: true,
+            backups: [
+              {
+                id: "bookward-20261124T020000Z-a1b2c3d4",
+                created_at: "2026-11-24T02:00:00Z",
+                size_bytes: 524288,
+              },
+            ],
+          }),
+        );
+      }, 35);
       return;
     }
     if (reqUrl.pathname.startsWith("/api/telemetry")) {
@@ -480,6 +546,7 @@ async function withHarnessServer<T>(
 async function withHeadlessChrome<T>(
   binary: string,
   fn: (cdp: CdpClient) => Promise<T>,
+  options: { disableSmoothScrolling?: boolean } = {},
 ): Promise<T> {
   const { proc, close } = spawnIsolatedChrome({
     binary,
@@ -487,6 +554,7 @@ async function withHeadlessChrome<T>(
     args: [
       "--headless",
       "--disable-background-networking",
+      ...(options.disableSmoothScrolling === false ? [] : ["--disable-smooth-scrolling"]),
       "--remote-debugging-pipe",
       "about:blank",
     ],
@@ -750,7 +818,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
           await cdp.send("Page.navigate", { url: baseUrl });
 
           // Wait for the real Vite client bundle to register window.__harness
-          for (let attempt = 0; attempt < 80; attempt++) {
+          for (let attempt = 0; attempt < 300; attempt++) {
             const ready = await cdp.eval<boolean>(
               "typeof window.__harness?.mountRoute === 'function'",
             );
@@ -1254,6 +1322,979 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
         });
       });
     },
-    45_000,
+    90_000,
+  );
+
+  it(
+    "syncs sticky-shell scroll-padding and toast anchoring via ResizeObserver, yields Escape precedence, clears undo banners on view switch, demotes at 320x568 200%, and passes Tab/Shift+Tab focus sweeps across all 5 reader views",
+    async () => {
+      const chromeBinary = resolveChromeBinary();
+      const assets = await buildRealComponentHarness();
+      const homeData = {
+        ...createHomeFixtureData(),
+        digestReview: { requested: false, ids: [], books: [] },
+      };
+
+      await withHarnessServer(assets, async (baseUrl) => {
+        await withHeadlessChrome(chromeBinary, async (cdp) => {
+          const pressKey = async (
+            key: "Tab" | "Escape",
+            { shift = false }: { shift?: boolean } = {},
+          ) => {
+            const vk = key === "Tab" ? 9 : 27;
+            const modifiers = shift ? 8 : 0;
+            await cdp.send("Input.dispatchKeyEvent", {
+              type: "keyDown",
+              key,
+              code: key,
+              windowsVirtualKeyCode: vk,
+              nativeVirtualKeyCode: vk,
+              modifiers,
+            });
+            await cdp.send("Input.dispatchKeyEvent", {
+              type: "keyUp",
+              key,
+              code: key,
+              windowsVirtualKeyCode: vk,
+              nativeVirtualKeyCode: vk,
+              modifiers,
+            });
+          };
+
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: 375,
+            height: 812,
+            deviceScaleFactor: 2,
+            mobile: false,
+          });
+          await cdp.send("Page.navigate", { url: baseUrl });
+
+          for (let attempt = 0; attempt < 300; attempt++) {
+            const ready = await cdp.eval<boolean>(
+              "typeof window.__harness?.mountRoute === 'function'",
+            );
+            if (ready) break;
+            await new Promise((r) => setTimeout(r, 50));
+          }
+
+          await cdp.eval(
+            `window.__harness.mountRoute('home', { data: ${JSON.stringify(homeData)}, form: null }, { href: '${baseUrl}/' })`,
+          );
+
+          // 1 & 2. Verify ResizeObserver scroll-padding and toast anchoring across 280px–1280px from 100% to 200%
+          const viewportChecks: Array<{ width: number; height: number; fontPct: number }> = [
+            { width: 280, height: 812, fontPct: 100 },
+            { width: 280, height: 812, fontPct: 200 },
+            { width: 375, height: 812, fontPct: 100 },
+            { width: 375, height: 812, fontPct: 200 },
+            { width: 768, height: 900, fontPct: 100 },
+            { width: 768, height: 900, fontPct: 200 },
+            { width: 1280, height: 800, fontPct: 100 },
+            { width: 1280, height: 800, fontPct: 200 },
+          ];
+
+          for (const { width, height, fontPct } of viewportChecks) {
+            await cdp.send("Emulation.setDeviceMetricsOverride", {
+              width,
+              height,
+              deviceScaleFactor: 2,
+              mobile: false,
+            });
+            await cdp.eval(`(async () => {
+              window.scrollTo(0, 0);
+              if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+              document.getElementById('mode-override').textContent = ${JSON.stringify(
+                `${fontPct === 100 ? "" : `html { font-size: ${fontPct}% !important; } `}* { transition: none !important; animation: none !important; }`,
+              )};
+              window.__harness.setForm({
+                id: 101,
+                undo_id: 901,
+                message: 'Saved The Long Way to a Small, Angry Planet to shortlist.',
+              });
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            })()`);
+
+            const metrics = await cdp.eval<{
+              demoted: boolean;
+              headerHeight: number;
+              headerBottom: number;
+              mobileNavHeight: number;
+              toastTop: number;
+              toastBottom: number;
+              toastHeight: number;
+              scrollPaddingTop: number;
+              scrollPaddingBottom: number;
+              headerPos: string;
+              navPos: string;
+            }>(`(() => {
+              const shell = document.querySelector('[data-sticky-shell]');
+              const header = shell.querySelector(':scope > header');
+              const nav = shell.querySelector(':scope > nav[aria-label="Mobile navigation"]');
+              const toast = shell.querySelector('[data-sticky-toast-stack]');
+              const rootCs = getComputedStyle(document.documentElement);
+              const navCs = getComputedStyle(nav);
+              const hr = header.getBoundingClientRect();
+              const nr = navCs.display === 'none' ? { height: 0 } : nav.getBoundingClientRect();
+              const tr = toast.getBoundingClientRect();
+              return {
+                demoted: shell.getAttribute('data-sticky-demoted') === 'true',
+                headerHeight: hr.height,
+                headerBottom: hr.bottom,
+                mobileNavHeight: nr.height,
+                toastTop: tr.top,
+                toastBottom: tr.bottom,
+                toastHeight: tr.height,
+                scrollPaddingTop: parseFloat(rootCs.scrollPaddingTop) || 0,
+                scrollPaddingBottom: parseFloat(rootCs.scrollPaddingBottom) || 0,
+                headerPos: getComputedStyle(header).position,
+                navPos: navCs.position,
+              };
+            })()`);
+
+            const label = `${width}x${height}@${fontPct}%`;
+            if (metrics.demoted) {
+              expect(metrics.headerPos, `${label} demoted header`).toBe("static");
+              expect(metrics.scrollPaddingTop, `${label} demoted scrollPaddingTop`).toBe(0);
+              expect(metrics.scrollPaddingBottom, `${label} demoted scrollPaddingBottom`).toBe(0);
+            } else {
+              expect(
+                metrics.toastTop,
+                `${label} toast anchored below live header`,
+              ).toBeGreaterThanOrEqual(metrics.headerBottom + 8);
+              expect(
+                metrics.scrollPaddingTop,
+                `${label} scrollPaddingTop clears header + active toast`,
+              ).toBeGreaterThanOrEqual(metrics.toastBottom + 12);
+              if (width < 768) {
+                expect(
+                  metrics.scrollPaddingBottom,
+                  `${label} scrollPaddingBottom clears mobile nav`,
+                ).toBeGreaterThanOrEqual(metrics.mobileNavHeight + 12);
+              } else {
+                expect(metrics.scrollPaddingBottom, `${label} desktop scrollPaddingBottom`).toBe(0);
+              }
+            }
+          }
+
+          // 5. Verify 320x568 at 200% text size demotes oversized sticky chrome to static flow and zeroes scroll-padding
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: 320,
+            height: 568,
+            deviceScaleFactor: 2,
+            mobile: false,
+          });
+          await cdp.eval(`(async () => {
+            window.scrollTo(0, 0);
+            document.getElementById('mode-override').textContent = 'html { font-size: 200% !important; } * { transition: none !important; animation: none !important; }';
+            window.__harness.setForm(null);
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          })()`);
+
+          const demoted320 = await cdp.eval<{
+            demotedAttr: string | null;
+            headerPosition: string;
+            navPosition: string;
+            scrollPaddingTop: string;
+            scrollPaddingBottom: string;
+          }>(`(() => {
+            const shell = document.querySelector('[data-sticky-shell]');
+            const header = shell.querySelector(':scope > header');
+            const nav = shell.querySelector(':scope > nav[aria-label="Mobile navigation"]');
+            const rootCs = getComputedStyle(document.documentElement);
+            return {
+              demotedAttr: shell.getAttribute('data-sticky-demoted'),
+              headerPosition: getComputedStyle(header).position,
+              navPosition: getComputedStyle(nav).position,
+              scrollPaddingTop: rootCs.scrollPaddingTop,
+              scrollPaddingBottom: rootCs.scrollPaddingBottom,
+            };
+          })()`);
+          expect(demoted320).toEqual({
+            demotedAttr: "true",
+            headerPosition: "static",
+            navPosition: "static",
+            scrollPaddingTop: "0px",
+            scrollPaddingBottom: "0px",
+          });
+
+          // 3. Verify Escape overlay precedence (openReadMenuId, PopoverDialog, ModalDialog, <select>) and focus-preserving toast dismissal
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: 1280,
+            height: 800,
+            deviceScaleFactor: 2,
+            mobile: false,
+          });
+          await cdp.eval(`(() => {
+            document.getElementById('mode-override').textContent = '';
+            window.scrollTo(0, 0);
+            window.__harness.setForm({
+              id: 101,
+              undo_id: 902,
+              message: 'Saved The Long Way to a Small, Angry Planet.',
+            });
+            window.__harness.setForm({
+              message: 'Librarr connection settings saved.',
+            });
+            document
+              .querySelectorAll('[data-sticky-toast-stack] [role="group"]')
+              .forEach((group) =>
+                group.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true })),
+              );
+            window.dispatchEvent(new Event('resize'));
+          })()`);
+          await new Promise((r) => setTimeout(r, 30));
+
+          // Both undoBanner and transientNotice are active inside [data-sticky-toast-stack]
+          expect(
+            await cdp.eval<number>(
+              "document.querySelectorAll('[data-sticky-toast-stack] [role=\"group\"]:not([inert])').length",
+            ),
+          ).toBe(2);
+
+          // 3a. openReadMenuId takes precedence over toast dismissal
+          await cdp.eval(`document.querySelector('button[aria-controls="read-menu-panel-101"]').click()`);
+          expect(
+            await cdp.eval<string>(
+              "document.querySelector('button[aria-controls=\"read-menu-panel-101\"]').getAttribute('aria-expanded')",
+            ),
+          ).toBe("true");
+          await pressKey("Escape");
+          await new Promise((r) => setTimeout(r, 25));
+          expect(
+            await cdp.eval<string>(
+              "document.querySelector('button[aria-controls=\"read-menu-panel-101\"]').getAttribute('aria-expanded')",
+            ),
+          ).toBe("false");
+          expect(
+            await cdp.eval<number>(
+              "document.querySelectorAll('[data-sticky-toast-stack] [role=\"group\"]:not([inert])').length",
+            ),
+          ).toBe(2);
+
+          // 3b. PopoverDialog takes precedence over toast dismissal
+          await cdp.eval(`document.querySelector('button[aria-label="Open profile menu"]').click()`);
+          expect(
+            await cdp.eval<boolean>(
+              "Boolean(document.querySelector('[data-popover-root][data-popover-open=\"true\"]'))",
+            ),
+          ).toBe(true);
+          await pressKey("Escape");
+          await new Promise((r) => setTimeout(r, 25));
+          expect(
+            await cdp.eval<boolean>(
+              "Boolean(document.querySelector('[data-popover-root][data-popover-open=\"true\"]'))",
+            ),
+          ).toBe(false);
+          expect(
+            await cdp.eval<number>(
+              "document.querySelectorAll('[data-sticky-toast-stack] [role=\"group\"]:not([inert])').length",
+            ),
+          ).toBe(2);
+
+          // 3c. ModalDialog takes precedence over toast dismissal
+          await cdp.eval(`(async () => {
+            document.querySelector('button[aria-controls="read-menu-panel-101"]').click();
+            await new Promise((r) => setTimeout(r, 20));
+            document.querySelector('#read-menu-panel-101 button[aria-label^="Mark Read:"]').click();
+            for (let i = 0; i < 30 && !document.querySelector('dialog[open]'); i++) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
+          })()`);
+          expect(
+            await cdp.eval<boolean>("Boolean(document.querySelector('dialog[open]'))"),
+          ).toBe(true);
+          await pressKey("Escape");
+          await new Promise((r) => setTimeout(r, 35));
+          expect(
+            await cdp.eval<boolean>("Boolean(document.querySelector('dialog[open]'))"),
+          ).toBe(false);
+          expect(
+            await cdp.eval<number>(
+              "document.querySelectorAll('[data-sticky-toast-stack] [role=\"group\"]:not([inert])').length",
+            ),
+          ).toBe(2);
+
+          // 3d. Focused native <select> yields Escape without dismissing toasts
+          await cdp.eval(`(() => {
+            const selectEl = document.querySelector('#main-content select');
+            selectEl.focus();
+          })()`);
+          await pressKey("Escape");
+          await new Promise((r) => setTimeout(r, 25));
+          expect(
+            await cdp.eval<number>(
+              "document.querySelectorAll('[data-sticky-toast-stack] [role=\"group\"]:not([inert])').length",
+            ),
+          ).toBe(2);
+
+          // 3e. Escape from a standard button in #main-content dismisses BOTH undoBanner & transientNotice without moving focus
+          const beforeFocusLabel = await cdp.eval<string>(`(() => {
+            const btn = document.querySelector('#main-content button[aria-label^="Pass on "]');
+            btn.focus();
+            return document.activeElement?.getAttribute('aria-label') ?? '';
+          })()`);
+          expect(beforeFocusLabel.startsWith("Pass on ")).toBe(true);
+          await pressKey("Escape");
+          await new Promise((r) => setTimeout(r, 220));
+          const afterEscape = await cdp.eval<{
+            toastStackPresent: boolean;
+            activeLabel: string;
+          }>(`(() => ({
+            toastStackPresent: Boolean(document.querySelector('[data-sticky-toast-stack]')),
+            activeLabel: document.activeElement?.getAttribute('aria-label') ?? '',
+          }))()`);
+          expect(afterEscape).toEqual({
+            toastStackPresent: false,
+            activeLabel: beforeFocusLabel,
+          });
+
+          // 4. Client-side view switch clears stale undoBanner
+          await cdp.eval(`(() => {
+            window.__harness.setForm({
+              id: 101,
+              undo_id: 903,
+              message: 'Moved book from Discover.',
+            });
+          })()`);
+          expect(
+            await cdp.eval<boolean>("Boolean(document.querySelector('[data-sticky-toast-stack]'))"),
+          ).toBe(true);
+          await cdp.eval(`(() => {
+            const savedNavBtn = Array.from(document.querySelectorAll('nav[aria-label="Primary navigation"] button'))
+              .find((b) => (b.textContent || '').includes('Shortlist') || (b.textContent || '').includes('Saved'));
+            savedNavBtn.click();
+          })()`);
+          await new Promise((r) => setTimeout(r, 220));
+          expect(
+            await cdp.eval<boolean>("Boolean(document.querySelector('[data-sticky-toast-stack]'))"),
+          ).toBe(false);
+
+          // 6. Tab and Shift+Tab sweeps across all 5 reader views from 100% to 200% text size record 0 completely hidden controls
+          const sweepViews = [
+            { view: "discover", navMatch: "Discover" },
+            { view: "saved", navMatch: "Saved" },
+            { view: "decisions", navMatch: "History" },
+            { view: "sources", navMatch: "Sources" },
+            { view: "settings", navMatch: "Settings" },
+          ] as const;
+
+          const runFocusSweep = async (label: string) => {
+            const count = await cdp.eval<number>(`(() => {
+              const focusable = Array.from(
+                document.querySelectorAll(
+                  'a[href], button:not(:disabled), input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])',
+                ),
+              ).filter((el) => {
+                if (el.closest('[hidden]') || el.closest('dialog:not([open])')) return false;
+                const cs = getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+                if (el.classList.contains('sr-only')) return true;
+                return el.getClientRects().length > 0;
+              });
+              return focusable.length;
+            })()`);
+
+            const checkActiveNotCompletelyHidden = async (dir: string, step: number) => {
+              const hidden = await cdp.eval<string | null>(`(async () => {
+                const evaluateActive = () => {
+                  const active = document.activeElement;
+                  if (!active || active === document.body || active === document.documentElement) {
+                    return null;
+                  }
+                  const visual =
+                    active.classList.contains('sr-only') && active.closest('label')
+                      ? active.closest('label')
+                      : active;
+                  const rect = visual.getBoundingClientRect();
+                  if (rect.width <= 0 || rect.height <= 0) return null;
+
+                  const vw = window.innerWidth;
+                  const vh = window.innerHeight;
+                  const clampedLeft = Math.max(1, Math.min(vw - 2, rect.left + 2));
+                  const clampedRight = Math.max(1, Math.min(vw - 2, rect.right - 2));
+                  const clampedTop = Math.max(1, Math.min(vh - 2, rect.top + 2));
+                  const clampedBottom = Math.max(1, Math.min(vh - 2, rect.bottom - 2));
+                  const cx = Math.max(1, Math.min(vw - 2, (rect.left + rect.right) / 2));
+                  const cy = Math.max(1, Math.min(vh - 2, (rect.top + rect.bottom) / 2));
+
+                  if (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw) {
+                    const rootCs = getComputedStyle(document.documentElement);
+                    const shell = document.querySelector('[data-sticky-shell]');
+                    return (
+                      'offscreen:' +
+                      (active.getAttribute('aria-label') || active.textContent || active.tagName).trim().slice(0, 60) +
+                      ' [rect=' + Math.round(rect.top) + '..' + Math.round(rect.bottom) +
+                      ' vh=' + vh + ' scrollY=' + Math.round(window.scrollY) +
+                      ' spTop=' + rootCs.scrollPaddingTop +
+                      ' demoted=' + shell?.getAttribute('data-sticky-demoted') + ']'
+                    );
+                  }
+
+                  const pts = [
+                    [cx, cy],
+                    [clampedLeft, clampedTop],
+                    [clampedRight, clampedTop],
+                    [clampedLeft, clampedBottom],
+                    [clampedRight, clampedBottom],
+                  ];
+                  const labelAnc = visual.closest('label');
+                  for (const [px, py] of pts) {
+                    if (px < rect.left - 1 || px > rect.right + 1 || py < rect.top - 1 || py > rect.bottom + 1) {
+                      continue;
+                    }
+                    const topEl = document.elementFromPoint(px, py);
+                    if (!topEl) continue;
+                    if (
+                      topEl === visual ||
+                      visual.contains(topEl) ||
+                      topEl.contains(visual) ||
+                      (labelAnc && labelAnc.contains(topEl))
+                    ) {
+                      return null;
+                    }
+                  }
+                  const topCenter = document.elementFromPoint(cx, cy);
+                  const rootCs = getComputedStyle(document.documentElement);
+                  const shell = document.querySelector('[data-sticky-shell]');
+                  const hdr = shell?.querySelector(':scope > header')?.getBoundingClientRect();
+                  return (
+                    'obscured:' +
+                    (active.getAttribute('aria-label') || active.textContent || active.tagName)
+                      .trim()
+                      .replace(/\\s+/g, ' ')
+                      .slice(0, 50) +
+                    ' by ' +
+                    (topCenter ? topCenter.tagName + '.' + (topCenter.className || '').toString().slice(0, 40) : 'none') +
+                    ' [rect=' + Math.round(rect.top) + '..' + Math.round(rect.bottom) +
+                    ' hdrBottom=' + Math.round(hdr?.bottom ?? -1) +
+                    ' scrollY=' + Math.round(window.scrollY) +
+                    ' spTop=' + rootCs.scrollPaddingTop +
+                    ' spBot=' + rootCs.scrollPaddingBottom +
+                    ' demoted=' + shell?.getAttribute('data-sticky-demoted') + ']'
+                  );
+                };
+
+                let problem = evaluateActive();
+                for (let retry = 0; problem && retry < 6; retry++) {
+                  await new Promise((r) => requestAnimationFrame(r));
+                  problem = evaluateActive();
+                }
+                return problem;
+              })()`);
+              if (hidden) {
+                throw new Error(`${label} [${dir} step ${step}] ${hidden}`);
+              }
+            };
+
+            await cdp.eval(`(async () => {
+              document.body.tabIndex = -1;
+              document.body.focus({ preventScroll: true });
+              document.body.removeAttribute('tabindex');
+              window.scrollTo(0, 0);
+              await new Promise((r) => requestAnimationFrame(r));
+            })()`);
+            const steps = Math.min(count + 2, 60);
+            for (let step = 0; step < steps; step++) {
+              await pressKey("Tab");
+              await checkActiveNotCompletelyHidden("Tab", step);
+            }
+            for (let step = 0; step < steps; step++) {
+              await pressKey("Tab", { shift: true });
+              await checkActiveNotCompletelyHidden("Shift+Tab", step);
+            }
+          };
+
+          const sweepConfigs = [
+            { width: 375, height: 812, fontPct: 100, withToast: true },
+            { width: 375, height: 812, fontPct: 200, withToast: true },
+            { width: 320, height: 568, fontPct: 200, withToast: false },
+            { width: 1280, height: 800, fontPct: 200, withToast: true },
+          ];
+
+          for (const cfg of sweepConfigs) {
+            await cdp.send("Emulation.setDeviceMetricsOverride", {
+              width: cfg.width,
+              height: cfg.height,
+              deviceScaleFactor: 2,
+              mobile: false,
+            });
+            await cdp.eval(`(async () => {
+              document.getElementById('mode-override').textContent = ${JSON.stringify(
+                `${cfg.fontPct === 100 ? "" : `html { font-size: ${cfg.fontPct}% !important; } `}* { transition: none !important; animation: none !important; }`,
+              )};
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            })()`);
+
+            for (const { view, navMatch } of sweepViews) {
+              await cdp.eval(`(() => {
+                const mobileBtn = Array.from(document.querySelectorAll('nav[aria-label="Mobile navigation"] button'))
+                  .find((b) => (b.textContent || '').includes(${JSON.stringify(navMatch)}));
+                const desktopBtn = Array.from(document.querySelectorAll('nav[aria-label="Primary navigation"] button'))
+                  .find((b) => (b.textContent || '').includes(${JSON.stringify(
+                    navMatch === "Saved" ? "Shortlist" : navMatch,
+                  )}) || (b.textContent || '').includes(${JSON.stringify(navMatch)}));
+                const target = ${cfg.width < 768 ? "mobileBtn" : "desktopBtn"};
+                target.click();
+              })()`);
+              if (cfg.withToast) {
+                const immediateDemoted = await cdp.eval<string | null>(`(() => {
+                  window.__harness.setForm({
+                    message: 'Active notification during focus sweep (${view}).',
+                  });
+                  document
+                    .querySelectorAll('[data-sticky-toast-stack] [role="group"]')
+                    .forEach((group) =>
+                      group.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true })),
+                    );
+                  return document.querySelector('[data-sticky-shell]')?.getAttribute('data-sticky-demoted') ?? null;
+                })()`);
+                if (cfg.width === 1280 && cfg.height === 800) {
+                  expect(
+                    immediateDemoted,
+                    `1280x800@${cfg.fontPct}%:${view} toast replacement must not falsely demote sticky shell`,
+                  ).toBeNull();
+                }
+              } else {
+                await cdp.eval(`window.__harness.setForm(null)`);
+              }
+              await cdp.eval(`(async () => {
+                const deadline = performance.now() + 1200;
+                while (performance.now() < deadline) {
+                  const views = document.querySelectorAll('[data-view]').length;
+                  const viewLoading = Boolean(
+                    document.querySelector(
+                      '[data-view="sources"] > [aria-busy="true"], [data-view="settings"] > [aria-busy="true"]',
+                    ),
+                  );
+                  const headerLeaving = Boolean(document.querySelector('[data-sticky-shell] > header [inert]'));
+                  const toastLeaving = Boolean(document.querySelector('[data-sticky-toast-stack] [inert]'));
+                  if (views <= 1 && !viewLoading && !headerLeaving && !toastLeaving) break;
+                  await new Promise((r) => requestAnimationFrame(r));
+                }
+                await new Promise((r) => requestAnimationFrame(r));
+              })()`);
+              await runFocusSweep(`${cfg.width}x${cfg.height}@${cfg.fontPct}%:${view}`);
+            }
+          }
+        });
+      });
+    },
+    90_000,
+  );
+
+  it(
+    "verifies single-owner ResizeObserver teardown, 320x256 reflow with visible toasts, focus jumps with a toast visible, and prefers-reduced-motion preferences in Chromium",
+    async () => {
+      const chromeBinary = resolveChromeBinary();
+      const assets = await buildRealComponentHarness();
+      const baseHomeData = createHomeFixtureData();
+      const homeData = {
+        ...baseHomeData,
+        backupStatus: null,
+        digestReview: { requested: false, ids: [], books: [] },
+        profile: {
+          ...baseHomeData.profile,
+          librar_url: "",
+          librar_connected: 0,
+          librarr_url: "",
+          librarr_api_key_set: false,
+        },
+      };
+
+      await withHarnessServer(assets, async (baseUrl) => {
+        await withHeadlessChrome(
+          chromeBinary,
+          async (cdp) => {
+            const pressKey = async (
+              key: "Tab" | "Escape",
+              { shift = false }: { shift?: boolean } = {},
+            ) => {
+              const vk = key === "Tab" ? 9 : 27;
+              const modifiers = shift ? 8 : 0;
+              await cdp.send("Input.dispatchKeyEvent", {
+                type: "keyDown",
+                key,
+                code: key,
+                windowsVirtualKeyCode: vk,
+                nativeVirtualKeyCode: vk,
+                modifiers,
+              });
+              await cdp.send("Input.dispatchKeyEvent", {
+                type: "keyUp",
+                key,
+                code: key,
+                windowsVirtualKeyCode: vk,
+                nativeVirtualKeyCode: vk,
+                modifiers,
+              });
+            };
+
+            // Instrument ResizeObserver before page scripts load to audit single-owner observation & teardown
+            await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+              source: `(() => {
+                const NativeRO = window.ResizeObserver;
+                const records = [];
+                window.__roAudit = records;
+                window.ResizeObserver = class AuditedResizeObserver extends NativeRO {
+                  constructor(cb) {
+                    super(cb);
+                    this.__rec = {
+                      observedTags: [],
+                      unobservedTags: [],
+                      activeCount: 0,
+                      disconnected: false,
+                    };
+                    records.push(this.__rec);
+                  }
+                  observe(target, opts) {
+                    const tag =
+                      target.getAttribute?.('data-sticky-toast-stack') !== null && target.hasAttribute?.('data-sticky-toast-stack')
+                        ? 'toast-stack'
+                        : target.id || target.getAttribute?.('aria-label') || target.tagName;
+                    this.__rec.observedTags.push(tag);
+                    this.__rec.activeCount += 1;
+                    return super.observe(target, opts);
+                  }
+                  unobserve(target) {
+                    const tag =
+                      target.hasAttribute?.('data-sticky-toast-stack')
+                        ? 'toast-stack'
+                        : target.id || target.getAttribute?.('aria-label') || target.tagName;
+                    this.__rec.unobservedTags.push(tag);
+                    this.__rec.activeCount = Math.max(0, this.__rec.activeCount - 1);
+                    return super.unobserve(target);
+                  }
+                  disconnect() {
+                    this.__rec.activeCount = 0;
+                    this.__rec.disconnected = true;
+                    return super.disconnect();
+                  }
+                };
+              })()`,
+            });
+
+            await cdp.send("Emulation.setDeviceMetricsOverride", {
+              width: 390,
+              height: 844,
+              deviceScaleFactor: 2,
+              mobile: false,
+            });
+            await cdp.send("Page.navigate", { url: baseUrl });
+
+            for (let attempt = 0; attempt < 300; attempt++) {
+              const ready = await cdp.eval<boolean>(
+                "typeof window.__harness?.mountRoute === 'function'",
+              );
+              if (ready) break;
+              await new Promise((r) => setTimeout(r, 50));
+            }
+
+            // 1. Genuine prefers-reduced-motion: reduce + focus jumps with a visible toast (including delayed /api/backups expansion)
+            await cdp.send("Emulation.setEmulatedMedia", {
+              features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+            });
+            await cdp.eval(
+              `window.__harness.mountRoute('home', { data: ${JSON.stringify(homeData)}, form: null }, { href: '${baseUrl}/?view=saved' })`,
+            );
+            await cdp.eval(`(() => {
+              document.getElementById('mode-override').textContent = '';
+              window.__harness.setForm({
+                message: 'Persistent connection notice while navigating Settings.',
+                error: true,
+              });
+              document
+                .querySelectorAll('[data-sticky-toast-stack] [role="group"]')
+                .forEach((group) =>
+                  group.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true })),
+                );
+            })()`);
+
+            const reducedMotionCheck = await cdp.eval<{
+              mediaMatches: boolean;
+              rootScrollBehavior: string;
+              leavingInertCountAfterReplace: number;
+            }>(`(async () => {
+              window.__harness.setForm({
+                message: 'Updated persistent notice with zero fly transition.',
+                error: true,
+              });
+              document
+                .querySelectorAll('[data-sticky-toast-stack] [role="group"]')
+                .forEach((group) =>
+                  group.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true })),
+                );
+              await new Promise((r) => requestAnimationFrame(r));
+              return {
+                mediaMatches: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+                rootScrollBehavior: getComputedStyle(document.documentElement).scrollBehavior,
+                leavingInertCountAfterReplace: document.querySelectorAll('[data-sticky-toast-stack] [inert]').length,
+              };
+            })()`);
+            expect(reducedMotionCheck).toEqual({
+              mediaMatches: true,
+              rootScrollBehavior: "auto",
+              leavingInertCountAfterReplace: 0,
+            });
+
+            // Click "Set up Librarr" on Shortlist with toast visible: jumps instantly under reduced-motion and stays clear after /api/backups expands
+            const librarrJump = await cdp.eval<{
+              immediateActiveId: string;
+              immediateHeadingTop: number;
+              immediateToastBottom: number;
+              backupExpanded: boolean;
+              settledHeadingTop: number;
+              settledToastBottom: number;
+            }>(`(async () => {
+              const setupBtn = Array.from(document.querySelectorAll('#main-content button')).find(
+                (b) => (b.textContent || '').includes('Set up Librarr'),
+              );
+              setupBtn.click();
+              for (let i = 0; i < 40 && !document.getElementById('librarr-settings'); i++) {
+                await new Promise((r) => requestAnimationFrame(r));
+              }
+              await new Promise((r) => requestAnimationFrame(r));
+              const immediateHeading = document.querySelector('#librarr-settings h2');
+              const immediateToast = document.querySelector('[data-sticky-toast-stack]');
+              const immediateActiveId = document.activeElement?.id ?? '';
+              const immediateHeadingTop = immediateHeading.getBoundingClientRect().top;
+              const immediateToastBottom = immediateToast.getBoundingClientRect().bottom;
+
+              for (let i = 0; i < 40; i++) {
+                if (document.querySelector('select[name="backupId"]')) break;
+                await new Promise((r) => setTimeout(r, 15));
+              }
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              const settledHeading = document.querySelector('#librarr-settings h2');
+              const settledToast = document.querySelector('[data-sticky-toast-stack]');
+              return {
+                immediateActiveId,
+                immediateHeadingTop,
+                immediateToastBottom,
+                backupExpanded: Boolean(document.querySelector('select[name="backupId"]')),
+                settledHeadingTop: settledHeading.getBoundingClientRect().top,
+                settledToastBottom: settledToast.getBoundingClientRect().bottom,
+              };
+            })()`);
+            expect(librarrJump.immediateActiveId).toBe("librarr-settings");
+            expect(librarrJump.immediateHeadingTop).toBeGreaterThanOrEqual(
+              librarrJump.immediateToastBottom,
+            );
+            expect(librarrJump.backupExpanded).toBe(true);
+            expect(librarrJump.settledHeadingTop).toBeGreaterThanOrEqual(
+              librarrJump.settledToastBottom,
+            );
+
+            // Programmatic focus({ preventScroll: true }) jumps on Discover with a visible toast clear both top toast and mobile bottom nav
+            const programmaticFocusJumps = await cdp.eval<{
+              afterTopJumpTop: number;
+              toastBottom: number;
+              afterBottomJumpBottom: number;
+              navTop: number;
+            }>(`(async () => {
+              const discoverNav = Array.from(
+                document.querySelectorAll('nav[aria-label="Mobile navigation"] button'),
+              ).find((b) => (b.textContent || '').includes('Discover'));
+              discoverNav.click();
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              window.__harness.setForm({
+                id: 101,
+                undo_id: 950,
+                message: 'Shortlisted book while testing focus jumps.',
+              });
+              await new Promise((r) => requestAnimationFrame(r));
+
+              const passBtn = document.querySelector('#main-content button[aria-label^="Pass on "]');
+              const toast = document.querySelector('[data-sticky-toast-stack]');
+              const nav = document.querySelector('nav[aria-label="Mobile navigation"]');
+
+              // Scroll so passBtn sits tucked behind the visible toast stack, then focus({ preventScroll: true })
+              const initialRect = passBtn.getBoundingClientRect();
+              const toastRect = toast.getBoundingClientRect();
+              window.scrollBy(0, Math.round(initialRect.top - (toastRect.top + 8)));
+              if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+              passBtn.focus({ preventScroll: true });
+              await new Promise((r) => requestAnimationFrame(r));
+              const afterTopJumpTop = passBtn.getBoundingClientRect().top;
+              const afterTopToastBottom = toast.getBoundingClientRect().bottom;
+
+              // Position passBtn tucked behind mobile bottom <nav>, then blur + focus({ preventScroll: true })
+              const currentRect = passBtn.getBoundingClientRect();
+              const navRect = nav.getBoundingClientRect();
+              const scrollUpNeeded = (navRect.top + 10) - currentRect.top;
+              window.scrollTo(0, Math.max(0, Math.round(window.scrollY - scrollUpNeeded)));
+              if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+              passBtn.focus({ preventScroll: true });
+              await new Promise((r) => requestAnimationFrame(r));
+
+              return {
+                afterTopJumpTop,
+                toastBottom: afterTopToastBottom,
+                afterBottomJumpBottom: passBtn.getBoundingClientRect().bottom,
+                navTop: nav.getBoundingClientRect().top,
+              };
+            })()`);
+            expect(programmaticFocusJumps.afterTopJumpTop).toBeGreaterThanOrEqual(
+              programmaticFocusJumps.toastBottom - 0.5,
+            );
+            expect(programmaticFocusJumps.afterBottomJumpBottom).toBeLessThanOrEqual(
+              programmaticFocusJumps.navTop + 0.5,
+            );
+
+            // 2. Verify single-owner ResizeObserver reuse when opening compact ThemePicker + toast unobserve on dismiss
+            const observerBeforePicker = await cdp.eval<number>(
+              "window.__roAudit.filter((r) => r.observedTags.includes('HEADER')).length",
+            );
+            expect(observerBeforePicker).toBe(1);
+            await cdp.eval(`(() => {
+              document.querySelector('button[aria-label="Open profile menu"]').click();
+              document.querySelector('#profile-menu-panel button[aria-label="Choose appearance"]').click();
+            })()`);
+            await new Promise((r) => setTimeout(r, 25));
+            const observerDuringPicker = await cdp.eval<number>(
+              "window.__roAudit.filter((r) => r.observedTags.includes('HEADER')).length",
+            );
+            expect(observerDuringPicker).toBe(1);
+            await cdp.eval(`(() => {
+              document.querySelector('button[aria-label="Close appearance picker"]').click();
+              document.querySelector('button[aria-label="Open profile menu"]').click();
+            })()`);
+
+            // 3. 320x256 WCAG 1.4.10 reflow with BOTH undoBanner & transientNotice visible
+            await cdp.send("Emulation.setDeviceMetricsOverride", {
+              width: 320,
+              height: 256,
+              deviceScaleFactor: 2,
+              mobile: false,
+            });
+            await cdp.eval(`(async () => {
+              window.scrollTo(0, 0);
+              window.__harness.setForm({
+                id: 101,
+                undo_id: 951,
+                message: 'Saved https://books.example.org/extremely-long-unbroken-reflow-check-segment-2026 to shortlist.',
+              });
+              window.__harness.setForm({
+                message: 'Feed sync warning for https://feeds.example.org/very-long-unbroken-endpoint-path-320x256.',
+                error: true,
+              });
+              document
+                .querySelectorAll('[data-sticky-toast-stack] [role="group"]')
+                .forEach((group) =>
+                  group.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true })),
+                );
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            })()`);
+
+            const reflow320x256 = await cdp.eval<{
+              demoted: string | null;
+              headerPos: string;
+              navPos: string;
+              toastPos: string;
+              mainOverflowY: string;
+              scrollPaddingTop: string;
+              scrollPaddingBottom: string;
+              docScrollWidth: number;
+              toastCardsRendered: number;
+            }>(`(() => {
+              const shell = document.querySelector('[data-sticky-shell]');
+              const header = shell.querySelector(':scope > header');
+              const main = shell.querySelector('#main-content');
+              const nav = shell.querySelector(':scope > nav[aria-label="Mobile navigation"]');
+              const toast = shell.querySelector('[data-sticky-toast-stack]');
+              const rootCs = getComputedStyle(document.documentElement);
+              return {
+                demoted: shell.getAttribute('data-sticky-demoted'),
+                headerPos: getComputedStyle(header).position,
+                navPos: getComputedStyle(nav).position,
+                toastPos: getComputedStyle(toast).position,
+                mainOverflowY: getComputedStyle(main).overflowY,
+                scrollPaddingTop: rootCs.scrollPaddingTop,
+                scrollPaddingBottom: rootCs.scrollPaddingBottom,
+                docScrollWidth: document.documentElement.scrollWidth,
+                toastCardsRendered: toast.querySelectorAll('[role="group"]').length,
+              };
+            })()`);
+            expect(reflow320x256.demoted).toBe("true");
+            expect(reflow320x256.headerPos).toBe("static");
+            expect(reflow320x256.navPos).toBe("static");
+            expect(reflow320x256.toastPos).toBe("static");
+            expect(reflow320x256.mainOverflowY).toBe("visible");
+            expect(reflow320x256.scrollPaddingTop).toBe("0px");
+            expect(reflow320x256.scrollPaddingBottom).toBe("0px");
+            expect(reflow320x256.docScrollWidth).toBeLessThanOrEqual(320);
+            expect(reflow320x256.toastCardsRendered).toBe(2);
+
+            // Tab & Shift+Tab across 320x256 with active toast stack visible leaves 0 controls obscured or offscreen
+            await cdp.eval(`(() => {
+              document.body.tabIndex = -1;
+              document.body.focus({ preventScroll: true });
+              document.body.removeAttribute('tabindex');
+              window.scrollTo(0, 0);
+            })()`);
+            for (const shift of [false, true]) {
+              for (let step = 0; step < 24; step++) {
+                await pressKey("Tab", { shift });
+                const issue = await cdp.eval<string | null>(`(() => {
+                  const active = document.activeElement;
+                  if (!active || active === document.body || active === document.documentElement) return null;
+                  const visual = active.classList.contains('sr-only') && active.closest('label') ? active.closest('label') : active;
+                  const rect = visual.getBoundingClientRect();
+                  if (rect.width <= 0 || rect.height <= 0) return null;
+                  if (rect.bottom <= 0 || rect.top >= window.innerHeight) {
+                    return 'offscreen:' + (active.getAttribute('aria-label') || active.textContent || active.tagName).trim().slice(0, 40);
+                  }
+                  const cx = Math.max(1, Math.min(window.innerWidth - 2, (rect.left + rect.right) / 2));
+                  const cy = Math.max(1, Math.min(window.innerHeight - 2, (rect.top + rect.bottom) / 2));
+                  const hit = document.elementFromPoint(cx, cy);
+                  if (hit && (hit === visual || visual.contains(hit) || hit.contains(visual))) return null;
+                  return 'obscured:' + (active.getAttribute('aria-label') || active.textContent || active.tagName).trim().slice(0, 40);
+                })()`);
+                expect(issue, `320x256 ${shift ? "Shift+Tab" : "Tab"} step ${step}`).toBeNull();
+              }
+            }
+
+            // Dismissing toasts via Escape unobserves toast-stack while shell stays mounted
+            await pressKey("Escape");
+            await new Promise((r) => setTimeout(r, 30));
+            const toastUnobserved = await cdp.eval<boolean>(
+              "window.__roAudit.some((r) => r.observedTags.includes('HEADER') && r.unobservedTags.includes('toast-stack'))",
+            );
+            expect(toastUnobserved).toBe(true);
+
+            // 4. ResizeObserver teardown on route unmount -> standalone /login leaves zero active shell observers or root vars
+            await cdp.eval(
+              `window.__harness.mountRoute('login', { data: { setupRequired: false, oidc: { enabled: false, providerName: '' } }, form: null }, { href: '${baseUrl}/login' })`,
+            );
+            await new Promise((r) => setTimeout(r, 25));
+            const teardownAudit = await cdp.eval<{
+              shellObserverDisconnected: boolean;
+              activeObserversRemaining: number;
+              rootScrollPaddingTopVar: string;
+              rootScrollPaddingBottomVar: string;
+              computedScrollPaddingTop: string;
+            }>(`(() => {
+              const shellObs = window.__roAudit.find((r) => r.observedTags.includes('HEADER'));
+              const rootStyle = document.documentElement.style;
+              return {
+                shellObserverDisconnected: Boolean(shellObs?.disconnected),
+                activeObserversRemaining: window.__roAudit.filter((r) => !r.disconnected).length,
+                rootScrollPaddingTopVar: rootStyle.getPropertyValue('--sticky-shell-scroll-padding-top'),
+                rootScrollPaddingBottomVar: rootStyle.getPropertyValue('--sticky-shell-scroll-padding-bottom'),
+                computedScrollPaddingTop: getComputedStyle(document.documentElement).scrollPaddingTop,
+              };
+            })()`);
+            expect(teardownAudit).toEqual({
+              shellObserverDisconnected: true,
+              activeObserversRemaining: 0,
+              rootScrollPaddingTopVar: "",
+              rootScrollPaddingBottomVar: "",
+              computedScrollPaddingTop: "auto",
+            });
+          },
+          { disableSmoothScrolling: false },
+        );
+      });
+    },
+    90_000,
   );
 });

@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   canRunDigestNow,
   canTestDigestChannel,
+  hasSavedDigestChannelCredentials,
   hasUnsavedDigestChanges,
   shouldShowDigestTestButton,
+  visibleDigestDeliveries,
   type DigestFormDraft,
   type SavedDigestSettings,
 } from "./digest-ui";
@@ -89,5 +91,97 @@ describe("digest settings dirty guard and action controls", () => {
     expect(hasUnsavedDigestChanges(saved, draft)).toBe(true);
     expect(canTestDigestChannel(saved, draft, "discord")).toBe(false);
     expect(canRunDigestNow(saved, draft)).toBe(false);
+  });
+
+  it("tracks off-schedule Discord and SMTP credential edits and allows testing saved off-schedule channels", () => {
+    const saved = baseSaved();
+    const draft = draftFromSaved(saved);
+
+    // Typing a Discord webhook while the Discord schedule switch stays off marks form dirty.
+    draft.discordWebhook = "https://discord.com/api/webhooks/123/off-schedule";
+    expect(draft.discord).toBe(false);
+    expect(hasUnsavedDigestChanges(saved, draft)).toBe(true);
+    expect(canTestDigestChannel(saved, draft, "discord")).toBe(false);
+
+    // Reset webhook and type SMTP password while Email switch stays off.
+    draft.discordWebhook = "";
+    draft.smtpPassword = "smtp-app-password";
+    expect(draft.email).toBe(false);
+    expect(hasUnsavedDigestChanges(saved, draft)).toBe(true);
+
+    // Once credentials are saved off-schedule (channels = []), channel tests are shown & enabled, while Run now stays disabled.
+    const savedOffSchedule: SavedDigestSettings = {
+      ...baseSaved(),
+      channels: [],
+      discord_webhook_set: true,
+      email_to: "reader@example.com",
+      email_from: "bookward@example.com",
+      smtp_host: "smtp.example.com",
+    };
+    const cleanDraft = draftFromSaved(savedOffSchedule);
+    expect(hasSavedDigestChannelCredentials(savedOffSchedule, "discord")).toBe(true);
+    expect(hasSavedDigestChannelCredentials(savedOffSchedule, "email")).toBe(true);
+    expect(shouldShowDigestTestButton(savedOffSchedule, cleanDraft, "discord")).toBe(true);
+    expect(shouldShowDigestTestButton(savedOffSchedule, cleanDraft, "email")).toBe(true);
+    expect(canTestDigestChannel(savedOffSchedule, cleanDraft, "discord")).toBe(true);
+    expect(canTestDigestChannel(savedOffSchedule, cleanDraft, "email")).toBe(true);
+    expect(canRunDigestNow(savedOffSchedule, cleanDraft)).toBe(false);
+  });
+
+  it("returns per-channel weekly deliveries in stable order and excludes legacy test-* rows", () => {
+    const withChannels: SavedDigestSettings = {
+      ...baseSaved(),
+      last_delivery: {
+        id: "email-1",
+        period_key: "2026-W47",
+        channel: "email",
+        status: "failed",
+        error: "SMTP timeout",
+      },
+      channel_deliveries: {
+        discord: {
+          id: "discord-1",
+          period_key: "2026-W47",
+          channel: "discord",
+          status: "sent",
+          error: null,
+        },
+        email: {
+          id: "email-1",
+          period_key: "2026-W47",
+          channel: "email",
+          status: "failed",
+          error: "SMTP timeout",
+        },
+      },
+    };
+    expect(visibleDigestDeliveries(withChannels).map((d) => `${d.channel}:${d.status}`)).toEqual([
+      "discord:sent",
+      "email:failed",
+    ]);
+
+    const legacyFallback: SavedDigestSettings = {
+      ...baseSaved(),
+      last_delivery: {
+        id: "discord-legacy",
+        period_key: "2026-W46",
+        channel: "discord",
+        status: "sent",
+        error: null,
+      },
+    };
+    expect(visibleDigestDeliveries(legacyFallback).map((d) => d.id)).toEqual(["discord-legacy"]);
+
+    const legacyTestRow: SavedDigestSettings = {
+      ...baseSaved(),
+      last_delivery: {
+        id: "test-row",
+        period_key: "test-20261128000000",
+        channel: "discord",
+        status: "sent",
+        error: null,
+      },
+    };
+    expect(visibleDigestDeliveries(legacyTestRow)).toEqual([]);
   });
 });
