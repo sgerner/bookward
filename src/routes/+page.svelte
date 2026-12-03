@@ -51,6 +51,7 @@
     type CatalogQuality,
   } from "#lib/catalog-quality.js";
   import {
+    createLibrarrWaitlistSubmit,
     createLogoutSubmit,
     createMarkReadSubmit,
     createPendingActionSubmit,
@@ -126,6 +127,18 @@
   } from "#lib/page-state.js";
   import type { MappedOverviewSlicePayload } from "#lib/server/overview.js";
   import bookwardMark from "#lib/assets/bookward-mark.svg";
+  import {
+    buildReadDeletionFocusTargets,
+    formatReadRemovalConfirmation,
+    preserveFocusAfterReadDeletion,
+    shouldWarnGoodreadsFeedSync,
+    type ReadingHistoryDeleteTarget,
+    type RestoredCandidateSummary,
+  } from "#lib/reading-history-delete.js";
+  import {
+    getSharedRatingSession,
+    removeCachedReadingHistoryItem,
+  } from "#lib/components/reader/shared-rating-session.js";
   import type {
     ActionDeltaPayload,
     ActionResponseData,
@@ -138,10 +151,12 @@
     PageHistoryItem,
     PageProfile,
     PageSource,
+    RemoveReadBookItem,
   } from "#lib/components/reader/types.js";
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
   import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
+  import type RemoveReadModalType from "#lib/components/reader/RemoveReadModal.svelte";
   import type SettingsViewType from "#lib/components/reader/SettingsView.svelte";
   import type SourcesViewType from "#lib/components/reader/SourcesView.svelte";
 
@@ -256,6 +271,7 @@
   >(null);
   let MarkReadModalComponent = $state<typeof MarkReadModalType | null>(null);
   let LibrarrModalComponent = $state<typeof LibrarrModalType | null>(null);
+  let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
 
   let sourcesViewPromise: Promise<typeof SourcesViewType> | null = null;
   let settingsViewPromise: Promise<typeof SettingsViewType> | null = null;
@@ -378,6 +394,14 @@
   let markReadInitialHistorical = $state(false);
   let markReadError = $state("");
   let markReadOpener = $state<Element | null>(null);
+  let removeReadItem = $state<RemoveReadBookItem | null>(null);
+  let removeReadSurface = $state<"history" | "recent">("history");
+  let removeReadTargetStatus = $state<ReadingHistoryDeleteTarget>("discover");
+  let removeReadNextFocusId = $state<number | null>(null);
+  let removeReadOpener = $state<Element | null>(null);
+  let removeReadPending = $state(false);
+  let removeReadError = $state("");
+  let removeReadRestoreFocus = $state(true);
   let todayIsoDate = $state(formatLocalIsoDate());
   let browserTimeZone = $state(resolveBrowserTimeZone());
   let discoverSearch = $state("");
@@ -1230,7 +1254,9 @@
     sliceHydrationRetrySeq += 1;
   }
 
-  async function reloadActiveWorkspace() {
+  async function reloadActiveWorkspace(
+    options: { preserveReadingHistory?: boolean } = {},
+  ) {
     sliceHydrationGeneration += 1;
     sliceHydrationAbortController?.abort();
     sliceHydrationAbortController = null;
@@ -1238,7 +1264,9 @@
     discoverFilterAbortController = null;
     decisionQueryAbortController?.abort();
     decisionQueryAbortController = null;
-    resetReadingHistory();
+    if (!options.preserveReadingHistory) {
+      resetReadingHistory();
+    }
 
     if (typeof window === "undefined") {
       await refreshAll();
@@ -2397,6 +2425,42 @@
     });
   }
 
+  function submitLibrarrWaitlist(
+    bookId: number,
+    callbacks: {
+      setError: (message: string) => void;
+      setMessage: (message: string) => void;
+    },
+  ): SubmitFunction {
+    return createLibrarrWaitlistSubmit<ActionResponseData>({
+      bookId,
+      isPending,
+      setError: callbacks.setError,
+      setMessage: callbacks.setMessage,
+      setPending: withPending,
+      startOptimistic: optimisticImport,
+      onSuccess: (responseData) => {
+        const fallbackBook = allBooks.find((item) => item.id === bookId);
+        const fallbackMap = fallbackBook
+          ? new Map<number, PageBook>([[bookId, fallbackBook]])
+          : undefined;
+        applyActionDelta(responseData?.delta, fallbackMap, {
+          focusSnapshot: librarrFocusSnapshot,
+        });
+        const updatedStatus = responseData?.delta?.books?.find(
+          (entry) => entry.id === bookId,
+        )?.status;
+        if (
+          updatedStatus === "imported" ||
+          (!updatedStatus && fallbackBook?.status !== "read")
+        ) {
+          notifications.clearUndoForBook(bookId);
+          undoBookSnapshots.delete(bookId);
+        }
+      },
+    });
+  }
+
   function submitLogout(
     closePopover?: (restoreFocus?: boolean) => void,
   ): SubmitFunction {
@@ -2826,6 +2890,7 @@
 
     const id = Number(formData.get("id"));
     if (!Number.isInteger(id)) return undefined;
+    if (allBooks.find((item) => item.id === id)?.status === "read") return undefined;
     const change = optimisticBookStatus(id, "imported");
     return {
       commit: () => {
@@ -3412,6 +3477,215 @@
     librarrSearchOpen = false;
   }
 
+  const removeReadFallbackTargets = $derived(
+    buildReadDeletionFocusTargets({
+      surface: removeReadSurface,
+      nextFocusId: removeReadNextFocusId,
+      deletedId: removeReadItem?.id ?? null,
+    }),
+  );
+
+  function openRemoveRead(request: {
+    item: RemoveReadBookItem;
+    surface: "history" | "recent";
+    listIds: number[];
+    opener: HTMLElement;
+    modalComponent: typeof RemoveReadModalType;
+  }) {
+    const idx = request.listIds.indexOf(request.item.id);
+    const nextFocusId =
+      idx >= 0
+        ? (request.listIds[idx + 1] ?? request.listIds[idx - 1] ?? null)
+        : (request.listIds.find((id) => id !== request.item.id) ?? null);
+    RemoveReadModalComponent = request.modalComponent;
+    removeReadItem = request.item;
+    removeReadSurface = request.surface;
+    removeReadTargetStatus = "discover";
+    removeReadNextFocusId = nextFocusId;
+    removeReadOpener = request.opener;
+    removeReadPending = false;
+    removeReadError = "";
+    removeReadRestoreFocus = true;
+  }
+
+  function closeRemoveRead() {
+    if (removeReadPending) return;
+    removeReadItem = null;
+    removeReadError = "";
+  }
+
+  async function confirmRemoveRead() {
+    if (!removeReadItem || removeReadPending) return;
+    const item = removeReadItem;
+    const surface = removeReadSurface;
+    const targetStatus = removeReadTargetStatus;
+    const nextFocusId = removeReadNextFocusId;
+    removeReadPending = true;
+    removeReadError = "";
+    try {
+      const response = await fetch(`/api/reading-history/${item.id}`, {
+        method: "DELETE",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({ target_status: targetStatus }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        deleted_id?: number;
+        target_status?: string;
+        updated_candidate_ids?: number[];
+        restored_candidates?: RestoredCandidateSummary[];
+        still_suppressed_by_other_read?: boolean;
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Could not remove this book from read history.",
+          ),
+        );
+      }
+      const deletedId =
+        typeof payload.deleted_id === "number" ? payload.deleted_id : item.id;
+      const updatedCandidateIds = new Set(
+        Array.isArray(payload.updated_candidate_ids)
+          ? payload.updated_candidate_ids.filter(
+              (cid): cid is number => Number.isInteger(cid) && cid > 0,
+            )
+          : [],
+      );
+      const restoredCandidates = Array.isArray(payload.restored_candidates)
+        ? payload.restored_candidates
+        : [];
+      const stillSuppressed = Boolean(payload.still_suppressed_by_other_read);
+
+      removeReadRestoreFocus = false;
+      await tick();
+      removeReadPending = false;
+      removeReadItem = null;
+      removeReadError = "";
+
+      workspaceHistory = workspaceHistory.filter(
+        (entry) => entry.id !== deletedId,
+      );
+      workspaceReadCount = Math.max(0, workspaceReadCount - 1);
+      removeCachedReadingHistoryItem(readingHistoryCacheKey, deletedId);
+      getSharedRatingSession(sessionKey).notifyItemRemoved(deletedId);
+
+      const knownBookIds = new Set<number>();
+      for (const book of allBooks) knownBookIds.add(book.id);
+      for (const id of undoBookSnapshots.keys()) knownBookIds.add(id);
+
+      for (const rc of restoredCandidates) {
+        undoBookSnapshots.delete(rc.id);
+        notifications.clearUndoForBook(rc.id);
+      }
+      if (restoredCandidates.length > 0) {
+        const unknownShortlistRestored = restoredCandidates.filter(
+          (rc) =>
+            !knownBookIds.has(rc.id) &&
+            (rc.status === "saved" || rc.status === "imported"),
+        );
+        const newlyShortlistedUnknownCount = unknownShortlistRestored.filter(
+          (rc) => updatedCandidateIds.has(rc.id),
+        ).length;
+        const hasUnknownDiscoverRestored = restoredCandidates.some(
+          (rc) => !knownBookIds.has(rc.id) && rc.status === "recommended",
+        );
+        const currentShortlistTotal = shortlistTotalCount;
+
+        commitBookStatusDeltas(restoredCandidates);
+        let detachedChanged = false;
+        const cleanedDetached = new Map(detachedBooks);
+        for (const rc of restoredCandidates) {
+          if (rc.status === "new" && cleanedDetached.delete(rc.id)) {
+            detachedChanged = true;
+          }
+        }
+        if (detachedChanged) {
+          detachedBooks = cleanedDetached;
+        }
+
+        if (unknownShortlistRestored.length > 0) {
+          if (hydratedSlices.saved) {
+            hydratedSlices = { ...hydratedSlices, saved: false };
+            workspaceShortlistCount =
+              currentShortlistTotal + newlyShortlistedUnknownCount;
+            baselineShortlistIds = collectCommittedShortlistIds();
+          } else if (newlyShortlistedUnknownCount > 0) {
+            workspaceShortlistCount += newlyShortlistedUnknownCount;
+          }
+        }
+        if (hasUnknownDiscoverRestored && hydratedSlices.discover) {
+          hydratedSlices = { ...hydratedSlices, discover: false };
+        }
+      }
+
+      await tick();
+      preserveFocusAfterReadDeletion({
+        surface,
+        nextFocusId,
+        deletedId,
+      });
+      announceActionSuccess(
+        formatReadRemovalConfirmation({
+          title: item.title,
+          targetStatus,
+          restoredCandidates,
+          stillSuppressedByOtherRead: stillSuppressed,
+        }),
+      );
+
+      try {
+        await reloadActiveWorkspace({ preserveReadingHistory: true });
+        if (activeView === "discover" && hasActiveDiscoverFilter) {
+          reloadFilteredDiscover();
+        }
+        if (activeView === "decisions" && isQueriedDecisionMode) {
+          reloadQueriedDecisions();
+        }
+      } catch {
+        // Post-delete background slice refresh failure should not surface as a modal delete failure.
+      }
+      await tick();
+      if (isFocusLost()) {
+        preserveFocusAfterReadDeletion({
+          surface,
+          nextFocusId,
+          deletedId,
+        });
+      }
+    } catch (error) {
+      removeReadError =
+        error instanceof Error
+          ? error.message
+          : "Could not remove this book from read history.";
+      removeReadPending = false;
+      await tick();
+      if (typeof document !== "undefined") {
+        const dialogEl = document.getElementById("remove-read-dialog");
+        if (
+          dialogEl &&
+          (!document.activeElement ||
+            document.activeElement === dialogEl ||
+            !dialogEl.contains(document.activeElement))
+        ) {
+          resolveFocusTarget(
+            [
+              "[data-remove-read-submit]",
+              '[role="radio"][tabindex="0"]',
+              '[role="radio"]',
+            ],
+            dialogEl,
+          )?.focus({ preventScroll: true });
+        }
+      }
+    }
+  }
+
   function recordBookEvent(
     candidateId: number,
     eventType: "visible" | "detail_open" | "source_open" | "librarr_search",
@@ -3507,6 +3781,7 @@
     bookStatusOverrides = {};
     resetClientPagination();
     resetReadingHistory();
+    if (!removeReadPending) closeRemoveRead();
   });
 
   $effect(() => {
@@ -4226,7 +4501,8 @@
           use:stickyShellToast
           inert={Boolean(
             (markReadBook && MarkReadModalComponent) ||
-              (librarrSearchOpen && LibrarrModalComponent),
+              (librarrSearchOpen && LibrarrModalComponent) ||
+              (removeReadItem && RemoveReadModalComponent),
           )}
           class="pointer-events-none fixed inset-x-0 z-50 flex flex-col items-end gap-3 px-4 sm:inset-x-auto sm:right-5 sm:w-[min(26rem,calc(100vw-2.5rem))] sm:px-0"
         >
@@ -4925,6 +5201,7 @@
             {announceActionError}
             onHistoryItemRated={handleHistoryItemRated}
             onHistoryItemDateChanged={handleHistoryItemDateChanged}
+            onRequestRemoveRead={openRemoveRead}
           />
         {:else}
           <section
@@ -5083,6 +5360,7 @@
                 {announceActionSuccess}
                 {announceActionError}
                 onHistoryItemRated={handleHistoryItemRated}
+                onRequestRemoveRead={openRemoveRead}
                 onCatalogAuditCompleted={handleCatalogAuditCompleted}
                 {restoreFenced}
                 {restoreFenceDetail}
@@ -5177,14 +5455,34 @@
       configuredMediaType={configuredLibrarrMediaType}
       opener={librarrOpener}
       {resolveLibrarrFallback}
+      profileId={data.user?.profile_id}
       {profileHeaders}
       getRunId={getBookRunId}
+      {isPending}
+      {submitLibrarrWaitlist}
       {recordBookEvent}
       {announceActionSuccess}
       onBookImported={handleLibrarrBookImported}
       {motionDuration}
       {motionDelay}
       onClose={closeLibrarrSearch}
+    />
+  {/if}
+  {#if removeReadItem && RemoveReadModalComponent}
+    {@const RemoveReadModal = RemoveReadModalComponent}
+    <RemoveReadModal
+      item={removeReadItem}
+      bind:targetStatus={removeReadTargetStatus}
+      pending={removeReadPending}
+      error={removeReadError}
+      warnGoodreadsFeedSync={shouldWarnGoodreadsFeedSync(
+        workspaceProfile.goodreads_url,
+      )}
+      restoreFocus={removeReadRestoreFocus}
+      opener={removeReadOpener}
+      fallback={removeReadFallbackTargets}
+      onClose={closeRemoveRead}
+      onConfirm={() => void confirmRemoveRead()}
     />
   {/if}
 </div>
