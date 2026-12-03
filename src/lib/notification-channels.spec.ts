@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+	MAX_UNDO_BANNERS,
 	TRANSIENT_ERROR_DISMISS_MS,
 	TRANSIENT_NOTICE_DISMISS_MS,
 	createNotificationChannels,
@@ -206,7 +207,221 @@ describe('split notification channels', () => {
 		channels.destroy();
 	});
 
-	it('dismisses active undoBanner and transientNotice together via dismissAll in a single emission', () => {
+	it('retains a bounded stack of up to 3 per-book Undo banners and clears individual entries independently', () => {
+		expect(MAX_UNDO_BANNERS).toBe(3);
+		const channels = createNotificationChannels();
+
+		channels.applyForm({
+			message: 'Passed on this recommendation.',
+			id: 101,
+			undo_id: 1,
+			undo_label: 'passing on this book'
+		});
+		channels.applyForm({
+			message: 'Saved to your shortlist.',
+			id: 102,
+			undo_id: 2,
+			undo_label: 'shortlisting this book'
+		});
+		channels.applyForm({
+			message: 'Saved for maybe later.',
+			id: 103,
+			undo_id: 3,
+			undo_label: 'setting this book aside'
+		});
+
+		expect(channels.getState().undoBanners.map((b) => b.key)).toEqual([
+			'undo-3',
+			'undo-2',
+			'undo-1'
+		]);
+		expect(channels.getState().announcedUndo?.key).toBe('undo-3');
+
+		// Undoing the middle item ('undo-2') removes only book 102 while keeping 103 and 101.
+		channels.clearUndoKey('undo-2');
+		expect(channels.getState().undoBanners.map((b) => b.key)).toEqual(['undo-3', 'undo-1']);
+		expect(channels.getState().announcedUndo?.key).toBe('undo-3');
+
+		// Dismissing the newest item ('undo-3') clears announcedUndo instead of re-announcing 'undo-1'.
+		channels.dismissUndo('undo-3');
+		expect(channels.getState().undoBanners.map((b) => b.key)).toEqual(['undo-1']);
+		expect(channels.getState().announcedUndo).toBeNull();
+
+		// Adding 3 more distinct books caps visible stack at 3 newest items.
+		channels.applyForm({ message: 'Saved to your shortlist.', id: 104, undo_id: 4 });
+		channels.applyForm({ message: 'Passed on this recommendation.', id: 105, undo_id: 5 });
+		channels.applyForm({ message: 'Saved for maybe later.', id: 106, undo_id: 6 });
+		expect(channels.getState().undoBanners.map((b) => b.key)).toEqual([
+			'undo-6',
+			'undo-5',
+			'undo-4'
+		]);
+
+		// Marking book 105 read clears only its banner.
+		channels.clearUndoForBook(105);
+		expect(channels.getState().undoBanners.map((b) => b.key)).toEqual(['undo-6', 'undo-4']);
+
+		channels.destroy();
+	});
+
+	it('replaces or narrows stale Undo entries for the same book when a newer decision arrives', () => {
+		const channels = createNotificationChannels();
+
+		channels.applyForm({
+			message: '2 books added to your shortlist.',
+			undo_decisions: [
+				{ id: 7, decision_id: 21 },
+				{ id: 8, decision_id: 22 }
+			],
+			undo_label: 'shortlisting 2 books'
+		});
+		channels.applyForm({
+			message: 'Passed on this recommendation.',
+			id: 9,
+			undo_id: 23,
+			undo_label: 'passing on this book'
+		});
+		// Now book 7 is removed from shortlist (restored to Discover): stale decision 21 for book 7
+		// is narrowed out of the batch banner while book 8 (decision 22) and book 9 (decision 23) stay!
+		channels.applyForm({
+			message: 'Returned to Discover.',
+			id: 7,
+			undo_id: 24,
+			undo_label: 'restoring this book'
+		});
+
+		expect(channels.getState().undoBanners.map((b) => ({ key: b.key, ids: b.decisions }))).toEqual([
+			{ key: 'undo-24', ids: [{ id: 7, decision_id: 24 }] },
+			{ key: 'undo-23', ids: [{ id: 9, decision_id: 23 }] },
+			{ key: 'undo-22', ids: [{ id: 8, decision_id: 22 }] }
+		]);
+
+		// Acting again on single-book banner 9 replaces 'undo-23' with 'undo-25' at the top.
+		channels.applyForm({
+			message: 'Returned to Discover.',
+			id: 9,
+			undo_id: 25,
+			undo_label: 'restoring this book'
+		});
+		expect(channels.getState().undoBanners.map((b) => b.key)).toEqual([
+			'undo-25',
+			'undo-24',
+			'undo-22'
+		]);
+
+		channels.destroy();
+	});
+
+	it('tracks consecutive actions on one book while preserving unrelated Undo banners', () => {
+		const channels = createNotificationChannels(undefined, { profileId: 'owner' });
+
+		channels.applyForm({
+			message: 'Saved to your shortlist.',
+			id: 50,
+			undo_id: 301,
+			undo_label: 'shortlisting Book 50'
+		});
+		channels.applyForm({
+			message: 'Saved to your shortlist.',
+			id: 51,
+			undo_id: 302,
+			undo_label: 'shortlisting Book 51'
+		});
+		// Consecutive transitions on Book 51: saved -> maybe_later -> rejected -> recommended
+		channels.applyForm({
+			message: 'Saved for maybe later.',
+			id: 51,
+			undo_id: 303,
+			undo_label: 'setting Book 51 aside'
+		});
+		expect(channels.getState().undoBanners.map((b) => b.key)).toEqual(['undo-303', 'undo-301']);
+		expect(channels.getState().announcedUndo?.key).toBe('undo-303');
+
+		channels.applyForm({
+			message: 'Passed on this recommendation.',
+			id: 51,
+			undo_id: 304,
+			undo_label: 'passing on Book 51'
+		});
+		expect(channels.getState().undoBanners.map((b) => b.key)).toEqual(['undo-304', 'undo-301']);
+		expect(channels.getState().announcedUndo?.key).toBe('undo-304');
+
+		channels.applyForm({
+			message: 'Returned to Discover.',
+			id: 51,
+			undo_id: 305,
+			undo_label: 'restoring Book 51'
+		});
+		expect(channels.getState().undoBanners).toEqual([
+			expect.objectContaining({
+				key: 'undo-305',
+				profileId: 'owner',
+				decisions: [{ id: 51, decision_id: 305 }]
+			}),
+			expect.objectContaining({
+				key: 'undo-301',
+				profileId: 'owner',
+				decisions: [{ id: 50, decision_id: 301 }]
+			})
+		]);
+
+		channels.destroy();
+	});
+
+	it('isolates Undo banners and transient notices per profile when switching profiles', () => {
+		const channels = createNotificationChannels(undefined, { profileId: 'owner' });
+
+		const ownerUndoPayload = {
+			message: 'Saved to your shortlist.',
+			id: 77,
+			undo_id: 401,
+			undo_label: 'shortlisting this book',
+			profileId: 'owner'
+		};
+		channels.applyForm(ownerUndoPayload);
+		channels.applyForm({ message: 'Settings saved.', profileId: 'owner' });
+
+		expect(channels.getState().undoBanners).toHaveLength(1);
+		expect(channels.getState().undoBanners[0]?.profileId).toBe('owner');
+		expect(channels.getState().announcedUndo?.key).toBe('undo-401');
+		expect(channels.getState().transientNotice?.message).toBe('Settings saved.');
+
+		// Switching active profile immediately clears Undo banners, announcements, and notices.
+		channels.setProfile('alice');
+		expect(channels.getState().undoBanners).toEqual([]);
+		expect(channels.getState().undoBanner).toBeNull();
+		expect(channels.getState().announcedUndo).toBeNull();
+		expect(channels.getState().transientNotice).toBeNull();
+
+		// Stale payloads tagged for 'owner' (or same-reference form re-runs) are ignored under 'alice'.
+		channels.applyForm(ownerUndoPayload);
+		channels.applyForm({
+			message: 'Passed on this recommendation.',
+			id: 78,
+			undo_id: 402,
+			profileId: 'owner'
+		});
+		expect(channels.getState().undoBanners).toEqual([]);
+
+		// Payloads for 'alice' apply cleanly and record 'alice' as their profileId.
+		channels.applyForm({
+			message: 'Saved to your shortlist.',
+			id: 77,
+			undo_id: 1,
+			profileId: 'alice'
+		});
+		expect(channels.getState().undoBanners).toEqual([
+			expect.objectContaining({
+				key: 'undo-1',
+				profileId: 'alice',
+				decisions: [{ id: 77, decision_id: 1 }]
+			})
+		]);
+
+		channels.destroy();
+	});
+
+	it('dismisses active undoBanners and transientNotice together via dismissAll in a single emission', () => {
 		const snapshots: NotificationSnapshot[] = [];
 		const channels = createNotificationChannels((snap) => snapshots.push(snap));
 
@@ -219,6 +434,12 @@ describe('split notification channels', () => {
 			undo_id: 41,
 			undo_label: 'shortlisting this book'
 		});
+		channels.applyForm({
+			message: 'Passed on this recommendation.',
+			id: 6,
+			undo_id: 42,
+			undo_label: 'passing on this book'
+		});
 		channels.announceError('Could not reach Librarr.');
 		channels.setPointerInside(true);
 		channels.setFocusInside(true);
@@ -228,13 +449,25 @@ describe('split notification channels', () => {
 		expect(snapshots).toHaveLength(countBeforeDismiss + 1);
 		expect(channels.getState()).toEqual({
 			transientNotice: null,
-			undoBanner: null
+			undoBanner: null,
+			undoBanners: [],
+			announcedUndo: null
 		});
 
 		// Subsequent transient notice still schedules normal auto-dismiss because pause flags were reset.
 		channels.announceSuccess('Reconnected to Librarr.');
 		vi.advanceTimersByTime(TRANSIENT_NOTICE_DISMISS_MS);
 		expect(channels.getState().transientNotice).toBeNull();
+
+		// When newest banner is dismissed first (clearing announcedUndo while older banner stays visible),
+		// dismissAll still clears the remaining older Undo banner.
+		channels.applyForm({ message: 'Saved A.', id: 7, undo_id: 43 });
+		channels.applyForm({ message: 'Saved B.', id: 8, undo_id: 44 });
+		channels.dismissUndo('undo-44');
+		expect(channels.getState().announcedUndo).toBeNull();
+		expect(channels.getState().undoBanners).toHaveLength(1);
+		expect(channels.dismissAll()).toBe(true);
+		expect(channels.getState().undoBanners).toEqual([]);
 
 		channels.destroy();
 	});
@@ -353,6 +586,7 @@ describe('split notification channels', () => {
 		// Switching to Shortlist clears stale undoBanner while keeping active transientNotice timer.
 		nav.go('saved');
 		expect(channels.getState().undoBanner).toBeNull();
+		expect(channels.getState().undoBanners).toEqual([]);
 		expect(channels.getState().transientNotice?.message).toBe('Source refreshed.');
 
 		// Switching within History sub-filters keeps undoBanner created on History; switching to Settings clears it.
@@ -368,6 +602,7 @@ describe('split notification channels', () => {
 
 		nav.goHome();
 		expect(channels.getState().undoBanner).toBeNull();
+		expect(channels.getState().undoBanners).toEqual([]);
 
 		channels.destroy();
 	});

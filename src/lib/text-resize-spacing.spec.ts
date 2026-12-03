@@ -2140,6 +2140,87 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
               programmaticFocusJumps.navTop + 0.5,
             );
 
+            // Multi-banner Undo stack (#474) + stickyShell (#417): stacking 2 Undo banners grows scroll-padding-top,
+            // dismissing the newest banner (clearing announcedUndo while older banner remains) shrinks back to 1-banner
+            // height rather than header-only, and Escape clears the remaining Undo banner.
+            const stackedUndoPadding = await cdp.eval<{
+              basePx: number;
+              oneBannerPx: number;
+              twoBannersPx: number;
+              afterNewestDismissPx: number;
+              remainingAfterNewestDismiss: number;
+            }>(`(async () => {
+              const parsePad = () => {
+                const raw = document.documentElement.style.getPropertyValue('--sticky-shell-scroll-padding-top');
+                const m = raw.match(/(\\d+(?:\\.\\d+)?)px/);
+                return m ? Number(m[1]) : 0;
+              };
+              // Clear existing notifications first so we measure clean header-only baseline
+              document
+                .querySelectorAll('[data-sticky-toast-stack] button[aria-label^="Dismiss"]')
+                .forEach((btn) => btn.click());
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              const basePx = parsePad();
+
+              window.__harness.setForm({
+                id: 101,
+                undo_id: 960,
+                message: 'Saved first book in stack.',
+              });
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              const oneBannerPx = parsePad();
+
+              window.__harness.setForm({
+                id: 102,
+                undo_id: 961,
+                message: 'Saved second book in stack.',
+              });
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              const twoBannersPx = parsePad();
+
+              // Dismiss newest banner (first rendered card, since pushUndo prepends newest first);
+              // announcedUndo becomes null while the older banner stays active!
+              const dismissBtns = Array.from(
+                document.querySelectorAll(
+                  '[data-sticky-toast-stack] > :not([inert]) button[aria-label^="Dismiss"]',
+                ),
+              );
+              dismissBtns[0].click();
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              return {
+                basePx,
+                oneBannerPx,
+                twoBannersPx,
+                afterNewestDismissPx: parsePad(),
+                remainingAfterNewestDismiss: document.querySelectorAll(
+                  '[data-sticky-toast-stack] > :not([inert])',
+                ).length,
+              };
+            })()`);
+            expect(stackedUndoPadding.oneBannerPx).toBeGreaterThan(stackedUndoPadding.basePx);
+            expect(stackedUndoPadding.twoBannersPx).toBeGreaterThan(stackedUndoPadding.oneBannerPx);
+            expect(stackedUndoPadding.remainingAfterNewestDismiss).toBe(1);
+            expect(stackedUndoPadding.afterNewestDismissPx).toBeGreaterThan(
+              stackedUndoPadding.basePx,
+            );
+            expect(stackedUndoPadding.afterNewestDismissPx).toBeLessThan(
+              stackedUndoPadding.twoBannersPx,
+            );
+            await pressKey("Escape");
+            await new Promise((r) => setTimeout(r, 25));
+            const afterStackedEscape = await cdp.eval<{ activeCount: number; padPx: number }>(`(() => {
+              const raw = document.documentElement.style.getPropertyValue('--sticky-shell-scroll-padding-top');
+              const m = raw.match(/(\\d+(?:\\.\\d+)?)px/);
+              return {
+                activeCount: document.querySelectorAll('[data-sticky-toast-stack] > :not([inert])').length,
+                padPx: m ? Number(m[1]) : 0,
+              };
+            })()`);
+            expect(afterStackedEscape).toEqual({
+              activeCount: 0,
+              padPx: stackedUndoPadding.basePx,
+            });
+
             // 2. Verify single-owner ResizeObserver reuse when opening compact ThemePicker + toast unobserve on dismiss
             const observerBeforePicker = await cdp.eval<number>(
               "window.__roAudit.filter((r) => r.observedTags.includes('HEADER')).length",

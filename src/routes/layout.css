@@ -320,6 +320,17 @@ html:has([data-sticky-shell]) {
 	clip-path: inset(40% 10%);
 }
 
+/* Pending ARIA-disabled controls preserve keyboard focus while matching disabled visual state. */
+:where(.btn, .btn-icon, [data-pending-trigger])[aria-disabled='true'],
+input.input[readonly][aria-busy='true'] {
+	cursor: not-allowed;
+	opacity: 0.5;
+}
+
+:where(.btn, .btn-icon)[aria-disabled='true']:hover {
+	filter: none;
+}
+
 /* Two-color focus indicator (SC 2.4.7, G195, C40) paired with CSS outline fallback. */
 :where(input, select, textarea):is(.input, .select, .textarea):not(:disabled):focus-visible,
 .input:has(.input-ghost:focus),
