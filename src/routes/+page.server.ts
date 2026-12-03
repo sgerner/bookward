@@ -29,6 +29,7 @@ import {
 import {
   readDecisionFilter,
   readView,
+  type CandidateEligibilityPatch,
   type HydratedOverviewSlices,
 } from "#lib/page-state.js";
 import {
@@ -519,6 +520,53 @@ const toPageSource = (source: Overview["sources"][number]) => ({
   label: source.name,
   is_custom: source.is_custom ?? source.kind === "web",
 });
+type EngineCandidateEligibilityItem = {
+  id?: unknown;
+  source_id?: unknown;
+  source_name?: unknown;
+  source_enabled?: unknown;
+  source_filter_eligible?: unknown;
+  quality_status?: unknown;
+  explanation?: unknown;
+};
+const toCandidateEligibilityDelta = (
+  raw: unknown,
+): CandidateEligibilityPatch[] | undefined => {
+  if (!Array.isArray(raw)) return undefined;
+  const patches: CandidateEligibilityPatch[] = [];
+  for (const entry of raw as EngineCandidateEligibilityItem[]) {
+    const id = Number(entry?.id);
+    if (!Number.isInteger(id) || id <= 0) continue;
+    const explanation = Array.isArray(entry?.explanation)
+      ? entry.explanation.filter((item): item is string => typeof item === "string")
+      : undefined;
+    patches.push({
+      id,
+      ...(entry?.source_id === null || typeof entry?.source_id === "number"
+        ? { source_id: entry.source_id }
+        : {}),
+      ...(entry?.source_name === null || typeof entry?.source_name === "string"
+        ? { source_name: entry.source_name }
+        : {}),
+      ...(typeof entry?.source_enabled === "boolean"
+        ? { source_enabled: entry.source_enabled }
+        : {}),
+      ...(typeof entry?.source_filter_eligible === "boolean"
+        ? { source_filter_eligible: entry.source_filter_eligible }
+        : {}),
+      ...(entry?.quality_status === null || typeof entry?.quality_status === "string"
+        ? { quality_status: entry.quality_status }
+        : {}),
+      ...(explanation
+        ? {
+            explanation,
+            reason: explanation.join(" · "),
+          }
+        : {}),
+    });
+  }
+  return patches;
+};
 const updateSourceLifecycle = async (
   rawId: FormDataEntryValue | null,
   rawLifecycle: FormDataEntryValue | null,
@@ -530,26 +578,33 @@ const updateSourceLifecycle = async (
   try {
     const updated = await engine<{
       source?: Overview["sources"][number] | null;
+      candidate_eligibility?: unknown;
     }>(`/api/sources/${id.data}`, {
       method: "PUT",
       body: JSON.stringify({ lifecycle: lifecycle.data }),
     });
+    const candidateEligibility = toCandidateEligibilityDelta(
+      updated?.candidate_eligibility,
+    );
     return {
       message:
         lifecycle.data === "one_time"
           ? "Source changed to a one-time import."
           : "Source restored to a permanent feed.",
-      delta: updated?.source
-        ? { sourceUpsert: toPageSource(updated.source) }
-        : {
-            sourcePatch: {
-              id: id.data,
-              lifecycle: lifecycle.data,
-              ...(lifecycle.data === "one_time"
-                ? { last_scanned_at: null, last_attempted_at: null }
-                : {}),
-            },
-          },
+      delta: {
+        ...(updated?.source
+          ? { sourceUpsert: toPageSource(updated.source) }
+          : {
+              sourcePatch: {
+                id: id.data,
+                lifecycle: lifecycle.data,
+                ...(lifecycle.data === "one_time"
+                  ? { last_scanned_at: null, last_attempted_at: null }
+                  : {}),
+              },
+            }),
+        ...(candidateEligibility ? { candidateEligibility } : {}),
+      },
     };
   } catch (error) {
     return fail(engineStatus(error), { message: message(error) });
@@ -1464,10 +1519,14 @@ export const actions: Actions = {
           });
         const updated = await engine<{
           source?: Overview["sources"][number] | null;
+          candidate_eligibility?: unknown;
         }>(`/api/sources/${id.data}`, {
           method: "PUT",
           body: JSON.stringify({ name: label.data, url: resolvedUrl, ...(submittedFilters ? { filters: submittedFilters } : {}) }),
         });
+        const candidateEligibility = toCandidateEligibilityDelta(
+          updated?.candidate_eligibility,
+        );
         const resolvedUrlChanged =
           resolvedComparable !== comparableSourceUrl(current.url);
         const provenanceNote = resolvedUrlChanged
@@ -1494,21 +1553,27 @@ export const actions: Actions = {
                   ...(submittedFilters ? { filters: submittedFilters } : {}),
                   ...(resolvedUrlChanged ? { last_scanned_at: null, last_attempted_at: null } : {}),
                 }),
+            ...(candidateEligibility ? { candidateEligibility } : {}),
           },
         };
       }
       const updated = await engine<{
         source?: Overview["sources"][number] | null;
+        candidate_eligibility?: unknown;
       }>(`/api/sources/${id.data}`, {
         method: "PUT",
         body: JSON.stringify({ name: label.data, ...(submittedFilters ? { filters: submittedFilters } : {}) }),
       });
+      const candidateEligibility = toCandidateEligibilityDelta(
+        updated?.candidate_eligibility,
+      );
       return {
         message: "Source updated.",
         delta: {
           sourceUpsert: updated?.source
             ? toPageSource(updated.source)
             : toPageSource({ ...current, name: label.data, ...(submittedFilters ? { filters: submittedFilters } : {}) }),
+          ...(candidateEligibility ? { candidateEligibility } : {}),
         },
       };
     } catch (error) {
@@ -1655,6 +1720,7 @@ export const actions: Actions = {
       const updated = await engine<{
         job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
+        candidate_eligibility?: unknown;
       }>(
         `/api/sources/${id.data}`,
         {
@@ -1662,17 +1728,23 @@ export const actions: Actions = {
           body: JSON.stringify(updatePayload),
         },
       );
-      const sourceDelta = updated?.source
-        ? { sourceUpsert: toPageSource(updated.source) }
-        : {
-            sourcePatch: {
-              id: id.data,
-              filters,
-              ...(updatePayload.url ? { url: updatePayload.url } : {}),
-              last_scanned_at: null,
-              last_attempted_at: null,
-            },
-          };
+      const candidateEligibility = toCandidateEligibilityDelta(
+        updated?.candidate_eligibility,
+      );
+      const sourceDelta = {
+        ...(updated?.source
+          ? { sourceUpsert: toPageSource(updated.source) }
+          : {
+              sourcePatch: {
+                id: id.data,
+                filters,
+                ...(updatePayload.url ? { url: updatePayload.url } : {}),
+                last_scanned_at: null,
+                last_attempted_at: null,
+              },
+            }),
+        ...(candidateEligibility ? { candidateEligibility } : {}),
+      };
       const scanSuffix =
         !("job_id" in updated) || Boolean(updated.job_id)
           ? "; a fresh scan is queued."
@@ -1744,6 +1816,7 @@ export const actions: Actions = {
       const updated = await engine<{
         job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
+        candidate_eligibility?: unknown;
       }>(
         `/api/sources/${id.data}`,
         {
@@ -1751,15 +1824,21 @@ export const actions: Actions = {
           body: JSON.stringify({ lifecycle: "permanent" }),
         },
       );
+      const candidateEligibility = toCandidateEligibilityDelta(
+        updated?.candidate_eligibility,
+      );
       const scanSuffix =
         !("job_id" in updated) || Boolean(updated.job_id)
           ? "; a fresh scan is queued."
           : ".";
       return {
         message: `Source changed to a permanent feed${scanSuffix}`,
-        delta: updated?.source
-          ? { sourceUpsert: toPageSource(updated.source) }
-          : { sourcePatch: { id: id.data, lifecycle: "permanent" as const } },
+        delta: {
+          ...(updated?.source
+            ? { sourceUpsert: toPageSource(updated.source) }
+            : { sourcePatch: { id: id.data, lifecycle: "permanent" as const } }),
+          ...(candidateEligibility ? { candidateEligibility } : {}),
+        },
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1776,10 +1855,14 @@ export const actions: Actions = {
         affected_recommended?: number;
         purged_demo?: number;
         source?: Overview["sources"][number] | null;
+        candidate_eligibility?: unknown;
       }>(`/api/sources/${id.data}/toggle`, {
         method: "PUT",
         body: "{}",
       });
+      const candidateEligibility = toCandidateEligibilityDelta(
+        toggled?.candidate_eligibility,
+      );
       const hasEnabled = typeof toggled?.enabled === "number";
       const enabledNum = hasEnabled ? Number(Boolean(toggled.enabled)) : undefined;
       const reloadWorkspace = hasEnabled
@@ -1791,7 +1874,7 @@ export const actions: Actions = {
       return {
         message: "Source preference updated.",
         ...(reloadWorkspace !== undefined ? { reloadWorkspace } : {}),
-        ...(hasEnabled || toggled?.source
+        ...(hasEnabled || toggled?.source || candidateEligibility
           ? {
               delta: {
                 ...(toggled?.source && !toggled.source.is_default
@@ -1811,6 +1894,7 @@ export const actions: Actions = {
                       },
                     }
                   : {}),
+                ...(candidateEligibility ? { candidateEligibility } : {}),
               },
             }
           : {}),
@@ -1863,10 +1947,14 @@ export const actions: Actions = {
         demoted_candidates?: number;
         affected_recommended?: number;
         purged_demo?: number;
+        candidate_eligibility?: unknown;
       }>("/api/sources/default/toggle", {
         method: "PUT",
         body: "{}",
       });
+      const candidateEligibility = toCandidateEligibilityDelta(
+        toggled?.candidate_eligibility,
+      );
       const hasEnabled = typeof toggled?.enabled === "number";
       const enabledNum = hasEnabled ? Number(Boolean(toggled.enabled)) : undefined;
       const reloadWorkspace = hasEnabled
@@ -1878,18 +1966,23 @@ export const actions: Actions = {
       return {
         message: "Upcoming-book source updated.",
         ...(reloadWorkspace !== undefined ? { reloadWorkspace } : {}),
-        ...(enabledNum !== undefined
+        ...(enabledNum !== undefined || candidateEligibility
           ? {
               delta: {
-                profile: { default_source_enabled: enabledNum },
-                sourceToggle: {
-                  id: toggled?.id ?? 0,
-                  enabled: enabledNum,
-                  isDefault: true,
-                  demotedCandidates: toggled?.demoted_candidates ?? 0,
-                  affectedRecommended: toggled?.affected_recommended ?? 0,
-                  purgedDemo: toggled?.purged_demo ?? 0,
-                },
+                ...(enabledNum !== undefined
+                  ? {
+                      profile: { default_source_enabled: enabledNum },
+                      sourceToggle: {
+                        id: toggled?.id ?? 0,
+                        enabled: enabledNum,
+                        isDefault: true,
+                        demotedCandidates: toggled?.demoted_candidates ?? 0,
+                        affectedRecommended: toggled?.affected_recommended ?? 0,
+                        purgedDemo: toggled?.purged_demo ?? 0,
+                      },
+                    }
+                  : {}),
+                ...(candidateEligibility ? { candidateEligibility } : {}),
               },
             }
           : {}),

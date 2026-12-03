@@ -17,6 +17,7 @@ export type Recommendation = {
   source_id?: number | null;
   source_name: string | null;
   source_enabled?: boolean;
+  source_filter_eligible?: boolean;
   quality_status?: string | null;
 };
 
@@ -30,6 +31,7 @@ export type PageBook = {
   source_id: number | null;
   source_name: string | null;
   source_enabled: boolean;
+  source_filter_eligible?: boolean;
   quality_status: string | null;
   published_on: string | null;
   published_kind: string;
@@ -371,6 +373,9 @@ export function toPageBook(book: Recommendation): PageBook {
     source_id: book.source_id ?? null,
     source_name: book.source_name ?? null,
     source_enabled: book.source_enabled !== false,
+    ...(typeof book.source_filter_eligible === "boolean"
+      ? { source_filter_eligible: book.source_filter_eligible }
+      : {}),
     quality_status: book.quality_status ?? null,
     published_on: book.release_date,
     published_kind: book.date_kind,

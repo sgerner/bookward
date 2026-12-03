@@ -6449,4 +6449,216 @@ describe("page actions", () => {
       },
     ]);
   });
+
+  it("maps engine source_filter_eligible onto decisions and forwards candidate_eligibility deltas on source filter edits and toggles", async () => {
+    const overview = {
+      counts: { reads: 2, candidates: 2, sources: 1, decision_candidates: 2 },
+      recommendation_run_id: "run-unicode-1",
+      recommendations: [],
+      decisions: [
+        {
+          id: 507,
+          title: "Schatten der Straße",
+          author: "Clara Weiss",
+          description: "A Berlin noir novel.",
+          cover_url: "https://covers.example/507.jpg",
+          source_url: "https://books.example/507",
+          release_date: "2026-04-01",
+          date_kind: "published",
+          genres: ["Historische Straße"],
+          score: 92,
+          metadata_confidence: 0.94,
+          explanation: ["From Berliner Literatur"],
+          status: "rejected",
+          source_id: 7,
+          source_name: "Berliner Literatur",
+          source_enabled: true,
+          source_filter_eligible: true,
+          quality_status: "accepted",
+        },
+        {
+          id: 508,
+          title: "Filtered Out",
+          author: "Max Graf",
+          description: "Excluded genre.",
+          cover_url: "https://covers.example/508.jpg",
+          source_url: "https://books.example/508",
+          release_date: "2026-04-02",
+          date_kind: "published",
+          genres: ["Krimi"],
+          score: 80,
+          metadata_confidence: 0.9,
+          explanation: ["From Berliner Literatur"],
+          status: "rejected",
+          source_id: 7,
+          source_name: "Berliner Literatur",
+          source_enabled: true,
+          source_filter_eligible: false,
+          quality_status: "accepted",
+        },
+      ],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(overview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ count: 1, raw_count: 2 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 7,
+            job_id: "job-filter-1",
+            candidate_eligibility: [
+              {
+                id: 507,
+                source_id: 7,
+                source_name: "Berliner Literatur",
+                source_enabled: true,
+                source_filter_eligible: false,
+                quality_status: "accepted",
+                explanation: ["From Berliner Literatur", "Matches your reading taste"],
+              },
+              {
+                id: 508,
+                source_id: 7,
+                source_name: "Berliner Literatur",
+                source_enabled: true,
+                source_filter_eligible: true,
+                quality_status: "accepted",
+                explanation: ["From Berliner Literatur"],
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 8,
+            enabled: 1,
+            demoted_candidates: 0,
+            affected_recommended: 0,
+            purged_demo: 0,
+            candidate_eligibility: [
+              {
+                id: 507,
+                source_id: 8,
+                source_name: "Zweite Quelle",
+                source_enabled: true,
+                source_filter_eligible: true,
+                quality_status: "accepted",
+                explanation: ["From Zweite Quelle"],
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const loaded = (await load({
+      url: new URL("http://afterword.test/?view=decisions"),
+      locals: { user: null },
+    } as never)) as {
+      decisions: Array<{ id: number; source_filter_eligible?: boolean }>;
+    };
+    expect(
+      loaded.decisions.map((item) => ({
+        id: item.id,
+        source_filter_eligible: item.source_filter_eligible,
+      })),
+    ).toEqual([
+      { id: 507, source_filter_eligible: true },
+      { id: 508, source_filter_eligible: false },
+    ]);
+
+    const filterBody = new FormData();
+    filterBody.set("id", "7");
+    filterBody.set("url", "https://books.example/berlin.xml");
+    filterBody.set("currentUrl", "https://books.example/berlin.xml");
+    filterBody.set("includeGenres", "Krimi");
+    filterBody.set("excludeGenres", "STRASSE");
+    const filterResult = (await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: filterBody,
+      }),
+    } as never)) as {
+      delta?: { candidateEligibility?: unknown };
+    };
+    expect(filterResult.delta?.candidateEligibility).toEqual([
+      {
+        id: 507,
+        source_id: 7,
+        source_name: "Berliner Literatur",
+        source_enabled: true,
+        source_filter_eligible: false,
+        quality_status: "accepted",
+        explanation: ["From Berliner Literatur", "Matches your reading taste"],
+        reason: "From Berliner Literatur · Matches your reading taste",
+      },
+      {
+        id: 508,
+        source_id: 7,
+        source_name: "Berliner Literatur",
+        source_enabled: true,
+        source_filter_eligible: true,
+        quality_status: "accepted",
+        explanation: ["From Berliner Literatur"],
+        reason: "From Berliner Literatur",
+      },
+    ]);
+
+    const toggleBody = new FormData();
+    toggleBody.set("id", "8");
+    const toggleResult = (await actions.toggleSource!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: toggleBody,
+      }),
+    } as never)) as {
+      delta?: { candidateEligibility?: unknown };
+    };
+    expect(toggleResult.delta?.candidateEligibility).toEqual([
+      {
+        id: 507,
+        source_id: 8,
+        source_name: "Zweite Quelle",
+        source_enabled: true,
+        source_filter_eligible: true,
+        quality_status: "accepted",
+        explanation: ["From Zweite Quelle"],
+        reason: "From Zweite Quelle",
+      },
+    ]);
+  });
 });

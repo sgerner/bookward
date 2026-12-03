@@ -102,6 +102,8 @@
   import {
     appendPagedBooks,
     applyBookStatusDeltas,
+    applyCandidateEligibilityPatchToBook,
+    applyCandidateEligibilityToBookSlices,
     applyReadHistoryDelta,
     applySourceEnabledToBookSlices,
     buildActiveWorkspaceReloadUrl,
@@ -644,11 +646,28 @@
     if (matchedSource) return sourceEnabled(matchedSource);
     return book.source_enabled !== false;
   }
+  function isBookQualityAccepted(book: PageBook) {
+    const qualityStatus = (book as { quality_status?: string | null }).quality_status;
+    return qualityStatus === undefined || qualityStatus === "accepted";
+  }
+  function isBookSourceFilterEligible(book: PageBook) {
+    return book.source_filter_eligible !== false;
+  }
   function isBookRestorable(book: PageBook) {
     return (
       isBookSourceEnabled(book) &&
-      (!book.quality_status || book.quality_status === "accepted")
+      isBookQualityAccepted(book) &&
+      isBookSourceFilterEligible(book)
     );
+  }
+  function disabledRestoreMessage(book: PageBook) {
+    if (!isBookSourceEnabled(book)) {
+      return "Re-enable this book’s source in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read.";
+    }
+    if (!isBookQualityAccepted(book)) {
+      return "This book has not passed Discover catalog quality checks, so it stays off Discover. You can still shortlist it—and remove it later—or mark it read.";
+    }
+    return "Update this book’s source genre filters in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read.";
   }
   const digestSettings = $derived(workspaceProfile.digest);
   const digestVisible = $derived(
@@ -2264,6 +2283,42 @@
       filteredDiscoverBooks = updatedSlices.filteredDiscoverBooks;
       queriedDecisionBooks = updatedSlices.queriedDecisionBooks;
       detachedBooks = updatedSlices.detachedBooks;
+    }
+    if (delta.candidateEligibility?.length) {
+      const updatedSlices = applyCandidateEligibilityToBookSlices(
+        {
+          serverBooks: workspaceDiscoverBooks,
+          serverShortlistBooks: workspaceShortlistBooks,
+          serverDecisions: workspaceDecisions,
+          digestReviewBooks: workspaceDigestBooks ?? [],
+          additionalDiscoverBooks,
+          additionalDecisionBooks,
+          filteredDiscoverBooks,
+          queriedDecisionBooks,
+          detachedBooks,
+        },
+        delta.candidateEligibility,
+      );
+      workspaceDiscoverBooks = updatedSlices.serverBooks;
+      workspaceShortlistBooks = updatedSlices.serverShortlistBooks;
+      workspaceDecisions = updatedSlices.serverDecisions;
+      if (Array.isArray(workspaceDigestBooks)) {
+        workspaceDigestBooks = updatedSlices.digestReviewBooks;
+      }
+      additionalDiscoverBooks = updatedSlices.additionalDiscoverBooks;
+      additionalDecisionBooks = updatedSlices.additionalDecisionBooks;
+      filteredDiscoverBooks = updatedSlices.filteredDiscoverBooks;
+      queriedDecisionBooks = updatedSlices.queriedDecisionBooks;
+      detachedBooks = updatedSlices.detachedBooks;
+      for (const patch of delta.candidateEligibility) {
+        const snapshotEntry = undoBookSnapshots.get(patch.id);
+        if (snapshotEntry) {
+          undoBookSnapshots.set(patch.id, {
+            ...snapshotEntry,
+            book: applyCandidateEligibilityPatchToBook(snapshotEntry.book, patch),
+          });
+        }
+      }
     }
     if (delta.profile) {
       workspaceProfile = {
@@ -5127,36 +5182,30 @@
                     </form>
                     {#if !isBookRestorable(book)}
                       <p class="w-full text-xs leading-5 text-surface-700-300">
-                        {!isBookSourceEnabled(book)
-                          ? "Re-enable this book’s source in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read."
-                          : "This book has not passed Discover catalog quality checks, so it stays off Discover. You can still shortlist it—and remove it later—or mark it read."}
+                        {disabledRestoreMessage(book)}
                       </p>
                     {/if}
                   {:else if book.status === "rejected"}
-                    {#if !isBookRestorable(book)}
-                      <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
-                        <ProfileField profileId={data.user?.profile_id} />
-                        <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`save-${book.id}`)} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
-                      </form>
-                      <button
-                        in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
-                        type="button"
-                        data-card-action="mark-read"
-                        class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
-                        aria-label={`Mark Read: ${book.title} by ${book.author}`}
-                        aria-busy={markReadChunkLoadingBookId === book.id || undefined}
-                        onclick={() => openMarkRead(book)}
-                      >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
-                    {/if}
-                    <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
+                    <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`save-${book.id}`)} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
+                    </form>
+                    <button
+                      in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
+                      type="button"
+                      data-card-action="mark-read"
+                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
+                      aria-label={`Mark Read: ${book.title} by ${book.author}`}
+                      aria-busy={markReadChunkLoadingBookId === book.id || undefined}
+                      onclick={() => openMarkRead(book)}
+                    >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
+                      <ProfileField profileId={data.user?.profile_id} />
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><input type="hidden" name="run_id" value={book.recommendation_run_id ?? ""} /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
                     </form>
                     {#if !isBookRestorable(book)}
                       <p class="w-full text-xs leading-5 text-surface-700-300">
-                        {!isBookSourceEnabled(book)
-                          ? "Re-enable this book’s source in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read."
-                          : "This book has not passed Discover catalog quality checks, so it stays off Discover. You can still shortlist it—and remove it later—or mark it read."}
+                        {disabledRestoreMessage(book)}
                       </p>
                     {/if}
                   {/if}

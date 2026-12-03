@@ -80,6 +80,7 @@ from .covers import canonical_book_source_url, fallback_cover_url, validate_goog
 from . import ingestion
 from .ingestion import (
     apply_eligible_source_attribution,
+    genres_match_source_filters,
     has_candidate_sources_table,
     import_csv,
     import_goodreads_csv,
@@ -3310,6 +3311,8 @@ def _format_recommendation_item(
 ) -> dict[str, Any]:
     formatted = dict(item)
     formatted["source_enabled"] = bool(formatted.get("source_enabled", 1))
+    if "source_filter_eligible" in formatted:
+        formatted["source_filter_eligible"] = bool(formatted["source_filter_eligible"])
     raw_genres = _parse_json_list(formatted.get("genres"))
     series_inputs = [*raw_genres, *(provenance_series_tags or ())]
     formatted["series_label"] = formatted.get("series_label") or derive_series_label(
@@ -4311,12 +4314,15 @@ def _overview_decision_archive_in_snapshot(
             int(item["id"]): dict(item)
             for item in connection.execute(query, params).fetchall()
         }
+        page_rows: list[dict[str, Any]] = []
         for candidate_id in page_ids:
             item = full_rows.get(candidate_id)
             if item is None:
                 continue
             item.pop("active_decision_at", None)
             item.pop("active_decision_id", None)
+            page_rows.append(item)
+        for item in _enrich_decision_archive_rows(page_rows, connection=connection):
             decisions.append(_format_recommendation_item(item))
 
     decision_genres = sorted(
@@ -6541,6 +6547,200 @@ def _recommendation_identity_context(connection=None, *, read_index=None):
     return read_index, shortlisted_index
 
 
+def _enabled_candidate_sources_by_id(
+    candidate_ids: Sequence[int],
+    *,
+    connection=None,
+) -> dict[int, dict[str, Any]]:
+    unique_ids = list(dict.fromkeys(int(cid) for cid in candidate_ids))
+    if not unique_ids or not has_candidate_sources_table(connection):
+        return {}
+    source_cols = ingestion._sources_table_columns(connection)
+    weight_expr = "s.weight" if "weight" in source_cols else "1.0"
+    kind_expr = "s.kind" if "kind" in source_cols else "'web'"
+    enabled_expr = "s.enabled" if "enabled" in source_cols else "1"
+    enabled_by_candidate: dict[int, dict[str, Any]] = {}
+    for start in range(0, len(unique_ids), 400):
+        batch = unique_ids[start : start + 400]
+        placeholders = ",".join("?" for _ in batch)
+        sql = (
+            f"SELECT cs.candidate_id AS candidate_id, s.id, s.name, {weight_expr} AS weight "
+            "FROM candidate_sources cs "
+            "JOIN sources s ON s.id = cs.source_id "
+            f"WHERE cs.candidate_id IN ({placeholders}) AND {enabled_expr} = 1 "
+            "ORDER BY cs.candidate_id ASC, "
+            f"CASE WHEN {kind_expr} != 'association' THEN 1 ELSE 0 END DESC, "
+            f"{weight_expr} DESC, s.id ASC"
+        )
+        fetched = (
+            [dict(row_item) for row_item in connection.execute(sql, batch).fetchall()]
+            if connection is not None
+            else rows(sql, batch)
+        )
+        for source_row in fetched:
+            cid = int(source_row["candidate_id"])
+            enabled_by_candidate.setdefault(cid, source_row)
+    return enabled_by_candidate
+
+
+def _primary_source_filters_by_id(
+    source_ids: Sequence[int],
+    *,
+    connection=None,
+) -> dict[int, Any]:
+    unique_ids = list(dict.fromkeys(int(sid) for sid in source_ids))
+    if not unique_ids:
+        return {}
+    source_cols = ingestion._sources_table_columns(connection)
+    if "filters" not in source_cols:
+        return {}
+    filters_by_id: dict[int, Any] = {}
+    for start in range(0, len(unique_ids), 400):
+        batch = unique_ids[start : start + 400]
+        placeholders = ",".join("?" for _ in batch)
+        sql = f"SELECT id, filters FROM sources WHERE id IN ({placeholders})"
+        fetched = (
+            [dict(row_item) for row_item in connection.execute(sql, batch).fetchall()]
+            if connection is not None
+            else rows(sql, batch)
+        )
+        for source_row in fetched:
+            filters_by_id[int(source_row["id"])] = source_row.get("filters")
+    return filters_by_id
+
+
+def _enrich_candidate_source_eligibility(
+    items: list[dict[str, Any]],
+    *,
+    connection=None,
+    coalesce_null_quality: bool = False,
+) -> list[dict[str, Any]]:
+    if not items:
+        return items
+    eligible_sources = resolve_eligible_candidate_sources(items, con=connection)
+    blocked_ids = [
+        int(item["id"])
+        for item in items
+        if item.get("id") is not None and int(item["id"]) not in eligible_sources
+    ]
+    fallback_enabled_sources = _enabled_candidate_sources_by_id(
+        blocked_ids, connection=connection
+    )
+    disabled_primary_source_ids = [
+        int(item["source_id"])
+        for item in items
+        if item.get("id") is not None
+        and int(item["id"]) not in eligible_sources
+        and int(item["id"]) not in fallback_enabled_sources
+        and not bool(item.get("source_enabled"))
+        and item.get("source_id") is not None
+    ]
+    primary_filters = _primary_source_filters_by_id(
+        disabled_primary_source_ids, connection=connection
+    )
+    enriched: list[dict[str, Any]] = []
+    for item in items:
+        if coalesce_null_quality and item.get("quality_status") is None:
+            item["quality_status"] = "pending"
+        raw_id = item.get("id")
+        if raw_id is not None:
+            cid = int(raw_id)
+            attributed_source = eligible_sources.get(
+                cid
+            ) or fallback_enabled_sources.get(cid)
+            if cid in eligible_sources:
+                item["source_filter_eligible"] = True
+            elif (
+                attributed_source is not None
+                or bool(item.get("source_enabled"))
+                or item.get("source_id") is None
+            ):
+                item["source_filter_eligible"] = False
+            else:
+                src_id = int(item["source_id"])
+                item["source_filter_eligible"] = (
+                    genres_match_source_filters(
+                        item.get("genres"),
+                        primary_filters.get(src_id),
+                        allow_untagged=False,
+                    )
+                    if src_id in primary_filters
+                    else True
+                )
+            if attributed_source is not None:
+                item = apply_eligible_source_attribution(item, attributed_source)
+        else:
+            item["source_filter_eligible"] = True
+        enriched.append(item)
+    return enriched
+
+
+def _enrich_decision_archive_rows(
+    items: list[dict[str, Any]],
+    *,
+    connection=None,
+) -> list[dict[str, Any]]:
+    return _enrich_candidate_source_eligibility(
+        items,
+        connection=connection,
+        coalesce_null_quality=True,
+    )
+
+
+def _candidate_eligibility_patches(*, connection=None) -> list[dict[str, Any]]:
+    def _load(con) -> list[dict[str, Any]]:
+        quality_identity = _candidate_quality_identity_projection(con)
+        sql = (
+            "SELECT c.id, c.title, c.author, c.release_date, c.genres, c.explanation, "
+            "c.status, c.source_id, s.name AS source_name, "
+            f"COALESCE(s.enabled, 0) AS source_enabled, {quality_identity} "
+            "FROM candidates c "
+            "LEFT JOIN sources s ON s.id = c.source_id "
+            "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
+            "WHERE c.status IN ('recommended', 'saved', 'imported', 'maybe_later') "
+            f"OR {active_rejected_candidate_sql('c', 'f')} "
+            "ORDER BY c.id ASC"
+        )
+        fetched = [dict(item) for item in con.execute(sql).fetchall()]
+        if not fetched:
+            return []
+        enriched = _enrich_candidate_source_eligibility(
+            fetched,
+            connection=con,
+            coalesce_null_quality=True,
+        )
+        patches: list[dict[str, Any]] = []
+        for item in enriched:
+            cid = int(item["id"])
+            raw_genres = _parse_json_list(item.get("genres"))
+            genres = normalize_subjects(raw_genres, limit=8)
+            explanation = normalize_explanation_items(
+                _parse_json_list(item.get("explanation")),
+                genres=genres,
+                author=item.get("author"),
+                release_date=item.get("release_date"),
+            )
+            patches.append(
+                {
+                    "id": cid,
+                    "source_id": item.get("source_id"),
+                    "source_name": item.get("source_name"),
+                    "source_enabled": bool(item.get("source_enabled", 1)),
+                    "source_filter_eligible": bool(
+                        item.get("source_filter_eligible", True)
+                    ),
+                    "quality_status": item.get("quality_status"),
+                    "explanation": explanation,
+                }
+            )
+        return patches
+
+    if connection is not None:
+        return _load(connection)
+    with connect() as read_con:
+        return _load(read_con)
+
+
 def _recommendation_rows(
     connection=None,
     *,
@@ -6692,7 +6892,28 @@ def _recommendation_rows(
             if _matches_recommendation_filter(item, search=search, genre=genre)
         ]
     end = None if limit is None else offset + limit
-    return visible[offset:end]
+    sliced = visible[offset:end]
+    if is_decision_archive:
+        return _enrich_decision_archive_rows(sliced, connection=connection)
+    shortlist_indices = [
+        idx
+        for idx, item in enumerate(sliced)
+        if item.get("status") in {"saved", "imported"}
+    ]
+    if shortlist_indices:
+        enriched_shortlist = _enrich_candidate_source_eligibility(
+            [sliced[idx] for idx in shortlist_indices],
+            connection=connection,
+            coalesce_null_quality=False,
+        )
+        for idx, enriched_item in zip(
+            shortlist_indices, enriched_shortlist, strict=True
+        ):
+            sliced[idx] = enriched_item
+    for item in sliced:
+        if item.get("status") == "recommended" and "source_filter_eligible" not in item:
+            item["source_filter_eligible"] = True
+    return sliced
 
 
 def _format_recommendation_urls(items):
@@ -6832,6 +7053,8 @@ def recommendation_list(
     )
     for item in result:
         item["source_enabled"] = bool(item.get("source_enabled", 1))
+        if "source_filter_eligible" in item:
+            item["source_filter_eligible"] = bool(item["source_filter_eligible"])
         raw_genres = _parse_json_list(item.get("genres"))
         prov_tags = provenance_series_map.get(int(item["id"]), []) if item.get("id") is not None else []
         item["series_label"] = item.get("series_label") or derive_series_label(
@@ -7116,22 +7339,19 @@ def _resolve_restore_target_status(
 def _ensure_candidate_restorable(candidate, *, con=None) -> None:
     candidate_dict = dict(candidate)
     has_enabled_source = bool(int(candidate_dict.get("source_enabled") or 0))
+    enabled_source_name = str(candidate_dict.get("source_name") or "").strip()
     if (
         not has_enabled_source
         and candidate_dict.get("id") is not None
         and has_candidate_sources_table(con)
     ):
-        query_sql = (
-            "SELECT 1 FROM candidate_sources cs "
-            "JOIN sources s ON s.id=cs.source_id "
-            "WHERE cs.candidate_id=? AND s.enabled=1 LIMIT 1"
+        enabled_by_id = _enabled_candidate_sources_by_id(
+            [int(candidate_dict["id"])], connection=con
         )
-        enabled_row = (
-            con.execute(query_sql, (int(candidate_dict["id"]),)).fetchone()
-            if con is not None
-            else row(query_sql, (int(candidate_dict["id"]),))
-        )
-        has_enabled_source = bool(enabled_row)
+        enabled_row = enabled_by_id.get(int(candidate_dict["id"]))
+        has_enabled_source = enabled_row is not None
+        if enabled_row and enabled_row.get("name"):
+            enabled_source_name = str(enabled_row["name"]).strip()
     if not has_enabled_source:
         source_label = str(candidate_dict.get("source_name") or "its source").strip()
         raise HTTPException(
@@ -7148,7 +7368,7 @@ def _ensure_candidate_restorable(candidate, *, con=None) -> None:
     if candidate_dict.get("id") is not None:
         eligible = resolve_eligible_candidate_sources([candidate_dict], con=con)
         if int(candidate_dict["id"]) not in eligible:
-            source_label = str(candidate_dict.get("source_name") or "its source").strip()
+            source_label = enabled_source_name or "its source"
             raise HTTPException(
                 409,
                 f"Cannot return this book to Discover while {source_label} filters exclude its genres. "
@@ -7639,10 +7859,14 @@ def _apply_bulk_feedback(
             for candidate_id, item in rows_found_by_id.items()
         }
         found = [candidate_id for candidate_id in ids if candidate_id in candidate_rows]
+        target_statuses: dict[int, str] = {}
         if payload.action == "restore":
             for candidate_id in found:
-                if candidate_rows[candidate_id] not in {"saved", "imported"}:
-                    _ensure_candidate_restorable(rows_found_by_id[candidate_id], con=con)
+                target_statuses[candidate_id] = _resolve_restore_target_status(
+                    rows_found_by_id[candidate_id],
+                    previous_status=candidate_rows[candidate_id],
+                    con=con,
+                )
         requested_runs: dict[int, str] = {}
         for candidate_id in found:
             req_run = per_item_run_ids.get(candidate_id) or payload.run_id
@@ -7665,11 +7889,7 @@ def _apply_bulk_feedback(
         for candidate_id in found:
             previous_status = candidate_rows[candidate_id]
             target_status = (
-                _resolve_restore_target_status(
-                    rows_found_by_id[candidate_id],
-                    previous_status=previous_status,
-                    con=con,
-                )
+                target_statuses[candidate_id]
                 if payload.action == "restore"
                 else status
             )
@@ -8633,6 +8853,7 @@ def toggle_default_source():
         "affected_recommended": affected_recommended,
         "purged_demo": purged_demo,
         "source": _serialize_source(updated_source) if updated_source else None,
+        "candidate_eligibility": _candidate_eligibility_patches(),
     }
 
 
@@ -8668,6 +8889,7 @@ def toggle_source(source_id:int):
         "affected_recommended": affected_recommended,
         "purged_demo": purged_demo,
         "source": _serialize_source(updated_source) if updated_source else None,
+        "candidate_eligibility": _candidate_eligibility_patches(),
     }
 
 
@@ -9360,6 +9582,7 @@ def update_source(source_id: int, payload: SourceUpdateIn):
         "lifecycle": effective_lifecycle,
         "job_id": job_id,
         "source": _serialize_source(updated_source) if updated_source else None,
+        "candidate_eligibility": _candidate_eligibility_patches(),
     }
 
 
