@@ -20,6 +20,13 @@ import {
 	withRequestContext,
 	withSessionToken
 } from '#lib/server/request-context.js';
+import {
+	accountReturnPathFromUrl,
+	authenticatedLoginRedirectTarget,
+	hookOidcStartOriginErrorLocation,
+	hookOidcStartProfileMismatchLocation,
+	hookOidcStartUnavailableLocation
+} from '#lib/server/oidc-recovery.js';
 
 const ORIGIN_ERROR_DETAIL = 'Request origin could not be verified';
 const AUTH_REQUIRED_DETAIL = 'Authentication required. Sign in again to continue.';
@@ -29,7 +36,7 @@ const formDataByRequest = new WeakMap<Request, Promise<FormData>>();
 type SessionLookup =
 	| { status: 'authenticated'; user: NonNullable<App.Locals['user']> }
 	| { status: 'unauthenticated' }
-	| { status: 'unavailable' };
+	| { status: 'unavailable'; code?: string };
 
 function requestFormData(request: Request): Promise<FormData> {
 	let cached = formDataByRequest.get(request);
@@ -88,11 +95,15 @@ function escapeHtml(value: string) {
 		.replaceAll("'", '&#39;');
 }
 
-function jsonError(status: number, detail: string) {
+function jsonError(status: number, detail: string, code?: string) {
 	return withSecurityHeaders(
-		new Response(JSON.stringify({ detail, message: detail }), {
+		new Response(JSON.stringify({ detail, message: detail, ...(code ? { code } : {}) }), {
 			status,
-			headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }
+			headers: {
+				'content-type': 'application/json',
+				'cache-control': 'no-store',
+				...(code ? { 'x-bookward-error-code': code } : {})
+			}
 		})
 	);
 }
@@ -158,6 +169,45 @@ function wantsJsonAuthError(request: Request, path: string) {
 	return path.startsWith('/api/') || (request.headers.get('x-sveltekit-action') === 'true' && !path.startsWith('/auth/'));
 }
 
+function unauthenticatedResponse(
+	request: Request,
+	url: URL,
+	sessionBoundOidcStart: boolean
+): Response {
+	const path = url.pathname;
+	if (wantsJsonAuthError(request, path)) return jsonError(401, AUTH_REQUIRED_DETAIL);
+	if (path === '/auth/logout') throw redirect(303, '/login?manual=1');
+	const next = sessionBoundOidcStart
+		? accountReturnPathFromUrl(url)
+		: `${url.pathname}${url.search}`;
+	throw redirect(303, `/login?next=${encodeURIComponent(next)}`);
+}
+
+function payloadTooLargeResponse(request: Request, url: URL): Response {
+	const limitMessage = url.searchParams.has('/importOpml')
+		? OPML_LIMIT_MESSAGE
+		: GOODREADS_CSV_LIMIT_MESSAGE;
+	if (prefersHtmlError(request, url.pathname)) {
+		throw httpError(413, limitMessage);
+	}
+	return jsonError(413, limitMessage);
+}
+
+function profileMismatchResponse(
+	request: Request,
+	url: URL,
+	mutation: boolean,
+	oidcIntent: string | null
+): Response {
+	if (oidcIntent === 'link') {
+		throw redirect(303, hookOidcStartProfileMismatchLocation(url));
+	}
+	if (mutation && isUnhydratedFormPost(request, url.pathname)) {
+		return htmlError(409, 'Profile changed', STALE_PROFILE_DETAIL, 'Reload Bookward', '/');
+	}
+	return jsonError(409, STALE_PROFILE_DETAIL);
+}
+
 async function sessionUser(token: string): Promise<SessionLookup> {
 	try {
 		const user = await engine<NonNullable<App.Locals['user']>>('/auth/me', {
@@ -168,7 +218,10 @@ async function sessionUser(token: string): Promise<SessionLookup> {
 		if (error instanceof EngineError && error.status === 401) {
 			return { status: 'unauthenticated' };
 		}
-		return { status: 'unavailable' };
+		return {
+			status: 'unavailable',
+			...(error instanceof EngineError && error.code ? { code: error.code } : {})
+		};
 	}
 }
 
@@ -226,7 +279,9 @@ export const handle: Handle = async ({ event, resolve }) => {
 			const origin = event.request.headers.get('origin');
 			const fetchSite = event.request.headers.get('sec-fetch-site');
 			if ((origin && origin !== event.url.origin) || (!origin && fetchSite !== 'same-origin')) {
-				if (oidcIntent === 'link') throw redirect(303, '/account?link_error=1');
+				if (oidcIntent === 'link') {
+					throw redirect(303, hookOidcStartOriginErrorLocation(event.url));
+				}
 				return withSecurityHeaders(new Response(ORIGIN_ERROR_DETAIL, { status: 403 }));
 			}
 		}
@@ -238,7 +293,9 @@ export const handle: Handle = async ({ event, resolve }) => {
 		const callback = path === '/auth/oidc/callback';
 		if (path === '/login' && session) {
 			const lookup = await sessionUser(session);
-			if (lookup.status === 'authenticated') throw redirect(303, '/');
+			if (lookup.status === 'authenticated') {
+				throw redirect(303, authenticatedLoginRedirectTarget(event.url));
+			}
 			if (lookup.status === 'unauthenticated') {
 				event.cookies.delete(SESSION_COOKIE, sessionCookieDeleteOptions(event.url));
 			} else {
@@ -250,11 +307,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 		}
 
 		if (!session && path !== '/login' && !callback) {
-			// Enhanced SvelteKit actions outside `/auth/*` get JSON 401; native form posts redirect.
-			if (wantsJsonAuthError(event.request, path)) return jsonError(401, AUTH_REQUIRED_DETAIL);
-			if (path === '/auth/logout') throw redirect(303, '/login?manual=1');
-			const next = `${event.url.pathname}${event.url.search}`;
-			throw redirect(303, `/login?next=${encodeURIComponent(next)}`);
+			return unauthenticatedResponse(event.request, event.url, sessionBoundOidcStart);
 		}
 
 		if (!session) return withSecurityHeaders(await resolve(event));
@@ -263,10 +316,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 		if (lookup.status === 'unauthenticated') {
 			event.cookies.delete(SESSION_COOKIE, sessionCookieDeleteOptions(event.url));
 			if (callback) return withSecurityHeaders(await resolve(event));
-			// Enhanced SvelteKit actions outside `/auth/*` get JSON 401; native form posts redirect.
-			if (wantsJsonAuthError(event.request, path)) return jsonError(401, AUTH_REQUIRED_DETAIL);
-			if (path === '/auth/logout') throw redirect(303, '/login?manual=1');
-			throw redirect(303, `/login?next=${encodeURIComponent(`${event.url.pathname}${event.url.search}`)}`);
+			return unauthenticatedResponse(event.request, event.url, sessionBoundOidcStart);
 		}
 		if (lookup.status === 'unavailable') {
 			if (path.startsWith('/api/') || mutation) {
@@ -274,10 +324,12 @@ export const handle: Handle = async ({ event, resolve }) => {
 					event.cookies.delete(SESSION_COOKIE, sessionCookieDeleteOptions(event.url));
 					throw redirect(303, '/login?manual=1');
 				}
-				return jsonError(503, ENGINE_UNAVAILABLE_MESSAGE);
+				return jsonError(503, ENGINE_UNAVAILABLE_MESSAGE, lookup.code);
 			}
 			if (sessionBoundOidcStart) {
-				if (oidcIntent === 'link') throw redirect(303, '/account?link_error=1');
+				if (oidcIntent === 'link') {
+					throw redirect(303, hookOidcStartUnavailableLocation(event.url));
+				}
 				return withSecurityHeaders(new Response(ENGINE_UNAVAILABLE_MESSAGE, { status: 503, headers: { 'cache-control': 'no-store' } }));
 			}
 			event.locals.engineUnavailable = true;
@@ -293,24 +345,12 @@ export const handle: Handle = async ({ event, resolve }) => {
 				expected = await submittedProfile(event.request);
 			} catch (cause) {
 				if (isPayloadTooLarge(cause)) {
-					const limitMessage = event.url.searchParams.has('/importOpml')
-						? OPML_LIMIT_MESSAGE
-						: GOODREADS_CSV_LIMIT_MESSAGE;
-					if (prefersHtmlError(event.request, path)) {
-						throw httpError(413, limitMessage);
-					}
-					return jsonError(413, limitMessage);
+					return payloadTooLargeResponse(event.request, event.url);
 				}
 				throw cause;
 			}
 			if (!expected || expected !== user.profile_id) {
-				if (oidcIntent === 'link') {
-					throw redirect(303, '/account?stale_profile=1');
-				}
-				if (mutation && isUnhydratedFormPost(event.request, path)) {
-					return htmlError(409, 'Profile changed', STALE_PROFILE_DETAIL, 'Reload Bookward', '/');
-				}
-				return jsonError(409, STALE_PROFILE_DETAIL);
+				return profileMismatchResponse(event.request, event.url, mutation, oidcIntent);
 			}
 		}
 		event.locals.user = user;

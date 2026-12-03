@@ -671,4 +671,38 @@ describe('admin page load and actions', () => {
 		});
 		expect(actions).not.toHaveProperty('clearRestoreJournal');
 	});
+
+	it('keeps 409 profile_mismatch and 503 service_auth_mismatch as form-level errors with code on create', async () => {
+		const tempCandidate = makeLongInput();
+		engine.mockRejectedValueOnce(
+			new EngineError(
+				'This page belongs to a different profile.',
+				409,
+				undefined,
+				undefined,
+				'profile_mismatch'
+			)
+		);
+		const body = new FormData();
+		body.set('username', 'alice');
+		body.set('display_name', 'Alice Reader');
+		body.set('password', tempCandidate);
+		body.set('role', 'admin');
+		const result = await actions.create!({
+			request: new Request('https://bookward.test/admin', { method: 'POST', body })
+		} as never);
+
+		expect(result).toEqual({
+			status: 409,
+			data: {
+				formId: 'create',
+				code: 'profile_mismatch',
+				error: true,
+				message: 'This page belongs to a different profile.',
+				fieldErrors: {},
+				values: { username: 'alice', display_name: 'Alice Reader', role: 'admin' }
+			}
+		});
+		assertNoPasswordEcho(result, tempCandidate);
+	});
 });

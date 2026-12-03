@@ -1,0 +1,288 @@
+import type { Cookies } from '@sveltejs/kit';
+import { oidcCookieDeleteOptions, oidcCookieOptions } from '#lib/server/cookies.js';
+import { EngineError } from '#lib/server/engine.js';
+import { safeNext } from '#lib/server/safe-next.js';
+
+export {
+	parseEnrollError,
+	parseLinkError,
+	type EnrollErrorCode,
+	type LinkErrorCode
+} from '#lib/oidc-account-state.js';
+
+export const OIDC_STATE_COOKIE = 'oidc_state';
+export const OIDC_INTENT_COOKIE = 'oidc_intent';
+export const OIDC_NEXT_COOKIE = 'oidc_next';
+export const OIDC_ACCOUNT_CONTEXT_COOKIE = 'oidc_account_ctx';
+
+const FORCE_PASSWORD_CHANGE_CONTEXT = 'force_password_change';
+
+export type AccountOriginContext = {
+	forcePasswordChange?: boolean;
+};
+
+export type OidcIntent = 'login' | 'link' | 'enroll';
+export type AccountOidcIntent = 'link' | 'enroll';
+
+export function hasForcePasswordChangeContext(
+	url: Pick<URL, 'searchParams'>,
+	mustChangePassword?: boolean
+): boolean {
+	return url.searchParams.get('force_password_change') === '1' || Boolean(mustChangePassword);
+}
+
+export function accountLocationWithContext(
+	params: Record<string, string> = {},
+	context: AccountOriginContext = {}
+): string {
+	const query = new URLSearchParams(params);
+	if (context.forcePasswordChange) {
+		query.set('force_password_change', '1');
+	}
+	const search = query.toString();
+	return search ? `/account?${search}` : '/account';
+}
+
+export function accountReturnPathFromUrl(
+	url: Pick<URL, 'searchParams'>,
+	mustChangePassword?: boolean
+): string {
+	return accountLocationWithContext({}, {
+		forcePasswordChange: hasForcePasswordChangeContext(url, mustChangePassword)
+	});
+}
+
+export function loginLocationForAccountReturn(context: AccountOriginContext = {}): string {
+	const next = accountLocationWithContext({}, context);
+	return `/login?next=${encodeURIComponent(next)}`;
+}
+
+export function authenticatedLoginRedirectTarget(url: Pick<URL, 'searchParams'>): string {
+	const next = safeNext(url.searchParams.get('next'));
+	if (next === '/login' || next.startsWith('/login?') || next.startsWith('/login/')) {
+		return '/';
+	}
+	return next;
+}
+
+export function hookOidcStartOriginErrorLocation(url: Pick<URL, 'searchParams'>): string {
+	return accountLocationWithContext(
+		{ link_error: '1' },
+		{ forcePasswordChange: hasForcePasswordChangeContext(url) }
+	);
+}
+
+export function hookOidcStartUnavailableLocation(url: Pick<URL, 'searchParams'>): string {
+	return accountLocationWithContext(
+		{ link_error: 'unavailable' },
+		{ forcePasswordChange: hasForcePasswordChangeContext(url) }
+	);
+}
+
+export function hookOidcStartProfileMismatchLocation(url: Pick<URL, 'searchParams'>): string {
+	return accountLocationWithContext(
+		{ stale_profile: '1' },
+		{ forcePasswordChange: hasForcePasswordChangeContext(url) }
+	);
+}
+
+export function loginOidcErrorLocation(
+	error: 'sso' | 'unlinked' | 'disabled',
+	next: string
+): string {
+	const query = new URLSearchParams({ error });
+	if (next !== '/') query.set('next', next);
+	return `/login?${query}`;
+}
+
+export function accountOidcStartErrorLocation(
+	intent: AccountOidcIntent,
+	error: unknown,
+	context: AccountOriginContext = {}
+): string {
+	const param = intent === 'enroll' ? 'enroll_error' : 'link_error';
+	if (error instanceof EngineError) {
+		if (error.status === 401) {
+			if (intent === 'link' && error.code !== 'session_required') {
+				return accountLocationWithContext({ reauth: '1' }, context);
+			}
+			return loginLocationForAccountReturn(context);
+		}
+		if (error.code === 'rate_limited' || error.status === 429) {
+			return accountLocationWithContext({ [param]: 'rate_limited' }, context);
+		}
+		if (intent === 'enroll' && error.code === 'no_linked_identity') {
+			return accountLocationWithContext({ enroll_error: 'no_identity' }, context);
+		}
+		if (intent === 'enroll' && error.status === 400 && !error.code) {
+			return accountLocationWithContext({ enroll_error: '1' }, context);
+		}
+	}
+	return accountLocationWithContext({ [param]: 'unavailable' }, context);
+}
+
+export function persistOidcStartCookies(params: {
+	cookies: Pick<Cookies, 'set' | 'delete'> & Partial<Pick<Cookies, 'get'>>;
+	url: Pick<URL, 'protocol'>;
+	csrf: string;
+	intent: OidcIntent;
+	next: string;
+	context?: AccountOriginContext;
+}): void {
+	const { cookies, url, csrf, intent, next, context } = params;
+	const cookieOptions = oidcCookieOptions(url);
+	const deleteOptions = oidcCookieDeleteOptions(url);
+	const existingContext = cookies.get?.(OIDC_ACCOUNT_CONTEXT_COOKIE);
+	cookies.set(OIDC_STATE_COOKIE, csrf, cookieOptions);
+	cookies.set(OIDC_INTENT_COOKIE, intent, cookieOptions);
+	if (intent === 'login') {
+		cookies.set(OIDC_NEXT_COOKIE, next, cookieOptions);
+		if (existingContext) {
+			cookies.delete(OIDC_ACCOUNT_CONTEXT_COOKIE, deleteOptions);
+		}
+	} else {
+		cookies.delete(OIDC_NEXT_COOKIE, deleteOptions);
+		if (context?.forcePasswordChange) {
+			cookies.set(OIDC_ACCOUNT_CONTEXT_COOKIE, FORCE_PASSWORD_CHANGE_CONTEXT, cookieOptions);
+		} else if (existingContext) {
+			cookies.delete(OIDC_ACCOUNT_CONTEXT_COOKIE, deleteOptions);
+		}
+	}
+}
+
+export function consumeOidcCallbackCookies(params: {
+	cookies: Pick<Cookies, 'get' | 'delete'>;
+	url: Pick<URL, 'protocol'>;
+	mustChangePassword?: boolean;
+}): {
+	stateCookie: string | undefined;
+	rawIntent: string | undefined;
+	rawNext: string | undefined;
+	context: AccountOriginContext;
+} {
+	const { cookies, url, mustChangePassword } = params;
+	const stateCookie = cookies.get(OIDC_STATE_COOKIE);
+	const rawIntent = cookies.get(OIDC_INTENT_COOKIE);
+	const rawNext = cookies.get(OIDC_NEXT_COOKIE);
+	const rawAccountContext = cookies.get(OIDC_ACCOUNT_CONTEXT_COOKIE);
+
+	const deleteOptions = oidcCookieDeleteOptions(url);
+	cookies.delete(OIDC_STATE_COOKIE, deleteOptions);
+	cookies.delete(OIDC_INTENT_COOKIE, deleteOptions);
+	cookies.delete(OIDC_NEXT_COOKIE, deleteOptions);
+	if (rawAccountContext !== undefined) {
+		cookies.delete(OIDC_ACCOUNT_CONTEXT_COOKIE, deleteOptions);
+	}
+
+	return {
+		stateCookie,
+		rawIntent,
+		rawNext,
+		context: {
+			forcePasswordChange:
+				rawAccountContext === FORCE_PASSWORD_CHANGE_CONTEXT || Boolean(mustChangePassword)
+		}
+	};
+}
+
+export function resolveOidcCallbackIntent(
+	rawIntent: string | undefined,
+	hasAuthenticatedSession: boolean
+): OidcIntent {
+	if (rawIntent === 'link' || rawIntent === 'enroll') return rawIntent;
+	if (rawIntent === 'login') return 'login';
+	return hasAuthenticatedSession ? 'link' : 'login';
+}
+
+export function accountOidcCallbackProviderErrorLocation(
+	intent: AccountOidcIntent,
+	context: AccountOriginContext = {}
+): string {
+	const param = intent === 'enroll' ? 'enroll_error' : 'link_error';
+	return accountLocationWithContext({ [param]: '1' }, context);
+}
+
+export function accountOidcCallbackExpiredLocation(
+	intent: AccountOidcIntent,
+	context: AccountOriginContext = {}
+): string {
+	const param = intent === 'enroll' ? 'enroll_error' : 'link_error';
+	return accountLocationWithContext({ [param]: 'expired' }, context);
+}
+
+export function accountOidcCallbackSuccessLocation(
+	kind: 'linked' | 'enroll_verified',
+	context: AccountOriginContext = {}
+): string {
+	return accountLocationWithContext(
+		kind === 'linked' ? { linked: '1' } : { enroll: '1' },
+		context
+	);
+}
+
+export function accountOidcCallbackErrorLocation(
+	intent: AccountOidcIntent,
+	error: unknown,
+	options: {
+		hasAuthenticatedSession?: boolean;
+		context?: AccountOriginContext;
+	} = {}
+): string {
+	const param = intent === 'enroll' ? 'enroll_error' : 'link_error';
+	const context = options.context ?? {};
+	if (error instanceof EngineError) {
+		if (error.code === 'session_required') {
+			if (options.hasAuthenticatedSession) {
+				return accountLocationWithContext({ stale_profile: '1' }, context);
+			}
+			return loginLocationForAccountReturn(context);
+		}
+		if (error.code === 'reauth_required') {
+			return accountLocationWithContext({ reauth: '1' }, context);
+		}
+		if (error.code === 'invalid_state') {
+			return accountLocationWithContext({ [param]: 'expired' }, context);
+		}
+		if (error.code === 'rate_limited' || error.status === 429) {
+			return accountLocationWithContext({ [param]: 'rate_limited' }, context);
+		}
+		if (intent === 'link' && (error.code === 'identity_conflict' || error.status === 409)) {
+			return accountLocationWithContext({ link_error: 'conflict' }, context);
+		}
+		if (intent === 'enroll' && error.code === 'identity_mismatch') {
+			return accountLocationWithContext({ enroll_error: 'mismatch' }, context);
+		}
+		if (intent === 'enroll' && error.code === 'stale_auth_time') {
+			return accountLocationWithContext({ enroll_error: 'stale_auth' }, context);
+		}
+		if (intent === 'enroll' && error.code === 'no_linked_identity') {
+			return accountLocationWithContext({ enroll_error: 'no_identity' }, context);
+		}
+		if (
+			error.code === 'oidc_provider_unavailable' ||
+			error.code === 'oidc_provider_error' ||
+			error.code === 'oidc_not_configured' ||
+			error.code === 'oidc_misconfigured' ||
+			error.code === 'profile_unavailable' ||
+			error.code === 'service_auth_mismatch' ||
+			error.status >= 500
+		) {
+			return accountLocationWithContext({ [param]: 'unavailable' }, context);
+		}
+		return accountLocationWithContext({ [param]: '1' }, context);
+	}
+	return accountLocationWithContext({ [param]: 'unavailable' }, context);
+}
+
+export function loginOidcCallbackErrorLocation(error: unknown, next: string): string {
+	if (error instanceof EngineError && error.code === 'account_disabled') {
+		return loginOidcErrorLocation('disabled', next);
+	}
+	if (
+		error instanceof EngineError &&
+		(error.code === 'identity_unlinked' || error.status === 403)
+	) {
+		return loginOidcErrorLocation('unlinked', next);
+	}
+	return loginOidcErrorLocation('sso', next);
+}

@@ -440,7 +440,33 @@ def _require_recent_authentication(
         raise HTTPException(401, message)
 
 
-def _verify_account_confirmation(account: dict, current_password: str, request: Request) -> None:
+def _verify_session_password(account: dict, current_password: str, request: Request) -> None:
+    session_hash = _session_token_hash(account, request)
+    try:
+        verified = identity_store.authenticate_local(
+            account["username"],
+            current_password,
+            f"session:{session_hash}",
+            scope="session",
+            client_address=_request_client_ip(request),
+        )
+    except identity_store.LoginRateLimitError as exc:
+        raise HTTPException(
+            429,
+            str(exc),
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
+    if not verified or verified["id"] != account["id"]:
+        raise HTTPException(401, "Current password is incorrect")
+
+
+def _verify_account_confirmation(
+    account: dict,
+    current_password: str,
+    request: Request,
+    *,
+    require_enrollment: bool = False,
+) -> None:
     methods = identity_store.auth_methods(account["id"])
     local_username = bool(
         methods.get(
@@ -452,25 +478,9 @@ def _verify_account_confirmation(account: dict, current_password: str, request: 
         )
     )
     if methods["password_enabled"] and local_username:
-        session_hash = account.get("session_token_hash") or hashlib.sha256(
-            (request.headers.get("x-bookward-session") or "").encode()
-        ).hexdigest()
-        try:
-            verified = identity_store.authenticate_local(
-                account["username"],
-                current_password,
-                f"session:{session_hash}",
-                scope="session",
-                client_address=_request_client_ip(request),
-            )
-        except identity_store.LoginRateLimitError as exc:
-            raise HTTPException(
-                429,
-                str(exc),
-                headers={"Retry-After": str(exc.retry_after_seconds)},
-            ) from exc
-        if not verified or verified["id"] != account["id"]:
-            raise HTTPException(401, "Current password is incorrect")
+        _verify_session_password(account, current_password, request)
+    elif require_enrollment:
+        _require_enrollment_verification(account)
     else:
         _require_recent_authentication(account, "Sign in again to confirm this change")
 
@@ -1939,30 +1949,9 @@ def auth_revoke_session(session_id: str, request: Request):
 @app.post("/auth/password/change")
 def change_password(payload: PasswordChangeIn, request: Request):
     account = _principal(request)
-    methods = identity_store.auth_methods(account["id"])
-    local_username = bool(methods["has_local_username"])
-    if methods["password_enabled"] and local_username:
-        session_hash = account.get("session_token_hash") or hashlib.sha256(
-            (request.headers.get("x-bookward-session") or "").encode()
-        ).hexdigest()
-        try:
-            verified = identity_store.authenticate_local(
-                account["username"],
-                payload.current_password,
-                f"session:{session_hash}",
-                scope="session",
-                client_address=_request_client_ip(request),
-            )
-        except identity_store.LoginRateLimitError as exc:
-            raise HTTPException(
-                429,
-                str(exc),
-                headers={"Retry-After": str(exc.retry_after_seconds)},
-            ) from exc
-        if not verified or verified["id"] != account["id"]:
-            raise HTTPException(401, "Current password is incorrect")
-    else:
-        _require_enrollment_verification(account)
+    _verify_account_confirmation(
+        account, payload.current_password, request, require_enrollment=True
+    )
     try:
         identity_store.update_password(account["id"], payload.new_password, payload.username)
     except sqlite3.IntegrityError as exc:

@@ -11,10 +11,19 @@ import {
 	engine
 } from '#lib/server/engine.js';
 import {
+	hasForcePasswordChangeContext,
+	parseEnrollError,
+	parseLinkError,
+	type EnrollErrorCode,
+	type LinkErrorCode
+} from '#lib/server/oidc-recovery.js';
+import {
 	runPasswordConfirmedAction,
 	validateCurrentPassword
 } from '#lib/server/password-reauth.js';
 import { setCurrentSessionToken } from '#lib/server/request-context.js';
+
+export type { EnrollErrorCode, LinkErrorCode };
 
 type IdentityInfo = { id: number; issuer: string; email: string; created_at: string };
 export type ActiveSession = {
@@ -35,42 +44,6 @@ type AuthMethods = {
 	oidc_identities: IdentityInfo[];
 };
 type AuthConfig = { oidc_enabled: boolean };
-export type LinkErrorCode = '1' | 'conflict' | 'expired' | 'rate_limited' | 'unavailable';
-export type EnrollErrorCode =
-	| '1'
-	| 'no_identity'
-	| 'mismatch'
-	| 'stale_auth'
-	| 'expired'
-	| 'rate_limited'
-	| 'unavailable';
-
-const LINK_ERROR_CODES = new Set<LinkErrorCode>([
-	'1',
-	'conflict',
-	'expired',
-	'rate_limited',
-	'unavailable'
-]);
-const ENROLL_ERROR_CODES = new Set<EnrollErrorCode>([
-	'1',
-	'no_identity',
-	'mismatch',
-	'stale_auth',
-	'expired',
-	'rate_limited',
-	'unavailable'
-]);
-
-function parseLinkError(raw: string | null): LinkErrorCode | false {
-	if (!raw) return false;
-	return LINK_ERROR_CODES.has(raw as LinkErrorCode) ? (raw as LinkErrorCode) : '1';
-}
-
-function parseEnrollError(raw: string | null): EnrollErrorCode | false {
-	if (!raw) return false;
-	return ENROLL_ERROR_CODES.has(raw as EnrollErrorCode) ? (raw as EnrollErrorCode) : '1';
-}
 const hasControlCharacters = (value: string) =>
 	[...value].some((character) => character.charCodeAt(0) < 32);
 
@@ -79,6 +52,7 @@ const fail = (
 	data: {
 		formId: string;
 		message: string;
+		code?: string;
 		fieldErrors?: Record<string, string>;
 		values?: Record<string, string>;
 		rateLimited?: true;
@@ -126,7 +100,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		sessions,
 		oidcEnabled: config.oidc_enabled,
 		enrollmentVerified,
-		forcePasswordChange: url.searchParams.get('force_password_change') === '1',
+		forcePasswordChange: hasForcePasswordChangeContext(url, locals.user.must_change_password),
 		reauthenticationRequired: url.searchParams.get('reauth') === '1',
 		identityLinked: url.searchParams.get('linked') === '1',
 		linkError: parseLinkError(url.searchParams.get('link_error')),
@@ -178,8 +152,12 @@ export const actions: Actions = {
 			values: !hasLocalUsername ? { username } : undefined,
 			fallbackMessage: 'Password could not be updated.',
 			errorMatchers: [
-				{ status: 409, field: 'username' },
-				{ status: 400, pattern: /username/i, field: 'username' },
+				...(!hasLocalUsername
+					? ([
+							{ status: 409, field: 'username' },
+							{ status: 400, pattern: /username/i, field: 'username' }
+						] as const)
+					: []),
 				{ status: 400, pattern: /password/i, field: 'new_password' }
 			],
 			execute: (current_password) =>
@@ -225,7 +203,8 @@ export const actions: Actions = {
 		} catch (error) {
 			return fail(error instanceof EngineError ? error.status : 503, {
 				formId: 'unlink',
-				message: error instanceof Error ? error.message : 'Login method could not be removed.'
+				message: error instanceof Error ? error.message : 'Login method could not be removed.',
+				...(error instanceof EngineError && error.code ? { code: error.code } : {})
 			});
 		}
 	},
@@ -241,7 +220,8 @@ export const actions: Actions = {
 		} catch (error) {
 			return fail(error instanceof EngineError ? error.status : 503, {
 				formId: 'revokeSession',
-				message: error instanceof Error ? error.message : 'Session could not be signed out.'
+				message: error instanceof Error ? error.message : 'Session could not be signed out.',
+				...(error instanceof EngineError && error.code ? { code: error.code } : {})
 			});
 		}
 	},
@@ -262,7 +242,8 @@ export const actions: Actions = {
 		} catch (error) {
 			return fail(error instanceof EngineError ? error.status : 503, {
 				formId: 'revokeOtherSessions',
-				message: error instanceof Error ? error.message : 'Other sessions could not be signed out.'
+				message: error instanceof Error ? error.message : 'Other sessions could not be signed out.',
+				...(error instanceof EngineError && error.code ? { code: error.code } : {})
 			});
 		}
 	},

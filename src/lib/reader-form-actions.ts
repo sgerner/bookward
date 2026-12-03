@@ -1,6 +1,7 @@
 import type { SubmitFunction } from '$app/forms';
 import { tick } from 'svelte';
 import { actionResultMessage } from '#lib/action-result-message.js';
+import { focusFormAfterFailure } from '#lib/form-errors.js';
 
 export type OptimisticChange = {
 	commit?: () => void;
@@ -254,6 +255,7 @@ export function createPendingActionSubmit<
 	onFinally?: (params: {
 		failed: boolean;
 		submitter: HTMLElement | null;
+		formElement?: HTMLFormElement;
 		state: TState;
 	}) => void | Promise<void>;
 }): SubmitFunction {
@@ -345,11 +347,22 @@ export function createPendingActionSubmit<
 				);
 			} finally {
 				options.setPending(options.key, false);
-				await options.onFinally?.({
-					failed,
-					submitter: resolvedSubmitter,
-					state
-				});
+				if (options.onFinally) {
+					await options.onFinally({
+						failed,
+						submitter: resolvedSubmitter,
+						formElement,
+						state
+					});
+				} else if (
+					failed &&
+					formElement &&
+					typeof formElement.closest === 'function' &&
+					formElement.closest('details')
+				) {
+					await tick();
+					focusFormAfterFailure(formElement, resolvedSubmitter);
+				}
 			}
 		};
 	};
@@ -365,7 +378,8 @@ export function createSourceEditSubmit<TData = Record<string, unknown>>(options:
 	onSuccess?: (data?: TData, formData?: FormData) => void;
 }): SubmitFunction {
 	const key = `edit-source-${options.sourceId}`;
-	return ({ formData }) => {
+	return ({ formData, formElement, submitter }) => {
+		const resolvedSubmitter = submitter ?? null;
 		options.setPending(key, true);
 		const submittedLabel = String(formData.get('label') ?? '');
 		const submittedUrl = String(formData.get('url') ?? '');
@@ -373,8 +387,10 @@ export function createSourceEditSubmit<TData = Record<string, unknown>>(options:
 		options.setOpen(options.sourceId, true);
 		return async ({ update, result }) => {
 			const succeeded = result.type === 'success' || result.type === 'redirect';
+			let failed = !succeeded;
 			try {
 				if (result.type === 'error') {
+					options.setOpen(options.sourceId, true);
 					options.announceError(actionResultMessage(result));
 					return;
 				}
@@ -385,13 +401,21 @@ export function createSourceEditSubmit<TData = Record<string, unknown>>(options:
 					options.clearDraft(options.sourceId);
 					options.setOpen(options.sourceId, false);
 					options.onSuccess?.(payload, formData);
+				} else {
+					options.setOpen(options.sourceId, true);
 				}
 			} catch (error) {
+				failed = true;
+				options.setOpen(options.sourceId, true);
 				options.announceError(
 					error instanceof Error ? error.message : 'The request could not be completed.'
 				);
 			} finally {
 				options.setPending(key, false);
+				if (failed) {
+					await tick();
+					focusFormAfterFailure(formElement ?? null, resolvedSubmitter);
+				}
 			}
 		};
 	};

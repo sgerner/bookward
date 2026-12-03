@@ -54,6 +54,7 @@
     createPendingActionSubmit,
     createUndoDecisionSubmit,
   } from "#lib/reader-form-actions.js";
+  import { focusFormAfterFailure } from "#lib/form-errors.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import { payloadErrorMessage } from "#lib/client-errors.js";
   import {
@@ -1748,9 +1749,26 @@
       onFailureData: ({ data: failureData }) => {
         applyActionDelta(failureData?.delta);
       },
-      onFinally: async ({ failed, submitter, state }) => {
+      onFinally: async ({ failed, submitter, formElement, state }) => {
         const snapshot = state.cardSnapshot;
-        if (!snapshot) return;
+        if (!snapshot) {
+          if (!failed) return;
+          await tick();
+          if (key.startsWith("revoke-api-token-") && typeof document !== "undefined") {
+            const rawTokenId = key.slice("revoke-api-token-".length);
+            const confirmButton = document.querySelector<HTMLElement>(
+              `[data-revoke-token-confirm="${rawTokenId}"]`,
+            );
+            if (confirmButton) {
+              confirmButton.focus({ preventScroll: true });
+              return;
+            }
+          }
+          if (formElement?.closest?.("details")) {
+            focusFormAfterFailure(formElement, submitter);
+          }
+          return;
+        }
         await tick();
         if (failed) {
           if (

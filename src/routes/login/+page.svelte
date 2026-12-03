@@ -4,31 +4,28 @@
 	import FormField from '#lib/components/FormField.svelte';
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
 	import {
-		enhanceValidatedForm,
+		StickyFormValues,
 		fieldError,
 		formErrorBanner,
-		formValue,
 		isCredentialError,
-		type EnhanceValidatedFormOptions,
+		isRateLimitedForm,
 		type StructuredFormState
 	} from '#lib/form-errors.js';
+	import {
+		enhanceGuardedForm,
+		type EnhanceGuardedFormOptions
+	} from '#lib/guarded-form-enhance.js';
 	import bookwardMark from '#lib/assets/bookward-mark.svg';
 
 	let { data, form }: { data: PageData; form: ActionData } = $props();
+	const stickyValues = new StickyFormValues();
 	let submitting = $state(false);
 	let hookForm = $state<{ base: ActionData; state: NonNullable<StructuredFormState> } | null>(null);
 	const activeForm = $derived(hookForm && hookForm.base === form ? hookForm.state : form);
 	const loginBanner = $derived(formErrorBanner(activeForm, 'login'));
 	const loginCredentialError = $derived(Boolean(isCredentialError(activeForm, 'login') && loginBanner));
-	const loginRateLimited = $derived(
-		Boolean(
-			activeForm &&
-				activeForm.formId === 'login' &&
-				'rateLimited' in activeForm &&
-				activeForm.rateLimited
-		)
-	);
-	const loginEnhanceOptions: EnhanceValidatedFormOptions = {
+	const loginRateLimited = $derived(isRateLimitedForm(activeForm, 'login'));
+	const loginEnhanceOptions: EnhanceGuardedFormOptions = {
 		setFormError: (next) => {
 			hookForm = next ? { base: form, state: next } : null;
 		},
@@ -113,7 +110,7 @@
 					<p id="setup-description" class="mt-3 text-base leading-7 text-surface-700-300">
 						Choose a username and password for the first administrator. Setup closes as soon as this account is created.
 					</p>
-					<form class="mt-8 grid gap-5" method="POST" action="?/setup" use:enhanceValidatedForm={loginEnhanceOptions} aria-describedby="setup-description">
+					<form class="mt-8 grid gap-5" method="POST" action="?/setup" use:enhanceGuardedForm={loginEnhanceOptions} aria-describedby="setup-description">
 						<FormField
 							id="setup-username"
 							label="Username"
@@ -125,7 +122,7 @@
 									{...field}
 									class="input min-h-12 w-full"
 									name="username"
-									value={formValue(form, 'setup', 'username')}
+									value={stickyValues.read(form, 'setup', 'username')}
 									autocomplete="username"
 									autocapitalize="none"
 									spellcheck="false"
@@ -167,7 +164,7 @@
 					<p class="mt-3 text-base leading-7 text-surface-700-300">Your Bookward profile opens automatically after you sign in.</p>
 					{#if data.notice}<p class="mt-5 rounded-xl border border-surface-300-700/60 p-3 text-sm leading-6 preset-tonal-surface" role="status">{data.notice}</p>{/if}
 					{#if data.error}<InlineAlert message={data.error} class="mt-5 border border-error-500/30 leading-6" />{/if}
-					<form class="mt-8 grid gap-5" method="POST" action="?/login" use:enhanceValidatedForm={loginEnhanceOptions}>
+					<form class="mt-8 grid gap-5" method="POST" action="?/login" use:enhanceGuardedForm={loginEnhanceOptions}>
 						<input type="hidden" name="next" value={data.next} />
 						{#if loginBanner}
 							{#if loginRateLimited}
@@ -204,7 +201,7 @@
 									{...field}
 									class="input min-h-12 w-full"
 									name="username"
-									value={formValue(form, 'login', 'username')}
+									value={stickyValues.read(form, 'login', 'username')}
 									autocomplete="username"
 									autocapitalize="none"
 									spellcheck="false"

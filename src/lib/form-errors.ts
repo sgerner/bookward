@@ -1,30 +1,24 @@
 import { enhance, type SubmitFunction } from '$app/forms';
 import { tick } from 'svelte';
-import { actionResultMessage } from '#lib/action-result-message.js';
 
 type EnhanceCallback = Exclude<Awaited<ReturnType<SubmitFunction>>, void>;
 export type EnhanceResult = Parameters<EnhanceCallback>[0]['result'];
-export type GuardedActionResult = EnhanceResult;
 
 export type FieldErrorMap = Record<string, string>;
 
 export type StructuredFormState = {
 	formId?: string;
 	error?: boolean;
+	status?: number;
+	code?: string;
+	errorKind?: string;
 	credentialError?: boolean;
 	rateLimited?: boolean;
+	retryAfterSeconds?: number;
 	message?: string;
 	fieldErrors?: FieldErrorMap;
 	values?: Record<string, string>;
 } | null | undefined;
-
-export type FormIdContext = {
-	action?: URL | null;
-	formData?: FormData | null;
-	formElement?: HTMLFormElement | null;
-};
-
-export type FormIdResolver = string | ((context: FormIdContext) => string);
 
 export function fieldError(
 	form: StructuredFormState,
@@ -55,6 +49,12 @@ export function isCredentialError(form: StructuredFormState, formId?: string): b
 	return Boolean(form.credentialError);
 }
 
+export function isRateLimitedForm(form: StructuredFormState, formId?: string): boolean {
+	if (!form) return false;
+	if (formId !== undefined && form.formId !== formId) return false;
+	return Boolean(form.rateLimited || form.code === 'rate_limited');
+}
+
 export function formErrorBanner(form: StructuredFormState, formId: string): string | undefined {
 	if (!form || form.formId !== formId) return undefined;
 	if (!form.error) return undefined;
@@ -77,6 +77,28 @@ export function formValue(
 	return typeof value === 'string' ? value : undefined;
 }
 
+export class StickyFormValues {
+	#byFormId = new Map<string, Record<string, string>>();
+
+	read(form: StructuredFormState, formId: string, field: string): string | undefined {
+		if (form?.formId === formId) {
+			if (!form.error) {
+				this.#byFormId.delete(formId);
+				return undefined;
+			}
+			if (form.values) {
+				this.#byFormId.set(formId, form.values);
+			}
+		}
+		const values =
+			form?.formId === formId
+				? (form.values ?? this.#byFormId.get(formId))
+				: this.#byFormId.get(formId);
+		const value = values?.[field];
+		return typeof value === 'string' ? value : undefined;
+	}
+}
+
 export function conciseFieldErrorToast(form: StructuredFormState): string {
 	if (isCredentialError(form)) {
 		return 'Fix the highlighted fields and try again.';
@@ -87,18 +109,35 @@ export function conciseFieldErrorToast(form: StructuredFormState): string {
 		: 'Fix the highlighted field and try again.';
 }
 
-function openAncestorDetails(element: Element | null | undefined): void {
-	let details = element?.closest('details') ?? null;
+export function openAncestorDetails(element: { closest?: (selector: string) => unknown } | null | undefined): void {
+	if (!element || typeof element.closest !== 'function') return;
+	let details = (element.closest('details') as (HTMLDetailsElement & { parentElement?: Element | null }) | null) ?? null;
 	while (details) {
 		details.open = true;
-		details = details.parentElement?.closest('details') ?? null;
+		const parent = details.parentElement;
+		details =
+			parent && typeof parent.closest === 'function'
+				? (parent.closest('details') as HTMLDetailsElement | null)
+				: null;
 	}
 }
 
+function isEnabledControl(node: unknown): node is HTMLElement {
+	if (!node || typeof node !== 'object') return false;
+	if (typeof (node as HTMLElement).focus !== 'function') return false;
+	if ('disabled' in node && Boolean((node as HTMLInputElement | HTMLButtonElement).disabled)) {
+		return false;
+	}
+	if ('isConnected' in node && (node as Node).isConnected === false) {
+		return false;
+	}
+	return true;
+}
+
 export function focusFirstInvalidControl(formElement: HTMLFormElement | null | undefined): boolean {
-	if (!formElement) return false;
+	if (!formElement || typeof formElement.querySelector !== 'function') return false;
 	const invalid = formElement.querySelector<HTMLElement>('[aria-invalid="true"]:not(:disabled)');
-	if (invalid) {
+	if (invalid && isEnabledControl(invalid)) {
 		openAncestorDetails(invalid);
 		invalid.focus();
 		return true;
@@ -108,87 +147,49 @@ export function focusFirstInvalidControl(formElement: HTMLFormElement | null | u
 	return false;
 }
 
-export function actionFormId(
-	action?: URL | null,
-	formElement?: HTMLFormElement | null
-): string {
-	if (action) {
-		for (const key of action.searchParams.keys()) {
-			if (key.startsWith('/') && key.length > 1) return key.slice(1);
+export function focusFormAfterFailure(
+	formElement: HTMLFormElement | null | undefined,
+	submitter?: HTMLElement | null
+): boolean {
+	if (!formElement) return false;
+	if (focusFirstInvalidControl(formElement)) return true;
+
+	const active = typeof document !== 'undefined' ? document.activeElement : null;
+	if (
+		active &&
+		typeof formElement.contains === 'function' &&
+		formElement.contains(active) &&
+		active !== formElement &&
+		isEnabledControl(active)
+	) {
+		openAncestorDetails(active);
+		return true;
+	}
+
+	if (isEnabledControl(submitter)) {
+		openAncestorDetails(submitter);
+		submitter.focus();
+		return true;
+	}
+
+	if (typeof formElement.querySelector === 'function') {
+		const fallback = formElement.querySelector<HTMLElement>(
+			'input:not([type="hidden"]):not(:disabled), select:not(:disabled), textarea:not(:disabled), button:not(:disabled)'
+		);
+		if (fallback && isEnabledControl(fallback)) {
+			openAncestorDetails(fallback);
+			fallback.focus();
+			return true;
 		}
 	}
-	const rawAction = formElement?.getAttribute('action') ?? '';
-	const slashIndex = rawAction.indexOf('?/');
-	if (slashIndex !== -1) {
-		return rawAction.slice(slashIndex + 2).split('&')[0] ?? '';
-	}
-	return '';
-}
-
-export function adminFormId(context: FormIdContext): string {
-	const base = actionFormId(context.action, context.formElement);
-	if (!base || base === 'create') return base || 'create';
-	const accountId = String(context.formData?.get('account_id') || '').trim();
-	return accountId ? `${base}-${accountId}` : base;
-}
-
-export function createGuardedFormEnhance(options: {
-	formId?: FormIdResolver;
-	setFormError: (state: NonNullable<StructuredFormState> | null) => void;
-	setPending?: (pending: boolean) => void;
-	onResult?: (result: GuardedActionResult) => void;
-}): SubmitFunction {
-	return ({ action, formData, formElement }) => {
-		options.setPending?.(true);
-		const resolvedFormId =
-			typeof options.formId === 'function'
-				? options.formId({ action, formData, formElement })
-				: options.formId || actionFormId(action, formElement);
-		return async ({ result, update }) => {
-			try {
-				options.onResult?.(result);
-				if (result.type === 'error') {
-					options.setFormError({
-						formId: resolvedFormId,
-						error: true,
-						message: actionResultMessage(result),
-						fieldErrors: {}
-					});
-					await tick();
-					focusFirstInvalidControl(formElement);
-					return;
-				}
-				options.setFormError(null);
-				await update({ reset: result.type === 'success' });
-				if (result.type === 'failure') {
-					await tick();
-					focusFirstInvalidControl(formElement);
-				}
-			} catch (error) {
-				options.setFormError({
-					formId: resolvedFormId,
-					error: true,
-					message:
-						error instanceof Error && error.message.trim()
-							? error.message
-							: actionResultMessage({ type: 'error', error }),
-					fieldErrors: {}
-				});
-				await tick();
-				focusFirstInvalidControl(formElement);
-			} finally {
-				options.setPending?.(false);
-			}
-		};
-	};
+	return false;
 }
 
 export type EnhanceValidatedFormOptions = {
-	formId?: FormIdResolver;
-	setFormError?: (state: NonNullable<StructuredFormState> | null) => void;
 	onStart?: () => void;
 	onResult?: (result: EnhanceResult) => void | Promise<void>;
 	onFinish?: () => void;
+	submit?: SubmitFunction;
 };
 
 export function enhanceValidatedForm(
@@ -199,52 +200,33 @@ export function enhanceValidatedForm(
 	formElement.noValidate = true;
 
 	const submit: SubmitFunction = (input) => {
-		const { action, formData, formElement: submittedForm } = input ?? {};
-		const targetForm = submittedForm ?? formElement;
 		const activeOptions = currentOptions;
+		if (activeOptions.submit) {
+			return activeOptions.submit(input);
+		}
+		const { formElement: submittedForm, submitter } = input ?? {};
+		const targetForm = submittedForm ?? formElement;
 		activeOptions.onStart?.();
-		const resolvedFormId = activeOptions.setFormError
-			? typeof activeOptions.formId === 'function'
-				? activeOptions.formId({ action, formData, formElement: targetForm })
-				: activeOptions.formId || actionFormId(action, targetForm)
-			: '';
+		let finished = false;
+		const finishOnce = () => {
+			if (finished) return;
+			finished = true;
+			activeOptions.onFinish?.();
+		};
 		return async ({ result, update }) => {
 			try {
 				await activeOptions.onResult?.(result);
-				if (result.type === 'error' && activeOptions.setFormError) {
-					activeOptions.setFormError({
-						formId: resolvedFormId,
-						error: true,
-						message: actionResultMessage(result),
-						fieldErrors: {}
-					});
-					await tick();
-					focusFirstInvalidControl(targetForm);
-					return;
-				}
-				activeOptions.setFormError?.(null);
-				await update({ reset: result.type === 'success' });
-				if (result.type === 'failure') {
-					await tick();
-					focusFirstInvalidControl(targetForm);
-				}
-			} catch (error) {
-				if (!activeOptions.setFormError) {
-					throw error;
-				}
-				activeOptions.setFormError({
-					formId: resolvedFormId,
-					error: true,
-					message:
-						error instanceof Error && error.message.trim()
-							? error.message
-							: actionResultMessage({ type: 'error', error }),
-					fieldErrors: {}
+				await update({
+					reset: result.type === 'success',
+					...(result.type === 'failure' ? { navigate: false } : {})
 				});
-				await tick();
-				focusFirstInvalidControl(targetForm);
+				if (result.type === 'failure') {
+					finishOnce();
+					await tick();
+					focusFormAfterFailure(targetForm, submitter ?? null);
+				}
 			} finally {
-				activeOptions.onFinish?.();
+				finishOnce();
 			}
 		};
 	};

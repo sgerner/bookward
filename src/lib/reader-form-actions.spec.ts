@@ -546,4 +546,71 @@ describe('reader-form-actions enhancers and reload policy', () => {
 			'finally:true:42'
 		]);
 	});
+
+	it('reopens ancestor details and restores focus to the submitter when nested reader forms fail or error', async () => {
+		const filterDetails = { open: false, parentElement: { closest: () => null } };
+		const filterSubmitterFocus = vi.fn();
+		const filterSubmitter = {
+			disabled: false,
+			focus: filterSubmitterFocus,
+			closest: (sel: string) => (sel === 'details' ? filterDetails : null)
+		} as unknown as HTMLElement;
+		const filterForm = {
+			querySelector: () => null,
+			querySelectorAll: () => [],
+			contains: () => false,
+			closest: (sel: string) => (sel === 'details' ? filterDetails : null)
+		} as unknown as HTMLFormElement;
+
+		const filterSubmit = createPendingActionSubmit({
+			key: 'source-filters-7',
+			setPending: () => {},
+			announceError: () => {}
+		});
+		const runFilterError = filterSubmit({
+			action: new URL('http://bookward.test/?/configureSourceFilters'),
+			formData: new FormData(),
+			formElement: filterForm,
+			submitter: filterSubmitter
+		} as never);
+		await (runFilterError as (arg: unknown) => Promise<void>)({
+			update: vi.fn(),
+			result: { type: 'error', status: 503, error: { detail: 'Engine unavailable' } }
+		});
+		expect(filterDetails.open).toBe(true);
+		expect(filterSubmitterFocus).toHaveBeenCalledTimes(1);
+
+		const editDetails = { open: false, parentElement: { closest: () => null } };
+		const editSubmitterFocus = vi.fn();
+		const editSubmitter = {
+			disabled: false,
+			focus: editSubmitterFocus,
+			closest: (sel: string) => (sel === 'details' ? editDetails : null)
+		} as unknown as HTMLElement;
+		const editForm = {
+			querySelector: () => null,
+			contains: () => false,
+			closest: (sel: string) => (sel === 'details' ? editDetails : null)
+		} as unknown as HTMLFormElement;
+		const editSubmit = createSourceEditSubmit({
+			sourceId: 7,
+			setPending: () => {},
+			saveDraft: () => {},
+			clearDraft: () => {},
+			setOpen: () => {},
+			announceError: () => {},
+			onSuccess: () => {}
+		});
+		const runEditFail = editSubmit({
+			formData: new FormData(),
+			formElement: editForm,
+			submitter: editSubmitter
+		} as never);
+		await (runEditFail as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'failure', status: 400, data: { message: 'Invalid URL', error: true } }
+		});
+		expect(editDetails.open).toBe(true);
+		expect(editSubmitterFocus).toHaveBeenCalledTimes(1);
+	});
 });

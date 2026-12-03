@@ -153,4 +153,47 @@ describe('OIDC login start route', () => {
 
 		expect(cookies.set).not.toHaveBeenCalled();
 	});
+
+	it('persists force_password_change account context in oidc_account_ctx and preserves it across link error redirects', async () => {
+		engine.mockResolvedValueOnce({ authorization_url: 'https://auth.example/authorize', csrf: 'csrf-value' });
+		const cookies = { get: vi.fn(), set: vi.fn(), delete: vi.fn() };
+
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/start?intent=link&profile_id=p1&force_password_change=1'),
+			locals: { user: { must_change_password: true } },
+			cookies
+		} as never)).rejects.toMatchObject({ status: 302, location: 'https://auth.example/authorize' });
+
+		expect(cookies.set).toHaveBeenCalledWith(
+			'oidc_account_ctx',
+			'force_password_change',
+			expect.objectContaining({
+				httpOnly: true,
+				secure: true,
+				sameSite: 'lax',
+				path: '/auth/oidc',
+				maxAge: 600
+			})
+		);
+
+		engine.mockRejectedValueOnce(new EngineError('Sign in again before linking', 401, undefined, undefined, 'reauth_required'));
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/start?intent=link&profile_id=p1&force_password_change=1'),
+			locals: { user: { must_change_password: true } },
+			cookies: { set: vi.fn(), delete: vi.fn() }
+		} as never)).rejects.toMatchObject({
+			status: 303,
+			location: '/account?reauth=1&force_password_change=1'
+		});
+
+		engine.mockRejectedValueOnce(new EngineError('Authentication required', 401, undefined, undefined, 'session_required'));
+		await expect(GET({
+			url: new URL('https://bookward.test/auth/oidc/start?intent=link&profile_id=p1'),
+			locals: { user: { must_change_password: true } },
+			cookies: { set: vi.fn(), delete: vi.fn() }
+		} as never)).rejects.toMatchObject({
+			status: 303,
+			location: '/login?next=%2Faccount%3Fforce_password_change%3D1'
+		});
+	});
 });

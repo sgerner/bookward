@@ -9,19 +9,18 @@ vi.mock('$app/forms', () => ({
 }));
 
 import {
-	actionFormId,
-	adminFormId,
+	StickyFormValues,
 	conciseFieldErrorToast,
-	createGuardedFormEnhance,
 	enhanceValidatedForm,
 	fieldError,
 	focusFirstInvalidControl,
+	focusFormAfterFailure,
 	formErrorBanner,
 	formSuccessBanner,
 	formValue,
 	hasFieldErrors,
 	isCredentialError,
-	type StructuredFormState
+	isRateLimitedForm
 } from './form-errors';
 
 describe('form-errors utilities', () => {
@@ -43,10 +42,11 @@ describe('form-errors utilities', () => {
 		expect(formErrorBanner(state, 'resetPassword-acct-1')).toBeUndefined();
 	});
 
-	it('exposes non-field error banners and success banners only for the submitted form', () => {
+	it('exposes non-field error banners, rate-limit flags, and success banners only for the submitted form', () => {
 		const failed = {
 			formId: 'setStatus-acct-2',
 			error: true,
+			code: 'rate_limited',
 			message: 'The installation must retain an active administrator',
 			fieldErrors: {}
 		};
@@ -59,11 +59,13 @@ describe('form-errors utilities', () => {
 			'The installation must retain an active administrator'
 		);
 		expect(formErrorBanner(failed, 'setStatus-acct-1')).toBeUndefined();
+		expect(isRateLimitedForm(failed, 'setStatus-acct-2')).toBe(true);
+		expect(isRateLimitedForm(failed, 'setStatus-acct-1')).toBe(false);
 		expect(formSuccessBanner(succeeded, 'changePassword')).toBe('Password updated.');
 		expect(formSuccessBanner(succeeded, 'unlink')).toBeUndefined();
 	});
 
-	it('handles credential-pair failures, preserved values, and concise toast summaries', () => {
+	it('handles credential-pair failures, sticky multi-form values, and concise toast summaries', () => {
 		const single = {
 			formId: 'login',
 			error: true,
@@ -87,158 +89,34 @@ describe('form-errors utilities', () => {
 		expect(formErrorBanner(credential, 'login')).toBe('Username or password is incorrect.');
 		expect(formValue(single, 'login', 'username')).toBe('reader');
 		expect(formValue(single, 'setup', 'username')).toBeUndefined();
+
+		const sticky = new StickyFormValues();
+		const createFailure = {
+			formId: 'create',
+			error: true,
+			values: { username: 'new-admin', display_name: 'New Admin', role: 'admin' }
+		};
+		expect(sticky.read(createFailure, 'create', 'role')).toBe('admin');
+
+		// Failing a sibling nested form must not wipe previously failed create values.
+		const siblingFailure = {
+			formId: 'deleteAccount-user-2',
+			error: true,
+			message: 'Enter your current password.'
+		};
+		expect(sticky.read(siblingFailure, 'create', 'username')).toBe('new-admin');
+		expect(sticky.read(siblingFailure, 'create', 'role')).toBe('admin');
+
+		// Succeeding on create clears its cached sticky values.
+		const createSuccess = {
+			formId: 'create',
+			message: 'Account created.'
+		};
+		expect(sticky.read(createSuccess, 'create', 'username')).toBeUndefined();
+		expect(sticky.read(siblingFailure, 'create', 'role')).toBeUndefined();
 	});
 
-	it('resolves SvelteKit action formIds across account, login, and admin routes', () => {
-		expect(actionFormId(new URL('https://bookward.test/account?/changePassword'))).toBe(
-			'changePassword'
-		);
-		expect(actionFormId(new URL('https://bookward.test/login?/setup'))).toBe('setup');
-		expect(
-			actionFormId(null, {
-				getAttribute: (name: string) => (name === 'action' ? '?/resetHistory' : null)
-			} as unknown as HTMLFormElement)
-		).toBe('resetHistory');
-
-		const adminAccountData = new FormData();
-		adminAccountData.set('account_id', 'acct-42');
-		expect(
-			adminFormId({
-				action: new URL('https://bookward.test/admin?/create'),
-				formData: adminAccountData
-			})
-		).toBe('create');
-		expect(
-			adminFormId({
-				action: new URL('https://bookward.test/admin?/deleteAccount'),
-				formData: adminAccountData
-			})
-		).toBe('deleteAccount-acct-42');
-		expect(
-			adminFormId({
-				action: new URL('https://bookward.test/admin?/resetPassword'),
-				formData: adminAccountData
-			})
-		).toBe('resetPassword-acct-42');
-		expect(
-			adminFormId({
-				action: new URL('https://bookward.test/admin?/setStatus'),
-				formData: adminAccountData
-			})
-		).toBe('setStatus-acct-42');
-		expect(
-			adminFormId({
-				action: new URL('https://bookward.test/admin?/unlock'),
-				formData: new FormData()
-			})
-		).toBe('unlock');
-	});
-
-	it('intercepts 401, 403, 409, and 503 hook errors before update(), preserves non-password inputs, and keeps details disclosures open', async () => {
-		let activeState: StructuredFormState = null;
-		const pendingHistory: boolean[] = [];
-		const outerDetails = {
-			open: false,
-			parentElement: { closest: () => null }
-		};
-		const alertNode = {
-			closest: (selector: string) => (selector === 'details' ? outerDetails : null)
-		};
-		const mockFormElement = {
-			getAttribute: () => '?/deleteAccount',
-			querySelector: (selector: string) => (selector === '[role="alert"]' ? alertNode : null),
-			closest: (selector: string) => (selector === 'details' ? outerDetails : null)
-		} as unknown as HTMLFormElement;
-
-		const submit = createGuardedFormEnhance({
-			formId: adminFormId,
-			setFormError: (next) => {
-				activeState = next;
-			},
-			setPending: (pending) => {
-				pendingHistory.push(pending);
-			}
-		});
-
-		const hookStatuses = [
-			[401, { detail: 'Authentication required. Sign in again to continue.' }],
-			[403, { detail: 'Request origin could not be verified' }],
-			[409, { message: 'This page belongs to a different profile. Reload before continuing.' }],
-			[503, { detail: "Bookward's recommendation engine is unavailable." }]
-		] as const;
-
-		for (const [status, errorPayload] of hookStatuses) {
-			outerDetails.open = false;
-			const formData = new FormData();
-			formData.set('__profile_id', 'admin-profile');
-			formData.set('account_id', 'reader-7');
-			formData.set('current_password', 'Secret-Admin-Pass-123');
-			formData.set('confirm_username', 'reader');
-
-			const callback = submit({
-				action: new URL('https://bookward.test/admin?/deleteAccount'),
-				formData,
-				formElement: mockFormElement
-			} as never);
-			const update = vi.fn();
-
-			await (callback as (arg: unknown) => Promise<void>)({
-				update,
-				result: { type: 'error', status, error: errorPayload }
-			});
-
-			expect(update).not.toHaveBeenCalled();
-			expect(outerDetails.open).toBe(true);
-			expect(activeState).toEqual({
-				formId: 'deleteAccount-reader-7',
-				error: true,
-				fieldErrors: {},
-				message:
-					'message' in errorPayload ? errorPayload.message : errorPayload.detail
-			});
-			expect(JSON.stringify(activeState)).not.toContain('Secret-Admin-Pass-123');
-		}
-		expect(pendingHistory).toEqual([true, false, true, false, true, false, true, false]);
-
-		// Subsequent failure clears hook state, calls update({ reset: false }), and focuses invalid input
-		const focusSpy = vi.fn();
-		const invalidDetails = { open: false, parentElement: { closest: () => null } };
-		const invalidInput = {
-			focus: focusSpy,
-			closest: (selector: string) => (selector === 'details' ? invalidDetails : null)
-		};
-		const failureFormElement = {
-			getAttribute: () => '?/changePassword',
-			querySelector: (selector: string) =>
-				selector.startsWith('[aria-invalid="true"]') ? invalidInput : null,
-			closest: () => null
-		} as unknown as HTMLFormElement;
-
-		const accountSubmit = createGuardedFormEnhance({
-			setFormError: (next) => {
-				activeState = next;
-			}
-		});
-		const failureUpdate = vi.fn().mockResolvedValue(undefined);
-		const failureCallback = accountSubmit({
-			action: new URL('https://bookward.test/account?/changePassword'),
-			formData: new FormData(),
-			formElement: failureFormElement
-		} as never);
-		await (failureCallback as (arg: unknown) => Promise<void>)({
-			update: failureUpdate,
-			result: {
-				type: 'failure',
-				status: 400,
-				data: { formId: 'changePassword', error: true, message: 'Short password' }
-			}
-		});
-		expect(activeState).toBeNull();
-		expect(failureUpdate).toHaveBeenCalledWith({ reset: false });
-		expect(invalidDetails.open).toBe(true);
-		expect(focusSpy).toHaveBeenCalledTimes(1);
-
-		// Unlink form inside <details> whose [role="alert"] is outside formElement still keeps <details> open
+	it('restores focus to invalid fields, submitters, or first enabled controls while opening ancestor details', () => {
 		const unlinkDetails = { open: false, parentElement: { closest: () => null } };
 		const unlinkFormElement = {
 			querySelector: () => null,
@@ -246,9 +124,50 @@ describe('form-errors utilities', () => {
 		} as unknown as HTMLFormElement;
 		expect(focusFirstInvalidControl(unlinkFormElement)).toBe(false);
 		expect(unlinkDetails.open).toBe(true);
+
+		const submitterFocus = vi.fn();
+		const nestedDetails = { open: false, parentElement: { closest: () => null } };
+		const submitter = {
+			disabled: false,
+			focus: submitterFocus,
+			closest: (selector: string) => (selector === 'details' ? nestedDetails : null)
+		} as unknown as HTMLElement;
+		const nestedForm = {
+			querySelector: () => null,
+			contains: () => false,
+			closest: (selector: string) => (selector === 'details' ? nestedDetails : null)
+		} as unknown as HTMLFormElement;
+
+		expect(focusFormAfterFailure(nestedForm, submitter)).toBe(true);
+		expect(nestedDetails.open).toBe(true);
+		expect(submitterFocus).toHaveBeenCalledTimes(1);
+
+		// Falls back to first enabled non-hidden control when submitter is absent or disabled.
+		const fallbackFocus = vi.fn();
+		const fallbackDetails = { open: false, parentElement: { closest: () => null } };
+		const firstInput = {
+			disabled: false,
+			focus: fallbackFocus,
+			closest: (selector: string) => (selector === 'details' ? fallbackDetails : null)
+		};
+		const formWithDisabledSubmitter = {
+			querySelector: (selector: string) =>
+				selector.startsWith('input:not([type="hidden"])') ? firstInput : null,
+			contains: () => false,
+			closest: () => null
+		} as unknown as HTMLFormElement;
+
+		expect(
+			focusFormAfterFailure(formWithDisabledSubmitter, {
+				disabled: true,
+				focus: vi.fn()
+			} as unknown as HTMLElement)
+		).toBe(true);
+		expect(fallbackDetails.open).toBe(true);
+		expect(fallbackFocus).toHaveBeenCalledTimes(1);
 	});
 
-	it('progressively sets noValidate on mount, focuses invalid controls on failure, guards hook errors when setFormError is supplied, and restores noValidate on destroy', async () => {
+	it('progressively sets noValidate on mount, finishes before focusing invalid controls on failure, supports custom submit delegation, and restores noValidate on destroy', async () => {
 		let capturedSubmit: ((input: unknown) => (outcome: unknown) => Promise<void>) | undefined;
 		const destroySpy = vi.fn();
 		enhanceMock.mockImplementationOnce((_formEl, submitFn) => {
@@ -256,10 +175,13 @@ describe('form-errors utilities', () => {
 			return { destroy: destroySpy };
 		});
 
-		const focusSpy = vi.fn();
+		const events: string[] = [];
 		const detailsParent = { open: false, parentElement: null };
 		const invalidControl = {
-			focus: focusSpy,
+			disabled: false,
+			focus: () => {
+				events.push('focus');
+			},
 			closest: (sel: string) => (sel === 'details' ? detailsParent : null)
 		};
 		const formElement = {
@@ -271,7 +193,6 @@ describe('form-errors utilities', () => {
 			)
 		} as unknown as HTMLFormElement;
 
-		const events: string[] = [];
 		const action = enhanceValidatedForm(formElement, {
 			onStart: () => {
 				events.push('start');
@@ -298,50 +219,16 @@ describe('form-errors utilities', () => {
 			update: updateFailure
 		});
 
-		expect(events).toEqual(['start', 'result:failure', 'update:reset=false', 'finish']);
+		expect(events).toEqual(['start', 'result:failure', 'update:reset=false', 'finish', 'focus']);
 		expect(detailsParent.open).toBe(true);
-		expect(focusSpy).toHaveBeenCalledTimes(1);
 
-		let guardedError: StructuredFormState = null;
-		const nextFinish = vi.fn();
-		action.update({
-			setFormError: (next) => {
-				guardedError = next;
-			},
-			onFinish: nextFinish
-		});
-		const updateError = vi.fn();
-		const handleError = capturedSubmit!({
-			action: new URL('https://bookward.test/account?/changePassword'),
-			formData: new FormData(),
-			formElement
-		});
-		await handleError({
-			result: {
-				type: 'error',
-				status: 409,
-				error: { detail: 'This page belongs to a different profile. Reload before continuing.' }
-			},
-			update: updateError
-		});
-		expect(updateError).not.toHaveBeenCalled();
-		expect(guardedError).toEqual({
-			formId: 'changePassword',
-			error: true,
-			fieldErrors: {},
-			message: 'This page belongs to a different profile. Reload before continuing.'
-		});
-		expect(nextFinish).toHaveBeenCalledTimes(1);
-
-		const updateSuccess = vi.fn().mockResolvedValue(undefined);
-		const handleSuccess = capturedSubmit!({ formElement });
-		await handleSuccess({
+		const delegated = vi.fn(() => async () => {});
+		action.update({ submit: delegated as never });
+		await capturedSubmit!({ formElement })({
 			result: { type: 'success', status: 200 },
-			update: updateSuccess
+			update: vi.fn()
 		});
-		expect(guardedError).toBeNull();
-		expect(updateSuccess).toHaveBeenCalledWith({ reset: true });
-		expect(nextFinish).toHaveBeenCalledTimes(2);
+		expect(delegated).toHaveBeenCalledTimes(1);
 
 		action.destroy();
 		expect(destroySpy).toHaveBeenCalledTimes(1);

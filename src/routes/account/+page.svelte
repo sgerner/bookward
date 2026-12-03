@@ -3,18 +3,27 @@
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
 	import ProfileField from '#lib/components/ProfileField.svelte';
 	import {
-		enhanceValidatedForm,
+		StickyFormValues,
 		fieldError,
 		formErrorBanner,
 		formSuccessBanner,
-		formValue,
-		type EnhanceValidatedFormOptions,
+		isRateLimitedForm,
 		type StructuredFormState
 	} from '#lib/form-errors.js';
+	import {
+		enhanceGuardedForm,
+		type EnhanceGuardedFormOptions
+	} from '#lib/guarded-form-enhance.js';
+	import {
+		buildAccountOidcStartHref,
+		resolveEnrollAlert,
+		resolveLinkAlert
+	} from '#lib/oidc-account-state.js';
 	import type { ActionData, PageData } from './$types';
 
 	type AccountPageData = Omit<PageData, 'sessions'> & { sessions?: PageData['sessions'] };
 	let { data, form }: { data: AccountPageData; form: ActionData } = $props();
+	const stickyValues = new StickyFormValues();
 	let hookForm = $state<{ base: ActionData; state: NonNullable<StructuredFormState> } | null>(null);
 	const activeForm = $derived(hookForm && hookForm.base === form ? hookForm.state : form);
 	const sessionTime = new Intl.DateTimeFormat('en', {
@@ -33,16 +42,9 @@
 	const otherSessionsCount = $derived(
 		activeSessions.filter((session) => !session.is_current).length
 	);
-	const isFormRateLimited = (formId: string) =>
-		Boolean(
-			activeForm &&
-				activeForm.formId === formId &&
-				'rateLimited' in activeForm &&
-				activeForm.rateLimited
-		);
-	const changePasswordRateLimited = $derived(isFormRateLimited('changePassword'));
-	const resetHistoryRateLimited = $derived(isFormRateLimited('resetHistory'));
-	const deleteAccountRateLimited = $derived(isFormRateLimited('deleteAccount'));
+	const changePasswordRateLimited = $derived(isRateLimitedForm(activeForm, 'changePassword'));
+	const resetHistoryRateLimited = $derived(isRateLimitedForm(activeForm, 'resetHistory'));
+	const deleteAccountRateLimited = $derived(isRateLimitedForm(activeForm, 'deleteAccount'));
 
 	const hasLocalUsername = $derived(
 		data.methods.has_local_username ??
@@ -56,106 +58,28 @@
 	const enrollmentVerified = $derived(Boolean(data.enrollmentVerified ?? data.methods.enrollment_verified));
 	const canUnlinkSso = $derived(localLoginReady || data.methods.oidc_identities.length > 1);
 
-	function resolveLinkAlert(
-		reason: PageData['linkError'] | boolean | undefined
-	): { message: string; tone: 'error' | 'warning' } | null {
-		if (!reason) return null;
-		switch (reason) {
-			case 'conflict':
-				return {
-					tone: 'error',
-					message:
-						'This single sign-on identity is already linked to another Bookward account. Sign in with a different provider account.'
-				};
-			case 'expired':
-				return {
-					tone: 'error',
-					message:
-						'The single sign-on link attempt expired or could not be verified. Select Link SSO identity to try again.'
-				};
-			case 'rate_limited':
-				return {
-					tone: 'warning',
-					message:
-						'Too many single sign-on attempts are in progress. Wait a moment before linking again.'
-				};
-			case 'unavailable':
-				return {
-					tone: 'error',
-					message:
-						'Single sign-on is temporarily unavailable because the provider could not be reached or returned an invalid response. Try linking again shortly.'
-				};
-			default:
-				return {
-					tone: 'error',
-					message:
-						'Single sign-on could not verify that identity for linking. Try again from this page.'
-				};
-		}
-	}
-
-	function resolveEnrollAlert(
-		reason: PageData['enrollError'] | boolean | undefined
-	): { message: string; tone: 'error' | 'warning' } | null {
-		if (!reason) return null;
-		switch (reason) {
-			case 'mismatch':
-				return {
-					tone: 'error',
-					message:
-						'That single sign-on identity is not linked to this account. Confirm using an SSO identity already connected below.'
-				};
-			case 'no_identity':
-				return {
-					tone: 'error',
-					message:
-						'Link a single sign-on identity to this account before confirming enrollment with SSO.'
-				};
-			case 'stale_auth':
-				return {
-					tone: 'error',
-					message:
-						'The SSO provider did not confirm a fresh sign-in (missing or older authentication time). Sign in again at your provider when prompted.'
-				};
-			case 'expired':
-				return {
-					tone: 'error',
-					message:
-						'The single sign-on confirmation expired or could not be verified. Select Confirm with SSO to try again.'
-				};
-			case 'rate_limited':
-				return {
-					tone: 'warning',
-					message:
-						'Too many single sign-on attempts are in progress. Wait a moment before confirming again.'
-				};
-			case 'unavailable':
-				return {
-					tone: 'error',
-					message:
-						'Single sign-on confirmation is temporarily unavailable because the provider could not be reached or returned an invalid response. Try again shortly.'
-				};
-			default:
-				return {
-					tone: 'error',
-					message:
-						'Single sign-on could not be confirmed. Complete a fresh sign-in with your connected SSO account and try again.'
-				};
-		}
-	}
-
 	const linkAlert = $derived(resolveLinkAlert(data.linkError));
 	const enrollAlert = $derived(resolveEnrollAlert(data.enrollError));
+	const enrollOidcHref = $derived(
+		buildAccountOidcStartHref('enroll', data.user.profile_id, {
+			forcePasswordChange: data.forcePasswordChange
+		})
+	);
+	const linkOidcHref = $derived(
+		buildAccountOidcStartHref('link', data.user.profile_id, {
+			forcePasswordChange: data.forcePasswordChange
+		})
+	);
 
 	const setHookFormError = (next: NonNullable<StructuredFormState> | null) => {
 		hookForm = next ? { base: form, state: next } : null;
 	};
 
-	const accountEnhanceOptions: EnhanceValidatedFormOptions = {
+	const accountEnhanceOptions: EnhanceGuardedFormOptions = {
 		setFormError: setHookFormError
 	};
 
-	const deleteAccountEnhanceOptions: EnhanceValidatedFormOptions = {
+	const deleteAccountEnhanceOptions: EnhanceGuardedFormOptions = {
 		formId: 'deleteAccount',
 		setFormError: setHookFormError,
 		onResult: (result) => {
@@ -209,7 +133,7 @@
 			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(activeForm, 'changePassword')}</p>
 		{/if}
 		{#if localLoginReady || enrollmentVerified}
-			<form method="POST" action="?/changePassword" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
+			<form method="POST" action="?/changePassword" use:enhanceGuardedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
 				<ProfileField profileId={data.user?.profile_id} />
 				{#if !hasLocalUsername}
 					<FormField
@@ -223,7 +147,7 @@
 								{...field}
 								class="input"
 								name="username"
-								value={formValue(form, 'changePassword', 'username')}
+								value={stickyValues.read(form, 'changePassword', 'username')}
 								autocomplete="username"
 								autocapitalize="none"
 								spellcheck="false"
@@ -281,7 +205,7 @@
 				{/if}
 				<p class="text-sm text-surface-700-300">Confirm your single sign-on identity in a fresh sign-in before adding local credentials.</p>
 				{#if data.oidcEnabled}
-					<a class="btn btn-reflow preset-filled-primary-500" href="/auth/oidc/start?intent=enroll&amp;profile_id={encodeURIComponent(data.user.profile_id)}">Confirm with SSO</a>
+					<a class="btn btn-reflow preset-filled-primary-500" href={enrollOidcHref}>Confirm with SSO</a>
 				{:else}
 					<p class="text-xs text-surface-700-300">Single sign-on must be configured to confirm enrollment.</p>
 				{/if}
@@ -305,7 +229,7 @@
 						{#if canUnlinkSso}
 							<details>
 								<summary class="btn btn-sm btn-reflow cursor-pointer preset-tonal-error" aria-label={`Disconnect ${identity.email || identity.issuer} from this account`}>Disconnect</summary>
-								<form method="POST" action="?/unlink" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-2 grid max-w-xs justify-items-start gap-2">
+								<form method="POST" action="?/unlink" use:enhanceGuardedForm={accountEnhanceOptions} class="mt-2 grid max-w-xs justify-items-start gap-2">
 									<ProfileField profileId={data.user?.profile_id} />
 									<input type="hidden" name="id" value={identity.id} />
 									<p class="text-xs text-surface-700-300">You will need another sign-in method to access this profile.</p>
@@ -328,7 +252,7 @@
 			</div>
 		{/if}
 		{#if data.oidcEnabled}
-			<a class="btn btn-reflow preset-tonal-primary mt-5" href="/auth/oidc/start?intent=link&amp;profile_id={encodeURIComponent(data.user.profile_id)}">Link SSO identity</a>
+			<a class="btn btn-reflow preset-tonal-primary mt-5" href={linkOidcHref}>Link SSO identity</a>
 			<p class="mt-2 text-xs text-surface-700-300">Linking requires a sign-in within the last 10 minutes. Sign out and back in if asked to confirm.</p>
 		{/if}
 	</section>
@@ -374,7 +298,7 @@
 								<form
 									method="POST"
 									action="?/revokeSession"
-									use:enhanceValidatedForm={accountEnhanceOptions}
+									use:enhanceGuardedForm={accountEnhanceOptions}
 									class="mt-2 grid min-w-0 max-w-xs justify-items-start gap-2"
 								>
 									<ProfileField profileId={data.user?.profile_id} />
@@ -400,7 +324,7 @@
 				<form
 					method="POST"
 					action="?/revokeOtherSessions"
-					use:enhanceValidatedForm={accountEnhanceOptions}
+					use:enhanceGuardedForm={accountEnhanceOptions}
 					class="mt-3 grid min-w-0 max-w-md justify-items-start gap-2"
 				>
 					<ProfileField profileId={data.user?.profile_id} />
@@ -418,7 +342,7 @@
 		{#if formSuccessBanner(activeForm, 'resetHistory')}
 			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(activeForm, 'resetHistory')}</p>
 		{/if}
-		<form method="POST" action="?/resetHistory" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
+		<form method="POST" action="?/resetHistory" use:enhanceGuardedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
 			<ProfileField profileId={data.user?.profile_id} />
 			{#if data.methods.password_enabled}
 				<FormField
@@ -464,7 +388,7 @@
 		<form
 			method="POST"
 			action="?/deleteAccount"
-			use:enhanceValidatedForm={deleteAccountEnhanceOptions}
+			use:enhanceGuardedForm={deleteAccountEnhanceOptions}
 			class="mt-5 grid gap-4"
 		>
 			<ProfileField profileId={data.user?.profile_id} />

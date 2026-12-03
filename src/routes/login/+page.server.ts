@@ -61,11 +61,13 @@ const formFail = (
 	formId: 'login' | 'setup',
 	message: string,
 	fieldErrors: Record<string, string> = {},
-	values?: Record<string, string>
+	values?: Record<string, string>,
+	code?: string
 ) =>
 	fail(status, {
 		formId,
 		error: true as const,
+		...(code ? { code } : {}),
 		message,
 		fieldErrors,
 		...(values ? { values } : {})
@@ -107,6 +109,7 @@ export const actions: Actions = {
 					formId: 'login' as const,
 					error: true as const,
 					credentialError: true as const,
+					...(error.code ? { code: error.code } : {}),
 					message: 'Username or password is incorrect.',
 					fieldErrors: {} as Record<string, string>,
 					values: { username: cleanUsername }
@@ -120,6 +123,7 @@ export const actions: Actions = {
 					error: true as const,
 					rateLimited: true as const,
 					retryAfterSeconds,
+					...(error.code ? { code: error.code } : {}),
 					message: `Too many sign-in attempts from this address. Wait ${formatWaitDuration(retryAfterSeconds)} before trying again.`,
 					fieldErrors: {} as Record<string, string>,
 					values: { username: cleanUsername }
@@ -130,7 +134,8 @@ export const actions: Actions = {
 				'login',
 				error instanceof Error ? error.message : 'Sign-in is unavailable.',
 				{},
-				{ username: cleanUsername }
+				{ username: cleanUsername },
+				error instanceof EngineError ? error.code : undefined
 			);
 		}
 		cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
@@ -172,16 +177,17 @@ export const actions: Actions = {
 			);
 		} catch (error) {
 			const status = error instanceof EngineError ? error.status : 503;
+			const code = error instanceof EngineError ? error.code : undefined;
 			const msg = error instanceof Error ? error.message : 'Account setup is unavailable.';
 			const mappedFieldErrors: Record<string, string> =
-				status === 400
+				status === 400 && !code
 					? /username/i.test(msg)
 						? { username: msg }
 						: /password/i.test(msg)
 							? { password: msg }
 							: {}
 					: {};
-			return formFail(status, 'setup', msg, mappedFieldErrors, { username: cleanUsername });
+			return formFail(status, 'setup', msg, mappedFieldErrors, { username: cleanUsername }, code);
 		}
 		cookies.set(SESSION_COOKIE, result.session_token, sessionCookieOptions(url, result.max_age));
 		throw redirect(303, '/');

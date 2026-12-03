@@ -987,9 +987,90 @@ describe('authentication boundary', () => {
 			handle({ event: outageEvent as never, resolve: vi.fn() } as never)
 		).rejects.toMatchObject({
 			status: 303,
-			location: '/account?link_error=1'
+			location: '/account?link_error=unavailable'
 		});
 		expect(outageEvent.cookies.delete).not.toHaveBeenCalled();
+
+		const forcedOutageLink = new Request(
+			'http://afterword.test/auth/oidc/start?intent=link&profile_id=alice-profile&force_password_change=1',
+			{ headers: { 'sec-fetch-site': 'same-origin' } }
+		);
+		await expect(
+			handle({ event: eventFor(forcedOutageLink, 'valid-session'), resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?link_error=unavailable&force_password_change=1'
+		});
+	});
+
+	it('preserves originating /account context on unauthenticated OIDC link starts, authenticated /login?next=... visits, and service_auth_mismatch mutations', async () => {
+		const unauthLink = new Request(
+			'http://afterword.test/auth/oidc/start?intent=link&profile_id=alice-profile&force_password_change=1'
+		);
+		await expect(
+			handle({ event: eventFor(unauthLink), resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/login?next=%2Faccount%3Fforce_password_change%3D1'
+		});
+
+		mockSessionLookup('alice-profile');
+		const loginWithNext = new Request(
+			'http://afterword.test/login?next=%2Faccount%3Fforce_password_change%3D1'
+		);
+		await expect(
+			handle({ event: eventFor(loginWithNext, 'valid-session'), resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/account?force_password_change=1'
+		});
+
+		const loginSelfNext = new Request('http://afterword.test/login?next=%2Flogin');
+		await expect(
+			handle({ event: eventFor(loginSelfNext, 'valid-session'), resolve: vi.fn() } as never)
+		).rejects.toMatchObject({
+			status: 303,
+			location: '/'
+		});
+
+		vi.stubEnv('ORIGIN', 'http://afterword.test');
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response(
+					JSON.stringify({
+						code: 'service_auth_mismatch',
+						detail: 'Engine service token mismatch'
+					}),
+					{
+						status: 403,
+						headers: {
+							'content-type': 'application/json',
+							'x-bookward-error-code': 'service_auth_mismatch'
+						}
+					}
+				)
+			)
+		);
+		const mismatchAction = new Request('http://afterword.test/account?/changePassword', {
+			method: 'POST',
+			headers: {
+				origin: 'http://afterword.test',
+				accept: 'application/json',
+				'x-sveltekit-action': 'true',
+				'content-type': 'application/x-www-form-urlencoded'
+			},
+			body: new URLSearchParams({ __profile_id: 'alice-profile' })
+		});
+		const mismatchResponse = await handle({
+			event: eventFor(mismatchAction, 'valid-session'),
+			resolve: vi.fn()
+		} as never);
+		expect(mismatchResponse.status).toBe(503);
+		expect(mismatchResponse.headers.get('x-bookward-error-code')).toBe('service_auth_mismatch');
+		await expect(mismatchResponse.json()).resolves.toMatchObject({
+			code: 'service_auth_mismatch'
+		});
 	});
 
 	it('allows POST /auth/logout to clear bookward_session and redirect 303 during an engine outage', async () => {

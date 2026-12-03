@@ -13,6 +13,16 @@ import {
 export const CURRENT_PASSWORD_REQUIRED_MESSAGE = 'Enter your current password.';
 export const DEFAULT_LOCKOUT_RETRY_AFTER_SECONDS = 900;
 
+export const NON_FIELD_ACTION_ERROR_CODES = new Set([
+	'profile_mismatch',
+	'must_change_password',
+	'service_auth_mismatch',
+	'session_required',
+	'reauth_required',
+	'restore_fence',
+	'rate_limited'
+]);
+
 export type PasswordReauthEvent = {
 	request?: Request;
 	getClientAddress?: () => string;
@@ -30,6 +40,7 @@ export type PasswordReauthFailureData = {
 	formId: string;
 	message: string;
 	error: true;
+	code?: string;
 	fieldErrors: Record<string, string>;
 	values?: Record<string, string>;
 	rateLimited?: true;
@@ -70,8 +81,12 @@ export function validateCurrentPassword(
 export function mapPasswordActionFieldErrors(
 	status: number,
 	message: string,
-	errorMatchers: readonly PasswordErrorFieldMatcher[] = []
+	errorMatchers: readonly PasswordErrorFieldMatcher[] = [],
+	code?: string
 ): Record<string, string> {
+	if (code && NON_FIELD_ACTION_ERROR_CODES.has(code)) {
+		return {};
+	}
 	if (/current password/i.test(message)) {
 		return { current_password: message };
 	}
@@ -128,6 +143,7 @@ export async function runPasswordConfirmedAction<T>(
 	} catch (error) {
 		if (error instanceof EngineError && error.status === 429) {
 			const retryAfterSeconds = error.retryAfterSeconds ?? DEFAULT_LOCKOUT_RETRY_AFTER_SECONDS;
+			const code = error.code;
 			event.setHeaders?.({ 'retry-after': String(retryAfterSeconds) });
 			return {
 				ok: false,
@@ -135,6 +151,7 @@ export async function runPasswordConfirmedAction<T>(
 					formId,
 					message: `Too many password attempts. Wait ${formatWaitDuration(retryAfterSeconds)} before trying again.`,
 					error: true as const,
+					...(code ? { code } : {}),
 					fieldErrors: {},
 					rateLimited: true as const,
 					retryAfterSeconds,
@@ -145,14 +162,16 @@ export async function runPasswordConfirmedAction<T>(
 
 		onError?.(error);
 		const status = error instanceof EngineError ? error.status : 503;
+		const code = error instanceof EngineError ? error.code : undefined;
 		const message = error instanceof Error ? error.message : fallbackMessage;
-		const mappedFieldErrors = mapPasswordActionFieldErrors(status, message, errorMatchers);
+		const mappedFieldErrors = mapPasswordActionFieldErrors(status, message, errorMatchers, code);
 		return {
 			ok: false,
 			failure: fail(status, {
 				formId,
 				message,
 				error: true as const,
+				...(code ? { code } : {}),
 				fieldErrors: mappedFieldErrors,
 				...(values ? { values } : {})
 			})

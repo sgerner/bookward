@@ -3,19 +3,41 @@
 	import ProfileField from '#lib/components/ProfileField.svelte';
 	import { formatWaitDuration } from '#lib/lockout-ui.js';
 	import {
-		adminFormId,
-		enhanceValidatedForm,
+		StickyFormValues,
 		fieldError,
 		formErrorBanner,
 		formSuccessBanner,
-		formValue,
-		type EnhanceValidatedFormOptions,
+		isRateLimitedForm,
 		type StructuredFormState
 	} from '#lib/form-errors.js';
+	import {
+		adminFormId,
+		enhanceGuardedForm,
+		type EnhanceGuardedFormOptions
+	} from '#lib/guarded-form-enhance.js';
 	import type { ActionData, PageData } from './$types';
 	let { data, form }: { data: PageData; form: ActionData } = $props();
+	const stickyValues = new StickyFormValues();
+	let openDeleteIds = $state(new Set<string>());
+	let syncedDeleteForm: StructuredFormState = undefined;
 	let hookForm = $state<{ base: ActionData; state: NonNullable<StructuredFormState> } | null>(null);
 	const activeForm = $derived(hookForm && hookForm.base === form ? hookForm.state : form);
+
+	function setDeleteOpen(accountId: string, isOpen: boolean) {
+		if (openDeleteIds.has(accountId) === isOpen) return;
+		const next = new Set(openDeleteIds);
+		if (isOpen) next.add(accountId);
+		else next.delete(accountId);
+		openDeleteIds = next;
+	}
+
+	$effect.pre(() => {
+		if (activeForm === syncedDeleteForm) return;
+		syncedDeleteForm = activeForm;
+		if (activeForm?.error && activeForm.formId?.startsWith('deleteAccount-')) {
+			setDeleteOpen(activeForm.formId.slice('deleteAccount-'.length), true);
+		}
+	});
 	const backupTime = new Intl.DateTimeFormat('en', {
 		dateStyle: 'medium',
 		timeStyle: 'short',
@@ -38,7 +60,7 @@
 			: undefined;
 	});
 
-	const adminEnhanceOptions: EnhanceValidatedFormOptions = {
+	const adminEnhanceOptions: EnhanceGuardedFormOptions = {
 		formId: adminFormId,
 		setFormError: (next) => {
 			hookForm = next ? { base: form, state: next } : null;
@@ -59,7 +81,7 @@
 		{#if formSuccessBanner(activeForm, 'create')}
 			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(activeForm, 'create')}</p>
 		{/if}
-		<form method="POST" action="?/create" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-5 grid items-start gap-4 sm:grid-cols-2">
+		<form method="POST" action="?/create" use:enhanceGuardedForm={adminEnhanceOptions} class="mt-5 grid items-start gap-4 sm:grid-cols-2">
 			<ProfileField profileId={data.user?.profile_id} />
 			<FormField
 				id="create-username"
@@ -71,7 +93,7 @@
 						{...field}
 						class="input"
 						name="username"
-						value={formValue(form, 'create', 'username')}
+						value={stickyValues.read(form, 'create', 'username')}
 						autocomplete="off"
 						maxlength="160"
 						required
@@ -88,7 +110,7 @@
 						{...field}
 						class="input"
 						name="display_name"
-						value={formValue(form, 'create', 'display_name')}
+						value={stickyValues.read(form, 'create', 'display_name')}
 						maxlength="160"
 					/>
 				{/snippet}
@@ -118,8 +140,8 @@
 			>
 				{#snippet children(field)}
 					<select {...field} class="select" name="role">
-						<option value="user" selected={formValue(form, 'create', 'role') !== 'admin'}>User</option>
-						<option value="admin" selected={formValue(form, 'create', 'role') === 'admin'}>Administrator</option>
+						<option value="user" selected={stickyValues.read(form, 'create', 'role') !== 'admin'}>User</option>
+						<option value="admin" selected={stickyValues.read(form, 'create', 'role') === 'admin'}>Administrator</option>
 					</select>
 				{/snippet}
 			</FormField>
@@ -153,12 +175,7 @@
 					fieldError(activeForm, deleteFormId, 'confirm_username') ||
 					formErrorBanner(activeForm, deleteFormId)
 			)}
-			{@const deleteRateLimited = Boolean(
-				activeForm &&
-					activeForm.formId === deleteFormId &&
-					'rateLimited' in activeForm &&
-					activeForm.rateLimited
-			)}
+			{@const deleteRateLimited = isRateLimitedForm(activeForm, deleteFormId)}
 			<article class="rounded-2xl border border-surface-300-700 p-5" aria-labelledby={accountHeadingId}>
 				<div class="flex flex-wrap items-start justify-between gap-4">
 					<div>
@@ -178,7 +195,7 @@
 						</p>
 					</div>
 					<div class="flex flex-wrap items-start gap-2">
-						<form method="POST" action="?/unlock" use:enhanceValidatedForm={adminEnhanceOptions}>
+						<form method="POST" action="?/unlock" use:enhanceGuardedForm={adminEnhanceOptions}>
 							<ProfileField profileId={data.user?.profile_id} />
 							<input type="hidden" name="account_id" value={account.id} />
 							<button
@@ -192,12 +209,18 @@
 
 						{#if account.id !== data.current_user_id}
 							{@const confirmTarget = hasLocalUsername ? account.username : account.display_name.trim() || 'DELETE'}
-							<form method="POST" action="?/setStatus" use:enhanceValidatedForm={adminEnhanceOptions}>
+							<form method="POST" action="?/setStatus" use:enhanceGuardedForm={adminEnhanceOptions}>
 								<ProfileField profileId={data.user?.profile_id} /><input type="hidden" name="account_id" value={account.id} /><input type="hidden" name="status" value={account.status === 'active' ? 'disabled' : 'active'} /><button class="btn btn-sm btn-reflow {account.status === 'active' ? 'preset-tonal-error' : 'preset-tonal-success'}" type="submit" aria-label={`${account.status === 'active' ? 'Disable' : 'Enable'} account ${headingLabel}`}>{account.status === 'active' ? 'Disable' : 'Enable'}</button>
 							</form>
-							<details open={deleteHasError} class="max-w-full">
+							<details
+								open={(typeof document !== 'undefined' ? openDeleteIds.has(account.id) : deleteHasError) || undefined}
+								ontoggle={(event) => {
+									setDeleteOpen(account.id, (event.currentTarget as HTMLDetailsElement).open);
+								}}
+								class="max-w-full"
+							>
 								<summary class="btn btn-sm btn-reflow cursor-pointer preset-tonal-error" aria-label={`Delete account ${headingLabel}`}>Delete</summary>
-								<form method="POST" action="?/deleteAccount" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3">
+								<form method="POST" action="?/deleteAccount" use:enhanceGuardedForm={adminEnhanceOptions} class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3">
 									<ProfileField profileId={data.user?.profile_id} />
 									<input type="hidden" name="account_id" value={account.id} />
 									<p class="text-xs text-surface-700-300">Permanently removes this login, profile database, encryption key, and snapshots.</p>
@@ -258,7 +281,7 @@
 						<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(activeForm, resetFormId)}</p>
 					{/if}
 					{#if hasLocalUsername}
-						<form method="POST" action="?/resetPassword" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-4 flex flex-wrap items-start gap-3">
+						<form method="POST" action="?/resetPassword" use:enhanceGuardedForm={adminEnhanceOptions} class="mt-4 flex flex-wrap items-start gap-3">
 							<ProfileField profileId={data.user?.profile_id} />
 							<input type="hidden" name="account_id" value={account.id} />
 							<FormField

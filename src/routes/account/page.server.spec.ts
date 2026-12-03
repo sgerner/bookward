@@ -1124,5 +1124,77 @@ describe('account page server', () => {
 				message: 'Service unavailable'
 			}
 		});
+
+		// Derives forcePasswordChange from locals.user.must_change_password even without ?force_password_change=1
+		engine
+			.mockResolvedValueOnce({
+				password_enabled: true,
+				has_local_username: true,
+				enrollment_verified: false,
+				oidc_identities: []
+			})
+			.mockResolvedValueOnce({ oidc_enabled: true })
+			.mockResolvedValueOnce({ sessions: [] });
+		const forcedLoad = await load({
+			locals: {
+				user: {
+					id: 'reader-1',
+					profile_id: 'reader-profile',
+					username: 'reader',
+					has_local_username: true,
+					display_name: 'Reader',
+					role: 'user',
+					must_change_password: true
+				}
+			},
+			url: new URL('https://bookward.test/account?link_error=conflict')
+		} as never);
+		expect(forcedLoad).toMatchObject({
+			forcePasswordChange: true,
+			linkError: 'conflict'
+		});
+
+		// 409 profile_mismatch on changePassword stays form-level (not bound to hidden/missing username)
+		const currentCandidate = makeLongInput();
+		const nextCandidate = makeLongInput();
+		engine.mockRejectedValueOnce(
+			new EngineError(
+				'This page belongs to a different profile.',
+				409,
+				undefined,
+				undefined,
+				'profile_mismatch'
+			)
+		);
+		const mismatchChange = await actions.changePassword!({
+			request: makeRequest({
+				current_password: currentCandidate,
+				new_password: nextCandidate
+			}),
+			cookies: { set: vi.fn() },
+			url: new URL('https://bookward.test/account'),
+			locals: {
+				user: {
+					id: 'reader-1',
+					profile_id: 'reader-profile',
+					username: 'reader',
+					has_local_username: true,
+					display_name: 'Reader',
+					role: 'user',
+					must_change_password: false
+				}
+			}
+		} as never);
+		expect(mismatchChange).toMatchObject({
+			status: 409,
+			data: {
+				formId: 'changePassword',
+				code: 'profile_mismatch',
+				error: true,
+				fieldErrors: {},
+				message: 'This page belongs to a different profile.'
+			}
+		});
+		assertNoPasswordEcho(mismatchChange, currentCandidate, nextCandidate);
 	});
 });
