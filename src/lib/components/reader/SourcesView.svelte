@@ -199,6 +199,7 @@
   function enhanceSourceEdit(sourceId: number): SubmitFunction {
     return createSourceEditSubmit<ActionResponseData>({
       sourceId,
+      isPending,
       setPending: withPending,
       saveDraft: (id, draft) => {
         sourceEditDrafts = {
@@ -321,7 +322,6 @@
               tone="primary"
               checked={defaultSourceEnabled}
               ariaLabel="Toggle Bookward demo books"
-              disabled={isPending("toggle-default")}
               busy={isPending("toggle-default")}
             />
           </form>
@@ -381,9 +381,10 @@
                             <input type="hidden" name="id" value={source.id} />
                             <input type="hidden" name="lifecycle" value="permanent" />
                             <button
-                              class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-500-300 disabled:opacity-50"
+                              class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-500-300 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                               type="submit"
-                              disabled={isPending(`source-lifecycle-${source.id}`)}
+                              data-source-lifecycle={source.id}
+                              aria-disabled={isPending(`source-lifecycle-${source.id}`)}
                               aria-busy={isPending(`source-lifecycle-${source.id}`)}
                             >Switch to Permanent Feed</button>
                           </form>
@@ -410,9 +411,10 @@
                             <input type="hidden" name="id" value={source.id} />
                             <input type="hidden" name="lifecycle" value="one_time" />
                             <button
-                              class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-500-300 disabled:opacity-50"
+                              class="inline-flex min-h-8 items-center text-left font-medium text-secondary-600-400 underline decoration-secondary-500/50 underline-offset-2 hover:text-secondary-500-300 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                               type="submit"
-                              disabled={isPending(`source-lifecycle-${source.id}`)}
+                              data-source-lifecycle={source.id}
+                              aria-disabled={isPending(`source-lifecycle-${source.id}`)}
                               aria-busy={isPending(`source-lifecycle-${source.id}`)}
                             >Switch to One-Time Import</button>
                           </form>
@@ -492,7 +494,7 @@
                                   type="submit"
                                   name="confirmZeroMatch"
                                   value="1"
-                                  disabled={isPending(`edit-source-${source.id}`)}
+                                  aria-disabled={isPending(`edit-source-${source.id}`)}
                                   aria-busy={isPending(`edit-source-${source.id}`)}
                                 ><TriangleAlert size={14} /> Confirm &amp; save zero-match source</button>
                               </div>
@@ -500,7 +502,7 @@
                             <button
                               class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
                               type="submit"
-                              disabled={isPending(`edit-source-${source.id}`)}
+                              aria-disabled={isPending(`edit-source-${source.id}`)}
                               aria-busy={isPending(`edit-source-${source.id}`)}
                             >{#if isPending(`edit-source-${source.id}`)}<RefreshCw size={14} class="animate-spin" />{:else}<Check size={14} />{/if} Save source</button>
                           </form>
@@ -575,7 +577,7 @@
                                   type="submit"
                                   name="confirmZeroMatch"
                                   value="1"
-                                  disabled={isPending(`source-filters-${source.id}`)}
+                                  aria-disabled={isPending(`source-filters-${source.id}`)}
                                   aria-busy={isPending(`source-filters-${source.id}`)}
                                 ><TriangleAlert size={14} /> Confirm & save zero-match filters</button>
                               </div>
@@ -586,7 +588,7 @@
                                 type="submit"
                                 name="intent"
                                 value="preview"
-                                disabled={isPending(`source-filters-${source.id}`)}
+                                aria-disabled={isPending(`source-filters-${source.id}`)}
                                 aria-busy={isPending(`source-filters-${source.id}`)}
                               ><Search size={14} /> Preview matches</button>
                               <button
@@ -594,7 +596,7 @@
                                 type="submit"
                                 name="intent"
                                 value="save"
-                                disabled={isPending(`source-filters-${source.id}`)}
+                                aria-disabled={isPending(`source-filters-${source.id}`)}
                                 aria-busy={isPending(`source-filters-${source.id}`)}
                               >{#if isPending(`source-filters-${source.id}`)}<RefreshCw size={14} class="animate-spin" />{:else}<Check size={14} />{/if} Save filters</button>
                             </div>
@@ -620,7 +622,7 @@
                           class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-secondary"
                           aria-label={`Refresh ${source.label}`}
                           title={`Refresh ${source.label}`}
-                          disabled={sourceRefreshing}
+                          aria-disabled={sourceRefreshing}
                           aria-busy={sourceRefreshing}
                         >
                           <RefreshCw
@@ -646,7 +648,6 @@
                         tone="primary"
                         checked={sourceEnabled(source)}
                         ariaLabel={`Toggle ${source.label}`}
-                        disabled={isPending(`toggle-source-${source.id}`)}
                         busy={isPending(`toggle-source-${source.id}`)}
                       />
                     </form>
@@ -709,7 +710,7 @@
       <button
         class="btn btn-reflow mt-4 min-h-11 w-full preset-filled-secondary-500"
         type="submit"
-        disabled={isPending("source-schedule")}
+        aria-disabled={isPending("source-schedule")}
         aria-busy={isPending("source-schedule")}
         >{#if isPending("source-schedule")}<RefreshCw
             size={16}
@@ -805,13 +806,13 @@
             type="submit"
             name="confirmZeroMatch"
             value="1"
-            disabled={isPending("source")}
+            aria-disabled={isPending("source")}
             aria-busy={isPending("source")}
           ><TriangleAlert size={16} /> Confirm &amp; add zero-match source</button>
         </div>{/if}<button
         class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-tertiary-500"
         type="submit"
-        disabled={isPending("source")}
+        aria-disabled={isPending("source")}
         aria-busy={isPending("source")}
         >{#if isPending("source")}<RefreshCw
             size={16}
@@ -894,7 +895,7 @@
         </details><button
           class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-secondary-500"
           type="submit"
-          disabled={isPending("opml-import")}
+          aria-disabled={isPending("opml-import")}
           aria-busy={isPending("opml-import")}
           >{#if isPending("opml-import")}<RefreshCw
               size={16}

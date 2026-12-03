@@ -558,6 +558,15 @@ describe("+page.svelte URL state & Read history initial render", () => {
     });
     expect(sourcesRender.body).toContain("Scanning…");
     expect(sourcesRender.body).toContain("Scanned Nov 28");
+    expect(sourcesRender.body).toMatch(
+      /<button[^>]*aria-label="Refresh Sci-Fi Feed"[^>]*aria-disabled="true"[^>]*aria-busy="true"/,
+    );
+    expect(sourcesRender.body).not.toMatch(
+      /<button[^>]*aria-label="Refresh Sci-Fi Feed"[^>]*\sdisabled(?:=|>|\s)/,
+    );
+    expect(sourcesRender.body).toMatch(
+      /<button[^>]*aria-label="Refresh 2026 Award Snapshot"[^>]*aria-disabled="false"[^>]*aria-busy="false"/,
+    );
 
     mockPage.url = new URL("http://bookward.test/");
     mockPage.shallow = null;
