@@ -2159,9 +2159,11 @@ def _storygraph_completion_date_from_entry(entry: str) -> str | None:
     )
     if explicit_range:
         return _read_date_value(explicit_range.group(2))
-    iso_range = re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}\s*-\s*(.*)", entry)
-    if iso_range:
-        return _read_date_value(iso_range.group(1))
+    date_prefix_range = re.fullmatch(
+        r"\d{4}(?:[-/]\d{1,2}(?:[-/]\d{1,2})?)?\s*-\s*(.*)", entry
+    )
+    if date_prefix_range:
+        return _read_date_value(date_prefix_range.group(1))
     if "-" in entry:
         return _read_date_value(entry.rsplit("-", 1)[1])
     return None

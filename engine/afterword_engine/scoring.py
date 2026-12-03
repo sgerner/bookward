@@ -15,6 +15,7 @@ from .identity import (
     ReadIdentityIndex,
     book_row_exact_and_prefix_match_keys,
 )
+from .read_dates import normalized_date_sql
 from .subjects import normalize_subjects
 SCORING_BATCH_SIZE = 256
 LOGGER = logging.getLogger(__name__)
@@ -426,14 +427,14 @@ async def score_all(backend=None, model=None, url=None, api_key=None, embedder=N
                 WHERE e.event_type IN ('save','reject','restore','read','librarr_import')
                   AND {event_active_embedding_signal_sql('e', 'uf', 'en', 'ufn')}
                 UNION ALL
-                SELECT f.candidate_id,f.created_at FROM feedback f
+                SELECT f.candidate_id,f.created_at AS occurred_at FROM feedback f
                 WHERE f.action IN ('save','reject','restore')
                   AND {feedback_active_sql('f')}
                   AND NOT EXISTS (
                     SELECT 1 FROM recommendation_events e
                     WHERE e.event_key='feedback:' || f.id
                   )
-            ) ORDER BY datetime(occurred_at) DESC LIMIT 5000
+            ) ORDER BY datetime({normalized_date_sql('occurred_at')}) DESC LIMIT 5000
         ) ORDER BY c.id"""
     )
     candidate_items_by_id = {int(item["id"]): item for item in candidates}

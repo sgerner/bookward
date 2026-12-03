@@ -1072,3 +1072,567 @@ def test_profile_local_undo_isolates_consecutive_book_decisions_across_profiles(
         if not str(item.get("event_key") or "").startswith("undo-feedback:")
     ]
     assert (owner_cid, "reject") in owner_events
+
+
+def test_normalized_date_sql_storygraph_partial_ranges_and_recent_reads_order(
+    database,
+):
+    from afterword_engine.database import connect
+    from afterword_engine.ingestion import (
+        _storygraph_completion_date_from_entry,
+        import_csv,
+    )
+    from afterword_engine.read_dates import normalized_date_sql
+
+    with connect() as con:
+        sql_expr = normalized_date_sql(":val")
+        assert con.execute(f"SELECT {sql_expr}", {"val": "2024"}).fetchone()[0] == "2024-01-01"
+        assert con.execute(f"SELECT {sql_expr}", {"val": " 2024 "}).fetchone()[0] == "2024-01-01"
+        assert con.execute(f"SELECT {sql_expr}", {"val": "2024/05"}).fetchone()[0] == "2024-05-01"
+        assert con.execute(f"SELECT {sql_expr}", {"val": "2024-05"}).fetchone()[0] == "2024-05-01"
+        assert con.execute(f"SELECT {sql_expr}", {"val": "2024/05/19"}).fetchone()[0] == "2024-05-19"
+        assert con.execute(f"SELECT {sql_expr}", {"val": "2024-05-19"}).fetchone()[0] == "2024-05-19"
+        assert con.execute(f"SELECT {sql_expr}", {"val": ""}).fetchone()[0] == ""
+        assert con.execute(f"SELECT {sql_expr}", {"val": None}).fetchone()[0] is None
+
+    assert _storygraph_completion_date_from_entry("2023/01-2023/04") == "2023/04"
+    assert _storygraph_completion_date_from_entry("2024-01 - 2024-05") == "2024-05"
+    assert _storygraph_completion_date_from_entry("2024/05/01-2024/05") == "2024/05"
+    assert _storygraph_completion_date_from_entry("2022 - 2023-11") == "2023-11"
+
+    sg_csv = (
+        "Title,Authors,Read Status,Last Date Read,Dates Read,Star Rating\n"
+        "Hyphen Month Range,Range Author,read,,2024-01 - 2024-05,4.25\n"
+        "Slash Month Range,Range Author,read,,2023/01-2023/04,3.75\n"
+        "Year Only Read,Positive Author,read,2023,,4.75\n"
+        "Exact Day In May,Day Author,read,2024-05-19,,4.5\n"
+    ).encode("utf-8")
+    assert import_csv(sg_csv) == {"imported": 4, "source": "storygraph_csv"}
+
+    assert row("SELECT read_at FROM reads WHERE title='Hyphen Month Range'")["read_at"] == "2024-05"
+    assert row("SELECT read_at FROM reads WHERE title='Slash Month Range'")["read_at"] == "2023/04"
+
+    client = TestClient(app, headers=authenticated_headers())
+    history_items = client.get("/api/reading-history?limit=10").json()
+    titles_in_order = [item["title"] for item in history_items]
+    assert titles_in_order[:4] == [
+        "Exact Day In May",
+        "Hyphen Month Range",
+        "Slash Month Range",
+        "Year Only Read",
+    ]
+
+
+def test_year_only_and_month_only_dates_against_historical_outcome_attribution(database):
+    import asyncio
+    import sys
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import audit_pipeline_history
+
+    from afterword_engine.database import connect
+    from afterword_engine.decision_evidence import build_decision_evidence
+    from afterword_engine.embeddings import content_hash, vector_blob
+    from afterword_engine.impression_fatigue import load_unacted_visible_impression_counts
+    from afterword_engine.ingestion import import_csv, import_goodreads_csv
+    from afterword_engine.interaction_personalization import (
+        _parse_datetime,
+        load_interaction_events,
+    )
+    from afterword_engine.learning import record_event_in_connection
+    from afterword_engine.llm_reranker import (
+        _event_chronological_key,
+        _parse_datetime as _reranker_parse_datetime,
+        _read_recency_key,
+    )
+    from afterword_engine.maintenance import prune_stale_and_dismissed_embeddings
+    from afterword_engine.scoring import document, score_all
+
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+
+    exposure_specs = [
+        # (key, title, author, exposure_timestamp, visible_timestamp, score)
+        (
+            "year_pre",
+            "Year Pre Exposure",
+            "Author Y1",
+            "2023-12-31T23:59:59.999999Z",
+            "2023-12-31T23:59:59.999999Z",
+            86.5,
+        ),
+        (
+            "year_jan1",
+            "Year Jan1 Boundary",
+            "Author Y2",
+            "2024-01-01T00:00:00Z",
+            "2023-12-31T23:59:55Z",
+            85.0,
+        ),
+        (
+            "year_mid",
+            "Year Mid Period",
+            "Author Y3",
+            "2024-06-15T12:00:00Z",
+            "2024-06-15T12:00:00Z",
+            84.0,
+        ),
+        (
+            "month_pre",
+            "Month Pre Exposure",
+            "Author M1",
+            "2024-04-30T23:59:59.999999Z",
+            "2024-04-30T23:59:59.999999Z",
+            83.25,
+        ),
+        (
+            "month_day1",
+            "Month First Day Boundary",
+            "Author M2",
+            "2024-05-01T00:00:00Z",
+            "2024-04-30T23:59:55Z",
+            82.0,
+        ),
+        (
+            "month_mid",
+            "Month Mid Period",
+            "Author M3",
+            "2024-05-15T18:30:00Z",
+            "2024-05-15T18:30:00Z",
+            81.0,
+        ),
+        (
+            "month_post",
+            "Month Post Period",
+            "Author M4",
+            "2024-06-01T00:00:00Z",
+            "2024-06-01T00:00:00Z",
+            80.0,
+        ),
+        (
+            "year_multi",
+            "Year Multi Exposure",
+            "Author YM",
+            "2023-12-31T23:59:59Z",
+            "2023-12-31T23:59:59Z",
+            73.25,
+        ),
+        (
+            "month_multi",
+            "Month Multi Exposure",
+            "Author MM",
+            "2024-04-30T23:59:59Z",
+            "2024-04-30T23:59:59Z",
+            71.5,
+        ),
+        (
+            "post_year_pre",
+            "Manual Year Pre Exposure",
+            "Author P1",
+            "2023-11-10T10:00:00Z",
+            "2023-11-10T10:00:00Z",
+            78.0,
+        ),
+        (
+            "post_year_mid",
+            "Manual Year Mid Period",
+            "Author P2",
+            "2024-03-10T10:00:00Z",
+            "2024-03-10T10:00:00Z",
+            77.0,
+        ),
+        (
+            "post_hist_pre",
+            "Manual Historical Pre Exposure",
+            "Author P3",
+            "2023-11-10T10:00:00Z",
+            "2023-11-10T10:00:00Z",
+            76.0,
+        ),
+        (
+            "tracker_mid",
+            "BookWyrm Partial Mid Period",
+            "Author B1",
+            "2024-05-10T09:00:00Z",
+            "2024-05-10T09:00:00Z",
+            75.0,
+        ),
+        (
+            "editable",
+            "Editable Partial Date Book",
+            "Author E1",
+            "2024-06-15T12:00:00Z",
+            "2024-06-15T12:00:00Z",
+            74.0,
+        ),
+        (
+            "fatigue_restored",
+            "Restored Then Read Partial Year",
+            "Author F1",
+            "2024-07-20T12:00:00Z",
+            "2024-07-20T12:00:00Z",
+            72.0,
+        ),
+    ]
+
+    cids: dict[str, int] = {}
+    run_ids: dict[str, str] = {}
+    with transaction() as con:
+        for key, title, author, _ts, _vis, score in exposure_specs:
+            cid = _insert_accepted_candidate(con, title=title, author=author, score=score)
+            cids[key] = cid
+            cand = dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone())
+            cand["genres"] = ["Literary fiction"]
+            cand["explanation"] = ["Initial match"]
+            cand["source_name"] = "Default"
+            cand["source_weight"] = 0.5
+            cand["quality_status"] = "accepted"
+            cand["quality_score"] = 0.88
+            cand["metadata_confidence"] = 0.85
+            vec = [1.0, 0.2, 0.1, 0.0]
+            con.execute(
+                "INSERT OR REPLACE INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
+                "VALUES('candidate',?,'local','hashing-768',?,?,?)",
+                (cid, vector_blob(vec), len(vec), content_hash(document(cand))),
+            )
+
+    def _create_backdated_exposure(cid: int, presented_ts: str, visible_ts: str, score: float) -> str:
+        with connect() as con:
+            cand = dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone())
+            cand["score"] = score
+            cand["genres"] = ["Literary fiction"]
+            cand["explanation"] = ["Initial match"]
+            cand["source_name"] = "Default"
+            cand["source_weight"] = 0.5
+            cand["quality_status"] = "accepted"
+            cand["quality_score"] = 0.88
+            cand["metadata_confidence"] = 0.85
+            evidence = build_decision_evidence(
+                con,
+                base_pool=[cand],
+                personalized_pool=[cand],
+                final_pool=[cand],
+                interaction_events=[],
+                cached_vectors={cid: [1.0, 0.2, 0.1, 0.0]},
+                ranking_metadata={"mode": "live"},
+                discovery_slate_metadata={"applied": False},
+                request_context={"status": "recommended", "limit": 24, "offset": 0},
+            )
+        rid = create_recommendation_run([cand], decision_evidence=evidence)
+        with transaction() as con:
+            con.execute(
+                "UPDATE recommendation_runs SET created_at=? WHERE id=?",
+                (presented_ts, rid),
+            )
+            con.execute(
+                "UPDATE recommendation_impressions SET presented_at=?, visible_at=?, score=? WHERE run_id=?",
+                (presented_ts, visible_ts, score, rid),
+            )
+        return rid
+
+    for key, _title, _author, exposure_ts, visible_ts, score in exposure_specs:
+        run_ids[key] = _create_backdated_exposure(cids[key], exposure_ts, visible_ts, score)
+
+    # Seed second exposures right at the start of the ambiguous partial periods on multi-exposure candidates.
+    _create_backdated_exposure(
+        cids["year_multi"], "2024-01-01T00:00:00Z", "2024-01-01T00:00:00Z", 89.5
+    )
+    _create_backdated_exposure(
+        cids["month_multi"], "2024-05-01T00:00:00Z", "2024-05-01T00:00:00Z", 91.0
+    )
+
+    # 1. Historical CSV imports with year-only ("2024") and month-only ("2024/05", "2024-05") dates:
+    #    Only impressions strictly before the start of the ambiguous partial period attribute!
+    gr_csv = (
+        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
+        "Year Pre Exposure,Author Y1,5,2024,2024/01/02,read,\n"
+        "Year Jan1 Boundary,Author Y2,5,2024,2024/01/02,read,\n"
+        "Month First Day Boundary,Author M2,2,2024/05,2024/05/02,read,\n"
+        "Month Post Period,Author M4,4,2024/05,2024/05/02,read,\n"
+        "Year Multi Exposure,Author YM,5,2024,2024/01/02,read,\n"
+    ).encode("utf-8")
+    assert import_goodreads_csv(gr_csv) == 5
+
+    sg_csv = (
+        "Title,Authors,Read Status,Last Date Read,Dates Read,Star Rating\n"
+        "Year Mid Period,Author Y3,read,2024,,4.5\n"
+        "Month Pre Exposure,Author M1,read,,2024/05/01-2024/05,4.75\n"
+        "Month Mid Period,Author M3,read,2024-05,,1.0\n"
+        "Month Multi Exposure,Author MM,read,2024-05,,4.5\n"
+    ).encode("utf-8")
+    assert import_csv(sg_csv) == {"imported": 4, "source": "storygraph_csv"}
+
+    def outcome_for_candidate(cid: int):
+        return row(
+            "SELECT ro.label, ro.label_kind, ri.run_id, ri.score, re.occurred_at "
+            "FROM recommendation_outcomes ro "
+            "JOIN recommendation_impressions ri ON ri.id = ro.impression_id "
+            "JOIN recommendation_events re ON re.id = ro.event_id "
+            "WHERE ri.candidate_id = ?",
+            (cid,),
+        )
+
+    year_pre_outcome = outcome_for_candidate(cids["year_pre"])
+    assert year_pre_outcome is not None
+    assert year_pre_outcome["label"] == 1.0
+    assert year_pre_outcome["label_kind"] == "rating_positive"
+    assert year_pre_outcome["run_id"] == run_ids["year_pre"]
+    assert year_pre_outcome["occurred_at"] == "2024"
+
+    # Exposures at 2024-01-01T00:00:00Z (even with clock-skewed visible_at) or mid-year do not attribute.
+    assert outcome_for_candidate(cids["year_jan1"]) is None
+    assert outcome_for_candidate(cids["year_mid"]) is None
+
+    month_pre_outcome = outcome_for_candidate(cids["month_pre"])
+    assert month_pre_outcome is not None
+    assert month_pre_outcome["label"] == 1.0
+    assert month_pre_outcome["label_kind"] == "rating_positive"
+    assert month_pre_outcome["run_id"] == run_ids["month_pre"]
+    assert month_pre_outcome["occurred_at"] == "2024/05"
+
+    # Exposures at 2024-05-01T00:00:00Z (even with clock-skewed visible_at), mid-month, or post-month do not attribute.
+    assert outcome_for_candidate(cids["month_day1"]) is None
+    assert outcome_for_candidate(cids["month_mid"]) is None
+    assert outcome_for_candidate(cids["month_post"]) is None
+
+    # Multi-exposure candidates skip the exposure at the start of the ambiguous period and attribute to the prior one.
+    year_multi_outcome = outcome_for_candidate(cids["year_multi"])
+    assert year_multi_outcome is not None
+    assert year_multi_outcome["run_id"] == run_ids["year_multi"]
+    assert year_multi_outcome["score"] == 73.25
+
+    month_multi_outcome = outcome_for_candidate(cids["month_multi"])
+    assert month_multi_outcome is not None
+    assert month_multi_outcome["run_id"] == run_ids["month_multi"]
+    assert month_multi_outcome["score"] == 71.5
+
+    # Served-score attribution in GET /api/reading-history matches the same conservative start-of-period cutoff.
+    history_by_title = {
+        item["title"]: item for item in client.get("/api/reading-history?limit=50").json()
+    }
+    assert history_by_title["Year Pre Exposure"]["rank_score"] == 86.5
+    assert history_by_title["Year Jan1 Boundary"]["rank_score"] is None
+    assert history_by_title["Year Mid Period"]["rank_score"] is None
+    assert history_by_title["Month Pre Exposure"]["rank_score"] == 83.25
+    assert history_by_title["Month First Day Boundary"]["rank_score"] is None
+    assert history_by_title["Month Mid Period"]["rank_score"] is None
+    assert history_by_title["Year Multi Exposure"]["rank_score"] == 73.25
+    assert history_by_title["Month Multi Exposure"]["rank_score"] == 71.5
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES('BookWyrm Partial Mid Period', 'Author B1', 5.0, '2024-05', 'bookwyrm_csv')"
+        )
+    assert attribute_read_outcomes()["reads_attributed"] == 0
+    assert outcome_for_candidate(cids["tracker_mid"]) is None
+
+    # 2. Interactive POST /api/recommendations/{id}/read with partial dates:
+    #    - historical=False attributes strictly prior impressions and skips ambiguous in-period impressions.
+    #    - historical=True (manual_history) never attributes even when impression preceded the partial period.
+    resp_p1 = client.post(
+        f"/api/recommendations/{cids['post_year_pre']}/read",
+        json={"rating": 5, "read_at": "2024", "historical": False},
+    )
+    assert resp_p1.status_code == 200
+    assert outcome_for_candidate(cids["post_year_pre"]) is not None
+
+    resp_p2 = client.post(
+        f"/api/recommendations/{cids['post_year_mid']}/read",
+        json={"rating": 5, "read_at": "2024", "historical": False},
+    )
+    assert resp_p2.status_code == 200
+    assert outcome_for_candidate(cids["post_year_mid"]) is None
+    p2_event = row(
+        "SELECT run_id, occurred_at FROM recommendation_events WHERE candidate_id=? AND event_type='read'",
+        (cids["post_year_mid"],),
+    )
+    assert p2_event is not None and p2_event["run_id"] is None and p2_event["occurred_at"] == "2024"
+
+    resp_p3 = client.post(
+        f"/api/recommendations/{cids['post_hist_pre']}/read",
+        json={"rating": 5, "read_at": "2024/05", "historical": True},
+    )
+    assert resp_p3.status_code == 200
+    assert outcome_for_candidate(cids["post_hist_pre"]) is None
+    assert (
+        row("SELECT source FROM reads WHERE id=?", (resp_p3.json()["read_id"],))["source"]
+        == "manual_history"
+    )
+
+    # 3. Mutable PUT /api/reading-history/{id}: full date -> year-only / month-only retraction -> later month re-attribution.
+    resp_e1 = client.post(
+        f"/api/recommendations/{cids['editable']}/read",
+        json={"rating": 5, "read_at": "2024-08-20", "historical": False},
+    )
+    assert resp_e1.status_code == 200
+    editable_read_id = resp_e1.json()["read_id"]
+    assert outcome_for_candidate(cids["editable"]) is not None
+    evidence_outcomes_initial = row(
+        "SELECT COUNT(*) count FROM recommendation_evidence_outcomes WHERE candidate_id=?",
+        (cids["editable"],),
+    )["count"]
+    assert evidence_outcomes_initial == 1
+
+    # Narrowing read_at from 2024-08-20 to ambiguous year "2024" retracts the 2024-06-15 exposure outcome!
+    assert (
+        client.put(f"/api/reading-history/{editable_read_id}", json={"read_at": "2024"}).status_code
+        == 200
+    )
+    assert outcome_for_candidate(cids["editable"]) is None
+    latest_ev_event = row(
+        "SELECT run_id, occurred_at FROM recommendation_evidence_events "
+        "WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+        (cids["editable"],),
+    )
+    assert latest_ev_event["run_id"] is None
+    assert latest_ev_event["occurred_at"] == "2024"
+
+    # Month "2024-06" still encompasses 2024-06-15, so it remains unattributed.
+    assert (
+        client.put(
+            f"/api/reading-history/{editable_read_id}", json={"read_at": "2024-06"}
+        ).status_code
+        == 200
+    )
+    assert outcome_for_candidate(cids["editable"]) is None
+
+    # Moving read_at to "2024-07" (start 2024-07-01 > 2024-06-15) re-attributes the exposure!
+    assert (
+        client.put(
+            f"/api/reading-history/{editable_read_id}", json={"read_at": "2024-07"}
+        ).status_code
+        == 200
+    )
+    reattributed = outcome_for_candidate(cids["editable"])
+    assert reattributed is not None
+    assert reattributed["label"] == 1.0
+    assert reattributed["occurred_at"] == "2024-07"
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_evidence_outcomes WHERE candidate_id=?",
+            (cids["editable"],),
+        )["count"]
+        > evidence_outcomes_initial
+    )
+
+    # 4. Downstream SQL normalization & chronology consumers:
+    #    - learning.record_event_in_connection orders partial "2024" read ahead of 2023 librarr_import
+    #    - impression_fatigue excludes candidates acted on via partial-date read after an earlier restore
+    #    - interaction_personalization, llm_reranker, score_all, maintenance, and audit_pipeline_history
+    with transaction() as con:
+        first_import = record_event_in_connection(
+            con,
+            event_key="librarr-pre-2023",
+            candidate_id=cids["post_year_pre"],
+            event_type="librarr_import",
+            source="librarr",
+            occurred_at="2023-11-01T12:00:00Z",
+        )
+        second_import = record_event_in_connection(
+            con,
+            event_key="librarr-post-2024",
+            candidate_id=cids["post_year_pre"],
+            event_type="librarr_import",
+            source="librarr",
+            occurred_at="2024-09-01T12:00:00Z",
+        )
+        assert second_import["duplicate"] is False
+        assert second_import["id"] != first_import["id"]
+
+        record_event_in_connection(
+            con,
+            event_key="restore-fatigue-2023",
+            candidate_id=cids["fatigue_restored"],
+            event_type="restore",
+            source="ui",
+            occurred_at="2023-11-15T10:00:00Z",
+        )
+        record_event_in_connection(
+            con,
+            event_key="read-fatigue-partial-2024",
+            candidate_id=cids["fatigue_restored"],
+            event_type="read",
+            value=4.5,
+            source="read_import",
+            occurred_at="2024",
+        )
+
+    with connect() as con:
+        events = load_interaction_events(con)
+        partial_events = [
+            ev
+            for ev in events
+            if ev.get("occurred_at") in {"2024", "2024/05", "2024-05", "2024-07"}
+        ]
+        assert len(partial_events) >= 4
+        assert all(_parse_datetime(ev.get("occurred_at")) is not None for ev in partial_events)
+        assert all(
+            _reranker_parse_datetime(ev.get("occurred_at")) is not None
+            for ev in partial_events
+        )
+        occurred_order = [ev.get("occurred_at") for ev in events]
+        assert occurred_order.index("2024-07") < occurred_order.index("2024/05")
+        assert occurred_order.index("2024/05") < occurred_order.index("2024")
+        assert occurred_order.index("2024") < occurred_order.index("2023-11-15T10:00:00Z")
+
+        ev_keys = [
+            _event_chronological_key(idx, {"id": idx + 1, "occurred_at": raw_ts})
+            for idx, raw_ts in enumerate(["2024", "2024/05", "2024-05-15"])
+        ]
+        assert all(key[0] == 1 for key in ev_keys)
+        assert ev_keys[0] < ev_keys[1] < ev_keys[2]
+
+        read_keys = [
+            _read_recency_key(idx, {"id": idx + 1, "read_at": raw_ts})
+            for idx, raw_ts in enumerate(["2024", "2024-05", "2024-05-15"])
+        ]
+        assert all(key[0] == 1 for key in read_keys)
+        assert read_keys[0] < read_keys[1] < read_keys[2]
+
+        fatigue_counts = load_unacted_visible_impression_counts(
+            con,
+            window_days=3650,
+            now=datetime(2024, 8, 1, tzinfo=UTC),
+        )
+        assert cids["editable"] not in fatigue_counts
+        assert cids["fatigue_restored"] not in fatigue_counts
+
+        export_tables = {
+            table: [dict(r) for r in con.execute(f"SELECT * FROM {table}").fetchall()]
+            for table in (
+                "recommendation_runs",
+                "recommendation_impressions",
+                "recommendation_events",
+                "recommendation_outcomes",
+                "reads",
+                "feedback",
+                "candidates",
+                "candidate_quality",
+                "settings",
+            )
+        }
+
+    with transaction() as con:
+        con.execute("DELETE FROM embeddings")
+    asyncio.run(score_all("local", "hashing-768"))
+    assert (
+        row(
+            "SELECT dimensions FROM embeddings WHERE entity_type='candidate' AND entity_id=?",
+            (cids["post_year_pre"],),
+        )["dimensions"]
+        == 768
+    )
+    prune_stats = prune_stale_and_dismissed_embeddings()
+    assert prune_stats["removed_dismissed"] >= 0
+
+    audit_report = audit_pipeline_history.build_report(export_tables)
+    chronology_counts = audit_report["outcome_telemetry"]["event_vs_presentation_time"]
+    assert chronology_counts.get("day_strictly_after", 0) == 6
+    assert chronology_counts.get("missing_or_invalid_time", 0) == 0
+    assert chronology_counts.get("same_utc_day", 0) == 0
+    assert chronology_counts.get("day_before", 0) == 0
+
+

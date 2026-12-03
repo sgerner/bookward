@@ -173,7 +173,7 @@ from .learning import (
     _run_impression,
     _validate_identifier,
 )
-from .read_dates import read_day
+from .read_dates import normalized_date_sql, read_day
 from .interaction_personalization import (
     load_interaction_events,
     load_cached_candidate_vectors,
@@ -2810,10 +2810,10 @@ class ReadingHistoryRatingIn(BaseModel):
             if value.strip() == "":
                 raise HTTPException(
                     400,
-                    "Use null to clear completion date, or provide YYYY-MM-DD",
+                    "Use null to clear completion date, or provide YYYY, YYYY-MM, or YYYY-MM-DD",
                 )
             return value
-        raise ValueError("Completion date must be a string (YYYY-MM-DD) or null")
+        raise ValueError("Completion date must be a string (YYYY, YYYY-MM, or YYYY-MM-DD) or null")
 
     @model_validator(mode="after")
     def require_at_least_one_field(self) -> "ReadingHistoryRatingIn":
@@ -3671,13 +3671,7 @@ def _complete_tracked_recommendations(
     return recommendations, run_id
 
 
-_NORMALIZED_READ_AT_SQL = (
-    "CASE "
-    "WHEN TRIM(read_at) GLOB '[0-9][0-9][0-9][0-9]' THEN TRIM(read_at) || '-01-01' "
-    "WHEN replace(TRIM(read_at), '/', '-') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]' "
-    "THEN replace(TRIM(read_at), '/', '-') || '-01' "
-    "ELSE replace(TRIM(read_at), '/', '-') END"
-)
+_NORMALIZED_READ_AT_SQL = normalized_date_sql("read_at")
 
 READS_RECENT_ORDER_SQL = (
     "CASE WHEN read_at IS NULL OR TRIM(read_at)='' THEN 1 ELSE 0 END ASC, "

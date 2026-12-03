@@ -79,7 +79,12 @@ def _parse_datetime(value: object) -> datetime | None:
                 except ValueError:
                     continue
             if parsed is None:
-                return None
+                from .read_dates import read_day
+
+                parsed_day = read_day(raw)
+                if parsed_day is None:
+                    return None
+                parsed = datetime.combine(parsed_day, datetime.min.time())
     else:
         return None
     return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)

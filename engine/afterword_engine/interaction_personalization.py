@@ -127,6 +127,8 @@ def load_interaction_events(
     profile across browsers and devices.
     """
     values: tuple[Any, ...] = (max(1, min(MAX_INTERACTION_EVENTS, int(limit))),)
+    from .read_dates import normalized_date_sql
+
     query = f"""
         SELECT id,event_key,candidate_id,event_type,value,occurred_at,title,author,genres,description,release_date,metadata
         FROM (
@@ -149,7 +151,7 @@ def load_interaction_events(
                   WHERE e.event_key='feedback:' || f.id
               )
         )
-        ORDER BY datetime(occurred_at) DESC,id DESC
+        ORDER BY datetime({normalized_date_sql('occurred_at')}) DESC,id DESC
         LIMIT ?
     """
     if connection is not None:
@@ -364,7 +366,12 @@ def _parse_datetime(value: object) -> datetime | None:
                 try:
                     parsed = datetime.strptime(value.strip(), "%Y-%m-%d %H:%M:%S")
                 except ValueError:
-                    return None
+                    from .read_dates import read_day
+
+                    parsed_day = read_day(value)
+                    if parsed_day is None:
+                        return None
+                    parsed = datetime.combine(parsed_day, datetime.min.time())
     else:
         return None
     return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
