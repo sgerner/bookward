@@ -244,6 +244,7 @@ export function createPendingActionSubmit<
 		key: string;
 		data?: TData;
 		formData: FormData;
+		state: TState;
 		reloadedWorkspace: boolean;
 		formElement?: HTMLFormElement;
 	}) => void;
@@ -330,6 +331,7 @@ export function createPendingActionSubmit<
 						key: options.key,
 						data: rawData as TData | undefined,
 						formData,
+						state,
 						reloadedWorkspace: reloadWorkspace,
 						formElement
 					});

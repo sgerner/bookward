@@ -200,7 +200,7 @@ function sanitizeJobValue(value: unknown, depth = 0): unknown {
   if (typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-      if (key === 'lease_token') continue;
+      if (key === 'lease_token' || key === 'heartbeat_at') continue;
       if ((key === 'error' || key === 'last_error') && entry !== null && entry !== undefined) {
         out[key] = sanitizeJobError(entry);
       } else if (key === 'last_status' && typeof entry === 'string' && entry.startsWith('error:')) {

@@ -7,6 +7,7 @@ import {
 	formatCompletedJobNotice,
 	formatFailedJobNotice,
 	isUuidJobId,
+	normalizeOverviewJobs,
 	parseSourceJobKind,
 	type JobTrackerSnapshot,
 	type SettledJobRecord
@@ -609,5 +610,109 @@ describe('job-tracker', () => {
 		expect(discoverRefreshes).toHaveLength(2);
 		expect(discoverRefreshes[1]).toEqual({ resetPagination: true, refreshDecisions: false });
 		expect(coordinator.hasPendingDiscoverRefresh()).toBe(false);
+	});
+
+	it('normalizes overviewJobs snapshots, skips re-tracking settled passive jobs, upgrades generic form kinds, and clears active catalog audits on dropped or summary-less completions', async () => {
+		expect(
+			normalizeOverviewJobs({
+				active: true,
+				source_ids: [7, 7, -1],
+				sync: false,
+				score: true,
+				job_ids: [SOURCE_UUID, 'not-a-uuid'],
+				entries: [
+					{ id: SOURCE_UUID, kind: 'source:7' },
+					{ id: SCORE_UUID, kind: 'score' }
+				]
+			})
+		).toEqual({
+			active: true,
+			source_ids: [7],
+			sync: false,
+			score: true,
+			job_ids: [SOURCE_UUID, SCORE_UUID],
+			entries: [
+				{ id: SOURCE_UUID, kind: 'source:7' },
+				{ id: SCORE_UUID, kind: 'score' }
+			]
+		});
+
+		const fetchMock = vi.fn().mockImplementation(
+			async () =>
+				new Response(JSON.stringify({ id: SOURCE_UUID, kind: 'candidate_quality', status: 'complete' }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				})
+		);
+		const tracker = createJobTracker({ fetchImpl: fetchMock as unknown as typeof fetch });
+
+		// Track first as generic 'form', then upgrade to 'toggle-source-9' with kindHint 'score':
+		tracker.track({ jobIds: [SCORE_UUID], actionKey: 'form', sourceId: 9 });
+		expect(tracker.getState().scanningSourceIds.has(9)).toBe(true);
+		tracker.track({ jobIds: [SCORE_UUID], actionKey: 'toggle-source-9', kindHint: 'score' });
+		expect(tracker.getState().scanningSourceIds.has(9)).toBe(false);
+		expect(tracker.getState().scoringActive).toBe(true);
+
+		tracker.track({
+			jobIds: [SOURCE_UUID],
+			actionKey: 'catalog-audit-incremental',
+			kindHint: 'candidate_quality',
+			skipIfSettled: true
+		});
+		await tracker.pollNow();
+		expect(tracker.hasSettled(SOURCE_UUID)).toBe(true);
+
+		// Passive hydration with skipIfSettled must not re-add an already-settled UUID:
+		expect(
+			tracker.track({
+				jobIds: [SOURCE_UUID],
+				actionKey: 'passive',
+				kindHint: 'candidate_quality',
+				skipIfSettled: true
+			})
+		).toBe(0);
+		tracker.destroy();
+
+		const { createActionJobCoordinator, createEmptyJobTrackerSnapshot } = await import('./job-tracker');
+		const deltas: unknown[] = [];
+		const coordinator = createActionJobCoordinator({
+			getActiveView: () => 'settings',
+			getTrackerState: () => createEmptyJobTrackerSnapshot(),
+			applyDelta: (delta) => deltas.push(delta),
+			refreshDiscoverWorkspace: async () => {}
+		});
+
+		await coordinator.handleSettledBatch({
+			completed: [
+				{
+					id: SOURCE_UUID,
+					kind: 'candidate_quality',
+					actionKey: 'catalog-audit-incremental',
+					sourceId: null,
+					announceCompletion: false,
+					trackedSeq: 1,
+					result: { remaining: 0, audited: 3, accepted: 3 },
+					error: null
+				}
+			],
+			failed: [],
+			dropped: [
+				{
+					id: REBUILD_UUID,
+					kind: 'candidate_quality',
+					actionKey: 'catalog-audit-full',
+					sourceId: null,
+					announceCompletion: false,
+					trackedSeq: 1,
+					result: null,
+					error: null
+				}
+			]
+		});
+
+		expect(deltas).toEqual([
+			{ catalogAuditPatch: { status: 'complete', active: false, job_id: null } },
+			{ catalogAuditPatch: { status: 'idle', active: false, job_id: null } }
+		]);
 	});
 });

@@ -59,6 +59,98 @@ export function parseSourceJobKind(kind: string | null | undefined): number | nu
 	return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
+export type OverviewJobEntry = {
+	id: string;
+	kind: string;
+};
+
+export type OverviewJobSnapshot = {
+	active: boolean;
+	source_ids: number[];
+	sync: boolean;
+	score: boolean;
+	job_ids: string[];
+	entries: OverviewJobEntry[];
+};
+
+export const IDLE_OVERVIEW_JOBS: OverviewJobSnapshot = {
+	active: false,
+	source_ids: [],
+	sync: false,
+	score: false,
+	job_ids: [],
+	entries: []
+};
+
+export function normalizeOverviewJobs(raw: unknown): OverviewJobSnapshot {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+		return {
+			active: false,
+			source_ids: [],
+			sync: false,
+			score: false,
+			job_ids: [],
+			entries: []
+		};
+	}
+	const record = raw as Record<string, unknown>;
+	const sourceIds: number[] = [];
+	if (Array.isArray(record.source_ids)) {
+		for (const item of record.source_ids) {
+			if (typeof item === 'number' && Number.isSafeInteger(item) && item > 0 && !sourceIds.includes(item)) {
+				sourceIds.push(item);
+			}
+		}
+	}
+	const entries: OverviewJobEntry[] = [];
+	const seenIds = new Set<string>();
+	if (Array.isArray(record.entries)) {
+		for (const item of record.entries) {
+			if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+			const entryRecord = item as Record<string, unknown>;
+			const id = normalizeCandidateId(entryRecord.id);
+			if (!id || !isUuidJobId(id) || seenIds.has(id)) continue;
+			seenIds.add(id);
+			const kind = typeof entryRecord.kind === 'string' ? entryRecord.kind.trim() : '';
+			entries.push({ id, kind });
+			const parsedSource = parseSourceJobKind(kind);
+			if (parsedSource !== null && !sourceIds.includes(parsedSource)) {
+				sourceIds.push(parsedSource);
+			}
+		}
+	}
+	const jobIds: string[] = entries.map((entry) => entry.id);
+	if (Array.isArray(record.job_ids)) {
+		for (const rawId of record.job_ids) {
+			const id = normalizeCandidateId(rawId);
+			if (id && isUuidJobId(id) && !seenIds.has(id)) {
+				seenIds.add(id);
+				jobIds.push(id);
+			}
+		}
+	}
+	const sync = Boolean(record.sync) || entries.some((entry) => entry.kind === 'sync');
+	const score =
+		Boolean(record.score) ||
+		entries.some(
+			(entry) =>
+				entry.kind === 'score' ||
+				entry.kind === 'rebuild_embeddings' ||
+				entry.kind === 'candidate_quality' ||
+				entry.kind === 'candidate_quality_recovery'
+		);
+	const active =
+		Boolean(record.active) || jobIds.length > 0 || sourceIds.length > 0 || sync || score;
+	return {
+		active,
+		source_ids: sourceIds,
+		sync,
+		score,
+		job_ids: jobIds,
+		entries
+	};
+}
+
 export type NormalizedPolledJobStatus = 'queued' | 'running' | 'complete' | 'failed';
 
 export function normalizePolledJobStatus(payload: {
@@ -124,6 +216,7 @@ export type TrackJobInput = {
 	sourceId?: number | null;
 	announceCompletion?: boolean;
 	trackedSeq?: number;
+	skipIfSettled?: boolean;
 };
 
 export type SettledJobRecord = {
@@ -484,32 +577,47 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 	): boolean {
 		const trimmed = rawId.trim();
 		if (!isUuidJobId(trimmed)) return false;
-		if (followupDepth > 0 && settledIds.has(trimmed)) {
+		if ((followupDepth > 0 || input.skipIfSettled) && settledIds.has(trimmed)) {
 			return false;
 		}
-		if (followupDepth === 0) {
+		if (followupDepth === 0 && !input.skipIfSettled) {
 			settledIds.delete(trimmed);
 		}
 		const incomingSeq = input.trackedSeq ?? 0;
 		const existing = jobs.get(trimmed);
 		if (existing) {
+			const hadGenericActionKey =
+				existing.actionKey === '' ||
+				existing.actionKey === 'passive' ||
+				existing.actionKey === 'form';
 			if (input.announceCompletion) existing.announceCompletion = true;
 			if (incomingSeq > existing.trackedSeq) existing.trackedSeq = incomingSeq;
-			if (input.sourceId != null && existing.sourceId === null) {
-				existing.sourceId = input.sourceId;
-			}
-			if (input.kindHint && !existing.kind) {
-				existing.kind = input.kindHint;
-			}
 			if (
 				input.actionKey &&
-				(existing.actionKey === '' ||
-					existing.actionKey === 'passive' ||
-					existing.actionKey === 'form' ||
+				input.actionKey !== 'passive' &&
+				input.actionKey !== 'form' &&
+				(hadGenericActionKey ||
 					input.actionKey === 'sync' ||
 					input.actionKey === 'rebuild-embeddings')
 			) {
 				existing.actionKey = input.actionKey;
+			}
+			if (input.kindHint && (!existing.kind || hadGenericActionKey || input.kindHint === 'score')) {
+				existing.kind = input.kindHint;
+				if (input.kindHint === 'score') {
+					existing.sourceId = null;
+				}
+			} else if (!existing.kind) {
+				const reInferred = inferKindFromInput({
+					...input,
+					actionKey: existing.actionKey
+				});
+				if (reInferred) {
+					existing.kind = reInferred;
+				}
+			}
+			if (input.sourceId != null && existing.sourceId === null && existing.kind !== 'score') {
+				existing.sourceId = input.sourceId;
 			}
 			return false;
 		}
@@ -766,6 +874,9 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 		hasJob(rawId: string): boolean {
 			return jobs.has(rawId.trim());
 		},
+		hasSettled(rawId: string): boolean {
+			return settledIds.has(rawId.trim());
+		},
 		track(input: TrackJobInput): number {
 			if (destroyed) return 0;
 			let added = 0;
@@ -1007,8 +1118,11 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 		return seq;
 	}
 
-	function beginScoreMutation(actionKey = 'score-mutation'): ScoreMutationFence {
-		const seq = recordAction(actionKey);
+	function beginScoreMutation(
+		actionKey = 'score-mutation',
+		meta: { sourceId?: number | null } = {}
+	): ScoreMutationFence {
+		const seq = recordAction(actionKey, meta);
 		const capturedGeneration = resetGeneration;
 		inFlightScoreMutations += 1;
 		let finished = false;
@@ -1109,10 +1223,23 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 			}
 
 			if (kind === 'candidate_quality' || kind === 'candidate_quality_recovery') {
-				if (result?.quality_summary && seq >= catalogQualitySeq) {
-					options.applyDelta({
-						catalogQuality: normalizeCatalogQuality(result.quality_summary)
-					});
+				if (seq >= catalogQualitySeq) {
+					if (result?.quality_summary) {
+						options.applyDelta({
+							catalogQuality: normalizeCatalogQuality(result.quality_summary)
+						});
+					} else if (
+						!(typeof result?.remaining === 'number' && result.remaining > 0) &&
+						!isUuidJobId(result?.followup_job_id)
+					) {
+						options.applyDelta({
+							catalogAuditPatch: {
+								status: 'complete',
+								active: false,
+								job_id: null
+							}
+						});
+					}
 				}
 				if (didCatalogAuditChangeCandidates(result)) {
 					needsDiscoverRefresh = true;
@@ -1303,6 +1430,30 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 			) {
 				needsDiscoverRefresh = true;
 			}
+		}
+
+		for (const job of dropped) {
+			const seq = job.trackedSeq ?? 0;
+			const kind = job.kind;
+			if (
+				(kind === 'candidate_quality' || kind === 'candidate_quality_recovery') &&
+				seq >= catalogQualitySeq
+			) {
+				options.applyDelta({
+					catalogAuditPatch: {
+						status: 'idle',
+						active: false,
+						job_id: null
+					}
+				});
+			}
+		}
+
+		if (
+			options.isServerPreparingDiscover?.() &&
+			options.getTrackerState().activeCount === 0
+		) {
+			needsDiscoverRefresh = true;
 		}
 
 		if (reloadsHistoryItems) {

@@ -118,8 +118,17 @@ def test_mutations_return_safe_deltas_and_do_not_grow_recommendation_runs(
             headers=headers,
         )
         assert overview_res.status_code == 200
-        run_id = overview_res.json()["recommendation_run_id"]
+        overview_body = overview_res.json()
+        run_id = overview_body["recommendation_run_id"]
         assert run_id
+        assert overview_body["jobs"] == {
+            "active": False,
+            "source_ids": [],
+            "sync": False,
+            "score": False,
+            "job_ids": [],
+            "entries": [],
+        }
 
         baseline_runs, baseline_bytes = _run_and_evidence_totals()
         assert baseline_runs == 1
@@ -262,3 +271,29 @@ def test_mutations_return_safe_deltas_and_do_not_grow_recommendation_runs(
         after_runs, after_bytes = _run_and_evidence_totals()
         assert after_runs == baseline_runs
         assert after_bytes == baseline_bytes
+
+        # 9. Active queued/running jobs are surfaced in overview["jobs"] for single-path client hydration.
+        active_source_job_id = "11111111-2222-4333-8444-555555555555"
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO jobs(id,kind,status) VALUES(?, ?, 'running')",
+                (active_source_job_id, f"source:{empty_source_id}"),
+            )
+        active_overview = client.get(
+            "/api/overview?recommendation_limit=24&decision_limit=24",
+            headers=headers,
+        )
+        assert active_overview.status_code == 200
+        active_jobs = active_overview.json()["jobs"]
+        queued_score_job_id = read_body["job_id"]
+        assert active_jobs == {
+            "active": True,
+            "source_ids": [empty_source_id],
+            "sync": False,
+            "score": True,
+            "job_ids": [queued_score_job_id, active_source_job_id],
+            "entries": [
+                {"id": queued_score_job_id, "kind": "score"},
+                {"id": active_source_job_id, "kind": f"source:{empty_source_id}"},
+            ],
+        }

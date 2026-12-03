@@ -3618,6 +3618,59 @@ def _overview_decision_archive_in_snapshot(
     return decisions, visible_count > limit, decision_genres
 
 
+def _overview_job_state(connection) -> tuple[dict[str, bool], dict[str, object]]:
+    rows = connection.execute(
+        "SELECT id, kind FROM jobs WHERE status IN ('queued', 'running') ORDER BY created_at"
+    ).fetchall()
+    source_ids: list[int] = []
+    seen_sources: set[int] = set()
+    sync_active = False
+    scanning_active = False
+    scoring_active = False
+    job_ids: list[str] = []
+    entries: list[dict[str, str]] = []
+    for row in rows:
+        job_id = str(row["id"] or "").strip()
+        kind = str(row["kind"] or "")
+        if job_id:
+            job_ids.append(job_id)
+            entries.append({"id": job_id, "kind": kind})
+        if kind == "sync":
+            sync_active = True
+            scanning_active = True
+        elif kind == "sync_due":
+            scanning_active = True
+        elif kind.startswith("source:"):
+            scanning_active = True
+            raw_id = kind.split(":", 1)[1].strip()
+            if raw_id.isdigit():
+                parsed = int(raw_id)
+                if parsed > 0 and parsed not in seen_sources:
+                    seen_sources.add(parsed)
+                    source_ids.append(parsed)
+        elif kind in {
+            "score",
+            "rebuild_embeddings",
+            "candidate_quality",
+            "candidate_quality_recovery",
+        }:
+            scoring_active = True
+    preparation = {
+        "active": scanning_active or scoring_active,
+        "scanning": scanning_active,
+        "scoring": scoring_active,
+    }
+    jobs_payload: dict[str, object] = {
+        "active": bool(job_ids),
+        "source_ids": source_ids,
+        "sync": sync_active,
+        "score": scoring_active,
+        "job_ids": job_ids,
+        "entries": entries,
+    }
+    return preparation, jobs_payload
+
+
 def overview_payload(
     *,
     include_api_tokens: bool = True,
@@ -3668,33 +3721,7 @@ def overview_payload(
                )
             """
         ).fetchone()["count"]
-        prep_row = connection.execute(
-            """
-            SELECT
-                EXISTS(
-                    SELECT 1 FROM jobs
-                    WHERE status IN ('queued', 'running')
-                      AND (kind IN ('sync', 'sync_due') OR kind LIKE 'source:%')
-                ) AS scanning,
-                EXISTS(
-                    SELECT 1 FROM jobs
-                    WHERE status IN ('queued', 'running')
-                      AND kind IN (
-                          'score',
-                          'rebuild_embeddings',
-                          'candidate_quality',
-                          'candidate_quality_recovery'
-                      )
-                ) AS scoring
-            """
-        ).fetchone()
-        scanning_active = bool(prep_row["scanning"])
-        scoring_active = bool(prep_row["scoring"])
-        preparation = {
-            "active": scanning_active or scoring_active,
-            "scanning": scanning_active,
-            "scoring": scoring_active,
-        }
+        preparation, jobs_payload = _overview_job_state(connection)
         read_index, projected_reads = _load_recommendation_read_context(connection)
         identity_context = _recommendation_identity_context(connection, read_index=read_index)
         private = private_settings(connection)
@@ -3750,6 +3777,7 @@ def overview_payload(
     return {
         "counts": counts,
         "preparation": preparation,
+        "jobs": jobs_payload,
         "recommendations": recommendations,
         "recommendations_has_more": recommendations_has_more,
         "recommendation_genres": recommendation_genres,

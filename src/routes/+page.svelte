@@ -72,6 +72,7 @@
     createJobTracker,
     extractQueuedJobIds,
     isUuidJobId,
+    normalizeOverviewJobs,
     type JobTrackerSnapshot,
     type ScoreMutationFence,
   } from "#lib/job-tracker.js";
@@ -1699,7 +1700,7 @@
   });
 
   const jobTracker = createJobTracker({
-    enabled: () => typeof window !== "undefined",
+    enabled: () => typeof window !== "undefined" && !restoreFenced,
     getHeaders: () => profileHeaders,
     onStateChange: (next) => {
       jobTrackerState = next;
@@ -1734,11 +1735,32 @@
     return null;
   }
 
+  function doesToggleSourceQueueScoreOnly(sourceId: number | null): boolean {
+    if (sourceId === null) return false;
+    const source = workspaceSources.find((item) => item.id === sourceId);
+    if (!source) return false;
+    if (source.kind !== "web") return true;
+    if (source.lifecycle !== "one_time") return false;
+    return (
+      Boolean(source.last_scanned_at) ||
+      Boolean(
+        source.last_attempted_at &&
+          (source.last_status === "empty:0" ||
+            source.last_status === "filtered:0" ||
+            source.last_status === "unverified:0"),
+      )
+    );
+  }
+
   function trackActionJobs(
     actionKey: string,
     payload: unknown,
     fallbackSourceId: number | null = null,
-    options: { trackedSeq?: number; recordMutation?: boolean } = {},
+    options: {
+      trackedSeq?: number;
+      recordMutation?: boolean;
+      kindHint?: string;
+    } = {},
   ): boolean {
     const record =
       payload && typeof payload === "object"
@@ -1764,7 +1786,8 @@
     jobTracker.track({
       jobIds,
       actionKey,
-      sourceId,
+      kindHint: options.kindHint,
+      sourceId: options.kindHint === "score" ? null : sourceId,
       announceCompletion: pending,
       trackedSeq,
     });
@@ -1842,6 +1865,7 @@
       optimisticFocusTarget: HTMLElement | null;
       formSourceId: number | null;
       scoreMutationFence: ScoreMutationFence | null;
+      toggleQueuesScoreOnly: boolean;
     };
     return createPendingActionSubmit<ActionResponseData, PendingFocusState>({
       key,
@@ -1852,13 +1876,6 @@
         if (key.startsWith("catalog-audit-")) {
           catalogPollerControls?.abortInFlight();
         }
-        const scoreMutationFence =
-          key.startsWith("read-") ||
-          key.startsWith("shortlist-read-") ||
-          key === "llm-rerank" ||
-          key === "toggle-default"
-            ? actionJobCoordinator.beginScoreMutation(key)
-            : null;
         const rawFormId = Number(formData.get("id"));
         const formSourceId =
           (key.startsWith("source-") ||
@@ -1867,6 +1884,19 @@
           Number.isSafeInteger(rawFormId) &&
           rawFormId > 0
             ? rawFormId
+            : actionSourceIdFromKey(key);
+        const toggleQueuesScoreOnly =
+          key.startsWith("toggle-source-") &&
+          doesToggleSourceQueueScoreOnly(formSourceId);
+        const scoreMutationFence =
+          key.startsWith("read-") ||
+          key.startsWith("shortlist-read-") ||
+          key === "llm-rerank" ||
+          key === "toggle-default" ||
+          toggleQueuesScoreOnly
+            ? actionJobCoordinator.beginScoreMutation(key, {
+                sourceId: formSourceId,
+              })
             : null;
         const triageKeyMatch = TRIAGE_KEY_PATTERN.exec(key);
         const isBulkTriage = key === "shortlist-bulk";
@@ -1888,6 +1918,7 @@
           optimisticFocusTarget: null,
           formSourceId,
           scoreMutationFence,
+          toggleQueuesScoreOnly,
         };
       },
       onAfterOptimistic: (state) => {
@@ -1918,8 +1949,16 @@
         key: actionKey,
         data: responseData,
         formData,
+        state,
         reloadedWorkspace,
       }) => {
+        if (actionKey === "restore-backup") {
+          jobTracker.reset();
+          actionJobCoordinator.reset();
+          notifications.clearPending();
+          bufferedRefreshDeltas = [];
+          localScanningQueued = false;
+        }
         const rawFormId = Number(formData.get("id"));
         const formSourceId =
           (actionKey.startsWith("source-") ||
@@ -1928,11 +1967,20 @@
           Number.isSafeInteger(rawFormId) &&
           rawFormId > 0
             ? rawFormId
-            : null;
+            : state.formSourceId;
         const trackedUuidJob = trackActionJobs(
           actionKey,
           responseData,
           formSourceId,
+          {
+            ...(state.scoreMutationFence
+              ? {
+                  trackedSeq: state.scoreMutationFence.seq,
+                  recordMutation: false,
+                }
+              : {}),
+            ...(state.toggleQueuesScoreOnly ? { kindHint: "score" } : {}),
+          },
         );
         if (!reloadedWorkspace) {
           applyActionDelta(responseData?.delta);
@@ -2603,14 +2651,23 @@
 
   function isSourceScanning(source: PageSource): boolean {
     if (jobTrackerState.scanningSourceIds.has(source.id)) return true;
-    if (!jobTrackerState.syncScanningSources) return false;
+    const isSsr = typeof window === "undefined";
+    if (isSsr && data.overviewJobs?.source_ids?.includes(source.id)) {
+      return true;
+    }
+    const syncScanning =
+      jobTrackerState.syncScanningSources ||
+      (isSsr && Boolean(data.overviewJobs?.sync));
+    if (!syncScanning) return false;
     if (source.kind !== "web" || !sourceEnabled(source)) return false;
     if (source.lifecycle !== "one_time") return true;
     return (
       !source.last_scanned_at &&
       !(
         source.last_attempted_at &&
-        (source.last_status === "empty:0" || source.last_status === "filtered:0")
+        (source.last_status === "empty:0" ||
+          source.last_status === "filtered:0" ||
+          source.last_status === "unverified:0")
       )
     );
   }
@@ -2808,6 +2865,39 @@
 
   $effect(() => {
     if (typeof window === "undefined" || restoreFenced) return;
+    const overviewJobs = normalizeOverviewJobs(data.overviewJobs);
+    if (!overviewJobs.active) return;
+    if (overviewJobs.entries.length > 0) {
+      for (const entry of overviewJobs.entries) {
+        if (!isUuidJobId(entry.id) || jobTracker.hasJob(entry.id)) continue;
+        jobTracker.track({
+          jobIds: [entry.id],
+          actionKey: "passive",
+          kindHint: entry.kind || undefined,
+          announceCompletion: false,
+          skipIfSettled: true,
+        });
+      }
+      return;
+    }
+    for (const jobId of overviewJobs.job_ids) {
+      if (!isUuidJobId(jobId) || jobTracker.hasJob(jobId)) continue;
+      jobTracker.track({
+        jobIds: [jobId],
+        actionKey: "passive",
+        kindHint: overviewJobs.sync
+          ? "sync"
+          : overviewJobs.score && overviewJobs.source_ids.length === 0
+            ? "score"
+            : undefined,
+        announceCompletion: false,
+        skipIfSettled: true,
+      });
+    }
+  });
+
+  $effect(() => {
+    if (typeof window === "undefined" || restoreFenced) return;
     const audit = workspaceCatalogQuality.audit;
     if (!audit.active || !isUuidJobId(audit.job_id)) return;
     if (jobTracker.hasJob(audit.job_id)) return;
@@ -2819,6 +2909,7 @@
           : "catalog-audit-incremental",
       kindHint: "candidate_quality",
       announceCompletion: false,
+      skipIfSettled: true,
     });
   });
 
@@ -3111,6 +3202,13 @@
       }
       const entering = !wasRestoreFenced;
       wasRestoreFenced = true;
+      if (entering) {
+        jobTracker.reset();
+        actionJobCoordinator.reset();
+        notifications.clearPending();
+        bufferedRefreshDeltas = [];
+        localScanningQueued = false;
+      }
       if (typeof window !== "undefined" && !ResolvedSettingsView) {
         if (!settingsChunkError && !settingsChunkLoading) {
           void requestSettingsView();

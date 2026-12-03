@@ -23,6 +23,7 @@ import {
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
+import { IDLE_OVERVIEW_JOBS, normalizeOverviewJobs } from "#lib/job-tracker.js";
 
 type SourceFilters = {
   include_genres: string[];
@@ -43,6 +44,7 @@ type Overview = {
     scanning?: boolean;
     scoring?: boolean;
   };
+  jobs?: unknown;
   recommendation_run_id?: string;
   recommendations: Array<{
     id: number;
@@ -245,6 +247,7 @@ export const load: PageServerLoad = async ({ url, locals }) => {
         decision_genres: [],
         history: [],
         readCount: 0,
+        overviewJobs: IDLE_OVERVIEW_JOBS,
         backupStatus,
         catalogQuality: normalizeCatalogQuality(null),
         digestReview: {
@@ -373,6 +376,7 @@ export const load: PageServerLoad = async ({ url, locals }) => {
     acceptedCandidateCount,
     priorDecisionCount,
     preparation,
+    overviewJobs: normalizeOverviewJobs(overview.jobs),
     backupStatus,
     catalogQuality,
     digestReview: {

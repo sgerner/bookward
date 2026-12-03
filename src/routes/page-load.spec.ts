@@ -674,7 +674,10 @@ describe("lazy view/modal client interactions and focus restoration", () => {
                 { status: 200, headers: { 'content-type': 'application/json' } },
               );
             }
-            if (parsed.pathname === '/api/reading-history/12' && init?.method === 'PATCH') {
+            if (
+              parsed.pathname === '/api/reading-history/12' &&
+              (init?.method === 'PUT' || init?.method === 'PATCH')
+            ) {
               return new Response(
                 JSON.stringify({
                   ok: true,
@@ -896,6 +899,7 @@ describe("lazy view/modal client interactions and focus restoration", () => {
       staleScanIgnoredAfterDisable: boolean;
       catalogQualityPollsWhileJobTracked: number;
       auditActiveClearedAfterJobSettles: boolean;
+      ratingJobPolled: boolean;
       scoreRefreshedAfterRatingJob: boolean;
     }>(`(async () => {
       const SCAN_1 = '00000000-0000-4000-8000-000000000101';
@@ -1081,7 +1085,7 @@ describe("lazy view/modal client interactions and focus restoration", () => {
         'form[action="?/auditCatalog"] button',
       )?.disabled;
 
-      // 4. Rate book 12 in ReadingHistoryPanel -> tracks RATING_JOB and refreshes /api/reading-history/scores on completion
+      // 4. Rate book 12 in ReadingHistoryPanel -> tracks RATING_JOB, polls /api/jobs/{id}, and refreshes /api/reading-history/scores on completion
       clickNav('History');
       const readChip = Array.from(document.querySelectorAll('section[aria-label="History filters"] button')).find(
         (b) => b.textContent?.includes('Read'),
@@ -1090,18 +1094,23 @@ describe("lazy view/modal client interactions and focus restoration", () => {
       for (let i = 0; i < 30 && !document.querySelector('section[aria-label="Read books"] article'); i++) {
         await new Promise((r) => setTimeout(r, 15));
       }
-      const scoreCountBefore = window.__scoreQueries.length;
       window.__ratingJobId = RATING_JOB;
-      window.__jobPayloads[RATING_JOB] = { id: RATING_JOB, kind: 'score', status: 'complete', result: { scored: 10 } };
+      window.__jobPayloads[RATING_JOB] = { id: RATING_JOB, kind: 'score', status: 'running' };
       const targetArticle = Array.from(
         document.querySelectorAll('section[aria-label="Read books"] article'),
       ).find((el) => el.textContent?.includes('Left Hand of Darkness'));
       const starBtn = targetArticle?.querySelector('[role="radio"][aria-label*="4"]');
       starBtn.click();
-      for (let i = 0; i < 45 && window.__scoreQueries.length <= scoreCountBefore; i++) {
+      for (let i = 0; i < 45 && !window.__jobPolls.includes(RATING_JOB); i++) {
         await new Promise((r) => setTimeout(r, 80));
       }
-      const scoreRefreshedAfterRatingJob = window.__scoreQueries.length > scoreCountBefore;
+      const ratingJobPolled = window.__jobPolls.includes(RATING_JOB);
+      const scoreCountBeforeSettle = window.__scoreQueries.length;
+      window.__jobPayloads[RATING_JOB] = { id: RATING_JOB, kind: 'score', status: 'complete', result: { scored: 10 } };
+      for (let i = 0; i < 45 && window.__scoreQueries.length <= scoreCountBeforeSettle; i++) {
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      const scoreRefreshedAfterRatingJob = window.__scoreQueries.length > scoreCountBeforeSettle;
 
       return {
         scanningWhileActive,
@@ -1111,6 +1120,7 @@ describe("lazy view/modal client interactions and focus restoration", () => {
         staleScanIgnoredAfterDisable,
         catalogQualityPollsWhileJobTracked,
         auditActiveClearedAfterJobSettles,
+        ratingJobPolled,
         scoreRefreshedAfterRatingJob,
       };
     })()`);
@@ -1123,6 +1133,7 @@ describe("lazy view/modal client interactions and focus restoration", () => {
       staleScanIgnoredAfterDisable: true,
       catalogQualityPollsWhileJobTracked: 0,
       auditActiveClearedAfterJobSettles: true,
+      ratingJobPolled: true,
       scoreRefreshedAfterRatingJob: true,
     });
   }, 20_000);
