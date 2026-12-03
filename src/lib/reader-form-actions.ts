@@ -104,7 +104,7 @@ function clearTransientSecretInputs(formElement: HTMLFormElement | undefined) {
 		}
 	}
 	for (const checkbox of formElement.querySelectorAll(
-		'input[type="checkbox"][name="clear"], input[type="checkbox"][name="clearApiKey"]'
+		'input[type="checkbox"][name="clear"], input[type="checkbox"][name="clearApiKey"], input[type="checkbox"][name="confirmRecoveryHold"]'
 	)) {
 		if ('checked' in checkbox) {
 			(checkbox as HTMLInputElement).checked = false;

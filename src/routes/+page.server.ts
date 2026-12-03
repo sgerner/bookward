@@ -243,7 +243,12 @@ export const load: PageServerLoad = async ({ url, locals }) => {
       : undefined;
   const fetchBackupStatus = () =>
     engine<BackupStatus>("/api/backups")
-      .then((status) => ({ ...fallbackBackupStatus, ...status }))
+      .then((status) => ({
+        ...fallbackBackupStatus,
+        ...status,
+        recovery_hold: Boolean(status.recovery_hold),
+        recovery_hold_at: status.recovery_hold_at ?? null,
+      }))
       .catch(() => fallbackBackupStatus);
   const isSettings = activeView === "settings";
   const backupStatusRequest = isSettings
@@ -361,10 +366,17 @@ export const load: PageServerLoad = async ({ url, locals }) => {
     }
     throwEngineUnavailable(error);
   }
-  const [backupStatus, rawCatalogQuality] = await Promise.all([
+  const [rawBackupStatus, rawCatalogQuality] = await Promise.all([
     backupStatusRequest,
     catalogQualityRequest,
   ]);
+  const backupStatus: BackupStatus | null = rawBackupStatus
+    ? {
+        ...rawBackupStatus,
+        recovery_hold: Boolean(rawBackupStatus.recovery_hold),
+        recovery_hold_at: rawBackupStatus.recovery_hold_at ?? null,
+      }
+    : null;
   const catalogQuality = isSettings ? normalizeCatalogQuality(rawCatalogQuality) : null;
   const builtIn = overview.sources.find((source) => source.is_default);
   const mappedOverview = mapOverviewSlicePayload(overview);
@@ -710,20 +722,41 @@ async function handleOpmlImport(request: Request) {
   }
 }
 export const actions: Actions = {
-  createBackup: async () => {
+  createBackup: async ({ request }) => {
+    const data = request ? await request.formData().catch(() => new FormData()) : new FormData();
+    const confirmHold =
+      formText(data, "confirmRecoveryHold") === "CONFIRM" ||
+      formText(data, "confirmClearHold") === "CONFIRM";
     try {
       const result = await engine<{
         backup: { created_at: string };
         status?: Partial<BackupStatus>;
       }>(
         "/api/backups/create",
-        { method: "POST", body: "{}" },
+        {
+          method: "POST",
+          body: JSON.stringify(
+            confirmHold ? { confirm_recovery_hold: true } : {},
+          ),
+        },
         10 * 60_000,
       );
       return {
         message: `Backup created at ${result.backup.created_at}.`,
         ...(result.status && typeof result.status === "object"
-          ? { delta: { backupStatus: result.status } }
+          ? {
+              delta: {
+                backupStatus: {
+                  ...result.status,
+                  ...(typeof result.status.recovery_hold === "boolean"
+                    ? { recovery_hold: Boolean(result.status.recovery_hold) }
+                    : {}),
+                  ...("recovery_hold_at" in result.status
+                    ? { recovery_hold_at: result.status.recovery_hold_at ?? null }
+                    : {}),
+                },
+              },
+            }
           : {}),
       };
     } catch (error) {

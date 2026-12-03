@@ -54,6 +54,7 @@ from .database import (
 from .backups import (
     BackupError,
     RESTORE_FENCE_DETAIL,
+    RecoveryHoldError,
     backup_scheduler_loop,
     backup_status,
     compact_database,
@@ -2604,6 +2605,11 @@ async def oidc_callback(request: Request, code: str = Query(min_length=1, max_le
     return {"session_token": raw, "max_age": identity_store.SESSION_IDLE_HOURS * 3600, "account": account}
 
 
+class BackupCreateIn(BaseModel):
+    confirm_clear_hold: bool = False
+    confirm_recovery_hold: bool = False
+
+
 @app.get("/api/backups")
 def get_backup_status():
     return backup_status()
@@ -2616,9 +2622,17 @@ def get_identity_backup_status(request: Request):
 
 
 @app.post("/api/backups/create")
-def make_backup():
+def make_backup(payload: BackupCreateIn | None = Body(default=None)):
     try:
-        created = create_backup()
+        confirmed = bool(
+            payload and (payload.confirm_recovery_hold or payload.confirm_clear_hold)
+        )
+        created = create_backup(
+            confirm_clear_hold=confirmed,
+            confirm_recovery_hold=confirmed,
+        )
+    except RecoveryHoldError as exc:
+        raise HTTPException(409, str(exc)) from exc
     except BackupError as exc:
         raise HTTPException(500, str(exc)) from exc
     return {"backup": created, "status": backup_status()}

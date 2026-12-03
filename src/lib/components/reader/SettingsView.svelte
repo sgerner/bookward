@@ -909,13 +909,25 @@
           {#if restoreFenced}
             <span class="badge preset-tonal-warning">Recovery mode</span>
           {/if}
-          <span class={`badge ${backupStatus.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
-            {backupStatus.enabled ? `Every ${backupStatus.interval_hours} hours` : "Scheduled backups off"}
-          </span>
+          {#if backupStatus.recovery_hold}
+            <span class="badge preset-tonal-warning">Recovery hold · backups paused</span>
+          {:else}
+            <span class={`badge ${backupStatus.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}>
+              {backupStatus.enabled ? `Every ${backupStatus.interval_hours} hours` : "Scheduled backups off"}
+            </span>
+          {/if}
         </div>
         <p class="mt-1 text-sm leading-6 text-surface-700-300">
           Last successful backup: <strong class="font-medium text-surface-950-50">{formatBackupTime(backupStatus.last_success_at)}</strong>.
-          {#if backupStatus.enabled} Bookward keeps the latest {backupStatus.retention_count} snapshots in its private backup volume.{/if}
+          {#if backupStatus.recovery_hold}
+            {#if backupStatus.recovery_hold_at}
+              Scheduled snapshots and retention pruning are paused until an operator releases the recovery hold via the recovery CLI.
+            {:else}
+              Scheduled snapshots and retention pruning are paused because recovery-hold status could not be read from the current database.
+            {/if}
+          {:else if backupStatus.enabled}
+            Bookward keeps the latest {backupStatus.retention_count} snapshots in its private backup volume.
+          {/if}
         </p>
       </div>
     </div>
@@ -926,6 +938,27 @@
         <div class="min-w-0 flex-1">
           <p class="font-semibold">Database recovery mode</p>
           <p class="mt-1 leading-6">{restoreFenceDetail}</p>
+        </div>
+      </div>
+    {/if}
+
+    {#if backupStatus.recovery_hold}
+      <div class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-4 text-sm leading-6" role="alert">
+        <div class="flex items-start gap-2.5">
+          <TriangleAlert size={18} class="mt-0.5 shrink-0" />
+          <div class="min-w-0 flex-1">
+            {#if backupStatus.recovery_hold_at}
+              <p class="font-semibold text-surface-950-50">Recovery hold active — scheduled backups are paused</p>
+              <p class="mt-1 text-surface-800-200">
+                Automatic snapshots and retention pruning remain paused—even after restoring a backup or creating a manual snapshot—so {backupStatus.backups.length === 1 ? "the surviving recovery snapshot stays" : `all ${backupStatus.backups.length} recovery snapshots stay`} intact until a host operator releases the hold with <code class="break-words wrap-anywhere">afterword_engine.auth_admin release-hold</code>.
+              </p>
+            {:else}
+              <p class="font-semibold text-surface-950-50">Scheduled backups paused — recovery hold status could not be read</p>
+              <p class="mt-1 text-surface-800-200">
+                Bookward could not read recovery-hold status from the current profile database, so automatic snapshots and retention pruning are paused to protect existing backups until database access recovers.
+              </p>
+            {/if}
+          </div>
         </div>
       </div>
     {/if}
@@ -1047,6 +1080,12 @@
       <div class="min-w-0">
         <form method="POST" action="?/createBackup" use:enhance={setPending("create-backup")}>
           <ProfileField profileId={data.user?.profile_id} />
+          {#if backupStatus.recovery_hold}
+            <label class="mb-3 flex min-h-10 cursor-pointer items-center gap-3 text-xs leading-5 text-surface-800-200">
+              <input class="checkbox size-6 shrink-0" type="checkbox" name="confirmRecoveryHold" value="CONFIRM" required />
+              <span>Snapshot this current database while keeping the recovery hold active (all recovery snapshots stay retained until an operator releases the hold via the recovery CLI).</span>
+            </label>
+          {/if}
           <button class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500" type="submit" disabled={restoreFenced} aria-disabled={isPending("create-backup")} aria-busy={isPending("create-backup")}>
             {#if isPending("create-backup")}<RefreshCw size={16} class="animate-spin" />{:else}<Check size={16} />{/if} Create backup now
           </button>
@@ -1067,7 +1106,7 @@
 
       <div class="min-w-0 border border-surface-300-700/50 p-4">
         <h3 class="font-semibold text-surface-950-50">Restore a backup</h3>
-        <p class="mt-1 text-sm leading-6 text-surface-700-300">{restoreFenced ? "Choose a valid snapshot below to replace the interrupted database and restore full library access." : "Restoring replaces the current database. Bookward first creates a safety backup of the current state."}</p>
+        <p class="mt-1 text-sm leading-6 text-surface-700-300">{restoreFenced ? "Choose a valid snapshot below to replace the interrupted database and restore full library access." : `Restoring replaces the current database. Bookward first creates a safety backup of the current state${backupStatus.recovery_hold ? ", and keeps the recovery hold active until an operator releases it via the recovery CLI" : ""}.`}</p>
         {#if backupStatus.backups.length}
           <form class="mt-4 space-y-3" method="POST" action="?/restoreBackup" use:enhance={setPending("restore-backup")}>
             <ProfileField profileId={data.user?.profile_id} />

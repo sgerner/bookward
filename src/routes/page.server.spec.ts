@@ -3312,6 +3312,137 @@ describe("page actions", () => {
     });
   });
 
+  it("exposes recovery hold status without a browser dismiss action and forwards confirmed manual backup requests", async () => {
+    const overview = {
+      recommendations: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+    const backupStatus = {
+      enabled: true,
+      interval_hours: 24,
+      retention_count: 1,
+      recovery_hold: true,
+      recovery_hold_at: "2026-11-21T20:00:00+00:00",
+      last_success_at: "2026-11-20T19:00:00+00:00",
+      last_error: null,
+      next_backup_at: null,
+      backups: [
+        {
+          id: "bookward-20261120T190000Z-aaaa1111",
+          created_at: "2026-11-20T19:00:00+00:00",
+          size_bytes: 65536,
+        },
+        {
+          id: "bookward-20261119T190000Z-bbbb2222",
+          created_at: "2026-11-19T19:00:00+00:00",
+          size_bytes: 61440,
+        },
+      ],
+    };
+    const fetchMock = vi.fn().mockImplementation((input: string) => {
+      const payload = input.includes("/api/backups") ? backupStatus : overview;
+      return Promise.resolve(
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const loaded = (await load({
+      url: new URL("http://afterword.test/?view=settings"),
+      locals: { user: null },
+    } as never)) as {
+      backupStatus: typeof backupStatus;
+    };
+    expect(loaded.backupStatus.recovery_hold).toBe(true);
+    expect(loaded.backupStatus.backups[0].id).toBe(
+      "bookward-20261120T190000Z-aaaa1111",
+    );
+    expect("dismissRecoveryHold" in actions).toBe(false);
+
+    fetchMock.mockClear();
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          detail:
+            "A recovery hold is active for this profile database. Confirm creating a manual snapshot while keeping the recovery hold active.",
+        }),
+        {
+          status: 409,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    const unconfirmedCreate = await actions.createBackup!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: new FormData(),
+      }),
+    } as never);
+    expect(unconfirmedCreate).toMatchObject({ status: 409 });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://127.0.0.1:8000/api/backups/create",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({}),
+      }),
+    );
+
+    fetchMock.mockClear();
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          backup: { created_at: "2026-11-21T20:05:00+00:00" },
+          status: {
+            ...backupStatus,
+            recovery_hold: true,
+            recovery_hold_at: "2026-11-21T20:00:00+00:00",
+          },
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    const createBody = new FormData();
+    createBody.set("confirmRecoveryHold", "CONFIRM");
+    const createdResult = await actions.createBackup!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: createBody,
+      }),
+    } as never);
+    expect(createdResult).toMatchObject({
+      delta: {
+        backupStatus: {
+          recovery_hold: true,
+          recovery_hold_at: "2026-11-21T20:00:00+00:00",
+        },
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://127.0.0.1:8000/api/backups/create",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ confirm_recovery_hold: true }),
+      }),
+    );
+  });
+
   it("propagates HTTP 409 when restoring a candidate from a disabled source", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
@@ -3417,7 +3548,6 @@ describe("page actions", () => {
       }),
     );
   });
-
   it("loads active catalog sweep progress, remaining rows, and retry status in Settings", async () => {
     const overview = {
       recommendations: [],
