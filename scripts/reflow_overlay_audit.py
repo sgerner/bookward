@@ -485,7 +485,7 @@ def main(argv: list[str] | None = None) -> None:
                     mpage.goto(f"{origin}/", wait_until="domcontentloaded")
                     mpage.wait_for_timeout(200)
                     mpage.locator('#main-content article button[aria-label^="Shortlist:"]').first.click()
-                    mpage.wait_for_selector('[aria-label="Decision undo notification"]')
+                    mpage.wait_for_selector('[aria-label^="Decision undo notification"]')
                     mpage.wait_for_timeout(320)
 
                     mpage.locator('nav[aria-label="Mobile navigation"] button:has-text("Settings")').click()
@@ -514,7 +514,7 @@ def main(argv: list[str] | None = None) -> None:
                             """() => {
                               const main = document.getElementById('main-content');
                               const active = document.activeElement;
-                              const banner = document.querySelector('[aria-label="Decision undo notification"]');
+                              const banner = document.querySelector('[aria-label^="Decision undo notification"]');
                               if (!active || !main.contains(active) || !banner) return null;
                               return {
                                 activeTop: Math.round(active.getBoundingClientRect().top * 10) / 10,
@@ -532,7 +532,7 @@ def main(argv: list[str] | None = None) -> None:
                         """() => {
                           if (document.querySelector('[data-view="recommendations"]')) return false;
                           const heading = document.querySelector('#librarr-settings h2');
-                          const banner = document.querySelector('[aria-label="Decision undo notification"]');
+                          const banner = document.querySelector('[aria-label^="Decision undo notification"]');
                           if (!heading || !banner) return false;
                           const hTop = heading.getBoundingClientRect().top;
                           const bBottom = banner.getBoundingClientRect().bottom;
@@ -545,7 +545,7 @@ def main(argv: list[str] | None = None) -> None:
                     librarr_clearance = mpage.evaluate(
                         """() => {
                           const heading = document.querySelector('#librarr-settings h2');
-                          const banner = document.querySelector('[aria-label="Decision undo notification"]');
+                          const banner = document.querySelector('[aria-label^="Decision undo notification"]');
                           return {
                             headingTop: Math.round(heading.getBoundingClientRect().top * 10) / 10,
                             bannerBottom: Math.round(banner.getBoundingClientRect().bottom * 10) / 10,
@@ -555,7 +555,7 @@ def main(argv: list[str] | None = None) -> None:
                           };
                         }"""
                     )
-                    mpage.locator('[aria-label="Decision undo notification"] button[type="submit"]').click()
+                    mpage.locator('[aria-label^="Decision undo notification"] button[type="submit"]').first.click()
                     mpage.wait_for_timeout(200)
                     results["mobile_390x844"] = {
                         "scrollport": mobile_scrollport,

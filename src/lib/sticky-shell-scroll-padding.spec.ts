@@ -692,7 +692,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
           }>(`(() => {
             const main = document.getElementById('main-content');
             const active = document.activeElement;
-            const banner = document.querySelector('[aria-label="Decision undo notification"]');
+            const banner = document.querySelector('[aria-label^="Decision undo notification"]');
             const ar = active ? active.getBoundingClientRect() : { top: 0 };
             const br = banner ? banner.getBoundingClientRect() : { bottom: 0 };
             return {
@@ -738,7 +738,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
           await new Promise((r) => setTimeout(r, 40));
 
           const heading = document.querySelector('#librarr-settings h2');
-          const banner = document.querySelector('[aria-label="Decision undo notification"]');
+          const banner = document.querySelector('[aria-label^="Decision undo notification"]');
           return {
             savedScrollReset,
             backupExpanded: Boolean(document.querySelector('select[name="backupId"]')),
@@ -772,7 +772,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
           halfDocHeight: number;
         }>(`(() => {
           const main = document.getElementById('main-content');
-          const hasUndo = Boolean(document.querySelector('[aria-label="Decision undo notification"]'));
+          const hasUndo = Boolean(document.querySelector('[aria-label^="Decision undo notification"]'));
           const hasTransient = Boolean(document.querySelector('[aria-label="Action error notification"]'));
           return {
             hasBothBanners: hasUndo && hasTransient,

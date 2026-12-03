@@ -534,12 +534,36 @@ async function handleCsvImport(request: Request) {
   const body = new FormData();
   body.set("file", file, file.name);
   try {
-    const result = await engine<{ imported: number; source?: string }>(
+    const result = await engine<{
+      imported: number;
+      source?: string;
+      job_id?: string | null;
+    }>(
       "/api/import/csv",
       { method: "POST", body },
     );
     const provider = formatReadingSourceProvider(result.source);
     const noun = result.imported === 1 ? "book" : "books";
+    if (result.job_id) {
+      const job = await waitForJob(result.job_id, 20);
+      if (job.status === "complete") {
+        return {
+          message: `Imported ${result.imported} ${noun} from ${provider} and refreshed recommendations.`,
+          reloadWorkspace: true,
+        };
+      }
+      if (job.status === "failed") {
+        return fail(502, {
+          message:
+            job.error ||
+            `Imported ${result.imported} ${noun} from ${provider}, but recommendation refresh failed.`,
+        });
+      }
+      return {
+        message: `Imported ${result.imported} ${noun} from ${provider}. Recommendation refresh is still running (${result.job_id.slice(0, 8)}).`,
+        reloadWorkspace: true,
+      };
+    }
     return {
       message: `Imported ${result.imported} ${noun} from ${provider}.`,
       reloadWorkspace: true,
@@ -878,24 +902,31 @@ export const actions: Actions = {
         typeof result?.status === "string" && result.status
           ? result.status
           : status.data;
+      const movedToDormantNew =
+        status.data === "recommended" && effectiveStatus === "new";
       const messages = {
         saved: "Saved to your shortlist.",
         rejected: "Passed on this recommendation.",
         maybe_later: "Set aside for later.",
-        recommended: "Returned to Discover.",
+        recommended: movedToDormantNew
+          ? "Removed from your shortlist."
+          : "Returned to Discover.",
       };
       return {
         message: messages[status.data],
+        ...(movedToDormantNew ? { status: "new" as const } : {}),
         ...(result.decision_id
           ? {
               undo_id: result.decision_id,
               id: id.data,
-              undo_label: {
-                saved: "shortlisting this book",
-                rejected: "passing on this book",
-                maybe_later: "setting this book aside",
-                recommended: "restoring this book",
-              }[status.data],
+              undo_label: movedToDormantNew
+                ? "removing this book from your shortlist"
+                : {
+                    saved: "shortlisting this book",
+                    rejected: "passing on this book",
+                    maybe_later: "setting this book aside",
+                    recommended: "restoring this book",
+                  }[status.data],
             }
           : {}),
         delta: {
@@ -926,37 +957,59 @@ export const actions: Actions = {
     }
     try {
       if (decisions.length === 1) {
-        const result = await engine<{ id?: number; status?: string }>(
+        const result = await engine<{ id?: unknown; status?: unknown }>(
           `/api/recommendations/${decisions[0].id}/undo`,
           {
             method: "POST",
             body: JSON.stringify({ decision_id: decisions[0].decision_id }),
           },
         );
+        const restoredId = Number(result?.id);
+        const resolvedId =
+          Number.isInteger(restoredId) && restoredId > 0
+            ? restoredId
+            : decisions[0].id;
         const effectiveStatus =
-          typeof result?.status === "string" && result.status
-            ? result.status
+          typeof result?.status === "string" && result.status.trim()
+            ? result.status.trim()
             : "recommended";
         return {
           message: "Decision undone.",
           delta: {
-            books: [{ id: decisions[0].id, status: effectiveStatus }],
+            books: [{ id: resolvedId, status: effectiveStatus }],
           },
+          ...(effectiveStatus !== "recommended"
+            ? { undone_items: [{ id: resolvedId, status: effectiveStatus }] }
+            : {}),
         };
       }
       const result = await engine<{
-        items?: Array<{ id: number; status: string }>;
+        items?: Array<{ id?: unknown; status?: unknown }>;
       }>("/api/recommendations/bulk-undo", {
         method: "POST",
         body: JSON.stringify({ decisions }),
       });
+      const parsedItems = Array.isArray(result?.items)
+        ? result.items
+            .map((item) => ({
+              id: Number(item?.id),
+              status:
+                typeof item?.status === "string" ? item.status.trim() : "",
+            }))
+            .filter(
+              (item) => Number.isInteger(item.id) && item.id > 0 && item.status,
+            )
+        : [];
       const books =
-        Array.isArray(result?.items) && result.items.length > 0
-          ? result.items.map((item) => ({ id: item.id, status: item.status }))
+        parsedItems.length > 0
+          ? parsedItems
           : decisions.map((item) => ({ id: item.id, status: "recommended" }));
       return {
         message: "Decisions undone.",
         delta: { books },
+        ...(parsedItems.some((item) => item.status !== "recommended")
+          ? { undone_items: parsedItems }
+          : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -1911,13 +1964,25 @@ export const actions: Actions = {
       .or(z.literal(""))
       .catch("")
       .parse(data.get("run_id"));
+    const mediaType = z
+      .enum(["ebook", "audiobook"])
+      .optional()
+      .catch(undefined)
+      .parse(data.get("media_type") || undefined);
     if (!id.success) return fail(400, { message: "Invalid book." });
     try {
-      const result = await engine<{ id?: number; status?: string }>(
+      const payload: Record<string, string> = {};
+      if (runId) payload.run_id = runId;
+      if (mediaType) payload.media_type = mediaType;
+      const result = await engine<{
+        id?: number;
+        status?: string;
+        duplicate?: boolean;
+      }>(
         `/api/recommendations/${id.data}/import`,
         {
           method: "POST",
-          body: JSON.stringify(runId ? { run_id: runId } : {}),
+          body: JSON.stringify(payload),
         },
       );
       const effectiveStatus =
@@ -1925,7 +1990,9 @@ export const actions: Actions = {
           ? result.status
           : "imported";
       return {
-        message: "Book added to the Librarr wishlist.",
+        message: result.duplicate
+          ? "Book is already on the Librarr wishlist for this format."
+          : "Book added to the Librarr wishlist.",
         delta: {
           books: [{ id: id.data, status: effectiveStatus }],
         },
