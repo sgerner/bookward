@@ -305,6 +305,7 @@ export type UrlNavigationControllerOptions = {
   pushUrl: (url: URL) => void;
   scrollToTop?: () => void;
   onViewEvaluated?: (view: View) => void;
+  onViewChange?: (nextView: View, previousView: View) => void;
   onResetDecisionPagination?: () => void;
   onClearDecisionsError?: () => void;
   onExitDigestMode?: () => void;
@@ -325,6 +326,7 @@ export function createUrlNavigationController(
       options.onViewEvaluated?.(nextUrlState.view);
       if (previous.view !== nextUrlState.view) {
         options.setState({ view: nextUrlState.view });
+        options.onViewChange?.(nextUrlState.view, previous.view);
         options.scrollToTop?.();
       }
       if (previous.decisionFilter !== nextUrlState.decisionFilter) {
@@ -387,6 +389,9 @@ export function createUrlNavigationController(
         decisionFilter: targetFilter,
         digestMode: keepDigestMode,
       });
+      if (viewChanged) {
+        options.onViewChange?.(view, current.view);
+      }
       if (exitedDigestMode) {
         options.onExitDigestMode?.();
       }
@@ -415,12 +420,16 @@ export function createUrlNavigationController(
 
     goHome() {
       const current = options.getState();
+      const viewChanged = current.view !== "discover";
       options.onViewEvaluated?.("discover");
       options.setState({
         view: "discover",
         decisionFilter: "all",
         digestMode: false,
       });
+      if (viewChanged) {
+        options.onViewChange?.("discover", current.view);
+      }
       if (current.digestMode) {
         options.onExitDigestMode?.();
       }
