@@ -111,6 +111,13 @@ export function actionFormId(
 	return '';
 }
 
+export function adminFormId(context: FormIdContext): string {
+	const base = actionFormId(context.action, context.formElement);
+	if (!base || base === 'create') return base || 'create';
+	const accountId = String(context.formData?.get('account_id') || '').trim();
+	return accountId ? `${base}-${accountId}` : base;
+}
+
 export function focusFirstInvalidControl(
 	formElement: HTMLFormElement | null | undefined,
 	fallbackSubmitter?: HTMLElement | null

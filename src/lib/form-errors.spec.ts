@@ -9,6 +9,8 @@ vi.mock('$app/forms', () => ({
 }));
 
 import {
+	actionFormId,
+	adminFormId,
 	conciseFieldErrorToast,
 	enhanceValidatedForm,
 	fieldError,
@@ -21,6 +23,19 @@ import {
 } from './form-errors';
 
 describe('form-errors utilities', () => {
+	it('resolves admin hook errors to the submitted account row', () => {
+		const formData = new FormData();
+		formData.set('account_id', '  acct-7  ');
+		expect(
+			adminFormId({
+				action: new URL('http://bookward.test/admin?/resetPassword'),
+				formData
+			})
+		).toBe('resetPassword-acct-7');
+		expect(adminFormId({ action: new URL('http://bookward.test/admin?/create') })).toBe('create');
+		expect(actionFormId(new URL('http://bookward.test/login?/login'))).toBe('login');
+	});
+
 	it('scopes field errors strictly to the matching formId', () => {
 		const state = {
 			formId: 'resetPassword-acct-1',
