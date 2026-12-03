@@ -15,6 +15,11 @@ export const IDLE_OVERVIEW_JOBS: OverviewJobsState = {
 };
 
 export const TRACKED_JOB_POLL_INTERVAL_MS = 2500;
+export const JOB_MAX_CONSECUTIVE_POLL_ERRORS = 5;
+const MAX_FOLLOWUP_DEPTH = 4;
+const MAX_BATCH_FOLLOWUP_DEPTH = 100;
+const MAX_SETTLED_ID_HISTORY = 256;
+const VALID_JOB_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 export type JobStatus = "queued" | "running" | "complete" | "failed";
 
@@ -26,12 +31,20 @@ export type NormalizedJobPayload = {
   error: string | null;
 };
 
+export type SettledJobSummary = {
+  id: string;
+  kind: string;
+  sourceId: number | null;
+};
+
 export type TrackedJobsSnapshot = {
   active: boolean;
   jobIds: string[];
   scanningSourceIds: number[];
   sync: boolean;
   score: boolean;
+  settledJobIds?: string[];
+  settledJobs?: SettledJobSummary[];
 };
 
 export const IDLE_TRACKED_JOBS_SNAPSHOT: TrackedJobsSnapshot = {
@@ -42,12 +55,174 @@ export const IDLE_TRACKED_JOBS_SNAPSHOT: TrackedJobsSnapshot = {
   score: false,
 };
 
-export function parseSourceJobKind(kind: string): number | null {
-  if (!kind.startsWith("source:")) return null;
+export function isValidJobId(value: unknown): value is string {
+  return typeof value === "string" && VALID_JOB_ID_RE.test(value.trim());
+}
+
+export function parseSourceJobKind(
+  kind: string | null | undefined,
+): number | null {
+  if (!kind || !kind.startsWith("source:")) return null;
   const raw = kind.slice("source:".length).trim();
-  if (!/^\d+$/.test(raw)) return null;
+  if (!/^[1-9]\d*$/.test(raw)) return null;
   const parsed = Number.parseInt(raw, 10);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+export function normalizePolledJobStatus(payload: {
+  status?: unknown;
+  error?: unknown;
+  finished_at?: unknown;
+}): JobStatus {
+  const raw =
+    typeof payload.status === "string"
+      ? payload.status.trim().toLowerCase()
+      : "";
+  if (raw === "queued" || raw === "running") return raw;
+  if (raw === "complete" || raw === "completed" || raw === "done") {
+    return "complete";
+  }
+  if (
+    raw === "failed" ||
+    raw === "error" ||
+    raw === "cancelled" ||
+    raw === "canceled" ||
+    raw === "aborted"
+  ) {
+    return "failed";
+  }
+  if (typeof payload.error === "string" && payload.error.trim()) {
+    return "failed";
+  }
+  if (typeof payload.finished_at === "string" && payload.finished_at.trim()) {
+    return "complete";
+  }
+  return "queued";
+}
+
+function parseResultObject(rawResult: unknown): Record<string, unknown> | null {
+  if (!rawResult) return null;
+  if (typeof rawResult === "string") {
+    const trimmed = rawResult.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof rawResult === "object" && !Array.isArray(rawResult)) {
+    return rawResult as Record<string, unknown>;
+  }
+  return null;
+}
+
+export function extractEmbeddedResultFailure(
+  result: Record<string, unknown> | null,
+): string | null {
+  if (!result) return null;
+  const channels = Array.isArray(result.channels) ? result.channels : [];
+  const failedChannels = channels.filter(
+    (entry): entry is { channel?: unknown; status?: unknown; error?: unknown } =>
+      Boolean(
+        entry &&
+          typeof entry === "object" &&
+          (entry as { status?: unknown }).status === "failed",
+      ),
+  );
+  if (failedChannels.length) {
+    return failedChannels
+      .map((entry) => {
+        const label =
+          entry.channel === "discord"
+            ? "Discord"
+            : entry.channel === "email"
+              ? "Email"
+              : String(entry.channel || "Channel");
+        const detail =
+          typeof entry.error === "string" && entry.error.trim()
+            ? entry.error.trim()
+            : "";
+        return detail ? `${label}: ${detail}` : `${label} delivery failed.`;
+      })
+      .join(" ");
+  }
+  const deliveries = Array.isArray(result.deliveries) ? result.deliveries : [];
+  const failedDelivery = deliveries.find(
+    (entry): entry is { status?: unknown; error?: unknown } =>
+      Boolean(
+        entry &&
+          typeof entry === "object" &&
+          (entry as { status?: unknown }).status === "failed" &&
+          typeof (entry as { error?: unknown }).error === "string" &&
+          (entry as { error: string }).error.trim(),
+      ),
+  );
+  if (result.status === "failed") {
+    if (typeof result.error === "string" && result.error.trim()) {
+      return result.error.trim();
+    }
+    if (failedDelivery?.error) {
+      return String(failedDelivery.error).trim();
+    }
+    if (result.reason === "retry_limit_reached") {
+      return "Digest delivery reached the automatic retry limit.";
+    }
+    return "The background action could not be completed.";
+  }
+  return null;
+}
+
+export type SettledTrackedJob = {
+  id: string;
+  kind: string;
+  actionKey: string;
+  sourceId: number | null;
+  result: Record<string, unknown> | null;
+  error: string | null;
+  pollExhausted: boolean;
+};
+
+export type SettledTrackedJobsBatch = {
+  completed: SettledTrackedJob[];
+  failed: SettledTrackedJob[];
+  dropped: SettledTrackedJob[];
+  shouldRefreshWorkspace: boolean;
+};
+
+export function formatFailedJobNotice(job: {
+  kind?: string;
+  actionKey?: string;
+  sourceId?: number | null;
+  error?: string | null;
+}): string {
+  const cleaned = job.error?.trim();
+  if (cleaned) return cleaned;
+  const kind = job.kind ?? "";
+  const actionKey = job.actionKey ?? "";
+  if (kind === "sync" || actionKey === "sync") {
+    return "Recommendation refresh failed.";
+  }
+  if (kind === "rebuild_embeddings" || actionKey === "rebuild-embeddings") {
+    return "Embedding rebuild failed.";
+  }
+  if (kind.startsWith("source:") || (job.sourceId ?? null) !== null) {
+    return "Source scan failed.";
+  }
+  if (kind === "candidate_quality" || actionKey.startsWith("catalog-audit-")) {
+    return "Catalog audit failed.";
+  }
+  if (
+    kind.startsWith("digest:") ||
+    kind.startsWith("notification_retry:") ||
+    actionKey.startsWith("digest-")
+  ) {
+    return "Digest could not be delivered.";
+  }
+  return "A background update could not be completed.";
 }
 
 export function normalizeJobPayload(
@@ -62,39 +237,26 @@ export function normalizeJobPayload(
       : fallbackId.trim();
   if (!id) return null;
   const kind = typeof record.kind === "string" ? record.kind : "";
-  const statusRaw = record.status;
-  const status: JobStatus =
-    statusRaw === "queued" || statusRaw === "running" || statusRaw === "failed"
-      ? statusRaw
-      : statusRaw === "complete" || statusRaw === "completed"
-        ? "complete"
-        : "running";
-  let result: Record<string, unknown> | null = null;
-  if (
-    record.result &&
-    typeof record.result === "object" &&
-    !Array.isArray(record.result)
-  ) {
-    result = record.result as Record<string, unknown>;
-  } else if (typeof record.result === "string" && record.result.trim()) {
-    try {
-      const parsed = JSON.parse(record.result) as unknown;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        result = parsed as Record<string, unknown>;
-      }
-    } catch {
-      result = null;
-    }
-  }
-  const error =
+  const result = parseResultObject(record.result);
+  const directError =
     typeof record.error === "string" && record.error.trim()
-      ? record.error
+      ? record.error.trim()
       : null;
-  return { id, kind, status, result, error };
+  const rawStatus = normalizePolledJobStatus(record);
+  const embeddedFailure =
+    rawStatus === "complete" ? extractEmbeddedResultFailure(result) : null;
+  const status: JobStatus = embeddedFailure ? "failed" : rawStatus;
+  return {
+    id,
+    kind,
+    status,
+    result,
+    error: directError ?? embeddedFailure,
+  };
 }
 
 export function normalizeOverviewJobs(raw: unknown): OverviewJobsState {
-  if (!raw || typeof raw !== "object") {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return IDLE_OVERVIEW_JOBS;
   }
   const record = raw as {
@@ -132,6 +294,61 @@ export function normalizeOverviewJobs(raw: unknown): OverviewJobsState {
     sync,
     score,
     job_ids: jobIds,
+  };
+}
+
+/**
+ * Reconciles initial/hydrated `overviewJobs` against jobs that have already
+ * settled, failed, or dropped in the client poller so pending indicators clear
+ * immediately even if the engine cannot be refreshed during a prolonged outage.
+ */
+export function resolveEffectiveOverviewJobs(
+  overviewJobs: OverviewJobsState,
+  snapshot: TrackedJobsSnapshot,
+): OverviewJobsState {
+  if (!overviewJobs.active && overviewJobs.job_ids.length === 0) {
+    return IDLE_OVERVIEW_JOBS;
+  }
+  const settledIds = snapshot.settledJobIds ?? [];
+  if (settledIds.length === 0 || overviewJobs.job_ids.length === 0) {
+    return overviewJobs;
+  }
+  const settledSet = new Set(settledIds);
+  const remainingJobIds = overviewJobs.job_ids.filter(
+    (id) => !settledSet.has(id),
+  );
+  if (remainingJobIds.length === 0) {
+    return IDLE_OVERVIEW_JOBS;
+  }
+
+  const settledJobs = snapshot.settledJobs ?? [];
+  const settledSourceIds = new Set<number>();
+  let settledSync = false;
+  let settledScore = false;
+  for (const job of settledJobs) {
+    if (!overviewJobs.job_ids.includes(job.id)) continue;
+    const srcId = job.sourceId ?? parseSourceJobKind(job.kind);
+    if (srcId !== null) settledSourceIds.add(srcId);
+    if (job.kind === "sync" || job.kind === "sync_due") settledSync = true;
+    if (job.kind === "score" || job.kind === "rebuild_embeddings") {
+      settledScore = true;
+    }
+  }
+
+  const activeSourceSet = new Set(snapshot.scanningSourceIds);
+  const sourceIds = overviewJobs.source_ids.filter(
+    (id) => activeSourceSet.has(id) || !settledSourceIds.has(id),
+  );
+  const sync = overviewJobs.sync && (snapshot.sync || !settledSync);
+  const score = overviewJobs.score && (snapshot.score || !settledScore);
+  const active =
+    sourceIds.length > 0 || sync || score || remainingJobIds.length > 0;
+  return {
+    active,
+    source_ids: sourceIds,
+    sync,
+    score,
+    job_ids: remainingJobIds,
   };
 }
 
@@ -195,13 +412,16 @@ type FetchLike = (
 export type TrackedJobMeta = {
   sourceId?: number | null;
   kind?: string;
+  actionKey?: string;
+  skipIfSettled?: boolean;
 };
 
 export type TrackedJobsPollerOptions = {
   fetchImpl?: FetchLike;
   getProfileHeaders: () => HeadersInit;
   onStateChange?: (state: TrackedJobsSnapshot) => void;
-  onSettled: () => void | Promise<void>;
+  onSettled: (batch: SettledTrackedJobsBatch) => void | Promise<void>;
+  onFailureNotice?: (message: string, job: SettledTrackedJob) => void;
   onInvalidate: () => void | Promise<void>;
   onStop?: () => void;
   intervalMs?: number;
@@ -216,6 +436,11 @@ type TrackedEntry = {
   jobId: string;
   sourceId: number | null;
   kind: string;
+  actionKey: string;
+  followupDepth: number;
+  consecutivePollErrors: number;
+  inFlight: boolean;
+  abortController: AbortController | null;
 };
 
 export function createTrackedJobsPoller(options: TrackedJobsPollerOptions) {
@@ -230,15 +455,45 @@ export function createTrackedJobsPoller(options: TrackedJobsPollerOptions) {
     ((handle) => globalThis.clearInterval(handle));
 
   const entries = new Map<string, TrackedEntry>();
-  const settledIds = new Set<string>();
+  const settledHistory = new Map<string, SettledJobSummary>();
   let timer: ReturnType<typeof setInterval> | null = null;
-  let activeController: AbortController | null = null;
   let pollingActive = false;
   let generation = 0;
   let stoppedForAuthOrConflict = false;
+  let pendingWorkspaceRefresh = false;
+
+  function rememberSettled(
+    id: string,
+    summary?: { kind?: string; sourceId?: number | null },
+  ) {
+    if (settledHistory.has(id)) {
+      settledHistory.delete(id);
+    }
+    settledHistory.set(id, {
+      id,
+      kind: summary?.kind ?? "",
+      sourceId: summary?.sourceId ?? null,
+    });
+    while (settledHistory.size > MAX_SETTLED_ID_HISTORY) {
+      const oldest = settledHistory.keys().next().value;
+      if (oldest === undefined) break;
+      settledHistory.delete(oldest);
+    }
+  }
 
   function buildSnapshot(): TrackedJobsSnapshot {
-    if (entries.size === 0) return IDLE_TRACKED_JOBS_SNAPSHOT;
+    const settledExtras =
+      settledHistory.size > 0
+        ? {
+            settledJobIds: [...settledHistory.keys()],
+            settledJobs: [...settledHistory.values()],
+          }
+        : {};
+    if (entries.size === 0) {
+      return settledHistory.size > 0
+        ? { ...IDLE_TRACKED_JOBS_SNAPSHOT, ...settledExtras }
+        : IDLE_TRACKED_JOBS_SNAPSHOT;
+    }
     const jobIds = [...entries.keys()];
     const sourceSet = new Set<number>();
     let sync = false;
@@ -257,6 +512,7 @@ export function createTrackedJobsPoller(options: TrackedJobsPollerOptions) {
       scanningSourceIds: [...sourceSet].sort((left, right) => left - right),
       sync,
       score,
+      ...settledExtras,
     };
   }
 
@@ -271,9 +527,13 @@ export function createTrackedJobsPoller(options: TrackedJobsPollerOptions) {
     }
   }
 
-  function scheduleTimer() {
-    clearScheduledTimer();
-    if (!pollingActive || stoppedForAuthOrConflict || entries.size === 0) {
+  function ensureTimer() {
+    if (
+      timer !== null ||
+      !pollingActive ||
+      stoppedForAuthOrConflict ||
+      entries.size === 0
+    ) {
       return;
     }
     timer = setTimer(() => {
@@ -282,10 +542,18 @@ export function createTrackedJobsPoller(options: TrackedJobsPollerOptions) {
   }
 
   function abortInFlight() {
-    if (!activeController) return;
-    generation += 1;
-    activeController.abort();
-    activeController = null;
+    let abortedAny = false;
+    for (const entry of entries.values()) {
+      if (entry.abortController) {
+        entry.abortController.abort();
+        entry.abortController = null;
+        abortedAny = true;
+      }
+      entry.inFlight = false;
+    }
+    if (abortedAny) {
+      generation += 1;
+    }
   }
 
   function stop() {
@@ -296,21 +564,28 @@ export function createTrackedJobsPoller(options: TrackedJobsPollerOptions) {
 
   function reset() {
     generation += 1;
-    if (activeController) {
-      activeController.abort();
-      activeController = null;
-    }
+    abortInFlight();
     clearScheduledTimer();
     entries.clear();
-    settledIds.clear();
+    settledHistory.clear();
     stoppedForAuthOrConflict = false;
+    pendingWorkspaceRefresh = false;
     emitState();
   }
 
-  function trackJob(rawJobId: unknown, meta: TrackedJobMeta = {}) {
+  function registerEntry(
+    rawJobId: unknown,
+    meta: TrackedJobMeta = {},
+    followupDepth = 0,
+  ): boolean {
     const jobId = typeof rawJobId === "string" ? rawJobId.trim() : "";
-    if (!jobId) return;
-    settledIds.delete(jobId);
+    if (!isValidJobId(jobId)) return false;
+    if ((followupDepth > 0 || meta.skipIfSettled) && settledHistory.has(jobId)) {
+      return false;
+    }
+    if (followupDepth === 0 && !meta.skipIfSettled) {
+      settledHistory.delete(jobId);
+    }
     stoppedForAuthOrConflict = false;
     const existing = entries.get(jobId);
     const validSourceId =
@@ -326,20 +601,38 @@ export function createTrackedJobsPoller(options: TrackedJobsPollerOptions) {
       "";
     const sourceId =
       validSourceId ?? parseSourceJobKind(kind) ?? existing?.sourceId ?? null;
-    entries.set(jobId, { jobId, sourceId, kind });
-    emitState();
-    if (pollingActive && timer === null) {
-      scheduleTimer();
+    const actionKey = meta.actionKey?.trim() || existing?.actionKey || "";
+
+    if (existing) {
+      existing.kind = kind;
+      existing.sourceId = sourceId;
+      if (actionKey) existing.actionKey = actionKey;
+      if (followupDepth === 0 && !meta.skipIfSettled) {
+        existing.consecutivePollErrors = 0;
+      }
+      return true;
     }
+
+    entries.set(jobId, {
+      jobId,
+      sourceId,
+      kind,
+      actionKey,
+      followupDepth,
+      consecutivePollErrors: 0,
+      inFlight: false,
+      abortController: null,
+    });
+    return true;
+  }
+
+  function trackJob(rawJobId: unknown, meta: TrackedJobMeta = {}) {
+    if (!registerEntry(rawJobId, meta, 0)) return;
+    emitState();
+    ensureTimer();
   }
 
   function syncOverviewJobs(overviewJobs: OverviewJobsState) {
-    const overviewIdSet = new Set(overviewJobs.job_ids);
-    for (const id of [...settledIds]) {
-      if (!overviewIdSet.has(id)) {
-        settledIds.delete(id);
-      }
-    }
     const inferredSingleSourceId =
       overviewJobs.job_ids.length === 1 &&
       overviewJobs.source_ids.length === 1 &&
@@ -347,163 +640,303 @@ export function createTrackedJobsPoller(options: TrackedJobsPollerOptions) {
       !overviewJobs.score
         ? overviewJobs.source_ids[0]
         : null;
+    const inferredKind =
+      inferredSingleSourceId !== null
+        ? `source:${inferredSingleSourceId}`
+        : overviewJobs.sync &&
+            overviewJobs.source_ids.length === 0 &&
+            !overviewJobs.score
+          ? "sync"
+          : overviewJobs.score &&
+              overviewJobs.source_ids.length === 0 &&
+              !overviewJobs.sync
+            ? "score"
+            : "";
     let changed = false;
     for (const id of overviewJobs.job_ids) {
-      if (settledIds.has(id) || entries.has(id)) continue;
-      const inferredKind =
-        inferredSingleSourceId !== null
-          ? `source:${inferredSingleSourceId}`
-          : overviewJobs.sync &&
-              overviewJobs.source_ids.length === 0 &&
-              !overviewJobs.score
-            ? "sync"
-            : overviewJobs.score &&
-                overviewJobs.source_ids.length === 0 &&
-                !overviewJobs.sync
-              ? "score"
-              : "";
-      entries.set(id, {
-        jobId: id,
-        sourceId: inferredSingleSourceId,
-        kind: inferredKind,
-      });
-      changed = true;
+      if (settledHistory.has(id) || entries.has(id)) continue;
+      if (
+        registerEntry(
+          id,
+          {
+            sourceId: inferredSingleSourceId,
+            kind: inferredKind,
+            skipIfSettled: true,
+          },
+          0,
+        )
+      ) {
+        changed = true;
+      }
     }
     if (changed) {
       emitState();
-      if (pollingActive && timer === null) {
-        scheduleTimer();
-      }
+      ensureTimer();
     }
   }
 
+  function toSettledRecord(
+    entry: TrackedEntry,
+    result: Record<string, unknown> | null,
+    error: string | null,
+    pollExhausted: boolean,
+  ): SettledTrackedJob {
+    return {
+      id: entry.jobId,
+      kind: entry.kind,
+      actionKey: entry.actionKey,
+      sourceId: entry.sourceId,
+      result,
+      error,
+      pollExhausted,
+    };
+  }
+
   async function pollOnce(): Promise<void> {
-    if (
-      !send ||
-      stoppedForAuthOrConflict ||
-      activeController !== null ||
-      entries.size === 0
-    ) {
+    if (!send || stoppedForAuthOrConflict) return;
+    if (entries.size === 0) {
+      clearScheduledTimer();
       return;
     }
-    const requestGeneration = ++generation;
-    const controller = new AbortController();
-    activeController = controller;
-    const idsToPoll = [...entries.keys()];
-    try {
-      const outcomes = await Promise.all(
-        idsToPoll.map(async (jobId) => {
+    const entriesToPoll = [...entries.values()].filter(
+      (entry) => !entry.inFlight,
+    );
+    if (entriesToPoll.length === 0) return;
+
+    const pollGeneration = generation;
+    const completed: SettledTrackedJob[] = [];
+    const failed: SettledTrackedJob[] = [];
+    const dropped: SettledTrackedJob[] = [];
+    let authOrConflict = false;
+    let stateChanged = false;
+    const headers = options.getProfileHeaders();
+
+    await Promise.all(
+      entriesToPoll.map(async (entry) => {
+        const controller = new AbortController();
+        entry.inFlight = true;
+        entry.abortController = controller;
+        try {
           const response = await send(
-            `/api/jobs/${encodeURIComponent(jobId)}`,
+            `/api/jobs/${encodeURIComponent(entry.jobId)}`,
             {
-              headers: options.getProfileHeaders(),
+              headers,
               signal: controller.signal,
             },
           );
-          return { jobId, response };
-        }),
-      );
-      if (controller.signal.aborted || requestGeneration !== generation) return;
-      if (
-        outcomes.some(
-          ({ response }) =>
-            response.status === 401 || response.status === 409,
-        )
-      ) {
-        stoppedForAuthOrConflict = true;
-        entries.clear();
-        emitState();
-        stop();
-        options.onStop?.();
-        await options.onInvalidate();
-        return;
-      }
+          const payload = ((await response.json().catch(() => ({}))) ??
+            {}) as Record<string, unknown>;
 
-      let anySettled = false;
-      let anyUpdated = false;
-      for (const { jobId, response } of outcomes) {
-        if (response.status === 404) {
-          if (entries.delete(jobId)) {
-            settledIds.add(jobId);
-            anySettled = true;
-          }
-          continue;
-        }
-        if (!response.ok) {
-          continue;
-        }
-        const raw = (await response.json()) as unknown;
-        if (controller.signal.aborted || requestGeneration !== generation) {
-          return;
-        }
-        const normalized = normalizeJobPayload(raw, jobId);
-        if (!normalized) continue;
-        if (
-          normalized.status === "complete" ||
-          normalized.status === "failed"
-        ) {
-          if (entries.delete(jobId)) {
-            settledIds.add(jobId);
-            anySettled = true;
-          }
           if (
-            normalized.status === "complete" &&
-            normalized.result &&
-            typeof normalized.result.score_job_id === "string" &&
-            normalized.result.score_job_id.trim()
+            pollGeneration !== generation ||
+            controller.signal.aborted ||
+            entries.get(entry.jobId) !== entry
           ) {
-            const followId = normalized.result.score_job_id.trim();
-            if (!settledIds.has(followId) && !entries.has(followId)) {
-              entries.set(followId, {
-                jobId: followId,
-                sourceId: null,
-                kind: "score",
-              });
-              anyUpdated = true;
+            return;
+          }
+
+          if (response.status === 401 || response.status === 409) {
+            authOrConflict = true;
+            return;
+          }
+
+          if (!response.ok) {
+            if (response.status === 400 || response.status === 404) {
+              entries.delete(entry.jobId);
+              rememberSettled(entry.jobId, entry);
+              stateChanged = true;
+              dropped.push(toSettledRecord(entry, null, null, false));
+              return;
+            }
+            entry.consecutivePollErrors += 1;
+            if (entry.consecutivePollErrors >= JOB_MAX_CONSECUTIVE_POLL_ERRORS) {
+              entries.delete(entry.jobId);
+              rememberSettled(entry.jobId, entry);
+              stateChanged = true;
+              const errDetail =
+                typeof payload.message === "string" && payload.message.trim()
+                  ? payload.message.trim()
+                  : typeof payload.detail === "string" && payload.detail.trim()
+                    ? payload.detail.trim()
+                    : "Job status could not be verified.";
+              failed.push(toSettledRecord(entry, null, errDetail, true));
+            }
+            return;
+          }
+
+          entry.consecutivePollErrors = 0;
+          const normalized = normalizeJobPayload(payload, entry.jobId);
+          if (!normalized) return;
+
+          if (normalized.kind && normalized.kind !== entry.kind) {
+            entry.kind = normalized.kind;
+            stateChanged = true;
+          }
+          const parsedSourceId = parseSourceJobKind(entry.kind);
+          if (parsedSourceId !== null && entry.sourceId !== parsedSourceId) {
+            entry.sourceId = parsedSourceId;
+            stateChanged = true;
+          }
+
+          if (
+            normalized.status !== "complete" &&
+            normalized.status !== "failed"
+          ) {
+            return;
+          }
+
+          entries.delete(entry.jobId);
+          rememberSettled(entry.jobId, entry);
+          stateChanged = true;
+
+          if (normalized.status === "failed") {
+            pendingWorkspaceRefresh = true;
+            failed.push(
+              toSettledRecord(
+                entry,
+                normalized.result,
+                normalized.error,
+                false,
+              ),
+            );
+            return;
+          }
+
+          pendingWorkspaceRefresh = true;
+          completed.push(
+            toSettledRecord(entry, normalized.result, null, false),
+          );
+
+          const result = normalized.result;
+          if (result) {
+            const rawBatchFollowup = result.followup_job_id;
+            if (
+              isValidJobId(rawBatchFollowup) &&
+              rawBatchFollowup.trim() !== entry.jobId &&
+              entry.followupDepth < MAX_BATCH_FOLLOWUP_DEPTH
+            ) {
+              if (
+                registerEntry(
+                  rawBatchFollowup,
+                  {
+                    sourceId: entry.sourceId,
+                    kind: entry.kind || undefined,
+                    actionKey: entry.actionKey || undefined,
+                    skipIfSettled: true,
+                  },
+                  entry.followupDepth + 1,
+                )
+              ) {
+                stateChanged = true;
+              }
+            }
+            if (entry.followupDepth < MAX_FOLLOWUP_DEPTH) {
+              for (const followupKey of ["score_job_id", "job_id"] as const) {
+                const followId = result[followupKey];
+                if (
+                  isValidJobId(followId) &&
+                  followId.trim() !== entry.jobId
+                ) {
+                  if (
+                    registerEntry(
+                      followId,
+                      {
+                        kind:
+                          followupKey === "score_job_id" ||
+                          entry.kind === "goodreads_rss"
+                            ? "score"
+                            : undefined,
+                        skipIfSettled: true,
+                      },
+                      entry.followupDepth + 1,
+                    )
+                  ) {
+                    stateChanged = true;
+                  }
+                }
+              }
             }
           }
-          continue;
-        }
-        const current = entries.get(jobId);
-        if (current) {
-          const nextKind = normalized.kind || current.kind;
-          const nextSourceId =
-            parseSourceJobKind(nextKind) ?? current.sourceId;
-          if (nextKind !== current.kind || nextSourceId !== current.sourceId) {
-            entries.set(jobId, {
-              jobId,
-              sourceId: nextSourceId,
-              kind: nextKind,
-            });
-            anyUpdated = true;
+        } catch {
+          if (
+            pollGeneration !== generation ||
+            controller.signal.aborted ||
+            entries.get(entry.jobId) !== entry
+          ) {
+            return;
           }
+          entry.consecutivePollErrors += 1;
+          if (entry.consecutivePollErrors >= JOB_MAX_CONSECUTIVE_POLL_ERRORS) {
+            entries.delete(entry.jobId);
+            rememberSettled(entry.jobId, entry);
+            stateChanged = true;
+            failed.push(
+              toSettledRecord(
+                entry,
+                null,
+                "Bookward's recommendation engine is unavailable.",
+                true,
+              ),
+            );
+          }
+        } finally {
+          if (entry.abortController === controller) {
+            entry.abortController = null;
+          }
+          entry.inFlight = false;
         }
-      }
+      }),
+    );
 
-      if (anySettled || anyUpdated) {
-        emitState();
+    if (pollGeneration !== generation) return;
+
+    if (authOrConflict) {
+      stoppedForAuthOrConflict = true;
+      for (const [id, entry] of entries) {
+        rememberSettled(id, entry);
       }
-      if (entries.size === 0) {
-        clearScheduledTimer();
-        if (anySettled) {
-          await options.onSettled();
-        }
-      }
-    } catch {
-      // Aborted requests and transient network errors preserve tracked IDs for the next tick.
-    } finally {
-      if (activeController === controller) {
-        activeController = null;
-      }
+      entries.clear();
+      pendingWorkspaceRefresh = false;
+      emitState();
+      stop();
+      options.onStop?.();
+      await options.onInvalidate();
+      return;
+    }
+
+    if (entries.size === 0) {
+      clearScheduledTimer();
+    } else {
+      ensureTimer();
+    }
+
+    if (stateChanged) {
+      emitState();
+    }
+
+    for (const job of failed) {
+      options.onFailureNotice?.(formatFailedJobNotice(job), job);
+    }
+
+    if (
+      entries.size === 0 &&
+      (completed.length > 0 || failed.length > 0 || dropped.length > 0)
+    ) {
+      const shouldRefreshWorkspace = pendingWorkspaceRefresh;
+      pendingWorkspaceRefresh = false;
+      await options.onSettled({
+        completed,
+        failed,
+        dropped,
+        shouldRefreshWorkspace,
+      });
     }
   }
 
   function start() {
     if (stoppedForAuthOrConflict) return () => stop();
     pollingActive = true;
-    if (timer === null && entries.size > 0) {
-      scheduleTimer();
-    }
+    ensureTimer();
     return () => {
       stop();
     };
@@ -517,28 +950,9 @@ export function createTrackedJobsPoller(options: TrackedJobsPollerOptions) {
     pollOnce,
     trackJob,
     syncOverviewJobs,
+    hasSettled(rawId: string): boolean {
+      return settledHistory.has(rawId.trim());
+    },
     getSnapshot: buildSnapshot,
   };
-}
-
-export type SourcePreviewSummaryInput = {
-  count: number;
-  rawCount: number;
-  untaggedCount?: number;
-  includeGenres: string;
-};
-
-export function formatSourcePreviewSummary(
-  preview: SourcePreviewSummaryInput,
-): string {
-  const untaggedCount = preview.untaggedCount ?? 0;
-  const hasInclude = preview.includeGenres.trim().length > 0;
-  if (hasInclude && untaggedCount > 0 && preview.rawCount > 0) {
-    return preview.count === 0
-      ? `Preview matched 0 of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"} directly; ${untaggedCount} untagged book${untaggedCount === 1 ? "" : "s"} will be verified in catalog audits.`
-      : `Preview matched ${preview.count} of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"} (${untaggedCount} untagged queued for catalog verification).`;
-  }
-  return preview.count === 0
-    ? `Preview matched 0 of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"}. Saving zero-match filters will keep existing candidates.`
-    : `Preview matched ${preview.count} of ${preview.rawCount} book${preview.rawCount === 1 ? "" : "s"}.`;
 }

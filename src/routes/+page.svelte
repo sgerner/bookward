@@ -126,7 +126,9 @@
     createTrackedJobsPoller,
     IDLE_OVERVIEW_JOBS,
     IDLE_TRACKED_JOBS_SNAPSHOT,
+    JOB_MAX_CONSECUTIVE_POLL_ERRORS,
     normalizeOverviewJobs,
+    resolveEffectiveOverviewJobs,
     shouldPollOverviewJobs,
     shouldPollTrackedJobs,
     type OverviewJobsState,
@@ -190,6 +192,13 @@
           scanning: false,
           scoring: false,
         },
+    ),
+  );
+  let workspaceOverviewJobs = $state<OverviewJobsState>(
+    untrack(() =>
+      data.overviewJobs
+        ? normalizeOverviewJobs(data.overviewJobs)
+        : IDLE_OVERVIEW_JOBS,
     ),
   );
   let workspacePriorDecisionCount = $state<number>(
@@ -480,6 +489,9 @@
     IDLE_TRACKED_JOBS_SNAPSHOT,
   );
   let settledAwaitingRefresh = $state(false);
+  let fallbackOverviewPollErrors = $state(0);
+  let fallbackOverviewAbortController: AbortController | null = null;
+  let fallbackOverviewInFlight = false;
   let previousProfileId: string | undefined = untrack(
     () => data.user?.profile_id,
   );
@@ -830,24 +842,30 @@
     }
     return ordered;
   });
-  const overviewJobs = $derived(
-    data.overviewJobs
-      ? normalizeOverviewJobs(data.overviewJobs)
-      : IDLE_OVERVIEW_JOBS,
+  const effectiveOverviewJobs = $derived(
+    settledAwaitingRefresh
+      ? IDLE_OVERVIEW_JOBS
+      : resolveEffectiveOverviewJobs(workspaceOverviewJobs, trackedJobsState),
   );
   const effectiveOverviewSourceIds = $derived(
-    settledAwaitingRefresh ? [] : overviewJobs.source_ids,
+    effectiveOverviewJobs.source_ids,
   );
-  const effectiveOverviewSync = $derived(
-    !settledAwaitingRefresh && overviewJobs.sync,
+  const effectiveOverviewSync = $derived(effectiveOverviewJobs.sync);
+  const effectiveOverviewScore = $derived(effectiveOverviewJobs.score);
+  const allOverviewJobsSettled = $derived(
+    workspaceOverviewJobs.job_ids.length > 0 &&
+      effectiveOverviewJobs.job_ids.length === 0,
   );
-  const effectiveOverviewScore = $derived(
-    !settledAwaitingRefresh && overviewJobs.score,
+  const syncBusy = $derived(
+    isPending("sync") || trackedJobsState.sync || effectiveOverviewSync,
   );
   const discoverPreparation = $derived.by(() => {
-    const base = workspacePreparation;
+    const base =
+      settledAwaitingRefresh || allOverviewJobsSettled
+        ? { active: false, scanning: false, scoring: false }
+        : workspacePreparation;
     const scanning = Boolean(
-      (!settledAwaitingRefresh && base.scanning) ||
+      base.scanning ||
         effectiveOverviewSync ||
         effectiveOverviewSourceIds.length > 0 ||
         trackedJobsState.scanningSourceIds.length > 0 ||
@@ -855,15 +873,13 @@
         localScanningQueued,
     );
     const scoring = Boolean(
-      (!settledAwaitingRefresh && base.scoring) ||
+      base.scoring ||
         effectiveOverviewScore ||
         trackedJobsState.score ||
         workspaceCatalogQuality.audit.active,
     );
     return {
-      active: Boolean(
-        (!settledAwaitingRefresh && base.active) || scanning || scoring,
-      ),
+      active: Boolean(base.active || scanning || scoring),
       scanning,
       scoring,
     };
@@ -895,9 +911,20 @@
     onStateChange: (next) => {
       trackedJobsState = next;
     },
-    onSettled: async () => {
-      settledAwaitingRefresh = true;
+    onFailureNotice: (message) => {
+      announceActionError(message);
+    },
+    onSettled: async (batch) => {
       localScanningQueued = false;
+      workspacePreparation = {
+        active: false,
+        scanning: false,
+        scoring: false,
+      };
+      if (!batch.shouldRefreshWorkspace) {
+        return;
+      }
+      settledAwaitingRefresh = true;
       try {
         await reloadActiveWorkspace();
       } finally {
@@ -912,9 +939,7 @@
     },
     onInvalidate: () => reloadActiveWorkspace(),
   });
-  if (typeof window !== "undefined") {
-    trackedJobsPoller.syncOverviewJobs(untrack(() => overviewJobs));
-  }
+  let hydratedInitialOverviewJobs = false;
   function isSourceScanning(source: PageSource): boolean {
     if (
       trackedJobsState.scanningSourceIds.includes(source.id) ||
@@ -941,7 +966,7 @@
     resultData: ActionResponseData | undefined,
     options: {
       actionKey?: string;
-      reloadedWorkspace?: boolean;
+      reloadedOverviewJobs?: boolean;
       sourceId?: number | null;
       scoreOnly?: boolean;
     } = {},
@@ -949,25 +974,28 @@
     const jobId =
       typeof resultData?.job_id === "string" ? resultData.job_id.trim() : "";
     if (!jobId) return;
-    if (options.reloadedWorkspace) {
-      const nextJobs = untrack(() => overviewJobs);
+    if (options.reloadedOverviewJobs) {
+      const nextJobs = untrack(() => workspaceOverviewJobs);
       if (!nextJobs.active && nextJobs.job_ids.length === 0) return;
       if (nextJobs.job_ids.length > 0 && !nextJobs.job_ids.includes(jobId)) {
         return;
       }
     }
     settledAwaitingRefresh = false;
-    if (options.actionKey === "sync") {
-      trackedJobsPoller.trackJob(jobId, { kind: "sync" });
+    fallbackOverviewPollErrors = 0;
+    const actionKey = options.actionKey;
+    if (actionKey === "sync") {
+      trackedJobsPoller.trackJob(jobId, { kind: "sync", actionKey });
     } else if (options.scoreOnly) {
-      trackedJobsPoller.trackJob(jobId, { kind: "score" });
+      trackedJobsPoller.trackJob(jobId, { kind: "score", actionKey });
     } else if (typeof options.sourceId === "number" && options.sourceId > 0) {
       trackedJobsPoller.trackJob(jobId, {
         sourceId: options.sourceId,
         kind: `source:${options.sourceId}`,
+        actionKey,
       });
     } else {
-      trackedJobsPoller.trackJob(jobId);
+      trackedJobsPoller.trackJob(jobId, { actionKey });
     }
   }
   const trackedJobPollingActive = $derived(
@@ -982,24 +1010,130 @@
   });
   const fallbackOverviewPollingActive = $derived(
     !restoreFenced &&
-      shouldPollOverviewJobs(activeView, overviewJobs, trackedJobsState.jobIds, {
-        discoverPreparing:
-          hydratedSlices.discover &&
-          discoverViewVisibleBooks.length === 0 &&
-          discoverPreparation.active,
-        localScanningQueued,
-      }),
+      fallbackOverviewPollErrors < JOB_MAX_CONSECUTIVE_POLL_ERRORS &&
+      shouldPollOverviewJobs(
+        activeView,
+        effectiveOverviewJobs,
+        trackedJobsState.jobIds,
+        {
+          discoverPreparing:
+            hydratedSlices.discover &&
+            discoverViewVisibleBooks.length === 0 &&
+            discoverPreparation.active,
+          localScanningQueued,
+        },
+      ),
   );
+  async function runFallbackOverviewPollTick() {
+    if (fallbackOverviewInFlight) return;
+    const pollView = activeView;
+    const capturedProfileId = data.user?.profile_id ?? "";
+    const controller = new AbortController();
+    fallbackOverviewAbortController = controller;
+    fallbackOverviewInFlight = true;
+    try {
+      const response = await fetch(
+        `/api/overview?view=${encodeURIComponent(pollView)}`,
+        {
+          headers: profileHeaders,
+          signal: controller.signal,
+        },
+      );
+      const payload = ((await response.json().catch(() => ({}))) ??
+        {}) as Partial<MappedOverviewSlicePayload> & {
+        message?: unknown;
+        detail?: unknown;
+      };
+      if (
+        controller.signal.aborted ||
+        (data.user?.profile_id ?? "") !== capturedProfileId
+      ) {
+        return;
+      }
+      if (response.status === 401 || response.status === 409) {
+        localScanningQueued = false;
+        await reloadActiveWorkspace();
+        return;
+      }
+      if (!response.ok) {
+        fallbackOverviewPollErrors += 1;
+        if (fallbackOverviewPollErrors >= JOB_MAX_CONSECUTIVE_POLL_ERRORS) {
+          localScanningQueued = false;
+          workspaceOverviewJobs = IDLE_OVERVIEW_JOBS;
+          workspacePreparation = {
+            active: false,
+            scanning: false,
+            scoring: false,
+          };
+          announceActionError(
+            payloadErrorMessage(
+              payload,
+              "Bookward's recommendation engine is unavailable.",
+            ),
+          );
+        }
+        return;
+      }
+      fallbackOverviewPollErrors = 0;
+      const nextOverviewJobs = payload.overviewJobs
+        ? normalizeOverviewJobs(payload.overviewJobs)
+        : IDLE_OVERVIEW_JOBS;
+      workspaceOverviewJobs = nextOverviewJobs;
+      trackedJobsPoller.syncOverviewJobs(nextOverviewJobs);
+      const nextPrep = payload.preparation ?? {
+        active: false,
+        scanning: false,
+        scoring: false,
+      };
+      const wasActive =
+        workspacePreparation.active || effectiveOverviewJobs.active;
+      workspacePreparation = nextPrep;
+      if (nextOverviewJobs.job_ids.length === 0 && (wasActive || !nextPrep.active)) {
+        await reloadActiveWorkspace();
+      }
+    } catch {
+      if (
+        controller.signal.aborted ||
+        (data.user?.profile_id ?? "") !== capturedProfileId
+      ) {
+        return;
+      }
+      fallbackOverviewPollErrors += 1;
+      if (fallbackOverviewPollErrors >= JOB_MAX_CONSECUTIVE_POLL_ERRORS) {
+        localScanningQueued = false;
+        workspaceOverviewJobs = IDLE_OVERVIEW_JOBS;
+        workspacePreparation = {
+          active: false,
+          scanning: false,
+          scoring: false,
+        };
+        announceActionError("Bookward's recommendation engine is unavailable.");
+      }
+    } finally {
+      if (fallbackOverviewAbortController === controller) {
+        fallbackOverviewAbortController = null;
+      }
+      fallbackOverviewInFlight = false;
+    }
+  }
   $effect(() => {
-    if (typeof window === "undefined" || !fallbackOverviewPollingActive) return;
+    if (typeof window === "undefined" || !fallbackOverviewPollingActive) {
+      fallbackOverviewAbortController?.abort();
+      fallbackOverviewAbortController = null;
+      return;
+    }
     if (untrack(() => localScanningQueued)) {
       localScanningQueued = false;
-      void reloadActiveWorkspace();
+      void runFallbackOverviewPollTick();
     }
     const timer = window.setInterval(() => {
-      void reloadActiveWorkspace();
+      void runFallbackOverviewPollTick();
     }, 4000);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+      fallbackOverviewAbortController?.abort();
+      fallbackOverviewAbortController = null;
+    };
   });
   const decisionBooks = $derived.by(() => {
     if (!isQueriedDecisionMode) return unfilteredDecisionBooks;
@@ -1187,6 +1321,11 @@
         }
         if (payload.preparation) {
           workspacePreparation = payload.preparation;
+        }
+        if (payload.overviewJobs) {
+          const nextOverviewJobs = normalizeOverviewJobs(payload.overviewJobs);
+          workspaceOverviewJobs = nextOverviewJobs;
+          trackedJobsPoller.syncOverviewJobs(nextOverviewJobs);
         }
 
         if (target === "discover") {
@@ -2357,6 +2496,7 @@
       cardSnapshot: CardFocusSnapshot | null;
       optimisticFocusTarget: HTMLElement | null;
     };
+    let overviewJobsAtSubmit: typeof data.overviewJobs | undefined = undefined;
     return createPendingActionSubmit<ActionResponseData, PendingFocusState>({
       key,
       isPending,
@@ -2365,6 +2505,7 @@
       startOptimistic: optimistic,
       announceError: announceActionError,
       onBeforeOptimistic: ({ submitter, formElement }) => {
+        overviewJobsAtSubmit = data.overviewJobs;
         if (key.startsWith("catalog-audit-")) {
           catalogPollerControls?.abortInFlight();
         }
@@ -2418,7 +2559,11 @@
         });
       },
       reloadWorkspace: reloadActiveWorkspace,
-      onSuccess: ({ key: actionKey, data: responseData, reloadedWorkspace }) => {
+      onSuccess: ({
+        key: actionKey,
+        data: responseData,
+        reloadedWorkspace,
+      }) => {
         const deltaSourceId =
           responseData?.delta?.sourceUpsert?.id ??
           responseData?.delta?.sourcePatch?.id ??
@@ -2458,7 +2603,8 @@
         }
         recordReturnedActionJob(responseData, {
           actionKey,
-          reloadedWorkspace,
+          reloadedOverviewJobs:
+            reloadedWorkspace && data.overviewJobs !== overviewJobsAtSubmit,
           sourceId: deltaSourceId,
           scoreOnly,
         });
@@ -2530,6 +2676,9 @@
   }
 
   function isBlockedByPendingAction(key: string) {
+    if (key === "sync" && (trackedJobsState.sync || effectiveOverviewSync)) {
+      return true;
+    }
     if (key.startsWith("refresh-source-")) {
       const sourceId = Number(key.slice("refresh-source-".length));
       const matched = Number.isInteger(sourceId)
@@ -2572,7 +2721,7 @@
       localScanningQueued = true;
     }
     recordReturnedActionJob(responseData, {
-      reloadedWorkspace: false,
+      reloadedOverviewJobs: false,
       sourceId: deltaSourceId,
     });
   }
@@ -3414,12 +3563,15 @@
     if (previousProfileId === nextProfileId) return;
     previousProfileId = nextProfileId;
     settledAwaitingRefresh = false;
+    fallbackOverviewPollErrors = 0;
+    fallbackOverviewAbortController?.abort();
+    fallbackOverviewAbortController = null;
     trackedJobsPoller.reset();
-    trackedJobsPoller.syncOverviewJobs(
-      data.overviewJobs
-        ? normalizeOverviewJobs(data.overviewJobs)
-        : IDLE_OVERVIEW_JOBS,
-    );
+    const nextOverviewJobs = data.overviewJobs
+      ? normalizeOverviewJobs(data.overviewJobs)
+      : IDLE_OVERVIEW_JOBS;
+    workspaceOverviewJobs = nextOverviewJobs;
+    trackedJobsPoller.syncOverviewJobs(nextOverviewJobs);
     sliceHydrationGeneration += 1;
     sliceHydrationAbortController?.abort();
     sliceHydrationAbortController = null;
@@ -3668,22 +3820,28 @@
       previousDataPreparation === nextPreparation &&
       previousDataOverviewJobs === nextOverviewJobs
     ) {
+      if (!hydratedInitialOverviewJobs) {
+        hydratedInitialOverviewJobs = true;
+        trackedJobsPoller.syncOverviewJobs(untrack(() => workspaceOverviewJobs));
+      }
       return;
     }
+    hydratedInitialOverviewJobs = true;
     previousDataPreparation = nextPreparation;
     previousDataOverviewJobs = nextOverviewJobs;
     settledAwaitingRefresh = false;
+    fallbackOverviewPollErrors = 0;
     workspacePreparation = nextPreparation ?? {
       active: false,
       scanning: false,
       scoring: false,
     };
+    const normalizedOverviewJobs = nextOverviewJobs
+      ? normalizeOverviewJobs(nextOverviewJobs)
+      : IDLE_OVERVIEW_JOBS;
+    workspaceOverviewJobs = normalizedOverviewJobs;
     localScanningQueued = false;
-    trackedJobsPoller.syncOverviewJobs(
-      nextOverviewJobs
-        ? normalizeOverviewJobs(nextOverviewJobs)
-        : IDLE_OVERVIEW_JOBS,
-    );
+    trackedJobsPoller.syncOverviewJobs(normalizedOverviewJobs);
   });
 
   $effect(() => {
@@ -4020,6 +4178,7 @@
       discoverFilterAbortController?.abort();
       decisionQueryAbortController?.abort();
       catalogPollerControls?.abortInFlight();
+      fallbackOverviewAbortController?.abort();
       trackedJobsPoller.stop();
       void telemetry.flush({ beacon: true });
       telemetry.destroy();
@@ -4102,10 +4261,11 @@
               class="btn btn-icon min-h-11 min-w-11 preset-tonal-primary"
               type="submit"
               aria-label="Refresh recommendations"
-              aria-busy={isPending("sync")}
+              aria-disabled={syncBusy}
+              aria-busy={syncBusy}
               ><RefreshCw
                 size={17}
-                class={isPending("sync") ? "animate-spin" : ""}
+                class={syncBusy ? "animate-spin" : ""}
               /></button
             >
           </form>{/if}
@@ -4804,8 +4964,8 @@
                       {#if !isPreparingDiscover}
                         <form method="POST" action="?/runSync" use:enhance={setPending("sync")}>
                           <ProfileField profileId={data.user?.profile_id} />
-                          <button type="submit" class="btn btn-reflow min-h-11 preset-tonal-surface" aria-disabled={isPending("sync")} aria-busy={isPending("sync")}>
-                            {#if isPending("sync")}<RefreshCw size={15} class="animate-spin" />{:else}<RefreshCw size={15} />{/if} Scan feeds
+                          <button type="submit" class="btn btn-reflow min-h-11 preset-tonal-surface" aria-disabled={syncBusy} aria-busy={syncBusy}>
+                            {#if syncBusy}<RefreshCw size={15} class="animate-spin" />{:else}<RefreshCw size={15} />{/if} Scan feeds
                           </button>
                         </form>
                       {/if}
@@ -4817,8 +4977,8 @@
                   {:else}
                     <form method="POST" action="?/runSync" use:enhance={setPending("sync")}>
                       <ProfileField profileId={data.user?.profile_id} />
-                      <button type="submit" class="btn btn-reflow preset-filled-primary-500" aria-disabled={isPending("sync")} aria-busy={isPending("sync")}>
-                        {#if isPending("sync")}<RefreshCw size={15} class="animate-spin" />{:else}<RefreshCw size={15} />{/if} Refresh recommendations
+                      <button type="submit" class="btn btn-reflow preset-filled-primary-500" aria-disabled={syncBusy} aria-busy={syncBusy}>
+                        {#if syncBusy}<RefreshCw size={15} class="animate-spin" />{:else}<RefreshCw size={15} />{/if} Refresh recommendations
                       </button>
                     </form>
                   {/if}

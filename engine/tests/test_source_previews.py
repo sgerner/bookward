@@ -20,7 +20,7 @@ from afterword_engine.main import app
 
 @pytest.fixture()
 def database(tmp_path: Path):
-    settings.db = str(tmp_path / "previews-and-jobs.db")
+    settings.db = str(tmp_path / "source-previews.db")
     initialize(seed_demo=False)
     profiles.initialize_auth()
     return settings.db
@@ -244,56 +244,3 @@ def test_preview_source_reports_untagged_books_without_creating_uninitialized_pr
     assert result["count"] == 0
     assert result["untagged_count"] == 2
     assert not uninitialized_db.exists()
-
-
-def test_overview_payload_exposes_active_source_sync_and_score_jobs_until_settled(
-    database,
-):
-    with transaction() as con:
-        con.executemany(
-            "INSERT INTO jobs(id, kind, status) VALUES(?, ?, ?)",
-            [
-                ("job-src-11", "source:11", "running"),
-                ("job-src-5", "source:5", "queued"),
-                ("job-sync", "sync_due", "queued"),
-                ("job-score", "score", "running"),
-                ("job-quality", "candidate_quality_recovery", "running"),
-                ("job-digest", "digest", "running"),
-                ("job-done", "source:99", "complete"),
-                ("job-failed", "sync", "failed"),
-            ],
-        )
-
-    with TestClient(app, headers=_auth_headers()) as client:
-        active_overview = client.get("/api/overview").json()
-        assert active_overview["preparation"] == {
-            "active": True,
-            "scanning": True,
-            "scoring": True,
-        }
-        assert active_overview["jobs"]["active"] is True
-        assert active_overview["jobs"]["source_ids"] == [5, 11]
-        assert active_overview["jobs"]["sync"] is True
-        assert active_overview["jobs"]["score"] is True
-        assert set(active_overview["jobs"]["job_ids"]) == {
-            "job-src-11",
-            "job-src-5",
-            "job-sync",
-            "job-score",
-            "job-quality",
-        }
-        assert len(active_overview["jobs"]["job_ids"]) == 5
-
-        with transaction() as con:
-            con.execute(
-                "UPDATE jobs SET status='complete' WHERE status IN ('queued', 'running')"
-            )
-
-        settled_overview = client.get("/api/overview").json()
-        assert settled_overview["jobs"] == {
-            "active": False,
-            "source_ids": [],
-            "sync": False,
-            "score": False,
-            "job_ids": [],
-        }

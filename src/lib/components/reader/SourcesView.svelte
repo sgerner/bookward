@@ -15,10 +15,10 @@
   import ProfileField from "#lib/components/ProfileField.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import SwitchControl from "#lib/components/SwitchControl.svelte";
-  import { formatSourcePreviewSummary } from "#lib/overview-jobs.js";
   import type { View } from "#lib/page-state.js";
   import { createSourceEditSubmit } from "#lib/reader-form-actions.js";
   import { formatSourceScanStatus, sourceScanTone } from "#lib/source-health.js";
+  import { formatSourcePreviewSummary } from "#lib/source-preview.js";
   import type {
     ActionResponseData,
     FormState,

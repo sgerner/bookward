@@ -41,7 +41,8 @@ describe("GET /api/jobs/[id]", () => {
               },
             ],
           }),
-          error: "Traceback (most recent call last):\n  File \"/app/main.py\", line 9",
+          error:
+            'Traceback (most recent call last):\n  File "/app/main.py", line 9',
           created_at: "2026-04-12T10:00:00Z",
           started_at: "2026-04-12T10:00:01Z",
           finished_at: "2026-04-12T10:00:04Z",
@@ -85,6 +86,58 @@ describe("GET /api/jobs/[id]", () => {
     expect("lease_token" in body).toBe(false);
     expect("heartbeat_at" in body).toBe(false);
     expect("attempts" in body).toBe(false);
+  });
+
+  it("normalizes terminal status variants (done, error, cancelled, canceled, aborted) and error/finished_at fallbacks", async () => {
+    const cases: Array<{
+      raw: Record<string, unknown>;
+      expected: "queued" | "running" | "complete" | "failed";
+    }> = [
+      { raw: { status: "done" }, expected: "complete" },
+      { raw: { status: "completed" }, expected: "complete" },
+      { raw: { status: "error" }, expected: "failed" },
+      { raw: { status: "cancelled" }, expected: "failed" },
+      { raw: { status: "canceled" }, expected: "failed" },
+      { raw: { status: "aborted" }, expected: "failed" },
+      {
+        raw: { status: "unknown", error: "Feed timed out" },
+        expected: "failed",
+      },
+      {
+        raw: { status: "unknown", finished_at: "2026-04-12T10:00:04Z" },
+        expected: "complete",
+      },
+      { raw: { status: "unknown" }, expected: "queued" },
+    ];
+    const fetchMock = vi.fn().mockImplementation(() => {
+      const next = cases.shift()!;
+      return Promise.resolve(
+        new Response(JSON.stringify(next.raw), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const expectedList = [
+      "complete",
+      "complete",
+      "failed",
+      "failed",
+      "failed",
+      "failed",
+      "failed",
+      "complete",
+      "queued",
+    ];
+    for (const expected of expectedList) {
+      const response = await GET({ params: { id: "job-variant" } } as never);
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toMatchObject({
+        status: expected,
+      });
+    }
   });
 
   it("propagates 404 for unknown or cross-profile jobs and 503 when the engine is unavailable", async () => {

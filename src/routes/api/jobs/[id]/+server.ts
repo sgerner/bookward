@@ -2,6 +2,7 @@ import type { RequestHandler } from "./$types";
 import {
   engine,
   engineStatus,
+  isServiceAuthMismatch,
   sanitizeEngineMessage,
 } from "#lib/server/engine.js";
 
@@ -12,6 +13,8 @@ const ERROR_FIELDS = new Set(["error", "last_error"]);
 const NO_STORE_HEADERS = {
   "cache-control": "private, no-store",
 } as const;
+
+type PublicJobStatus = "queued" | "running" | "complete" | "failed";
 
 const errorMessage = (error: unknown) =>
   error instanceof Error ? error.message : "Job status could not be loaded.";
@@ -62,12 +65,38 @@ function parseJobResult(rawResult: unknown): Record<string, unknown> | null {
   return sanitizeJobValue(parsed) as Record<string, unknown>;
 }
 
-function normalizeStatus(
-  raw: unknown,
-): "queued" | "running" | "complete" | "failed" {
-  if (raw === "queued" || raw === "running" || raw === "failed") return raw;
-  if (raw === "complete" || raw === "completed") return "complete";
-  return "running";
+function normalizeJobStatus(
+  status: unknown,
+  raw?: Record<string, unknown>,
+): PublicJobStatus {
+  const normalized =
+    typeof status === "string" ? status.trim().toLowerCase() : "";
+  if (normalized === "queued" || normalized === "running") {
+    return normalized;
+  }
+  if (
+    normalized === "complete" ||
+    normalized === "completed" ||
+    normalized === "done"
+  ) {
+    return "complete";
+  }
+  if (
+    normalized === "failed" ||
+    normalized === "error" ||
+    normalized === "cancelled" ||
+    normalized === "canceled" ||
+    normalized === "aborted"
+  ) {
+    return "failed";
+  }
+  if (typeof raw?.error === "string" && raw.error.trim()) {
+    return "failed";
+  }
+  if (typeof raw?.finished_at === "string" && raw.finished_at.trim()) {
+    return "complete";
+  }
+  return "queued";
 }
 
 function nullableTimestamp(raw: unknown): string | null {
@@ -96,7 +125,7 @@ export const GET: RequestHandler = async ({ params }) => {
           ? record.id.trim()
           : jobId,
       kind: typeof record.kind === "string" ? record.kind : "",
-      status: normalizeStatus(record.status),
+      status: normalizeJobStatus(record.status, record),
       progress:
         typeof record.progress === "string" && record.progress.trim()
           ? sanitizeEngineMessage(record.progress, 200)
@@ -113,7 +142,10 @@ export const GET: RequestHandler = async ({ params }) => {
     return Response.json(sanitized, { headers: NO_STORE_HEADERS });
   } catch (error) {
     return Response.json(
-      { message: errorMessage(error) },
+      {
+        message: errorMessage(error),
+        ...(isServiceAuthMismatch(error) ? { code: error.code } : {}),
+      },
       { status: engineStatus(error), headers: NO_STORE_HEADERS },
     );
   }

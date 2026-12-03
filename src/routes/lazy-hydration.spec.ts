@@ -142,10 +142,10 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
                 name: "Sci-Fi Feed",
                 label: "Sci-Fi Feed",
                 url: "https://feeds.example/scifi.xml",
-                kind: "rss",
+                kind: "web",
                 enabled: 1,
                 is_default: 0,
-                is_custom: false,
+                is_custom: true,
                 lifecycle: "permanent",
                 filters: {
                   include_genres: [],
@@ -154,7 +154,7 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
                   max_publication_year: null,
                 },
                 last_scanned_at: "2026-11-01T00:00:00Z",
-                last_status: "ok",
+                last_status: "ok:8",
                 last_attempted_at: "2026-11-01T00:00:00Z",
               },
             ],
@@ -245,6 +245,22 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
           };
 
           let holdOverviewViews = new Set<string>();
+          let fastPollMs = 0;
+          let jobPollBehavior: Array<
+            | { type: "network" }
+            | { type: "status"; status: number; body: Record<string, unknown> }
+          > = [];
+          let refreshSourceSubmissions = 0;
+          let nextRefreshJobId = "job-src-2";
+
+          const nativeSetInterval = window.setInterval.bind(window);
+          window.setInterval = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+            const effectiveMs =
+              fastPollMs > 0 && (timeout === 2500 || timeout === 4000)
+                ? fastPollMs
+                : timeout;
+            return nativeSetInterval(handler, effectiveMs, ...args);
+          }) as typeof window.setInterval;
 
           window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
             const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -323,6 +339,36 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
                 new Response(
                   JSON.stringify(buildScopedData("settings").catalogQuality),
                   { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+            }
+            if (parsed.pathname.startsWith("/api/jobs/")) {
+              const jobId = decodeURIComponent(parsed.pathname.slice("/api/jobs/".length));
+              const next = jobPollBehavior.length > 0 ? jobPollBehavior.shift()! : null;
+              if (next?.type === "network") {
+                return Promise.reject(new TypeError("Failed to fetch"));
+              }
+              if (next?.type === "status") {
+                return Promise.resolve(
+                  new Response(JSON.stringify(next.body), {
+                    status: next.status,
+                    headers: {
+                      "content-type": "application/json",
+                      "cache-control": "private, no-store",
+                    },
+                  }),
+                );
+              }
+              return Promise.resolve(
+                new Response(
+                  JSON.stringify({ id: jobId, kind: "source:2", status: "complete", result: { collected: 4, scored: 4 } }),
+                  {
+                    status: 200,
+                    headers: {
+                      "content-type": "application/json",
+                      "cache-control": "private, no-store",
+                    },
+                  },
                 ),
               );
             }
@@ -456,6 +502,24 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
                 },
               };
             }
+            if (actionName === "refreshSource") {
+              refreshSourceSubmissions += 1;
+              const id = Number(formData.get("id"));
+              return {
+                result: {
+                  type: "success",
+                  status: 200,
+                  data: {
+                    message: "Source refresh queued.",
+                    job_id: nextRefreshJobId,
+                    delta: { sourcePatch: { id } },
+                  },
+                },
+                apply: async () => {
+                  props.form = { message: "Source refresh queued." };
+                },
+              };
+            }
             // Workspace reload actions (runSync, importOpml, importCsv, restoreBackup, connectGoodreads, rebuildEmbeddings, auditCatalog, retryCatalogAudit)
             return {
               result: {
@@ -497,6 +561,46 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
               props.data = buildScopedData(view, nextProfileId);
               flushSync();
             },
+            configureJobPollingTest: (opts: {
+              fastMs: number;
+              jobId?: string;
+              initialActiveOverviewJob?: boolean;
+              queue: Array<
+                | { type: "network" }
+                | { type: "status"; status: number; body: Record<string, unknown> }
+              >;
+            }) => {
+              fastPollMs = opts.fastMs;
+              jobPollBehavior = [...opts.queue];
+              refreshSourceSubmissions = 0;
+              if (opts.jobId) nextRefreshJobId = opts.jobId;
+              window.history.replaceState({}, "", "http://bookward.test/?view=sources");
+              page.url = new URL("http://bookward.test/?view=sources");
+              page.shallow = null;
+              const nextData = buildScopedData("sources") as Record<string, unknown>;
+              if (opts.initialActiveOverviewJob) {
+                nextData.overviewJobs = {
+                  active: true,
+                  source_ids: [2],
+                  sync: false,
+                  score: false,
+                  job_ids: [nextRefreshJobId],
+                };
+              }
+              props.data = nextData as ReturnType<typeof buildScopedData>;
+              flushSync();
+            },
+            setJobQueue: (
+              queue: Array<
+                | { type: "network" }
+                | { type: "status"; status: number; body: Record<string, unknown> }
+              >,
+              jobId?: string,
+            ) => {
+              jobPollBehavior = [...queue];
+              if (jobId) nextRefreshJobId = jobId;
+            },
+            getRefreshSourceSubmissions: () => refreshSourceSubmissions,
           };
         `,
       },
@@ -920,5 +1024,231 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
     ).toBe(true);
     expect(reloadResults.reloadGotos.length + reloadResults.refreshAllCount).toBeGreaterThanOrEqual(6);
     expect(reloadResults.rehydratedDiscoverAfterReload).toBe(1);
+  });
+
+  it("stops polling after prolonged 5xx/network failures, clears pending indicators, and permits manual retry without poll storms", async () => {
+    const outcome = await session.evaluate<{
+      initialScanningRendered: boolean;
+      initialRefreshBusy: boolean;
+      blockedDuplicateSubmitWhileScanning: number;
+      jobPollsAfter5Failures: number;
+      overviewPollsDuringFailure: number;
+      scanningClearedAfterProlongedFailure: boolean;
+      refreshUnlockedAfterProlongedFailure: boolean;
+      alertMessageAfter5xx: string;
+      extraJobPollsWhileIdle: number;
+      jobPollsAfterNetworkExhaustion: number;
+      alertMessageAfterNetwork: string;
+      extraJobPollsWhileIdle2: number;
+      retryJobPollsOnRecovery: number;
+      settledCleanlyAfterRetry: boolean;
+      extraJobPollsAfterCompletion: number;
+    }>(`
+      (async () => {
+        const h = window.__harness;
+        h.fetchLog.length = 0;
+
+        // Start on ?view=sources with an active overviewJob ("job-src-2") whose polls fail 5 times with 503
+        h.configureJobPollingTest({
+          fastMs: 20,
+          jobId: "job-src-2",
+          initialActiveOverviewJob: true,
+          queue: Array.from({ length: 8 }, () => ({
+            type: "status",
+            status: 503,
+            body: { message: "Service temporarily unavailable." },
+          })),
+        });
+
+        for (let i = 0; i < 40 && !document.querySelector('button[aria-label="Refresh Sci-Fi Feed"]'); i++) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        const refreshBtn = () =>
+          document.querySelector('button[aria-label="Refresh Sci-Fi Feed"]');
+        const refreshForm = () =>
+          document.querySelector('form[action*="?/refreshSource"]');
+
+        const initialScanningRendered = Boolean(
+          document.querySelector('[data-view="sources"]')?.textContent?.includes("Scanning…"),
+        );
+        const initialRefreshBusy =
+          refreshBtn()?.getAttribute("aria-disabled") === "true" &&
+          refreshBtn()?.getAttribute("aria-busy") === "true";
+
+        // Submitting refresh while scanning is active must be blocked by pending-action guard
+        refreshForm()?.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true }));
+        const blockedDuplicateSubmitWhileScanning = h.getRefreshSourceSubmissions();
+
+        // Wait for the 5 consecutive 503 poll attempts to exhaust
+        for (
+          let i = 0;
+          i < 50 &&
+          h.fetchLog.filter((f) => f.url === "/api/jobs/job-src-2").length < 5;
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await new Promise((r) => setTimeout(r, 30));
+        h.flush();
+
+        const jobPollsAfter5Failures = h.fetchLog.filter(
+          (f) => f.url === "/api/jobs/job-src-2",
+        ).length;
+        const overviewPollsDuringFailure = h.fetchLog.filter((f) =>
+          f.url.startsWith("/api/overview"),
+        ).length;
+        const sourcesTextAfterFailure =
+          document.querySelector('[data-view="sources"]')?.textContent ?? "";
+        const scanningClearedAfterProlongedFailure =
+          !sourcesTextAfterFailure.includes("Scanning…") &&
+          sourcesTextAfterFailure.includes("Scanned Nov 1");
+        const refreshUnlockedAfterProlongedFailure =
+          refreshBtn()?.getAttribute("aria-disabled") === "false" &&
+          refreshBtn()?.getAttribute("aria-busy") === "false";
+        const alertMessageAfter5xx =
+          document.body.textContent?.includes("Service temporarily unavailable.")
+            ? "Service temporarily unavailable."
+            : "";
+
+        // Wait 120ms (~6 fast poll intervals) to verify ZERO further poll requests fire
+        await new Promise((r) => setTimeout(r, 120));
+        const extraJobPollsWhileIdle =
+          h.fetchLog.filter((f) => f.url === "/api/jobs/job-src-2").length -
+          jobPollsAfter5Failures;
+
+        // Manual retry #1 (coalesced to same job ID "job-src-2") encountering 5 consecutive network errors
+        h.setJobQueue(
+          Array.from({ length: 8 }, () => ({ type: "network" })),
+          "job-src-2",
+        );
+        const countBeforeNetworkRetry = h.fetchLog.filter(
+          (f) => f.url === "/api/jobs/job-src-2",
+        ).length;
+        refreshForm()?.dispatchEvent(
+          new SubmitEvent("submit", { bubbles: true, cancelable: true }),
+        );
+
+        for (
+          let i = 0;
+          i < 50 &&
+          h.fetchLog.filter((f) => f.url === "/api/jobs/job-src-2").length -
+            countBeforeNetworkRetry <
+            5;
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await new Promise((r) => setTimeout(r, 30));
+        h.flush();
+
+        const jobPollsAfterNetworkExhaustion =
+          h.fetchLog.filter((f) => f.url === "/api/jobs/job-src-2").length -
+          countBeforeNetworkRetry;
+        const alertMessageAfterNetwork = document.body.textContent?.includes(
+          "Bookward's recommendation engine is unavailable.",
+        )
+          ? "Bookward's recommendation engine is unavailable."
+          : "";
+
+        await new Promise((r) => setTimeout(r, 120));
+        const extraJobPollsWhileIdle2 =
+          h.fetchLog.filter((f) => f.url === "/api/jobs/job-src-2").length -
+          (countBeforeNetworkRetry + jobPollsAfterNetworkExhaustion);
+
+        // Manual retry #2 once engine recovers: 1 running response + 1 complete response, zero poll storms
+        h.setJobQueue(
+          [
+            {
+              type: "status",
+              status: 200,
+              body: { id: "job-src-2", kind: "source:2", status: "running" },
+            },
+            {
+              type: "status",
+              status: 200,
+              body: {
+                id: "job-src-2",
+                kind: "source:2",
+                status: "complete",
+                result: { collected: 6, scored: 6 },
+              },
+            },
+          ],
+          "job-src-2",
+        );
+        const countBeforeRecoveryRetry = h.fetchLog.filter(
+          (f) => f.url === "/api/jobs/job-src-2",
+        ).length;
+        const refreshAllBeforeRecovery = h.getRefreshAllCount();
+        refreshForm()?.dispatchEvent(
+          new SubmitEvent("submit", { bubbles: true, cancelable: true }),
+        );
+
+        for (
+          let i = 0;
+          i < 50 &&
+          h.fetchLog.filter((f) => f.url === "/api/jobs/job-src-2").length -
+            countBeforeRecoveryRetry <
+            2;
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await new Promise((r) => setTimeout(r, 40));
+        h.flush();
+
+        const retryJobPollsOnRecovery =
+          h.fetchLog.filter((f) => f.url === "/api/jobs/job-src-2").length -
+          countBeforeRecoveryRetry;
+        const settledCleanlyAfterRetry =
+          !document
+            .querySelector('[data-view="sources"]')
+            ?.textContent?.includes("Scanning…") &&
+          refreshBtn()?.getAttribute("aria-disabled") === "false" &&
+          h.getRefreshAllCount() === refreshAllBeforeRecovery + 1;
+
+        await new Promise((r) => setTimeout(r, 120));
+        const extraJobPollsAfterCompletion =
+          h.fetchLog.filter((f) => f.url === "/api/jobs/job-src-2").length -
+          (countBeforeRecoveryRetry + retryJobPollsOnRecovery);
+
+        return {
+          initialScanningRendered,
+          initialRefreshBusy,
+          blockedDuplicateSubmitWhileScanning,
+          jobPollsAfter5Failures,
+          overviewPollsDuringFailure,
+          scanningClearedAfterProlongedFailure,
+          refreshUnlockedAfterProlongedFailure,
+          alertMessageAfter5xx,
+          extraJobPollsWhileIdle,
+          jobPollsAfterNetworkExhaustion,
+          alertMessageAfterNetwork,
+          extraJobPollsWhileIdle2,
+          retryJobPollsOnRecovery,
+          settledCleanlyAfterRetry,
+          extraJobPollsAfterCompletion,
+        };
+      })()
+    `);
+
+    expect(outcome).toEqual({
+      initialScanningRendered: true,
+      initialRefreshBusy: true,
+      blockedDuplicateSubmitWhileScanning: 0,
+      jobPollsAfter5Failures: 5,
+      overviewPollsDuringFailure: 0,
+      scanningClearedAfterProlongedFailure: true,
+      refreshUnlockedAfterProlongedFailure: true,
+      alertMessageAfter5xx: "Service temporarily unavailable.",
+      extraJobPollsWhileIdle: 0,
+      jobPollsAfterNetworkExhaustion: 5,
+      alertMessageAfterNetwork:
+        "Bookward's recommendation engine is unavailable.",
+      extraJobPollsWhileIdle2: 0,
+      retryJobPollsOnRecovery: 2,
+      settledCleanlyAfterRetry: true,
+      extraJobPollsAfterCompletion: 0,
+    });
   });
 });
