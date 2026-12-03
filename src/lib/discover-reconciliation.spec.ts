@@ -28,6 +28,10 @@ import {
   type OptimisticChange,
 } from "./reader-form-actions.js";
 import { actions, load } from "../routes/+page.server.js";
+import {
+  buildEngineOverviewPath,
+  mapOverviewSlicePayload,
+} from "./server/overview.js";
 import { GET as getRecommendationsPage } from "../routes/api/recommendations/+server.js";
 
 type TestBook = ReconcilableBook & {
@@ -144,6 +148,7 @@ function createSessionHarness(options: {
   activeView?: string;
   ssrRunId?: string;
   workspaceBooks?: TestBook[];
+  workspaceShortlistBooks?: TestBook[];
   workspaceDecisions?: TestBook[];
   workspaceDigestBooks?: TestBook[];
   unfilteredDiscoverHasMore?: boolean;
@@ -160,6 +165,10 @@ function createSessionHarness(options: {
     digestRequested: false,
     ssrRunId: options.ssrRunId ?? "",
     workspaceBooks: [...(options.workspaceBooks ?? [])],
+    workspaceShortlistBooks:
+      options.workspaceShortlistBooks !== undefined
+        ? [...options.workspaceShortlistBooks]
+        : undefined,
     workspaceDecisions: [...(options.workspaceDecisions ?? [])],
     workspaceDigestBooks: options.workspaceDigestBooks
       ? [...options.workspaceDigestBooks]
@@ -263,6 +272,9 @@ function createSessionHarness(options: {
     }),
     getSlices: (): DiscoverSessionSlices<TestBook> => ({
       workspaceBooks: state.workspaceBooks,
+      ...(state.workspaceShortlistBooks !== undefined
+        ? { workspaceShortlistBooks: state.workspaceShortlistBooks }
+        : {}),
       workspaceDecisions: state.workspaceDecisions,
       workspaceDigestBooks: state.workspaceDigestBooks,
       additionalDiscoverBooks: state.additionalDiscoverBooks,
@@ -290,6 +302,9 @@ function createSessionHarness(options: {
     applyState: (patch) => {
       if (patch.workspaceBooks !== undefined) {
         state.workspaceBooks = patch.workspaceBooks;
+      }
+      if (patch.workspaceShortlistBooks !== undefined) {
+        state.workspaceShortlistBooks = patch.workspaceShortlistBooks;
       }
       if (patch.workspaceDecisions !== undefined) {
         state.workspaceDecisions = patch.workspaceDecisions;
@@ -374,6 +389,9 @@ function createSessionHarness(options: {
     const applied = applyBookStatusDeltas(
       {
         serverBooks: state.workspaceBooks,
+        ...(state.workspaceShortlistBooks !== undefined
+          ? { serverShortlistBooks: state.workspaceShortlistBooks }
+          : {}),
         serverDecisions: state.workspaceDecisions,
         digestReviewBooks: state.workspaceDigestBooks ?? [],
         additionalDiscoverBooks: state.additionalDiscoverBooks,
@@ -390,6 +408,12 @@ function createSessionHarness(options: {
       },
     );
     state.workspaceBooks = applied.serverBooks;
+    if (
+      state.workspaceShortlistBooks !== undefined &&
+      applied.serverShortlistBooks !== undefined
+    ) {
+      state.workspaceShortlistBooks = applied.serverShortlistBooks;
+    }
     state.workspaceDecisions = applied.serverDecisions;
     if (state.workspaceDigestBooks !== undefined) {
       state.workspaceDigestBooks = applied.digestReviewBooks;
@@ -424,6 +448,9 @@ function createSessionHarness(options: {
     state.activeRunIdOverride = null;
     state.discoverSessionInitializedOverride = Boolean(next.ssrRunId);
     state.workspaceBooks = [...next.books];
+    if (state.workspaceShortlistBooks !== undefined) {
+      state.workspaceShortlistBooks = [];
+    }
     state.workspaceDecisions = [...(next.decisions ?? [])];
     state.additionalDiscoverBooks = [];
     state.additionalDecisionBooks = [];
@@ -1481,6 +1508,79 @@ describe("Discover session controller: #441 deltas, delayed responses, overlappi
         run: b.recommendation_run_id,
       })),
     ).toEqual([{ id: 70, run: "run-retry-3" }]);
+  });
+
+  it("replays #441 deltas across workspaceShortlistBooks and gates view-scoped overview run tracking cleanly", async () => {
+    expect(buildEngineOverviewPath({ view: "sources" })).toBe(
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+    );
+    expect(
+      buildEngineOverviewPath({ view: "discover", trackImpressions: false }),
+    ).toBe(
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=discover&track_impressions=false",
+    );
+    const rawSlice = {
+      recommendation_run_id: "run-scoped-7",
+      hydrated: { discover: true, saved: false, decisions: false, history: false },
+      recommendations: [
+        makeRawEngineBook(1, "recommended", "run-item-override") as never,
+        makeRawEngineBook(2, "recommended") as never,
+      ],
+      history: [],
+    };
+    const trackedSlice = mapOverviewSlicePayload(rawSlice);
+    expect(trackedSlice.recommendation_run_id).toBe("run-scoped-7");
+    expect(
+      trackedSlice.books.map((b) => ({ id: b.id, run: b.recommendation_run_id })),
+    ).toEqual([
+      { id: 1, run: "run-item-override" },
+      { id: 2, run: "run-scoped-7" },
+    ]);
+    const untrackedSlice = mapOverviewSlicePayload(rawSlice, {
+      trackDiscoverRun: false,
+    });
+    expect(untrackedSlice.recommendation_run_id).toBe("");
+    expect(
+      untrackedSlice.books.map((b) => ({ id: b.id, run: b.recommendation_run_id })),
+    ).toEqual([
+      { id: 1, run: "" },
+      { id: 2, run: "" },
+    ]);
+
+    const runDeferred = createDeferred<Response>();
+    const harness = createSessionHarness({
+      ssrRunId: "run-init",
+      workspaceBooks: [makeBook(10, "recommended", "run-init")],
+      workspaceShortlistBooks: [makeBook(20, "saved")],
+      fetchFn: vi.fn().mockImplementation(() => runDeferred.promise),
+    });
+
+    const refreshPromise = harness.controller.startOrRefreshRun(true);
+    // While the Discover run refresh is in flight, book 20 on Shortlist is
+    // imported to Librarr via a #441 delta.
+    harness.commitDeltas([{ id: 20, status: "imported" }]);
+
+    // Stale server response still lists book 20 as recommended alongside book 11;
+    // book 20 was already saved before the request started and imported mid-flight.
+    runDeferred.resolve(
+      Response.json(
+        {
+          items: [
+            makeBook(11, "recommended", "run-next"),
+            makeBook(20, "recommended", "run-next"),
+          ],
+          has_more: false,
+          recommendation_run_id: "run-next",
+        },
+        { status: 200 },
+      ),
+    );
+    await refreshPromise;
+
+    expect(harness.state.workspaceBooks.map((b) => b.id)).toEqual([11]);
+    expect(harness.state.workspaceShortlistBooks).toEqual([
+      expect.objectContaining({ id: 20, status: "imported" }),
+    ]);
   });
 });
 

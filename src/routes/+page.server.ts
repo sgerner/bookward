@@ -22,6 +22,11 @@ import {
   isRestoreFenceMessage,
 } from "#lib/restore-fence.js";
 import {
+  readDecisionFilter,
+  readView,
+  type HydratedOverviewSlices,
+} from "#lib/page-state.js";
+import {
   RATING_VALIDATION_MESSAGE,
   isQuarterStarRating,
   parseStarRating,
@@ -30,6 +35,10 @@ import {
   normalizeIanaTimeZone,
   parseOptionalReadAtInput,
 } from "#lib/reading-history-dates.js";
+import {
+  buildEngineOverviewPath,
+  mapOverviewSlicePayload,
+} from "#lib/server/overview.js";
 import { toPageBook } from "#lib/server/recommendations.js";
 import { z } from "zod";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
@@ -47,7 +56,9 @@ type Overview = {
     accepted_candidates?: number;
     recommended_candidates?: number;
     decision_candidates?: number;
+    shortlist_candidates?: number;
   };
+  hydrated?: Partial<HydratedOverviewSlices>;
   preparation?: {
     active?: boolean;
     scanning?: boolean;
@@ -174,19 +185,6 @@ type DigestSettings = {
   };
 };
 
-const distinctGenres = (items: Array<{ genres: string[] }>) => {
-  const seen = new Map<string, string>();
-  for (const item of items) {
-    for (const raw of item.genres ?? []) {
-      const cleaned = String(raw ?? "").trim();
-      if (cleaned && !seen.has(cleaned.toLowerCase())) {
-        seen.set(cleaned.toLowerCase(), cleaned);
-      }
-    }
-  }
-  return [...seen.values()].sort((left, right) => left.localeCompare(right));
-};
-
 export const load: PageServerLoad = async ({
   url,
   request,
@@ -196,12 +194,12 @@ export const load: PageServerLoad = async ({
   if (locals?.engineUnavailable) {
     throwEngineUnavailable(locals.engineUnavailableReason);
   }
-  const viewParam = url.searchParams.get("view")?.trim() || null;
-  const isSettings = viewParam === "settings";
-  const isDiscover =
-    !viewParam ||
-    !["saved", "decisions", "sources", "settings"].includes(viewParam);
-  let digestPeriod = url.searchParams.get("digest_period");
+  const activeView = readView(url.searchParams.get("view"));
+  const isDiscover = activeView === "discover";
+  const decisionFilter =
+    activeView === "decisions"
+      ? readDecisionFilter(url.searchParams.get("filter"))
+      : undefined;
   // SvelteKit's respond() deletes `x-sveltekit-invalidated` from `event.url` on
   // `/__data.json` requests while setting `isDataRequest = true`. Gate Discover
   // session run tracking on data requests as well as explicit invalidation
@@ -218,24 +216,30 @@ export const load: PageServerLoad = async ({
     !url.searchParams.has("/rebuildEmbeddings");
   const shouldTrackDiscoverRun =
     isDiscover && !isClientInvalidation && !isPostFallbackWithoutRefresh;
-  const overviewParams = new URLSearchParams({
-    recommendation_limit: "24",
-    decision_limit: "24",
-    ...(shouldTrackDiscoverRun ? {} : { track_impressions: "false" }),
-  });
   const overviewRequest = engine<Overview>(
-    `/api/overview?${overviewParams.toString()}`,
+    buildEngineOverviewPath({
+      view: activeView,
+      filter: decisionFilter,
+      recommendationLimit: 24,
+      decisionLimit: 24,
+      ...(isDiscover && !shouldTrackDiscoverRun
+        ? { trackImpressions: false }
+        : {}),
+    }),
   );
   const fetchBackupStatus = () =>
     engine<BackupStatus>("/api/backups")
       .then((status) => ({ ...fallbackBackupStatus, ...status }))
       .catch(() => fallbackBackupStatus);
+  const isSettings = activeView === "settings";
   const backupStatusRequest = isSettings
     ? fetchBackupStatus()
     : Promise.resolve(null);
   const catalogQualityRequest = isSettings
     ? engine<unknown>("/api/candidates/quality").catch(() => null)
     : Promise.resolve(null);
+  let digestPeriod =
+    isDiscover ? url.searchParams.get("digest_period") : null;
   const digestReviewRequest = digestPeriod
     ? engine<{
         ids?: unknown[];
@@ -294,6 +298,13 @@ export const load: PageServerLoad = async ({
         decision_genres: [],
         history: [],
         readCount: 0,
+        shortlistCount: 0,
+        hydrated: {
+          discover: false,
+          saved: false,
+          decisions: false,
+          history: false,
+        },
         backupStatus,
         catalogQuality: normalizeCatalogQuality(null),
         digestReview: {
@@ -308,6 +319,7 @@ export const load: PageServerLoad = async ({
           goodreads_rss_last_status: "",
           goodreads_rss_last_attempt_at: "",
           goodreads_rss_last_error: "",
+          default_source_id: null as number | null,
           default_source_enabled: 1,
           librar_url: "",
           librar_connected: 0,
@@ -341,25 +353,11 @@ export const load: PageServerLoad = async ({
   ]);
   const catalogQuality = isSettings ? normalizeCatalogQuality(rawCatalogQuality) : null;
   const builtIn = overview.sources.find((source) => source.is_default);
-  const runId = shouldTrackDiscoverRun
-    ? (overview.recommendation_run_id ?? "").trim()
-    : "";
-  const books = overview.recommendations.map((book) =>
-    toPageBook({
-      ...book,
-      recommendation_run_id:
-        shouldTrackDiscoverRun && book.status === "recommended"
-          ? typeof book.recommendation_run_id === "string" &&
-            book.recommendation_run_id.trim()
-            ? book.recommendation_run_id.trim()
-            : runId
-          : "",
-    }),
-  );
+  const mappedOverview = mapOverviewSlicePayload(overview, {
+    trackDiscoverRun: shouldTrackDiscoverRun,
+  });
+  const { books } = mappedOverview;
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));
-  const decisions = (overview.decisions ?? []).map((book) =>
-    toPageBook({ ...book, recommendation_run_id: "" }),
-  );
   let digestReviewIds: number[] = [];
   let digestReviewBooks: typeof books = [];
   if (digestPeriod) {
@@ -383,53 +381,25 @@ export const load: PageServerLoad = async ({
       }
     }
   }
-  const recommendationGenres = Array.isArray(overview.recommendation_genres)
-    ? distinctGenres([{ genres: overview.recommendation_genres }])
-    : distinctGenres(books.filter((book) => book.status === "recommended"));
-  const decisionGenres = Array.isArray(overview.decision_genres)
-    ? distinctGenres([{ genres: overview.decision_genres }])
-    : distinctGenres(decisions);
-  const fallbackDecisionCount =
-    books.filter((book) => book.status === "saved" || book.status === "imported")
-      .length + decisions.length;
-  const candidateCount =
-    typeof overview.counts?.candidates === "number"
-      ? overview.counts.candidates
-      : books.length + decisions.length;
-  const acceptedCandidateCount =
-    typeof overview.counts?.accepted_candidates === "number"
-      ? overview.counts.accepted_candidates
-      : books.length + decisions.length;
-  const priorDecisionCount =
-    typeof overview.counts?.decision_candidates === "number"
-      ? overview.counts.decision_candidates
-      : fallbackDecisionCount;
-  const preparationScanning = Boolean(overview.preparation?.scanning);
-  const preparationScoring = Boolean(overview.preparation?.scoring);
-  const preparation = {
-    active: Boolean(
-      overview.preparation?.active || preparationScanning || preparationScoring,
-    ),
-    scanning: preparationScanning,
-    scoring: preparationScoring,
-  };
   return {
     user: locals.user,
     restoreFenced: false,
     restoreFenceDetail: "",
-    recommendation_run_id: runId,
+    recommendation_run_id: mappedOverview.recommendation_run_id,
     books,
-    recommendations_has_more: overview.recommendations_has_more === true,
-    recommendation_genres: recommendationGenres,
-    decisions,
-    decisions_has_more: overview.decisions_has_more === true,
-    decision_genres: decisionGenres,
-    history: overview.history,
-    readCount: overview.counts?.reads ?? overview.history.length,
-    candidateCount,
-    acceptedCandidateCount,
-    priorDecisionCount,
-    preparation,
+    recommendations_has_more: mappedOverview.recommendations_has_more,
+    recommendation_genres: mappedOverview.recommendation_genres,
+    decisions: mappedOverview.decisions,
+    decisions_has_more: mappedOverview.decisions_has_more,
+    decision_genres: mappedOverview.decision_genres,
+    history: mappedOverview.history,
+    readCount: mappedOverview.readCount,
+    shortlistCount: mappedOverview.shortlistCount,
+    candidateCount: mappedOverview.candidateCount,
+    acceptedCandidateCount: mappedOverview.acceptedCandidateCount,
+    priorDecisionCount: mappedOverview.priorDecisionCount,
+    preparation: mappedOverview.preparation,
+    hydrated: mappedOverview.hydrated,
     backupStatus,
     catalogQuality,
     digestReview: {
@@ -450,6 +420,7 @@ export const load: PageServerLoad = async ({
       goodreads_rss_last_status: overview.settings.goodreads_rss_last_status ?? "",
       goodreads_rss_last_attempt_at: overview.settings.goodreads_rss_last_attempt_at ?? "",
       goodreads_rss_last_error: overview.settings.goodreads_rss_last_error ?? "",
+      default_source_id: builtIn?.id ?? null,
       default_source_enabled: builtIn?.enabled ?? 1,
       librar_url: overview.settings.librarr_url,
       librar_connected: overview.settings.librarr_api_key_set ? 1 : 0,

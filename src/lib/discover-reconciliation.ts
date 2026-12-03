@@ -386,6 +386,7 @@ export type DiscoverSessionContext = {
 
 export type DiscoverSessionSlices<T extends ReconcilableBook> = {
   workspaceBooks: readonly T[];
+  workspaceShortlistBooks?: readonly T[];
   workspaceDecisions: readonly T[];
   workspaceDigestBooks: readonly T[] | undefined;
   additionalDiscoverBooks: readonly T[];
@@ -412,6 +413,7 @@ export type DiscoverSessionSlices<T extends ReconcilableBook> = {
 
 export type DiscoverSessionStatePatch<T extends ReconcilableBook> = {
   workspaceBooks: T[];
+  workspaceShortlistBooks: T[];
   workspaceDecisions: T[];
   workspaceDigestBooks: T[] | undefined;
   additionalDiscoverBooks: T[];
@@ -518,12 +520,10 @@ export function createDiscoverSessionController<
 
   function buildNonRecommendedExcludeIds(
     slices: DiscoverSessionSlices<T>,
-    maxSeq?: number,
   ): Set<number> {
     const excluded = new Set<number>();
     const restored = new Set<number>();
     for (const entry of committedDeltas.values()) {
-      if (maxSeq !== undefined && entry.seq > maxSeq) continue;
       if (entry.status === "recommended") {
         restored.add(entry.id);
       } else {
@@ -532,14 +532,13 @@ export function createDiscoverSessionController<
     }
     for (const list of [
       slices.workspaceBooks,
+      slices.workspaceShortlistBooks ?? [],
       slices.workspaceDecisions,
       slices.additionalDiscoverBooks,
       slices.additionalDecisionBooks,
     ]) {
       for (const book of list) {
         if (restored.has(book.id)) continue;
-        const delta = committedDeltas.get(book.id);
-        if (maxSeq !== undefined && delta && delta.seq > maxSeq) continue;
         if (book.status !== "recommended") {
           excluded.add(book.id);
         }
@@ -547,8 +546,6 @@ export function createDiscoverSessionController<
     }
     for (const [id, book] of slices.detachedBooks.entries()) {
       if (restored.has(id)) continue;
-      const delta = committedDeltas.get(id);
-      if (maxSeq !== undefined && delta && delta.seq > maxSeq) continue;
       if (book.status !== "recommended") {
         excluded.add(id);
       }
@@ -595,6 +592,7 @@ export function createDiscoverSessionController<
     const knownById = new Map<number, T>();
     for (const list of [
       slices.workspaceBooks,
+      slices.workspaceShortlistBooks ?? [],
       slices.workspaceDigestBooks ?? [],
       slices.workspaceDecisions,
       slices.additionalDiscoverBooks,
@@ -651,6 +649,7 @@ export function createDiscoverSessionController<
       requestSeq,
       {
         serverBooks: slices.workspaceBooks,
+        serverShortlistBooks: slices.workspaceShortlistBooks,
         serverDecisions: slices.workspaceDecisions,
         digestReviewBooks: slices.workspaceDigestBooks ?? [],
         additionalDiscoverBooks: slices.additionalDiscoverBooks,
@@ -667,6 +666,9 @@ export function createDiscoverSessionController<
     if (!applied) return;
     options.applyState({
       workspaceBooks: applied.serverBooks,
+      ...(slices.workspaceShortlistBooks !== undefined
+        ? { workspaceShortlistBooks: applied.serverShortlistBooks }
+        : {}),
       workspaceDecisions: applied.serverDecisions,
       ...(Array.isArray(slices.workspaceDigestBooks)
         ? { workspaceDigestBooks: applied.digestReviewBooks }
@@ -752,6 +754,7 @@ export function createDiscoverSessionController<
     const expectedProfileId = ctx.profileId;
     const expectedRunGen = ++runGeneration;
     const requestSeq = ++sessionClock;
+    const nonRecommendedAtRequestStart = buildNonRecommendedExcludeIds(slices);
     const controller = new AbortController();
     runAbortController = controller;
     retryMode = "none";
@@ -792,10 +795,28 @@ export function createDiscoverSessionController<
       }
 
       const latestSlices = options.getSlices();
-      const nonRecommendedBeforeRequest = buildNonRecommendedExcludeIds(
-        latestSlices,
-        requestSeq,
-      );
+      const nonRecommendedBeforeRequest = new Set(nonRecommendedAtRequestStart);
+      for (const list of [
+        latestSlices.workspaceBooks,
+        latestSlices.workspaceShortlistBooks ?? [],
+        latestSlices.workspaceDecisions,
+        latestSlices.additionalDiscoverBooks,
+        latestSlices.additionalDecisionBooks,
+        [...latestSlices.detachedBooks.values()],
+      ]) {
+        for (const book of list) {
+          if (book.status === "recommended") continue;
+          const delta = committedDeltas.get(book.id);
+          if (!delta || delta.seq <= requestSeq) {
+            nonRecommendedBeforeRequest.add(book.id);
+          }
+        }
+      }
+      for (const entry of committedDeltas.values()) {
+        if (entry.seq > requestSeq && entry.status === "recommended") {
+          nonRecommendedBeforeRequest.delete(entry.id);
+        }
+      }
       const filteredIncoming = result.items
         .map(clearNonRecommendedRunId)
         .filter(
@@ -828,6 +849,7 @@ export function createDiscoverSessionController<
         requestSeq,
         {
           serverBooks: baseWorkspaceBooks,
+          serverShortlistBooks: latestSlices.workspaceShortlistBooks,
           serverDecisions: latestSlices.workspaceDecisions,
           digestReviewBooks: baseDigestBooks ?? [],
           additionalDiscoverBooks: [],
@@ -859,6 +881,9 @@ export function createDiscoverSessionController<
         workspaceBooks: finalWorkspaceBooks,
         ...(appliedNewer
           ? {
+              ...(latestSlices.workspaceShortlistBooks !== undefined
+                ? { workspaceShortlistBooks: appliedNewer.serverShortlistBooks }
+                : {}),
               workspaceDecisions: appliedNewer.serverDecisions,
               additionalDecisionBooks: appliedNewer.additionalDecisionBooks,
               filteredDiscoverBooks: appliedNewer.filteredDiscoverBooks,
@@ -1003,6 +1028,7 @@ export function createDiscoverSessionController<
             requestSeq,
             {
               serverBooks: latestSlices.workspaceBooks,
+              serverShortlistBooks: latestSlices.workspaceShortlistBooks,
               serverDecisions: latestSlices.workspaceDecisions,
               digestReviewBooks: latestSlices.workspaceDigestBooks ?? [],
               additionalDiscoverBooks: latestSlices.additionalDiscoverBooks,
@@ -1025,6 +1051,12 @@ export function createDiscoverSessionController<
             ...(appliedNewer
               ? {
                   workspaceBooks: appliedNewer.serverBooks,
+                  ...(latestSlices.workspaceShortlistBooks !== undefined
+                    ? {
+                        workspaceShortlistBooks:
+                          appliedNewer.serverShortlistBooks,
+                      }
+                    : {}),
                   workspaceDecisions: appliedNewer.serverDecisions,
                   ...(Array.isArray(latestSlices.workspaceDigestBooks)
                     ? { workspaceDigestBooks: appliedNewer.digestReviewBooks }
@@ -1208,6 +1240,7 @@ export function createDiscoverSessionController<
             requestSeq,
             {
               serverBooks: latestSlices.workspaceBooks,
+              serverShortlistBooks: latestSlices.workspaceShortlistBooks,
               serverDecisions: latestSlices.workspaceDecisions,
               digestReviewBooks: latestSlices.workspaceDigestBooks ?? [],
               additionalDiscoverBooks: latestSlices.additionalDiscoverBooks,
@@ -1230,6 +1263,12 @@ export function createDiscoverSessionController<
             ...(appliedNewer
               ? {
                   workspaceBooks: appliedNewer.serverBooks,
+                  ...(latestSlices.workspaceShortlistBooks !== undefined
+                    ? {
+                        workspaceShortlistBooks:
+                          appliedNewer.serverShortlistBooks,
+                      }
+                    : {}),
                   workspaceDecisions: appliedNewer.serverDecisions,
                   ...(Array.isArray(latestSlices.workspaceDigestBooks)
                     ? { workspaceDigestBooks: appliedNewer.digestReviewBooks }
@@ -1271,6 +1310,7 @@ export function createDiscoverSessionController<
           requestSeq,
           {
             serverBooks: latestSlices.workspaceBooks,
+            serverShortlistBooks: latestSlices.workspaceShortlistBooks,
             serverDecisions: latestSlices.workspaceDecisions,
             digestReviewBooks: latestSlices.workspaceDigestBooks ?? [],
             additionalDiscoverBooks: merged.additionalDiscoverBooks,
@@ -1298,6 +1338,12 @@ export function createDiscoverSessionController<
           ...(appliedNewer
             ? {
                 workspaceBooks: appliedNewer.serverBooks,
+                ...(latestSlices.workspaceShortlistBooks !== undefined
+                  ? {
+                      workspaceShortlistBooks:
+                        appliedNewer.serverShortlistBooks,
+                    }
+                  : {}),
                 workspaceDecisions: appliedNewer.serverDecisions,
                 ...(Array.isArray(latestSlices.workspaceDigestBooks)
                   ? { workspaceDigestBooks: appliedNewer.digestReviewBooks }
